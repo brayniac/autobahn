@@ -272,6 +272,12 @@ th.n {
   margin: 0 0 var(--space-3);
   font-size: var(--font-s);
 }
+/* The `+N more` line under a column that shows only some of its tasks. The
+   last card already carries a bottom margin, so this one adds none. */
+.col .more {
+  margin: 0;
+  font-size: var(--font-xs);
+}
 .card {
   background: var(--surface);
   border: 1px solid var(--border-strong);

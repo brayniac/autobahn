@@ -201,9 +201,17 @@ ws_filter: string | null,
  */
 ws_note: string | null, 
 /**
- * Open tasks the board leaves out (the brief returns at most 100).
+ * The heading above a board narrowed to one column (`?state=`): the
+ * column's title, or the value as given when it names no column. `None`
+ * when the board shows all of them.
  */
-missing: number, columns: Array<BoardColumn>, 
+state_filter: string | null, 
+/**
+ * What `?state=` has to say: it named no column, or the one it named has
+ * more open tasks than a column lists. `None` when there is nothing to
+ * say, which is every board that shows all five columns.
+ */
+state_note: string | null, columns: Array<BoardColumn>, 
 /**
  * The workstream legend, in creation order.
  */
@@ -219,10 +227,21 @@ period_links: Array<PeriodLink>, events: Array<EventRow>, docs: Array<DocRow>, }
 
 export type BoardColumn = { title: string, 
 /**
- * Tasks in this state, which may exceed `cards.len()` when the brief's
- * open-task list is truncated.
+ * Open tasks in this state, within the board's `?ws=` filter. More than
+ * `cards.len()` whenever the column shows only its first cards.
  */
-count: number, cards: Array<BoardCard>, };
+count: number, cards: Array<BoardCard>, 
+/**
+ * The `+N more` link that opens this column on its own, `None` when the
+ * column shows every task it has or the board is already narrowed to it.
+ */
+more: MoreLink | null, };
+
+export type MoreLink = { href: string, 
+/**
+ * Open tasks of this state the column leaves out.
+ */
+n: number, };
 
 export type WsTag = { name: string, slug: string, color: number, };
 

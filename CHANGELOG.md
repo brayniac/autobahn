@@ -5,6 +5,21 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ## Unreleased
 
+### Fixed
+
+- Web UI: on a project page (`/p/KEY`), a project with more open tasks than
+  the board's one list holds (100) lost whole columns, in 0.1.26 and earlier.
+  That list came from `project_brief` in its own state-first order, so a
+  project with a big backlog showed nothing in ready, in progress, review or
+  blocked. Each column now takes its own cards from `search_tasks`, capped at
+  20, so one busy column can no longer empty the others, and a column with more
+  open tasks than it shows ends in `+N more`: a link to that column on its own
+  (`?state=ready`), which holds every task of that state up to the 500
+  `search_tasks` allows and says so when the state has more. `?state=` combines
+  with `?ws=`, and both survive the usage period links. A column's count is now
+  every open task in that state, not the cards shown, and the "N open tasks are
+  not shown" line is gone (AB-522).
+
 ## 0.1.26 - 2026-12-13
 
 ### Upgrading from 0.1.25

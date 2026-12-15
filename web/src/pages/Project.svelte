@@ -33,14 +33,16 @@
         <a href={projectHref(data.key)}>Workstream: {data.ws_filter} ✕</a>
       </p>
     {/if}
+    {#if data.state_filter !== null}
+      <p>
+        <a href={projectHref(data.key)}>State: {data.state_filter} ✕</a>
+      </p>
+    {/if}
     {#if data.ws_note !== null}
       <p class="muted">{data.ws_note}</p>
     {/if}
-    {#if data.missing > 0}
-      <p class="muted">
-        {data.missing} open tasks are not shown: the board lists the first 100 open
-        tasks.
-      </p>
+    {#if data.state_note !== null}
+      <p class="muted">{data.state_note}</p>
     {/if}
     <div class="board">
       {#each data.columns as c (c.title)}
@@ -69,6 +71,11 @@
               {/if}
             </div>
           {/each}
+          {#if c.more !== null}
+            <p class="more">
+              <a href={c.more.href}>+{c.more.n} more</a>
+            </p>
+          {/if}
         </div>
       {/each}
     </div>

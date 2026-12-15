@@ -1960,14 +1960,22 @@ fn board_has(data: &serde_json::Value, title: &str) -> bool {
 
 /// The count shown in a board column's heading.
 fn column_count(data: &serde_json::Value, title: &str) -> i64 {
+    column(data, title)["count"].as_i64().unwrap()
+}
+
+/// One board column, by heading.
+fn column<'a>(data: &'a serde_json::Value, title: &str) -> &'a serde_json::Value {
     data["columns"]
         .as_array()
         .unwrap()
         .iter()
         .find(|c| c["title"] == title)
-        .unwrap_or_else(|| panic!("no column {title}: {data}"))["count"]
-        .as_i64()
-        .unwrap()
+        .unwrap_or_else(|| panic!("no column {title}: {data}"))
+}
+
+/// The cards of one board column, in the order the page shows them.
+fn column_cards<'a>(data: &'a serde_json::Value, title: &str) -> &'a [serde_json::Value] {
+    column(data, title)["cards"].as_array().unwrap().as_slice()
 }
 
 #[tokio::test]
@@ -2085,7 +2093,8 @@ async fn board_filters_by_workstream_and_notes_an_unknown_slug() {
     assert_eq!(data["ws_filter"], "nope");
     assert!(cards(&data).is_empty(), "{data}");
     assert_eq!(column_count(&data, "Backlog"), 0);
-    assert_eq!(data["missing"], 0);
+    assert!(column(&data, "Backlog")["more"].is_null());
+    assert!(data["state_filter"].is_null() && data["state_note"].is_null());
     // The legend and the other sections do not depend on ?ws=.
     let all = project_data(&w, "/p/WEB").await;
     for k in ["workstreams", "docs", "events", "key", "name"] {
@@ -2195,7 +2204,7 @@ async fn workstream_colours_follow_creation_order_and_wrap_after_ten() {
 }
 
 #[tokio::test]
-async fn a_filtered_board_counts_its_own_tasks_and_warns_past_the_limit() {
+async fn a_filtered_board_counts_its_own_tasks_and_links_past_its_cap() {
     let w = world(&["SECRET"]).await;
     let alice = alice_of(&w).await;
     task(
@@ -2229,11 +2238,11 @@ async fn a_filtered_board_counts_its_own_tasks_and_warns_past_the_limit() {
     let data = project_data(&w, "/p/WEB?ws=login").await;
     // The ready column counts the workstream's tasks (1), not the project's.
     assert_eq!(column_count(&data, "Ready"), 1, "{data}");
-    assert_eq!(data["missing"], 0, "{data}");
+    assert!(column(&data, "Ready")["more"].is_null(), "{data}");
     let data = project_data(&w, "/p/WEB?ws=-").await;
-    assert_eq!(data["missing"], 0, "{data}");
-    // Past the 100 the board lists, the filtered board says how many of the
-    // workstream's open tasks it leaves out: 101 in "login", 100 shown.
+    assert!(column(&data, "Backlog")["more"].is_null(), "{data}");
+    // Past the 20 a column shows, it links to that column on its own and
+    // counts what it left out: 100 backlog tasks in "login", 20 on the board.
     for i in 0..100 {
         task(
             &w.svc,
@@ -2248,39 +2257,282 @@ async fn a_filtered_board_counts_its_own_tasks_and_warns_past_the_limit() {
         .await;
     }
     let data = project_data(&w, "/p/WEB?ws=login").await;
-    assert_eq!(data["missing"], 1, "{data}");
-    assert_eq!(cards(&data).len(), 100, "{data}");
+    assert_eq!(column_count(&data, "Backlog"), 100, "{data}");
+    assert_eq!(column_cards(&data, "Backlog").len(), 20, "{data}");
+    assert_eq!(
+        column(&data, "Backlog")["more"],
+        serde_json::json!({"href": "/p/WEB?ws=login&state=backlog", "n": 80}),
+        "{data}"
+    );
+    // The ready column of the same workstream still fits, and the unknown
+    // workstream's board stays empty.
+    assert!(column(&data, "Ready")["more"].is_null(), "{data}");
+    assert!(cards(&project_data(&w, "/p/WEB?ws=nope").await).is_empty());
 }
 
 #[tokio::test]
-async fn an_unfiltered_board_says_how_many_open_tasks_it_leaves_out() {
+async fn the_board_caps_each_column_and_links_to_the_rest() {
     let w = world(&["SECRET"]).await;
     let alice = alice_of(&w).await;
     let data = project_data(&w, "/p/WEB").await;
-    assert_eq!(data["missing"], 0, "{data}");
-    // The fixture has two open tasks; 100 more make 102 and the brief lists
-    // the first 100.
-    for i in 0..100 {
+    // A board with room for every card has no `+N more` anywhere.
+    let empty_board = data["columns"].as_array().unwrap();
+    assert!(empty_board.iter().all(|c| c["more"].is_null()), "{data}");
+    // 25 ready tasks, 22 of them P0, and two backlog ones, on top of the
+    // fixture's own two open tasks: one backlog (the proposed task) and one
+    // in progress.
+    for i in 0..22 {
         task(
             &w.svc,
             &alice,
             NewTask {
                 project: "WEB".into(),
-                title: format!("bulk-open-{i}"),
+                title: format!("ready-now-{i}"),
                 state: Some(TaskState::Ready),
+                priority: Some(0),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    for i in 0..3 {
+        task(
+            &w.svc,
+            &alice,
+            NewTask {
+                project: "WEB".into(),
+                title: format!("ready-late-{i}"),
+                state: Some(TaskState::Ready),
+                priority: Some(3),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    for i in 0..2 {
+        task(
+            &w.svc,
+            &alice,
+            NewTask {
+                project: "WEB".into(),
+                title: format!("backlog-{i}"),
                 ..Default::default()
             },
         )
         .await;
     }
     let data = project_data(&w, "/p/WEB").await;
-    assert_eq!(cards(&data).len(), 100, "{data}");
-    assert_eq!(data["missing"], 2, "{data}");
-    // The column headings keep the real counts.
-    assert_eq!(column_count(&data, "Ready"), 100, "{data}");
-    // A filter to one workstream is not truncated.
+    // The full board shows 20 of the 25 ready tasks, the most urgent 20, and
+    // all three backlog ones; only the ready column needs a link.
+    assert_eq!(column_count(&data, "Ready"), 25, "{data}");
+    let ready = column_cards(&data, "Ready");
+    assert_eq!(ready.len(), 20, "{data}");
+    // The 20 the column keeps are the most urgent ones, in priority order.
+    let priority: Vec<i64> = ready
+        .iter()
+        .map(|c| c["priority"].as_i64().unwrap())
+        .collect();
+    assert!(priority.windows(2).all(|p| p[0] <= p[1]), "{priority:?}");
+    assert_eq!(priority.iter().filter(|p| **p == 3).count(), 0, "{data}");
+    assert!(!board_has(&data, "ready-late-0"), "{data}");
+    assert_eq!(
+        column(&data, "Ready")["more"],
+        serde_json::json!({"href": "/p/WEB?state=ready", "n": 5}),
+        "{data}"
+    );
+    assert_eq!(column_count(&data, "Backlog"), 3, "{data}");
+    assert_eq!(column_cards(&data, "Backlog").len(), 3, "{data}");
+    assert!(column(&data, "Backlog")["more"].is_null(), "{data}");
+    // Ready, backlog and the fixture's in-progress task, 20 + 3 + 1.
+    assert_eq!(cards(&data).len(), 24, "{data}");
+}
+
+#[tokio::test]
+async fn a_busy_column_leaves_the_other_columns_their_tasks() {
+    let w = world(&["SECRET"]).await;
+    let alice = alice_of(&w).await;
+    // 124 open tasks. The board used to split one list of the first 100 of
+    // them between its columns, and that list is ordered by state, so a busy
+    // column took the room and the columns after it showed nothing at all.
+    for i in 0..120 {
+        task(
+            &w.svc,
+            &alice,
+            NewTask {
+                project: "WEB".into(),
+                title: format!("ready-{i}"),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    for i in 0..2 {
+        task(
+            &w.svc,
+            &alice,
+            NewTask {
+                project: "WEB".into(),
+                title: format!("someday-{i}"),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    let data = project_data(&w, "/p/WEB").await;
+    // Every column with an open task has a card, whatever the other columns
+    // hold: two new backlog tasks and the fixture's own.
+    assert_eq!(column_count(&data, "Backlog"), 3, "{data}");
+    assert!(board_has(&data, "someday-0"), "{data}");
+    assert!(board_has(&data, "someday-1"), "{data}");
+    assert_eq!(column_cards(&data, "Backlog").len(), 3, "{data}");
+    assert_eq!(column_cards(&data, "In progress").len(), 1, "{data}");
+    // And the busy column shows its 20 most urgent with a link to the rest,
+    // rather than the 99 the one list left room for.
+    assert_eq!(column_count(&data, "Ready"), 120, "{data}");
+    assert_eq!(column_cards(&data, "Ready").len(), 20, "{data}");
+    assert_eq!(column(&data, "Ready")["more"]["n"], 100, "{data}");
+}
+
+#[tokio::test]
+async fn state_narrows_the_board_to_one_column() {
+    let w = world(&["SECRET"]).await;
+    let alice = alice_of(&w).await;
+    for i in 0..25 {
+        task(
+            &w.svc,
+            &alice,
+            NewTask {
+                project: "WEB".into(),
+                title: format!("ready-{i}"),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    for i in 0..2 {
+        task(
+            &w.svc,
+            &alice,
+            NewTask {
+                project: "WEB".into(),
+                title: format!("backlog-{i}"),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    // The narrowed board is one column with all of its tasks, so it needs no
+    // `+N more` link and says nothing about a cap.
+    let data = project_data(&w, "/p/WEB?state=ready").await;
+    assert_eq!(data["columns"].as_array().unwrap().len(), 1, "{data}");
+    assert_eq!(column_count(&data, "Ready"), 25, "{data}");
+    assert_eq!(cards(&data).len(), 25, "{data}");
+    assert!(column(&data, "Ready")["more"].is_null(), "{data}");
+    assert_eq!(data["state_filter"], "Ready");
+    assert!(data["state_note"].is_null());
+    assert!(!board_has(&data, "backlog-0"), "{data}");
+    assert!(board_has(&data, "ready-0"), "{data}");
+    // A state with no column of its own, including the two closed ones, is a
+    // 200 with an empty board and a note, like an unknown `?ws=`.
+    for state in ["nope", "done", "canceled"] {
+        let data = project_data(&w, &format!("/p/WEB?state={state}")).await;
+        assert_eq!(
+            data["state_note"],
+            format!("no board column for state {state:?}"),
+            "{data}"
+        );
+        assert_eq!(data["state_filter"], state);
+        assert!(cards(&data).is_empty(), "{data}");
+        assert_eq!(data["columns"].as_array().unwrap().len(), 5, "{data}");
+        // A filter that named nothing is not carried into the period links.
+        assert_eq!(data["period_links"][0]["href"], "/p/WEB?days=7", "{data}");
+    }
+    // The other sections do not depend on ?state=.
+    let all = project_data(&w, "/p/WEB").await;
+    for k in ["workstreams", "docs", "events", "key", "name"] {
+        assert_eq!(data[k], all[k], "{k}");
+    }
+}
+
+#[tokio::test]
+async fn state_and_workstream_filters_combine() {
+    let w = world(&["SECRET"]).await;
+    let alice = alice_of(&w).await;
+    // 22 ready tasks in "login", 30 ready tasks nowhere, and one backlog
+    // task in "login".
+    for i in 0..22 {
+        task(
+            &w.svc,
+            &alice,
+            NewTask {
+                project: "WEB".into(),
+                title: format!("login-ready-{i}"),
+                workstream: Some("login".into()),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    for i in 0..30 {
+        task(
+            &w.svc,
+            &alice,
+            NewTask {
+                project: "WEB".into(),
+                title: format!("elsewhere-ready-{i}"),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "WEB".into(),
+            title: "login-backlog".into(),
+            workstream: Some("login".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    // The workstream's ready column overflows on its own.
     let data = project_data(&w, "/p/WEB?ws=login").await;
-    assert_eq!(data["missing"], 0, "{data}");
+    assert_eq!(column_count(&data, "Ready"), 22, "{data}");
+    assert_eq!(
+        column(&data, "Ready")["more"]["href"],
+        "/p/WEB?ws=login&state=ready",
+        "{data}"
+    );
+    // Narrowed to that column, the board lists all 22 of them and none of the
+    // 30 ready tasks of other workstreams.
+    let data = project_data(&w, "/p/WEB?ws=login&state=ready").await;
+    assert_eq!(data["columns"].as_array().unwrap().len(), 1, "{data}");
+    assert_eq!(column_count(&data, "Ready"), 22, "{data}");
+    assert_eq!(cards(&data).len(), 22, "{data}");
+    assert_eq!(data["state_filter"], "Ready");
+    assert_eq!(data["ws_filter"], format!("Login {T_WORKSTREAM}"));
+    assert!(board_has(&data, "login-ready-0"), "{data}");
+    assert!(!board_has(&data, "elsewhere-ready-0"), "{data}");
+    assert!(!board_has(&data, "login-backlog"), "{data}");
+    // Both filters survive in the period links, in either order, and an
+    // unknown one is dropped.
+    assert_eq!(
+        data["period_links"][0]["href"],
+        "/p/WEB?ws=login&state=ready&days=7"
+    );
+    let swapped = project_data(&w, "/p/WEB?state=ready&ws=login").await;
+    assert_eq!(swapped["columns"], data["columns"], "{swapped}");
+    let data = project_data(&w, "/p/WEB?ws=nope&state=ready").await;
+    assert!(cards(&data).is_empty(), "{data}");
+    assert_eq!(data["period_links"][0]["href"], "/p/WEB?state=ready&days=7");
+    let data = project_data(&w, "/p/WEB?ws=login&state=nope").await;
+    assert!(cards(&data).is_empty(), "{data}");
+    assert_eq!(data["period_links"][0]["href"], "/p/WEB?ws=login&days=7");
 }
 
 #[tokio::test]

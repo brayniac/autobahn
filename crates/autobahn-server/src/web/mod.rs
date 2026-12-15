@@ -26,7 +26,9 @@ use axum::{Extension, Router};
 use serde::Deserialize;
 
 use crate::error::Error;
-use crate::model::{Actor, Attempt, Event, INTAKE_TRUSTED, Project, Task, Workstream, ts};
+use crate::model::{
+    Actor, Attempt, Event, INTAKE_TRUSTED, Project, Task, TaskState, Workstream, ts,
+};
 use crate::service::accounting::TaskUsage;
 use crate::service::{CatchUpEvent, CatchUpQuery, DocScope, Service, TaskFilter};
 
@@ -61,13 +63,34 @@ const ACTIVITY_PAGES: usize = 20;
 const ACTIVITY_PAGE_SIZE: i64 = 1000;
 
 /// The board's columns, in order.
-const BOARD_STATES: [(&str, &str); 5] = [
-    ("backlog", "Backlog"),
-    ("ready", "Ready"),
-    ("in_progress", "In progress"),
-    ("review", "Review"),
-    ("blocked", "Blocked"),
+const BOARD_STATES: [(TaskState, &str); 5] = [
+    (TaskState::Backlog, "Backlog"),
+    (TaskState::Ready, "Ready"),
+    (TaskState::InProgress, "In progress"),
+    (TaskState::Review, "Review"),
+    (TaskState::Blocked, "Blocked"),
 ];
+
+/// Cards one column of the board shows. A column with more open tasks than
+/// this ends with a `+N more` link to that column on its own: a column
+/// stuffed with a hundred cards says nothing about any one of them, and a
+/// board that lists every open task of every state is unreadable on a project
+/// with 500 of them.
+const BOARD_COLUMN_LIMIT: i64 = 20;
+
+/// Tasks the board lists when `?state=` narrows it to one column, the same
+/// ceiling as `search_tasks`' limit clamp. A state with more open tasks than
+/// this says so on the page: the way out is a filter the board already has
+/// (`?ws=`), not a longer page.
+const BOARD_STATE_LIMIT: i64 = 500;
+
+/// The column title a state's cards are filed under.
+fn board_title(state: TaskState) -> &'static str {
+    BOARD_STATES
+        .iter()
+        .find(|(s, _)| *s == state)
+        .map_or_else(|| state.as_str(), |(_, title)| title)
+}
 
 /// The fixed workstream palette: ten colours, the CSS classes `.ws0` to
 /// `.ws9` and the variables `--ws0` to `--ws9` in web/src/theme.css.
@@ -96,6 +119,10 @@ fn workstream_colors(workstreams: &[Workstream]) -> HashMap<String, usize> {
 #[derive(Deserialize, Default)]
 struct ProjectQuery {
     ws: Option<String>,
+    /// Narrows the board to one column, by state (`?state=ready`). A value
+    /// that names no column leaves the board empty with a note, the way an
+    /// unknown `ws` does.
+    state: Option<String>,
     /// The usage section's period in days (default 30); see
     /// [`usage::lenient_days`].
     #[serde(default, deserialize_with = "usage::lenient_days")]
@@ -701,82 +728,143 @@ async fn project(
     let ws_known = ws_sel
         .as_deref()
         .is_some_and(|s| s == "-" || workstreams.iter().any(|w| w.slug == s));
-    let open_tasks = match ws_sel.as_deref() {
-        None => brief.open_tasks,
-        Some(s) if ws_known => {
-            let workstream = Some(if s == "-" {
-                String::new()
-            } else {
-                s.to_string()
-            });
-            svc.search_tasks(
-                &v,
-                &TaskFilter {
-                    project: Some(p.key.clone()),
-                    open_only: true,
-                    workstream,
-                    limit: Some(100),
-                    ..TaskFilter::default()
-                },
-            )
-            .await?
-        }
-        Some(_) => Vec::new(),
-    };
-    let mut by_state: BTreeMap<String, Vec<app::BoardCard>> = BTreeMap::new();
-    let shown = open_tasks.len() as i64;
-    for t in open_tasks {
-        by_state
-            .entry(t.state.clone())
-            .or_default()
-            .push(app::BoardCard::new(t, &held, &ws_names, &colors));
-    }
-    let columns: Vec<app::BoardColumn> = BOARD_STATES
-        .iter()
-        .map(|(state, title)| app::BoardColumn {
-            title,
-            // A filtered board counts only its own cards; an unfiltered one
-            // uses the brief's per-state counts, so a truncated board can
-            // say how many tasks are missing.
-            count: if ws_sel.is_some() {
-                by_state.get(*state).map_or(0, Vec::len) as i64
-            } else {
-                brief.counts.get(*state).copied().unwrap_or(0)
-            },
-            cards: by_state.remove(*state).unwrap_or_default(),
-        })
-        .collect();
-    let missing = if let Some(s) = ws_sel.as_deref() {
-        // A known workstream warns past the search limit like the
-        // unfiltered board; the no-workstream group has no count to compare.
-        workstreams
-            .iter()
-            .find(|w| w.slug == s)
-            .map_or(0, |w| (w.open_tasks - shown).max(0))
-    } else {
-        let open: i64 = brief
-            .counts
-            .iter()
-            .filter(|(s, _)| s.as_str() != "done" && s.as_str() != "canceled")
-            .map(|(_, n)| n)
-            .sum();
-        (open - shown).max(0)
-    };
-    let ws_note = ws_sel
-        .as_deref()
-        .filter(|_| !ws_known)
-        .map(|s| format!("no workstream {s:?} in this project"));
-    // The period links keep a known ?ws= so changing the period does not
-    // drop the board's filter. A known slug is letters, digits and '-', so
-    // it needs no encoding.
+    // The same choice in the form `search_tasks` and the count query take:
+    // `None` for every workstream, `Some("")` for the tasks with none,
+    // `Some(slug)` for that one.
+    let ws_only: Option<String> = ws_sel.as_deref().map(|s| match s {
+        "-" => String::new(),
+        other => other.to_string(),
+    });
+    // The links the board builds keep a known filter, so changing the usage
+    // period or opening one column does not drop the other filter. Both
+    // values are letters, digits and '-', so neither needs encoding.
     let ws_param = match ws_sel.as_deref() {
         Some(s) if ws_known => format!("ws={s}&"),
         _ => String::new(),
     };
+    // ?state=<state> narrows the board to one column. A value that names no
+    // column leaves the board empty with a note, the way an unknown `?ws=`
+    // does; `done` and `canceled` name none, since the board has no column
+    // for them.
+    let state_sel: Option<&str> = q.state.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let state: Option<TaskState> = state_sel.and_then(|s| {
+        BOARD_STATES
+            .iter()
+            .find(|(st, _)| st.as_str() == s)
+            .map(|(st, _)| *st)
+    });
+    let state_unknown = state_sel.is_some() && state.is_none();
+    // A filter that names nothing leaves the board empty; no filter at all is
+    // not a filter, and shows everything.
+    let board_live = !state_unknown && (ws_sel.is_none() || ws_known);
+    // The cards come from `search_tasks` per column, not from the brief's
+    // flat list of open tasks: that list stops at 100, so a project with more
+    // open tasks than that lost whole columns. One call per state is indexed
+    // by `tasks (project_id, state)`, asks for the 20 rows the column shows,
+    // and reuses the service's workstream filter and its ordering, which
+    // inside one state is priority first and most recently updated second.
+    let mut by_state: BTreeMap<&'static str, Vec<app::BoardCard>> = BTreeMap::new();
+    if board_live {
+        for (st, _title) in BOARD_STATES {
+            if state.is_some_and(|only| only != st) {
+                continue;
+            }
+            let cards = svc
+                .search_tasks(
+                    &v,
+                    &TaskFilter {
+                        project: Some(p.key.clone()),
+                        states: vec![st],
+                        workstream: ws_only.clone(),
+                        limit: Some(if state.is_some() {
+                            BOARD_STATE_LIMIT
+                        } else {
+                            BOARD_COLUMN_LIMIT
+                        }),
+                        ..TaskFilter::default()
+                    },
+                )
+                .await?;
+            by_state.insert(
+                st.as_str(),
+                cards
+                    .into_iter()
+                    .map(|t| app::BoardCard::new(t, &held, &ws_names, &colors))
+                    .collect(),
+            );
+        }
+    }
+    // A column's count is every open task in that state, not the cards the
+    // board got room for. The brief already counts them per state for the
+    // whole project; a `?ws=` board counts the workstream's own.
+    let counts: BTreeMap<String, i64> = if !board_live {
+        BTreeMap::new()
+    } else {
+        match ws_only.as_deref() {
+            Some(w) => svc.open_task_counts(&v, &p.key, Some(w)).await?,
+            None => brief.counts.clone(),
+        }
+    };
+    // A column that left open tasks out ends with `+N more`, which is that
+    // column on its own, keeping the board's `?ws=`. A board already narrowed
+    // to one state has nothing left to link to; `state_note` covers it.
+    let columns: Vec<app::BoardColumn> = BOARD_STATES
+        .iter()
+        .filter(|(st, _)| state.is_none_or(|only| only == *st))
+        .map(|(st, title)| {
+            let key = (*st).as_str();
+            let cards = by_state.remove(key).unwrap_or_default();
+            let count = counts.get(key).copied().unwrap_or(0);
+            let hidden = (count - cards.len() as i64).max(0);
+            let more = (hidden > 0 && state.is_none()).then(|| app::MoreLink {
+                href: format!("/p/{}?{ws_param}state={key}", p.key),
+                n: hidden,
+            });
+            app::BoardColumn {
+                title,
+                count,
+                cards,
+                more,
+            }
+        })
+        .collect();
+    let ws_note = ws_sel
+        .as_deref()
+        .filter(|_| !ws_known)
+        .map(|s| format!("no workstream {s:?} in this project"));
+    // What `?state=` has to say, if anything: a value with no column, or a
+    // column with more open tasks than one page holds. The cap is where the
+    // 500-task ceiling reaches the page, since there is no link past it.
+    let state_note = match (state_sel, state) {
+        (Some(s), None) => Some(format!("no board column for state {s:?}")),
+        (Some(_), Some(st)) => {
+            let count = counts.get(st.as_str()).copied().unwrap_or(0);
+            (count > BOARD_STATE_LIMIT).then(|| {
+                format!(
+                    "{} has {count} open tasks, and a column lists its first {BOARD_STATE_LIMIT}: \
+                     {} are not shown (narrow the board with ?ws= as well)",
+                    board_title(st),
+                    count - BOARD_STATE_LIMIT,
+                )
+            })
+        }
+        (None, _) => None,
+    };
+    // The heading names the column, or repeats an unknown value as given,
+    // like `ws_filter` does for a slug that names nothing.
+    let state_filter = match (state_sel, state) {
+        (Some(_), Some(st)) => Some(board_title(st).to_string()),
+        (Some(s), None) => Some(s.to_string()),
+        (None, _) => None,
+    };
+    // The period links keep both filters, so changing the usage period
+    // leaves the board where it was. An unknown value is not kept: it named
+    // nothing, and the link would repeat a filter that does nothing.
+    let state_param = state.map_or(String::new(), |st| format!("state={}&", st.as_str()));
     let usage_data = usage::project_usage_data(&svc, &v, &p.key, &p.name, q.days).await?;
     let periods = usage::period_links(
         &format!("/p/{}", p.key),
-        &ws_param,
+        &format!("{ws_param}{state_param}"),
         usage_data.usage.period.days,
     );
     let ws_filter = ws_sel.map(|s| {
@@ -801,7 +889,8 @@ async fn project(
             repo: p.repo,
             has_summary: !p.summary.trim().is_empty(),
             columns,
-            missing,
+            state_filter,
+            state_note,
             workstreams: workstreams
                 .into_iter()
                 .map(|w| {

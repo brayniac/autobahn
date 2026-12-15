@@ -261,8 +261,14 @@ pub(super) struct ProjectData {
     pub ws_filter: Option<String>,
     /// Set when `?ws=` names no workstream in the project; the board is empty.
     pub ws_note: Option<String>,
-    /// Open tasks the board leaves out (the brief returns at most 100).
-    pub missing: i64,
+    /// The heading above a board narrowed to one column (`?state=`): the
+    /// column's title, or the value as given when it names no column. `None`
+    /// when the board shows all of them.
+    pub state_filter: Option<String>,
+    /// What `?state=` has to say: it named no column, or the one it named has
+    /// more open tasks than a column lists. `None` when there is nothing to
+    /// say, which is every board that shows all five columns.
+    pub state_note: Option<String>,
     pub columns: Vec<BoardColumn>,
     /// The workstream legend, in creation order.
     pub workstreams: Vec<WsRow>,
@@ -280,10 +286,23 @@ pub(super) struct ProjectData {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct BoardColumn {
     pub title: &'static str,
-    /// Tasks in this state, which may exceed `cards.len()` when the brief's
-    /// open-task list is truncated.
+    /// Open tasks in this state, within the board's `?ws=` filter. More than
+    /// `cards.len()` whenever the column shows only its first cards.
     pub count: i64,
     pub cards: Vec<BoardCard>,
+    /// The `+N more` link that opens this column on its own, `None` when the
+    /// column shows every task it has or the board is already narrowed to it.
+    pub more: Option<MoreLink>,
+}
+
+/// A column's `+N more` link: the board with `?state=` added and the `?ws=`
+/// it already had kept.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct MoreLink {
+    pub href: String,
+    /// Open tasks of this state the column leaves out.
+    pub n: i64,
 }
 
 /// A workstream's label: its name, its slug for the `?ws=` link and its
@@ -399,6 +418,7 @@ mod tests {
             PeriodLink::decl(&cfg),
             ProjectData::decl(&cfg),
             BoardColumn::decl(&cfg),
+            MoreLink::decl(&cfg),
             WsTag::decl(&cfg),
             BoardCard::decl(&cfg),
             WsRow::decl(&cfg),

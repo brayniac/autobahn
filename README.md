@@ -626,7 +626,7 @@ as Host). Limit access with the listen address or a firewall.
 | Page | Shows |
 |---|---|
 | `/` | Every project: a status badge naming the reason (needs you, with lead, moving, waiting, ready, quiet, or the project's own status), open tasks by state, proposed tasks, attention items, last activity as a relative time, notional spend over the period (`?days=N`, default 30); heatmaps of events, completed tasks and spend per day across the listed projects |
-| `/p/KEY` | The project's board, workstreams, usage over the period (`?days=N`: spend by kind and by model and worker, top tasks, and the three heatmaps), recent activity and docs |
+| `/p/KEY` | The project's board, workstreams, usage over the period (`?days=N`: spend by kind and by model and worker, top tasks, and the three heatmaps), recent activity and docs. Each column shows its 20 most urgent open tasks and ends in `+N more` when it has more, which opens that column on its own (`?state=state`) |
 | `/p/KEY/about` | The project summary, rendered as markdown; linked from `/p/KEY` when there is one |
 | `/inbox` | Proposed tasks waiting for `accept_task`, newest first |
 | `/t/KEY-N` | A task: body, acceptance, handoffs, attempts and reviews with each attempt's tokens and cost, usage, history |

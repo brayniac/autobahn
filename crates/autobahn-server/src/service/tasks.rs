@@ -1,5 +1,7 @@
 //! Tasks and task leases.
 
+use std::collections::BTreeMap;
+
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
@@ -973,5 +975,48 @@ impl Service {
         )
         .push_bind(f.limit.unwrap_or(50).clamp(1, 500));
         Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+
+    /// Open tasks per state in one project. `workstream` follows
+    /// [`TaskFilter`]'s rule: `None` for every workstream, `Some("")` for the
+    /// tasks with none, `Some(slug)` for that workstream.
+    ///
+    /// `/p/{KEY}` needs this because a column lists only its first cards: the
+    /// count beside a column's title, and its `+N more` link, are counted over
+    /// every open task of the state rather than over the cards. `project_brief`'s
+    /// `counts` is this query with the workstream filter left out, which is why
+    /// the project page calls this one only when `?ws=` narrows the board.
+    pub async fn open_task_counts(
+        &self,
+        actor: &Actor,
+        project: &str,
+        workstream: Option<&str>,
+    ) -> Result<BTreeMap<String, i64>> {
+        let p = self.resolve_project(actor, project).await?;
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT t.state, COUNT(*) FROM tasks t JOIN projects p ON p.id = t.project_id \
+             WHERE t.project_id = ",
+        );
+        qb.push_bind(p.id);
+        push_visible(&mut qb, actor, "p.customer_id");
+        qb.push(" AND t.state NOT IN ('done', 'canceled')");
+        match workstream.map(str::trim) {
+            None => {}
+            Some("") => {
+                qb.push(" AND t.workstream_id IS NULL");
+            }
+            Some(slug) => {
+                let slug = normalize_slug(slug)?;
+                qb.push(
+                    " AND EXISTS (SELECT 1 FROM workstreams w WHERE w.id = t.workstream_id \
+                     AND w.slug = ",
+                )
+                .push_bind(slug)
+                .push(")");
+            }
+        }
+        qb.push(" GROUP BY t.state");
+        let rows: Vec<(String, i64)> = qb.build_query_as().fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().collect())
     }
 }
