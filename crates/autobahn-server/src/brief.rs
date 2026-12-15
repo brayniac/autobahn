@@ -8,8 +8,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::model::{
-    DocSummary, Event, Group, Handoff, HandoffAck, Inbox, Project, ProjectBrief, Task,
-    TaskDetail,
+    DocSummary, Event, Group, Handoff, HandoffAck, Inbox, Project, ProjectBrief, Task, TaskDetail,
     WorkstreamTasks, ts,
 };
 
