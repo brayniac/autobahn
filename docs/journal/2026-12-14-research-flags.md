@@ -342,5 +342,15 @@ was only in the upgrade order, not in the lead step or task 6.
 
 ## Left to do
 
+Implementation task 8 (paging `search_tasks` and `maintain`'s all-tasks
+read) is done in AB-549: `Service::search_tasks_page` in
+`crates/autobahn-server/src/service/tasks.rs` and `Live::tasks` in
+`crates/autobahn-client/src/maintain/mod.rs`. The cursor is a task id, not a
+position in `search_tasks`' order, because state, priority and `updated_at`
+move tasks between pages; `docs/design.md` "Paging `search_tasks`" states
+what a paged read guarantees. `GET /api/tasks` got no cursor: it returns a
+bare array. Reopen if a REST caller needs more than 500 tasks. The other
+tasks are not implemented.
+
 - File the implementation tasks listed in the design, in its order; the
   research tool's task goes in its own project.
