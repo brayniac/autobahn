@@ -5,7 +5,7 @@ updated: 2026-12-15
 task: AB-582
 branch: task/ab-582
 prs: []
-commits: [d5e4549, 90343f6, 080a58a]
+commits: [d5e4549, 90343f6, 080a58a, 33903fa]
 ---
 
 # Knowledge search: OR matching, BM25 ranking and section indexing
@@ -25,7 +25,7 @@ upgrade, and keep `search_tasks` AND behaviour and visibility rules unchanged.
 
 ## What shipped
 
-Landed in `d5e4549`, `90343f6` and `080a58a`:
+Landed in `d5e4549`, `90343f6`, `080a58a` and `33903fa`:
 
 - Migration `0020_doc_sections_fts.sql`
   (`crates/autobahn-server/migrations/0020_doc_sections_fts.sql`): drops
@@ -85,9 +85,9 @@ Verified on 2026-12-15:
   warnings).
 - `cargo test --locked -p autobahn-types`: passed (24 lib unit tests, 4
   `tests/turns.rs`).
-- `cargo test --locked -p autobahn-server`: all test suites passed (including
-  56 lib unit tests, 54 `tests/service.rs` tests with 1 ignored benchmark, 6
-  `tests/mcp.rs` tests, and all remaining integration suites).
+- `cargo test --locked -p autobahn-server`: all test suites passed at
+  `0a50ac3` (including 64 lib unit tests and 55 `tests/service.rs` tests with 1
+  ignored benchmark).
 - Mutation checks verified red: removing the project filter or customer filter
   fails `search_knowledge_respects_project_customer_and_unscoped_filters`;
   lowering heading BM25 weight from `2.0` to `1.0` fails
@@ -169,8 +169,8 @@ gave medians of 0.056, 0.208, 0.100 and 0.092 s with one `MATCH` per row and
   with thousands of terms, and capping `section_heading` prevents an oversized ATX heading line
   from making a response arbitrarily large.
 - **Punctuation-only queries return an empty list**: after validating any
-  explicit customer or project scope, a query with no alphanumeric/`_` tokens
-  (such as a lone `-` or `*`) returns `Ok(vec![])` rather than an error, so
+  explicit customer or project scope, a query with no alphanumeric character
+  (such as a lone `-`, `*` or `_`) returns `Ok(vec![])` rather than an error, so
   arbitrary FTS5 punctuation never fails the call.
 - **Synchronous startup backfill in `Service::open_with`**: checking
   `NOT EXISTS (SELECT 1 FROM doc_sections_fts) AND EXISTS (SELECT 1 FROM docs)`
