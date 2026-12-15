@@ -14,9 +14,15 @@ import type {
   UsageData,
 } from "../src/lib/types/api";
 
-const spend = (cost: number, tokens: number): Spend => ({
-  records: 2,
-  with_usage: 1,
+const spend = (
+  cost: number | null,
+  tokens: number,
+  records = 2,
+  withCost = cost === null ? 0 : records,
+): Spend => ({
+  records,
+  with_usage: tokens > 0 || cost !== null ? records : 0,
+  with_cost: withCost,
   input_tokens: tokens,
   output_tokens: 0,
   cache_read_tokens: 0,
@@ -26,7 +32,7 @@ const spend = (cost: number, tokens: number): Spend => ({
   tokens,
 });
 
-const NONE = spend(0, 0);
+const NONE = spend(null, 0, 0, 0);
 
 const ROW: ScorecardRow = {
   kind: "bug",
@@ -87,9 +93,11 @@ const REPORT: Report = {
     {
       day: "2026-12-10",
       attempts_cost_usd: 1.25,
-      reviews_cost_usd: 0,
+      reviews_cost_usd: null,
       lead_cost_usd: 0.5,
       cost_usd: 1.75,
+      records: 4,
+      with_cost: 4,
       tokens: 1700,
     },
   ],
@@ -264,6 +272,52 @@ describe("Usage page", () => {
     expect(rows[1]).toContain("unknown");
     expect(rows[1]).toContain("few");
     expect(container.textContent).toContain("How it is counted.");
+    vi.unstubAllGlobals();
+  });
+
+  it("shows - for uncosted models and costed counts for partially costed rows", () => {
+    vi.stubGlobal("matchMedia", () => ({
+      matches: false,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+    HTMLCanvasElement.prototype.getContext = (() =>
+      null) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+    const partialData: UsageData = {
+      ...DATA,
+      by_model: [
+        {
+          kind: "attempt",
+          worker: "agy",
+          model: "gemini-uncosted",
+          ...spend(null, 13500, 1, 0),
+        },
+        {
+          kind: "attempt",
+          worker: "mixed",
+          model: "mixed-model",
+          ...spend(4.0, 5000, 2, 1),
+        },
+        {
+          kind: "attempt",
+          worker: "claude",
+          model: "claude-all",
+          ...spend(6.0, 3000, 2, 2),
+        },
+      ],
+    };
+    const { container } = render(Usage, { data: partialData });
+    const textOf = (needle: string) =>
+      [...container.querySelectorAll("tbody tr")]
+        .find((tr) => tr.textContent?.includes(needle))!
+        .textContent!.replace(/\s+/g, " ")
+        .trim();
+    const uncosted = textOf("gemini-uncosted");
+    expect(uncosted).toContain("13500");
+    expect(uncosted).toMatch(/\b-\s*$/);
+    expect(uncosted).not.toContain("0.00");
+    expect(textOf("mixed-model")).toContain("4.00 (1/2)");
+    expect(textOf("claude-all")).toMatch(/6\.00$/);
     vi.unstubAllGlobals();
   });
 });

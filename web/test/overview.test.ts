@@ -18,7 +18,9 @@ const row = (over: Partial<OverviewRow>): OverviewRow => ({
   attention: 0,
   last_activity: "never",
   last_activity_at: null,
-  spend_usd: 0,
+  spend_usd: null,
+  spend_records: 0,
+  spend_with_cost: 0,
   ...over,
 });
 
@@ -44,6 +46,8 @@ const DATA: OverviewData = {
       last_activity: "2 min ago",
       last_activity_at: "2026-12-10 11:58",
       spend_usd: 0.125,
+      spend_records: 1,
+      spend_with_cost: 1,
     }),
     row({
       key: "DONE",
@@ -54,6 +58,8 @@ const DATA: OverviewData = {
         reason: "the project is done",
       },
       spend_usd: 1234.5,
+      spend_records: 2,
+      spend_with_cost: 2,
     }),
   ],
   heatmaps: {
@@ -135,7 +141,34 @@ describe("Overview", () => {
       .querySelectorAll("tbody tr")[1]
       .querySelectorAll("td");
     expect(never[10].hasAttribute("title")).toBe(false);
-    expect(never[11].textContent).toBe("1234.50");
+    expect(never[11].textContent?.trim()).toBe("1234.50");
+  });
+
+  it("shows - for uncosted projects and costed counts for partially costed projects", () => {
+    const { container } = render(Overview, {
+      data: {
+        ...DATA,
+        projects: [
+          row({
+            key: "AGY",
+            spend_usd: null,
+            spend_records: 2,
+            spend_with_cost: 0,
+          }),
+          row({
+            key: "MIX",
+            spend_usd: 4.0,
+            spend_records: 2,
+            spend_with_cost: 1,
+          }),
+        ],
+      },
+    });
+    const rows = [...container.querySelectorAll("tbody tr")];
+    expect(rows[0].querySelector(".spend")!.textContent?.trim()).toBe("-");
+    expect(rows[1].querySelector(".spend")!.textContent?.trim()).toBe(
+      "4.00 (1/2)",
+    );
   });
 
   it("renders names as text and wraps the table in a scroll box", () => {

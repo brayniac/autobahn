@@ -56,17 +56,17 @@ export function projectsConfig(r: Report, c: Palette): ChartConfiguration {
       datasets: [
         {
           label: "Worker attempts",
-          data: r.projects.map((p) => p.attempts.cost_usd),
+          data: r.projects.map((p) => p.attempts.cost_usd ?? 0),
           backgroundColor: c.attempts,
         },
         {
           label: "Reviews",
-          data: r.projects.map((p) => p.reviews.cost_usd),
+          data: r.projects.map((p) => p.reviews.cost_usd ?? 0),
           backgroundColor: c.reviews,
         },
         {
           label: "Lead sessions",
-          data: r.projects.map((p) => p.lead.cost_usd),
+          data: r.projects.map((p) => p.lead.cost_usd ?? 0),
           backgroundColor: c.lead,
         },
       ],

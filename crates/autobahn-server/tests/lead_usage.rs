@@ -135,7 +135,8 @@ async fn recorded_lead_usage_is_unattributed_in_project_usage() {
     assert_eq!(p.lead.totals.input_tokens, 100);
     assert_eq!(p.lead.unattributed.input_tokens, 100);
     assert_eq!(p.lead.attributed.records, 0);
-    assert!((p.lead.totals.cost_usd - 100.0).abs() < 1e-9);
+    assert!((p.lead.totals.cost_usd.unwrap() - 100.0).abs() < 1e-9);
+    assert_eq!(p.lead.totals.with_cost, 1);
     // Another project's report does not include it.
     let other = w.svc.project_usage(&w.alice, "API").await.unwrap();
     assert_eq!(other.lead.totals.records, 0);

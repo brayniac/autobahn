@@ -260,8 +260,12 @@ pub(super) struct OverviewRow {
     /// The last event's time, formatted by `ts::fmt` (UTC); `None` when the
     /// project has no events.
     pub last_activity_at: Option<String>,
-    /// Notional cost over the period.
-    pub spend_usd: f64,
+    /// Notional cost over the period; `None` when no record in the period had
+    /// a recorded cost.
+    pub spend_usd: Option<f64>,
+    /// Usage records in the period and how many of them had a recorded cost.
+    pub spend_records: usize,
+    pub spend_with_cost: usize,
 }
 
 /// `/p/KEY`: one project's board, workstream legend, usage section, recent
