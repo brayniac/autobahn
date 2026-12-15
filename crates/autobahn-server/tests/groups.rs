@@ -2067,21 +2067,33 @@ async fn a_selection_of_none_keeps_newer_work_current() {
 #[tokio::test]
 async fn a_selection_beside_another_open_group_is_refused() {
     let w = world().await;
-    let (t, ids) = finished_group(&w, &[Verdict::Accept]).await;
-    create(&w, &t, &gid(2), &["pi"]).await;
-    for chosen in [Some(ids[0].as_str()), None] {
-        conflict(
-            w.svc
-                .select_attempt(&w.lead, &selection(chosen, None))
-                .await,
-            &gid(2),
-        );
-    }
-    w.svc.abandon_group(&w.lead, &gid(2), "x").await.unwrap();
-    w.svc
-        .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
+    let (t, _) = finished_group(&w, &[Verdict::Accept]).await;
+    // A newer group is abandoned before any job ran (only a canceled slot and
+    // no attempt), so the older group may reopen. A late attempt upload for
+    // the canceled job then makes the newer group selectable while the older
+    // group is open.
+    create(&w, &t, &gid(2), &["pi", "pi"]).await;
+    claim(&w, &w.pi, &t, &gid(2), 0, &job(1)).await.unwrap();
+    release(&w, &w.pi, &t, &job(1), Some(JobOutcome::Canceled), false)
         .await
         .unwrap();
+    w.svc.abandon_group(&w.lead, &gid(2), "x").await.unwrap();
+    w.svc
+        .add_group_jobs(&w.lead, &gid(1), "r1", &["pi".into()], None)
+        .await
+        .unwrap();
+    w.svc
+        .record_attempt(&w.pi, &attempt(&t, Some(&job(1)), AttemptOutcome::Failed))
+        .await
+        .unwrap();
+    let mut pick = selection(None, None);
+    pick.group = gid(2);
+    conflict(
+        w.svc.select_attempt(&w.lead, &pick).await,
+        &format!("has attempt group {} (open)", gid(1)),
+    );
+    w.svc.abandon_group(&w.lead, &gid(1), "x").await.unwrap();
+    w.svc.select_attempt(&w.lead, &pick).await.unwrap();
 }
 
 /// One slot run as job 0 that leaves two group handoffs, then an attempt that
@@ -2162,4 +2174,348 @@ async fn the_selection_carries_the_handoff_the_attempt_names() {
             "{session:?}: {body}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_group_older_than_the_tasks_newest_takes_no_selection() {
+    let w = world().await;
+    let (t, ids) = finished_group(&w, &[Verdict::Accept]).await;
+    w.svc
+        .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
+        .await
+        .unwrap();
+    // A second group, on the chosen attempt's commit, finishes unselected.
+    w.clock.advance(MINUTE);
+    let mut g2 = new_group(&t, &gid(2), &["pi"]);
+    g2.base_commit = commit(0);
+    w.svc.create_group(&w.lead, &g2).await.unwrap();
+    let none = selection(None, Some(&[&[&ids[0]]]));
+    // Refused while the newer group is open, and after it ends.
+    let err = w.svc.select_attempt(&w.lead, &none).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .ends_with(&format!("select on {} once it ends", gid(2))),
+        "{err}"
+    );
+    claim(&w, &w.pi, &t, &gid(2), 0, &job(1)).await.unwrap();
+    release(&w, &w.pi, &t, &job(1), None, true).await.unwrap();
+    assert_eq!(group_of(&w, &t).await.state, GroupState::Finished);
+    let before = w.svc.get_task(&w.alice, &t).await.unwrap();
+    let err = w.svc.select_attempt(&w.lead, &none).await.unwrap_err();
+    assert!(
+        err.to_string().ends_with(&format!("select on {}", gid(2))),
+        "{err}"
+    );
+    let after = w.svc.get_task(&w.alice, &t).await.unwrap();
+    assert_eq!(after.task.state, before.task.state);
+    assert_eq!(
+        after.latest_handoff.unwrap().id,
+        before.latest_handoff.unwrap().id
+    );
+    assert_eq!(events(&w, &t, "attempt_selected").await, 1);
+    // A third group abandoned before any job ran is ignored: G1 still points
+    // at G2, and G2 itself takes a selection.
+    create(&w, &t, &gid(3), &["pi"]).await;
+    w.svc.abandon_group(&w.lead, &gid(3), "x").await.unwrap();
+    let err = w.svc.select_attempt(&w.lead, &none).await.unwrap_err();
+    assert!(
+        err.to_string().ends_with(&format!("select on {}", gid(2))),
+        "{err}"
+    );
+    let mut pick_g2 = selection(None, None);
+    pick_g2.group = gid(2);
+    w.svc.select_attempt(&w.lead, &pick_g2).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_older_group_is_selectable_when_a_newer_group_never_ran() {
+    // 1. Newer group abandoned with no slot claimed (0 slots, 0 attempts), then
+    //    another abandoned with only a canceled slot and no attempt: selecting
+    //    on the older group succeeds both times. Once an attempt arrives for
+    //    the canceled slot, the older group is refused.
+    let w = world().await;
+    let (t, ids) = finished_group(&w, &[Verdict::Accept]).await;
+    create(&w, &t, &gid(2), &["pi"]).await;
+    w.svc
+        .abandon_group(&w.lead, &gid(2), "mistake")
+        .await
+        .unwrap();
+    w.svc
+        .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
+        .await
+        .unwrap();
+
+    create(&w, &t, &gid(3), &["pi", "pi"]).await;
+    claim(&w, &w.pi, &t, &gid(3), 0, &job(1)).await.unwrap();
+    release(&w, &w.pi, &t, &job(1), Some(JobOutcome::Canceled), false)
+        .await
+        .unwrap();
+    w.svc
+        .abandon_group(&w.lead, &gid(3), "canceled")
+        .await
+        .unwrap();
+    w.svc
+        .select_attempt(&w.lead, &selection(None, Some(&[&[&ids[0]]])))
+        .await
+        .unwrap();
+
+    // An attempt upload arrives for the canceled slot; every slot is still
+    // canceled, so only the attempt makes gid(3) block gid(1).
+    w.svc
+        .record_attempt(&w.pi, &attempt(&t, Some(&job(1)), AttemptOutcome::Failed))
+        .await
+        .unwrap();
+    let err = w
+        .svc
+        .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains(&format!("{} (abandoned)", gid(3)))
+            && err.to_string().ends_with(&format!("select on {}", gid(3))),
+        "{err}"
+    );
+
+    // 2. Abandoned with a claimed slot and no attempt (swept lease): refused.
+    let w = world().await;
+    let (t, ids) = finished_group(&w, &[Verdict::Accept]).await;
+    create(&w, &t, &gid(2), &["pi"]).await;
+    claim(&w, &w.pi, &t, &gid(2), 0, &job(1)).await.unwrap();
+    w.svc.abandon_group(&w.lead, &gid(2), "stop").await.unwrap();
+    assert_eq!(group_of(&w, &t).await.state, GroupState::Abandoning);
+    sweep_after_expiry(&w).await;
+    assert_eq!(
+        states(&w, &t).await,
+        (GroupState::Abandoned, vec![SlotState::Claimed])
+    );
+    conflict(
+        w.svc
+            .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
+            .await,
+        &format!("{} (abandoned)", gid(2)),
+    );
+
+    // 3. Abandoned with an ended slot and no attempt: refused.
+    let w = world().await;
+    let (t, ids) = finished_group(&w, &[Verdict::Accept]).await;
+    create(&w, &t, &gid(2), &["pi"]).await;
+    claim(&w, &w.pi, &t, &gid(2), 0, &job(1)).await.unwrap();
+    w.svc.abandon_group(&w.lead, &gid(2), "stop").await.unwrap();
+    release(&w, &w.pi, &t, &job(1), None, true).await.unwrap();
+    assert_eq!(
+        states(&w, &t).await,
+        (GroupState::Abandoned, vec![SlotState::Ended])
+    );
+    conflict(
+        w.svc
+            .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
+            .await,
+        &format!("{} (abandoned)", gid(2)),
+    );
+
+    // 4. Abandoned with a replaced slot and no attempt: refused.
+    let w = world().await;
+    let (t, ids) = finished_group(&w, &[Verdict::Accept]).await;
+    create(&w, &t, &gid(2), &["pi"]).await;
+    claim(&w, &w.pi, &t, &gid(2), 0, &job(1)).await.unwrap();
+    release(&w, &w.pi, &t, &job(1), Some(JobOutcome::Canceled), false)
+        .await
+        .unwrap();
+    w.svc
+        .add_group_jobs(&w.lead, &gid(2), "r1", &["pi".into()], Some(&job(1)))
+        .await
+        .unwrap();
+    w.svc.abandon_group(&w.lead, &gid(2), "stop").await.unwrap();
+    assert_eq!(
+        states(&w, &t).await,
+        (GroupState::Abandoned, vec![SlotState::Replaced])
+    );
+    conflict(
+        w.svc
+            .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
+            .await,
+        &format!("{} (abandoned)", gid(2)),
+    );
+}
+
+#[tokio::test]
+async fn add_group_jobs_refuses_to_reopen_an_older_finished_group() {
+    let w = world().await;
+    let (t, _) = finished_group(&w, &[Verdict::Accept]).await;
+    // A newer group abandoned before any job ran does not block reopening.
+    create(&w, &t, &gid(2), &["pi"]).await;
+    w.svc
+        .abandon_group(&w.lead, &gid(2), "mistake")
+        .await
+        .unwrap();
+    w.svc
+        .add_group_jobs(&w.lead, &gid(1), "r1", &["pi".into()], None)
+        .await
+        .unwrap();
+    claim(&w, &w.pi, &t, &gid(1), 1, &job(1)).await.unwrap();
+    release(&w, &w.pi, &t, &job(1), None, true).await.unwrap();
+    assert_eq!(
+        w.svc
+            .get_group(&w.alice, &gid(1))
+            .await
+            .unwrap()
+            .group
+            .state,
+        GroupState::Finished
+    );
+
+    // A newer finished group blocks reopening the older finished group.
+    create(&w, &t, &gid(3), &["pi"]).await;
+    claim(&w, &w.pi, &t, &gid(3), 0, &job(2)).await.unwrap();
+    release(&w, &w.pi, &t, &job(2), None, true).await.unwrap();
+    assert_eq!(group_of(&w, &t).await.state, GroupState::Finished);
+    conflict(
+        w.svc
+            .add_group_jobs(&w.lead, &gid(1), "r2", &["pi".into()], None)
+            .await,
+        &format!("{} (finished)", gid(3)),
+    );
+
+    // A newer abandoned group with an ended slot and no attempt also blocks.
+    let w = world().await;
+    let (t, _) = finished_group(&w, &[Verdict::Accept]).await;
+    create(&w, &t, &gid(2), &["pi"]).await;
+    claim(&w, &w.pi, &t, &gid(2), 0, &job(1)).await.unwrap();
+    w.svc.abandon_group(&w.lead, &gid(2), "stop").await.unwrap();
+    release(&w, &w.pi, &t, &job(1), None, true).await.unwrap();
+    conflict(
+        w.svc
+            .add_group_jobs(&w.lead, &gid(1), "r1", &["pi".into()], None)
+            .await,
+        &format!("{} (abandoned)", gid(2)),
+    );
+}
+
+#[tokio::test]
+async fn a_newer_group_on_another_task_does_not_block_selection() {
+    let w = world().await;
+    let (t1, ids) = finished_group(&w, &[Verdict::Accept]).await;
+    let t2 = task(&w).await;
+    w.clock.advance(MINUTE);
+    create(&w, &t2, &gid(2), &["pi"]).await;
+    // T2 has a newer group, which must not block T1's selection or reopen.
+    w.svc
+        .add_group_jobs(&w.lead, &gid(1), "r1", &["pi".into()], None)
+        .await
+        .unwrap();
+    claim(&w, &w.pi, &t1, &gid(1), 1, &job(1)).await.unwrap();
+    release(&w, &w.pi, &t1, &job(1), None, true).await.unwrap();
+    w.svc
+        .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn newer_group_and_task_group_follow_insertion_order() {
+    // 1. Two groups created in the same millisecond with ids in reverse order.
+    let w = world().await;
+    let t = task(&w).await;
+    assert!(gid(2) > gid(1));
+    create(&w, &t, &gid(2), &["pi"]).await;
+    claim(&w, &w.pi, &t, &gid(2), 0, &job(1)).await.unwrap();
+    release(&w, &w.pi, &t, &job(1), None, true).await.unwrap();
+    create(&w, &t, &gid(1), &["pi"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(2)).await.unwrap();
+    release(&w, &w.pi, &t, &job(2), None, true).await.unwrap();
+    // get_task and select_attempt agree that gid(1) is the newest group.
+    assert_eq!(group_of(&w, &t).await.id, gid(1));
+    let mut pick_old = selection(None, None);
+    pick_old.group = gid(2);
+    let err = w.svc.select_attempt(&w.lead, &pick_old).await.unwrap_err();
+    assert!(
+        err.to_string().ends_with(&format!("select on {}", gid(1))),
+        "{err}"
+    );
+    w.svc
+        .select_attempt(&w.lead, &selection(None, None))
+        .await
+        .unwrap();
+
+    // 2. Three groups with ids in reverse order and a clock step back:
+    //    gid(9) at START, gid(8) at START + 1m, gid(7) at START - 1m.
+    //    rowid puts gid(7) newest, while both created_at and id put gid(8)
+    //    ahead of gid(7).
+    let w = world().await;
+    let t = task(&w).await;
+    assert!(gid(9) > gid(8) && gid(8) > gid(7));
+    create(&w, &t, &gid(9), &["pi"]).await;
+    claim(&w, &w.pi, &t, &gid(9), 0, &job(1)).await.unwrap();
+    release(&w, &w.pi, &t, &job(1), None, true).await.unwrap();
+
+    w.clock.set(START + MINUTE);
+    create(&w, &t, &gid(8), &["pi"]).await;
+    claim(&w, &w.pi, &t, &gid(8), 0, &job(2)).await.unwrap();
+    release(&w, &w.pi, &t, &job(2), None, true).await.unwrap();
+
+    w.clock.set(START - MINUTE);
+    create(&w, &t, &gid(7), &["pi"]).await;
+    claim(&w, &w.pi, &t, &gid(7), 0, &job(3)).await.unwrap();
+    release(&w, &w.pi, &t, &job(3), None, true).await.unwrap();
+
+    assert_eq!(group_of(&w, &t).await.id, gid(7));
+    let mut pick = selection(None, None);
+    pick.group = gid(9);
+    let err = w.svc.select_attempt(&w.lead, &pick).await.unwrap_err();
+    assert!(
+        err.to_string().ends_with(&format!("select on {}", gid(7))),
+        "{err}"
+    );
+    pick.group = gid(8);
+    let err = w.svc.select_attempt(&w.lead, &pick).await.unwrap_err();
+    assert!(
+        err.to_string().ends_with(&format!("select on {}", gid(7))),
+        "{err}"
+    );
+    pick.group = gid(7);
+    w.svc.select_attempt(&w.lead, &pick).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_newer_group_handoff_does_not_keep_the_selection_handoff_from_being_replaced() {
+    let w = world().await;
+    let (t, ids) = finished_group(&w, &[Verdict::Accept]).await;
+    w.svc
+        .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
+        .await
+        .unwrap();
+    // A handoff naming the group's job arrives after the selection. It is a
+    // group handoff, so the selection's handoff is still the current one.
+    w.clock.advance(MINUTE);
+    w.svc
+        .claim_task_with_handoff(&w.alice, &t, None, None)
+        .await
+        .unwrap();
+    let late = w
+        .svc
+        .release_task(
+            &w.alice,
+            &t,
+            Some(TaskState::Review),
+            None,
+            Some(&handoff(&job(0), "## Done\nlate")),
+            false,
+        )
+        .await;
+    late.unwrap();
+    let ack = w
+        .svc
+        .select_attempt(&w.lead, &selection(None, None))
+        .await
+        .unwrap();
+    assert!(ack.handoff_id.is_some());
+    let h = w
+        .svc
+        .get_task(&w.alice, &t)
+        .await
+        .unwrap()
+        .latest_handoff
+        .unwrap();
+    assert_eq!(Some(&h.id), ack.handoff_id.as_ref());
+    assert_eq!(h.code.unwrap().commit, BASE);
 }

@@ -1,0 +1,42 @@
+[Unit]
+Description=researcher match post: create autobahn tasks for flags that\
+have none (post.sh)
+Documentation=https://github.com/brayniac/autobahn/tree/main/crates/researcher
+After=network-online.target
+Wants=network-online.target
+# Start only with the instance disk mounted, when it is a mount unit.
+RequiresMountsFor=/var/lib/researcher
+
+[Service]
+Type=oneshot
+User=researcher
+Group=researcher
+# The instance directory: config.toml, the token, the database and the
+# git checkout that holds the configured profiles directory. The daily
+# run pulls the profiles.
+Environment=INSTANCE=/var/lib/researcher
+Environment=HOME=/var/lib/researcher
+# Host settings, shared with researcher-daily.service.
+EnvironmentFile=-/etc/researcher/daily.env
+ExecStart=/usr/share/researcher/scripts/post.sh post
+# match post --if-free exits 3 when another run holds its lock: this run
+# is skipped, not failed.
+SuccessExitStatus=3
+TimeoutStartSec=10min
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+# Only the instance directory: this unit writes no digest, so it starts and
+# runs while a digest share is unavailable.
+ReadWritePaths=/var/lib/researcher
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native

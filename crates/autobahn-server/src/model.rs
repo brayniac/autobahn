@@ -187,7 +187,7 @@ pub struct Doc {
     pub body: String,
 }
 
-#[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct DocHit {
     pub customer: String,
     pub project: Option<String>,
@@ -195,6 +195,18 @@ pub struct DocHit {
     pub title: String,
     /// Matching excerpt with hits wrapped in [ ].
     pub snippet: String,
+    /// Heading of the best-matching section (capped at 200 characters), or
+    /// null if the match is before the first heading.
+    pub section_heading: Option<String>,
+    /// Text of the best-matching section (or section piece, if a section over
+    /// 4,000 characters was split at paragraph boundaries), capped at 1,500
+    /// characters. The match can lie past the cut, in which case only
+    /// `snippet` shows it.
+    pub section_text: String,
+    /// True when `section_text` was cut at the 1,500-character cap. A piece of
+    /// a split section is not marked as cut unless that piece itself exceeds
+    /// the cap.
+    pub section_truncated: bool,
 }
 
 /// The result of `Service::rename_project`.
@@ -208,6 +220,96 @@ pub struct ProjectRename {
     pub leased: Vec<String>,
     /// Whether `--force` was given.
     pub forced: bool,
+}
+
+/// A project's effective training setting and where it comes from.
+#[derive(Debug, Clone, Serialize)]
+pub struct EffectiveTraining {
+    pub project: String,
+    pub training: bool,
+    /// `project` (its own setting) or `customer`.
+    pub source: String,
+}
+
+impl std::fmt::Display for EffectiveTraining {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is opted {} (set on the {})",
+            self.project,
+            if self.training { "in" } else { "out" },
+            self.source
+        )
+    }
+}
+
+/// Consecutive task refs that became consecutive refs in a merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefRun {
+    pub from: String,
+    pub to: String,
+    pub count: i64,
+    /// The run's last refs, under the old and the new key.
+    #[serde(skip)]
+    pub from_last: String,
+    #[serde(skip)]
+    pub to_last: String,
+}
+
+impl std::fmt::Display for RefRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.count == 1 {
+            return write!(f, "{} is {}", self.from, self.to);
+        }
+        write!(
+            f,
+            "{}..{} are {}..{}",
+            self.from, self.from_last, self.to, self.to_last
+        )
+    }
+}
+
+/// A workstream slug changed by a merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SlugChange {
+    pub from: String,
+    pub to: String,
+}
+
+/// The result of `Service::merge_project`. Counts are rows changed, or rows
+/// that would change when `dry_run` is set.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectMerge {
+    pub from: String,
+    pub to: String,
+    /// The key the emptied source project has now.
+    pub source_key: String,
+    /// Every key that resolves to the destination because of this merge,
+    /// sorted.
+    pub keys: Vec<String>,
+    /// Old refs and the new ones, in order.
+    pub refs: Vec<RefRun>,
+    pub tasks: u64,
+    /// Former refs stored: tasks times the keys the source had.
+    pub ref_aliases: u64,
+    pub docs: u64,
+    pub doc_prefix: String,
+    pub workstreams: u64,
+    pub renamed_workstreams: Vec<SlugChange>,
+    /// The workstream given to moved tasks that had none.
+    pub workstream: Option<String>,
+    /// How many tasks got it.
+    pub workstream_set: u64,
+    pub events: u64,
+    pub lead_usage: u64,
+    /// Tasks marked so that training never stores or exports their content.
+    pub withheld_tasks: u64,
+    /// The source's and the destination's settings before the merge.
+    pub training: [EffectiveTraining; 2],
+    pub forced_training: bool,
+    /// The source's and the destination's repository URLs.
+    pub repos: [Option<String>; 2],
+    pub dry_run: bool,
 }
 
 /// A project's inbox: its open proposed tasks, which wait for accept_task

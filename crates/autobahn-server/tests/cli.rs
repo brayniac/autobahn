@@ -124,6 +124,49 @@ async fn project_rename_through_the_binary() {
 }
 
 #[tokio::test]
+async fn project_merge_through_the_binary() {
+    use autobahn_server::service::{NewTask, Service};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("autobahn.db");
+    let url = format!("sqlite://{}", db.display());
+    {
+        let svc = Service::open(&url).await.unwrap();
+        let admin = svc.create_user("root", "Root", true).await.unwrap();
+        svc.create_customer(None, "acme", "Acme").await.unwrap();
+        for (key, repo) in [("OLD", Some("https://example.com/old.git")), ("AB", None)] {
+            svc.create_project(&admin, "acme", key, key, "", repo)
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let new = NewTask {
+                    project: key.into(),
+                    title: "t".into(),
+                    ..Default::default()
+                };
+                svc.create_task(&admin, new).await.unwrap();
+            }
+        }
+        svc.pool().close().await;
+    }
+    let dry = stdout(&run(&db, &["project-merge", "old", "ab", "--dry-run"]));
+    assert!(dry.starts_with("dry run, nothing written"), "{dry}");
+    for line in [
+        "refs: OLD-1..OLD-2 are AB-3..AB-4",
+        "  tasks: 2",
+        "  task_ref_aliases: 2",
+        "note: OLD's repository is https://example.com/old.git and AB's is not set",
+    ] {
+        assert!(dry.contains(line), "{line}: {dry}");
+    }
+    let out = stdout(&run(&db, &["project-merge", "old", "ab"]));
+    assert!(out.starts_with("merged project OLD into AB"), "{out}");
+    let again = run(&db, &["project-merge", "old", "ab"]);
+    assert!(!again.status.success());
+    let err = String::from_utf8_lossy(&again.stderr);
+    assert!(err.contains("already merged into AB"), "{err}");
+}
+
+#[tokio::test]
 async fn token_create_held_and_actor_intake_through_the_binary() {
     use autobahn_server::service::Service;
     let dir = tempfile::tempdir().unwrap();
