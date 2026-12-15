@@ -69,6 +69,10 @@ and a `v<digit>` tag builds the server's Debian package.
   workstream, else `other`. Attempts with no review are left out of the rates
   and times and counted.
   `/usage.json` has the same figures under `scorecard`.
+- autobahn-server: the `search_tasks` MCP tool takes a `cursor` to read more
+  matches than `limit` (AB-549). Pass `""`, then each result's `next_cursor`
+  until it is `""`. Pages are in creation order. A call without `cursor`
+  returns what it did before.
 
 ### Changed
 
@@ -115,6 +119,10 @@ and a `v<digit>` tag builds the server's Debian package.
   first 100 open tasks, ordered by state, so backlog was cut first (AB-521).
   Each column now shows up to 20 cards and a "+N more" link to
   `?state=<state>`, which lists up to 500 of that state's tasks.
+- `autobahn-client maintain` read at most 500 of a project's tasks, in
+  0.1.26 and earlier, so a GitHub item linked only from a task past those
+  (the oldest done ones first) was reported as untracked (AB-549). It now
+  reads every task. This needs the new server as well as the new client.
 
 ## 0.1.26 - 2026-12-13
 
