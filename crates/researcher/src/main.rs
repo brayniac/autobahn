@@ -462,6 +462,21 @@ enum MatchCommand {
         #[arg(long)]
         if_free: bool,
     },
+    /// Write the answered pairs in the `feedback` table as a labels file for
+    /// `match eval`: one `<paper id> <profile> <yes|no>` line per
+    /// (paper, profile) pair, the pair's latest answer that is not `none`.
+    ///
+    /// Prints the labels to stdout; redirect them to a file for
+    /// `match eval --labels`. Reads only the `feedback` table, whatever the
+    /// source of an answer: a task answer, a web form answer, or an
+    /// accepted/declined proposed flag. A pair whose every answer is `none`
+    /// gets no line.
+    Labels {
+        /// Read the labels from the `feedback` table. The only source so
+        /// far.
+        #[arg(long)]
+        from_feedback: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1052,6 +1067,21 @@ fn main() -> Result<()> {
                     r.last_error.unwrap_or_default()
                 );
             }
+        }
+        Command::Match(MatchCommand::Labels { from_feedback }) => {
+            if !from_feedback {
+                bail!("match labels reads only the feedback table for now; pass --from-feedback");
+            }
+            let labels = post::feedback_labels(&db)?;
+            for l in &labels {
+                println!(
+                    "{} {} {}",
+                    l.paper_id,
+                    l.profile,
+                    if l.relevant { "yes" } else { "no" }
+                );
+            }
+            eprintln!("{} labels", labels.len());
         }
         Command::Mirror(MirrorCommand::Index {
             categories,

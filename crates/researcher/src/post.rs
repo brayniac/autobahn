@@ -1134,6 +1134,38 @@ pub fn posted_task(db: &Db, paper_id: &str, profile: &str) -> Result<Option<Opti
         .optional()?)
 }
 
+/// The answered pairs as hand labels for `match eval`: for each
+/// (paper, profile) pair in the `feedback` table, its latest answer that is
+/// not `none`, as a [`crate::judge::Label`]. A pair whose every answer is
+/// `none` gets no label. Ordered by paper, then profile. This reads only the
+/// `feedback` table, whatever the source of an answer: a task answer, a web
+/// form answer, or an accepted/declined proposed flag.
+pub fn feedback_labels(db: &Db) -> Result<Vec<crate::judge::Label>> {
+    let mut stmt = db.conn.prepare(
+        "SELECT paper_id, profile, answer FROM (
+             SELECT paper_id, profile, answer,
+                    row_number() OVER (
+                        PARTITION BY paper_id, profile
+                        ORDER BY answered_at DESC
+                    ) AS rn
+             FROM feedback
+             WHERE answer != 'none'
+         )
+         WHERE rn = 1
+         ORDER BY paper_id, profile",
+    )?;
+    let labels = stmt
+        .query_map([], |r| {
+            Ok(crate::judge::Label {
+                paper_id: r.get(0)?,
+                profile: r.get(1)?,
+                relevant: r.get::<_, String>(2)? == "relevant",
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(labels)
+}
+
 /// A stored RFC 3339 time; None if the column is NULL or does not parse.
 fn time(s: Option<String>) -> Option<DateTime<Utc>> {
     Some(DateTime::parse_from_rfc3339(&s?).ok()?.to_utc())
@@ -1231,5 +1263,52 @@ mod tests {
             "https://arxiv.org/abs/2612.0001v2",
             &arxiv_link("2612.0001")
         ));
+    }
+
+    /// `feedback_labels` gives each (paper, profile) pair its latest answer
+    /// that is not `none`: a pair answered twice uses the later answer, and a
+    /// `none` answer is skipped (an earlier real answer stands; a pair whose
+    /// only answer is `none` gets no label).
+    #[test]
+    fn feedback_labels_take_the_latest_non_none_answer() {
+        let db = Db::open_in_memory().unwrap();
+        let rows = [
+            // 2612.00001/valuecache is answered twice: the later one wins.
+            ("2612.00001", "valuecache", "relevant", "2026-12-15T01:00:00Z"),
+            ("2612.00001", "valuecache", "not-relevant", "2026-12-15T02:00:00Z"),
+            // 2612.00002/valuecache: a later `none` is skipped, so the
+            // earlier `relevant` stands.
+            ("2612.00002", "valuecache", "relevant", "2026-12-15T01:00:00Z"),
+            ("2612.00002", "valuecache", "none", "2026-12-15T02:00:00Z"),
+            // 2612.00003/valuecache: only a `none`, so no label.
+            ("2612.00003", "valuecache", "none", "2026-12-15T01:00:00Z"),
+            // A different profile is a different pair.
+            ("2612.00001", "paging", "not-relevant", "2026-12-15T01:00:00Z"),
+        ];
+        for (paper, profile, answer, at) in rows {
+            db.conn
+                .execute(
+                    "INSERT INTO feedback
+                         (paper_id, profile, source, answer, reason, task_ref, client, answered_at)
+                     VALUES (?1, ?2, 'task', ?3, NULL, NULL, NULL, ?4)",
+                    params![paper, profile, answer, at],
+                )
+                .unwrap();
+        }
+
+        let labels = feedback_labels(&db).unwrap();
+        let got: Vec<(String, String, bool)> = labels
+            .iter()
+            .map(|l| (l.paper_id.clone(), l.profile.clone(), l.relevant))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                // Ordered by paper, then profile.
+                ("2612.00001".into(), "paging".into(), false),
+                ("2612.00001".into(), "valuecache".into(), false),
+                ("2612.00002".into(), "valuecache".into(), true),
+            ]
+        );
     }
 }
