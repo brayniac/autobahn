@@ -343,7 +343,8 @@ enum Cmd {
         #[arg(long)]
         force_training: bool,
         /// Make the same checks and print the same report; applies pending
-        /// migrations and changes nothing else.
+        /// migrations, fills the doc search index if an upgrade left it
+        /// empty, and changes nothing else.
         #[arg(long)]
         dry_run: bool,
     },
@@ -754,7 +755,7 @@ fn format_merge(m: &ProjectMerge) -> String {
         out,
         "{} {} into {}",
         if m.dry_run {
-            "dry run, nothing written except pending migrations: would merge"
+            "dry run, nothing written except pending migrations and the doc search index: would merge"
         } else {
             "merged project"
         },

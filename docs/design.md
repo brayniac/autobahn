@@ -169,7 +169,7 @@ undo: back up the database first. Below, SOURCE is
 `attempts`, `attempt_turns`, `reviews`, `handoffs`, `task_labels`,
 `attempt_groups`, `group_jobs`, `group_requests`, `group_selections` and
 `tasks_fts` refer to tasks, attempts or groups by id, and `doc_versions` and
-`docs_fts` to docs by id. They follow their parent with no write.
+`doc_sections_fts` to docs by id. They follow their parent with no write.
 `tasks`, `docs`, `events`, `lead_usage`, `workstreams` and
 `project_key_aliases` are the only tables with a `project_id`.
 
@@ -336,7 +336,8 @@ being exported while NEW is opted out.
 - `--dry-run` runs the same transaction and rolls it back, so it makes the
   same checks, gives the same refusals and prints the same report as the
   merge. Like every admin command it applies pending migrations when it opens
-  the database and changes nothing else; an older server then refuses to
+  the database, and fills the doc search index when that is empty after
+  migration 0020. It changes nothing else; an older server then refuses to
   start on the database (sqlx reports the unknown migration), and an older
   `serve` process still running during a merge would resolve the source's
   refs to the wrong tasks. Upgrade and restart the server before a dry run

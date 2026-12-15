@@ -8,13 +8,12 @@ prs: [153]
 ---
 # The client service: start-up work with no MCP session
 
-Status: open. Designed in `docs/design.md`, "The client service (AB-51)"
+Status: shipped in PR #153. Designed in `docs/design.md`, "The client service (AB-51)"
 (87f7266), revised for design review round 1 (990b0a5), implemented on
 `task/ab-51` (9cd5c28, 6477c4b) with every test the section lists passing,
 and fixed for implementation review rounds 2 and 3 (bb6c440), 4
 (f7a7777) and 5 (eb68782). The owner chose the long-lived service on
-2026-12-14. Not merged; whoever merges sets
-`status: shipped` here and in the index.
+2026-12-14.
 
 ## Goal
 
