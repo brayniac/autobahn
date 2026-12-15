@@ -106,13 +106,13 @@ On macOS, with the `GIT_CONFIG_*` variables unset.
   config writes; no stamp after them.
 
 ---
-status: in progress
+status: waiting for review
 opened: 2026-12-14
 updated: 2026-12-14
 task: AB-560
 branch: task/ab-560
-prs: []
-commits: []
+prs: [166]
+commits: [3e63525]
 ---
 # The removal marker was written for a delete that deleted nothing
 
