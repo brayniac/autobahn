@@ -42,6 +42,9 @@ package when that version is new.
   opens the same database as 0.9.0. Upgrading autobahn-server does not install
   or restart it. As for any researcher upgrade, stop its timers and services
   and copy its database first; the package does neither, and restarts nothing.
+  `match post` now files new flags in `backlog`. Flags already filed keep
+  their state, so find open flags by the `research-flag` label, not by
+  `ready` (AB-580).
 
 ### Added
 
