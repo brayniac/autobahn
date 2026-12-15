@@ -17,6 +17,10 @@ package when that version is new.
   that shares a state directory together before dispatching a group.
 - autobahn-client: a client.toml with the new `autobahn_mcp_servers` key is
   refused by older clients.
+- autobahn-client, autobahn-server: upgrade the server and every client
+  before setting `trajectory_format = "antigravity-stream-json"` in
+  `client.toml` (AB-592); a 0.1.27 client does not treat that format as
+  usage-only and would upload the whole transcript.
 
 ### Added
 
@@ -44,21 +48,38 @@ package when that version is new.
 - `autobahn-types`, `autobahn-client`, `autobahn-server`: support
   `trajectory_format = "antigravity-stream-json"` for Antigravity (`agy`)
   workers run with `--output-format stream-json` and
-  `trajectory_stdout = true` (AB-592). Extracts `input_tokens`,
-  `output_tokens` and `cache_read_tokens` from the final `result` event
-  (falling back to the sum of `step_update` usage when killed before
-  `result`, never counting both) and `turns` from the count of `step_update`
-  events carrying usage, leaving `cost_usd` empty. Usage-only:
-  `autobahn-client` uploads counts without transcript content,
-  `autobahn-server` drops any trajectory sent with that format even on
-  training-opted-in projects, and `autobahn-client gc` keeps
-  `trajectory/stdout.jsonl` to `job_dir_retention_days` rather than
-  `uploaded_retention_days`.
+  `trajectory_stdout = true` (required by `WorkerConfig::check`) (AB-592).
+  Extracts `input_tokens`, `output_tokens` and `cache_read_tokens` from the
+  final `result` event (falling back to the sum of `step_update` usage when
+  killed before `result`, never counting both, and skipping invalid UTF-8
+  lines) and `turns` from the count of `step_update` events carrying usage,
+  leaving `cost_usd` empty. No transcript text reaches the server for
+  Antigravity workers (`trajectory_format = "antigravity-stream-json"` or
+  `agent = "antigravity"`): `autobahn-client` uploads counts without
+  transcript content, fallback handoffs use only `result.status`,
+  `result.finished_reason`, exit status and local log path(s) (never tailing
+  `stdout.jsonl` or `worker.log`), `autobahn-server` drops any trajectory
+  sent for that format or agent even on training-opted-in projects, and
+  `autobahn-client gc` keeps `trajectory/stdout.jsonl` to
+  `job_dir_retention_days` rather than `uploaded_retention_days`.
 - `autobahn-server`: `attempt-backfill-usage --jobs-dir DIR | --jsonl FILE
-  [--dry-run]` admin command (run via `sudo autobahn-admin`) to backfill
-  token usage on past attempts that have none, matching each job id to its
-  attempt, refusing to overwrite existing usage, safe to repeat, and
-  recording a `usage_backfilled` audit event per filled attempt.
+  [--dry-run] [--print-jsonl]` admin command (run via `sudo autobahn-admin`)
+  to backfill token and turn usage on past attempts that have none, matching
+  each job id to its attempt, refusing to overwrite existing usage, skipping
+  records with invalid counts, warning on missing `turns` or model mismatch,
+  safe to repeat, and recording a `usage_backfilled` audit event per filled
+  attempt. `--jobs-dir DIR --print-jsonl` extracts counts without opening a
+  database for piping into `--jsonl -` on the server.
+- `autobahn-server`, web UI: represent uncosted and partially costed usage
+  explicitly instead of showing uncosted work as `$0.00` (AB-592).
+  `UsageTotals`, `DaySpend`, `HeatDay`, and `OverviewRow` now expose
+  optional `cost_usd` / `spend_usd` (`null` when no record has a cost) and
+  costed record counts (`with_cost`, `spend_with_cost`); `project_usage`'s
+  `WorkerUsage` adds `attempts_with_cost` and leaves
+  `cost_per_accepted_task_usd` absent when no attempt in the group has a
+  cost. The usage tables, overview, heatmaps and `/t/REF` render `-` or
+  `unknown` when no record is costed and append `(costed/total)` when only
+  some records have a cost.
 
 ## 0.1.27 - 2026-12-15
 

@@ -2692,6 +2692,27 @@ async fn backfill_session_fallback_job_id_guard_ambiguous_and_all_usage_columns(
         });
     }
 
+    // Dry run must catch every single-field `has_usage`, ambiguous match, and
+    // `job_id IS NULL` guard before any SQL UPDATE runs.
+    let dry = w
+        .svc
+        .backfill_attempt_usage(&entries, true, "lead")
+        .await
+        .unwrap();
+    assert_eq!(dry.filled, 1);
+    assert_eq!(dry.no_attempt, 1);
+    assert_eq!(dry.ambiguous, 1);
+    assert_eq!(dry.already_has_usage, 6);
+    for (idx, (_, aid)) in single_ids.iter().enumerate() {
+        assert_eq!(
+            dry.items[3 + idx].status,
+            BackfillStatus::AlreadyHasUsage {
+                attempt_id: aid.clone()
+            },
+            "dry run case {idx} ({aid}) must report AlreadyHasUsage"
+        );
+    }
+
     let rep = w
         .svc
         .backfill_attempt_usage(&entries, false, "lead")
