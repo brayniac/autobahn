@@ -75,10 +75,10 @@ pub struct Args {
     /// `wait_job`, `job_status` or `cancel_job` is not a notice.
     #[arg(long)]
     pub all: bool,
-    /// Read a Claude Code hook's JSON input on stdin (session id, event)
-    /// and print the hook's JSON output: added context for `SessionStart`
-    /// and `UserPromptSubmit`, a block decision for `Stop`.
-    #[arg(long, value_parser = ["claude"])]
+    /// Read a hook's JSON input on stdin (session/conversation id, event)
+    /// and print the hook's JSON output for `claude` (Claude Code) or
+    /// `antigravity` (Antigravity).
+    #[arg(long, value_parser = ["claude", "antigravity"])]
     pub hook: Option<String>,
     /// Where job records live. Default: ~/.local/state/autobahn. A profile
     /// whose client uses another state directory sets AUTOBAHN_STATE_DIR in
@@ -594,6 +594,82 @@ pub fn claude_hook_output(event: &str, text: &str) -> Option<Value> {
     }
 }
 
+/// What an Antigravity hook prints for `text` on `event`, or `None` for an
+/// unsupported event. On a supported event with no notices, returns `{}` so
+/// Antigravity's protojson parser always receives a JSON object.
+pub fn antigravity_hook_output(event: &str, text: &str) -> Option<Value> {
+    match event {
+        "Stop" => {
+            if text.is_empty() {
+                Some(json!({}))
+            } else {
+                Some(json!({ "decision": "continue", "reason": text }))
+            }
+        }
+        "SessionStart" | "PreInvocation" => {
+            if text.is_empty() {
+                Some(json!({}))
+            } else {
+                Some(json!({
+                    "injectSteps": [
+                        { "systemMessage": { "systemMessage": text } }
+                    ]
+                }))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Handles an Antigravity hook payload `v` against `layout` and `scope`.
+fn run_antigravity_hook(
+    v: &Value,
+    layout: &Layout,
+    scope: &Scope,
+    fallback_session: Option<&str>,
+    all: bool,
+    now: u64,
+) -> Option<Value> {
+    let event = v["hookEventName"].as_str().unwrap_or("");
+    antigravity_hook_output(event, "x")?;
+    // PreInvocation fires before every model call in a turn; only check at the
+    // start of the turn (invocationNum 0, or absent).
+    if event == "PreInvocation"
+        && v.get("invocationNum")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+    {
+        return Some(json!({}));
+    }
+    if event == "Stop" {
+        // A Stop after a Stop hook already kept the turn going: let it end, and
+        // leave anything new for the next prompt.
+        if v["continuationActive"].as_bool() == Some(true) {
+            return Some(json!({}));
+        }
+        // Only force continuation on normal turn completion, not cancellation,
+        // errors, or budget/invocation limits.
+        if v["terminationReason"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty() && r != "NO_TOOL_CALL")
+        {
+            return Some(json!({}));
+        }
+    }
+    let session = v["conversationId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| fallback_session.map(String::from))
+        .unwrap_or_else(|| DEFAULT_SESSION.to_string());
+    let caller = Caller {
+        session: &session,
+        socket: None,
+    };
+    let text = render(&take_as(layout, scope, caller, all, now));
+    antigravity_hook_output(event, &text)
+}
+
 /// The `notices` subcommand. Always returns 0.
 pub fn main(args: &[String]) -> i32 {
     let argv = std::iter::once("notices".to_string()).chain(args.iter().cloned());
@@ -604,14 +680,21 @@ pub fn main(args: &[String]) -> i32 {
             return 0;
         }
     };
+    let is_antigravity = a.hook.as_deref() == Some("antigravity");
+    let noop = || {
+        if is_antigravity {
+            let _ = writeln!(std::io::stdout(), "{{}}");
+        }
+        0
+    };
     // A dispatched worker is not a lead; its jobs are not its to handle.
     if std::env::var(WORKER_ENV).is_ok_and(|v| !v.is_empty()) {
-        return 0;
+        return noop();
     }
     let Some(state_dir) = a.state_dir.clone().or_else(|| {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state/autobahn"))
     }) else {
-        return 0;
+        return noop();
     };
     let layout = Layout::new(&state_dir);
     let now = jobfiles::now_ms();
@@ -627,11 +710,11 @@ pub fn main(args: &[String]) -> i32 {
         match reader {
             Some(p) => Scope::Profile(p),
             // No profile can be told: report nothing rather than everything.
-            None => return 0,
+            None => return noop(),
         }
     };
     match a.hook.as_deref() {
-        Some(_) => {
+        Some("claude") => {
             let mut input = String::new();
             let _ = std::io::stdin().read_to_string(&mut input);
             let v: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
@@ -663,6 +746,15 @@ pub fn main(args: &[String]) -> i32 {
                 let _ = writeln!(std::io::stdout(), "{out}");
             }
         }
+        Some("antigravity") => {
+            let mut input = String::new();
+            let _ = std::io::stdin().read_to_string(&mut input);
+            let v: Value = serde_json::from_str(&input).unwrap_or(Value::Null);
+            let out = run_antigravity_hook(&v, &layout, &scope, a.session.as_deref(), a.all, now)
+                .unwrap_or_else(|| json!({}));
+            let _ = writeln!(std::io::stdout(), "{out}");
+        }
+        Some(_) => {}
         None => {
             let session = a.session.as_deref().unwrap_or(DEFAULT_SESSION);
             let text = render(&take(&layout, &scope, session, a.all, now));
@@ -1324,5 +1416,131 @@ mod tests {
         assert_eq!(p["hookSpecificOutput"]["additionalContext"], "msg");
         assert_eq!(p["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit");
         assert_eq!(claude_hook_output("Notification", "msg"), None);
+    }
+
+    #[test]
+    fn antigravity_hook_output_continues_stop_and_injects_system_message() {
+        let stop = antigravity_hook_output("Stop", "msg").unwrap();
+        assert_eq!(stop["decision"], "continue");
+        assert_eq!(stop["reason"], "msg");
+        assert_eq!(antigravity_hook_output("Stop", ""), Some(json!({})));
+
+        for event in ["SessionStart", "PreInvocation"] {
+            let out = antigravity_hook_output(event, "msg").unwrap();
+            assert_eq!(
+                out["injectSteps"][0]["systemMessage"]["systemMessage"],
+                "msg"
+            );
+            assert_eq!(antigravity_hook_output(event, ""), Some(json!({})));
+        }
+        assert_eq!(antigravity_hook_output("PostToolUse", "msg"), None);
+    }
+
+    #[test]
+    fn antigravity_hook_handles_events_and_guards() {
+        let fx = Fixture::new();
+        let now = jobfiles::now_ms();
+        let scope = Scope::Any(None);
+        fx.put("j1", "AB-20", done(End::Failed, "boom", "a1"));
+
+        // PreInvocation with invocationNum > 0 is skipped without consuming.
+        let skipped = run_antigravity_hook(
+            &json!({
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-1",
+                "invocationNum": 1
+            }),
+            &fx.layout,
+            &scope,
+            None,
+            false,
+            now,
+        );
+        assert_eq!(skipped, Some(json!({})));
+
+        // PreInvocation with invocationNum 0 reports and marks seen.
+        let first = run_antigravity_hook(
+            &json!({
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-1",
+                "invocationNum": 0
+            }),
+            &fx.layout,
+            &scope,
+            None,
+            false,
+            now,
+        )
+        .unwrap();
+        assert!(
+            first["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .unwrap()
+                .contains("AB-20")
+        );
+
+        // Second call in the same conversation sees nothing new.
+        let second = run_antigravity_hook(
+            &json!({
+                "hookEventName": "SessionStart",
+                "conversationId": "conv-1"
+            }),
+            &fx.layout,
+            &scope,
+            None,
+            false,
+            now,
+        );
+        assert_eq!(second, Some(json!({})));
+
+        // Stop skips when continuationActive is true or terminationReason is
+        // not NO_TOOL_CALL, without consuming the notice for conv-2.
+        let active = run_antigravity_hook(
+            &json!({
+                "hookEventName": "Stop",
+                "conversationId": "conv-2",
+                "continuationActive": true,
+                "terminationReason": "NO_TOOL_CALL"
+            }),
+            &fx.layout,
+            &scope,
+            None,
+            false,
+            now,
+        );
+        assert_eq!(active, Some(json!({})));
+
+        let canceled = run_antigravity_hook(
+            &json!({
+                "hookEventName": "Stop",
+                "conversationId": "conv-2",
+                "continuationActive": false,
+                "terminationReason": "USER_CANCELED"
+            }),
+            &fx.layout,
+            &scope,
+            None,
+            false,
+            now,
+        );
+        assert_eq!(canceled, Some(json!({})));
+
+        // Normal Stop reports the notice with decision: "continue".
+        let stop = run_antigravity_hook(
+            &json!({
+                "hookEventName": "Stop",
+                "conversationId": "conv-2",
+                "continuationActive": false,
+                "terminationReason": "NO_TOOL_CALL"
+            }),
+            &fx.layout,
+            &scope,
+            None,
+            false,
+            now,
+        )
+        .unwrap();
+        assert_eq!(stop["decision"], "continue");
+        assert!(stop["reason"].as_str().unwrap().contains("AB-20"));
     }
 }

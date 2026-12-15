@@ -113,6 +113,36 @@ fn frontmatter_names_each_skill() {
     }
 }
 
+const CLAUDE_PLUGIN_MANIFEST: &str =
+    include_str!("../../../plugins/autobahn-skills/.claude-plugin/plugin.json");
+const ANTIGRAVITY_PLUGIN_MANIFEST: &str =
+    include_str!("../../../plugins/autobahn-skills/.antigravity-plugin/plugin.json");
+const ANTIGRAVITY_HOOKS: &str = include_str!("../../../plugins/autobahn-skills/hooks.json");
+
+#[test]
+fn antigravity_plugin_manifest_matches_claude_version_and_hooks_parse() {
+    let claude: serde_json::Value =
+        serde_json::from_str(CLAUDE_PLUGIN_MANIFEST).expect("claude plugin.json");
+    let agy: serde_json::Value =
+        serde_json::from_str(ANTIGRAVITY_PLUGIN_MANIFEST).expect("antigravity plugin.json");
+    assert_eq!(
+        agy["version"], claude["version"],
+        "keep .antigravity-plugin/plugin.json version in step with .claude-plugin/plugin.json"
+    );
+    let hooks: serde_json::Value =
+        serde_json::from_str(ANTIGRAVITY_HOOKS).expect("antigravity hooks.json");
+    let notices = &hooks["autobahn-notices"];
+    for event in ["SessionStart", "PreInvocation", "Stop"] {
+        let cmd = notices[event][0]["command"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing {event} command in hooks.json"));
+        assert!(
+            cmd.contains("autobahn-client notices --hook antigravity"),
+            "{event}: {cmd}"
+        );
+    }
+}
+
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
 

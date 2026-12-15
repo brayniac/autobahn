@@ -20,6 +20,14 @@ package when that version is new.
 
 ### Added
 
+- autobahn-client: `autobahn-client notices --hook antigravity` reads
+  Antigravity's hook JSON (`SessionStart`, `PreInvocation` on
+  `invocationNum == 0`, and `Stop` on `NO_TOOL_CALL` when
+  `continuationActive` is not true), keys seen-markers on `conversationId`,
+  and prints `{}` when there is nothing to report. `plugins/autobahn-skills`
+  adds `.antigravity-plugin/plugin.json` and `hooks.json` alongside the Claude
+  Code plugin files, and `scripts/connect-agent agy <label>` installs the
+  plugin and registers both MCP servers for Antigravity.
 - autobahn-client: `dispatch` runs an attempt group (AB-537). It takes
   `workers` (and `samples`, `base`, `handoff`, `repo_url`) in place of
   `worker`, starts (or queues, under `max_jobs`) the first job and returns a
