@@ -6532,7 +6532,7 @@ async fn paging_stub(cursor: CursorOfPage) -> String {
 /// on one that never stops returning a next page.
 #[tokio::test]
 async fn the_maintain_live_backend_bounds_its_read_of_tasks() {
-    use autobahn_client::maintain::{Backend, Live};
+    use autobahn_client::maintain::Live;
     let s = setup().await;
     let cases: [(CursorOfPage, &str); 2] = [
         (
@@ -6541,7 +6541,7 @@ async fn the_maintain_live_backend_bounds_its_read_of_tasks() {
         ),
         (
             |n| format!("{n:08}"),
-            r#"after 10000 pages, at cursor "00010000""#,
+            r#"after 3 pages, at cursor "00000003""#,
         ),
     ];
     for (cursor, want) in cases {
@@ -6551,7 +6551,8 @@ async fn the_maintain_live_backend_bounds_its_read_of_tasks() {
             worker: "pi-local".into(),
             repo_dir: s.repo.clone(),
         };
-        let err = tokio::time::timeout(Duration::from_secs(120), live.tasks("WEB"))
+        // The timeout only ends a run in which the read has no page limit.
+        let err = tokio::time::timeout(Duration::from_secs(120), live.read_tasks("WEB", 3))
             .await
             .expect("the read ends")
             .unwrap_err();

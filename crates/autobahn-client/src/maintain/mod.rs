@@ -737,6 +737,50 @@ pub struct Live {
     pub repo_dir: PathBuf,
 }
 
+impl Live {
+    /// Every task of project `key`, read a page at a time. Fails if there is
+    /// still a next page after `max_pages`.
+    pub async fn read_tasks(&self, key: &str, max_pages: usize) -> Result<Vec<TaskInfo>> {
+        let mut tasks = Vec::new();
+        let mut cursor = String::new();
+        for _ in 0..max_pages {
+            let r: Value = self
+                .tracker
+                .call(
+                    "search_tasks",
+                    // `body` is needed for linking (`Item:` lines). AB-150
+                    // makes brief results, which have none, the default.
+                    json!({
+                        "project": key,
+                        "open_only": false,
+                        "limit": TASK_PAGE,
+                        "detail": "full",
+                        "cursor": cursor,
+                    }),
+                )
+                .await?;
+            let page: Vec<TaskInfo> = serde_json::from_value(r["items"].clone())
+                .context("unexpected search_tasks result")?;
+            tasks.extend(page);
+            // A server without paging ignores `cursor` and sends no
+            // `next_cursor`; its one response is all there is to read.
+            match r["next_cursor"].as_str() {
+                Some(next) if !next.is_empty() => {
+                    // Cursors are lowercase hyphenated UUIDv7, so they sort
+                    // as strings. One that does not advance is a server bug
+                    // that would repeat pages without end.
+                    if next <= cursor.as_str() {
+                        bail!("search_tasks cursor did not advance: {next:?} after {cursor:?}");
+                    }
+                    cursor = next.to_string();
+                }
+                _ => return Ok(tasks),
+            }
+        }
+        bail!("search_tasks still has a next page after {max_pages} pages, at cursor {cursor:?}")
+    }
+}
+
 impl Backend for Live {
     async fn project(&self, key: &str) -> Result<ProjectInfo> {
         let b: Value = self
@@ -793,45 +837,7 @@ impl Backend for Live {
     }
 
     async fn tasks(&self, key: &str) -> Result<Vec<TaskInfo>> {
-        let mut tasks = Vec::new();
-        let mut cursor = String::new();
-        for _ in 0..MAX_TASK_PAGES {
-            let r: Value = self
-                .tracker
-                .call(
-                    "search_tasks",
-                    // `body` is needed for linking (`Item:` lines). AB-150
-                    // makes brief results, which have none, the default.
-                    json!({
-                        "project": key,
-                        "open_only": false,
-                        "limit": TASK_PAGE,
-                        "detail": "full",
-                        "cursor": cursor,
-                    }),
-                )
-                .await?;
-            let page: Vec<TaskInfo> = serde_json::from_value(r["items"].clone())
-                .context("unexpected search_tasks result")?;
-            tasks.extend(page);
-            // A server without paging ignores `cursor` and sends no
-            // `next_cursor`; its one response is all there is to read.
-            match r["next_cursor"].as_str() {
-                Some(next) if !next.is_empty() => {
-                    // Cursors are lowercase hyphenated UUIDv7, so they sort
-                    // as strings. One that does not advance is a server bug
-                    // that would repeat pages without end.
-                    if next <= cursor.as_str() {
-                        bail!("search_tasks cursor did not advance: {next:?} after {cursor:?}");
-                    }
-                    cursor = next.to_string();
-                }
-                _ => return Ok(tasks),
-            }
-        }
-        bail!(
-            "search_tasks still has a next page after {MAX_TASK_PAGES} pages, at cursor {cursor:?}"
-        )
+        self.read_tasks(key, MAX_TASK_PAGES).await
     }
 
     async fn create_sweep(&self, key: &str, title: &str, body: &str) -> Result<String> {
