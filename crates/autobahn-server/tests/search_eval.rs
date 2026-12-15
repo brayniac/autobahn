@@ -1,0 +1,526 @@
+//! Integration tests and synthetic fixture baseline for `search-eval`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use autobahn_server::model::Actor;
+use autobahn_server::search_eval::{self, EvalReport};
+use autobahn_server::service::{DocScope, Service};
+
+#[path = "../../../test-support/hygiene.rs"]
+mod hygiene;
+
+struct FixtureDoc {
+    project: Option<&'static str>,
+    path: &'static str,
+    title: &'static str,
+    body: &'static str,
+}
+
+/// Twelve invented docs across one customer (`northstar`) and two projects
+/// (`CORE` and `BILL`).
+const FIXTURE_DOCS: &[FixtureDoc] = &[
+    FixtureDoc {
+        project: None,
+        path: "onboarding/access",
+        title: "Engineering Access and Accounts",
+        body: "New engineers receive SSH keys, VPN certificates, staging credentials, \
+               and repository membership during week one. Open an IT access ticket with \
+               your team lead's approval to mint a VPN profile.",
+    },
+    FixtureDoc {
+        project: None,
+        path: "policies/incident-response",
+        title: "Incident Severity and Escalation",
+        body: "SEV1 outages page the primary and secondary on-call rotation immediately \
+               and require a status page update within fifteen minutes. Every SEV1 and \
+               SEV2 incident produces a blameless postmortem within three business days.",
+    },
+    FixtureDoc {
+        project: Some("CORE"),
+        path: "runbooks/deploy",
+        title: "Production Deployment Procedure",
+        body: "Tag a release commit, wait for signed artifacts, and run a 10% canary \
+               rollout in eu-west-1. Watch error-rate and latency health probes for ten \
+               minutes before promoting to all regions. Abort with `corectl rollback`.",
+    },
+    FixtureDoc {
+        project: Some("CORE"),
+        path: "runbooks/database-backup",
+        title: "Database Backup and Point-in-Time Recovery",
+        body: "Continuous WAL archiving streams segments to object storage alongside \
+               nightly base snapshots retained for thirty days. Monthly drills restore a \
+               snapshot into the sandbox cluster and verify table checksums.",
+    },
+    FixtureDoc {
+        project: Some("CORE"),
+        path: "architecture/rate-limiter",
+        title: "Edge Token-Bucket Rate Limiter",
+        body: "Each tenant is assigned a sustained request quota and a short burst \
+               allowance tracked in Redis sliding-window counters. Requests over quota \
+               receive HTTP 429 with a Retry-After header naming the backoff window.",
+    },
+    FixtureDoc {
+        project: Some("CORE"),
+        path: "architecture/auth-tokens",
+        title: "Service Token Rotation and Signing Keys",
+        body: "Internal services sign short-lived bearer tokens with Ed25519 keypairs \
+               published at the JWKS endpoint (15-minute cache TTL). Key rotation keeps \
+               both the previous and next public keys published for a 24-hour overlap.",
+    },
+    FixtureDoc {
+        project: Some("CORE"),
+        path: "postmortems/cache-hit-drop",
+        title: "Cache Hit Ratio Regression on October 14",
+        body: "Between 11:00 and 14:20 UTC the edge cache hit ratio fell from 94% to \
+               61%. A serializer upgrade stopped sorting JSON object keys when building \
+               cache lookup strings, fragmenting identical queries across distinct keys. \
+               Restoring canonical key ordering recovered the hit ratio within five minutes.",
+    },
+    FixtureDoc {
+        project: Some("BILL"),
+        path: "architecture/ledger",
+        title: "Double-Entry Ledger Schema",
+        body: "Every balance movement appends balanced debit and credit lines to an \
+               immutable ledger table keyed by caller-supplied idempotency tokens. \
+               Monetary amounts are stored in integer minor units (cents) and verified \
+               by a nightly reconciliation job.",
+    },
+    FixtureDoc {
+        project: Some("BILL"),
+        path: "runbooks/invoice-retry",
+        title: "Handling Failed Invoice Charges",
+        body: "Soft declines from the payment gateway follow an automatic dunning \
+               schedule on day 1, day 3, and day 7 before suspending the subscription. \
+               Hard declines notify the billing contact immediately and skip retries.",
+    },
+    FixtureDoc {
+        project: Some("BILL"),
+        path: "decisions/tax-engine",
+        title: "Choosing the Indirect Tax Engine",
+        body: "We evaluated live per-checkout tax APIs against signed regional VAT and \
+               sales tax table snapshots bundled with the billing worker. Snapshots \
+               avoided third-party latency spikes and kept nexus threshold rules \
+               reproducible during audits.",
+    },
+    FixtureDoc {
+        project: Some("BILL"),
+        path: "postmortems/throughput-drop",
+        title: "Webhook Worker Throughput Regression",
+        body: "During end-of-month invoice generation, webhook delivery throughput fell \
+               by 70%. The worker polled `webhook_attempts.next_retry_at` without an \
+               index, saturating database connections as the backlog grew. Adding a \
+               partial index on pending attempts restored normal throughput.",
+    },
+    FixtureDoc {
+        project: Some("BILL"),
+        path: "runbooks/refund-reconciliation",
+        title: "Manual Refunds and Chargeback Disputes",
+        body: "Support engineers issue partial or full refunds by posting a credit note \
+               to the ledger. Card chargeback disputes require exporting signed invoice \
+               and delivery evidence within seven days of the network notice.",
+    },
+];
+
+fn fixture_questions_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/search_eval/questions.toml")
+}
+
+async fn seed_fixture(svc: &Service) -> (Actor, Actor) {
+    let admin = svc.create_user("root", "Root", true).await.unwrap();
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(Some(&admin), "northstar", "Northstar Systems")
+        .await
+        .unwrap();
+    svc.add_member("northstar", "alice").await.unwrap();
+    svc.create_project(&admin, "northstar", "CORE", "Core Platform", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&admin, "northstar", "BILL", "Billing Service", "", None)
+        .await
+        .unwrap();
+    for doc in FIXTURE_DOCS {
+        let scope = match doc.project {
+            Some(p) => DocScope {
+                customer: None,
+                project: Some(p.into()),
+            },
+            None => DocScope {
+                customer: Some("northstar".into()),
+                project: None,
+            },
+        };
+        svc.write_doc(&admin, &scope, doc.path, doc.title, doc.body, "seed", None)
+            .await
+            .unwrap();
+    }
+    (admin, alice)
+}
+
+fn run_bin(db: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_autobahn-server"))
+        .arg("--db")
+        .arg(db)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn fixture_baseline_eval() {
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    seed_fixture(&svc).await;
+    let questions = search_eval::load_questions(&fixture_questions_path()).unwrap();
+    assert_eq!(FIXTURE_DOCS.len(), 12);
+    assert_eq!(questions.len(), 15);
+
+    let report = search_eval::evaluate(&svc, "alice", &questions, 5)
+        .await
+        .unwrap();
+    let rendered = search_eval::format_text(&report);
+    println!("{rendered}");
+
+    let t = &report.totals;
+    assert_eq!(t.questions, 13);
+    assert_eq!(t.controls, 2);
+    assert!(t.found_at_1 <= t.found_at_k && t.found_at_k <= t.questions);
+    assert!(t.recall_at_1 <= t.recall_at_k);
+    assert!(t.mrr_at_k >= t.recall_at_1 && t.mrr_at_k <= t.recall_at_k);
+}
+
+#[tokio::test]
+async fn invisible_or_missing_expected_doc_is_an_error_not_a_miss() {
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let (admin, _alice) = seed_fixture(&svc).await;
+
+    // A second customer that `alice` is NOT a member of.
+    svc.create_customer(Some(&admin), "veridian", "Veridian Labs")
+        .await
+        .unwrap();
+    svc.create_project(&admin, "veridian", "SEC", "Security", "", None)
+        .await
+        .unwrap();
+    svc.write_doc(
+        &admin,
+        &DocScope {
+            customer: None,
+            project: Some("SEC".into()),
+        },
+        "keys/vault",
+        "Vault Key Rotation",
+        "HSM key ceremony steps for Veridian.",
+        "seed",
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Expected doc exists, but `alice` cannot see customer `veridian`.
+    let hidden_q = search_eval::parse_questions(
+        r#"
+        [[question]]
+        id = "secret-vault"
+        query = "vault ceremony"
+        expect = [{ project = "SEC", path = "keys/vault" }]
+        "#,
+    )
+    .unwrap();
+    let err = search_eval::evaluate(&svc, "alice", &hidden_q, 5)
+        .await
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("secret-vault") && msg.contains("SEC") && msg.contains("keys/vault"),
+        "unexpected error: {msg}"
+    );
+
+    // Admin can see it, so the same question succeeds as `root`.
+    let ok = search_eval::evaluate(&svc, "root", &hidden_q, 5)
+        .await
+        .unwrap();
+    assert_eq!(ok.questions[0].rank, Some(1));
+
+    // A doc that does not exist at all in a visible project is also an error.
+    let missing_q = search_eval::parse_questions(
+        r#"
+        [[question]]
+        id = "missing-doc"
+        query = "canary"
+        expect = [{ project = "CORE", path = "runbooks/nonexistent" }]
+        "#,
+    )
+    .unwrap();
+    let err = search_eval::evaluate(&svc, "alice", &missing_q, 5)
+        .await
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("missing-doc") && msg.contains("runbooks/nonexistent"),
+        "unexpected error: {msg}"
+    );
+
+    // A customer-level doc that `alice` cannot see is also an error.
+    svc.write_doc(
+        &admin,
+        &DocScope {
+            customer: Some("veridian".into()),
+            project: None,
+        },
+        "handbook",
+        "Veridian Handbook",
+        "Confidential handbook.",
+        "seed",
+        None,
+    )
+    .await
+    .unwrap();
+    let hidden_cust_q = search_eval::parse_questions(
+        r#"
+        [[question]]
+        id = "secret-handbook"
+        query = "handbook"
+        expect = [{ customer = "veridian", path = "handbook" }]
+        "#,
+    )
+    .unwrap();
+    let err = search_eval::evaluate(&svc, "alice", &hidden_cust_q, 5)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("secret-handbook"));
+}
+
+#[tokio::test]
+async fn customer_visibility_applies_to_search_results() {
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let (admin, _alice) = seed_fixture(&svc).await;
+    svc.create_customer(Some(&admin), "veridian", "Veridian Labs")
+        .await
+        .unwrap();
+    svc.create_project(&admin, "veridian", "SEC", "Security", "", None)
+        .await
+        .unwrap();
+    svc.write_doc(
+        &admin,
+        &DocScope {
+            customer: None,
+            project: Some("SEC".into()),
+        },
+        "keys/ceremony",
+        "Quantum HSM Ceremony",
+        "Unique phrase xylophone_quasar_token inside veridian only.",
+        "seed",
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Unscoped control query matches veridian's doc: alice sees 0 hits,
+    // admin sees 1 hit (so controls_with_hits differs by caller visibility).
+    let q = search_eval::parse_questions(
+        r#"
+        [[question]]
+        id = "ctrl-hidden"
+        query = "xylophone_quasar_token"
+        expect = []
+        "#,
+    )
+    .unwrap();
+
+    let alice_report = search_eval::evaluate(&svc, "alice", &q, 5).await.unwrap();
+    assert_eq!(alice_report.totals.controls, 1);
+    assert_eq!(alice_report.totals.controls_with_hits, 0);
+
+    let root_report = search_eval::evaluate(&svc, "root", &q, 5).await.unwrap();
+    assert_eq!(root_report.totals.controls, 1);
+    assert_eq!(root_report.totals.controls_with_hits, 1);
+}
+
+#[tokio::test]
+async fn renamed_project_alias_in_expected_doc_matches_canonical_hit() {
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    seed_fixture(&svc).await;
+    svc.rename_project("CORE", "PLAT", false).await.unwrap();
+
+    // Question file still references the former key `CORE`.
+    let q = search_eval::parse_questions(
+        r#"
+        [[question]]
+        id = "alias-check"
+        query = "canary rollback"
+        project = "CORE"
+        expect = [{ project = "CORE", path = "runbooks/deploy" }]
+        "#,
+    )
+    .unwrap();
+
+    let report = search_eval::evaluate(&svc, "alice", &q, 5).await.unwrap();
+    assert_eq!(report.questions[0].rank, Some(1));
+}
+
+#[tokio::test]
+async fn cli_search_eval_help_text_json_errors_and_no_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("autobahn.db");
+
+    // `--help` documents every flag.
+    let help = Command::new(env!("CARGO_BIN_EXE_autobahn-server"))
+        .args(["search-eval", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    for flag in ["--questions", "--user", "--k", "--json", "--db"] {
+        assert!(
+            help_text.contains(flag),
+            "search-eval --help missing {flag}:\n{help_text}"
+        );
+    }
+
+    // Running against a nonexistent db file fails without creating it.
+    let missing_db = dir.path().join("does-not-exist.db");
+    let missing = run_bin(
+        &missing_db,
+        &[
+            "search-eval",
+            "--questions",
+            fixture_questions_path().to_str().unwrap(),
+            "--user",
+            "alice",
+        ],
+    );
+    assert!(!missing.status.success());
+    assert!(
+        !missing_db.exists(),
+        "search-eval must not create a missing database file"
+    );
+
+    // Seed a real SQLite database file and close connections.
+    let expected_report = {
+        let svc = Service::open(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap();
+        seed_fixture(&svc).await;
+        let qs = search_eval::load_questions(&fixture_questions_path()).unwrap();
+        let report = search_eval::evaluate(&svc, "alice", &qs, 5).await.unwrap();
+        svc.pool().close().await;
+        report
+    };
+
+    let events_before: i64 = {
+        let svc = Service::open(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+            .fetch_one(svc.pool())
+            .await
+            .unwrap();
+        svc.pool().close().await;
+        n
+    };
+
+    // Text output
+    let text_out = run_bin(
+        &db,
+        &[
+            "search-eval",
+            "--questions",
+            fixture_questions_path().to_str().unwrap(),
+            "--user",
+            "alice",
+            "--k",
+            "5",
+        ],
+    );
+    assert!(
+        text_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let text = String::from_utf8(text_out.stdout).unwrap();
+    assert!(text.contains("kw-canary-rollback\trank 1\t"), "{text}");
+    assert!(text.contains("questions: 13"), "{text}");
+    assert!(text.contains("recall@1:"), "{text}");
+    assert!(text.contains("recall@5:"), "{text}");
+    assert!(text.contains("mrr@5:"), "{text}");
+    assert!(text.contains("zero hits:"), "{text}");
+    assert!(text.contains("controls: 2 (0 with hits)"), "{text}");
+
+    // JSON output matches library report exactly.
+    let json_out = run_bin(
+        &db,
+        &[
+            "search-eval",
+            "--questions",
+            fixture_questions_path().to_str().unwrap(),
+            "--user",
+            "alice",
+            "--k",
+            "5",
+            "--json",
+        ],
+    );
+    assert!(
+        json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: EvalReport = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed.k, expected_report.k);
+    assert_eq!(parsed.questions, expected_report.questions);
+    assert_eq!(parsed.totals.questions, expected_report.totals.questions);
+    assert_eq!(parsed.totals.found_at_1, expected_report.totals.found_at_1);
+    assert_eq!(parsed.totals.found_at_k, expected_report.totals.found_at_k);
+    assert_eq!(parsed.totals.zero_hits, expected_report.totals.zero_hits);
+    assert_eq!(parsed.totals.controls, expected_report.totals.controls);
+    assert_eq!(
+        parsed.totals.controls_with_hits,
+        expected_report.totals.controls_with_hits
+    );
+    assert!((parsed.totals.recall_at_1 - expected_report.totals.recall_at_1).abs() < 1e-12);
+    assert!((parsed.totals.recall_at_k - expected_report.totals.recall_at_k).abs() < 1e-12);
+    assert!((parsed.totals.mrr_at_k - expected_report.totals.mrr_at_k).abs() < 1e-12);
+
+    // No rows were written to events by search-eval.
+    let events_after: i64 = {
+        let svc = Service::open(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+            .fetch_one(svc.pool())
+            .await
+            .unwrap();
+        svc.pool().close().await;
+        n
+    };
+    assert_eq!(events_before, events_after);
+
+    // Malformed question file is refused through the binary.
+    let bad_file = dir.path().join("bad.toml");
+    std::fs::write(
+        &bad_file,
+        r#"
+[[question]]
+id = "q1"
+query = "canary"
+unknown_key = true
+expect = [{ project = "CORE", path = "runbooks/deploy" }]
+"#,
+    )
+    .unwrap();
+    let bad = run_bin(
+        &db,
+        &[
+            "search-eval",
+            "--questions",
+            bad_file.to_str().unwrap(),
+            "--user",
+            "alice",
+        ],
+    );
+    assert!(!bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("unknown field"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+}
