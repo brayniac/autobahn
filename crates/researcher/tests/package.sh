@@ -4,7 +4,7 @@
 # researcher-serve.service against a scratch instance, in a disposable
 # Debian 13 VM with systemd.
 #
-#   DISPOSABLE_VM=1 bash tests/package.sh       (from the repository root)
+#   DISPOSABLE_VM=1 bash tests/package.sh       (from crates/researcher)
 #
 # It installs packages, creates and deletes the researcher user, writes
 # /var/lib/researcher, /etc/researcher, /etc/systemd/system and /etc/fstab,
@@ -41,12 +41,15 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
     nfs-kernel-server nfs-common git python3 curl binutils systemd >/dev/null \
     || { echo "apt-get install failed"; exit 1; }
 
-step "build: .rack-release.sh as on a v<version> tag"
-version=$(sed -n '/^\[package\]/,/^\[/s/^version *= *"\([0-9][^"]*\)".*/\1/p' Cargo.toml | head -1)
-RACK_CI_REF=refs/tags/v$version bash .rack-release.sh || { echo "release script failed"; exit 1; }
-deb=$(ls dist/*.deb)
-check "one .deb in dist/" [ "$(ls dist/*.deb | wc -l)" = 1 ]
-RACK_CI_REF=refs/tags/v0.0.0-not-this bash .rack-release.sh >/dev/null 2>&1
+step "build: the repository's .rack-release.sh as on a v<workspace version> tag"
+root=$(cd ../.. && pwd)
+version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version *= *"\([0-9][^"]*\)".*/\1/p' "$root/Cargo.toml" | head -1)
+# RESEARCHER_DEB=always: build this crate's version even if it is published.
+release() { (cd "$root" && RESEARCHER_DEB=always RACK_CI_REF=refs/tags/$1 bash .rack-release.sh); }
+release "v$version" || { echo "release script failed"; exit 1; }
+deb=$(ls "$root"/dist/researcher_*.deb)
+check "two .debs in dist/" [ "$(ls "$root"/dist/*.deb | wc -l)" = 2 ]
+release v0.0.0-not-this >/dev/null 2>&1
 check "the release script refuses a tag that is not v$version" [ $? -ne 0 ]
 # The refusal comes before dist/ is cleared, so the package is still there.
 check "a refused tag leaves dist/ alone" [ -f "$deb" ]
@@ -75,7 +78,7 @@ sudo systemctl stop researcher-daily.timer 2>/dev/null
 if getent passwd researcher >/dev/null; then sudo deluser --quiet researcher; fi
 if getent group researcher >/dev/null; then sudo delgroup --quiet researcher; fi
 sudo rm -rf /var/lib/researcher
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "./$deb" >/dev/null \
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$deb" >/dev/null \
     || { echo "install failed"; exit 1; }
 check "postinst created the researcher user" getent passwd researcher
 check "postinst created the researcher group" getent group researcher
@@ -157,7 +160,7 @@ step "upgrade with the timer enabled"
 cp debian/researcher-daily.timer /tmp/timer.orig
 sed -i 's/^Description=Start/Description=UPGRADED Start/' debian/researcher-daily.timer
 rm -rf /tmp/up && mkdir /tmp/up
-cargo deb --no-build --deb-version 0.1.1-1 --output /tmp/up/ >/dev/null 2>&1 \
+cargo deb -p researcher --no-build --deb-version 0.1.1-1 --output /tmp/up/ >/dev/null 2>&1 \
     || fail "build the 0.1.1 package"
 cp /tmp/timer.orig debian/researcher-daily.timer
 sudo systemctl enable researcher-daily.timer 2>/dev/null

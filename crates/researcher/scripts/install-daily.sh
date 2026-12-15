@@ -130,7 +130,7 @@ INSTANCE=${INSTANCE:-}
 ENV="<key>START</key><string>$START</string>"
 if [ -n "$INSTANCE" ]; then
     INSTANCE=$(cd "$INSTANCE" && pwd -P)
-    RESEARCHER=${RESEARCHER:-$REPO/target/release/researcher}
+    RESEARCHER=${RESEARCHER:-$REPO/../../target/release/researcher}
     LOGS=$("$RESEARCHER" --instance "$INSTANCE" instance get logs)/daily
     ENV="$ENV<key>INSTANCE</key><string>$INSTANCE</string>"
 else

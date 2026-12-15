@@ -32,7 +32,7 @@
 # starts in that gap ends the walk.
 #
 # Output of the whole walk is appended to one log, $LOG_DIR/<SINCE>.log.
-# Run from anywhere; paths are relative to the repository root. URL, MODEL,
+# Run from anywhere; paths are relative to the directory above scripts/. URL, MODEL,
 # JOBS and TOKEN_FILE work as in daily.sh: by default the judge calls the
 # inference gateway with the token in
 # ~/.config/researcher/judge-token, and without a token the script

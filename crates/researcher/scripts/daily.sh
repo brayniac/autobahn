@@ -49,8 +49,8 @@
 # 1 if any command failed.
 #
 # Output is appended to $LOG_DIR/<UTC date the run started>.log. Run from
-# anywhere; paths are relative to the repository root.
-# RESEARCHER defaults to target/release/researcher in a checkout and to
+# anywhere; paths are relative to the directory above scripts/.
+# RESEARCHER defaults to the release build in a checkout and to
 # /usr/bin/researcher in the Debian package's copy
 # (/usr/share/researcher/scripts), which also requires INSTANCE.
 #

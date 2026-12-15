@@ -53,13 +53,15 @@ keep_awake() {
 # scripts/ first):
 #   PACKAGED: 1 in the package's copy, else empty.
 #   RESEARCHER_DEFAULT: the binary to run when RESEARCHER is unset, the
-#     release build in a checkout and /usr/bin/researcher in the package.
+#     release build in a checkout (cargo builds into target/ at the root of
+#     the repository, two directories up) and /usr/bin/researcher in the
+#     package.
 if [ -f packaged ]; then
     PACKAGED=1
     RESEARCHER_DEFAULT=/usr/bin/researcher
 else
     PACKAGED=
-    RESEARCHER_DEFAULT=target/release/researcher
+    RESEARCHER_DEFAULT=../../target/release/researcher
 fi
 
 # require_instance_if_packaged: in the package's copy, exit 1 unless

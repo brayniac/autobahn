@@ -7,16 +7,19 @@ papers against those profiles with a language model.
 
 ## Run
 
+Run the commands in this file from `crates/researcher/`. cargo builds into
+`target/` at the root of the repository, two directories up.
+
 ```sh
-cargo build --release
+cargo build --release -p researcher
 
 # Harvest the cs set for a date range (datestamp days, UTC).
-./target/release/researcher --db data/researcher.db fetch \
+../../target/release/researcher --db data/researcher.db fetch \
     --from 2026-11-01 --until 2026-12-07
 
 # New submissions per day by v1 date, for some categories. The default range
 # ends at the latest day with 4 harvested and refreshed datestamp days after it.
-./target/release/researcher --db data/researcher.db stats \
+../../target/release/researcher --db data/researcher.db stats \
     --category cs.DC --category cs.OS --category cs.PF \
     --category cs.DB --category cs.NI --daily
 ```
@@ -174,13 +177,13 @@ It reads the bucket anonymously over HTTPS and never fetches from arxiv.org.
 ```sh
 # List the bucket folders that hold wanted papers (about 5 minutes and 3
 # million objects the first time).
-./target/release/researcher --db data/researcher.db mirror index
+../../target/release/researcher --db data/researcher.db mirror index
 
 # Wanted papers, their size in the bucket, and how many are mirrored.
-./target/release/researcher --db data/researcher.db mirror status
+../../target/release/researcher --db data/researcher.db mirror status
 
 # Download what is missing, newest submissions first.
-./target/release/researcher --db data/researcher.db mirror fetch \
+../../target/release/researcher --db data/researcher.db mirror fetch \
     --root /Volumes/arxiv --jobs 4
 ```
 
@@ -224,7 +227,7 @@ writes its output to `<root>/text/<pdf path>.txt`, through a
 removes any earlier text for that PDF version.
 
 ```sh
-./target/release/researcher --db data/researcher.db mirror extract \
+../../target/release/researcher --db data/researcher.db mirror extract \
     --root /Volumes/arxiv
 ```
 
@@ -280,7 +283,7 @@ package). `profiles/examples/` holds two made-up profiles that show the
 format, and the tests use them:
 
 ```sh
-./target/release/researcher --profiles profiles/examples profile check
+../../target/release/researcher --profiles profiles/examples profile check
 ```
 
 `docs/profile-brief.md` says how an agent drafts a profile from a project's
@@ -310,11 +313,11 @@ request, and the run stops after 10 of them.
 
 ```sh
 # Papers first posted in the last 7 days, against every profile.
-./target/release/researcher --db data/researcher.db match judge \
+../../target/release/researcher --db data/researcher.db match judge \
     --model qwen3.6-35b-a3b
 
 # A date range, one profile, against a llama-server on port 4242.
-./target/release/researcher --db data/researcher.db match judge \
+../../target/release/researcher --db data/researcher.db match judge \
     --url http://127.0.0.1:4242/v1 --model qwen4-35b-a3b \
     --profile netstack --since 2026-11-01 --until 2026-12-01
 ```
@@ -675,7 +678,7 @@ arXiv themselves.
 
 ```sh
 # Default address 127.0.0.1:8095; give a LAN address to serve other machines.
-./target/release/researcher --db data/researcher.db serve --listen 192.0.2.20:8095
+../../target/release/researcher --db data/researcher.db serve --listen 192.0.2.20:8095
 ```
 
 The database is opened read-only, and must already be at this binary's
@@ -728,7 +731,7 @@ researcher --instance /var/lib/researcher serve
 # Or name them; --profiles is the profiles directory, such as a checkout of
 # the profiles repository, and --model (or RESEARCHER_LLM_MODEL) picks whose
 # verdicts count.
-./target/release/researcher --db data/researcher.db \
+../../target/release/researcher --db data/researcher.db \
   --profiles profiles-repo/profiles \
   serve --model Qwen/Qwen4-35B-A3B/gguf/q4_k_m
 ```
@@ -832,7 +835,7 @@ instead of harvesting arXiv. An instance whose `config.toml` sets `from` does
 the same on a plain `fetch`.
 
 ```sh
-./target/release/researcher --db work.db fetch --from http://producer.example:8095
+../../target/release/researcher --db work.db fetch --from http://producer.example:8095
 ```
 
 It requests pages of 10,000 rows (`--page-size`) after the cursor it stored
@@ -883,7 +886,7 @@ An instance is a directory holding one researcher's settings and data: its
 `config.toml`, database, profiles, digests and logs. `--instance <dir>`, or
 `RESEARCHER_INSTANCE`, selects one. Without it, the database is `researcher.db` (or `--db`, or
 `$RESEARCHER_DB`) and profiles are read from `profiles/`, both relative to
-the current directory, and the scripts use `data/`. In this repository's root that
+the current directory, and the scripts use `data/`. In `crates/researcher/` that
 `profiles/` has no profiles of its own (only `profiles/examples/`, which is
 not read), so a judge run there needs `--profiles` or an instance.
 
@@ -975,7 +978,7 @@ here; data only flows from the producer to it.
 3. Pull once by hand; the first pull copies every paper:
 
    ```sh
-   ./target/release/researcher --instance ~/research-work fetch
+   ../../target/release/researcher --instance ~/research-work fetch
    ```
 
 4. Install its daily job under its own label, at a time after the
@@ -1001,7 +1004,7 @@ installs:
   `/usr/share/researcher/scripts`,
   with a file `/usr/share/researcher/packaged` that marks this copy. There,
   `RESEARCHER` defaults to `/usr/bin/researcher` instead of
-  `target/release/researcher`, and the scripts exit 1 unless
+  `../../target/release/researcher`, and the scripts exit 1 unless
   `INSTANCE` is set (the `data/` defaults of `daily.sh` and `backfill.sh`
   would be under `/usr/share/researcher`);
 - `researcher-daily.service`, `researcher-daily.timer`,
@@ -1151,20 +1154,25 @@ ls /var/lib/researcher/logs/daily/                        # daily.sh's log, one 
 ## Test
 
 ```sh
-cargo test
+cargo test -p researcher
 bash tests/scripts.sh
 ```
+
+`tests/contract.rs` runs `match post` and `match feedback`'s calls against
+this repository's autobahn server, in the same process. `tests/autobahn.rs`
+runs them against a fake server that answers from captured responses and can
+fail in ways the real one does not on request.
 
 `tests/scripts.sh` runs `daily.sh`, `backfill.sh` and `post.sh` against a
 fake `researcher` binary in a scratch directory and checks the arguments each
 call gets. It makes no network request and does not touch `data/`.
 `daily.sh` and `backfill.sh` run on macOS and Linux; `install-daily.sh`
 is macOS only (launchd); on Linux the Debian package's systemd timer
-schedules `daily.sh`. rack-ci runs the `lint` check (`cargo fmt`, `cargo
-clippy`) and the `test` check (both test commands) on the pi target for
-every pull request, as `.rack-ci.toml` defines.
+schedules `daily.sh`. rack-ci's `researcher` check (`.rack-ci.toml` at the
+root of the repository) runs both, with `cargo fmt` and `cargo clippy`, on
+the pi target for each pull request that can affect this crate.
 
-`DISPOSABLE_VM=1 bash tests/package.sh` builds the package with
+`DISPOSABLE_VM=1 bash tests/package.sh` builds the package with the repository's
 `.rack-release.sh`, installs it, and runs `researcher-daily.service`,
 `researcher-post.service`, `researcher-feedback.service` and
 `researcher-serve.service` against a scratch instance with a fake
@@ -1172,11 +1180,16 @@ every pull request, as `.rack-ci.toml` defines.
 packages and changes users, `/etc` and `/var/lib/researcher`, so run it
 only in a disposable Debian 13 VM.
 
-A `v<version>` tag, where `<version>` is `Cargo.toml`'s, releases: rack-ci's
-`[release]` job runs `.rack-release.sh` on the x86 target and publishes the
-`.deb` in `dist/` to the internal apt repository. The script refuses any
-other tag. rack-ci runs it only if its own configuration also enables
-releases for this repository.
+### Releasing
+
+The crate keeps its own version, apart from the workspace's. A `v*` tag names
+the workspace version, and the repository's `.rack-release.sh` builds
+`autobahn-server` for every tag and `researcher` only when the apt repository
+does not have this crate's version yet. To release a change to this crate,
+raise `version` in its `Cargo.toml` (and `Cargo.lock`) in the same pull
+request; the next `v*` tag publishes it. Without the new version the tag
+publishes nothing for it, and the release log says `researcher <version> is
+already published`.
 
 ## License
 
