@@ -376,7 +376,7 @@ Decided in the build:
   task, as the design states; a project with backlog work and flags keeps
   "N in backlog, nothing started".
 
-Tests: `crates/autobahn-server/tests/research_flags.rs` (9 tests,
+Tests: `crates/autobahn-server/tests/research_flags.rs` (10 tests,
 including the acceptance criterion and the research tool's two
 `search_tasks` calls), `actor_flags_through_the_binary` in `tests/cli.rs`,
 and the web tests in `web/test/`. Existing tests in `tests/intake.rs` and
@@ -388,6 +388,29 @@ of the nine tests (one run, both mutations at once).
 Measured once, debug build, in-memory SQLite: `project_brief` with 3,000
 hidden flag events and 25 work tasks took 16 ms. Not measured on the
 production database.
+
+Review of ed2a9a9 (a fresh `/cs:review`): 12 mutations, each killed; no
+code finding blocked. It measured `recent_activity` at 23,000 events, 3
+runs each on a debug build with an in-memory database: 28-36 ms with the
+filter, 29-31 ms without (now in `docs/design.md`). Answered after it:
+
+- Migration number: AB-535 (#156) took 0018, so `files_flags` is
+  `0019_files_flags.sql`, after a rebase onto main with #156 (657edf8).
+- A held actor's edit could keep a task out of `attention`: a triage
+  worker (held, no `files_flags`) that rewrote an open flag, or edited an
+  accepted one (which re-proposes it), left a task that still matched
+  `OPEN_FLAG`. `OPEN_FLAG` now also requires no `task_updated` event by
+  an actor other than the creator that set the title, body or acceptance
+  or changed the labels (657edf8). Test
+  `a_flag_edited_by_another_actor_returns_to_attention`; it fails with the
+  event condition made false, and with the creator exception removed
+  (one run each).
+- `OPEN_FLAG` is built from `RESEARCH_FLAG_LABEL`'s literal with
+  `concat!`, so the label is written once (657edf8).
+- The board's clear-`?ws=` and clear-`?state=` links and a column's "+N
+  more" keep a known `?proposed=` (4592f13).
+- `docs/design.md`: the intake gate no longer calls the paper finder held,
+  and the activity filter's cost is the measurement above (e65b55b).
 
 ## Left to do
 
