@@ -174,6 +174,7 @@ async fn serve() -> Result<()> {
         experiment_every = Some(std::time::Duration::from_millis(ms));
     }
     let experiments = (dispatcher.clone(), cli.token.clone(), state_dir.clone());
+    let sweep_token = cli.token.clone();
     let resumed = dispatcher.clone();
     let checkpoints = (
         state_dir.clone(),
@@ -212,7 +213,7 @@ async fn serve() -> Result<()> {
         ));
         // Then bound the job directories' disk use, now and hourly
         // (docs/design.md, "Job directories").
-        autobahn_client::service::sweep_every(resumed).await;
+        autobahn_client::service::sweep_every(resumed, sweep_token).await;
     });
     let tracker = Tracker::with_policy(&server, &cli.token, policy);
     let client = Client {

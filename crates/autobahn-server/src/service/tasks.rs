@@ -9,7 +9,7 @@ use super::groups::{
     SlotClaim, after_lease_cleared, check_slot_claim, fill_slot, group_claim_conflict, live_group,
     refuse_done, release_slot,
 };
-use super::handoffs::{agent_json, insert_handoff, validate_agent};
+use super::handoffs::{agent_json, insert_handoff, newest_claim_session, slot_job, validate_agent};
 use super::projects::refuse_merged;
 use super::workstreams::{normalize_labels, normalize_slug, set_labels};
 use super::{EventScope, OPEN_PROPOSED, Service, fts_query, new_id, push_visible};
@@ -899,25 +899,18 @@ impl Service {
         if state == TaskState::Done {
             refuse_done(&mut tx, &before).await?;
         }
-        // The releasing job: the `job` field, else the handoff's session
-        // id, else the session of the holder's newest claim.
-        let job_id: Option<String> = match job
-            .map(String::from)
-            .or_else(|| handoff.and_then(|h| h.agent.as_ref()?.session_id.clone()))
-        {
-            Some(j) => Some(j),
-            None if mine => sqlx::query_scalar(
-                "SELECT json_extract(data, '$.agent.session_id') FROM events \
-                 WHERE task_id = ? AND actor_id = ? AND kind = 'task_claimed' \
-                 ORDER BY id DESC LIMIT 1",
-            )
-            .bind(&id)
-            .bind(&actor.id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .flatten(),
-            None => None,
+        // The releasing job: the first of the `job` field, the handoff's
+        // session id and, for the holder, the session of its newest claim
+        // that fills a slot of the task's groups.
+        let session = handoff.and_then(|h| h.agent.as_ref()?.session_id.as_deref());
+        let claimed = if mine {
+            newest_claim_session(&mut tx, &id, &actor.id).await?
+        } else {
+            None
         };
+        let job_id = slot_job(&mut tx, &id, &[job, session, claimed.as_deref()])
+            .await?
+            .map(|(j, _)| j);
         let handoff_id = match handoff {
             Some(h) => Some(
                 insert_handoff(self, &mut tx, actor, &before, h, job_id.as_deref())

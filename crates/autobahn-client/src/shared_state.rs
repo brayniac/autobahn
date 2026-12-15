@@ -663,8 +663,8 @@ const REMOVED_KEEP_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// `require_record` is true, prune markers past their keep time. With
 /// `require_record` true, nothing is written when no record exists, because a
 /// branch no dispatch has a record for is nobody's job branch, and a worker
-/// that deleted the record must not buy silence for what it removes. Returns
-/// whether it wrote a marker.
+/// that deleted the record must not keep its removals off the informational
+/// line. Returns whether it wrote a marker.
 fn write_removal_marker(common: &Path, branch: &str, require_record: bool) -> bool {
     // Written relative to the opened directory, so a link in the directory's
     // place does not write a file wherever it points.
@@ -709,17 +709,19 @@ fn remove_removal_marker(common: &Path, branch: &str) {
 /// first snapshot fell between the first marker and `branch -D`.
 ///
 /// When `branch -D` fails, the marker is removed only if the branch still
-/// exists: if the branch is gone, another cleanup deleted it and its marker is
-/// valid, so it stays.
+/// exists: if the branch is gone, another cleanup normally deleted it, so the
+/// marker stays. If a worker deleted it between the check and `branch -D`, the
+/// marker keeps that deletion off the informational line.
 ///
 /// A branch that is already gone is left alone, marker included: this cleanup
 /// removed nothing, and a marker would take a worker's own deletion off that
 /// line. A `git show-ref` failure other than "missing" (exit 1) is returned as
 /// an error rather than treated as missing, so a caller does not drop the
-/// record of a branch that still exists. The marker outliving a process that
-/// dies before its `branch -D` is harmless: the branch, its config and its
-/// record all stay, and a job that starts later ignores a marker that predates
-/// its first snapshot.
+/// record of a branch that still exists. A process that dies before its
+/// `branch -D` leaves the marker, the branch, its config and its record. A job
+/// that starts later ignores the marker, because it predates that job's first
+/// snapshot. If the worker of a job already running deletes the branch later,
+/// the marker keeps that deletion off the informational line.
 pub async fn delete_job_branch(repo: &Repo, branch: &str) -> Result<()> {
     if !branch_exists(repo, branch).await? {
         return Ok(());

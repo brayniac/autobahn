@@ -62,8 +62,8 @@ pub const INTAKE_HELD: &str = "held";
 
 pub use autobahn_types::{
     AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Detail, Handoff, HandoffAck,
-    NewAttempt, NewHandoff, NewReview, ProjectStatus, Review, ReviewAck, TaskState, TextSource,
-    Verdict,
+    NewAttempt, NewHandoff, NewReview, ProjectStatus, Review, ReviewAck, SiblingRef, TaskState,
+    TextSource, Verdict,
 };
 
 #[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
@@ -582,16 +582,11 @@ pub struct GroupAttempt {
     /// Other jobs' ids found in its trajectory; None when the search did not
     /// run.
     pub sibling_refs: Option<Vec<SiblingRef>>,
+    /// The head of the remote's default branch when its job started; None
+    /// when the client did not record it.
+    pub default_branch_commit: Option<String>,
     /// The newest review's verdict; None when unreviewed.
     pub verdict: Option<Verdict>,
-}
-
-/// A sibling job's id found in an attempt's trajectory.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct SiblingRef {
-    pub job: String,
-    /// Where it appeared.
-    pub sources: Vec<String>,
 }
 
 /// A recorded choice among a group's attempts.

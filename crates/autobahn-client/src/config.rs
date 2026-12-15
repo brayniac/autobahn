@@ -126,6 +126,18 @@ pub struct Config {
     /// added.
     #[serde(default)]
     pub review: ReviewConfig,
+    /// The names a worker's agent registers the autobahn MCP servers under.
+    /// The results of their tools are the source `server` in an attempt's
+    /// `sibling_refs` (docs/design.md, "Attempts are not independent").
+    /// Default `["autobahn", "autobahn-client"]`. `autobahn_mcp_servers` in
+    /// a worker's table replaces it for that worker. A client.toml with
+    /// this key is refused by clients from before it was added.
+    pub autobahn_mcp_servers: Option<Vec<String>>,
+}
+
+/// The MCP server names docs/agents.md registers.
+pub fn default_mcp_servers() -> Vec<String> {
+    vec!["autobahn".to_string(), "autobahn-client".to_string()]
 }
 
 /// The `[review]` table: whether `review_tier`'s tier is used, and the
@@ -574,9 +586,26 @@ pub struct WorkerConfig {
     /// merges, cherry-picks, reverts and `git rebase` (not `--apply`), and
     /// by the client to its own commit.
     pub attribution: Option<String>,
+    /// Replaces the top-level `autobahn_mcp_servers` for this worker, for a
+    /// `command` that starts the agent in a profile with other MCP server
+    /// names. A client.toml with this key is refused by clients from before
+    /// it was added. Never written to a job's `spec.json` worker table; the
+    /// spec carries the resolved list.
+    #[serde(default, skip_serializing)]
+    pub autobahn_mcp_servers: Option<Vec<String>>,
 }
 
 impl Config {
+    /// The MCP server names that count as autobahn's for `worker`: its own
+    /// list, else the top-level one, else [`default_mcp_servers`].
+    pub fn mcp_servers(&self, worker: &WorkerConfig) -> Vec<String> {
+        worker
+            .autobahn_mcp_servers
+            .clone()
+            .or_else(|| self.autobahn_mcp_servers.clone())
+            .unwrap_or_else(default_mcp_servers)
+    }
+
     /// `$AUTOBAHN_CONFIG`, else `$XDG_CONFIG_HOME/autobahn/client.toml`, else
     /// `~/.config/autobahn/client.toml`.
     pub fn default_path() -> Option<PathBuf> {
@@ -809,6 +838,7 @@ mod tests {
             trajectory_stdout: false,
             attribution: None,
             model_name: None,
+            autobahn_mcp_servers: None,
         }
     }
 
@@ -1120,6 +1150,26 @@ mod tests {
                 .unwrap(),
             "tok"
         );
+    }
+
+    /// A worker's `autobahn_mcp_servers` replaces the top-level list, which
+    /// replaces the default.
+    #[test]
+    fn autobahn_mcp_servers_per_worker_top_level_and_default() {
+        let worker = "agent = \"pi\"\nbilling = \"local\"\ncommand = [\"pi\"]\n";
+        let of = |top: &str, own: &str| {
+            let c: Config =
+                toml::from_str(&format!("{top}\n[workers.w]\n{worker}{own}\n")).unwrap();
+            c.mcp_servers(&c.workers["w"])
+        };
+        let (top, own) = (
+            "autobahn_mcp_servers = [\"work-tracker\"]",
+            "autobahn_mcp_servers = [\"other\"]",
+        );
+        assert_eq!(of("", ""), ["autobahn", "autobahn-client"]);
+        assert_eq!(of(top, ""), ["work-tracker"]);
+        assert_eq!(of(top, own), ["other"]);
+        assert_eq!(of("", own), ["other"]);
     }
 
     #[test]

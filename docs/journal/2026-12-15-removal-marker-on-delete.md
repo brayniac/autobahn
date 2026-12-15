@@ -4,7 +4,7 @@ opened: 2026-12-15
 updated: 2026-12-15
 task: AB-560
 branch: task/ab-560
-prs: []
+prs: [166]
 ---
 # Job-branch removal markers: write only on `branch -D`, before and after
 
@@ -48,8 +48,9 @@ Neither gap affected `config: changed`.
     gone, another cleanup's marker stays.
   - `forget_job_branch` only removes the record file and writes no marker.
 - `crates/autobahn-client/src/dispatch.rs` (`remove_worktree_parts`,
-  `remove_worktree`) and `crates/autobahn-client/src/complete.rs` (`cleanup`)
-  call `shared_state::delete_job_branch`.
+  `remove_worktree`), `crates/autobahn-client/src/complete.rs` (`cleanup`) and
+  `crates/autobahn-client/src/supervisor.rs` (`forget_group_branch`, added by
+  AB-537 in #174) call `shared_state::delete_job_branch`.
 - `docs/design.md`: updated the removal-marker specification to cover the
   pre- and post-delete writes, conditional rollback, process death between
   marker and delete, and removed the AB-193 exception sentence for cleanups of
