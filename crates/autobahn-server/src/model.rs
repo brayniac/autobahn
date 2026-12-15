@@ -429,3 +429,77 @@ pub struct Group {
     pub selected: bool,
     pub slots: Vec<GroupSlot>,
 }
+
+/// A group with its attempts and its newest selection.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct GroupDetail {
+    pub group: Group,
+    /// By slot. Read an attempt's content with list_attempts or the export.
+    pub attempts: Vec<GroupAttempt>,
+    /// The selection that counts; None until select_attempt records one.
+    pub selection: Option<Selection>,
+}
+
+/// One attempt of a group, without its prompt, trajectory or diff.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct GroupAttempt {
+    /// The attempt id, for review_attempt and select_attempt.
+    pub id: String,
+    pub job_id: Option<String>,
+    pub worker: Option<String>,
+    /// The slot its job filled.
+    pub slot: Option<i64>,
+    /// When its job claimed the slot (RFC 3339).
+    pub started_at: Option<String>,
+    pub outcome: AttemptOutcome,
+    pub code: Option<CodeRef>,
+    /// Other jobs' ids found in its trajectory; None when the search did not
+    /// run.
+    pub sibling_refs: Option<Vec<SiblingRef>>,
+    /// The newest review's verdict; None when unreviewed.
+    pub verdict: Option<Verdict>,
+}
+
+/// A sibling job's id found in an attempt's trajectory.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct SiblingRef {
+    pub job: String,
+    /// Where it appeared.
+    pub sources: Vec<String>,
+}
+
+/// A recorded choice among a group's attempts.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct Selection {
+    /// The attempt that goes forward; None for none.
+    pub chosen: Option<String>,
+    /// Tiers of accepted attempt ids, best first; a tier of more than one is
+    /// a tie.
+    pub ranking: Vec<Vec<String>>,
+    pub reason: String,
+    /// Display name of the actor that selected.
+    pub selected_by: String,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    /// The task handoff written for the chosen attempt.
+    pub handoff_id: Option<String>,
+    /// RFC 3339.
+    pub created_at: String,
+}
+
+/// What select_attempt recorded. The reason is not repeated.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SelectionAck {
+    pub id: String,
+    pub group: String,
+    /// Task reference, e.g. "WEB-12".
+    pub task: String,
+    pub chosen: Option<String>,
+    pub ranking: Vec<Vec<String>>,
+    /// The task's new current handoff, for a chosen attempt.
+    pub handoff_id: Option<String>,
+    /// The task's state after the selection.
+    pub task_state: String,
+    /// RFC 3339.
+    pub created_at: String,
+}

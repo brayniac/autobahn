@@ -35,6 +35,13 @@ and a `v<digit>` tag builds the server's Debian package.
   `pickup`, the dispatch prompt, attention's open questions) skips it.
   `get_task` shows the task's group. No client creates groups yet, so a
   task without one behaves as before.
+- autobahn-server: choosing among an attempt group's attempts (AB-536). New
+  MCP tools `select_attempt`, `list_groups` and `get_group`.
+  `select_attempt` records a chosen attempt (or none) and ranked tiers of
+  the accepted ones; a full ranking is required with three or more. With a
+  chosen attempt, its commit and handoff become the task's current handoff;
+  with none, the task goes to ready. `catch_up` reports `group_created`,
+  `group_abandoned` and `attempt_selected`.
 
 ### Added
 

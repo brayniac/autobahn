@@ -284,6 +284,16 @@ with the group's state, and adds a test that a forced release naming a
 slot's job leaves the slot claimed. Each of the three tests was seen red
 with its code reverted. Outcome open: implementation tasks 2 to 8.
 
+Implementation task 2 (AB-536, branch `task/ab-536`) is done on its branch:
+`select_attempt`, `list_groups` and `get_group` in
+`crates/autobahn-server/src/service/selections.rs`, the three tools in
+`mcp.rs`, the `catch_up` kinds in `attention.rs`, and tests in
+`crates/autobahn-server/tests/groups.rs`. What the implementation settled is
+in `docs/design.md`, "As built: choosing and the reads". One gap in the
+design is recorded there and not closed: a selection of none after a
+selection of an attempt writes no handoff, so the earlier selection's commit
+stays the task's current handoff.
+
 ## Prior work
 
 - `docs/design.md` "Exporting" already says same-prompt pairs cannot come
@@ -385,8 +395,10 @@ owner set the stage 2 limit at 30 minutes (recorded with AB-535).
 
 ## Left to do
 
-- Implementation tasks 2 to 8 (`docs/design.md`, "Attempt groups",
-  "Implementation tasks"). Task 1 (AB-535) is on its branch.
+- Implementation tasks 3 to 8 (`docs/design.md`, "Attempt groups",
+  "Implementation tasks"). Task 1 is AB-535, task 2 AB-536.
+- Decide what a selection of none does to the handoff of an earlier
+  selection.
 - `record_attempt` accepting `sibling_refs`: the column exists; the field
   comes with the client's search in task 3.
 - Compute the first median saving over the twin pairs and compare it with

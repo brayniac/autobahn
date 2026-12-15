@@ -13,17 +13,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::brief::{ProjectBriefShort, ProjectBriefView, TaskAck, TaskItem, TaskView};
 use crate::model::{
-    Actor, AgentInfo, Attempt, Customer, Detail, Doc, DocHit, DocSummary, Group, Handoff,
-    HandoffAck, JobOutcome, NewHandoff, NewReview, Project, ProjectStatus, ReviewAck, Task,
-    TaskState, Workstream, WorkstreamState,
+    Actor, AgentInfo, Attempt, Customer, Detail, Doc, DocHit, DocSummary, Group, GroupDetail,
+    GroupState, Handoff, HandoffAck, JobOutcome, NewHandoff, NewReview, Project, ProjectStatus,
+    ReviewAck, SelectionAck, Task, TaskState, Workstream, WorkstreamState,
 };
 use crate::service::accounting::{
     AttemptUsage, LeadMark, NewLeadUsage, ProjectUsage, RecordedLeadUsage, TaskUsage, UsageByDay,
 };
 use crate::service::scorecard::Scorecard;
 use crate::service::{
-    AttentionItem, CatchUp, CatchUpQuery, DocScope, GroupClaim, GroupJobsAdded, NewGroup, NewTask,
-    NewWorkstream, Service, TaskFilter, TaskPatch, WorkstreamPatch,
+    AttentionItem, CatchUp, CatchUpQuery, DocScope, GroupClaim, GroupJobsAdded, NewGroup,
+    NewSelection, NewTask, NewWorkstream, Service, TaskFilter, TaskPatch, WorkstreamPatch,
 };
 
 const INSTRUCTIONS: &str = "autobahn tracks tasks and project knowledge for a team of people and agents.
@@ -495,6 +495,22 @@ pub struct WriteDocArgs {
     /// Version you read before editing (0 for a new doc). The write fails if
     /// the doc changed since. Always set this when updating.
     pub base_version: Option<i64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ListGroupsArgs {
+    /// Project key. Omit for every project you can see.
+    pub project: Option<String>,
+    /// Task reference, e.g. "WEB-12".
+    pub task: Option<String>,
+    /// Only groups in this state.
+    pub state: Option<GroupState>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct GetGroupArgs {
+    /// The group id.
+    pub group: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1099,6 +1115,46 @@ impl Mcp {
     }
 
     #[tool(
+        description = "Record which attempt of a finished (or abandoned) attempt group goes forward. chosen is an attempt id, or null for none. Review every succeeded attempt first (review_attempt); only attempts that succeeded, were not replaced and whose newest review is accept can be chosen or ranked. ranking is tiers of attempt ids, best first, listing every accepted attempt with chosen in the first tier; it is required when three or more are accepted. With a chosen attempt, its commit and handoff become the task's current handoff, so pickup and dispatch start from it; with null the task goes to ready. Deletes nothing; calling again records a new selection that replaces the last. Refused while the task has a lease, and for an actor that cannot accept or that ran a job of the group."
+    )]
+    async fn select_attempt(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<NewSelection>,
+    ) -> Out<SelectionAck> {
+        let a = actor(&parts)?;
+        out(self.svc.select_attempt(&a, &p).await)
+    }
+
+    #[tool(
+        description = "Attempt groups, newest first, with their slots, optionally of one project, task or state. At most 100. get_group adds a group's attempts and selection."
+    )]
+    async fn list_groups(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ListGroupsArgs>,
+    ) -> Out<List<Group>> {
+        let a = actor(&parts)?;
+        list(
+            self.svc
+                .list_groups(&a, p.project.as_deref(), p.task.as_deref(), p.state)
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "One attempt group: its slots, each attempt's id, job, worker, slot, start time, outcome, code, sibling_refs and newest verdict, and the newest selection. No prompt, trajectory or diff."
+    )]
+    async fn get_group(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<GetGroupArgs>,
+    ) -> Out<GroupDetail> {
+        let a = actor(&parts)?;
+        out(self.svc.get_group(&a, &p.group).await)
+    }
+
+    #[tool(
         description = "Finish a task: move it to done (or review), clear the lease and record a summary of what was done. A held actor, or one that cannot claim, can complete only a task whose lease it holds and that has not expired. Returns the task's identity, state and lease, not its body."
     )]
     async fn complete_task(
@@ -1197,7 +1253,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed, updated or accepted, handoffs (title line and Left to do), attempts and review verdicts, expired leases; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include doc_written, project_created, project_updated, project_renamed, workstream_created and workstream_updated."
+        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed, updated or accepted, handoffs (title line and Left to do), attempts and review verdicts, expired leases, attempt groups created, abandoned and selected from; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include doc_written, project_created, project_updated, project_renamed, workstream_created and workstream_updated."
     )]
     async fn catch_up(
         &self,
