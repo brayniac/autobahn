@@ -1,0 +1,1235 @@
+//! Post flags as autobahn tasks (`match post`) and read the leads' answers
+//! back (`match feedback`). See docs/design-feedback.md, "Posting flags as
+//! tasks", "How a lead answers" and "Reading answers back", and
+//! docs/design-realtime.md, section 1, for which flags are candidates.
+
+use anyhow::{Context, Result, anyhow};
+use chrono::{DateTime, NaiveDate, SecondsFormat, TimeDelta, Utc};
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use crate::autobahn::{CallError, Client};
+use crate::db::Db;
+
+/// Label every posted task carries.
+pub const FLAG_LABEL: &str = "research-flag";
+
+/// How long after the last attempt on a `posted` row the next one is due: a
+/// retry of a row with a NULL `task_ref`, or a raise.
+const RETRY_AFTER: TimeDelta = TimeDelta::minutes(30);
+
+/// A row is old once the judgement it was posted for is more than this old
+/// ([`PostPlan::skip_old`]).
+const OLD_AFTER: TimeDelta = TimeDelta::days(7);
+
+/// Longest task title, in characters, `…` included.
+const MAX_TITLE_CHARS: usize = 120;
+
+/// What a task's acceptance criteria say.
+pub const ACCEPTANCE: &str =
+    "Labelled `relevant` or `not-relevant` and moved to done, with a one-sentence summary.";
+
+/// The per-profile label: `research-<profile>`.
+pub fn profile_label(profile: &str) -> String {
+    format!("research-{profile}")
+}
+
+/// The arXiv abstract page of a paper; every task body starts with it, and
+/// `match post` finds an earlier task by it.
+pub fn arxiv_link(paper_id: &str) -> String {
+    format!("https://arxiv.org/abs/{paper_id}")
+}
+
+/// What `match post` reads: the judgements of `model` under each mapped
+/// profile's current prompt, and the autobahn project key of each profile
+/// that has one.
+pub struct PostPlan {
+    /// No task is created before this UTC date, and a pair reported in a
+    /// digest dated before it, at its verdict or a stronger one, is not
+    /// posted.
+    pub post_from: NaiveDate,
+    /// Profile name to project key. Profiles left out get no tasks.
+    pub projects: BTreeMap<String, String>,
+    /// Profile name to the hash of its current prompt ([`Prompt::hash`]).
+    /// Only flags under it are posted or raised. A mapped profile must have
+    /// one.
+    ///
+    /// [`Prompt::hash`]: crate::judge::Prompt::hash
+    pub prompts: BTreeMap<String, String>,
+    /// The model whose flags are posted: the one the judge uses.
+    pub model: String,
+    /// Do not retry or raise a row whose judgement is more than 7 days old.
+    /// A pair with no `posted` row is attempted whatever its age.
+    pub skip_old: bool,
+    /// Count what would be created, recovered and raised, and make no call
+    /// and no write.
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct PostReport {
+    /// Tasks created.
+    pub created: usize,
+    /// Pairs whose task an earlier run created but did not record, found by
+    /// search and recorded.
+    pub recovered: usize,
+    /// Tasks raised to priority 2 because their weak flag turned strong.
+    pub raised: usize,
+    /// Pairs not posted this run because a call failed; tried again by a run
+    /// 30 minutes or more later. Old pairs are counted here only when
+    /// autobahn was unreachable ([`CallError::Unreachable`]).
+    pub failed: usize,
+    /// Weak flags turned strong whose task was already at priority 2 or
+    /// lower (a lead set it); recorded as strong without a change.
+    pub already_high: usize,
+    /// Weak flags turned strong whose task autobahn reports `not found` in
+    /// a project the actor can see; recorded as strong and not tried again.
+    pub missing: usize,
+    /// Tasks whose priority could not be raised; tried again by a run 30
+    /// minutes or more later. Old pairs are counted here only when autobahn
+    /// was unreachable.
+    pub raise_failed: usize,
+    /// Pairs judged more than 7 days ago that have a `posted` row left to
+    /// retry or raise, attempted or not, and such pairs first attempted and
+    /// failed this run.
+    pub old: usize,
+    /// Those of `old` that this run attempted.
+    pub old_attempted: usize,
+    /// Those of `old` that failed other than by autobahn being unreachable.
+    /// They are in neither `failed` nor `raise_failed`.
+    pub old_failed: usize,
+    /// Pairs of mapped profiles flagged under the current prompt by a model
+    /// other than [`PostPlan::model`], with no `posted` row, that would
+    /// otherwise be candidates. They are not posted.
+    pub other_model: usize,
+    /// With [`PostPlan::dry_run`]: tasks a run would create (fresh
+    /// candidates), rows it would search for, and raises it would make.
+    pub would_create: usize,
+    pub would_recover: usize,
+    pub would_raise: usize,
+    pub last_error: Option<String>,
+}
+
+/// The statement that creates the partial index the candidate query uses.
+/// [`crate::db::Db::open`] runs it; see [`crate::db::FLAGS_INDEX`].
+pub use crate::db::FLAGS_INDEX;
+
+/// The rule that a pair reported before `post_from` (`?4`), at the
+/// verdict of judgement `j` or a stronger one, is not posted: `strong`
+/// covers both verdicts, `weak` covers `weak`.
+macro_rules! not_reported_before {
+    ($j:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM digested d WHERE d.paper_id = ",
+            $j,
+            ".paper_id AND d.profile = ",
+            $j,
+            ".profile AND d.digest < ?4 AND (d.verdict = 'strong' OR d.verdict = ",
+            $j,
+            ".verdict))"
+        )
+    };
+}
+
+/// The candidate query, run once per mapped profile with `?1` the model,
+/// `?2` the profile, `?3` its current prompt hash and `?4` `post_from`.
+/// It returns the pair's flags under that prompt that have no `posted` row
+/// and were not reported before `post_from` (to create), and those whose
+/// task was created weak, is not answered, and are now strong (to raise).
+/// The filter is spelled `verdict IN ('strong', 'weak')` as in
+/// [`FLAGS_INDEX`], or SQLite does not use the partial index.
+pub const CANDIDATES: &str = concat!(
+    "SELECT j.paper_id, j.verdict, j.judged_at, coalesce(p.title, ''),
+            coalesce(p.abstract, ''), x.paper_id IS NOT NULL, x.task_ref,
+            x.verdict, x.posted_at
+     FROM judgements j
+     JOIN papers p ON p.id = j.paper_id
+     LEFT JOIN posted x ON x.paper_id = j.paper_id AND x.profile = j.profile
+     WHERE j.model = ?1 AND j.profile = ?2 AND j.prompt = ?3
+       AND j.verdict IN ('strong', 'weak')
+       AND p.deleted = 0
+       AND ((x.paper_id IS NULL AND ",
+    not_reported_before!("j"),
+    ")
+            OR (x.task_ref IS NOT NULL AND x.verdict = 'weak' AND j.verdict = 'strong'
+                AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.task_ref = x.task_ref)))"
+);
+
+/// The pair `?5`'s flag by model `?1` under profile `?2`'s current prompt
+/// `?3`, if the pair is a candidate apart from its `posted` row.
+const CURRENT_FLAG: &str = concat!(
+    "SELECT j.verdict, j.judged_at FROM judgements j JOIN papers p ON p.id = j.paper_id
+     WHERE j.model = ?1 AND j.profile = ?2 AND j.prompt = ?3 AND j.paper_id = ?5
+       AND j.verdict IN ('strong', 'weak') AND p.deleted = 0 AND ",
+    not_reported_before!("j")
+);
+
+/// Flags under profile `?2`'s current prompt `?3` by a model other than
+/// `?1` on pairs that have no `posted` row, no flag from `?1` under the
+/// prompt, and were not reported before `post_from` `?4`.
+const OTHER_MODELS: &str = concat!(
+    "SELECT o.paper_id, o.model, o.judged_at FROM judgements o
+     JOIN papers p ON p.id = o.paper_id
+     WHERE o.profile = ?2 AND o.prompt = ?3 AND o.model != ?1
+       AND o.verdict IN ('strong', 'weak') AND p.deleted = 0
+       AND NOT EXISTS (SELECT 1 FROM posted x
+                       WHERE x.paper_id = o.paper_id AND x.profile = o.profile)
+       AND NOT EXISTS (SELECT 1 FROM judgements m
+                       WHERE m.paper_id = o.paper_id AND m.profile = o.profile
+                         AND m.model = ?1 AND m.prompt = ?3
+                         AND m.verdict IN ('strong', 'weak'))
+       AND ",
+    not_reported_before!("o")
+);
+
+/// A pair to act on.
+struct Candidate {
+    paper_id: String,
+    profile: String,
+    /// The pair's flag by the plan's model under the profile's current
+    /// prompt. None for a NULL-ref row whose pair is not a candidate: it is
+    /// searched for, and not created.
+    verdict: Option<String>,
+    title: String,
+    abstract_text: String,
+    /// `posted.verdict`, if there is a row.
+    posted_verdict: Option<String>,
+    /// `posted.posted_at`: the last attempt on the row.
+    posted_at: Option<DateTime<Utc>>,
+    /// When the judgement that sets the pair's age was made: for a fresh
+    /// candidate or a raise, its flag under the current prompt; for a
+    /// NULL-ref row, the earliest judgement of the pair under
+    /// `posted.prompt`. None if there is none, which counts as old.
+    judged_at: Option<DateTime<Utc>>,
+    action: Action,
+}
+
+impl Candidate {
+    /// Whether the last attempt on the `posted` row is 30 minutes old.
+    fn due(&self, now: DateTime<Utc>) -> bool {
+        self.posted_at.is_none_or(|t| now - t >= RETRY_AFTER)
+    }
+
+    fn old(&self, now: DateTime<Utc>) -> bool {
+        self.judged_at.is_none_or(|t| now - t > OLD_AFTER)
+    }
+}
+
+/// What a run does with a candidate.
+enum Action {
+    /// No `posted` row: insert one and create the task.
+    Create,
+    /// A row with a NULL `task_ref`: look for the task, else create it if
+    /// the pair is a candidate.
+    Recover,
+    /// A weak flag turned strong, with this task ref.
+    Raise(String),
+}
+
+/// Every pair a run may act on, read in full before the first write: a
+/// read statement left open across a write would hold a read transaction
+/// from before the judge's later commits, and the write would fail with
+/// `SQLITE_BUSY_SNAPSHOT`.
+fn candidates(db: &Db, plan: &PostPlan, today: NaiveDate) -> Result<Vec<Candidate>> {
+    let mut out = Vec::new();
+    let post_from = plan.post_from.to_string();
+    for profile in plan.projects.keys() {
+        let prompt = plan
+            .prompts
+            .get(profile)
+            .with_context(|| format!("profile {profile} has a project and no prompt"))?;
+        let mut stmt = db.conn.prepare_cached(CANDIDATES)?;
+        let rows = stmt.query_map(params![plan.model, profile, prompt, post_from], |r| {
+            let task_ref: Option<String> = r.get(6)?;
+            let has_row: bool = r.get(5)?;
+            Ok(Candidate {
+                paper_id: r.get(0)?,
+                profile: profile.clone(),
+                verdict: Some(r.get(1)?),
+                judged_at: time(r.get(2)?),
+                title: r.get(3)?,
+                abstract_text: r.get(4)?,
+                posted_verdict: r.get(7)?,
+                posted_at: time(r.get(8)?),
+                action: match (has_row, task_ref) {
+                    (true, Some(t)) => Action::Raise(t),
+                    _ => Action::Create,
+                },
+            })
+        })?;
+        for c in rows {
+            let c = c?;
+            // The date gate: before post_from, no task is created.
+            if matches!(c.action, Action::Create) && today < plan.post_from {
+                continue;
+            }
+            out.push(c);
+        }
+    }
+    out.extend(null_refs(db, plan, today)?);
+    out.sort_by(|a, b| {
+        (a.judged_at, &a.paper_id, &a.profile).cmp(&(b.judged_at, &b.paper_id, &b.profile))
+    });
+    Ok(out)
+}
+
+/// The (paper id, profile) pairs that await a task on `today`: those a run
+/// of `match post` would create a task for, and those with a NULL
+/// `task_ref` that are still candidates, whether or not their retry is due.
+/// The progress pages count these.
+pub fn awaiting_task(
+    db: &Db,
+    plan: &PostPlan,
+    today: NaiveDate,
+) -> Result<BTreeSet<(String, String)>> {
+    Ok(candidates(db, plan, today)?
+        .into_iter()
+        .filter(|c| c.verdict.is_some() && !matches!(c.action, Action::Raise(_)))
+        .map(|c| (c.paper_id, c.profile))
+        .collect())
+}
+
+/// The `posted` rows of kind `flag` with a NULL `task_ref` whose profile is
+/// mapped, whatever the pair's current verdict, prompt or date.
+fn null_refs(db: &Db, plan: &PostPlan, today: NaiveDate) -> Result<Vec<Candidate>> {
+    let rows: Vec<Candidate> = {
+        let mut stmt = db.conn.prepare(
+            "SELECT x.paper_id, x.profile, x.verdict, x.posted_at,
+                    coalesce(p.title, ''), coalesce(p.abstract, ''),
+                    (SELECT min(k.judged_at) FROM judgements k
+                     WHERE k.paper_id = x.paper_id AND k.profile = x.profile
+                       AND k.prompt = x.prompt)
+             FROM posted x LEFT JOIN papers p ON p.id = x.paper_id
+             WHERE x.task_ref IS NULL AND x.kind = 'flag'",
+        )?;
+        stmt.query_map([], |r| {
+            Ok(Candidate {
+                paper_id: r.get(0)?,
+                profile: r.get(1)?,
+                verdict: None,
+                posted_verdict: Some(r.get(2)?),
+                posted_at: time(r.get(3)?),
+                title: r.get(4)?,
+                abstract_text: r.get(5)?,
+                judged_at: time(r.get(6)?),
+                action: Action::Recover,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    let mut out = Vec::new();
+    for mut c in rows {
+        if !plan.projects.contains_key(&c.profile) {
+            continue;
+        }
+        // The pair's current flag, if it is a candidate apart from its row.
+        if let Some(prompt) = plan.prompts.get(&c.profile)
+            && today >= plan.post_from
+        {
+            c.verdict = db
+                .conn
+                .query_row(
+                    CURRENT_FLAG,
+                    params![
+                        plan.model,
+                        c.profile,
+                        prompt,
+                        plan.post_from.to_string(),
+                        c.paper_id
+                    ],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+        }
+        out.push(c);
+    }
+    Ok(out)
+}
+
+/// Flags of the mapped profiles held back because another model gave them.
+#[derive(Debug, Default)]
+struct OtherModels {
+    /// Distinct pairs.
+    pairs: usize,
+    /// Pairs per model.
+    by_model: BTreeMap<String, usize>,
+    /// Pairs with a judgement under 24 hours old.
+    recent: usize,
+}
+
+fn other_models(
+    db: &Db,
+    plan: &PostPlan,
+    today: NaiveDate,
+    now: DateTime<Utc>,
+) -> Result<OtherModels> {
+    let mut o = OtherModels::default();
+    if today < plan.post_from {
+        return Ok(o);
+    }
+    let since = now - TimeDelta::hours(24);
+    for profile in plan.projects.keys() {
+        let Some(prompt) = plan.prompts.get(profile) else {
+            continue;
+        };
+        let mut stmt = db.conn.prepare_cached(OTHER_MODELS)?;
+        let rows = stmt
+            .query_map(
+                params![plan.model, profile, prompt, plan.post_from.to_string()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut pairs: BTreeMap<String, bool> = BTreeMap::new();
+        for (paper, model, at) in rows {
+            *o.by_model.entry(model).or_default() += 1;
+            let recent = time(at).is_some_and(|t| t > since);
+            *pairs.entry(paper).or_default() |= recent;
+        }
+        o.pairs += pairs.len();
+        o.recent += pairs.values().filter(|r| **r).count();
+    }
+    Ok(o)
+}
+
+/// Post every flag by the plan's model under its profile's current prompt
+/// whose profile has a project and that has no task yet, from
+/// `plan.post_from` on. Its `posted` row is committed with `task_ref` NULL
+/// before `create_task`, and a row found with `task_ref` NULL (a run
+/// stopped between the two, or a `create_task` whose outcome is unknown) is
+/// first looked for in its project ([`find`]), and created again only if
+/// the pair is still a candidate. So a pair is posted at most once provided
+/// a lost task can still be found in its project by its `research: ` title
+/// prefix and its arXiv link. A weak flag that turned strong under the
+/// current prompt gets its task raised from priority 3 to 2, unless an
+/// answer from the task is recorded ([`raise`]).
+///
+/// A call that fails skips the pair. `posted.posted_at` is set from `clock`
+/// before each `create_task`, recovery search and raise, and a row is
+/// retried or raised only once it is 30 minutes old. A row whose judgement
+/// is more than 7 days old is left alone with [`PostPlan::skip_old`];
+/// without it, its failures are counted apart ([`PostReport::old_failed`])
+/// unless autobahn was unreachable.
+///
+/// `connect` is called before the first pair that needs a call, and not at
+/// all if none does. Its error ends the run with no row written.
+pub fn run_post(
+    db: &mut Db,
+    connect: impl FnOnce() -> Result<Client, CallError>,
+    plan: &PostPlan,
+    mut clock: impl FnMut() -> DateTime<Utc>,
+) -> Result<PostReport> {
+    let mut r = PostReport::default();
+    let start = clock();
+    let today = start.date_naive();
+    if !db.has_flags_index()? {
+        tracing::warn!(
+            "the judgements_flags index is missing, so the candidate query scans \
+             judgements; create it with: {FLAGS_INDEX};"
+        );
+    }
+    let others = other_models(db, plan, today, start)?;
+    r.other_model = others.pairs;
+    if others.recent > 0 {
+        let models: Vec<String> = others
+            .by_model
+            .iter()
+            .map(|(m, n)| format!("{m} ({n})"))
+            .collect();
+        tracing::warn!(
+            "{} flagged pairs are from other models than {}, {} of them judged in the \
+             last 24 hours, and are not posted: {}. A backfill posts only with the \
+             instance's model (MODEL in /etc/researcher/daily.env, else [judge] model)",
+            others.pairs,
+            plan.model,
+            others.recent,
+            models.join(", ")
+        );
+    }
+    let mut projects = Projects::default();
+    let mut connect = Some(connect);
+    let mut session = None;
+    for c in candidates(db, plan, today)? {
+        let Some(project) = plan.projects.get(&c.profile) else {
+            continue;
+        };
+        let prompt = plan.prompts.get(&c.profile).map_or("", String::as_str);
+        let now = clock();
+        let old = c.old(now);
+        let first = matches!(c.action, Action::Create);
+        if !first {
+            if old {
+                r.old += 1;
+                if plan.skip_old {
+                    continue;
+                }
+            }
+            if !c.due(now) {
+                continue;
+            }
+            if old {
+                r.old_attempted += 1;
+            }
+        }
+        if plan.dry_run {
+            match c.action {
+                Action::Create => r.would_create += 1,
+                Action::Recover => r.would_recover += 1,
+                Action::Raise(_) => r.would_raise += 1,
+            }
+            continue;
+        }
+        let client = match &mut session {
+            Some(client) => client,
+            None => session.insert(connect.take().context("connected twice")?()?),
+        };
+        if first {
+            db.conn.execute(
+                "INSERT INTO posted (paper_id, profile, task_ref, kind, verdict, prompt, posted_at)
+                 VALUES (?1, ?2, NULL, 'flag', ?3, ?4, ?5)",
+                params![c.paper_id, c.profile, c.verdict, prompt, rfc3339(clock())],
+            )?;
+        }
+        let outcome = match &c.action {
+            Action::Create => {
+                create(db, client, project, &c, prompt, clock()).map(|()| r.created += 1)
+            }
+            Action::Recover => stamp(db, &c, clock())
+                .map_err(CallError::from)
+                .and_then(|()| find(db, client, project, &plan.projects, &c))
+                .and_then(|found| match found {
+                    Some(task_ref) => {
+                        set_task_ref(db, &c, &task_ref, stored_verdict(&c))?;
+                        tracing::info!(
+                            "{} {}: found {task_ref}, created by an earlier run",
+                            c.paper_id,
+                            c.profile
+                        );
+                        r.recovered += 1;
+                        Ok(())
+                    }
+                    None if c.verdict.is_some() => {
+                        create(db, client, project, &c, prompt, clock()).map(|()| r.created += 1)
+                    }
+                    None => Err(CallError::Transport(anyhow!(
+                        "no task found, and the pair is not flagged under its profile's \
+                         current prompt by {}, so it is not created; searching again in \
+                         30 minutes",
+                        plan.model
+                    ))),
+                }),
+            Action::Raise(task_ref) => stamp(db, &c, clock())
+                .map_err(CallError::from)
+                .and_then(|()| raise(db, client, &mut projects, &c, task_ref))
+                .map(|done| match done {
+                    Raise::Raised => r.raised += 1,
+                    Raise::AlreadyHigh => r.already_high += 1,
+                    Raise::Missing => r.missing += 1,
+                }),
+        };
+        let Err(e) = outcome else { continue };
+        match &c.action {
+            Action::Raise(task_ref) => tracing::warn!("raising {task_ref} to priority 2: {e:#}"),
+            _ => tracing::warn!("posting {} {}: {e:#}", c.paper_id, c.profile),
+        }
+        // A first attempt that failed leaves a row, which is old already.
+        if old && first {
+            r.old += 1;
+            r.old_attempted += 1;
+        }
+        if old && !matches!(e, CallError::Unreachable(_)) {
+            r.old_failed += 1;
+            continue;
+        }
+        match c.action {
+            Action::Raise(_) => r.raise_failed += 1,
+            Action::Create | Action::Recover => r.failed += 1,
+        }
+        r.last_error = Some(format!("{e:#}"));
+    }
+    if r.old > 0 {
+        tracing::warn!(
+            "{} pairs to retry or raise were judged more than 7 days ago: {} attempted, {} failed{}",
+            r.old,
+            r.old_attempted,
+            r.old_failed,
+            if plan.skip_old {
+                "; --skip-old leaves them to a run without it"
+            } else {
+                ""
+            }
+        );
+    }
+    Ok(r)
+}
+
+/// Record the time of an attempt on the pair's row.
+fn stamp(db: &Db, c: &Candidate, now: DateTime<Utc>) -> Result<()> {
+    db.conn.execute(
+        "UPDATE posted SET posted_at = ?3 WHERE paper_id = ?1 AND profile = ?2",
+        params![c.paper_id, c.profile, rfc3339(now)],
+    )?;
+    Ok(())
+}
+
+/// The verdict the pair's last `create_task` was sent with: [`create`]
+/// writes it to `posted.verdict` before each call.
+fn stored_verdict(c: &Candidate) -> &str {
+    c.posted_verdict
+        .as_deref()
+        .or(c.verdict.as_deref())
+        .unwrap_or("weak")
+}
+
+/// Record the pair's task and the verdict its priority was set for.
+fn set_task_ref(db: &Db, c: &Candidate, task_ref: &str, verdict: &str) -> Result<()> {
+    db.conn.execute(
+        "UPDATE posted SET task_ref = ?3, verdict = ?4 WHERE paper_id = ?1 AND profile = ?2",
+        params![c.paper_id, c.profile, task_ref, verdict],
+    )?;
+    Ok(())
+}
+
+/// What [`raise`] did.
+enum Raise {
+    /// The task was at priority 3 and is now at 2.
+    Raised,
+    /// The task was already at priority 2 or lower; it was left alone.
+    AlreadyHigh,
+    /// autobahn reports the task `not found`, and its project can be read.
+    Missing,
+}
+
+/// Raise the task of a weak flag that turned strong to priority 2, if its
+/// priority is above 2 (numerically 3), so a priority a lead set higher is
+/// not lowered. In every case but an error, `posted.verdict` becomes
+/// `strong` and the raise is not tried again.
+fn raise(
+    db: &Db,
+    client: &mut Client,
+    projects: &mut Projects,
+    c: &Candidate,
+    task_ref: &str,
+) -> Result<Raise, CallError> {
+    let outcome = match client.call("get_task", json!({"task": task_ref})) {
+        Err(e) if is_not_found(&e) => Raise::Missing,
+        Err(e) => return Err(e),
+        Ok(view) => {
+            let current = view
+                .get("task")
+                .and_then(|t| t.get("priority"))
+                .and_then(Value::as_i64)
+                .with_context(|| format!("get_task {task_ref} returned no priority"))?;
+            if current > 2 {
+                match client.call("update_task", json!({"task": task_ref, "priority": 2})) {
+                    Ok(_) => Raise::Raised,
+                    Err(e) if is_not_found(&e) => Raise::Missing,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                Raise::AlreadyHigh
+            }
+        }
+    };
+    if matches!(outcome, Raise::Missing) {
+        projects.visible(client, task_ref)?;
+        tracing::warn!(
+            "{} {}: {task_ref} not found; not raising it",
+            c.paper_id,
+            c.profile
+        );
+    }
+    db.conn
+        .execute(
+            "UPDATE posted SET verdict = 'strong' WHERE paper_id = ?1 AND profile = ?2",
+            params![c.paper_id, c.profile],
+        )
+        .map_err(anyhow::Error::from)?;
+    Ok(outcome)
+}
+
+/// Whether a call failed with a tool error whose message starts
+/// `not found`. autobahn answers this both for a task (or project) that
+/// does not exist and for one the token's actor cannot see, so on its own
+/// it does not show the task is gone; see [`Projects::visible`].
+fn is_not_found(e: &CallError) -> bool {
+    matches!(e, CallError::Tool { message, .. } if message.starts_with("not found"))
+}
+
+/// The project key of a task ref `KEY-N`.
+fn project_of(task_ref: &str) -> &str {
+    task_ref.rsplit_once('-').map_or(task_ref, |(k, _)| k)
+}
+
+/// Which projects the token's actor can see, asked once per project per
+/// run. A task `not found` in a project the actor can see is absent from
+/// it (for example after autobahn's database was restored). A task
+/// `not found` in a project the actor cannot see may exist on another
+/// autobahn instance or for another actor, so it is treated as a failed
+/// call and read again. A token for another instance whose actor can see
+/// a project with the same key is not caught.
+#[derive(Default)]
+struct Projects {
+    /// The error of a failed search: its message, and whether autobahn was
+    /// unreachable.
+    seen: HashMap<String, Result<(), (String, bool)>>,
+}
+
+impl Projects {
+    /// Ok if `search_tasks` on the task's project succeeds; otherwise the
+    /// error, for the caller to count as a failure.
+    fn visible(&mut self, client: &mut Client, task_ref: &str) -> Result<(), CallError> {
+        let project = project_of(task_ref);
+        let got = self.seen.entry(project.to_string()).or_insert_with(|| {
+            client
+                .call("search_tasks", json!({"project": project, "limit": 1}))
+                .map(|_| ())
+                .map_err(|e| (format!("{e:#}"), matches!(e, CallError::Unreachable(_))))
+        });
+        match got {
+            Ok(()) => Ok(()),
+            Err((e, unreachable)) => {
+                let error = anyhow!(
+                    "{task_ref} not found, and its project {project} cannot be read ({e}); \
+                     check [autobahn] url and token_file"
+                );
+                Err(if *unreachable {
+                    CallError::Unreachable(error)
+                } else {
+                    CallError::Transport(error)
+                })
+            }
+        }
+    }
+}
+
+/// Create the pair's task and record its ref. `posted.verdict` is set to
+/// the verdict sent, `posted.prompt` to the prompt hash of the judgement it
+/// comes from, and `posted_at` to `now`, before the call, so a task whose
+/// ref is lost is recovered with the verdict its priority was created for.
+/// A held actor's task comes back proposed, in backlog; its ref is recorded
+/// the same way.
+fn create(
+    db: &Db,
+    client: &mut Client,
+    project: &str,
+    c: &Candidate,
+    prompt: &str,
+    now: DateTime<Utc>,
+) -> Result<(), CallError> {
+    let verdict = c
+        .verdict
+        .as_deref()
+        .context("creating a task for no flag")?;
+    db.conn
+        .execute(
+            "UPDATE posted SET verdict = ?3, prompt = ?4, posted_at = ?5
+             WHERE paper_id = ?1 AND profile = ?2",
+            params![c.paper_id, c.profile, verdict, prompt, rfc3339(now)],
+        )
+        .map_err(anyhow::Error::from)?;
+    let ack = client.call(
+        "create_task",
+        json!({
+            "project": project,
+            "title": task_title(&c.title),
+            "body": task_body(&c.paper_id, &c.title, &c.abstract_text, project),
+            "acceptance": ACCEPTANCE,
+            "priority": priority(verdict),
+            "state": "backlog",
+            "labels": [FLAG_LABEL, profile_label(&c.profile)],
+        }),
+    )?;
+    let task_ref = ack
+        .get("ref")
+        .and_then(Value::as_str)
+        .with_context(|| format!("create_task returned no ref: {ack}"))?;
+    set_task_ref(db, c, task_ref, verdict)?;
+    if ack.get("proposed").and_then(Value::as_bool) == Some(true) {
+        tracing::info!(
+            "{} {}: created {task_ref}, proposed (the actor is held)",
+            c.paper_id,
+            c.profile
+        );
+    }
+    Ok(())
+}
+
+/// The profile names whose `research-<profile>` label marks a task as
+/// another pair's: the profiles in the run's plan, and every profile with
+/// a `posted` row. A profile unmapped or removed from the plan still has
+/// the rows its earlier run wrote, and its label still marks the task
+/// those rows are for, so recovery for another profile's pair does not take
+/// that task.
+fn profile_names(db: &Db, plan: &BTreeMap<String, String>) -> Result<BTreeSet<String>> {
+    let mut names: BTreeSet<String> = plan.keys().cloned().collect();
+    let mut stmt = db.conn.prepare("SELECT DISTINCT profile FROM posted")?;
+    for p in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        names.insert(p?);
+    }
+    Ok(names)
+}
+
+/// Look in `project` for a task an earlier run created for the pair: a
+/// `research: ` task whose body has the paper's arXiv link, whose ref no
+/// `posted` row has, and that carries no `research-<profile>` label of
+/// another profile ([`profile_names`]: the run's plan and the `posted`
+/// table), preferring one that carries this profile's label. Other
+/// `research-` labels a lead adds (`research-later`) do not count. The
+/// search does not filter by label, so a task whose labels the lead
+/// replaced is still found. Returns the task's ref.
+fn find(
+    db: &Db,
+    client: &mut Client,
+    project: &str,
+    plan: &BTreeMap<String, String>,
+    c: &Candidate,
+) -> Result<Option<String>, CallError> {
+    let profiles = profile_names(db, plan)?;
+    let found = client.call(
+        "search_tasks",
+        json!({
+            "project": project,
+            "query": c.paper_id,
+            "open_only": false,
+            "detail": "full",
+            "limit": 500,
+        }),
+    )?;
+    let link = arxiv_link(&c.paper_id);
+    let items = found
+        .get("items")
+        .and_then(Value::as_array)
+        .with_context(|| format!("search_tasks returned no items: {found}"))?;
+    let label = profile_label(&c.profile);
+    let mut matches = Vec::new();
+    for t in items {
+        let Some(task_ref) = t.get("ref").and_then(Value::as_str) else {
+            continue;
+        };
+        let ours = t
+            .get("title")
+            .and_then(Value::as_str)
+            .is_some_and(|x| x.starts_with("research: "))
+            && t.get("body")
+                .and_then(Value::as_str)
+                .is_some_and(|b| contains_link(b, &link));
+        if !ours {
+            continue;
+        }
+        let recorded: bool = db
+            .conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM posted WHERE task_ref = ?1)",
+                params![task_ref],
+                |r| r.get(0),
+            )
+            .map_err(anyhow::Error::from)?;
+        if recorded {
+            continue;
+        }
+        let labels: Vec<&str> = t
+            .get("labels")
+            .and_then(Value::as_array)
+            .map(|l| l.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let another_profiles = profiles
+            .iter()
+            .filter(|p| **p != c.profile)
+            .any(|p| labels.contains(&profile_label(p).as_str()));
+        if another_profiles {
+            continue;
+        }
+        let labelled = labels.contains(&label.as_str());
+        matches.push((!labelled, task_ref.to_string()));
+    }
+    // Stable: among equally labelled matches, the server's order is kept.
+    matches.sort_by_key(|(unlabelled, _)| *unlabelled);
+    Ok(matches.into_iter().next().map(|(_, r)| r))
+}
+
+/// Whether `body` contains `link` not followed by more of an id (so
+/// `.../2612.0001` does not match `.../2612.00012`).
+fn contains_link(body: &str, link: &str) -> bool {
+    body.match_indices(link).any(|(i, _)| {
+        body[i + link.len()..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '.' || ch == '/'))
+    })
+}
+
+/// Task priority for a verdict: 2 for strong, 3 for weak.
+fn priority(verdict: &str) -> i64 {
+    if verdict == "strong" { 2 } else { 3 }
+}
+
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `research: <title>`, whitespace collapsed, cut to 120 characters with a
+/// trailing `…`.
+pub fn task_title(title: &str) -> String {
+    let full = format!("research: {}", one_line(title));
+    if full.chars().count() <= MAX_TITLE_CHARS {
+        return full;
+    }
+    let cut: String = full.chars().take(MAX_TITLE_CHARS - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// The task body: the arXiv link, the title and abstract, the question and
+/// how to answer. It has nothing the judge wrote (verdict, reason,
+/// mechanism sentence, matched problems), so a lead's answer is not
+/// anchored to it, and a recall sample looks the same as a flag.
+pub fn task_body(paper_id: &str, title: &str, abstract_text: &str, project: &str) -> String {
+    format!(
+        "{link}\n\n\
+         **{title}**\n\n\
+         {abstract}\n\n\
+         ## Question\n\n\
+         Is this paper relevant to {project}, and if so, to which of its problems?\n\n\
+         ## How to answer\n\n\
+         1. Add the label `relevant` or `not-relevant`.\n\
+         2. Complete the task with a one-sentence summary: for `relevant`, the problem it \
+         bears on and how; for `not-relevant`, why not (for example, \"acts at the cluster \
+         scheduler, which {project} does not control\").\n\n\
+         A canceled task, or one completed with neither label, is recorded as no answer.\n",
+        link = arxiv_link(paper_id),
+        title = one_line(title),
+        abstract = one_line(abstract_text),
+    )
+}
+
+/// A lead's answer read from a task.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Answer {
+    /// The actor that completed or canceled the task.
+    pub source: String,
+    /// `relevant`, `not-relevant` or `none`.
+    pub answer: &'static str,
+    /// The completion summary, as given.
+    pub reason: Option<String>,
+    /// When the task was completed or canceled, RFC 3339.
+    pub answered_at: String,
+}
+
+/// The answer in a `get_task` result, or None while the task is open (a
+/// proposed task, in backlog, included).
+///
+/// A done task is `relevant` or `not-relevant` by its labels; with both or
+/// neither it is `none`. Its reason is the summary of its last
+/// `task_completed` event, and its source that event's actor (else the
+/// actor of the update that moved it to done). A canceled task is `none`,
+/// with no reason, from the actor that canceled it.
+pub fn answer(view: &Value) -> Result<Option<Answer>> {
+    let task = view.get("task").context("get_task result has no task")?;
+    let state = task
+        .get("state")
+        .and_then(Value::as_str)
+        .context("task has no state")?;
+    if !matches!(state, "done" | "canceled") {
+        return Ok(None);
+    }
+    let history: &[Value] = view
+        .get("history")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let str_at = |e: &Value, k: &str| e.get(k).and_then(Value::as_str).map(str::to_string);
+    // The event that put the task in its state: a completion to it, or an
+    // update whose state changed to it.
+    let ended = history.iter().rev().find(|e| {
+        let data = e.get("data");
+        match e.get("kind").and_then(Value::as_str) {
+            Some("task_completed") => {
+                data.and_then(|d| d.get("state")).and_then(Value::as_str) == Some(state)
+            }
+            Some("task_updated") => {
+                data.and_then(|d| d.get("state"))
+                    .and_then(|s| s.get("to"))
+                    .and_then(Value::as_str)
+                    == Some(state)
+            }
+            _ => false,
+        }
+    });
+    let completed = history
+        .iter()
+        .rev()
+        .find(|e| e.get("kind").and_then(Value::as_str) == Some("task_completed"));
+    let answered_at = ended
+        .and_then(|e| str_at(e, "at"))
+        .or_else(|| str_at(task, "updated_at"))
+        .context("task has no updated_at")?;
+    if state == "canceled" {
+        return Ok(Some(Answer {
+            source: ended
+                .and_then(|e| str_at(e, "actor"))
+                .unwrap_or_else(|| "unknown".into()),
+            answer: "none",
+            reason: None,
+            answered_at,
+        }));
+    }
+    let labels: Vec<&str> = task
+        .get("labels")
+        .and_then(Value::as_array)
+        .map(|l| l.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let answer = match (
+        labels.contains(&"relevant"),
+        labels.contains(&"not-relevant"),
+    ) {
+        (true, false) => "relevant",
+        (false, true) => "not-relevant",
+        _ => "none",
+    };
+    let reason = completed
+        .and_then(|e| e.get("data"))
+        .and_then(|d| d.get("summary"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let source = completed
+        .or(ended)
+        .and_then(|e| str_at(e, "actor"))
+        .unwrap_or_else(|| "unknown".into());
+    Ok(Some(Answer {
+        source,
+        answer,
+        reason,
+        answered_at,
+    }))
+}
+
+#[derive(Debug, Default)]
+pub struct FeedbackReport {
+    /// Tasks read.
+    pub read: usize,
+    /// Answers recorded, by answer.
+    pub relevant: usize,
+    pub not_relevant: usize,
+    pub none: usize,
+    /// Tasks still open.
+    pub open: usize,
+    /// Tasks autobahn reports `not found` in a project the actor can see
+    /// ([`Projects`]), recorded as no answer from
+    /// `missing` and not read again. Not counted in `read` or `none`.
+    pub missing: usize,
+    /// Tasks that could not be read; tried again next run.
+    pub failed: usize,
+    pub last_error: Option<String>,
+}
+
+/// Read every posted task that has no answer recorded under its ref, and
+/// record the answer of each one that is done or canceled. An answer from
+/// the web form does not stop the task's answer being read: the check is by
+/// task ref, not by pair. A task autobahn reports `not found` in a project
+/// the actor can see (absent from it, for example after autobahn's database
+/// was restored) is recorded as no answer with source `missing`, at `now`,
+/// so it is not read again. One whose project cannot be read either is
+/// counted as failed and read again next run.
+pub fn run_feedback(
+    db: &mut Db,
+    client: &mut Client,
+    now: DateTime<Utc>,
+) -> Result<FeedbackReport> {
+    let pending: Vec<(String, String, String)> = {
+        let mut stmt = db.conn.prepare(
+            "SELECT x.paper_id, x.profile, x.task_ref FROM posted x
+             WHERE x.task_ref IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.task_ref = x.task_ref)
+             ORDER BY x.posted_at, x.paper_id, x.profile",
+        )?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut r = FeedbackReport::default();
+    let mut projects = Projects::default();
+    for (paper_id, profile, task_ref) in pending {
+        let got = match client.call("get_task", json!({"task": task_ref})) {
+            Err(e) if is_not_found(&e) => {
+                if let Err(e) = projects.visible(client, &task_ref) {
+                    tracing::warn!("reading {task_ref}: {e:#}");
+                    r.failed += 1;
+                    r.last_error = Some(format!("{e:#}"));
+                    continue;
+                }
+                tracing::warn!(
+                    "{task_ref} not found; recording no answer for {paper_id} {profile}"
+                );
+                record(
+                    db,
+                    &paper_id,
+                    &profile,
+                    &task_ref,
+                    &Answer {
+                        source: MISSING_SOURCE.into(),
+                        answer: "none",
+                        reason: None,
+                        answered_at: rfc3339(now),
+                    },
+                )?;
+                r.missing += 1;
+                continue;
+            }
+            got => got
+                .map_err(anyhow::Error::from)
+                .and_then(|v| answer(&v).with_context(|| format!("get_task {task_ref}"))),
+        };
+        let a = match got {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::warn!("reading {task_ref}: {e:#}");
+                r.failed += 1;
+                r.last_error = Some(format!("{e:#}"));
+                continue;
+            }
+        };
+        r.read += 1;
+        let Some(a) = a else {
+            r.open += 1;
+            continue;
+        };
+        record(db, &paper_id, &profile, &task_ref, &a)?;
+        match a.answer {
+            "relevant" => r.relevant += 1,
+            "not-relevant" => r.not_relevant += 1,
+            _ => r.none += 1,
+        }
+    }
+    Ok(r)
+}
+
+/// The `feedback.source` of a task absent from a project the actor can see.
+pub const MISSING_SOURCE: &str = "missing";
+
+fn record(db: &Db, paper_id: &str, profile: &str, task_ref: &str, a: &Answer) -> Result<()> {
+    db.conn.execute(
+        "INSERT INTO feedback (paper_id, profile, source, answer, reason, task_ref, client, answered_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+        params![paper_id, profile, a.source, a.answer, a.reason, task_ref, a.answered_at],
+    )?;
+    Ok(())
+}
+
+/// The `posted` row of a pair: its task ref (None if NULL), if there is a
+/// row.
+pub fn posted_task(db: &Db, paper_id: &str, profile: &str) -> Result<Option<Option<String>>> {
+    Ok(db
+        .conn
+        .query_row(
+            "SELECT task_ref FROM posted WHERE paper_id = ?1 AND profile = ?2",
+            params![paper_id, profile],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// A stored RFC 3339 time; None if the column is NULL or does not parse.
+fn time(s: Option<String>) -> Option<DateTime<Utc>> {
+    Some(DateTime::parse_from_rfc3339(&s?).ok()?.to_utc())
+}
+
+fn rfc3339(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    /// The tool result in a captured response.
+    fn fixture(name: &str) -> Value {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/autobahn")
+            .join(name);
+        let body = std::fs::read_to_string(p).unwrap();
+        let m = crate::autobahn::sse_messages(&body).unwrap().remove(0);
+        m["result"]["structuredContent"].clone()
+    }
+
+    #[test]
+    fn an_open_task_has_no_answer() {
+        assert_eq!(answer(&fixture("get_task_ready.sse")).unwrap(), None);
+        // A backlog flag (trusted actor, not proposed).
+        let mut v = fixture("get_task_ready.sse");
+        v["task"]["state"] = json!("backlog");
+        assert_eq!(answer(&v).unwrap(), None);
+        // A held actor's task: proposed, in backlog.
+        v["task"]["proposed"] = json!(true);
+        assert_eq!(answer(&v).unwrap(), None);
+        // Completed to review is not an answer yet.
+        let mut v = fixture("get_task_done_relevant.sse");
+        v["task"]["state"] = json!("review");
+        assert_eq!(answer(&v).unwrap(), None);
+    }
+
+    #[test]
+    fn a_done_task_is_answered_by_its_labels() {
+        let v = fixture("get_task_done_relevant.sse");
+        assert_eq!(
+            answer(&v).unwrap(),
+            Some(Answer {
+                source: "alice/agent".into(),
+                answer: "relevant",
+                reason: Some(
+                    "Fixture capture: bears on the fetch problem through its paging scheme (test answer)."
+                        .into()
+                ),
+                answered_at: "2026-12-15T01:05:11Z".into(),
+            })
+        );
+        for (labels, want) in [
+            (json!(["not-relevant", "research-flag"]), "not-relevant"),
+            (json!(["research-flag"]), "none"),
+            (json!([]), "none"),
+            (json!(["not-relevant", "relevant"]), "none"),
+        ] {
+            let mut v = fixture("get_task_done_relevant.sse");
+            v["task"]["labels"] = labels.clone();
+            assert_eq!(answer(&v).unwrap().unwrap().answer, want, "{labels}");
+        }
+    }
+
+    #[test]
+    fn a_canceled_task_is_no_answer() {
+        let a = answer(&fixture("get_task_canceled.sse")).unwrap().unwrap();
+        assert_eq!(a.answer, "none");
+        assert_eq!(a.reason, None);
+        assert_eq!(a.source, "alice/agent");
+        assert_eq!(a.answered_at, "2026-12-15T01:05:11Z");
+    }
+
+    #[test]
+    fn titles_are_cut_to_fit() {
+        assert_eq!(task_title("A  short\n title"), "research: A short title");
+        let t = task_title(&"é".repeat(300));
+        assert_eq!(t.chars().count(), MAX_TITLE_CHARS);
+        assert!(t.ends_with('…'));
+    }
+
+    #[test]
+    fn a_link_matches_only_the_whole_id() {
+        let body = "see https://arxiv.org/abs/2612.00012\n";
+        assert!(contains_link(body, &arxiv_link("2612.00012")));
+        assert!(!contains_link(body, &arxiv_link("2612.0001")));
+        assert!(contains_link(
+            "https://arxiv.org/abs/2612.0001)",
+            &arxiv_link("2612.0001")
+        ));
+        assert!(!contains_link(
+            "https://arxiv.org/abs/2612.0001v2",
+            &arxiv_link("2612.0001")
+        ));
+    }
+}

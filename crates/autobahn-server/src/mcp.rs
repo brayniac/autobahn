@@ -1199,7 +1199,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Full-text search over knowledge docs. Returns matching docs with an excerpt; use read_doc for the full text."
+        description = "Full-text search over knowledge docs, indexed by markdown section. Matches docs containing any significant query word (common English stopwords are ignored unless every word is one; up to 64 distinct terms after stopword removal; terms of 3+ characters match as prefixes), ranked by BM25 with title and section heading weighted above body. Returns at most one hit per doc (its best-matching section, with snippet, section_heading capped at 200 characters, section_text capped at 1,500 characters, and section_truncated); limit counts docs. When section_text is cut, the match can lie past the cut so only snippet shows it; a piece of a section split at 4,000 characters is not marked as cut unless that piece exceeds 1,500 characters. Use read_doc for the full doc."
     )]
     async fn search_knowledge(
         &self,

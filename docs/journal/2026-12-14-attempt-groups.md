@@ -304,8 +304,8 @@ once it ends` for an `open` or `abandoning` group), and `add_group_jobs`
 refuses to reopen an older `finished` group under the same rule. A newer
 group that never ran (`abandoned`, with no attempt, and whose every
 remaining slot is `canceled`) is ignored. `task_group` (`groups.rs`) is
-also ordered by `rowid` so `get_task` and `select_attempt` agree on the
-newest group. AB-536's review showed that a selection of none on an earlier
+also ordered by `rowid`, as `newer_group` is, but `get_task` still shows a
+newest group that never ran, which `select_attempt` refuses. AB-536's review showed that a selection of none on an earlier
 group wrote a handoff at that group's base although a later group's attempts
 built on its chosen commit; the 2026-12-15 review of 41fca6d changed the
 rule to ignore never-ran abandoned groups and block reopening older

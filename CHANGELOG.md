@@ -1,7 +1,9 @@
 # Changelog
 
-Changes to autobahn-server and autobahn-client. Both are versioned together,
-and a `v<digit>` tag builds the server's Debian package.
+Changes to autobahn-server, autobahn-client and researcher. The first two are
+versioned together, and a `v<digit>` tag builds the server's Debian package.
+researcher has its own version, named in its entries, and the tag builds its
+package when that version is new.
 
 ## Unreleased
 
@@ -36,9 +38,30 @@ and a `v<digit>` tag builds the server's Debian package.
   actor, so nothing counts as a research flag until an admin runs
   `actor-flags`. Deploy this release before the research tool's actor is
   made held (docs/design.md, "Research flags", upgrade order).
+- autobahn-server: migration 0020 drops `docs_fts` and adds `doc_sections_fts`,
+  indexing each doc's current version by markdown section (AB-582). No manual
+  step is needed: on the first start after upgrading, `Service::open` indexes
+  all existing docs in one transaction, and subsequent starts do nothing. The
+  previous version refuses the upgraded database, so going back needs a backup.
+  `DocHit` keeps `customer`, `project`, `path`, `title` and `snippet`, and adds
+  `section_heading`, `section_text` and `section_truncated`. A query with no
+  searchable words now returns an empty list instead of an error, and one- and
+  two-character terms no longer match as prefixes (which also affects text
+  written without spaces between words).
+- researcher: 0.9.1 is the first version built from this repository. It
+  opens the same database as 0.9.0. Upgrading autobahn-server does not install
+  or restart it. As for any researcher upgrade, stop its timers and services
+  and copy its database first; the package does neither, and restarts nothing.
+  `match post` now files new flags in `backlog`. Flags already filed keep
+  their state, so find open flags by the `research-flag` label, not by
+  `ready` (AB-580).
 
 ### Added
 
+- researcher 0.9.1: the research tool, which judges new arXiv papers against
+  research profiles and files the ones it flags as tasks, is now
+  `crates/researcher`, with its own version and Debian package (AB-553). See
+  the README's "Research tool".
 - autobahn-server: attempt groups, the server part of stage 1 (AB-535;
   `docs/design.md`, "Attempt groups"). A group is several dispatched jobs
   of one task from one base commit and one prompt, run one after another.
@@ -112,9 +135,38 @@ and a `v<digit>` tag builds the server's Debian package.
   matches than `limit` (AB-549). Pass `""`, then each result's `next_cursor`
   until it is `""`. Pages are in creation order. A call without `cursor`
   returns what it did before.
+- autobahn-server: `autobahn-server search-eval` measures `search_knowledge`
+  retrieval (recall@1, recall@k, MRR@k, zero-hit questions and controls) from a
+  TOML question file, running as `--user` so customer visibility applies, with
+  `--k` (default 5) and `--json` output (AB-581). Missing, invisible, or
+  out-of-scope expected docs fail as question-file errors rather than misses,
+  and scoring ranks by distinct doc (`customer`, `project`, `path`). Run against a copy of a live
+  database because opening runs pending migrations. See `docs/design.md`,
+  "Retrieval evaluation (`search-eval`)".
 
 ### Changed
 
+- autobahn-server: `search_knowledge` now matches any significant query word
+  (OR instead of AND), drops English contraction remainders (`'s`, `'t`, etc.)
+  and common English stopwords unless every word is a stopword, caps queries at
+  64 distinct terms after stopword removal, returns an empty list instead of an
+  error for queries with no searchable words, matches 1-2 character terms
+  exactly rather than as prefixes (which also affects text written without
+  spaces between words) while keeping prefix matching for 3+ character terms,
+  and ranks sections by FTS5 BM25 with title (5.0) and section heading (2.0)
+  weighted above body (1.0) (AB-582; `docs/design.md`, "Knowledge search").
+  Docs are split into sections on markdown ATX headings outside fenced code
+  blocks (with preamble as its own section and sections over 4,000 characters
+  split at paragraph boundaries). Results return at most one hit per doc (its
+  best-matching section), `limit` counts docs, and each `DocHit` includes
+  `section_heading` (capped at 200 characters), `section_text` (capped at 1,500
+  characters; the match can lie past the cut so only `snippet` shows it) and
+  `section_truncated` (a piece of a split section is not marked as cut unless
+  that piece itself exceeds 1,500 characters). `search_tasks` keeps its AND
+  behavior.
+- researcher 0.9.1: `match post` now creates flag tasks in `backlog` instead of
+  `ready`, so new flags do not fill projects' ready queues before the tool's
+  actor is held (AB-580).
 - autobahn-client: recovery of a job whose supervisor died now finishes the
   job (AB-52). Before, it released the task with a note and uploaded no
   attempt, so a worker that had finished lost its work; on 2026-12-13 a
@@ -153,6 +205,12 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Fixed
 
+- autobahn-client: in 0.1.26, a job could end with the warning "processes the
+  worker started were still running after the job-end kill" naming a process
+  that had already exited. The job-end sweep also listed a process as killed
+  when sending it the signal had failed; it now lists it only as still
+  running. An inference engine is no longer named as stopped when sending it
+  SIGTERM failed (AB-195).
 - autobahn-client: jobs that overlapped in one repository named each other's
   branch in their warnings, in 0.1.26 and earlier. The lines were `Branch
   upstreams set during the job that match another autobahn job's record (check

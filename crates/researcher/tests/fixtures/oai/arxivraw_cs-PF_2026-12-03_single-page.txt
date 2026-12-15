@@ -1,0 +1,148 @@
+# received 2026-12-07T20:48:07Z
+# GET https://oaipmh.arxiv.org/oai?verb=ListRecords&metadataPrefix=arXivRaw&set=cs:cs:PF&from=2026-12-03&until=2026-12-03
+HTTP/2 200 
+server: Google Frontend
+via: 1.1 google, 1.1 varnish, 1.1 varnish, 1.1 varnish
+content-type: text/xml
+x-cloud-trace-context: 56afe45524aaac341036d5dae4d2db9e
+accept-ranges: bytes
+age: 0
+date: Mon, 07 Dec 2026 20:48:07 GMT
+x-served-by: cache-lga-kjfk8660022-LGA, cache-lga-kjfk8660022-LGA, cache-lga-kjfk8660022-LGA, cache-bfi-kbfi7400025-BFI
+x-cache: MISS, MISS, MISS
+x-timer: S1796676488.565156,VS0,VE233
+content-length: 12713
+
+<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/" 
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://www.openarchives.org/OAI/2.0/ http://www.openarchives.org/OAI/2.0/OAI-PMH.xsd">
+    <responseDate>2026-12-07T20:48:07Z</responseDate>
+                <request verb="ListRecords" metadataPrefix="arXivRaw" from="2026-12-03" until="2026-12-03" set="cs:cs:PF">http://oaipmh.arxiv.org/oai</request>
+
+
+    <ListRecords>
+                    <record>
+                <header>
+        <identifier>oai:arXiv.org:2611.06491</identifier>
+        <datestamp>2026-12-03</datestamp>
+            <setSpec>cs:cs:AI</setSpec>
+            <setSpec>cs:cs:AR</setSpec>
+            <setSpec>cs:cs:CE</setSpec>
+            <setSpec>cs:cs:PF</setSpec>
+    </header>
+
+            <metadata>
+                        <arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://arxiv.org/OAI/arXivRaw/ https://oaipmh.arxiv.org/OAI/arXivRaw.xsd">
+        <id>2611.06491</id>
+        <submitter>Minghao Kong</submitter>
+            <version version="v1">
+                <date>Wed, 04 Nov 2026 13:27:57 GMT</date>
+                <size>481kb</size>
+            </version>
+            <version version="v2">
+                <date>Wed, 02 Dec 2026 10:30:36 GMT</date>
+                <size>220kb</size>
+            </version>
+        <title>FPTR: Feasibility-Preserving Transactional Refinement for Deadline-Constrained Joint Beam and Resource Allocation</title>
+        <authors>Minghao Kong, Zirong Liu, Jianhao Wu, Muyao Chen, Jianxin Wu, Rongjie Wang</authors>
+        <categories>cs.AI cs.AR cs.CE cs.PF</categories>
+            <comments>14 pages, 4 figures; includes appendix. Code: https://github.com/rudykon/FPTR_Scheduler</comments>
+            <license>http://creativecommons.org/licenses/by/4.0/</license>
+            <abstract>Short-interval wireless schedulers must return a complete, feasible beam-and-resource allocation before each execution deadline, and a late or invalid output gives no utility in the current control cycle. Searching longer can increase transmitted traffic, but it may also miss the deadline or leave only an infeasible intermediate solution. We propose Feasibility-Preserving Transactional Refinement (FPTR), which always keeps a validated feasible allocation, the incumbent. Each refinement stage builds a separate candidate and leaves the incumbent unchanged. A candidate replaces the incumbent only if it is complete, passes the feasibility validator before its stage cutoff, and strictly improves the objective; otherwise it is discarded. Four refinement stages use this rule: buffer-aware resource selection, compatibility-group (CG) user sharing, beam-mask rebuilding from remaining demand, and joint reassignment of two resources. On 150 fixed synthetic instances, the full pipeline (Full) raises traffic by 3.83% on average over a lightweight beam-first reference and by 1.79% over its Base constructor. In a separate suite with matched inputs, Full exceeds six independent search baselines (ALNS, tabu search, GA, simulated annealing, iterated local search, and GRASP) by 6.68-8.35%, where outputs later than 100 ms receive zero utility. All 750 Full runs in the internal suite returned feasible allocations, and none exceeded 100 ms. Separating mandatory output construction from optional refinement lets spare computation time improve the allocation without endangering the incumbent. The open-source implementation supports independent reproduction.</abstract>
+    </arXivRaw>
+
+            </metadata>
+        </record>
+
+                    <record>
+                <header>
+        <identifier>oai:arXiv.org:2612.02487</identifier>
+        <datestamp>2026-12-03</datestamp>
+            <setSpec>cs:cs:OS</setSpec>
+            <setSpec>cs:cs:DC</setSpec>
+            <setSpec>cs:cs:LG</setSpec>
+            <setSpec>cs:cs:PF</setSpec>
+    </header>
+
+            <metadata>
+                        <arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://arxiv.org/OAI/arXivRaw/ https://oaipmh.arxiv.org/OAI/arXivRaw.xsd">
+        <id>2612.02487</id>
+        <submitter>Hariraam Kethisvarasuthan</submitter>
+            <version version="v1">
+                <date>Fri, 27 Nov 2026 10:42:06 GMT</date>
+                <size>19903kb</size>
+                    <source_type>A</source_type>
+            </version>
+        <title>Write, Return, Reserve: KV Memory for Multi-User CPU LLM Servers under a Memory Budget</title>
+        <authors>Hariraam Kethisvarasuthan, Suresh Michael Peiris</authors>
+        <categories>cs.OS cs.DC cs.LG cs.PF</categories>
+            <comments>23 pages, 6 figures, 21 tables. Code, data and scripts are included as an ancillary file (artifact.zip)</comments>
+            <license>http://arxiv.org/licenses/nonexclusive-distrib/1.0/</license>
+            <abstract>Memory limits how many requests a CPU language-model server can handle at once. llama.cpp commits its entire key-value (KV) cache before requests use it. Our kernel measurements identify start-up zero-filling and cache clearing as the cause. We adapt its multi-user server to commit pages on first write, return each finished request&#39;s pages to the kernel, and admit requests through an external proxy. The proxy reserves each request&#39;s maximum KV requirement, calculated from the model configuration, within a memory budget. In our tests, greedy output and perplexity match unmodified llama.cpp. For Qwen2.5-1.5B on identical requests with 16k context per slot and prompt caching disabled, unmodified llama.cpp uses 12.3 times as much peak memory. Across three sessions, we find no statistically detectable throughput difference (modified/unmodified ratio 0.996, 95% CI 0.92-1.08). Against unmodified llama.cpp running only the slots that fit and queueing other users, extra concurrency raises throughput 1.17-1.26x below CPU saturation. Once the CPU is saturated, throughput is similar. Requests start sooner, but each output token takes longer. We test 1-14B models on Intel and ARM. Of 199 outcomes predicted before testing, 179 match. We report every miss. Returning unused KV memory to the OS lets a CPU server handle more requests at once, but only improves throughput while the CPU has spare capacity.</abstract>
+    </arXivRaw>
+
+            </metadata>
+        </record>
+
+                    <record>
+                <header>
+        <identifier>oai:arXiv.org:2612.02766</identifier>
+        <datestamp>2026-12-03</datestamp>
+            <setSpec>cs:cs:LG</setSpec>
+            <setSpec>cs:cs:AI</setSpec>
+            <setSpec>cs:cs:DC</setSpec>
+            <setSpec>cs:cs:PF</setSpec>
+    </header>
+
+            <metadata>
+                        <arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://arxiv.org/OAI/arXivRaw/ https://oaipmh.arxiv.org/OAI/arXivRaw.xsd">
+        <id>2612.02766</id>
+        <submitter>Gabriel Pimenta De Freitas Cardoso</submitter>
+            <version version="v1">
+                <date>Tue, 01 Dec 2026 21:03:47 GMT</date>
+                <size>838kb</size>
+            </version>
+        <title>Predicting End-to-End Fine-Tuning Time for Generative Language Models</title>
+        <authors>Breno Beleza, Felipe Lima, Isis Carvalho, Moises Dantas dos Santos, Gabriel Pimenta de Freitas Cardoso</authors>
+        <categories>cs.LG cs.AI cs.DC cs.PF</categories>
+            <comments>21 pages, 8 figures, 8 tables</comments>
+            <license>http://arxiv.org/licenses/nonexclusive-distrib/1.0/</license>
+            <abstract>As organizations increasingly adopt the AI Factory paradigm, in which GPU-accelerated environments serve as production infrastructure for fine-tuning generative language models (GLMs), including large language models (LLMs) and small language models (SLMs), unpredictable training duration becomes an operational bottleneck. Under GPU scarcity and prohibitive compute costs, accurate estimation of end-to-end training time becomes critical for efficient resource utilization. However, estimating GLM fine-tuning duration is a multifactorial problem. Real-world pipelines also add orchestration overheads, such as model loading, periodic evaluation, and checkpointing, that affect wall-clock time. Existing analytical estimates fail to capture the end-to-end duration of full jobs running on a shared, multi-tenant production cluster. We present a machine learning-based methodology for predicting GLM fine-tuning job duration on GPU clusters, built on a feature set encompassing model, dataset, hardware, and fine-tuning configurations known before job dispatch, including engineered features that expose these overheads. Using production executions lasting 1.6 to 172.4 h (mean 23.43 h), we compare analytical baselines with linear and gradient-boosting regressors. The best analytical baseline reaches $R^2 = 0.31$ (MAE = 12.41 h), whereas the best predictor, based on CatBoost, achieved a mean absolute error (MAE) of 1.71 h, a median absolute error of 0.51 h, and a coefficient of determination ($R^2$) of 0.98 in 5-fold cross-validation.</abstract>
+    </arXivRaw>
+
+            </metadata>
+        </record>
+
+                    <record>
+                <header>
+        <identifier>oai:arXiv.org:2612.03357</identifier>
+        <datestamp>2026-12-03</datestamp>
+            <setSpec>cs:cs:DC</setSpec>
+            <setSpec>cs:cs:PF</setSpec>
+            <setSpec>physics:physics:flu-dyn</setSpec>
+    </header>
+
+            <metadata>
+                        <arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://arxiv.org/OAI/arXivRaw/ https://oaipmh.arxiv.org/OAI/arXivRaw.xsd">
+        <id>2612.03357</id>
+        <submitter>Gregor Olenik</submitter>
+            <version version="v1">
+                <date>Wed, 02 Dec 2026 08:04:39 GMT</date>
+                <size>969kb</size>
+            </version>
+        <title>Rank Count, Placement and Decomposition: Strong Scaling of an Automotive RANS Case on the AMD EPYC 9655 Nodes of HoreKa 2</title>
+        <authors>Gregor Olenik</authors>
+        <categories>cs.DC cs.PF physics.flu-dyn</categories>
+            <comments>10 pages, 10 figures, 4 tables, v1</comments>
+            <acm-class>C.4; D.1.3; J.2</acm-class>
+            <msc-class>65Y05, 76M12</msc-class>
+            <license>http://creativecommons.org/licenses/by/4.0/</license>
+            <abstract>We report a strong-scaling and MPI rank-placement study of the OpenFOAM HPC Challenge occDrivAer external-aerodynamics case on HoreKa 2, a dual-socket AMD EPYC 9655 (Zen 5) system with 192 physical cores, 8 NUMA domains and 24 L3-cache slices per node. We benchmark OpenFOAM&#39;s simpleFoam under the OHC hardware-track rules, which leave only the execution configuration free, and treat a modified domain decomposition and the NeoFOAM solver as software-track results. Our central finding is that under hardware-track rules how many ranks run on a node and how they are placed are the dominant tunable parameters: running fewer ranks and spreading them across all L3 slices yields 2.1-2.7x more throughput than packing every core at 32 nodes, and 1.3-1.4x more than 96 ranks per node packed by NUMA domain, partly due to better partition quality. In our 10-node sweeps, the best operating point leaves five of every eight cores per L3 slice idle yet outperforms full packing by 50% per node, with the lower rank count and the placement contributing roughly equal parts. We further show that the throughput ceiling under hierarchical decomposition is largely a decomposition artefact: replacing the geometric hierarchical partitioner with a multiLevel graph partition lets throughput rise monotonically to full core occupancy, 74% above the best hierarchical result. Finally, we compare strong scaling against NeoFOAM, a performance-portable hybrid MPI+OpenMP reimplementation, which performs comparably, within about 25%, to the best simpleFoam configuration under hardware-track rules across the mid-range and outperforms it by 1.31-1.33x at 128 nodes, where that simpleFoam configuration has reached its scaling limit. All measurements are reported in a hardware-agnostic throughput metric and placed against the time- and energy-to-solution Pareto front of the OpenFOAM HPC Challenge submission field.</abstract>
+    </arXivRaw>
+
+            </metadata>
+        </record>
+
+    </ListRecords>
+</OAI-PMH>

@@ -1,0 +1,102 @@
+# Example research profile for a made-up project: an in-memory key-value
+# cache. It has no `autobahn` key, so match post creates no tasks for it.
+# The project, its measurements and its numbers are invented, to show the
+# shape and length of a profile (docs/profile-brief.md). The tests load it.
+# `researcher profile check` validates it.
+
+name = "valuecache"
+title = "Valuecache: an in-memory key-value cache with log-structured memory"
+sources = ["valuecache"]
+
+summary = """
+Valuecache is an in-memory key-value cache that stores items in large
+append-only segments and evicts whole segments. It serves a text protocol
+over TCP with one worker thread per core. Open: which segments to evict when
+items have different expiry times, how to admit items so one-hit items do
+not push out reused ones, and memory lost to expired items that are not yet
+reclaimed.
+"""
+
+categories = ["cs.DB", "cs.DS", "cs.OS", "cs.PF"]
+
+exclude = [
+  "Caching in content delivery networks across many sites",
+  "CPU cache replacement in hardware",
+]
+
+seeds = []
+
+[[problems]]
+name = "Evicting segments whose items expire at different times"
+detail = """
+A segment holds items written at about the same time, but their expiry times
+differ, so an evicted segment can hold items that would have been read again
+soon. In the example traces, about a fifth of evicted items were read within
+a minute of their eviction. Useful: eviction policies for log-structured
+caches, grouping items by expiry time, and measurements of miss ratio
+against the cost of copying live items forward.
+"""
+keywords = [
+  "log-structured memory",
+  "segment eviction",
+  "TTL",
+  "miss ratio",
+  "cache eviction policy",
+]
+
+[[problems]]
+name = "Admission of one-hit items"
+detail = """
+Most keys in the example traces are written once and never read, yet every
+write is stored and pushes older items toward eviction. A probabilistic
+admission filter was tried and lowered the miss ratio on one trace and
+raised it on another. Useful: admission policies for key-value caches,
+small probationary queues, and how to tell from a trace which of them will
+help.
+"""
+keywords = [
+  "cache admission",
+  "one-hit wonders",
+  "probationary queue",
+  "frequency sketch",
+  "key-value cache",
+]
+
+[[problems]]
+name = "Memory held by expired items"
+detail = """
+Expired items are removed only when their segment is evicted or scanned, so
+memory holds items no request can read. Scanning more often costs worker
+time on the request path, and in the example measurements a scan every
+second added 15 microseconds to the 99th percentile. Useful: lazy and
+proactive expiry designs, background reclamation that does not stall
+workers, and measurements of how much memory expired items occupy.
+"""
+keywords = [
+  "TTL expiration",
+  "memory reclamation",
+  "background compaction",
+  "tail latency",
+  "in-memory cache",
+]
+
+[[implementations]]
+name = "Append-only segments evicted whole"
+detail = """
+Items are appended to the current segment of their worker, and when memory
+is full the oldest segment is evicted with all its items. It is on by
+default and needs no per-item eviction metadata. A paper that keeps
+segment-sized eviction and loses fewer reused items would improve on it.
+"""
+keywords = ["log-structured cache", "segment eviction", "FIFO eviction"]
+
+[[implementations]]
+name = "An expiry scan on each worker between requests"
+detail = """
+Each worker scans a few segments for expired items between requests and
+frees segments that hold only expired items. It is on by default. It bounds
+the memory held by expired items but adds latency when it runs. A design
+that reclaims as much memory with less work on the request path would
+improve on it.
+"""
+keywords = ["TTL scan", "lazy expiration", "memory reclamation"]

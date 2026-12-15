@@ -1,0 +1,81 @@
+[package]
+name = "researcher"
+version = "0.9.1"
+edition.workspace = true
+description = "Harvest arXiv metadata and judge new papers against research profiles"
+license.workspace = true
+publish = false
+
+# cargo deb builds the package (.rack-release.sh does, on a v* tag). The
+# scripts go under /usr/share/researcher/scripts, since they cd to the
+# directory above scripts/ and source scripts/lib.sh; debian/packaged marks
+# that copy (see scripts/lib.sh).
+[package.metadata.deb]
+maintainer = "Brian Martin <brian@brayniac.com>"
+copyright = "2026, Brian Martin"
+section = "science"
+priority = "optional"
+extended-description = """\
+researcher harvests arXiv metadata into SQLite and judges new papers \
+against research profiles with a language model. The package installs \
+/usr/bin/researcher, daily.sh, backfill.sh, post.sh and pull-profiles.sh under \
+/usr/share/researcher/scripts, and these units, all disabled: \
+researcher-daily.service with two timers, researcher-post.service and \
+researcher-feedback.service with one timer each, and \
+researcher-serve.service. They run as the researcher user against the \
+instance directory /var/lib/researcher: researcher-daily.service runs \
+daily.sh, the post and feedback services run post.sh, and \
+researcher-serve.service runs researcher serve."""
+# ca-certificates: reqwest verifies TLS against the system store.
+depends = "libc6 (>= 2.39), adduser, ca-certificates"
+# researcher-daily.service runs git pull on the profiles checkout first
+# (pull-profiles.sh).
+recommends = "git"
+assets = [
+    ["target/release/researcher", "usr/bin/", "755"],
+    ["scripts/daily.sh", "usr/share/researcher/scripts/", "755"],
+    ["scripts/backfill.sh", "usr/share/researcher/scripts/", "755"],
+    ["scripts/post.sh", "usr/share/researcher/scripts/", "755"],
+    ["scripts/pull-profiles.sh", "usr/share/researcher/scripts/", "755"],
+    ["scripts/lib.sh", "usr/share/researcher/scripts/", "644"],
+    ["debian/packaged", "usr/share/researcher/", "644"],
+    ["README.md", "usr/share/doc/researcher/", "644"],
+]
+maintainer-scripts = "debian/"
+# Installed disabled and never started or restarted by the package: a start
+# of a oneshot service is a run of it. Enable researcher-daily.timer to start
+# the daily schedule, researcher-post.timer and researcher-feedback.timer to
+# post flags and read their answers, and researcher-serve.service to serve.
+systemd-units = [
+    { unit-name = "researcher-daily", enable = false, start = false, restart-after-upgrade = false, stop-on-upgrade = false },
+    { unit-name = "researcher-daily-retry", enable = false, start = false, restart-after-upgrade = false, stop-on-upgrade = false },
+    { unit-name = "researcher-post", enable = false, start = false, restart-after-upgrade = false, stop-on-upgrade = false },
+    { unit-name = "researcher-feedback", enable = false, start = false, restart-after-upgrade = false, stop-on-upgrade = false },
+    { unit-name = "researcher-serve", enable = false, start = false, restart-after-upgrade = false, stop-on-upgrade = false },
+]
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+chrono = "0.4.45"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+httpdate = "1.0.3"
+md-5 = "0.11.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "query", "rustls"] }
+roxmltree = "0.21.2"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+thiserror = "2.0.21"
+tiny_http = "0.12.0"
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[dev-dependencies]
+flate2 = "1.1.11"
+tempfile = "3.27.0"
+# tests/contract.rs runs the client against this repository's server.
+autobahn-server = { path = "../autobahn-server" }
+axum = "0.8.9"
+tokio = { version = "1.54.1", features = ["full"] }

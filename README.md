@@ -14,6 +14,7 @@ handoffs and the MCP tool list.
 | `crates/autobahn-server` | Shared team server: MCP, JSON API, storage, lease sweeper. Binary `autobahn-server`. |
 | `crates/autobahn-client` | Local stdio MCP for one agent on one machine: git checkpoint and pickup coupled with the server, and dispatch of headless workers under a billing policy. Binary `autobahn-client`. |
 | `crates/autobahn-types` | Types both sides serialize. |
+| `crates/researcher` | The research tool, a separate program that files arXiv papers as `research-flag` tasks. Binary `researcher`. See [Research tool](#research-tool). |
 | `plugins/autobahn-skills` | The `autobahn` and `delegate` agent skills, packaged for Claude Code, pi and Codex. |
 
 ## Quickstart
@@ -747,13 +748,44 @@ Remove them by hand to delete the data.
 Once rack-ci's configuration on delta lists `brayniac/autobahn` with
 `release = true`, a `v*` tag builds the package on rack-ci (`.rack-ci.toml`,
 `.rack-release.sh`) and publishes it to the rack's internal apt repository.
+The same tag builds and publishes the research tool's package when its
+version is not published yet.
+
+## Research tool
+
+`crates/researcher` harvests arXiv metadata into its own SQLite database,
+judges new papers against research profiles with a local model, and, when
+configured to, files each paper it flags as a `research-flag` task through
+this server's `/mcp` endpoint (`create_task`, `get_task`, `search_tasks`,
+`update_task`). Its [README](crates/researcher/README.md) covers running it,
+its configuration and its package. Real profiles are kept outside this
+repository; `crates/researcher/profiles/examples/` has made-up ones.
+
+It is released apart from the server:
+
+- It has its own version, in `crates/researcher/Cargo.toml`. A `v*` tag
+  builds `researcher_<version>-1_amd64.deb` only when the apt repository does
+  not have that version, so a change to the tool ships only if its pull
+  request raises the version.
+- Installing or upgrading `autobahn-server` enables and restarts its service.
+  The `researcher` package leaves its units disabled on install and does not
+  restart them on upgrade: a new version can migrate the tool's database, an
+  older binary cannot open it afterwards, and so the units must be stopped
+  and the database copied before the upgrade.
 
 ## Development
 
 ```sh
-cargo test
-cargo clippy --all-targets
+cargo test --workspace --exclude researcher
+cargo test -p researcher
+bash crates/researcher/tests/scripts.sh
+cargo clippy --workspace --all-targets
 ```
+
+rack-ci runs the research tool's tests in a check of their own
+(`.rack-ci.toml`, `[checks.researcher]`). `crates/researcher/tests/contract.rs`
+runs the tool against the server, so a change to the four tools it calls can
+fail there.
 
 These need no Node: the web UI's built files are committed in
 `crates/autobahn-server/web-dist/` and embedded by `build.rs`.
