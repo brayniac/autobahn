@@ -708,6 +708,8 @@ mod tests {
             last_progress_ms: None,
             last_progress: None,
             stopped_after_result: false,
+            group: None,
+            group_slot: None,
         }
     }
 

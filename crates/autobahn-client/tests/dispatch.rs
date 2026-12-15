@@ -147,6 +147,7 @@ fn worker(script: &Path) -> WorkerConfig {
         trajectory_stdout: false,
         attribution: None,
         model_name: None,
+        autobahn_mcp_servers: None,
     }
 }
 

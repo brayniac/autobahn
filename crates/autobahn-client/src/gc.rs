@@ -734,9 +734,17 @@ async fn confirm_on_remote(spec: &jobfiles::Spec, worktree: Option<&Path>) -> Re
 /// Rule 5's check: [`unpushed_work`], then, for a job whose spec has a
 /// push target, [`confirm_on_remote`]. A directory with no spec gets only
 /// the local check, which reads remote-tracking refs and does not fetch.
-pub async fn check_work(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Work {
+/// `refs_deleted` is for an attempt group's job, whose end-of-job cleanup
+/// deletes the pushed branch's remote-tracking ref: the local check then
+/// reports its commits as unpushed, and only the remote is asked.
+pub async fn check_work(
+    worktree: &Path,
+    spec: Option<&jobfiles::Spec>,
+    refs_deleted: bool,
+) -> Work {
     let w = unpushed_work(worktree).await;
-    if w != Work::None {
+    let only_refs = refs_deleted && matches!(w, Work::Unpushed { uncommitted: 0, .. });
+    if w != Work::None && !only_refs {
         return w;
     }
     match spec.filter(|s| !s.remote.is_empty()) {
@@ -1317,7 +1325,10 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
             ))
         })
     } else if worktree_present && age >= opts.worktree_retention {
-        Some(check_work(&worktree, spec.as_ref()).await)
+        {
+            let refs_deleted = state.as_ref().is_some_and(|s| s.group.is_some());
+            Some(check_work(&worktree, spec.as_ref(), refs_deleted).await)
+        }
     } else {
         None
     };
