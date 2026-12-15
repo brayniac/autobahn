@@ -1325,10 +1325,8 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
             ))
         })
     } else if worktree_present && age >= opts.worktree_retention {
-        {
-            let refs_deleted = state.as_ref().is_some_and(|s| s.group.is_some());
-            Some(check_work(&worktree, spec.as_ref(), refs_deleted).await)
-        }
+        let refs_deleted = state.as_ref().is_some_and(|s| s.group.is_some());
+        Some(check_work(&worktree, spec.as_ref(), refs_deleted).await)
     } else {
         None
     };

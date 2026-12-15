@@ -1063,3 +1063,36 @@ async fn the_sweep_removes_the_files_of_a_closed_task() {
     assert_eq!(groups::sweep(&d, &s.other_token).await, vec![v.group]);
     assert!(group_files(&s).is_empty());
 }
+
+/// A failed group job's kept worktree has no local branch or tracking ref
+/// for its commit. The sweep asks the remote: it keeps the worktree when
+/// the remote lacks the commit, and removes it when the branch is there.
+#[tokio::test]
+async fn gc_asks_the_remote_about_a_group_jobs_worktree() {
+    for on_remote in [true, false] {
+        let s = setup().await;
+        let fails = format!("{QUICK}\nexit 3");
+        let d = two(worker(&script(&s, "fails.sh", &fails))).build(&s);
+        let v = start(&d, &s).await;
+        let j = wait_done(&d, &v.jobs[0].id, 60).await;
+        assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
+        let tip = remote_tip(&s, &j.branch);
+        assert_eq!(git(&j.worktree, &["rev-parse", "HEAD"]), tip);
+        assert!(
+            !hygiene::git_command(&j.worktree, &["symbolic-ref", "-q", "HEAD"])
+                .status()
+                .unwrap()
+                .success(),
+            "the kept worktree is on a branch"
+        );
+        assert_eq!(local_branches(&s), "");
+        if !on_remote {
+            git(
+                &s.remote,
+                &["update-ref", "-d", &format!("refs/heads/{}", j.branch)],
+            );
+        }
+        let r = sweep(&s, &gc_options(ended_ms(&s, &j.id) + 4 * DAY_MS)).await;
+        assert_eq!(j.worktree.exists(), !on_remote, "{}", r.render());
+    }
+}
