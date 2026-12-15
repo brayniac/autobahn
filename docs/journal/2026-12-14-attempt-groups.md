@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-14
-updated: 2026-12-14
+updated: 2026-12-15
 task: AB-518
 branch: task/ab-518
 prs: []
@@ -297,6 +297,23 @@ base when the earlier selection's handoff is still current; a newer handoff
 is left alone. The same review added the refusal of a selection while the
 task has another open or abandoning group.
 
+Follow-up AB-557 (branch `task/ab-557`): `select_attempt` now refuses a
+group older than the task's newest group (`groups.rs`, `newer_group`),
+ending the error with what to do next (`select on <id>`, or `select on <id>
+once it ends` for an `open` or `abandoning` group), and `add_group_jobs`
+refuses to reopen an older `finished` group under the same rule. A newer
+group that never ran (`abandoned`, with no attempt, and whose every
+remaining slot is `canceled`) is ignored. `task_group` (`groups.rs`) is
+also ordered by `rowid`, as `newer_group` is, but `get_task` still shows a
+newest group that never ran, which `select_attempt` refuses. AB-536's review showed that a selection of none on an earlier
+group wrote a handoff at that group's base although a later group's attempts
+built on its chosen commit; the 2026-12-15 review of 41fca6d changed the
+rule to ignore never-ran abandoned groups and block reopening older
+finished groups. The same change adds tests for the `group_id IS NULL`
+clause of `base_handoff`'s current-handoff query, the task filter and
+`rowid` ordering of `newer_group`, the never-ran exception and its refusal
+cases, and the `add_group_jobs` refusal.
+
 ## Prior work
 
 - `docs/design.md` "Exporting" already says same-prompt pairs cannot come
@@ -361,6 +378,14 @@ owner set the stage 2 limit at 30 minutes (recorded with AB-535).
   offers one (checked 2026-12-14). Reopen condition in the doc, section 6.
 - No linking of existing `trial-twin` tasks: twins differ in ref, title and
   body, so they share no prompt and cannot form a group or a pair.
+- Newer-group rule (AB-557, lead 2026-12-15): `select_attempt` refuses a
+  group older than the task's newest group (`rowid` order, matching
+  `task_group`), except that a newer group that never ran (`abandoned`, no
+  attempt, and every remaining slot `canceled`) is ignored so a group
+  created by mistake does not trap an accepted earlier attempt behind a
+  third group. `add_group_jobs` refuses to reopen an older `finished` group
+  under the same condition, so it cannot run jobs whose attempts can never
+  be selected.
 
 ## Ruled out
 
@@ -395,6 +420,11 @@ owner set the stage 2 limit at 30 minutes (recorded with AB-535).
   and attempts: a Claude Code worker also reads through the profile's actor,
   so it does not close the server route on its own (section 3). Reopen if
   workers lose access to the profile's MCP servers.
+- Ignoring a newer group in `newer_group` (AB-557) because it has no
+  attempt alone: an attempt upload can arrive after the group is abandoned,
+  so a newer group is ignored only when it is `abandoned`, has no attempt,
+  and every remaining slot is `canceled` (`groups.rs`, `newer_group`).
+  Reopen if the server refuses late attempt uploads for abandoned groups.
 
 ## Left to do
 
