@@ -196,6 +196,12 @@ pub fn validate_questions(questions: &[Question]) -> Result<()> {
         if q.query.trim().is_empty() {
             bail!("question {:?}: query must not be empty", q.id);
         }
+        if q.project.is_some() && q.customer.is_some() {
+            bail!(
+                "question {:?}: must set either project or customer scope, not both",
+                q.id
+            );
+        }
         if let Some(c) = &q.customer
             && c.trim().is_empty()
         {
@@ -338,9 +344,11 @@ pub fn score(inputs: &[ScoreInput], k: usize) -> Result<EvalReport> {
 /// Run `questions` through [`Service::search_knowledge`] acting as `user_handle`
 /// and score the results at cutoff `k`.
 ///
-/// Every expected doc is verified with [`Service::read_doc`] first: a doc that
-/// does not exist or that `user_handle` cannot see is returned as an error
-/// rather than scored as a miss. Performs no database writes.
+/// Every expected doc is verified with [`Service::read_doc`] first and checked
+/// against the question's own scope: a doc that does not exist, that
+/// `user_handle` cannot see, or that lies outside the question's `project` or
+/// `customer` scope is returned as an error rather than scored as a miss.
+/// Performs no database writes.
 pub async fn evaluate(
     svc: &Service,
     user_handle: &str,
@@ -356,11 +364,43 @@ pub async fn evaluate(
         .await
         .with_context(|| format!("looking up user {user_handle:?}"))?;
 
-    // Resolve and check every expected doc up front so missing or invisible
-    // expected docs fail as question-file errors rather than misses.
+    // Resolve and check every question's scope and expected docs up front so
+    // missing, invisible, or out-of-scope expected docs fail as question-file
+    // errors rather than misses.
     let mut resolved_expected: Vec<Vec<DocKey>> = Vec::with_capacity(questions.len());
     let mut bad_expected: Vec<String> = Vec::new();
     for q in questions {
+        enum ResolvedQuestionScope {
+            Any,
+            Project(String),
+            Customer(String),
+        }
+        let q_scope = if let Some(proj) = &q.project {
+            match svc.resolve_project(&actor, proj).await {
+                Ok(p) => Some(ResolvedQuestionScope::Project(p.key)),
+                Err(err) => {
+                    bad_expected.push(format!(
+                        "  question {:?}: project scope {proj:?}: {err}",
+                        q.id
+                    ));
+                    None
+                }
+            }
+        } else if let Some(cust) = &q.customer {
+            match svc.resolve_customer(&actor, cust).await {
+                Ok(c) => Some(ResolvedQuestionScope::Customer(c.slug)),
+                Err(err) => {
+                    bad_expected.push(format!(
+                        "  question {:?}: customer scope {cust:?}: {err}",
+                        q.id
+                    ));
+                    None
+                }
+            }
+        } else {
+            Some(ResolvedQuestionScope::Any)
+        };
+
         let mut keys = Vec::with_capacity(q.expect.len());
         for exp in &q.expect {
             let scope = DocScope {
@@ -368,11 +408,36 @@ pub async fn evaluate(
                 project: exp.project.clone(),
             };
             match svc.read_doc(&actor, &scope, &exp.path, None).await {
-                Ok(doc) => keys.push(DocKey {
-                    customer: doc.summary.customer,
-                    project: doc.summary.project,
-                    path: doc.summary.path,
-                }),
+                Ok(doc) => {
+                    let key = DocKey {
+                        customer: doc.summary.customer,
+                        project: doc.summary.project,
+                        path: doc.summary.path,
+                    };
+                    match &q_scope {
+                        Some(ResolvedQuestionScope::Project(proj_key))
+                            if key.project.as_deref() != Some(proj_key.as_str()) =>
+                        {
+                            bad_expected.push(format!(
+                                "  question {:?}: expected {} is outside question project scope {:?}",
+                                q.id,
+                                exp.display_ref(),
+                                q.project.as_deref().unwrap_or(proj_key)
+                            ));
+                        }
+                        Some(ResolvedQuestionScope::Customer(cust_slug))
+                            if key.customer != *cust_slug =>
+                        {
+                            bad_expected.push(format!(
+                                "  question {:?}: expected {} is outside question customer scope {:?}",
+                                q.id,
+                                exp.display_ref(),
+                                q.customer.as_deref().unwrap_or(cust_slug)
+                            ));
+                        }
+                        _ => keys.push(key),
+                    }
+                }
                 Err(err) => bad_expected.push(format!(
                     "  question {:?}: expected {}: {err}",
                     q.id,
@@ -384,7 +449,7 @@ pub async fn evaluate(
     }
     if !bad_expected.is_empty() {
         bail!(
-            "question file references missing or invisible expected docs for user {user_handle:?}:\n{}",
+            "question file has missing, invisible, or out-of-scope expected docs for user {user_handle:?}:\n{}",
             bad_expected.join("\n")
         );
     }
@@ -610,6 +675,41 @@ mod tests {
     }
 
     #[test]
+    fn miss_with_hits_does_not_count_in_zero_hits() {
+        let d_expected = DocKey::project("acme", "WEB", "runbooks/deploy");
+        let d_wrong1 = DocKey::project("acme", "WEB", "notes/one");
+        let d_wrong2 = DocKey::project("acme", "WEB", "notes/two");
+
+        let report = score(
+            &[
+                ScoreInput {
+                    id: "miss-with-hits".into(),
+                    query: "deploy".into(),
+                    expected: vec![d_expected.clone()],
+                    hits: vec![d_wrong1, d_wrong2],
+                },
+                ScoreInput {
+                    id: "miss-zero-hits".into(),
+                    query: "nothing".into(),
+                    expected: vec![d_expected],
+                    hits: vec![],
+                },
+            ],
+            5,
+        )
+        .unwrap();
+
+        assert_eq!(report.questions[0].rank, None);
+        assert_eq!(report.questions[0].hits, 2);
+        assert_eq!(report.questions[1].rank, None);
+        assert_eq!(report.questions[1].hits, 0);
+        assert_eq!(report.totals.questions, 2);
+        assert_eq!(report.totals.found_at_1, 0);
+        assert_eq!(report.totals.found_at_k, 0);
+        assert_eq!(report.totals.zero_hits, 1);
+    }
+
+    #[test]
     fn k_zero_is_rejected() {
         assert!(score(&[], 0).is_err());
     }
@@ -723,6 +823,101 @@ mod tests {
 
         // Empty question list
         assert!(parse_questions("question = []").is_err());
+
+        // Empty id
+        let err = parse_questions(
+            r#"
+            [[question]]
+            id = ""
+            query = "deploy"
+            expect = [{ project = "WEB", path = "a" }]
+            "#,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("id must not be empty"),
+            "expected empty id error, got: {err:#}"
+        );
+        assert!(
+            parse_questions(
+                r#"
+                [[question]]
+                id = "   "
+                query = "deploy"
+                expect = [{ project = "WEB", path = "a" }]
+                "#,
+            )
+            .is_err()
+        );
+
+        // Empty query
+        let err = parse_questions(
+            r#"
+            [[question]]
+            id = "q1"
+            query = ""
+            expect = [{ project = "WEB", path = "a" }]
+            "#,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("query must not be empty"),
+            "expected empty query error, got: {err:#}"
+        );
+        assert!(
+            parse_questions(
+                r#"
+                [[question]]
+                id = "q1"
+                query = "   "
+                expect = [{ project = "WEB", path = "a" }]
+                "#,
+            )
+            .is_err()
+        );
+
+        // Empty expected doc path
+        let err = parse_questions(
+            r#"
+            [[question]]
+            id = "q1"
+            query = "deploy"
+            expect = [{ project = "WEB", path = "" }]
+            "#,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("path must not be empty"),
+            "expected empty path error, got: {err:#}"
+        );
+        assert!(
+            parse_questions(
+                r#"
+                [[question]]
+                id = "q1"
+                query = "deploy"
+                expect = [{ project = "WEB", path = "   " }]
+                "#,
+            )
+            .is_err()
+        );
+
+        // Both project and customer scope on a question
+        let err = parse_questions(
+            r#"
+            [[question]]
+            id = "q1"
+            query = "deploy"
+            customer = "acme"
+            project = "WEB"
+            expect = [{ project = "WEB", path = "a" }]
+            "#,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("not both"),
+            "expected scope conflict error, got: {err:#}"
+        );
     }
 
     #[test]

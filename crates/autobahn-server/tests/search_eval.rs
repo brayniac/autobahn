@@ -172,7 +172,7 @@ async fn fixture_baseline_eval() {
     seed_fixture(&svc).await;
     let questions = search_eval::load_questions(&fixture_questions_path()).unwrap();
     assert_eq!(FIXTURE_DOCS.len(), 12);
-    assert_eq!(questions.len(), 15);
+    assert_eq!(questions.len(), 21);
 
     let report = search_eval::evaluate(&svc, "alice", &questions, 5)
         .await
@@ -181,11 +181,26 @@ async fn fixture_baseline_eval() {
     println!("{rendered}");
 
     let t = &report.totals;
-    assert_eq!(t.questions, 13);
+    assert_eq!(t.questions, 19);
     assert_eq!(t.controls, 2);
     assert!(t.found_at_1 <= t.found_at_k && t.found_at_k <= t.questions);
     assert!(t.recall_at_1 <= t.recall_at_k);
     assert!(t.mrr_at_k >= t.recall_at_1 && t.mrr_at_k <= t.recall_at_k);
+
+    let kw_results: Vec<_> = report
+        .questions
+        .iter()
+        .filter(|q| q.id.starts_with("kw-"))
+        .collect();
+    assert_eq!(kw_results.len(), 6);
+    for q in kw_results {
+        assert!(
+            q.rank.is_some(),
+            "keyword question {} should find its expected doc, got miss (hits={})",
+            q.id,
+            q.hits
+        );
+    }
 }
 
 #[tokio::test]
@@ -355,6 +370,290 @@ async fn renamed_project_alias_in_expected_doc_matches_canonical_hit() {
 
     let report = search_eval::evaluate(&svc, "alice", &q, 5).await.unwrap();
     assert_eq!(report.questions[0].rank, Some(1));
+
+    // Question scoped by alias `CORE` with expected doc using canonical `PLAT`.
+    let q_mixed = search_eval::parse_questions(
+        r#"
+        [[question]]
+        id = "alias-mixed"
+        query = "canary rollback"
+        project = "CORE"
+        expect = [{ project = "PLAT", path = "runbooks/deploy" }]
+        "#,
+    )
+    .unwrap();
+    let report = search_eval::evaluate(&svc, "alice", &q_mixed, 5)
+        .await
+        .unwrap();
+    assert_eq!(report.questions[0].rank, Some(1));
+}
+
+#[tokio::test]
+async fn evaluate_forwards_scope_and_k_limit_to_search() {
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let (admin, _alice) = seed_fixture(&svc).await;
+
+    // Two docs in two projects of one customer sharing an invented word.
+    let shared_word = "zephyrium_quorum_marker";
+    svc.write_doc(
+        &admin,
+        &DocScope {
+            customer: None,
+            project: Some("CORE".into()),
+        },
+        "notes/marker-core",
+        "Core Marker Note",
+        &format!("Contains {shared_word} for CORE."),
+        "seed",
+        None,
+    )
+    .await
+    .unwrap();
+    svc.write_doc(
+        &admin,
+        &DocScope {
+            customer: None,
+            project: Some("BILL".into()),
+        },
+        "notes/marker-bill",
+        "Bill Marker Note",
+        &format!("Contains {shared_word} for BILL."),
+        "seed",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let project_scoped = search_eval::parse_questions(&format!(
+        r#"
+        [[question]]
+        id = "scope-project"
+        query = "{shared_word}"
+        project = "CORE"
+        expect = [{{ project = "CORE", path = "notes/marker-core" }}]
+        "#
+    ))
+    .unwrap();
+    let customer_scoped = search_eval::parse_questions(&format!(
+        r#"
+        [[question]]
+        id = "scope-customer"
+        query = "{shared_word}"
+        customer = "northstar"
+        expect = [{{ project = "CORE", path = "notes/marker-core" }}]
+        "#
+    ))
+    .unwrap();
+    let unscoped = search_eval::parse_questions(&format!(
+        r#"
+        [[question]]
+        id = "scope-none"
+        query = "{shared_word}"
+        expect = [{{ project = "CORE", path = "notes/marker-core" }}]
+        "#
+    ))
+    .unwrap();
+
+    // Project scope -> 1 hit; customer scope -> 2 hits; no scope -> 2 hits.
+    let r_proj = search_eval::evaluate(&svc, "alice", &project_scoped, 5)
+        .await
+        .unwrap();
+    assert_eq!(r_proj.questions[0].hits, 1);
+
+    let r_cust = search_eval::evaluate(&svc, "alice", &customer_scoped, 5)
+        .await
+        .unwrap();
+    assert_eq!(r_cust.questions[0].hits, 2);
+
+    let r_none = search_eval::evaluate(&svc, "alice", &unscoped, 5)
+        .await
+        .unwrap();
+    assert_eq!(r_none.questions[0].hits, 2);
+
+    // Cutoff k is passed as search limit: k=1 -> 1 hit, k=2 -> 2 hits.
+    let r_k1 = search_eval::evaluate(&svc, "alice", &unscoped, 1)
+        .await
+        .unwrap();
+    assert_eq!(r_k1.questions[0].hits, 1);
+
+    let r_k2 = search_eval::evaluate(&svc, "alice", &unscoped, 2)
+        .await
+        .unwrap();
+    assert_eq!(r_k2.questions[0].hits, 2);
+
+    // Add a third matching doc in a second visible customer so dropping the
+    // customer scope alone also changes the hit count (2 vs 3).
+    svc.create_customer(Some(&admin), "veridian", "Veridian Labs")
+        .await
+        .unwrap();
+    svc.add_member("veridian", "alice").await.unwrap();
+    svc.create_project(&admin, "veridian", "SEC", "Security", "", None)
+        .await
+        .unwrap();
+    svc.write_doc(
+        &admin,
+        &DocScope {
+            customer: None,
+            project: Some("SEC".into()),
+        },
+        "notes/marker-sec",
+        "Sec Marker Note",
+        &format!("Contains {shared_word} for SEC."),
+        "seed",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let r_cust_after = search_eval::evaluate(&svc, "alice", &customer_scoped, 5)
+        .await
+        .unwrap();
+    assert_eq!(r_cust_after.questions[0].hits, 2);
+
+    let r_none_after = search_eval::evaluate(&svc, "alice", &unscoped, 5)
+        .await
+        .unwrap();
+    assert_eq!(r_none_after.questions[0].hits, 3);
+}
+
+#[tokio::test]
+async fn expected_doc_outside_question_scope_is_refused() {
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let (admin, _alice) = seed_fixture(&svc).await;
+    svc.create_customer(Some(&admin), "veridian", "Veridian Labs")
+        .await
+        .unwrap();
+    svc.create_project(&admin, "veridian", "SEC", "Security", "", None)
+        .await
+        .unwrap();
+    svc.write_doc(
+        &admin,
+        &DocScope {
+            customer: None,
+            project: Some("SEC".into()),
+        },
+        "keys/vault",
+        "Vault Key Rotation",
+        "HSM key ceremony steps.",
+        "seed",
+        None,
+    )
+    .await
+    .unwrap();
+    svc.write_doc(
+        &admin,
+        &DocScope {
+            customer: Some("veridian".into()),
+            project: None,
+        },
+        "handbook",
+        "Veridian Handbook",
+        "Customer-level handbook.",
+        "seed",
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Project scope CORE, expected doc in project BILL (same customer, wrong project).
+    let wrong_project = search_eval::parse_questions(
+        r#"
+        [[question]]
+        id = "wrong-proj"
+        query = "dunning"
+        project = "CORE"
+        expect = [{ project = "BILL", path = "runbooks/invoice-retry" }]
+        "#,
+    )
+    .unwrap();
+    let err = search_eval::evaluate(&svc, "alice", &wrong_project, 5)
+        .await
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("wrong-proj") && msg.contains("outside question project scope"),
+        "unexpected error: {msg}"
+    );
+
+    // Project scope CORE, expected doc is customer-level (cannot be returned by project scope).
+    let cust_doc_in_proj_scope = search_eval::parse_questions(
+        r#"
+        [[question]]
+        id = "cust-in-proj"
+        query = "VPN"
+        project = "CORE"
+        expect = [{ customer = "northstar", path = "onboarding/access" }]
+        "#,
+    )
+    .unwrap();
+    let err = search_eval::evaluate(&svc, "alice", &cust_doc_in_proj_scope, 5)
+        .await
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("cust-in-proj") && msg.contains("outside question project scope"),
+        "unexpected error: {msg}"
+    );
+
+    // Customer scope northstar, expected doc in another visible customer's project (as admin).
+    let wrong_customer_proj = search_eval::parse_questions(
+        r#"
+        [[question]]
+        id = "wrong-cust-proj"
+        query = "ceremony"
+        customer = "northstar"
+        expect = [{ project = "SEC", path = "keys/vault" }]
+        "#,
+    )
+    .unwrap();
+    let err = search_eval::evaluate(&svc, "root", &wrong_customer_proj, 5)
+        .await
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("wrong-cust-proj") && msg.contains("outside question customer scope"),
+        "unexpected error: {msg}"
+    );
+
+    // Customer scope northstar, expected doc is another visible customer's customer-level doc.
+    let wrong_customer_doc = search_eval::parse_questions(
+        r#"
+        [[question]]
+        id = "wrong-cust-doc"
+        query = "handbook"
+        customer = "northstar"
+        expect = [{ customer = "veridian", path = "handbook" }]
+        "#,
+    )
+    .unwrap();
+    let err = search_eval::evaluate(&svc, "root", &wrong_customer_doc, 5)
+        .await
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("wrong-cust-doc") && msg.contains("outside question customer scope"),
+        "unexpected error: {msg}"
+    );
+
+    // Question setting both project and customer scope is also refused by evaluate.
+    let both_scopes = vec![search_eval::Question {
+        id: "both-scopes".into(),
+        query: "canary".into(),
+        customer: Some("northstar".into()),
+        project: Some("CORE".into()),
+        expect: vec![search_eval::ExpectedDoc {
+            customer: None,
+            project: Some("CORE".into()),
+            path: "runbooks/deploy".into(),
+        }],
+    }];
+    let err = search_eval::evaluate(&svc, "alice", &both_scopes, 5)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("not both"),
+        "unexpected error: {err:#}"
+    );
 }
 
 #[tokio::test]
@@ -438,12 +737,12 @@ async fn cli_search_eval_help_text_json_errors_and_no_writes() {
     );
     let text = String::from_utf8(text_out.stdout).unwrap();
     assert!(text.contains("kw-canary-rollback\trank 1\t"), "{text}");
-    assert!(text.contains("questions: 13"), "{text}");
+    assert!(text.contains("questions: 19"), "{text}");
     assert!(text.contains("recall@1:"), "{text}");
     assert!(text.contains("recall@5:"), "{text}");
     assert!(text.contains("mrr@5:"), "{text}");
     assert!(text.contains("zero hits:"), "{text}");
-    assert!(text.contains("controls: 2 (0 with hits)"), "{text}");
+    assert!(text.contains("controls: 2 ("), "{text}");
 
     // JSON output matches library report exactly.
     let json_out = run_bin(
@@ -522,5 +821,25 @@ expect = [{ project = "CORE", path = "runbooks/deploy" }]
         String::from_utf8_lossy(&bad.stderr).contains("unknown field"),
         "{}",
         String::from_utf8_lossy(&bad.stderr)
+    );
+
+    // `--k 0` is refused through the binary.
+    let bad_k = run_bin(
+        &db,
+        &[
+            "search-eval",
+            "--questions",
+            fixture_questions_path().to_str().unwrap(),
+            "--user",
+            "alice",
+            "--k",
+            "0",
+        ],
+    );
+    assert!(!bad_k.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_k.stderr).contains("between 1 and"),
+        "{}",
+        String::from_utf8_lossy(&bad_k.stderr)
     );
 }

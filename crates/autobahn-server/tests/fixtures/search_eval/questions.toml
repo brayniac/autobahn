@@ -75,6 +75,40 @@ expect = [
     { project = "BILL", path = "runbooks/invoice-retry" },
 ]
 
+# Competing-doc and synonym questions: common words appear in several docs and
+# only one answers the question, or the question uses synonyms absent from the
+# expected doc.
+
+[[question]]
+id = "comp-key-rollover"
+query = "how long are old and new cryptographic keys kept active during a rollover"
+expect = [{ project = "CORE", path = "architecture/auth-tokens" }]
+
+[[question]]
+id = "comp-edge-traffic-retry"
+query = "how does the edge enforce per-client traffic limits and tell callers when to retry"
+expect = [{ project = "CORE", path = "architecture/rate-limiter" }]
+
+[[question]]
+id = "comp-unpaid-account-pause"
+query = "when does billing pause an unpaid account after a rejected card invoice"
+expect = [{ project = "BILL", path = "runbooks/invoice-retry" }]
+
+[[question]]
+id = "comp-database-copy-retention"
+query = "how long are periodic full database copies kept before purging"
+expect = [{ project = "CORE", path = "runbooks/database-backup" }]
+
+[[question]]
+id = "syn-critical-advisory"
+query = "how quickly must responders publish a public advisory during a critical production disruption"
+expect = [{ customer = "northstar", path = "policies/incident-response" }]
+
+[[question]]
+id = "syn-money-whole-pennies"
+query = "why must currency values use whole pennies instead of floating point decimals"
+expect = [{ project = "BILL", path = "architecture/ledger" }]
+
 [[question]]
 id = "control-mobile-push"
 query = "iOS push notification certificate"
