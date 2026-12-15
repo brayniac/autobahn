@@ -427,7 +427,9 @@ labels makes it an ordinary proposed task from then on. `accept_task`
 records `task_accepted`, and a priority, state, assignee or workstream
 change is not a text change, so neither counts. A decline that adds a label
 does count, but a declined task is not open. Tested in
-`a_flag_edited_by_another_actor_returns_to_attention`
+`a_flag_edited_by_another_actor_returns_to_attention`,
+`an_accepted_flag_its_creator_edits_is_still_a_flag` and
+`a_declined_and_reopened_flag_its_creator_edits_is_still_a_flag`
 (`tests/research_flags.rs`). The label name is a constant in the server, as
 `NEEDS_OWNER_LABEL` is (`web/mod.rs`).
 
