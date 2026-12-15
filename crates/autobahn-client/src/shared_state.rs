@@ -354,10 +354,10 @@ static JOB_BRANCHES: std::sync::Mutex<BTreeMap<(PathBuf, String), (String, Strin
 ///
 /// Two marks keep concurrent jobs from reporting each other. A dispatch adds a
 /// third line to its record with the millisecond it writes the branch's
-/// upstream entries ([`mark_job_branch_upstreams_set`]), and
-/// [`forget_job_branch`] leaves a removal marker beside the record it removes.
-/// Another job reports neither the entries appearing nor their removal when
-/// the mark is from during that job.
+/// upstream entries ([`mark_job_branch_upstreams_set`]), and the cleanup that
+/// deletes a branch leaves a removal marker beside its record
+/// ([`delete_job_branch`]). Another job reports neither the entries appearing
+/// nor their removal when the mark is from during that job.
 ///
 /// A worker can write records, stamps and markers. With them it can keep an
 /// upstream it planted, or a job branch it deleted, off the two informational
@@ -659,31 +659,97 @@ const REMOVED_SUFFIX: &str = ".removed";
 /// job's informational line.
 const REMOVED_KEEP_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
-/// Remove the record [`register_job_branch`] wrote for `branch`. Call it
-/// after removing the config dispatch wrote for it. When there is a record, a
-/// marker `removed <millisecond>` is written first, which tells a job running
-/// now that autobahn removed this branch's entries
-/// ([`Snapshot::removed_since`]).
+/// Write `branch`'s removal marker beside its record, and prune the markers
+/// past their keep time. Returns whether it wrote one: with no record nothing
+/// is written, because a branch no dispatch has a record for is nobody's job
+/// branch, and a worker that deleted the record must not buy silence for what
+/// it removes.
+fn write_removal_marker(common: &Path, branch: &str) -> bool {
+    // Written relative to the opened directory, so a link in the directory's
+    // place does not write a file wherever it points.
+    let Ok(dir) = open_job_branch_dir(common, false) else {
+        return false;
+    };
+    let name = job_branch_name(branch);
+    if read_record(&dir, &name).is_none() {
+        return false;
+    }
+    let now = crate::jobfiles::now_ms();
+    for (old, _) in read_removals_in(&dir)
+        .into_iter()
+        .filter(|(_, ms)| now.saturating_sub(*ms) > REMOVED_KEEP_MS)
+    {
+        let _ = dir.unlink(&format!("{}{REMOVED_SUFFIX}", job_branch_name(&old)));
+    }
+    write_in_dir(
+        &dir,
+        common,
+        &format!("{name}{REMOVED_SUFFIX}"),
+        &format!("removed {now}\n"),
+    )
+    .is_ok()
+}
+
+/// Remove `branch`'s removal marker, if it has one.
+fn remove_removal_marker(common: &Path, branch: &str) {
+    if let Ok(dir) = open_job_branch_dir(common, false) {
+        let _ = dir.unlink(&format!("{}{REMOVED_SUFFIX}", job_branch_name(branch)));
+    }
+}
+
+/// Delete the local branch `branch` with `git branch -D`, which takes its
+/// `remote` and `merge` entries with it. Write the removal marker first, so a
+/// job running now knows autobahn is removing those entries and keeps them off
+/// its informational line ([`Snapshot::removed_since`]), and remove the marker
+/// again when the delete fails, since the branch, its entries and its record
+/// are all still there.
+///
+/// A branch that is already gone is left alone, marker included: this cleanup
+/// removed nothing, and a marker would take a worker's own deletion off that
+/// line. The marker outliving a process that dies before its `branch -D` is
+/// harmless the same way: the branch and its entries are still there, and a job
+/// that starts later ignores a marker that predates its first snapshot.
+pub async fn delete_job_branch(repo: &Repo, branch: &str) -> Result<()> {
+    if !branch_exists(repo, branch).await {
+        return Ok(());
+    }
+    let common = common_dir(repo).await.ok();
+    let marked = common
+        .as_deref()
+        .is_some_and(|common| write_removal_marker(common, branch));
+    match repo.git(&["branch", "--quiet", "-D", branch]).await {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if marked && let Some(common) = common.as_deref() {
+                remove_removal_marker(common, branch);
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Whether `branch` is a local branch of `repo`.
+async fn branch_exists(repo: &Repo, branch: &str) -> bool {
+    repo.git(&[
+        "show-ref",
+        "--verify",
+        "--quiet",
+        &format!("refs/heads/{branch}"),
+    ])
+    .await
+    .is_ok()
+}
+
+/// Remove the record [`register_job_branch`] wrote for `branch`. Call it after
+/// removing the config dispatch wrote for it. It writes no removal marker: that
+/// is the work of the `git branch -D` that removes the entries, which writes it
+/// before the delete ([`delete_job_branch`]).
 pub async fn forget_job_branch(repo: &Repo, branch: &str) {
     if let Ok(common) = common_dir(repo).await {
         // Removed relative to the opened directory, so a link in the
         // directory's place does not remove a file wherever it points.
         if let Ok(dir) = open_job_branch_dir(&common, false) {
-            let name = job_branch_name(branch);
-            // Before the unlink, so a snapshot that misses the record finds
-            // the marker.
-            if read_record(&dir, &name).is_some() {
-                let now = crate::jobfiles::now_ms();
-                for (old, _) in read_removals_in(&dir)
-                    .into_iter()
-                    .filter(|(_, ms)| now.saturating_sub(*ms) > REMOVED_KEEP_MS)
-                {
-                    let _ = dir.unlink(&format!("{}{REMOVED_SUFFIX}", job_branch_name(&old)));
-                }
-                let marker = format!("{name}{REMOVED_SUFFIX}");
-                let _ = write_in_dir(&dir, &common, &marker, &format!("removed {now}\n"));
-            }
-            let _ = dir.unlink(&name);
+            let _ = dir.unlink(&job_branch_name(branch));
         }
         // The directory stays: removing it races with another process's
         // `register_job_branch` between its `mkdirat` and its open of the
@@ -1134,8 +1200,9 @@ impl Snapshot {
         let mut records = read_job_branches(&common);
         let config = config_entries(&common);
         records.extend(read_job_branches(&common));
-        // After the second read: a cleanup writes its marker before it removes
-        // the record, so a record missing above has its marker by now.
+        // After the second read: a cleanup writes its marker before it
+        // deletes the branch and removes the record after, so a record missing
+        // above has its marker by now.
         let removals = read_removals(&common);
         let memory: BTreeMap<String, (String, String)> = JOB_BRANCHES
             .lock()
@@ -1318,10 +1385,11 @@ impl Snapshot {
     /// the job together with their local branch, as
     /// `<branch> (<remote> <merge>)` with the values they had. A branch with a
     /// removal marker from during the job is not here: a job's own cleanup,
-    /// `complete` or a sweep removed it ([`forget_job_branch`]). A branch with
-    /// no such marker is, whether or not its record is still there. That
-    /// includes a cleanup caught between deleting the branch and writing the
-    /// marker, and a cleanup by an autobahn that predates the marker.
+    /// `complete` or a sweep is deleting it, and wrote the marker before its
+    /// `git branch -D` ([`delete_job_branch`]). A branch with no such marker
+    /// is, whether or not its record is still there: that includes a deletion
+    /// by a worker, a cleanup that found the branch already gone and deleted
+    /// nothing, and a cleanup by an autobahn that predates the marker.
     pub fn removed_since(&self, before: &Snapshot) -> Vec<String> {
         self.removed_branches(before)
             .into_iter()
@@ -1869,6 +1937,13 @@ mod tests {
         git(t, &["config", &format!("branch.{branch}.merge"), merge]);
     }
 
+    /// The removal marker file [`delete_job_branch`] writes for `branch`.
+    fn marker_file(common: &Path, branch: &str) -> PathBuf {
+        common
+            .join(JOB_BRANCH_DIR)
+            .join(format!("{}{REMOVED_SUFFIX}", job_branch_name(branch)))
+    }
+
     /// Write a record with no stamp, as a worker or an autobahn that predates
     /// the stamp does.
     async fn write_job_record(
@@ -1988,8 +2063,8 @@ mod tests {
         assert!(mid.changes_since(&before).is_empty());
         assert!(mid.record_only_since(&before).is_empty());
         // Its own cleanup, in its own order: the branch and its config
-        // section, then the record.
-        git(t.path(), &["branch", "-D", "task/ab-140"]);
+        // section, the marker written before the delete, then the record.
+        delete_job_branch(&other, "task/ab-140").await.unwrap();
         forget_job_branch(&other, "task/ab-140").await;
         let after = Snapshot::take(&r).await.unwrap();
         assert!(after.changes_since(&before).is_empty());
@@ -2055,7 +2130,7 @@ mod tests {
         assert!(set.record_only_since(&before).is_empty());
 
         let mut before_removal = set.clone();
-        git(t.path(), &["branch", "-D", branch]);
+        delete_job_branch(&r, branch).await.unwrap();
         forget_job_branch(&r, branch).await;
         let gone = Snapshot::take(&r).await.unwrap();
         before_removal.taken_ms = gone.removals[branch];
@@ -2103,33 +2178,156 @@ mod tests {
         );
     }
 
-    /// Removing a record leaves a marker and prunes markers past their keep
-    /// time. Forgetting a branch with no record writes none.
+    /// Deleting a branch writes its removal marker and prunes markers past
+    /// their keep time. Removing a record alone writes none, and so does the
+    /// delete of a branch that is already gone.
     #[tokio::test]
     async fn removal_markers_are_written_and_pruned() {
-        let (_t, r) = repo().await;
+        let (t, r) = repo().await;
         let common = common_dir(&r).await.unwrap();
-        let marker = |b: &str| {
-            let name = format!("{}{REMOVED_SUFFIX}", job_branch_name(b));
-            common.join(JOB_BRANCH_DIR).join(name)
-        };
-        for b in ["task/old", "task/recent", "task/x"] {
+        let marker = |b: &str| marker_file(&common, b);
+        for b in ["task/old", "task/recent", "task/x", "task/record"] {
             write_job_record(&r, b, "origin", "refs/heads/main")
                 .await
                 .unwrap();
+            git(t.path(), &["branch", b]);
         }
         let now = crate::jobfiles::now_ms();
         std::fs::write(marker("task/old"), "removed 1\n").unwrap();
         std::fs::write(marker("task/recent"), format!("removed {}\n", now - 1000)).unwrap();
-        forget_job_branch(&r, "task/never").await;
-        assert!(!marker("task/never").exists());
+        // A record removed with its branch left where it is writes no marker.
+        forget_job_branch(&r, "task/record").await;
+        assert!(!marker("task/record").exists());
         assert!(marker("task/old").exists());
+        // Neither does a delete of a branch that is not there: it removes
+        // nothing, and says nothing about whoever removed that branch.
+        delete_job_branch(&r, "task/never").await.unwrap();
+        assert!(!marker("task/never").exists());
+        // The delete that does remove the branch, and with it the entries,
+        // writes one, and prunes the marker past its keep time.
+        delete_job_branch(&r, "task/x").await.unwrap();
         forget_job_branch(&r, "task/x").await;
         assert!(marker("task/x").is_file());
         assert!(marker("task/recent").is_file());
         assert!(!marker("task/old").exists());
         // A marker is not read as a record.
         assert!(!read_job_branches(&common).contains_key("task/x"));
+    }
+
+    /// The marker goes in before `git branch -D`, so no snapshot can catch the
+    /// entries gone with no marker to explain it (AB-560). The hook runs at the
+    /// open the marker write does: the branch is still there at that moment.
+    #[tokio::test]
+    async fn the_removal_marker_precedes_the_branch_delete() {
+        let (t, r) = repo().await;
+        let (branch, merge) = ("task/ab-560", "refs/heads/task/ab-560");
+        write_job_record(&r, branch, "origin", merge).await.unwrap();
+        git(t.path(), &["branch", branch]);
+        plant(t.path(), branch, "origin", merge);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let wrote = seen.clone();
+        let (root, b) = (t.path().to_path_buf(), branch.to_string());
+        on_next_open(move || {
+            let still_there = crate::hygiene::git_command(
+                &root,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{b}"),
+                ],
+            )
+            .status()
+            .is_ok_and(|st| st.success());
+            *wrote.lock().unwrap() = Some(still_there);
+        });
+        delete_job_branch(&r, branch).await.unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some(true),
+            "the branch is still there when the marker is written"
+        );
+        forget_job_branch(&r, branch).await;
+    }
+
+    /// A worker deletes another job's branch by hand, and that job's cleanup
+    /// runs afterwards, as the sweep does it: `remove_worktree_parts` and then
+    /// `forget_job_branch`. The cleanup finds no branch to delete, so it
+    /// removes nothing and writes no marker, and a job running through all of
+    /// it reports the removal (AB-560).
+    #[tokio::test]
+    async fn a_cleanup_that_deletes_no_branch_leaves_no_marker() {
+        let (t, r) = repo().await;
+        let (branch, merge) = ("task/ab-556", "refs/heads/task/ab-556");
+        write_job_record(&r, branch, "origin", merge).await.unwrap();
+        git(t.path(), &["branch", branch]);
+        // Its worktree, on another branch than the job's, as one whose worker
+        // switched is: that is what lets a worker delete the job's branch.
+        let worktree = t.path().join("wt");
+        git(
+            t.path(),
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &worktree.to_string_lossy(),
+                branch,
+            ],
+        );
+        plant(t.path(), branch, "origin", merge);
+        let before = Snapshot::take(&r).await.unwrap();
+        git(t.path(), &["branch", "-D", branch]);
+        crate::dispatch::remove_worktree_parts(&r, &worktree, branch)
+            .await
+            .unwrap();
+        forget_job_branch(&r, branch).await;
+        let after = Snapshot::take(&r).await.unwrap();
+        assert!(after.changes_since(&before).is_empty());
+        assert_eq!(
+            after.removed_since(&before),
+            vec![format!("{branch} (origin {merge})")],
+            "a cleanup that deleted nothing does not hide the worker's removal"
+        );
+    }
+
+    /// A `git branch -D` that fails leaves no marker behind: the branch, its
+    /// entries and its record are all still there, and a marker would keep a
+    /// later removal of them off a running job's informational line.
+    #[tokio::test]
+    async fn a_failed_branch_delete_leaves_no_marker() {
+        let (t, r) = repo().await;
+        let (branch, merge) = ("task/ab-556", "refs/heads/task/ab-556");
+        write_job_record(&r, branch, "origin", merge).await.unwrap();
+        git(t.path(), &["branch", branch]);
+        // Checked out in a worktree, which is what makes `branch -D` refuse it.
+        let worktree = t.path().join("wt");
+        git(
+            t.path(),
+            &["worktree", "add", &worktree.to_string_lossy(), branch],
+        );
+        plant(t.path(), branch, "origin", merge);
+        let before = Snapshot::take(&r).await.unwrap();
+        assert!(delete_job_branch(&r, branch).await.is_err());
+        let common = common_dir(&r).await.unwrap();
+        assert!(
+            !marker_file(&common, branch).exists(),
+            "a delete that failed leaves no marker"
+        );
+        assert!(has_job_branch_record(&r, branch).await);
+        let after = Snapshot::take(&r).await.unwrap();
+        assert!(after.changes_since(&before).is_empty());
+        assert!(after.removed_since(&before).is_empty());
+        // And the branch's removal by hand is still reported afterwards.
+        git(
+            t.path(),
+            &["worktree", "remove", "--force", &worktree.to_string_lossy()],
+        );
+        git(t.path(), &["branch", "-D", branch]);
+        let after = Snapshot::take(&r).await.unwrap();
+        assert_eq!(
+            after.removed_since(&before),
+            vec![format!("{branch} (origin {merge})")]
+        );
     }
 
     /// This process's own branches are silent and get no informational line.
@@ -2192,8 +2390,9 @@ mod tests {
     }
 
     /// Another job's entries, branch and record removed as its own cleanup
-    /// does it, through [`forget_job_branch`], are silent. A removal with no
-    /// marker is the informational line; a key or the branch left is a change.
+    /// does it, through [`delete_job_branch`] and [`forget_job_branch`], are
+    /// silent. A removal with no marker is the informational line; a key or the
+    /// branch left is a change.
     #[tokio::test]
     async fn a_cleaned_up_job_is_silent_and_a_half_cleaned_one_is_informational() {
         let (t, r) = repo().await;
@@ -2214,10 +2413,11 @@ mod tests {
             setup(name);
         }
         let before = Snapshot::take(&r).await.unwrap();
-        // a: everything removed, the record last as the job's cleanup does.
+        // a: everything removed, the branch first with its marker and the
+        // record last, as the job's cleanup does.
         remove_config("task/a");
+        delete_job_branch(&r, "task/a").await.unwrap();
         forget_job_branch(&r, "task/a").await;
-        git(t.path(), &["branch", "-D", "task/a"]);
         let after = Snapshot::take(&r).await.unwrap();
         assert!(after.changes_since(&before).is_empty());
         assert!(
@@ -2245,9 +2445,8 @@ mod tests {
             .await
             .unwrap();
         plant(t.path(), "task/c", "origin", "refs/heads/task/c");
-        // d: config and branch removed, the record kept and no marker: a
-        // snapshot taken between the two, or a worker that deleted the branch,
-        // so informational.
+        // d: config and branch removed by hand, the record kept and no marker:
+        // a worker deleted the branch, so informational.
         remove_config("task/d");
         git(t.path(), &["branch", "-D", "task/d"]);
         let after = Snapshot::take(&r).await.unwrap();

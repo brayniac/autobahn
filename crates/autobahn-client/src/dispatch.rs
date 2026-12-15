@@ -3687,7 +3687,8 @@ pub(crate) async fn worktree_present(repo: &Repo, worktree: &Path) -> bool {
 
 /// Remove a job's worktree and local branch, skipping parts already gone:
 /// `git worktree remove --force` only if the worktree is still registered,
-/// `git branch -D` only if the branch exists.
+/// and `git branch -D` only if the branch exists, with the removal marker
+/// written before it ([`shared_state::delete_job_branch`]).
 pub(crate) async fn remove_worktree_parts(
     repo: &Repo,
     worktree: &Path,
@@ -3699,19 +3700,7 @@ pub(crate) async fn remove_worktree_parts(
     } else {
         let _ = repo.git(&["worktree", "prune"]).await;
     }
-    if repo
-        .git(&[
-            "show-ref",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ])
-        .await
-        .is_ok()
-    {
-        repo.git(&["branch", "--quiet", "-D", branch]).await?;
-    }
-    Ok(())
+    shared_state::delete_job_branch(repo, branch).await
 }
 
 /// Remove a job's worktree and the local branch it was created with.
@@ -3720,8 +3709,7 @@ async fn remove_worktree(repo_root: &Path, worktree: &Path, branch: &str) -> Res
     let repo = Repo::open(repo_root).await?;
     let wt = worktree.to_str().context("worktree path is not UTF-8")?;
     repo.git(&["worktree", "remove", "--force", wt]).await?;
-    repo.git(&["branch", "--quiet", "-D", branch]).await?;
-    Ok(())
+    shared_state::delete_job_branch(&repo, branch).await
 }
 
 async fn find_remote(repo: &Repo, url: &str) -> Result<String> {
@@ -4196,7 +4184,9 @@ mod tests {
             .read_dir()
             .unwrap()
             .count();
-        assert_eq!(gone, 1, "the record is replaced by its removal marker");
+        // Nothing else is left: the removal marker is the branch delete's work,
+        // and this cleanup removed no branch.
+        assert_eq!(gone, 0);
         assert!(!shared_state::has_job_branch_record(&repo, "task/k").await);
         assert!(
             shared_state::job_branch_values(&repo, "task/k")
