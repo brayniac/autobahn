@@ -297,6 +297,18 @@ base when the earlier selection's handoff is still current; a newer handoff
 is left alone. The same review added the refusal of a selection while the
 task has another open or abandoning group.
 
+Implementation task 3 (AB-537, branch `task/ab-537`), the client, is done on
+its branch: `crates/autobahn-client/src/groups.rs` (the group file, dispatch,
+resume pass, cancel, sweep), `sibling_refs.rs` (the trajectory search), and
+the changes in `dispatch.rs`, `supervisor.rs`, `lease.rs` and `jobfiles.rs`
+for a job's slot. Server migration 0020 adds `default_branch_commit`, an
+addition to the task made after the design merged. What the implementation
+settled is in `docs/design.md`, "As built: the client". The tests are in
+`crates/autobahn-client/tests/supervisor/groups.rs` and in the two new
+modules. One of them found that the second job's own `git fetch` recreated
+the first job's remote-tracking ref, which the first job's end had deleted;
+dispatch now deletes the group's tracking refs after its fetch.
+
 ## Prior work
 
 - `docs/design.md` "Exporting" already says same-prompt pairs cannot come
@@ -310,6 +322,13 @@ task has another open or abandoning group.
   contains "twin"; the memory-growth no-go says "several workers were").
 
 ## Decisions
+
+- Client, as built (AB-537): the resume pass stops for a group only on a
+  typed refusal (`dispatch::Refusal`) and retries every other error, because
+  a refusal repeats until someone changes the configuration, the task or the
+  repository. pi's `codemode` result counts as `server` only when every call
+  its script made was to a listed server, so a mixed script is over-reported
+  as `other`.
 
 The owner approved the design on 2026-12-14 and answered its four
 questions with the recommended options (`docs/attempt-groups.md`, "Owner
@@ -398,9 +417,7 @@ owner set the stage 2 limit at 30 minutes (recorded with AB-535).
 
 ## Left to do
 
-- Implementation tasks 3 to 8 (`docs/design.md`, "Attempt groups",
-  "Implementation tasks"). Task 1 is AB-535, task 2 AB-536.
-- `record_attempt` accepting `sibling_refs`: the column exists; the field
-  comes with the client's search in task 3.
+- Implementation tasks 4 to 8 (`docs/design.md`, "Attempt groups",
+  "Implementation tasks"). Task 1 is AB-535, task 2 AB-536, task 3 AB-537.
 - Compute the first median saving over the twin pairs and compare it with
   the owner's 30-minute limit.

@@ -36,6 +36,14 @@ and a `v<digit>` tag builds the server's Debian package.
   actor, so nothing counts as a research flag until an admin runs
   `actor-flags`. Deploy this release before the research tool's actor is
   made held (docs/design.md, "Research flags", upgrade order).
+- autobahn-server: migration 0020 adds a nullable
+  `attempts.default_branch_commit`. It changes no existing row.
+- autobahn-client: the job of an attempt group has a schema-3 `state.json`
+  (AB-537). Single jobs stay at schema 2. A client older than this release
+  does not recover, cancel or extend a group's job, so restart every client
+  that shares a state directory together before dispatching a group.
+- autobahn-client: a client.toml with the new `autobahn_mcp_servers` key is
+  refused by older clients.
 
 ### Added
 
@@ -50,8 +58,21 @@ and a `v<digit>` tag builds the server's Debian package.
   written by a group's job is a group handoff: `list_handoffs` shows it
   with its group, and the task's latest handoff (`get_task`, `claim_task`,
   `pickup`, the dispatch prompt, attention's open questions) skips it.
-  `get_task` shows the task's group. No client creates groups yet, so a
-  task without one behaves as before.
+  `get_task` shows the task's group. A task without one behaves as before.
+- autobahn-client: `dispatch` runs an attempt group (AB-537). It takes
+  `workers` (and `samples`, `base`, `handoff`, `repo_url`) in place of
+  `worker`, starts the first job and returns a group id; a running client
+  starts each later job once the one before it has ended, every
+  `[resume] interval_minutes`. `wait_job`, `job_status` and `cancel_job` take
+  the group id, and `dispatch` with `group` starts the next job by hand after
+  a failed start. Each job pushes to `task/<ref>-<group id>-<job id>`.
+- autobahn-client, autobahn-server: an attempt of a group records
+  `default_branch_commit`, the head of the remote's default branch when its
+  job started, and `sibling_refs`, the other jobs of the group whose ids
+  appear in its trajectory and where (AB-537). `get_group` returns both. The
+  client.toml key `autobahn_mcp_servers`, at the top level or per worker,
+  names the autobahn MCP servers for that search when the agent registers
+  them under other names than `autobahn` and `autobahn-client`.
 - autobahn-server: research flags (AB-545). A research flag is an open
   proposed task labelled `research-flag` whose creator has the new
   per-actor `files_flags` setting on (`actor-flags HANDLE [--agent NAME]
