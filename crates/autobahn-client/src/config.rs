@@ -768,6 +768,14 @@ impl WorkerConfig {
         if self.trajectory_stdout && self.trajectory_format.is_none() {
             bail!("worker {name} sets trajectory_stdout but no trajectory_format");
         }
+        if self.trajectory_format.as_deref() == Some(autobahn_types::ANTIGRAVITY_STREAM)
+            && !self.trajectory_stdout
+        {
+            bail!(
+                "worker {name} sets trajectory_format = {:?} without trajectory_stdout = true",
+                autobahn_types::ANTIGRAVITY_STREAM
+            );
+        }
         if self.command.iter().any(|a| a.contains("{model}")) && self.model.is_none() {
             bail!("worker {name} uses {{model}} but sets no model");
         }
@@ -1241,5 +1249,41 @@ mod tests {
         assert_eq!(none.gateway.url, None);
         assert_eq!(none.gateway.lease_wait(), Duration::from_secs(1800));
         assert_eq!(none.gateway.lease_ttl(), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn antigravity_stream_requires_trajectory_stdout() {
+        let bad: Config = toml::from_str(
+            r#"
+            [workers.agy]
+            agent = "antigravity"
+            model = "gemini-example"
+            billing = "subscription"
+            headless = true
+            command = ["agy", "--output-format", "stream-json", "{prompt}"]
+            trajectory_format = "antigravity-stream-json"
+            "#,
+        )
+        .unwrap();
+        let err = bad.check_dispatch("agy").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("trajectory_stdout = true"),
+            "{err:#}"
+        );
+
+        let good: Config = toml::from_str(
+            r#"
+            [workers.agy]
+            agent = "antigravity"
+            model = "gemini-example"
+            billing = "subscription"
+            headless = true
+            command = ["agy", "--output-format", "stream-json", "{prompt}"]
+            trajectory_format = "antigravity-stream-json"
+            trajectory_stdout = true
+            "#,
+        )
+        .unwrap();
+        assert!(good.check_dispatch("agy").is_ok());
     }
 }

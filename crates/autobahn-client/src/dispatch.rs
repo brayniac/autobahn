@@ -3405,6 +3405,17 @@ pub(crate) async fn release_after_finish(
     })
 }
 
+/// Whether a worker is an Antigravity (`agy`) worker whose transcript must
+/// never be sent to the server (neither as an attempt trajectory nor in a
+/// fallback handoff). Covers both `trajectory_format =
+/// "antigravity-stream-json"` and workers configured with `agent =
+/// "antigravity"` without a trajectory format (whose stream goes to
+/// `worker.log`).
+pub(crate) fn is_antigravity_worker(agent: &str, trajectory_format: Option<&str>) -> bool {
+    trajectory_format == Some(autobahn_types::ANTIGRAVITY_STREAM)
+        || agent.eq_ignore_ascii_case("antigravity")
+}
+
 /// Read the trajectory into `attempt`, dropping it if the request would be
 /// over the server's body limit. Returns notes for the job's warnings.
 pub(crate) fn attach_trajectory(
@@ -3426,8 +3437,10 @@ pub(crate) fn attach_trajectory(
         served_models_of_files(&dir, only, attempt.trajectory_format.as_deref());
     // Antigravity streams are usage-only: record counts without uploading
     // transcript content (AB-592).
-    if attempt.trajectory_format.as_deref() == Some(autobahn_types::ANTIGRAVITY_STREAM) {
-        attempt.usage = usage_of_files(&dir, only, attempt.trajectory_format.as_deref());
+    if is_antigravity_worker(&attempt.agent.agent, attempt.trajectory_format.as_deref()) {
+        if attempt.trajectory_format.as_deref() == Some(autobahn_types::ANTIGRAVITY_STREAM) {
+            attempt.usage = usage_of_files(&dir, only, attempt.trajectory_format.as_deref());
+        }
         attempt.trajectory = None;
         attempt.trajectory_format = None;
         return notes;
@@ -3469,9 +3482,10 @@ pub(crate) fn attach_trajectory(
 }
 
 /// Usage read from the trajectory files, one line at a time. A line over
-/// `MAX_USAGE_LINE` bytes is skipped, so memory use is at most one such line
-/// however large the files are. `None` if the format has none or a file is
-/// not a readable regular file with UTF-8 lines.
+/// `MAX_USAGE_LINE` bytes or not valid UTF-8 is skipped, so memory use is at
+/// most one such line however large the files are and a truncated line from a
+/// killed process does not drop earlier counts. `None` if the format has none
+/// or a file is not a readable regular file.
 fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Option<usage::Usage> {
     let mut ex = usage::LineExtractor::new(format?)?;
     feed_trajectory_files(dir, only, &mut |l| ex.feed(l)).and_then(|_| ex.finish())
@@ -3503,8 +3517,8 @@ pub(crate) fn trajectory_files(job_dir: &Path, stdout_only: bool) -> Vec<PathBuf
 }
 
 /// Feed every trajectory file's lines to `ex`, skipping lines over
-/// `MAX_USAGE_LINE` bytes. `None` when a file is not a readable regular file
-/// or a line is not UTF-8.
+/// `MAX_USAGE_LINE` bytes or not valid UTF-8. `None` when a file is not a
+/// readable regular file.
 fn feed_trajectory_files(dir: &Path, only: Option<&str>, ex: &mut impl FnMut(&str)) -> Option<()> {
     use std::os::unix::fs::OpenOptionsExt;
     for (path, _) in list_trajectory_files(dir, only) {
@@ -3523,8 +3537,8 @@ fn feed_trajectory_files(dir: &Path, only: Option<&str>, ex: &mut impl FnMut(&st
 
 /// Pass each line of `r` to `feed`, without its `\n` or `\r\n`, skipping
 /// lines over `max` bytes (counting a `\r` before the newline) without
-/// holding them. `None` on a read error or a
-/// line that is not UTF-8.
+/// holding them, and skipping lines that are not valid UTF-8 (for example a
+/// mid-character truncation when a worker is killed). `None` on a read error.
 fn feed_lines(mut r: impl std::io::BufRead, max: usize, mut feed: impl FnMut(&str)) -> Option<()> {
     use std::io::{BufRead, Read};
     let mut buf = Vec::new();
@@ -3547,7 +3561,10 @@ fn feed_lines(mut r: impl std::io::BufRead, max: usize, mut feed: impl FnMut(&st
             r.skip_until(b'\n').ok()?;
             continue;
         }
-        feed(std::str::from_utf8(&buf).ok()?);
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        feed(line);
     }
 }
 
@@ -3855,12 +3872,60 @@ fn stream_result(p: &Path) -> Option<String> {
     })
 }
 
+/// How to build a fallback handoff when the worker wrote none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FallbackKind {
+    /// Standard worker: include the Claude `result` text or tail of stdout/stderr.
+    Standard,
+    /// Antigravity (`agy`) worker: never include raw stdout or `worker.log`
+    /// text; include only the last `result` event's `status` and
+    /// `finished_reason`, the exit status, and the local path of the log.
+    Antigravity,
+}
+
+/// From the last `{"event":"result"}` line in an Antigravity stream-json
+/// file: only its `result.status` and `result.finished_reason`. `response`
+/// and `error` are intentionally omitted because either can hold transcript
+/// text. Bounded to the last `STREAM_RESULT_TAIL_BYTES`.
+fn agy_stream_result(p: &Path) -> Option<(Option<String>, Option<String>)> {
+    let mut b = tail_regular(p, STREAM_RESULT_TAIL_BYTES + 1)?;
+    let mut skip_first = false;
+    if b.len() as u64 > STREAM_RESULT_TAIL_BYTES {
+        let before = b.remove(0);
+        skip_first = before != b'\n';
+    }
+    let text = String::from_utf8_lossy(&b);
+    let mut lines = text.lines();
+    if skip_first {
+        lines.next();
+    }
+    let v = lines.rev().find_map(|l| {
+        if !l.contains("\"result\"") {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_str(l).ok()?;
+        (v["event"] == "result").then_some(v)
+    })?;
+    let clean = |s: Option<&str>| {
+        s.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| truncated(s, 128).to_string())
+    };
+    let status = clean(v["result"]["status"].as_str());
+    let finished_reason = clean(v["result"]["finished_reason"].as_str());
+    Some((status, finished_reason))
+}
+
 /// The handoff the worker wrote. If it wrote none (or its handoff file was
 /// too long to use, in which case `written_note` replaces the first
-/// sentence): the tail of `log`, preceded,
-/// when `stdout` is given, by the `result` text of its last result line, or
-/// `Claude Code ended with <subtype>` if that line has no `result`, or the
-/// tail of `stdout` if it has no result line or is not a regular file.
+/// sentence):
+/// - For [`FallbackKind::Standard`]: the tail of `log`, preceded,
+///   when `stdout` is given, by the `result` text of its last result line, or
+///   `Claude Code ended with <subtype>` if that line has no `result`, or the
+///   tail of `stdout` if it has no result line or is not a regular file.
+/// - For [`FallbackKind::Antigravity`]: never tails `stdout` or `log`; builds
+///   the text only from the last `result` event's `status` and
+///   `finished_reason`, `exit_code`, and the local path(s) of the log.
 /// Capped at the server's limit.
 pub(crate) fn handoff_body(
     written: Option<&str>,
@@ -3868,34 +3933,79 @@ pub(crate) fn handoff_body(
     stdout: Option<&Path>,
     error: Option<&str>,
     written_note: Option<&str>,
+    fallback: FallbackKind,
+    exit_code: Option<i32>,
 ) -> String {
     let mut body = match written {
         Some(s) if !s.trim().is_empty() => s.to_string(),
         _ => {
             let lead = written_note.unwrap_or("The worker wrote no handoff.");
-            let mut parts = Vec::new();
-            if let Some(out) = stdout {
-                let r = stream_result(out).unwrap_or_else(|| file_tail(out));
-                if !r.trim().is_empty() {
-                    parts.push(format!(
-                        "The end of its output:\n\n```\n{}\n```\n",
-                        truncated(&r, LOG_TAIL_BYTES)
-                    ));
+            match fallback {
+                FallbackKind::Antigravity => {
+                    let stream = stdout.unwrap_or(log);
+                    let mut details = Vec::new();
+                    match agy_stream_result(stream) {
+                        Some((status, finished_reason)) => {
+                            let mut fields = Vec::new();
+                            if let Some(s) = status {
+                                fields.push(format!("status={s}"));
+                            }
+                            if let Some(r) = finished_reason {
+                                fields.push(format!("finished_reason={r}"));
+                            }
+                            if fields.is_empty() {
+                                details.push(
+                                    "Antigravity result event had no status or finished_reason."
+                                        .to_string(),
+                                );
+                            } else {
+                                details.push(format!("Antigravity result: {}.", fields.join(", ")));
+                            }
+                        }
+                        None => {
+                            details.push("No Antigravity result event was recorded.".to_string());
+                        }
+                    }
+                    if let Some(code) = exit_code {
+                        details.push(format!("Exit status: {code}."));
+                    }
+                    if let Some(out) = stdout {
+                        details.push(format!(
+                            "Local log: {} (stderr: {}).",
+                            out.display(),
+                            log.display()
+                        ));
+                    } else {
+                        details.push(format!("Local log: {}.", log.display()));
+                    }
+                    format!("{lead}\n\n{}\n", details.join("\n"))
                 }
-            }
-            let tail = file_tail(log);
-            if !tail.trim().is_empty() {
-                let what = if stdout.is_some() {
-                    "The end of its stderr"
-                } else {
-                    "The end of its output"
-                };
-                parts.push(format!("{what}:\n\n```\n{tail}\n```\n"));
-            }
-            if parts.is_empty() {
-                format!("{lead} It left no output.\n")
-            } else {
-                format!("{lead}\n\n{}", parts.join("\n"))
+                FallbackKind::Standard => {
+                    let mut parts = Vec::new();
+                    if let Some(out) = stdout {
+                        let r = stream_result(out).unwrap_or_else(|| file_tail(out));
+                        if !r.trim().is_empty() {
+                            parts.push(format!(
+                                "The end of its output:\n\n```\n{}\n```\n",
+                                truncated(&r, LOG_TAIL_BYTES)
+                            ));
+                        }
+                    }
+                    let tail = file_tail(log);
+                    if !tail.trim().is_empty() {
+                        let what = if stdout.is_some() {
+                            "The end of its stderr"
+                        } else {
+                            "The end of its output"
+                        };
+                        parts.push(format!("{what}:\n\n```\n{tail}\n```\n"));
+                    }
+                    if parts.is_empty() {
+                        format!("{lead} It left no output.\n")
+                    } else {
+                        format!("{lead}\n\n{}", parts.join("\n"))
+                    }
+                }
             }
         }
     };
@@ -4557,16 +4667,46 @@ mod tests {
         );
     }
 
-    /// A line over the cap is skipped and the next one read whole; `\r\n` is
-    /// stripped, and a last line of exactly the cap with no newline is kept.
+    /// A line over the cap or not valid UTF-8 is skipped and the rest read
+    /// whole; `\r\n` is stripped, and a last line of exactly the cap with no
+    /// newline is kept.
     #[test]
-    fn an_over_long_usage_line_is_skipped() {
-        let input = b"short\r\n0123456789abcdef-over\nlast\nexact-len-16byte";
+    fn an_over_long_or_non_utf8_usage_line_is_skipped() {
+        let input = b"short\r\n0123456789abcdef-over\n\xffbad\nlast\nexact-len-16byte";
         let mut fed = Vec::new();
         feed_lines(&input[..], 16, |l| fed.push(l.to_string())).unwrap();
         assert_eq!(fed, ["short", "last", "exact-len-16byte"]);
-        // A line that is not UTF-8 gives None.
-        assert!(feed_lines(&b"ok\n\xff\n"[..], 16, |_| {}).is_none());
+    }
+
+    /// A non-UTF-8 line (e.g. a killed worker truncated mid-character) does not
+    /// drop the usage extracted from valid lines before or after it.
+    #[test]
+    fn non_utf8_line_in_agy_log_keeps_step_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let tdir = dir.path().join(TRAJECTORY_DIR);
+        std::fs::create_dir_all(&tdir).unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(
+            br#"{"event":"step_update","step_update":{"usage":{"input_tokens":110,"output_tokens":25,"cache_read_tokens":300}}}"#,
+        );
+        bytes.extend_from_slice(b"\n");
+        bytes.extend_from_slice(b"truncated \xff\xfe bytes\n");
+        bytes.extend_from_slice(
+            br#"{"event":"step_update","step_update":{"usage":{"input_tokens":40,"output_tokens":15,"cache_read_tokens":200}}}"#,
+        );
+        bytes.extend_from_slice(b"\n");
+        bytes.extend_from_slice(b"partial final \xc3");
+        std::fs::write(tdir.join(TRAJECTORY_STDOUT_FILE), &bytes).unwrap();
+        let u = usage_of_files(
+            &tdir,
+            Some(TRAJECTORY_STDOUT_FILE),
+            Some(autobahn_types::ANTIGRAVITY_STREAM),
+        )
+        .expect("step usage preserved across non-UTF-8 lines");
+        assert_eq!(u.input_tokens, Some(150));
+        assert_eq!(u.output_tokens, Some(40));
+        assert_eq!(u.cache_read_tokens, Some(500));
+        assert_eq!(u.turns, Some(2));
     }
 
     /// A trajectory over the upload cap is left out, and its usage is sent
@@ -4829,11 +4969,106 @@ mod tests {
         let log = dir.path().join("worker.log");
         std::fs::write(&log, b"some stderr\n").unwrap();
         let note = "The worker's handoff file was over 262144 bytes and was not used.";
-        let body = handoff_body(None, &log, None, None, Some(note));
+        let body = handoff_body(
+            None,
+            &log,
+            None,
+            None,
+            Some(note),
+            FallbackKind::Standard,
+            None,
+        );
         assert!(body.starts_with(note), "{body}");
         assert!(!body.contains("wrote no handoff"), "{body}");
         assert!(body.contains(note), "{body}");
         assert!(body.contains("some stderr"), "{body}");
+    }
+
+    #[test]
+    fn agy_fallback_handoff_omits_transcript_and_keeps_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("worker.log");
+        let out = dir.path().join("stdout.jsonl");
+        let stream = concat!(
+            r#"{"event":"step_update","step_update":{"tool_info":{"output":"SECRET_TOOL_MARKER"}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"error","finished_reason":"quota","response":"SECRET_RESPONSE_MARKER","error":"SECRET_ERROR_MARKER"}}"#,
+            "\n",
+        );
+        std::fs::write(&out, stream).unwrap();
+        std::fs::write(&log, "SECRET_STDERR_MARKER\n").unwrap();
+
+        let body = handoff_body(
+            None,
+            &log,
+            Some(&out),
+            Some("worker exited with exit status: 1"),
+            None,
+            FallbackKind::Antigravity,
+            Some(1),
+        );
+        assert!(body.contains("status=error"), "{body}");
+        assert!(body.contains("finished_reason=quota"), "{body}");
+        assert!(body.contains("Exit status: 1."), "{body}");
+        assert!(body.contains(&out.display().to_string()), "{body}");
+        assert!(body.contains(&log.display().to_string()), "{body}");
+        for marker in [
+            "SECRET_TOOL_MARKER",
+            "SECRET_RESPONSE_MARKER",
+            "SECRET_ERROR_MARKER",
+            "SECRET_STDERR_MARKER",
+        ] {
+            assert!(!body.contains(marker), "{marker} leaked into {body}");
+        }
+
+        // Same when trajectory_stdout is off and the stream is in worker.log.
+        std::fs::write(&log, stream).unwrap();
+        let body_log = handoff_body(
+            None,
+            &log,
+            None,
+            Some("worker exited with exit status: 1"),
+            None,
+            FallbackKind::Antigravity,
+            Some(1),
+        );
+        assert!(body_log.contains("status=error"), "{body_log}");
+        assert!(body_log.contains("finished_reason=quota"), "{body_log}");
+        assert!(body_log.contains(&log.display().to_string()), "{body_log}");
+        for marker in [
+            "SECRET_TOOL_MARKER",
+            "SECRET_RESPONSE_MARKER",
+            "SECRET_ERROR_MARKER",
+        ] {
+            assert!(
+                !body_log.contains(marker),
+                "{marker} leaked into {body_log}"
+            );
+        }
+
+        // Killed before any result event.
+        std::fs::write(
+            &out,
+            r#"{"event":"step_update","step_update":{"tool_info":{"output":"SECRET_KILLED_MARKER"}}}"#,
+        )
+        .unwrap();
+        let body_killed = handoff_body(
+            None,
+            &log,
+            Some(&out),
+            Some("canceled"),
+            None,
+            FallbackKind::Antigravity,
+            None,
+        );
+        assert!(
+            body_killed.contains("No Antigravity result event"),
+            "{body_killed}"
+        );
+        assert!(
+            !body_killed.contains("SECRET_KILLED_MARKER"),
+            "{body_killed}"
+        );
     }
 
     #[test]

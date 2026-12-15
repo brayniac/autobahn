@@ -1355,7 +1355,10 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
         .as_ref()
         .is_some_and(|s| s.worker_config.trajectory_stdout);
     let usage_only_trajectory = spec.as_ref().is_some_and(|s| {
-        s.worker_config.trajectory_format.as_deref() == Some(autobahn_types::ANTIGRAVITY_STREAM)
+        crate::dispatch::is_antigravity_worker(
+            &s.worker_config.agent,
+            s.worker_config.trajectory_format.as_deref(),
+        )
     });
     let uploaded = pending.is_none()
         && state.as_ref().is_some_and(is_uploaded)
@@ -1801,5 +1804,167 @@ mod tests {
         std::fs::write(tdir.join(crate::dispatch::TRAJECTORY_STDOUT_FILE), "{}\n").unwrap();
         assert!(trajectory_uploaded(dir.path(), true, false));
         assert!(!trajectory_uploaded(dir.path(), true, true));
+    }
+
+    /// Exercises `sweep` (not just `trajectory_uploaded`) to prove `sweep_job`
+    /// keeps an agy job's `trajectory/stdout.jsonl` past
+    /// `uploaded_retention` until `job_dir_retention`, while removing a normal
+    /// `claude-stream-json` job's directory at `uploaded_retention`.
+    #[tokio::test]
+    async fn sweep_keeps_agy_usage_only_trajectory_past_uploaded_retention() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::new(tmp.path());
+        let ended = 1_700_000_000_000u64;
+        let day_ms = 24 * 60 * 60 * 1000u64;
+
+        let setup_job = |id: &str, agent: &str, format: &str| {
+            let job_dir = layout.job_dir(id);
+            let ctl = layout.ctl(id);
+            let tdir = job_dir.join(TRAJECTORY_DIR);
+            std::fs::create_dir_all(&tdir).unwrap();
+            std::fs::create_dir_all(&ctl).unwrap();
+            std::fs::write(tdir.join(crate::dispatch::TRAJECTORY_STDOUT_FILE), "{}\n").unwrap();
+            std::fs::write(job_dir.join(PROMPT_FILE), "p").unwrap();
+            std::fs::File::create(ctl.join(LOCK_FILE)).unwrap();
+
+            let job = crate::dispatch::Job {
+                id: id.into(),
+                task: "WEB-1".into(),
+                worker: agent.into(),
+                agent: agent.into(),
+                model: Some("m".into()),
+                billing: crate::config::Billing::Subscription,
+                state: crate::dispatch::JobState::Succeeded,
+                branch: String::new(),
+                base: "main".into(),
+                warnings: vec![],
+                worktree: job_dir.join("worktree"),
+                cleaned_up: true,
+                repo: tmp.path().to_path_buf(),
+                log: job_dir.join(WORKER_LOG),
+                exit_code: Some(0),
+                error: None,
+                code: None,
+                handoff: None,
+                base_commit: "93d4dfc".into(),
+                attempt: Some("att-1".into()),
+                phase: None,
+                group: None,
+                group_slot: None,
+                end: None,
+                queue: None,
+                deadline_ms: None,
+                max_deadline_ms: None,
+                last_progress_ms: None,
+                last_progress: None,
+                stopped_after_result: false,
+            };
+            let mut st = jobfiles::State::new(job, "ready".into(), "alice/w".into());
+            st.phase = Phase::Done;
+            st.end = Some(jobfiles::End::Succeeded);
+            st.ended_at_ms = Some(ended);
+            st.updated_at_ms = ended;
+            jobfiles::write_state(&ctl, &mut st, false).unwrap();
+
+            let spec = jobfiles::Spec {
+                spec_version: jobfiles::SPEC_VERSION,
+                id: id.into(),
+                task: "WEB-1".into(),
+                worker: agent.into(),
+                worker_actor: "alice/w".into(),
+                worker_config: crate::config::WorkerConfig {
+                    agent: agent.into(),
+                    model: Some("m".into()),
+                    billing: crate::config::Billing::Subscription,
+                    headless: true,
+                    command: vec!["true".into()],
+                    token: None,
+                    token_env: None,
+                    env: vec![],
+                    max_minutes: None,
+                    idle_timeout_minutes: None,
+                    result_grace_seconds: None,
+                    max_jobs: None,
+                    gateway: false,
+                    needs_lease: false,
+                    notes: None,
+                    trajectory_format: Some(format.into()),
+                    trajectory_stdout: true,
+                    model_name: None,
+                    attribution: None,
+                    autobahn_mcp_servers: None,
+                },
+                timeout_ms: 60_000,
+                idle_timeout_ms: None,
+                result_grace_ms: None,
+                server: "http://127.0.0.1:7400".into(),
+                machine: None,
+                prompt: "p".into(),
+                prompt_sources: vec![],
+                prompt_template: String::new(),
+                prompt_template_version: String::new(),
+                program: "true".into(),
+                args: vec![],
+                stdin_prompt: false,
+                repo_root: tmp.path().to_path_buf(),
+                job_dir: job_dir.clone(),
+                worktree: job_dir.join("worktree"),
+                base_rev: "93d4dfc".into(),
+                base: "main".into(),
+                branch: String::new(),
+                remote: String::new(),
+                remote_branch: String::new(),
+                base_code: None,
+                warnings: vec![],
+                prior_state: "ready".into(),
+                retry_delays_ms: vec![],
+                build_dirs: None,
+                no_push: true,
+                push: Default::default(),
+                sweep: Default::default(),
+                remote_url: None,
+                autobahn_mcp_servers: vec![],
+            };
+            std::fs::write(
+                ctl.join(jobfiles::SPEC_FILE),
+                serde_json::to_vec(&spec).unwrap(),
+            )
+            .unwrap();
+        };
+
+        setup_job("job-agy", "antigravity", autobahn_types::ANTIGRAVITY_STREAM);
+        setup_job("job-claude", "claude-code", autobahn_types::CLAUDE_STREAM);
+
+        // 2 days later: past uploaded_retention (1 day), before job_dir_retention (14 days).
+        let opts = Options {
+            dry_run: false,
+            now_ms: ended + 2 * day_ms,
+            worktree_retention: Duration::from_secs(3 * 86_400),
+            job_dir_retention: Duration::from_secs(14 * 86_400),
+            uploaded_retention: Duration::from_secs(86_400),
+            build_dirs: vec![],
+            measure_kept: false,
+        };
+        sweep(&layout, &opts).await;
+        assert!(
+            layout
+                .job_dir("job-agy")
+                .join(TRAJECTORY_DIR)
+                .join(crate::dispatch::TRAJECTORY_STDOUT_FILE)
+                .is_file(),
+            "agy stdout.jsonl must stay past uploaded_retention"
+        );
+        assert!(
+            !layout.job_dir("job-claude").exists(),
+            "uploaded claude job dir must be removed at uploaded_retention"
+        );
+
+        // 15 days later: past job_dir_retention, agy job dir is removed.
+        let later = Options {
+            now_ms: ended + 15 * day_ms,
+            ..opts
+        };
+        sweep(&layout, &later).await;
+        assert!(!layout.job_dir("job-agy").exists());
     }
 }
