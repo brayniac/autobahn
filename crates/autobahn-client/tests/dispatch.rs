@@ -35,6 +35,14 @@ struct Setup {
 }
 
 async fn setup() -> Setup {
+    setup_inner(false).await
+}
+
+async fn setup_recording() -> Setup {
+    setup_inner(true).await
+}
+
+async fn setup_inner(record_requests: bool) -> Setup {
     let tmp = tempfile::tempdir().unwrap();
     // A file database: a supervisor process that exits with a request in
     // flight closes its connection, the server drops the query, and with
@@ -48,31 +56,34 @@ async fn setup() -> Setup {
     .unwrap();
     let requests: Arc<std::sync::Mutex<Vec<(String, String)>>> =
         Arc::new(std::sync::Mutex::new(Vec::new()));
-    let log_reqs = requests.clone();
-    let app = api::router(
+    let mut app = api::router(
         svc.clone(),
         api::Config {
             allowed_hosts: vec![],
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
         },
-    )
-    .layer(axum::middleware::from_fn(
-        move |req: axum::extract::Request, next: axum::middleware::Next| {
-            let log_reqs = log_reqs.clone();
-            async move {
-                let (parts, body) = req.into_parts();
-                let path = parts.uri.path().to_string();
-                let bytes = axum::body::to_bytes(body, 64 * 1024 * 1024)
-                    .await
-                    .unwrap_or_default();
-                let text = String::from_utf8_lossy(&bytes).into_owned();
-                log_reqs.lock().unwrap().push((path, text));
-                let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
-                next.run(req).await
-            }
-        },
-    ));
+    );
+    if record_requests {
+        let log_reqs = requests.clone();
+        app = app.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let log_reqs = log_reqs.clone();
+                async move {
+                    let (parts, body) = req.into_parts();
+                    let path = parts.uri.path().to_string();
+                    let bytes = axum::body::to_bytes(body, 64 * 1024 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    log_reqs.lock().unwrap().push((path, text));
+                    let req =
+                        axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+                    next.run(req).await
+                }
+            },
+        ));
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -3235,7 +3246,7 @@ printf '## Done\nadded feature.txt\n' > "$AUTOBAHN_HANDOFF_PATH""#;
 /// when the project is opted in to training.
 #[tokio::test]
 async fn agy_worker_records_usage_without_transcript_content() {
-    let s = setup().await;
+    let s = setup_recording().await;
     s.svc.set_training_opt_in("acme", true).await.unwrap();
     let body = r#"printf '{"event":"init","conversation_id":"conv-sup-1","init":{"model":"gemini-synth"}}\n'
 printf '{"event":"step_update","step_update":{"tool_info":{"output":"SECRET_AGY_TRANSCRIPT_MARKER"},"usage":{"input_tokens":120,"output_tokens":30,"thinking_tokens":10,"cache_read_tokens":500,"total_tokens":150}}}\n'
@@ -3322,7 +3333,7 @@ printf '## Done\nadded feature.txt\n' > "$AUTOBAHN_HANDOFF_PATH""#;
 /// finished_reason, exit status and local log paths, while usage is recorded.
 #[tokio::test]
 async fn agy_worker_without_handoff_stdout_leaks_no_transcript() {
-    let s = setup().await;
+    let s = setup_recording().await;
     s.svc.set_training_opt_in("acme", true).await.unwrap();
     let body = r#"printf '{"event":"init","conversation_id":"conv-fail-1","init":{"model":"gemini-synth"}}\n'
 printf '{"event":"step_update","step_update":{"tool_info":{"output":"SECRET_TOOL_STDOUT"},"usage":{"input_tokens":90,"output_tokens":20,"cache_read_tokens":300,"total_tokens":110}}}\n'
@@ -3384,7 +3395,7 @@ exit 1"#;
 /// leaks none of `tool_info.output`, `response`, or `error` to the server.
 #[tokio::test]
 async fn agy_worker_without_handoff_worker_log_leaks_no_transcript() {
-    let s = setup().await;
+    let s = setup_recording().await;
     let body = r#"printf '{"event":"init","conversation_id":"conv-fail-log","init":{"model":"gemini-synth"}}\n'
 printf '{"event":"step_update","step_update":{"tool_info":{"output":"SECRET_TOOL_LOG"}}}\n'
 printf '{"event":"result","result":{"status":"error","finished_reason":"quota","response":"SECRET_RESPONSE_LOG","error":"SECRET_ERROR_LOG"}}\n'
@@ -3425,7 +3436,7 @@ exit 1"#;
 /// and still records the sum of its `step_update` usage.
 #[tokio::test]
 async fn agy_worker_killed_before_result_leaks_no_transcript() {
-    let s = setup().await;
+    let s = setup_recording().await;
     let ready = s.tmp.path().join("agy-ready");
     let body = format!(
         r#"printf '{{"event":"init","conversation_id":"conv-kill","init":{{"model":"gemini-synth"}}}}\n'
