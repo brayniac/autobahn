@@ -42,7 +42,7 @@ the race on the old code.
 - `skip_kill_for_test`, debug builds only: `signal_process` on the calling
   thread reports success for a pid without sending the signal.
 - Tests in `crates/autobahn-client/tests/supervisor.rs`:
-  `a_process_killed_but_not_yet_exited_is_not_reported_left_running`, 25
+  `a_process_that_exits_after_the_last_scan_is_not_reported_left_running`, 25
   rounds of 24 sleepers that exit by themselves 0 to 375 ms after starting
   while the sweep runs; `a_process_that_survives_the_kill_is_reported_left_running`,
   with one signalled survivor (the hook), one out-of-scope survivor and one

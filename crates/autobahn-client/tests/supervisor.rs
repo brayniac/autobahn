@@ -2681,7 +2681,7 @@ fn the_job_end_sweep_takes_only_the_jobs_processes() {
 /// timing: the old code failed this in some runs under
 /// `taskpolicy -c background`, not in every run.
 #[test]
-fn a_process_killed_but_not_yet_exited_is_not_reported_left_running() {
+fn a_process_that_exits_after_the_last_scan_is_not_reported_left_running() {
     use autobahn_client::procs::sweep_job_processes;
     let id = "6b0dd479-195-0-0badcafe";
     let tmp = tempfile::tempdir().unwrap();
