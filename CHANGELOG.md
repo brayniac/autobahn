@@ -142,6 +142,21 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Fixed
 
+- autobahn-client: jobs that overlapped in one repository named each other's
+  branch in their warnings, in 0.1.26 and earlier. The lines were `Branch
+  upstreams set during the job that match another autobahn job's record (check
+  if you did not expect another dispatch): ...`, from the other job's
+  dispatch, and `Job-branch upstreams removed during the job that matched
+  another autobahn job's record: ...`, from its cleanup or from `complete`.
+  Neither is reported now for autobahn's own changes. A dispatch stamps its job-branch record with the
+  time it sets the upstream, and removing the record leaves a marker file
+  `<record>.removed`. The two lines remain for entries without such a mark
+  from during the job, and their texts now say so: `... and that no dispatch
+  set` and `... and that no job's cleanup removed`. Dispatches and cleanups by
+  an older client leave no mark, so a newer job still reports them. A worker
+  can write a stamp or a marker, and with it keep an upstream it planted, or a
+  job branch it deleted, out of these two lines. A changed value or a partial
+  removal is still `config: changed` (AB-193).
 - The web UI's project board showed no backlog cards in projects with more
   than about 100 open tasks, in 0.1.26 and earlier. Its cards came from the
   first 100 open tasks, ordered by state, so backlog was cut first (AB-521).

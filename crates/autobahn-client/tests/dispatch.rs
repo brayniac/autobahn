@@ -2084,6 +2084,143 @@ async fn a_registered_branch_with_a_main_merge_is_silent_during_a_job() {
     assert_eq!(after.removed_since(&before), Vec::<String>::new());
 }
 
+/// The record file name of a job branch: the branch name in hex, which is how
+/// a worker's script can see whether a job's cleanup has finished removing it.
+fn job_branch_record_name(branch: &str) -> String {
+    branch.bytes().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Two jobs dispatched into one repository at the same time (AB-193). Each
+/// job's dispatch writes its branch and its branch upstreams into the config
+/// the other job's supervisor is comparing, and neither job's warnings name
+/// the other's branch. The scripts make the overlap certain rather than
+/// likely: the first worker waits for the second job's upstream entries to
+/// appear, and the second waits until the first job's cleanup has taken its
+/// record away, so the first job's report covers the second's dispatch and
+/// the second's covers the first's cleanup.
+#[tokio::test]
+async fn two_jobs_in_one_repository_do_not_report_each_others_branch() {
+    let s = setup().await;
+    let other_record = job_branch_record_name("task/web-1");
+    let first_script = script(
+        &s,
+        "wait-for-other.sh",
+        &format!(
+            r#"for i in $(seq 1 300); do
+  if git config --get-regexp '^branch\.task/web-2\.' >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+if ! git config --get-regexp '^branch\.task/web-2\.' >/dev/null 2>&1; then
+  echo "never saw branch.task/web-2.remote" >&2
+  exit 1
+fi
+{GOOD}"#
+        ),
+    );
+    let second_script = script(
+        &s,
+        "wait-for-other-cleanup.sh",
+        &format!(
+            r#"rec="$(git rev-parse --path-format=absolute --git-common-dir)/autobahn-job-branches/{other_record}"
+for i in $(seq 1 300); do
+  if [ ! -e "$rec" ]; then break; fi
+  sleep 0.1
+done
+if [ -e "$rec" ]; then
+  echo "the other job's branch record never went away: $rec" >&2
+  exit 1
+fi
+{GOOD}"#
+        ),
+    );
+    let mut first = worker(&first_script);
+    let mut second = worker(&second_script);
+    // Both workers wait on the other job, so give them leave to run longer
+    // than a minute.
+    first.max_minutes = Some(3);
+    second.max_minutes = Some(3);
+    let d = dispatcher(&s, vec![("waiter", first), ("finisher", second)]);
+
+    let a = d.dispatch("WEB-1", "waiter", &s.repo).await.unwrap();
+    let b = d.dispatch("WEB-2", "finisher", &s.repo).await.unwrap();
+    assert_eq!(a.branch, "task/web-1");
+    assert_eq!(b.branch, "task/web-2");
+    let a = d.wait(&a.id, Duration::from_secs(120)).await.unwrap();
+    let b = d.wait(&b.id, Duration::from_secs(120)).await.unwrap();
+    for job in [&a, &b] {
+        let log = std::fs::read_to_string(&job.log).unwrap_or_default();
+        assert_eq!(
+            job.state,
+            JobState::Succeeded,
+            "{:?}: {}",
+            job.error,
+            log.lines().rev().take(30).collect::<Vec<_>>().join("\n")
+        );
+    }
+    for (job, other) in [(&a, &b), (&b, &a)] {
+        for w in &job.warnings {
+            assert!(
+                !w.contains(&other.branch),
+                "job on {} names {}'s branch {}: {}",
+                job.task,
+                other.task,
+                other.branch,
+                w
+            );
+        }
+        assert!(
+            !job.warnings
+                .iter()
+                .any(|w| w.contains("Branch upstreams") || w.contains("Job-branch upstreams")),
+            "{:?}",
+            job.warnings
+        );
+    }
+}
+
+/// A worker that rewires another job's branch by hand is still reported
+/// (AB-193): the suppression is for entries a dispatch stamped, and a branch upstream that changes under a job is a change. Job
+/// WEB-1 finished and left its branch; job WEB-2's worker sends that branch to
+/// another remote.
+#[tokio::test]
+async fn a_worker_that_rewires_another_jobs_branch_is_still_reported() {
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let rewiring = script(
+        &s,
+        "rewire.sh",
+        &format!("{GOOD}\ngit config branch.task/web-1.remote fork\n"),
+    );
+    let d = dispatcher(
+        &s,
+        vec![("pi-local", worker(&good)), ("rewire", worker(&rewiring))],
+    );
+    let first = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let first = d.wait(&first.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(first.state, JobState::Succeeded, "{:?}", first.error);
+    assert!(first.warnings.is_empty(), "{:?}", first.warnings);
+    git(
+        &s.repo,
+        &[
+            "remote",
+            "add",
+            "fork",
+            s.tmp.path().join("fork.git").to_str().unwrap(),
+        ],
+    );
+    let second = d.dispatch("WEB-2", "rewire", &s.repo).await.unwrap();
+    let second = d.wait(&second.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(second.state, JobState::Succeeded, "{:?}", second.error);
+    assert!(
+        second
+            .warnings
+            .iter()
+            .any(|w| w.contains("config: changed")),
+        "a worker's write to another job's branch is a change: {:?}",
+        second.warnings
+    );
+}
+
 /// The push goes where git's own precedence sends it:
 /// `remote.pushDefault` wins over the branch's upstream remote. The fork's
 /// URL is listed in client.toml's `[push] urls`; without it the spawn is
@@ -2204,6 +2341,8 @@ fn job_branch_records(s: &Setup) -> Vec<String> {
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())
+                // Removing a record leaves a `<record>.removed` marker.
+                .filter(|n| !n.ends_with(".removed"))
                 .collect()
         })
         .unwrap_or_default()
@@ -3582,6 +3721,11 @@ async fn a_shared_state_note_is_not_the_workers_handoff() {
 
 /// Two jobs in one repository write and remove `branch.<b>.remote` in the
 /// shared config; neither worker touches config, so neither reports a change.
+///
+/// The assertion filters on the word "config", which none of the
+/// branch-upstream warnings contain, so it does not cover those lines: see
+/// `two_jobs_in_one_repository_do_not_report_each_others_branch` for the
+/// deterministic overlap and the warnings it pins.
 #[tokio::test]
 async fn overlapping_jobs_do_not_report_each_others_branch_config() {
     let s = setup().await;
