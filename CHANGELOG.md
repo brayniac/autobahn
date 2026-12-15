@@ -7,6 +7,15 @@ package when that version is new.
 
 ## Unreleased
 
+### Fixed
+
+- researcher: a pair whose first `posted` row could not be written ended the
+  whole `match post` run: no later pair was posted and no summary was
+  printed. The failed write now skips that pair as a failed call does: the
+  run goes on, the summary counts the pair among the failures, the command
+  exits 1, and a later run posts the pair, which has no row to stop it
+  (AB-630).
+
 ## 0.1.27 - 2026-12-15
 
 ### Upgrading from 0.1.26

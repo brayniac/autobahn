@@ -410,7 +410,10 @@ fn other_models(
 /// current prompt gets its task raised from priority 3 to 2, unless an
 /// answer from the task is recorded ([`raise`]).
 ///
-/// A call that fails skips the pair. `posted.posted_at` is set from `clock`
+/// A pair whose `posted` row cannot be written, and a call that fails, skip
+/// the pair: the run goes on to the next one, the summary counts the
+/// failure, and the pair is left for a later run. `posted.posted_at` is set
+/// from `clock`
 /// before each `create_task`, recovery search and raise, and a row is
 /// retried or raised only once it is 30 minutes old. A row whose judgement
 /// is more than 7 days old is left alone with [`PostPlan::skip_old`];
@@ -489,14 +492,22 @@ pub fn run_post(
             Some(client) => client,
             None => session.insert(connect.take().context("connected twice")?()?),
         };
-        if first {
-            db.conn.execute(
-                "INSERT INTO posted (paper_id, profile, task_ref, kind, verdict, prompt, posted_at)
-                 VALUES (?1, ?2, NULL, 'flag', ?3, ?4, ?5)",
-                params![c.paper_id, c.profile, c.verdict, prompt, rfc3339(clock())],
-            )?;
-        }
-        let outcome = match &c.action {
+        // The row that stops a second task for the pair is written before
+        // the call, but a failed write fails this pair only, as a failed
+        // call does: no task is made for a pair whose row is missing, and
+        // the run goes on to the next pair.
+        let inserted: Result<usize, CallError> = if first {
+            db.conn
+                .execute(
+                    "INSERT INTO posted (paper_id, profile, task_ref, kind, verdict, prompt, posted_at)
+                     VALUES (?1, ?2, NULL, 'flag', ?3, ?4, ?5)",
+                    params![c.paper_id, c.profile, c.verdict, prompt, rfc3339(clock())],
+                )
+                .map_err(|e| CallError::from(anyhow::Error::new(e)))
+        } else {
+            Ok(0)
+        };
+        let outcome = inserted.and_then(|_| match &c.action {
             Action::Create => {
                 create(db, client, project, &c, prompt, clock()).map(|()| r.created += 1)
             }
@@ -532,7 +543,7 @@ pub fn run_post(
                     Raise::AlreadyHigh => r.already_high += 1,
                     Raise::Missing => r.missing += 1,
                 }),
-        };
+        });
         let Err(e) = outcome else { continue };
         match &c.action {
             Action::Raise(task_ref) => tracing::warn!("raising {task_ref} to priority 2: {e:#}"),

@@ -2311,6 +2311,105 @@ fn a_failed_connect_ends_the_run_with_no_row() {
     );
 }
 
+/// A trigger that refuses the first `posted` row of one paper, as a full or
+/// corrupted database would.
+fn refuse_posted_rows_of(s: &Setup, paper_id: &str) {
+    let name = format!("no_row_for_{}", paper_id.replace('.', "_"));
+    s.conn()
+        .execute_batch(&format!(
+            "CREATE TRIGGER {name} BEFORE INSERT ON posted
+             WHEN NEW.paper_id = '{paper_id}'
+             BEGIN SELECT RAISE(ABORT, 'the posted insert failed'); END"
+        ))
+        .unwrap();
+}
+
+/// A pair whose first `posted` row cannot be written fails that pair only:
+/// no task is made for it, the next pair is posted, the summary counts the
+/// failure and the command exits 1 as it does for a failed call. The pair
+/// has no row, so a later run posts it.
+#[test]
+fn a_pair_whose_posted_insert_fails_does_not_end_the_run() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00002", "gpukern", "weak", "2026-12-15");
+    refuse_posted_rows_of(&s, "2612.00001");
+    let r = post_once(&s, &fake, "2026-12-15");
+    assert_eq!(r.failed, 1);
+    assert_eq!(r.created, 1);
+    // No task for the pair whose row is missing, and no row to stop one.
+    assert_eq!(s.task_ref("2612.00001", "scheduler"), None);
+    assert!(
+        post::posted_task(&s.db(), "2612.00001", "scheduler")
+            .unwrap()
+            .is_none()
+    );
+    // The next pair was posted.
+    assert_eq!(
+        s.task_ref("2612.00002", "gpukern").as_deref(),
+        Some("GPU-1")
+    );
+    let created = fake.calls("create_task");
+    assert_eq!(created.len(), 1);
+    assert_eq!(
+        created[0]["title"],
+        "research: A paper on paging, 2612.00002"
+    );
+
+    // Once the insert works, a later run posts the pair: it has no row, so
+    // it is still a candidate, whatever the clock says.
+    s.conn()
+        .execute_batch("DROP TRIGGER no_row_for_2612_00001")
+        .unwrap();
+    let r = post_once(&s, &fake, "2026-12-15");
+    assert_eq!((r.created, r.failed), (1, 0));
+    assert_eq!(fake.calls("create_task").len(), 2);
+    assert_eq!(
+        s.task_ref("2612.00001", "scheduler").as_deref(),
+        Some("SCHED-1")
+    );
+}
+
+/// The same failure through the command: the summary is printed, the failed
+/// pair is counted, and the command exits 1 as any failed call does.
+#[test]
+fn a_pair_whose_posted_insert_fails_exits_1_with_its_summary() {
+    let fake = Fake::start();
+    let (_dir, root) = post_instance(&fake.url);
+    let db = root.join("researcher.db");
+    cli_flag(&db, "2612.00001", "valuecache", "weak", "2026-12-15");
+    cli_flag(&db, "2612.00002", "valuecache", "weak", "2026-12-15");
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_row BEFORE INSERT ON posted
+             WHEN NEW.paper_id = '2612.00001'
+             BEGIN SELECT RAISE(ABORT, 'the posted insert failed'); END",
+        )
+        .unwrap();
+
+    let o = researcher(&root, &["match", "post"]);
+    let t = text(&o);
+    assert_eq!(exit_code(&o), 1, "{t}");
+    assert!(t.contains("created 1 tasks"), "{t}");
+    assert!(t.contains("1 failed, 0 raises failed"), "{t}");
+    assert!(t.contains("the posted insert failed"), "{t}");
+    assert_eq!(fake.tasks().len(), 1);
+    assert_eq!(
+        post::posted_task(&Db::open(&db).unwrap(), "2612.00001", "valuecache").unwrap(),
+        None
+    );
+
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("DROP TRIGGER no_row")
+        .unwrap();
+    let o = researcher(&root, &["match", "post"]);
+    assert_eq!(exit_code(&o), 0, "{}", text(&o));
+    assert_eq!(fake.tasks().len(), 2);
+}
+
 #[test]
 fn a_run_with_nothing_to_post_makes_no_request() {
     let fake = Fake::start();
