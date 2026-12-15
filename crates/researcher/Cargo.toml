@@ -1,6 +1,6 @@
 [package]
 name = "researcher"
-version = "0.9.1"
+version = "0.9.2"
 edition.workspace = true
 description = "Harvest arXiv metadata and judge new papers against research profiles"
 license.workspace = true

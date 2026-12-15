@@ -300,10 +300,10 @@ does not block the judge's writes. The judge and the poster write
 single-row statements. `match digest` holds a write transaction while it
 writes its files to the NFS share (src/digest.rs, `run`), and a hard mount
 blocks during an NFS outage, so a poster write can wait past the busy
-timeout. Today a failed `posted` insert ends the run (its error is returned
-with `?` in `run_post`); it changes to skipping that pair, which does not
-count toward ending the run (section 2), and the same for `match
-feedback`'s insert. A failed write of the
+timeout. A failed `posted` insert in `run_post` skips that pair, which does
+not count toward ending the run (section 2). `match feedback`'s insert still
+ends its run (its error is returned with `?` in `run_feedback`) and changes
+the same way in a follow-up. A failed write of the
 ref after `create_task` leaves a NULL ref, which recovery handles, but
 `set_task_ref` retries on `SQLITE_BUSY` for up to a few minutes first, so
 recovery is not the normal path. A verdict the judge stores after the

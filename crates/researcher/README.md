@@ -468,7 +468,9 @@ was retitled, had its link edited out of the body, or was given another
 profile's `research-<profile>` label before the search for it, 30 minutes or
 more after the last attempt, is created again. A pair whose call fails is
 tried again by a run 30 minutes or more after that attempt, not sooner, and
-the command exits 1. A row with a NULL `task_ref` is searched for whatever
+the command exits 1. A pair whose `posted` row cannot be written sends
+nothing and leaves no row, so the next run takes it as a pair never
+attempted. A row with a NULL `task_ref` is searched for whatever
 the pair's current verdict, and created again only if the pair is still a
 flag as above; otherwise the row is kept and searched for again 30 minutes
 later. A weak flag judged strong under the current prompt has its task
