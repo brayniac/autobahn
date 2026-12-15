@@ -7555,8 +7555,15 @@ async fn recovery_stops_an_idle_worker() {
     let d2 = b2.build(&s);
     let t = std::time::Instant::now();
     d2.job(&job.id).await.unwrap();
-    let j = wait_done(&d2, &job.id, 10).await;
-    assert!(t.elapsed() < Duration::from_secs(10));
+    // The same 60 s budget as every other recovery test, not a tighter one.
+    // Nothing in the recovery stalls: with a timer at each step the worker is
+    // dead within 0.3 s of its 2 s idle deadline, and the task lock, whoami
+    // and release each take milliseconds. What load slows is the finish, a
+    // long series of short git processes and a process-table sweep, which
+    // takes a few seconds unloaded and 10 s and up once a loaded machine
+    // makes each of those processes wait for the CPU. AB-562.
+    let j = wait_done(&d2, &job.id, 60).await;
+    assert!(t.elapsed() < Duration::from_secs(60));
     assert_eq!(j.end.as_deref(), Some("timed_out"), "{j:?}");
     assert!(wait_gone(wp, 2).await);
 }
