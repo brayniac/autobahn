@@ -144,6 +144,11 @@ package when that version is new.
   first marker and the delete); if `branch -D` fails, the marker is removed
   only when the branch still exists, leaving another cleanup's marker when the
   branch is already gone (AB-560).
+- researcher 0.9.2: in 0.9.1, `match post` ended the whole run, with no
+  summary, when the first `posted` insert for a pair failed. It now skips that
+  pair, creates no task for it, and posts the rest. The run exits 1, or 0 if
+  the only failures are pairs judged more than 7 days ago, which the old-pairs
+  warning counts. A later run tries the pair again (AB-1078).
 
 ## 0.1.27 - 2026-12-15
 

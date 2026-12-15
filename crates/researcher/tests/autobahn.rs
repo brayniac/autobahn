@@ -2311,6 +2311,164 @@ fn a_failed_connect_ends_the_run_with_no_row() {
     );
 }
 
+/// Make every `INSERT INTO posted` for `id` fail, as a write to a full disk
+/// does. [`let_posted_insert`] undoes it.
+fn block_posted_insert(db: &Path, id: &str) {
+    Connection::open(db)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER posted_insert_blocked BEFORE INSERT ON posted
+             WHEN NEW.paper_id = '{id}'
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;"
+        ))
+        .unwrap();
+}
+
+/// Let the writes [`block_posted_insert`] blocked work again.
+fn let_posted_insert(db: &Path) {
+    Connection::open(db)
+        .unwrap()
+        .execute_batch("DROP TRIGGER posted_insert_blocked")
+        .unwrap();
+}
+
+/// How many `posted` rows `id` has.
+fn posted_rows(db: &Path, id: &str) -> i64 {
+    Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM posted WHERE paper_id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// A `posted` insert that fails is a failure of that pair alone, like a
+/// failed call (design realtime, section 2, "Old rows"): the pair gets no
+/// task, because its row is what stops a second one, the pairs after it are
+/// still posted, and a later run posts it once the write works.
+#[test]
+fn a_failed_posted_insert_skips_the_pair() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00002", "scheduler", "weak", "2026-12-15");
+    // Judged the same minute, so the run takes them in id order and the pair
+    // that cannot be written is the first.
+    block_posted_insert(&s.path, "2612.00001");
+
+    let r = post_once(&s, &fake, "2026-12-15");
+    assert_eq!((r.created, r.failed, r.old, r.old_failed), (1, 1, 0, 0));
+    assert!(
+        r.last_error.as_deref().is_some_and(
+            |e| e.contains("writing the pair's posted row") && e.contains("the disk is full")
+        ),
+        "{:?}",
+        r.last_error
+    );
+    // Nothing was sent for the pair whose row failed, and it left no row.
+    assert_eq!(fake.calls("create_task").len(), 1);
+    assert_eq!(posted_rows(&s.path, "2612.00001"), 0);
+    assert_eq!(
+        s.task_ref("2612.00002", "scheduler").as_deref(),
+        Some("SCHED-1")
+    );
+
+    // The next run posts the pair: with no row there is no 30 minutes to
+    // wait, and the write works again.
+    let_posted_insert(&s.path);
+    let r = post_once(&s, &fake, "2026-12-15");
+    assert_eq!((r.created, r.failed), (1, 0));
+    assert_eq!(
+        s.task_ref("2612.00001", "scheduler").as_deref(),
+        Some("SCHED-2")
+    );
+}
+
+/// The same through the command line: the run prints its summary with the
+/// pair counted once failed, posts the pairs after it, and exits 1 as a run
+/// with a failed pair does. A later run posts the pair and exits 0.
+#[test]
+fn the_cli_counts_a_failed_posted_insert_as_one_failed_pair() {
+    let fake = Fake::start();
+    let (_dir, root) = post_instance(&fake.url);
+    let db = root.join("researcher.db");
+    cli_flag(&db, "2612.00001", "valuecache", "weak", "2026-12-15");
+    cli_flag(&db, "2612.00002", "valuecache", "weak", "2026-12-15");
+    // Not old, whatever the date the test runs on, and in id order.
+    let now = Utc::now();
+    judged(&db, "2612.00001", now - TimeDelta::minutes(2));
+    judged(&db, "2612.00002", now - TimeDelta::minutes(1));
+    block_posted_insert(&db, "2612.00001");
+
+    let o = researcher(&root, &["match", "post"]);
+    let out = text(&o);
+    assert_eq!(exit_code(&o), 1, "{out}");
+    assert!(out.contains("created 1 tasks"), "{out}");
+    assert!(out.contains("1 failed, 0 raises failed"), "{out}");
+    assert!(out.contains("1 pairs failed against "), "{out}");
+    assert!(
+        out.contains("posting 2612.00001 valuecache: writing the pair's posted row:"),
+        "{out}"
+    );
+    // Only the pair that could be written has a task.
+    assert_eq!(fake.tasks().len(), 1);
+    assert!(fake.tasks()[0].title.contains("2612.00002"));
+    assert_eq!(posted_rows(&db, "2612.00001"), 0);
+
+    let_posted_insert(&db);
+    let o = researcher(&root, &["match", "post"]);
+    let out = text(&o);
+    assert_eq!(exit_code(&o), 0, "{out}");
+    assert!(out.contains("created 1 tasks, found 0"), "{out}");
+    assert_eq!(fake.tasks().len(), 2);
+    assert!(fake.tasks()[1].title.contains("2612.00001"));
+}
+
+/// A failed `posted` insert on a pair judged more than 7 days ago counts as
+/// an old-pair failure (not `r.failed`, because it is not `Unreachable`), so
+/// the CLI exits 0 and reports it in the old-pairs warning.
+#[test]
+fn an_old_pair_with_a_failed_posted_insert_counts_as_old_failed_and_exits_0() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00002", "scheduler", "weak", "2026-12-15");
+    judged(&s.path, "2612.00001", t0() - TimeDelta::days(30));
+    block_posted_insert(&s.path, "2612.00001");
+
+    let r = post_once(&s, &fake, "2026-12-15");
+    assert_eq!(
+        (r.created, r.failed, r.old, r.old_attempted, r.old_failed),
+        (1, 0, 1, 1, 1)
+    );
+    assert_eq!(r.last_error, None);
+    assert_eq!(fake.calls("create_task").len(), 1);
+    assert_eq!(posted_rows(&s.path, "2612.00001"), 0);
+
+    // Through the CLI: exit 0 and old-pairs warning counts the failure.
+    let cli_fake = Fake::start();
+    let (_dir, root) = post_instance(&cli_fake.url);
+    let db = root.join("researcher.db");
+    cli_flag(&db, "2612.00001", "valuecache", "weak", "2026-12-15");
+    judged(&db, "2612.00001", Utc::now() - TimeDelta::days(30));
+    block_posted_insert(&db, "2612.00001");
+
+    let o = researcher(&root, &["match", "post"]);
+    let out = text(&o);
+    assert_eq!(exit_code(&o), 0, "{out}");
+    assert!(out.contains("0 failed, 0 raises failed"), "{out}");
+    assert!(
+        out.contains(
+            "1 pairs to retry or raise were judged more than 7 days ago: 1 attempted, 1 failed"
+        ),
+        "{out}"
+    );
+    assert_eq!(cli_fake.tasks().len(), 0);
+    assert_eq!(posted_rows(&db, "2612.00001"), 0);
+}
+
 #[test]
 fn a_run_with_nothing_to_post_makes_no_request() {
     let fake = Fake::start();

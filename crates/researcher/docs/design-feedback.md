@@ -305,8 +305,10 @@ database read-only.
   one of those days; pairs judged against papers × current profiles, under
   each profile's current prompt hash and the model, with a bar; strong,
   weak and none counts; `posted` rows with a task ref; flags awaiting a
-  task (digested on or after `[autobahn] post_from`, of a profile with an
-  `autobahn` key, with no task; "posting off" without `post_from`); and how
+  task (pairs that `match post` takes as candidates, of a profile with an
+  `autobahn` key, whose task has not been made, including a pair whose
+  `create_task` failed; none before `post_from`; "posting off" without
+  `post_from`); and how
   many flags a digest has reported at their verdict or a stronger one.
 - Up to 3 strong flags per day (`?highlights=N`): most matched problems and
   implementations first, ties to the most recently judged.

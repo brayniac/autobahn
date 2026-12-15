@@ -76,9 +76,11 @@ pub struct PostReport {
     pub recovered: usize,
     /// Tasks raised to priority 2 because their weak flag turned strong.
     pub raised: usize,
-    /// Pairs not posted this run because a call failed; tried again by a run
-    /// 30 minutes or more later. Old pairs are counted here only when
-    /// autobahn was unreachable ([`CallError::Unreachable`]).
+    /// Pairs not posted this run because a call or a `posted` insert failed.
+    /// A failed call is tried again by a run 30 minutes or more later; a
+    /// failed `posted` insert leaves no row and is tried by the next run. Old
+    /// pairs are counted here only when autobahn was unreachable
+    /// ([`CallError::Unreachable`]).
     pub failed: usize,
     /// Weak flags turned strong whose task was already at priority 2 or
     /// lower (a lead set it); recorded as strong without a change.
@@ -410,7 +412,9 @@ fn other_models(
 /// current prompt gets its task raised from priority 3 to 2, unless an
 /// answer from the task is recorded ([`raise`]).
 ///
-/// A call that fails skips the pair. `posted.posted_at` is set from `clock`
+/// A call that fails skips the pair, and so does a `posted` insert that
+/// fails: such a pair gets no task, because its row is what stops a second
+/// one. `posted.posted_at` is set from `clock`
 /// before each `create_task`, recovery search and raise, and a row is
 /// retried or raised only once it is 30 minutes old. A row whose judgement
 /// is more than 7 days old is left alone with [`PostPlan::skip_old`];
@@ -489,17 +493,11 @@ pub fn run_post(
             Some(client) => client,
             None => session.insert(connect.take().context("connected twice")?()?),
         };
-        if first {
-            db.conn.execute(
-                "INSERT INTO posted (paper_id, profile, task_ref, kind, verdict, prompt, posted_at)
-                 VALUES (?1, ?2, NULL, 'flag', ?3, ?4, ?5)",
-                params![c.paper_id, c.profile, c.verdict, prompt, rfc3339(clock())],
-            )?;
-        }
         let outcome = match &c.action {
-            Action::Create => {
-                create(db, client, project, &c, prompt, clock()).map(|()| r.created += 1)
-            }
+            Action::Create => insert_row(db, &c, prompt, clock())
+                .map_err(CallError::from)
+                .and_then(|()| create(db, client, project, &c, prompt, clock()))
+                .map(|()| r.created += 1),
             Action::Recover => stamp(db, &c, clock())
                 .map_err(CallError::from)
                 .and_then(|()| find(db, client, project, &plan.projects, &c))
@@ -538,7 +536,8 @@ pub fn run_post(
             Action::Raise(task_ref) => tracing::warn!("raising {task_ref} to priority 2: {e:#}"),
             _ => tracing::warn!("posting {} {}: {e:#}", c.paper_id, c.profile),
         }
-        // A first attempt that failed leaves a row, which is old already.
+        // An old first attempt that failed (call or `posted` insert) was not
+        // counted in the retry branch above.
         if old && first {
             r.old += 1;
             r.old_attempted += 1;
@@ -567,6 +566,21 @@ pub fn run_post(
         );
     }
     Ok(r)
+}
+
+/// The `posted` row of a pair with no row yet, with `task_ref` NULL, written
+/// before `create_task`. It is the row that stops a second task for the pair,
+/// so a run whose write failed sends nothing: a later run posts the pair, and
+/// writes its row first.
+fn insert_row(db: &Db, c: &Candidate, prompt: &str, now: DateTime<Utc>) -> Result<()> {
+    db.conn
+        .execute(
+            "INSERT INTO posted (paper_id, profile, task_ref, kind, verdict, prompt, posted_at)
+             VALUES (?1, ?2, NULL, 'flag', ?3, ?4, ?5)",
+            params![c.paper_id, c.profile, c.verdict, prompt, rfc3339(now)],
+        )
+        .context("writing the pair's posted row")?;
+    Ok(())
 }
 
 /// Record the time of an attempt on the pair's row.
