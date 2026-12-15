@@ -7555,8 +7555,21 @@ async fn recovery_stops_an_idle_worker() {
     let d2 = b2.build(&s);
     let t = std::time::Instant::now();
     d2.job(&job.id).await.unwrap();
-    let j = wait_done(&d2, &job.id, 10).await;
-    assert!(t.elapsed() < Duration::from_secs(10));
+    // AB-555: the 60 s the other recovery tests give `wait_done`. This test
+    // used 10 s, which is not enough under CPU contention: recovery's work
+    // after it stops the worker is the same ordinary server calls, git work
+    // and process waits the others wait 60 s for, and it runs several times
+    // slower than on an idle machine. Measured on a 16-core macOS machine
+    // with four copies of this test binary in parallel and eight busy loops
+    // (1-minute load averages of 60 to 120): 2.8 s with the machine idle,
+    // and 4.1 s to 16.0 s over 20 runs of four copies each, with the whole
+    // distribution moving with the ambient load rather than sitting at a
+    // constant. 10 s was inside that spread. 60 s still tells the 2 s idle
+    // timeout in this test apart from the 300 s `max_deadline_ms`, which is
+    // what the test is about.
+    let budget = 60;
+    let j = wait_done(&d2, &job.id, budget).await;
+    assert!(t.elapsed() < Duration::from_secs(budget));
     assert_eq!(j.end.as_deref(), Some("timed_out"), "{j:?}");
     assert!(wait_gone(wp, 2).await);
 }
