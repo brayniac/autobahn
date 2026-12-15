@@ -282,6 +282,12 @@ th.n {
 .card .ref {
   font-weight: 600;
 }
+/* "N more" at the foot of a column that is capped: the last thing in the
+   column, so it reads as continuing the list rather than as another card. */
+.col .more {
+  margin: 0;
+  font-size: var(--font-s);
+}
 .tag {
   display: inline-block;
   font-size: var(--font-2xs);

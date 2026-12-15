@@ -1958,16 +1958,29 @@ fn board_has(data: &serde_json::Value, title: &str) -> bool {
     card(data, title).is_some()
 }
 
-/// The count shown in a board column's heading.
-fn column_count(data: &serde_json::Value, title: &str) -> i64 {
+/// One board column's JSON, by heading.
+fn column<'a>(data: &'a serde_json::Value, title: &str) -> &'a serde_json::Value {
     data["columns"]
         .as_array()
         .unwrap()
         .iter()
         .find(|c| c["title"] == title)
-        .unwrap_or_else(|| panic!("no column {title}: {data}"))["count"]
-        .as_i64()
+        .unwrap_or_else(|| panic!("no column {title}: {data}"))
+}
+
+/// The count shown in a board column's heading.
+fn column_count(data: &serde_json::Value, title: &str) -> i64 {
+    column(data, title)["count"].as_i64().unwrap()
+}
+
+/// The titles of one column's cards, in the order the page gets them.
+fn column_cards(data: &serde_json::Value, title: &str) -> Vec<String> {
+    column(data, title)["cards"]
+        .as_array()
         .unwrap()
+        .iter()
+        .map(|c| c["title"].as_str().unwrap().to_string())
+        .collect()
 }
 
 #[tokio::test]
@@ -2085,7 +2098,7 @@ async fn board_filters_by_workstream_and_notes_an_unknown_slug() {
     assert_eq!(data["ws_filter"], "nope");
     assert!(cards(&data).is_empty(), "{data}");
     assert_eq!(column_count(&data, "Backlog"), 0);
-    assert_eq!(data["missing"], 0);
+    assert_eq!(more_link(&data, "Backlog"), None);
     // The legend and the other sections do not depend on ?ws=.
     let all = project_data(&w, "/p/WEB").await;
     for k in ["workstreams", "docs", "events", "key", "name"] {
@@ -2194,93 +2207,245 @@ async fn workstream_colours_follow_creation_order_and_wrap_after_ten() {
     }
 }
 
-#[tokio::test]
-async fn a_filtered_board_counts_its_own_tasks_and_warns_past_the_limit() {
-    let w = world(&["SECRET"]).await;
-    let alice = alice_of(&w).await;
-    task(
-        &w.svc,
-        &alice,
-        NewTask {
-            project: "WEB".into(),
-            title: "login-ready".into(),
-            workstream: Some("login".into()),
-            state: Some(TaskState::Ready),
-            ..Default::default()
-        },
-    )
-    .await;
-    // The project has more ready tasks than the one in "login".
-    for i in 0..3 {
+// ---- The board's per-column cap (AB-522) --------------------------------
+
+/// `n` open tasks in one state of WEB, titled `prefix-0` … `prefix-{n-1}`, in
+/// the given workstream (a slug, or None for no workstream) and priority.
+async fn fill_state(
+    w: &World,
+    who: &autobahn_server::model::Actor,
+    state: TaskState,
+    prefix: &str,
+    n: u32,
+    workstream: Option<&str>,
+    priority: Option<i64>,
+) {
+    for i in 0..n {
         task(
             &w.svc,
-            &alice,
+            who,
             NewTask {
                 project: "WEB".into(),
-                title: format!("other-ready-{i}"),
-                state: Some(TaskState::Ready),
+                title: format!("{prefix}-{i}"),
+                state: Some(state),
+                workstream: workstream.map(str::to_string),
+                priority,
                 ..Default::default()
             },
         )
         .await;
     }
-    let data = project_data(&w, "/p/WEB").await;
-    assert_eq!(column_count(&data, "Ready"), 4, "{data}");
-    let data = project_data(&w, "/p/WEB?ws=login").await;
-    // The ready column counts the workstream's tasks (1), not the project's.
-    assert_eq!(column_count(&data, "Ready"), 1, "{data}");
-    assert_eq!(data["missing"], 0, "{data}");
-    let data = project_data(&w, "/p/WEB?ws=-").await;
-    assert_eq!(data["missing"], 0, "{data}");
-    // Past the 100 the board lists, the filtered board says how many of the
-    // workstream's open tasks it leaves out: 101 in "login", 100 shown.
-    for i in 0..100 {
-        task(
-            &w.svc,
-            &alice,
-            NewTask {
-                project: "WEB".into(),
-                title: format!("login-more-{i}"),
-                workstream: Some("login".into()),
-                ..Default::default()
-            },
-        )
-        .await;
-    }
-    let data = project_data(&w, "/p/WEB?ws=login").await;
-    assert_eq!(data["missing"], 1, "{data}");
-    assert_eq!(cards(&data).len(), 100, "{data}");
+}
+
+/// A column's "+N more" target, or None when the column shows all its tasks.
+fn more_link(data: &serde_json::Value, title: &str) -> Option<(i64, String)> {
+    let c = column(data, title);
+    let more = c["more"].as_i64().unwrap();
+    (more > 0).then(|| (more, c["more_href"].as_str().unwrap().to_string()))
+}
+
+/// The board's columns, left to right.
+fn column_titles(data: &serde_json::Value) -> Vec<String> {
+    data["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["title"].as_str().unwrap().to_string())
+        .collect()
 }
 
 #[tokio::test]
-async fn an_unfiltered_board_says_how_many_open_tasks_it_leaves_out() {
+async fn the_board_shows_twenty_cards_a_column_and_links_to_the_rest() {
     let w = world(&["SECRET"]).await;
     let alice = alice_of(&w).await;
+    // 25 ready tasks, five of them at the top priority, and three in backlog.
+    fill_state(
+        &w,
+        &alice,
+        TaskState::Ready,
+        "cap-ready-lo",
+        20,
+        None,
+        Some(3),
+    )
+    .await;
+    fill_state(
+        &w,
+        &alice,
+        TaskState::Ready,
+        "cap-ready-hi",
+        5,
+        None,
+        Some(0),
+    )
+    .await;
+    fill_state(&w, &alice, TaskState::Backlog, "cap-backlog", 3, None, None).await;
     let data = project_data(&w, "/p/WEB").await;
-    assert_eq!(data["missing"], 0, "{data}");
-    // The fixture has two open tasks; 100 more make 102 and the brief lists
-    // the first 100.
-    for i in 0..100 {
-        task(
-            &w.svc,
-            &alice,
-            NewTask {
-                project: "WEB".into(),
-                title: format!("bulk-open-{i}"),
-                state: Some(TaskState::Ready),
-                ..Default::default()
-            },
-        )
-        .await;
+    // The column's heading says 25 and it shows 20. Fetching the whole board
+    // in one call showed 25 ready cards and no backlog card at all here:
+    // search_tasks sorts backlog after every ready task, so backlog was cut
+    // first (AB-522).
+    assert_eq!(column_count(&data, "Ready"), 25, "{data}");
+    let ready = column_cards(&data, "Ready");
+    assert_eq!(ready.len(), 20, "{data}");
+    assert_eq!(
+        more_link(&data, "Ready"),
+        Some((5, "/p/WEB?state=ready".to_string())),
+        "{data}"
+    );
+    // Within the column the cards follow the service's order: every priority-0
+    // task is shown, ahead of the priority-3 ones.
+    assert!(
+        ready.iter().take(5).all(|t| t.starts_with("cap-ready-hi-")),
+        "{ready:?}"
+    );
+    // Backlog is under the cap, so it shows all of its tasks: the three here
+    // plus the fixture's proposed one. Nothing to link to.
+    assert_eq!(column_count(&data, "Backlog"), 4, "{data}");
+    assert_eq!(column_cards(&data, "Backlog").len(), 4, "{data}");
+    assert_eq!(more_link(&data, "Backlog"), None, "{data}");
+    for i in 0..3 {
+        assert!(board_has(&data, &format!("cap-backlog-{i}")), "{data}");
     }
-    let data = project_data(&w, "/p/WEB").await;
-    assert_eq!(cards(&data).len(), 100, "{data}");
-    assert_eq!(data["missing"], 2, "{data}");
-    // The column headings keep the real counts.
-    assert_eq!(column_count(&data, "Ready"), 100, "{data}");
-    // A filter to one workstream is not truncated.
+    // A column with nothing beyond its cards has no link either.
+    assert_eq!(more_link(&data, "In progress"), None, "{data}");
+    // The link's target: the board narrowed to Ready, showing all 25 with no
+    // link of its own, and no other column. The name is case-insensitive.
+    for path in ["/p/WEB?state=ready", "/p/WEB?state=%20READY%20"] {
+        let data = project_data(&w, path).await;
+        assert_eq!(column_titles(&data), ["Ready".to_string()], "{data}");
+        assert_eq!(column_cards(&data, "Ready").len(), 25, "{data}");
+        assert_eq!(column_count(&data, "Ready"), 25, "{data}");
+        assert_eq!(more_link(&data, "Ready"), None, "{data}");
+        assert_eq!(data["state_filter"], "ready", "{data}");
+        assert!(data["state_note"].is_null(), "{data}");
+        assert_eq!(data["board_capped"], false, "{data}");
+        // Clearing the filter comes back to the whole board.
+        assert_eq!(data["state_href"], "/p/WEB", "{data}");
+    }
+}
+
+#[tokio::test]
+async fn a_narrowed_board_combines_with_the_workstream_filter() {
+    let w = world(&["SECRET"]).await;
+    let alice = alice_of(&w).await;
+    fill_state(
+        &w,
+        &alice,
+        TaskState::Ready,
+        "login-ready",
+        25,
+        Some("login"),
+        None,
+    )
+    .await;
+    fill_state(&w, &alice, TaskState::Ready, "other-ready", 4, None, None).await;
+    // ?ws= alone: the column counts the workstream's tasks (25), not the
+    // project's (29), and caps its cards like any other column.
     let data = project_data(&w, "/p/WEB?ws=login").await;
-    assert_eq!(data["missing"], 0, "{data}");
+    assert_eq!(column_count(&data, "Ready"), 25, "{data}");
+    assert_eq!(column_cards(&data, "Ready").len(), 20, "{data}");
+    assert_eq!(
+        more_link(&data, "Ready"),
+        Some((5, "/p/WEB?ws=login&state=ready".to_string())),
+        "{data}"
+    );
+    // The workstream has no backlog of its own, although the project has one
+    // (the fixture's proposed task, which has no workstream).
+    assert_eq!(column_count(&data, "Backlog"), 0, "{data}");
+    assert!(column_cards(&data, "Backlog").is_empty(), "{data}");
+    // The same column on the unfiltered board counts the project's ready
+    // tasks: the workstream's 25 plus the four outside it.
+    assert_eq!(column_count(&project_data(&w, "/p/WEB").await, "Ready"), 29);
+    // Both filters at once: the workstream's Ready column, in full.
+    let data = project_data(&w, "/p/WEB?ws=login&state=ready").await;
+    assert_eq!(column_titles(&data), ["Ready".to_string()], "{data}");
+    assert_eq!(column_count(&data, "Ready"), 25, "{data}");
+    let ready = column_cards(&data, "Ready");
+    assert_eq!(ready.len(), 25, "{data}");
+    assert!(
+        ready.iter().all(|t| t.starts_with("login-ready")),
+        "{ready:?}"
+    );
+    // The period links and the chip that clears the state keep both filters.
+    for l in data["period_links"].as_array().unwrap() {
+        assert_eq!(
+            l["href"],
+            format!("/p/WEB?ws=login&state=ready&days={}", l["days"]),
+            "{l}"
+        );
+    }
+    assert_eq!(data["state_href"], "/p/WEB?ws=login", "{data}");
+    // ?ws=- (no workstream) narrows the same way: the four tasks that are
+    // ready and unassigned, and none of the workstream's.
+    let data = project_data(&w, "/p/WEB?ws=-&state=ready").await;
+    assert_eq!(column_count(&data, "Ready"), 4, "{data}");
+    assert_eq!(column_cards(&data, "Ready").len(), 4, "{data}");
+    assert!(
+        column_cards(&data, "Ready")
+            .iter()
+            .all(|t| t.starts_with("other-ready"))
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_state_is_a_note_on_an_empty_board() {
+    let w = world(&["SECRET"]).await;
+    fill_state(
+        &w,
+        &alice_of(&w).await,
+        TaskState::Ready,
+        "note-ready",
+        2,
+        None,
+        None,
+    )
+    .await;
+    // An unknown ?state= is a 200 with an empty board and a note, the way an
+    // unknown ?ws= is. The columns are there, at zero, so the page still reads
+    // as a board.
+    let data = project_data(&w, "/p/WEB?state=nope").await;
+    assert_eq!(
+        data["state_note"], "the board has no \"nope\" column",
+        "{data}"
+    );
+    assert!(data["state_filter"].is_null(), "{data}");
+    assert!(data["state_href"].is_null(), "{data}");
+    assert!(cards(&data).is_empty(), "{data}");
+    for title in ["Backlog", "Ready", "In progress", "Review", "Blocked"] {
+        assert_eq!(column_count(&data, title), 0, "{data}");
+    }
+    // A state that exists but has no column reads the same way: the board is
+    // five columns, and `done` is not one of them.
+    let done = project_data(&w, "/p/WEB?state=done").await;
+    assert_eq!(
+        done["state_note"], "the board has no \"done\" column",
+        "{done}"
+    );
+    assert!(cards(&done).is_empty(), "{done}");
+    // The rest of the page is the page: the legend, docs and activity do not
+    // depend on the board's filter.
+    let all = project_data(&w, "/p/WEB").await;
+    for k in ["workstreams", "docs", "events", "key", "name"] {
+        assert_eq!(done[k], all[k], "{k}");
+    }
+    // An unknown workstream and an unknown state each say their own piece.
+    let both = project_data(&w, "/p/WEB?ws=nope&state=nope").await;
+    assert_eq!(
+        both["ws_note"], "no workstream \"nope\" in this project",
+        "{both}"
+    );
+    assert_eq!(
+        both["state_note"], "the board has no \"nope\" column",
+        "{both}"
+    );
+    assert!(cards(&both).is_empty(), "{both}");
+    // A known state with an unknown workstream is empty too, not an error.
+    let mixed = project_data(&w, "/p/WEB?ws=nope&state=ready").await;
+    assert!(cards(&mixed).is_empty(), "{mixed}");
+    assert_eq!(column_count(&mixed, "Ready"), 0, "{mixed}");
+    assert!(mixed["ws_note"].is_string(), "{mixed}");
+    assert!(mixed["state_note"].is_null(), "{mixed}");
 }
 
 #[tokio::test]

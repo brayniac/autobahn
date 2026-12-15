@@ -33,13 +33,23 @@
         <a href={projectHref(data.key)}>Workstream: {data.ws_filter} ✕</a>
       </p>
     {/if}
+    {#if data.state_filter !== null}
+      <p>
+        <a href={data.state_href ?? projectHref(data.key)}
+          >State: {data.state_filter} ✕</a
+        >
+      </p>
+    {/if}
     {#if data.ws_note !== null}
       <p class="muted">{data.ws_note}</p>
     {/if}
-    {#if data.missing > 0}
+    {#if data.state_note !== null}
+      <p class="muted">{data.state_note}</p>
+    {/if}
+    {#if data.board_capped}
       <p class="muted">
-        {data.missing} open tasks are not shown: the board lists the first 100 open
-        tasks.
+        A column lists at most 500 tasks; this state has more. Use the workstream
+        filter to narrow it further.
       </p>
     {/if}
     <div class="board">
@@ -69,6 +79,11 @@
               {/if}
             </div>
           {/each}
+          {#if c.more > 0}
+            <p class="more">
+              <a href={c.more_href}>+{c.more} more</a>
+            </p>
+          {/if}
         </div>
       {/each}
     </div>

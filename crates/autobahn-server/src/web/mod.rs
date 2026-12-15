@@ -829,14 +829,19 @@ async fn project(
     // The column counts. An unfiltered board uses the brief's per-state
     // counts, as before; `?ws=` needs the workstream's own count per state,
     // which nothing else gives: a legend row carries a workstream's open
-    // total, not its split by state. A filter that names nothing counts
-    // nothing.
-    let counts: BTreeMap<String, i64> = match ws_filter_slug {
-        Some(s) if ws_known => svc.tasks_per_state(&v, &p.key, Some(s)).await?,
-        Some(_) => BTreeMap::new(),
-        None => brief.counts.clone(),
+    // total, not its split by state. A filter that names no workstream or no
+    // column empties the board, counts and cards alike, so the page does not
+    // head an empty column with a count of its own.
+    let filter_ok = (ws_sel.is_none() || ws_known) && (state_sel.is_none() || state.is_some());
+    let counts: BTreeMap<String, i64> = if !filter_ok {
+        BTreeMap::new()
+    } else {
+        match ws_filter_slug {
+            Some(s) => svc.tasks_per_state(&v, &p.key, Some(s)).await?,
+            None => brief.counts.clone(),
+        }
     };
-    let board = if (ws_sel.is_none() || ws_known) && (state_sel.is_none() || state.is_some()) {
+    let board = if filter_ok {
         board(&svc, &v, &p.key, ws_filter_slug, state, &counts).await?
     } else {
         Board::default()
@@ -886,7 +891,10 @@ async fn project(
         usage_data.usage.period.days,
     );
     // The chip that clears `?state=`, keeping a known `?ws=`.
-    let state_href = state.map(|_| format!("/p/{}?{ws_param}", p.key));
+    let state_href = state.map(|_| match ws_sel.as_deref() {
+        Some(s) if ws_known => format!("/p/{}?ws={s}", p.key),
+        _ => format!("/p/{}", p.key),
+    });
     let state_filter = state.map(|s| s.as_str().to_string());
     let ws_filter = ws_sel.map(|s| {
         if s == "-" {

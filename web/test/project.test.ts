@@ -53,11 +53,16 @@ const DATA: ProjectData = {
   has_summary: true,
   ws_filter: null,
   ws_note: null,
-  missing: 0,
+  state_filter: null,
+  state_href: null,
+  state_note: null,
+  board_capped: false,
   columns: [
     {
       title: "Backlog",
       count: 1,
+      more: 0,
+      more_href: "",
       cards: [
         {
           reference: "WEB-1",
@@ -71,7 +76,7 @@ const DATA: ProjectData = {
         },
       ],
     },
-    { title: "Ready", count: 4, cards: [] },
+    { title: "Ready", count: 4, more: 0, more_href: "", cards: [] },
   ],
   workstreams: [
     {
@@ -181,16 +186,29 @@ describe("Project page", () => {
     );
   });
 
-  it("shows no filter heading, note or truncation line when unfiltered", () => {
+  it("shows no filter heading or note when the board is unfiltered", () => {
     const { container } = render(Project, { data: DATA });
     expect(container.textContent).not.toContain("Workstream: ");
-    expect(container.textContent).not.toContain("are not shown");
+    expect(container.textContent).not.toContain("State: ");
+    expect(container.querySelectorAll("p.more").length).toBe(0);
   });
 
   it("says which workstream filters the board and links back", () => {
     render(Project, { data: { ...DATA, ws_filter: "Log in" } });
     const a = screen.getByRole("link", { name: "Workstream: Log in ✕" });
     expect(a.getAttribute("href")).toBe("/p/WEB");
+  });
+
+  it("says which state narrows the board and links to the board without it", () => {
+    render(Project, {
+      data: {
+        ...DATA,
+        state_filter: "ready",
+        state_href: "/p/WEB?ws=log-in",
+      },
+    });
+    const a = screen.getByRole("link", { name: "State: ready ✕" });
+    expect(a.getAttribute("href")).toBe("/p/WEB?ws=log-in");
   });
 
   it("shows the note for an unknown slug", () => {
@@ -207,13 +225,40 @@ describe("Project page", () => {
     ).toBeTruthy();
   });
 
-  it("says how many open tasks a truncated board leaves out", () => {
-    render(Project, { data: { ...DATA, missing: 7 } });
+  it("notes a state the board has no column for", () => {
+    render(Project, {
+      data: {
+        ...DATA,
+        state_filter: null,
+        state_note: 'the board has no "done" column',
+        columns: DATA.columns.map((c) => ({ ...c, count: 0, cards: [] })),
+      },
+    });
+    expect(screen.getByText('the board has no "done" column')).toBeTruthy();
+  });
+
+  it("links to the rest of a column it could not show in full", () => {
+    render(Project, {
+      data: {
+        ...DATA,
+        columns: DATA.columns.map((c) =>
+          c.title === "Ready"
+            ? { ...c, count: 25, more: 5, more_href: "/p/WEB?state=ready" }
+            : c,
+        ),
+      },
+    });
+    const a = screen.getByRole("link", { name: "+5 more" });
+    expect(a.getAttribute("href")).toBe("/p/WEB?state=ready");
+    // The link is in the column it belongs to, under its cards.
+    expect(a.closest(".col")!.textContent).toContain("Ready (25)");
+  });
+
+  it("says when a narrowed column is short of its tasks", () => {
+    render(Project, { data: { ...DATA, board_capped: true } });
     expect(
-      screen.getByText(
-        "7 open tasks are not shown: the board lists the first 100 open tasks.",
-      ),
-    ).toBeTruthy();
+      screen.getByText(/A column lists at most 500 tasks/).textContent,
+    ).toContain("this state has more");
   });
 
   it("omits the About link without a summary and the repo without one", () => {
