@@ -777,7 +777,8 @@ async fn a_cancel_and_a_start_timeout_before_the_worker_differ() {
     for by_lead in [true, false] {
         let s = setup().await;
         let mut w = gated(&s);
-        w.max_jobs = Some(1);
+        // The start timeout only counts for a job that is not queued.
+        w.max_jobs = by_lead.then_some(1);
         let mut b = two(w);
         let p = s.tmp.path().join("pause");
         let busy = if by_lead {
@@ -791,7 +792,7 @@ async fn a_cancel_and_a_start_timeout_before_the_worker_differ() {
             Some(d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap())
         } else {
             b.hooks.pause = Some(("before_gate".into(), p.clone()));
-            b.dhooks.dispatch_wait_ms = Some(1500);
+            b.dhooks.dispatch_wait_ms = Some(6000);
             None
         };
         let d = b.build(&s);
