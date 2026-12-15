@@ -1106,59 +1106,10 @@ async fn run(
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
-/// Reduce a repository URL to a comparable form so SSH and HTTPS forms of
-/// the same hosted repository compare equal: `git@github.com:a/b.git`,
-/// `ssh://git@github.com:22/a/b`, and `https://github.com/a/b.git` all
-/// become `github.com/a/b`. Host forms are lowercased (hosts and the common
-/// forges are case-insensitive). Local paths and `file://` URLs become the
-/// path without a trailing slash or `.git`, case preserved. `dispatch::finish`
-/// uses it to decide whether the remote still names the repository read at
-/// spawn, so the job may push; the port, a `<helper>::` prefix and the
-/// difference between `host/a/b` as a relative path and as a hosted URL are
-/// not distinguished.
-pub fn normalize_url(url: &str) -> String {
-    let u = url.trim();
-    let trim = |s: &str| -> String {
-        let s = s.trim_end_matches('/');
-        s.strip_suffix(".git").unwrap_or(s).to_string()
-    };
-    if let Some(path) = u.strip_prefix("file://") {
-        return trim(path);
-    }
-    if u.starts_with('/') || u.starts_with('.') {
-        return trim(u);
-    }
-    let (rest, scp) = match u.split_once("://") {
-        Some((_, rest)) => (rest.to_string(), false),
-        None => (u.to_string(), true),
-    };
-    // Drop userinfo.
-    let rest = match rest.split_once('@') {
-        Some((userinfo, r)) if !userinfo.contains('/') => r.to_string(),
-        _ => rest,
-    };
-    let hostpath = if scp {
-        // host:path. scp syntax has no port, so the path is kept whole.
-        match rest.split_once(':') {
-            Some((host, path)) => format!("{host}/{}", path.trim_start_matches('/')),
-            None => rest,
-        }
-    } else {
-        // host[:port]/path
-        let (authority, path) = match rest.find('/') {
-            Some(i) => rest.split_at(i),
-            None => (rest.as_str(), ""),
-        };
-        let host = authority.split(':').next().unwrap_or(authority);
-        format!("{host}{path}")
-    };
-    trim(&hostpath).to_ascii_lowercase()
-}
+pub use autobahn_types::repo::normalize_url;
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_url;
-
     /// A `git config` write waits out another process's `config.lock`
     /// (AB-186); one that keeps failing for another reason is not retried.
     #[tokio::test]
@@ -1192,33 +1143,5 @@ mod tests {
         let t0 = std::time::Instant::now();
         assert!(repo.git(&["config", "no-section"]).await.is_err());
         assert!(t0.elapsed() < super::CONFIG_LOCK_WAIT);
-    }
-
-    #[test]
-    fn ssh_and_https_forms_compare_equal() {
-        let want = "github.com/acme/web";
-        for u in [
-            "git@github.com:acme/web.git",
-            "git@github.com:Acme/Web",
-            "ssh://git@github.com/acme/web.git",
-            "ssh://git@github.com:22/acme/web.git",
-            "https://github.com/acme/web.git",
-            "https://user:tok@github.com/acme/web/",
-        ] {
-            assert_eq!(normalize_url(u), want, "{u}");
-        }
-        assert_ne!(normalize_url("git@github.com:acme/api.git"), want);
-    }
-
-    #[test]
-    fn local_paths_keep_case_and_match_file_urls() {
-        assert_eq!(normalize_url("/tmp/Remote.git/"), "/tmp/Remote");
-        assert_eq!(normalize_url("file:///tmp/Remote.git"), "/tmp/Remote");
-        assert_ne!(normalize_url("/tmp/Repo"), normalize_url("/tmp/repo"));
-    }
-
-    #[test]
-    fn scp_form_has_no_port() {
-        assert_eq!(normalize_url("host:2222/a/b"), "host/2222/a/b");
     }
 }
