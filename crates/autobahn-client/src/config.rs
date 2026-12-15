@@ -1152,6 +1152,26 @@ mod tests {
         );
     }
 
+    /// A worker's `autobahn_mcp_servers` replaces the top-level list, which
+    /// replaces the default.
+    #[test]
+    fn autobahn_mcp_servers_per_worker_top_level_and_default() {
+        let worker = "agent = \"pi\"\nbilling = \"local\"\ncommand = [\"pi\"]\n";
+        let of = |top: &str, own: &str| {
+            let c: Config =
+                toml::from_str(&format!("{top}\n[workers.w]\n{worker}{own}\n")).unwrap();
+            c.mcp_servers(&c.workers["w"])
+        };
+        let (top, own) = (
+            "autobahn_mcp_servers = [\"work-tracker\"]",
+            "autobahn_mcp_servers = [\"other\"]",
+        );
+        assert_eq!(of("", ""), ["autobahn", "autobahn-client"]);
+        assert_eq!(of(top, ""), ["work-tracker"]);
+        assert_eq!(of(top, own), ["other"]);
+        assert_eq!(of("", own), ["other"]);
+    }
+
     #[test]
     fn parses_sweep() {
         let cfg: Config = toml::from_str("").unwrap();

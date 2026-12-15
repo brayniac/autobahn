@@ -6246,6 +6246,10 @@ mod tests {
         assert_eq!(side_branch_name(&t(&side), id), format!("task/ab-1-{id}"));
         let nested = "task/ab-1-6b170158-11687-0-53a7e32e-6b170159-11687-1-0123abcd";
         assert_eq!(side_branch_name(&t(nested), id), format!("task/ab-1-{id}"));
+        // A group job's side branch is its own branch.
+        let own = crate::groups::job_branch("AB-1", "g6b170158-11687-0-53a7e32e", id);
+        assert_eq!(own, format!("task/ab-1-g6b170158-11687-0-53a7e32e-{id}"));
+        assert_eq!(side_branch_name(&t(&own), id), own);
         assert_eq!(
             side_branch_name(&t("task/ab-1-fix-2-3-x"), id),
             format!("task/ab-1-fix-2-3-x-{id}")
