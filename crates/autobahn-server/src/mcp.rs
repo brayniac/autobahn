@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::brief::{ProjectBriefShort, ProjectBriefView, TaskAck, TaskItem, TaskView};
 use crate::model::{
     Actor, AgentInfo, Attempt, Customer, Detail, Doc, DocHit, DocSummary, Group, GroupDetail,
-    GroupState, Handoff, HandoffAck, JobOutcome, NewHandoff, NewReview, Project, ProjectStatus,
-    ReviewAck, SelectionAck, Task, TaskState, Workstream, WorkstreamState,
+    GroupState, Handoff, HandoffAck, JobOutcome, KnowledgeSource, NewHandoff, NewReview, Project,
+    ProjectStatus, ReviewAck, SelectionAck, Task, TaskState, Workstream, WorkstreamState,
 };
 use crate::service::accounting::{
     AttemptUsage, LeadMark, NewLeadUsage, ProjectUsage, RecordedLeadUsage, TaskUsage, UsageByDay,
@@ -479,10 +479,13 @@ impl From<DocScopeArgs> for DocScope {
 #[derive(Deserialize, JsonSchema)]
 pub struct SearchKnowledgeArgs {
     pub query: String,
-    /// Restrict to one project's docs.
+    /// Restrict to one project's docs, handoffs and reviews.
     pub project: Option<String>,
-    /// Restrict to a customer's docs, including its projects.
+    /// Restrict to a customer's docs, handoffs and reviews, including its projects.
     pub customer: Option<String>,
+    /// Restrict to these sources (`doc`, `handoff`, `review`). Default: all sources.
+    #[serde(default)]
+    pub sources: Vec<KnowledgeSource>,
     /// Default 10.
     pub limit: Option<i64>,
 }
@@ -1199,7 +1202,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Full-text search over knowledge docs, indexed by markdown section. Matches docs containing any significant query word (common English stopwords are ignored unless every word is one; up to 64 distinct terms after stopword removal; terms of 3+ characters match as prefixes), ranked by BM25 with title and section heading weighted above body. Returns at most one hit per doc (its best-matching section, with snippet, section_heading capped at 200 characters, section_text capped at 1,500 characters, and section_truncated); limit counts docs. When section_text is cut, the match can lie past the cut so only snippet shows it; a piece of a section split at 4,000 characters is not marked as cut unless that piece exceeds 1,500 characters. Use read_doc for the full doc."
+        description = "Full-text search over knowledge docs (by markdown section), each task's latest handoff (by markdown section, using a review's corrected_handoff when tied to that handoff) and review findings (excluding claims and trajectories). Unaccepted proposed tasks are left out. Matches items containing any significant query word (common English stopwords are ignored unless every word is one; up to 64 distinct terms after stopword removal; terms of 3+ characters match as prefixes), ranked by BM25 with title and section heading weighted above body. Pass sources (any of doc, handoff, review) to restrict; default is all sources. Returns at most one hit per doc and one per task (with source, snippet, section_heading capped at 200 characters, section_text capped at 1,500 characters, section_truncated; handoff and review hits also carry task, task_state, author and created_at); limit counts returned hits. When section_text is cut, the match can lie past the cut so only snippet shows it; a piece of a section split at 4,000 characters is not marked as cut unless that piece exceeds 1,500 characters. Use read_doc for a full doc or get_task / list_attempts for a task."
     )]
     async fn search_knowledge(
         &self,
@@ -1213,7 +1216,7 @@ impl Mcp {
         };
         list(
             self.svc
-                .search_knowledge(&a, &p.query, &scope, p.limit.unwrap_or(10))
+                .search_knowledge_sources(&a, &p.query, &scope, &p.sources, p.limit.unwrap_or(10))
                 .await,
         )
     }

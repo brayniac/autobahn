@@ -18,8 +18,8 @@ use serde::Deserialize;
 use crate::error::{Error, Result};
 use crate::mcp::{Mcp, WhoAmI};
 use crate::model::{
-    Actor, Attempt, Doc, DocHit, DocSummary, Event, Handoff, NewAttempt, Project, ProjectBrief,
-    Task, TaskDetail, TaskState, Workstream,
+    Actor, Attempt, Doc, DocHit, DocSummary, Event, Handoff, KnowledgeSource, NewAttempt, Project,
+    ProjectBrief, Task, TaskDetail, TaskState, Workstream,
 };
 use crate::service::accounting::{AttemptUsage, ProjectUsage, TaskUsage, UsageByDay};
 use crate::service::{DocScope, Service, TaskFilter};
@@ -413,6 +413,8 @@ struct SearchQ {
     q: String,
     customer: Option<String>,
     project: Option<String>,
+    /// Comma-separated sources (`doc`, `handoff`, `review`). Default all.
+    sources: Option<String>,
     limit: Option<i64>,
 }
 
@@ -421,12 +423,24 @@ async fn search(
     axum::Extension(a): Me,
     Query(q): Query<SearchQ>,
 ) -> Result<Json<Vec<DocHit>>> {
+    let sources = match q.sources.as_deref() {
+        None | Some("") => vec![],
+        Some(s) => s
+            .split(',')
+            .map(|src| {
+                serde_json::from_value::<KnowledgeSource>(serde_json::Value::String(
+                    src.trim().to_string(),
+                ))
+                .map_err(|_| Error::Invalid(format!("unknown source {src:?}")))
+            })
+            .collect::<Result<_>>()?,
+    };
     let scope = DocScope {
         customer: q.customer,
         project: q.project,
     };
     Ok(Json(
-        svc.search_knowledge(&a, &q.q, &scope, q.limit.unwrap_or(20))
+        svc.search_knowledge_sources(&a, &q.q, &scope, &sources, q.limit.unwrap_or(20))
             .await?,
     ))
 }

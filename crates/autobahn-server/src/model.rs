@@ -187,16 +187,67 @@ pub struct Doc {
     pub body: String,
 }
 
+/// Which kind of knowledge item a [`DocHit`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KnowledgeSource {
+    Doc,
+    Handoff,
+    Review,
+}
+
+impl KnowledgeSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KnowledgeSource::Doc => "doc",
+            KnowledgeSource::Handoff => "handoff",
+            KnowledgeSource::Review => "review",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "doc" => KnowledgeSource::Doc,
+            "handoff" => KnowledgeSource::Handoff,
+            "review" => KnowledgeSource::Review,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct DocHit {
+    /// Where the hit came from: `doc`, `handoff` or `review`.
+    pub source: KnowledgeSource,
     pub customer: String,
     pub project: Option<String>,
+    /// Doc path for `doc` hits; empty (omitted in JSON) for `handoff` and
+    /// `review` hits.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub path: String,
+    /// Doc title for `doc` hits; task title for `handoff` and `review` hits.
     pub title: String,
+    /// Task reference (e.g. "WEB-12") for `handoff` and `review` hits; omitted
+    /// for `doc` hits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// Current state of the task for `handoff` and `review` hits; omitted for
+    /// `doc` hits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_state: Option<String>,
+    /// Author display name (handoff author or reviewer) for `handoff` and
+    /// `review` hits; omitted for `doc` hits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Creation time (RFC 3339) of the handoff or review; omitted for `doc`
+    /// hits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
     /// Matching excerpt with hits wrapped in [ ].
     pub snippet: String,
     /// Heading of the best-matching section (capped at 200 characters), or
-    /// null if the match is before the first heading.
+    /// null if the match is before the first heading (or for a review finding
+    /// without a heading).
     pub section_heading: Option<String>,
     /// Text of the best-matching section (or section piece, if a section over
     /// 4,000 characters was split at paragraph boundaries), capped at 1,500
