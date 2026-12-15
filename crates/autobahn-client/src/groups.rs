@@ -115,6 +115,10 @@ pub struct GroupError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GroupFile {
     pub id: String,
+    /// The server URL the group was made on. A client configured for another
+    /// server skips or refuses it.
+    #[serde(default)]
+    pub server: String,
     /// The task's reference when the group was made.
     pub task: String,
     /// The local repository the jobs' worktrees are made from.
@@ -235,15 +239,32 @@ fn write(layout: &Layout, g: &GroupFile) -> Result<()> {
     r.with_context(|| format!("writing {}", p.display()))
 }
 
-/// Write a new group's file. Its lock file names the task, so [`sweep`] can
-/// tell whose it is once the group file is gone.
+/// Contents of `<state_dir>/groups/<id>.lock`, so [`sweep`] can tell
+/// which task and server the lock belongs to once the group file is gone.
+#[derive(Debug, Serialize, Deserialize)]
+struct LockInfo {
+    task: String,
+    server: String,
+}
+
+fn same_server(recorded: &str, current: &str) -> bool {
+    !recorded.is_empty() && recorded.trim_end_matches('/') == current.trim_end_matches('/')
+}
+
+/// Write a new group's file. Its lock file names the task and server, so
+/// [`sweep`] can tell whose it is once the group file is gone.
 async fn create(layout: &Layout, g: &GroupFile) -> Result<()> {
     std::fs::create_dir_all(layout.groups())
         .with_context(|| format!("creating {}", layout.groups().display()))?;
     let held = lock(layout, &g.id).await?;
     {
         use std::io::Write;
-        (&held).write_all(g.task.as_bytes())?;
+        let info = LockInfo {
+            task: g.task.clone(),
+            server: g.server.clone(),
+        };
+        (&held).write_all(&serde_json::to_vec(&info)?)?;
+        held.sync_all()?;
     }
     write(layout, g)
 }
@@ -343,6 +364,30 @@ fn job_settled(layout: &Layout, id: &str, st: &State) -> bool {
     st.phase == Phase::Done
         && !ctl.join(PENDING_RELEASE_FILE).exists()
         && !ctl.join(PENDING_ATTEMPT_FILE).exists()
+}
+
+/// Why a `done` job is not yet settled: a kept release, a pending attempt
+/// upload, or both. `None` when the job is not `done` or is settled.
+fn unsettled_reason(layout: &Layout, id: &str, st: &State) -> Option<String> {
+    if st.phase != Phase::Done {
+        return None;
+    }
+    let ctl = layout.ctl(id);
+    let release = ctl.join(PENDING_RELEASE_FILE).exists();
+    let attempt = ctl.join(PENDING_ATTEMPT_FILE).exists();
+    match (release, attempt) {
+        (true, true) => Some(format!(
+            "job {id} is done, but its release ({PENDING_RELEASE_FILE}) and attempt upload \
+             ({PENDING_ATTEMPT_FILE}) are still pending"
+        )),
+        (true, false) => Some(format!(
+            "job {id} is done, but its release ({PENDING_RELEASE_FILE}) is still pending"
+        )),
+        (false, true) => Some(format!(
+            "job {id} is done, but its attempt upload ({PENDING_ATTEMPT_FILE}) is still pending"
+        )),
+        (false, false) => None,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -557,9 +602,11 @@ impl Dispatcher {
         let task = task_json["ref"].as_str().unwrap_or(task).to_string();
         let handoff: Option<Handoff> =
             serde_json::from_value(latest["latest_handoff"].clone()).unwrap_or_default();
+        let cfg = self.current();
+        let server = self.server_of(&cfg);
         // An interrupted call's group.
         for f in files(&layout) {
-            if !f.task.eq_ignore_ascii_case(&task) {
+            if !same_server(&f.server, &server) || !f.task.eq_ignore_ascii_case(&task) {
                 continue;
             }
             let state = match fetch(lead, &f.id).await? {
@@ -594,8 +641,6 @@ impl Dispatcher {
         }
         // 1. What refuses a single dispatch, for every worker, before
         // anything is written.
-        let cfg = self.current();
-        let server = self.server_of(&cfg);
         for w in unique(&slots) {
             self.check_group_worker(&cfg, &server, &w).await?;
         }
@@ -691,6 +736,7 @@ impl Dispatcher {
         }
         let file = GroupFile {
             id: id.clone(),
+            server: server.clone(),
             task: task.clone(),
             repo_path: repo.root.clone(),
             repo: url,
@@ -726,8 +772,9 @@ impl Dispatcher {
                 layout.group_file(&id).display()
             )));
         }
+        crate::faults::pause("group_after_create").await;
         // 5.
-        self.dispatch_next(lead, &id, false, warnings).await
+        self.dispatch_next(lead, &id, true, warnings).await
     }
 
     async fn create_on_server(&self, lead: &Tracker, f: &GroupFile) -> Result<()> {
@@ -787,6 +834,13 @@ impl Dispatcher {
                 layout.groups().display()
             );
         };
+        let server = self.server();
+        if !same_server(&f.server, &server) {
+            bail!(
+                "group {group} was created for server {}, but this client uses {server}",
+                f.server
+            );
+        }
         if !f.task.eq_ignore_ascii_case(task) {
             let now = task_now(lead, task).await?;
             let of = task_now(lead, &f.task).await?;
@@ -805,14 +859,14 @@ impl Dispatcher {
     }
 
     /// Dispatch the lowest planned slot of `group` and return its view. An
-    /// error of the job's dispatch is recorded in the group file. With
-    /// `repeat` (a retried `dispatch`), a slot that is claimed already is
-    /// the first call's job, and nothing is dispatched.
+    /// error of the job's dispatch is recorded in the group file. When a slot
+    /// is already claimed — from a retried `dispatch`, or because a resume
+    /// pass started it first — returns the group view without dispatching.
     async fn dispatch_next(
         self: &Arc<Self>,
         lead: &Tracker,
         group: &str,
-        repeat: bool,
+        allow_claimed: bool,
         warnings: Vec<String>,
     ) -> Result<GroupView> {
         // A dispatch of a slot that was interrupted: its recovery returns
@@ -828,21 +882,29 @@ impl Dispatcher {
         if g.state != "open" {
             bail!("group {group} is {}", g.state);
         }
-        if repeat && g.slots.iter().any(|s| s.state == "claimed") {
+        let has_claimed = g.slots.iter().any(|s| s.state == "claimed");
+        let running_here = local_jobs(&self.layout(), group)
+            .iter()
+            .any(|(_, st)| st.phase != Phase::Done);
+        if has_claimed && (allow_claimed || running_here) {
             return self.group_view(lead, group, warnings).await;
         }
         let Some(next) = g.next() else {
             bail!("group {group} has no planned slot");
         };
-        self.start_slot(group, next.slot, &next.worker, false)
-            .await
-            .map_err(|e| {
-                e.context(format!(
-                    "group {group} is open, but the job of its slot {} ({}) did not start; once \
-                     the cause is fixed, dispatch it with group: {group:?}",
-                    next.slot, next.worker
-                ))
-            })?;
+        crate::faults::pause("group_before_start_slot").await;
+        if let Err(e) = self.start_slot(group, next.slot, &next.worker, false).await {
+            if let Some(j) = e.downcast_ref::<Refusal>().and_then(|r| r.job.as_ref())
+                && self.group_of(j).as_deref() == Some(group)
+            {
+                return self.group_view(lead, group, warnings).await;
+            }
+            return Err(e.context(format!(
+                "group {group} is open, but the job of its slot {} ({}) did not start; once \
+                 the cause is fixed, dispatch it with group: {group:?}",
+                next.slot, next.worker
+            )));
+        }
         self.group_view(lead, group, warnings).await
     }
 
@@ -859,6 +921,13 @@ impl Dispatcher {
     ) -> Result<Job> {
         let layout = self.layout();
         let file = read(&layout, group)?.with_context(|| format!("no group file for {group}"))?;
+        let server = self.server();
+        if !same_server(&file.server, &server) {
+            bail!(
+                "group {group} was created for server {}, but this client uses {server}",
+                file.server
+            );
+        }
         let before: Vec<String> = local_jobs(&layout, group)
             .into_iter()
             .map(|(id, _)| id)
@@ -920,7 +989,17 @@ impl Dispatcher {
         mut warnings: Vec<String>,
     ) -> Result<GroupView> {
         let layout = self.layout();
-        let file = read(&layout, group)?;
+        let server_now = self.server();
+        let file = match read(&layout, group)? {
+            Some(f) if !same_server(&f.server, &server_now) => {
+                warnings.push(format!(
+                    "local group file for {group} belongs to server {}, not {server_now}; ignored",
+                    f.server
+                ));
+                None
+            }
+            other => other,
+        };
         // Before the server is read; see `stalled`.
         let settled: Vec<String> = local_jobs(&layout, group)
             .into_iter()
@@ -1000,7 +1079,10 @@ impl Dispatcher {
                 }
             }
         }
-        for (_, st) in &local {
+        for (id, st) in &local {
+            if let Some(why) = unsettled_reason(&layout, id, st) {
+                warnings.push(why);
+            }
             self.note_delivered(&st.job_view()).await;
         }
         let needs_lead = match &server {
@@ -1152,6 +1234,15 @@ impl Dispatcher {
     /// released, then cancel that job.
     pub async fn cancel_group(&self, lead: &Tracker, group: &str) -> Result<GroupView> {
         let layout = self.layout();
+        let server = self.server();
+        if let Some(f) = read(&layout, group)?
+            && !same_server(&f.server, &server)
+        {
+            bail!(
+                "group {group} was created for server {}, but this client uses {server}",
+                f.server
+            );
+        }
         let who: Result<Value> = lead.call("whoami", json!({})).await;
         let by = who
             .ok()
@@ -1246,9 +1337,13 @@ pub async fn resume_groups(dispatcher: &Arc<Dispatcher>, token: &str) -> Vec<(St
     }
     let layout = dispatcher.layout();
     let mine = dispatcher.dispatcher_id();
-    let tracker = Tracker::new(&dispatcher.server(), token);
+    let server = dispatcher.server();
+    let tracker = Tracker::new(&server, token);
     let mut out = Vec::new();
     for f in files(&layout) {
+        if !same_server(&f.server, &server) {
+            continue;
+        }
         let same = match (&mine, &f.dispatcher) {
             (Some(a), Some(b)) => a.profile == b.profile && a.client_config == b.client_config,
             _ => false,
@@ -1277,9 +1372,31 @@ async fn resume_group(
         .filter(|(id, st)| job_settled(layout, id, st))
         .map(|(id, _)| id.clone())
         .collect();
-    let Some(g) = fetch(tracker, &f.id).await? else {
+    let Some(mut g) = fetch(tracker, &f.id).await? else {
         return waiting("the server does not know it; repeat its dispatch or cancel it");
     };
+    let pending: Vec<String> = local
+        .iter()
+        .filter(|(id, st)| {
+            st.phase == Phase::Done && layout.ctl(id).join(PENDING_ATTEMPT_FILE).is_file()
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    if !pending.is_empty() {
+        let recorded = d
+            .resume_pending_attempts_for(pending, d.running_resume_policy())
+            .await;
+        if !recorded.is_empty() {
+            tracing::info!(
+                "group {}: recorded {} pending attempt(s): {recorded:?}",
+                f.id,
+                recorded.len()
+            );
+            if let Some(fresh) = fetch(tracker, &f.id).await? {
+                g = fresh;
+            }
+        }
+    }
     let task = task_now(tracker, &g.task).await?;
     if g.over() || closed(&task) {
         remove(layout, &f.id).await?;
@@ -1306,7 +1423,14 @@ async fn resume_group(
     if g.slots.iter().any(|s| s.state == "claimed") {
         return waiting("a slot is claimed");
     }
-    if settled.len() != local.len() {
+    let unsettled: Vec<String> = local
+        .iter()
+        .filter_map(|(id, st)| unsettled_reason(layout, id, st))
+        .collect();
+    if !unsettled.is_empty() {
+        return Ok(Outcome::Waiting(unsettled.join("; ")));
+    }
+    if local.iter().any(|(_, st)| st.phase != Phase::Done) {
         return waiting("a job of the group is not over");
     }
     let Some(next) = g.next() else {
@@ -1362,17 +1486,21 @@ pub async fn sweep(dispatcher: &Dispatcher, token: &str) -> Vec<String> {
         return Vec::new();
     }
     let layout = dispatcher.layout();
-    let tracker = Tracker::new(&dispatcher.server(), token);
+    let server = dispatcher.server();
+    let tracker = Tracker::new(&server, token);
     let mut out = Vec::new();
     for id in ids_with(&layout, ".lock") {
         let path = layout.group_lock(&id);
-        let Ok(task) = std::fs::read_to_string(&path) else {
+        let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
-        if task.trim().is_empty() {
+        let Ok(info) = serde_json::from_slice::<LockInfo>(&bytes) else {
+            continue;
+        };
+        if info.task.trim().is_empty() || !same_server(&info.server, &server) {
             continue;
         }
-        match task_now(&tracker, task.trim()).await {
+        match task_now(&tracker, info.task.trim()).await {
             Ok(t) if closed(&t) => {}
             _ => continue,
         }

@@ -1096,3 +1096,370 @@ async fn gc_asks_the_remote_about_a_group_jobs_worktree() {
         assert_eq!(j.worktree.exists(), !on_remote, "{}", r.render());
     }
 }
+
+fn spawn_service_once(s: &Setup, cfg: &Path, n: u32, vars: &[(&str, &str)]) -> ServiceProc {
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_autobahn-client"));
+    cmd.arg("service")
+        .arg("--once")
+        .args(["--token", &s.token])
+        .env("WORKER_TOKEN", &s.token);
+    ServiceProc::spawn(s, cfg, n, cmd, vars)
+}
+
+/// A slot whose attempt upload failed leaves `attempt.pending.json`: the group
+/// view warns on it while it still fails, and a later resume pass retries the
+/// upload itself and starts the next slot once it succeeds.
+#[tokio::test]
+async fn a_pending_attempt_upload_is_retried_by_the_pass_and_warned_in_view() {
+    let mut s = setup().await;
+    let proxy = behind_proxy(&mut s).await;
+    let p = s.tmp.path().join("upload-pause");
+    let mut b = two(quick(&s));
+    b.hooks.pause = Some(("in_uploading".into(), p.clone()));
+    b.hooks.retry_first_delay_ms = Some(50);
+    b.hooks.retry_budget_ms = Some(300);
+    let d = b.build(&s);
+    let v = start(&d, &s).await;
+    let g = v.group;
+    let job0 = v.jobs[0].id.clone();
+    wait_file(&s.tmp.path().join("upload-pause.paused"), 30).await;
+    // The release already succeeded; stop the proxy so only the attempt upload fails.
+    proxy.stop().await;
+    std::fs::write(&p, "").unwrap();
+    wait_done(&d, &job0, 60).await;
+    wait_lock_free(&s, &job0, 10).await;
+    assert!(ctl(&s, &job0).join("attempt.pending.json").is_file());
+    proxy.restart().await;
+    assert!(attempts(&s, "WEB-1").await.is_empty());
+    assert_eq!(slots(&s, &g).await[0].0, "ended");
+    // A pass whose upload still fails (bad worker token) leaves the pending file,
+    // starts nothing, and `group_view` warns naming the job and reason.
+    let mut bad = two(quick(&s));
+    bad.hooks.retry_first_delay_ms = Some(50);
+    bad.hooks.retry_budget_ms = Some(300);
+    bad.extra_env.push(("WORKER_TOKEN".into(), "wrong".into()));
+    let bad = bad.build(&s);
+    let o = pass(&bad, &s).await;
+    assert!(
+        matches!(&o, Outcome::Waiting(w) if w.contains(&job0) && w.contains("attempt.pending.json")),
+        "{o:?}"
+    );
+    assert!(ctl(&s, &job0).join("attempt.pending.json").is_file());
+    assert_eq!(local_job_count(&s), 1);
+    let lead = other_tracker(&s);
+    let view = bad.group_view(&lead, &g, vec![]).await.unwrap();
+    assert_eq!(view.state, "open");
+    assert!(
+        view.warnings
+            .iter()
+            .any(|w| w.contains(&job0) && w.contains("attempt.pending.json")),
+        "{:?}",
+        view.warnings
+    );
+    // Once the upload succeeds on a later pass, the pending file clears and slot 1 starts.
+    let d_ok = two(quick(&s)).build(&s);
+    let (n, job1) = dispatched(pass(&d_ok, &s).await);
+    assert_eq!(n, 1);
+    assert!(!ctl(&s, &job0).join("attempt.pending.json").exists());
+    wait_done(&d_ok, &job1, 60).await;
+    assert_eq!(attempts(&s, "WEB-1").await.len(), 2);
+    let final_view = d_ok.group_view(&lead, &g, vec![]).await.unwrap();
+    assert!(final_view.warnings.is_empty(), "{:?}", final_view.warnings);
+}
+
+/// Group files and lock files record their server: a client of another server
+/// sharing the state directory skips them in `sweep` and the resume pass, and
+/// refuses them in `dispatch` and `cancel_group`.
+#[tokio::test]
+async fn another_servers_group_is_skipped_and_refused() {
+    let s1 = setup().await;
+    let s2 = setup().await;
+    let d1 = two(quick(&s1)).build(&s1);
+    let mut b2 = two(quick(&s2));
+    b2.state = Some(s1.tmp.path().join("state"));
+    let d2 = b2.build(&s2);
+    let v = start(&d1, &s1).await;
+    wait_done(&d1, &v.jobs[0].id, 60).await;
+    let f = groups::read(&layout(&s1), &v.group).unwrap().unwrap();
+    assert_eq!(f.server, s1.base);
+    // Cancel WEB-1 on the second server.
+    s2.svc
+        .update_task(
+            &s2.admin,
+            "WEB-1",
+            autobahn_server::service::TaskPatch {
+                state: Some(TaskState::Canceled),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // `sweep` on server 2 must not touch server 1's group or lock file.
+    assert!(groups::sweep(&d2, &s2.other_token).await.is_empty());
+    assert!(layout(&s1).group_file(&v.group).is_file());
+    assert!(layout(&s1).group_lock(&v.group).is_file());
+    // The resume pass on server 2 skips server 1's group.
+    assert!(groups::resume_groups(&d2, &s2.other_token).await.is_empty());
+    // `dispatch` and `cancel_group` on server 2 refuse and leave the file alone.
+    let lead2 = other_tracker(&s2);
+    let e = d2
+        .dispatch_slot(&lead2, "WEB-1", &v.group)
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains(&s1.base), "{e:#}");
+    let e = d2.cancel_group(&lead2, &v.group).await.unwrap_err();
+    assert!(format!("{e:#}").contains(&s1.base), "{e:#}");
+    assert!(layout(&s1).group_file(&v.group).is_file());
+    // Server 1's own client still finishes the group.
+    let (n, job1) = dispatched(pass(&d1, &s1).await);
+    assert_eq!(n, 1);
+    wait_done(&d1, &job1, 60).await;
+}
+
+/// When a resume pass starts the slot first — during `dispatch(task, group)` or
+/// right after `create_group` in the first `dispatch(task, workers)` — the
+/// dispatch returns the group view instead of reporting failure.
+#[tokio::test]
+async fn dispatch_returns_the_group_view_when_the_pass_started_the_slot() {
+    // 1. `dispatch(task, group)` racing with a pass between its read and `start_slot`,
+    //    and again once the last slot is already running.
+    {
+        let s = setup().await;
+        let cfg = client_toml(&s);
+        let mut c1 = McpProc::start(&s, &cfg).await;
+        let v = c1
+            .call(
+                "dispatch",
+                json!({ "task": "WEB-1", "workers": ["pi-local"], "samples": 2,
+                    "repo_url": s.remote, "repo_path": s.repo }),
+            )
+            .await;
+        let g = v["group"].as_str().unwrap().to_string();
+        let job0 = v["jobs"][0]["id"].as_str().unwrap().to_string();
+        wait_file(&job_dir(&s, &job0).join("started"), 30).await;
+        let p = s.tmp.path().join("before-start");
+        let mut c2 = McpProc::start_env_vars(
+            &s,
+            &cfg,
+            &[(
+                "AUTOBAHN_TEST_PAUSE",
+                &format!("group_before_start_slot={}", p.display()),
+            )],
+        )
+        .await;
+        go(&s, &job0);
+        c1.call("wait_job", json!({ "job": job0, "timeout_seconds": 60 }))
+            .await;
+        let id = c2.next;
+        c2.next += 1;
+        c2.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"dispatch","arguments":{"task":"WEB-1","group":g}}}))
+            .await;
+        wait_file(&s.tmp.path().join("before-start.paused"), 30).await;
+        let mut svc = spawn_service_once(&s, &cfg, 1, &[]);
+        assert_eq!(svc.exit_within(30).await, Some(0), "{}", svc.log());
+        let job1 = layout(&s)
+            .job_ids()
+            .into_iter()
+            .find(|j| j != &job0)
+            .expect("pass should have started slot 1");
+        wait_file(&job_dir(&s, &job1).join("started"), 30).await;
+        std::fs::write(&p, "").unwrap();
+        let r = c2.recv(id).await;
+        assert_ne!(r["isError"], true, "{r}");
+        let jobs = r["structuredContent"]["jobs"].as_array().unwrap();
+        assert!(jobs.iter().any(|j| j["id"] == job1 && j["slot"] == 1), "{r}");
+        assert_eq!(local_job_count(&s), 2);
+        let f = groups::read(&layout(&s), &g).unwrap().unwrap();
+        assert_eq!(f.stopped, None, "{:?}", f.stopped);
+        assert!(f.errors.is_empty(), "{:?}", f.errors);
+        // Calling `dispatch(task, group)` again while the last slot is already
+        // running also returns the group view instead of "no planned slot".
+        let again = c1
+            .call("dispatch", json!({ "task": "WEB-1", "group": g }))
+            .await;
+        assert!(
+            again["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|j| j["id"] == job1),
+            "{again}"
+        );
+        go(&s, &job1);
+        c1.call("wait_job", json!({ "job": job1, "timeout_seconds": 60 }))
+            .await;
+        c1.stdin = None;
+        c2.stdin = None;
+        let _ = c1.child.wait().await;
+        let _ = c2.child.wait().await;
+    }
+    // 2. First `dispatch(task, workers)` racing with a pass right after `create_group`.
+    {
+        let s = setup().await;
+        let cfg = client_toml(&s);
+        let p = s.tmp.path().join("after-create");
+        let mut c = McpProc::start_env_vars(
+            &s,
+            &cfg,
+            &[(
+                "AUTOBAHN_TEST_PAUSE",
+                &format!("group_after_create={}", p.display()),
+            )],
+        )
+        .await;
+        let id = c.next;
+        c.next += 1;
+        c.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":"dispatch","arguments":{
+                "task":"WEB-1","workers":["pi-local"],"samples":2,
+                "repo_url":s.remote,"repo_path":s.repo}}}))
+            .await;
+        wait_file(&s.tmp.path().join("after-create.paused"), 30).await;
+        let mut svc = spawn_service_once(&s, &cfg, 2, &[]);
+        assert_eq!(svc.exit_within(30).await, Some(0), "{}", svc.log());
+        let job0 = only_job(&s);
+        wait_file(&job_dir(&s, &job0).join("started"), 30).await;
+        std::fs::write(&p, "").unwrap();
+        let r = c.recv(id).await;
+        assert_ne!(r["isError"], true, "{r}");
+        let jobs = r["structuredContent"]["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 1, "{r}");
+        assert_eq!(jobs[0]["id"], job0, "{r}");
+        assert_eq!(local_job_count(&s), 1);
+        go(&s, &job0);
+        c.call("wait_job", json!({ "job": job0, "timeout_seconds": 60 }))
+            .await;
+        c.stdin = None;
+        let _ = c.child.wait().await;
+    }
+}
+
+/// When a resume pass's `start_slot` hits an "already has a job" refusal for
+/// the group's own job, `start_slot` neither records an error nor stops the
+/// group, so the next pass still dispatches the remaining slot.
+#[tokio::test]
+async fn the_start_slot_refusal_exemption_leaves_the_group_unstopped() {
+    let s = setup().await;
+    let cfg = client_toml(&s);
+    let mut c = McpProc::start(&s, &cfg).await;
+    let v = c
+        .call(
+            "dispatch",
+            json!({ "task": "WEB-1", "workers": ["pi-local"], "samples": 3,
+                "repo_url": s.remote, "repo_path": s.repo }),
+        )
+        .await;
+    let g = v["group"].as_str().unwrap().to_string();
+    let job0 = v["jobs"][0]["id"].as_str().unwrap().to_string();
+    wait_file(&job_dir(&s, &job0).join("started"), 30).await;
+    go(&s, &job0);
+    c.call("wait_job", json!({ "job": job0, "timeout_seconds": 60 }))
+        .await;
+    let p = s.tmp.path().join("pass-race");
+    let mut svc1 = spawn_service_once(
+        &s,
+        &cfg,
+        1,
+        &[(
+            "AUTOBAHN_TEST_PAUSE",
+            &format!("group_pass_before_dispatch={}", p.display()),
+        )],
+    );
+    wait_file(&s.tmp.path().join("pass-race.paused"), 30).await;
+    // The lead starts slot 1 while the pass is paused before `start_slot`.
+    let v1 = c
+        .call("dispatch", json!({ "task": "WEB-1", "group": g }))
+        .await;
+    let job1 = v1["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["slot"] == 1)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_file(&job_dir(&s, &job1).join("started"), 30).await;
+    std::fs::write(&p, "").unwrap();
+    assert_eq!(svc1.exit_within(30).await, Some(0), "{}", svc1.log());
+    let f = groups::read(&layout(&s), &g).unwrap().unwrap();
+    assert_eq!(f.stopped, None, "{:?}", f.stopped);
+    assert!(f.errors.is_empty(), "{:?}", f.errors);
+    go(&s, &job1);
+    c.call("wait_job", json!({ "job": job1, "timeout_seconds": 60 }))
+        .await;
+    // The group was not stopped: the next pass dispatches slot 2.
+    let mut svc2 = spawn_service_once(&s, &cfg, 2, &[]);
+    assert_eq!(svc2.exit_within(30).await, Some(0), "{}", svc2.log());
+    assert_eq!(local_job_count(&s), 3);
+    let job2 = layout(&s)
+        .job_ids()
+        .into_iter()
+        .find(|j| j != &job0 && j != &job1)
+        .expect("slot 2 should have started");
+    wait_file(&job_dir(&s, &job2).join("started"), 30).await;
+    go(&s, &job2);
+    c.call("wait_job", json!({ "job": job2, "timeout_seconds": 60 }))
+        .await;
+    c.stdin = None;
+    let _ = c.child.wait().await;
+}
+
+/// A cancel (either local `cancel_job` or server-side `abandon_group`) that
+/// lands between a resume pass's read and its claim starts no job and leaves
+/// no recreated group file.
+#[tokio::test]
+async fn a_cancel_between_a_pass_read_and_claim_starts_no_job() {
+    for local_cancel in [false, true] {
+        let s = setup().await;
+        let cfg = client_toml(&s);
+        let mut c = McpProc::start(&s, &cfg).await;
+        let v = c
+            .call(
+                "dispatch",
+                json!({ "task": "WEB-1", "workers": ["pi-local"], "samples": 2,
+                    "repo_url": s.remote, "repo_path": s.repo }),
+            )
+            .await;
+        let g = v["group"].as_str().unwrap().to_string();
+        let job0 = v["jobs"][0]["id"].as_str().unwrap().to_string();
+        wait_file(&job_dir(&s, &job0).join("started"), 30).await;
+        go(&s, &job0);
+        c.call("wait_job", json!({ "job": job0, "timeout_seconds": 60 }))
+            .await;
+        let p = s.tmp.path().join("pass-cancel");
+        let mut svc = spawn_service_once(
+            &s,
+            &cfg,
+            1,
+            &[(
+                "AUTOBAHN_TEST_PAUSE",
+                &format!("group_pass_before_dispatch={}", p.display()),
+            )],
+        );
+        wait_file(&s.tmp.path().join("pass-cancel.paused"), 30).await;
+        if local_cancel {
+            let v = c.call("cancel_job", json!({ "job": g })).await;
+            assert_eq!(v["state"], "abandoned", "{v}");
+        } else {
+            let _: Value = other_tracker(&s)
+                .call(
+                    "abandon_group",
+                    json!({ "group": g, "reason": "other client canceled" }),
+                )
+                .await
+                .unwrap();
+        }
+        std::fs::write(&p, "").unwrap();
+        assert_eq!(svc.exit_within(30).await, Some(0), "{}", svc.log());
+        assert_eq!(local_job_count(&s), 1);
+        assert_eq!(group(&s, &g).await["state"], "abandoned");
+        assert!(task(&s, "WEB-1").await["task"]["lease_holder"].is_null());
+        if local_cancel {
+            assert!(groups::files(&layout(&s)).is_empty());
+        }
+        c.stdin = None;
+        let _ = c.child.wait().await;
+    }
+}

@@ -558,7 +558,8 @@ of `worker`:
 - `repo_url`: the repository, when the task has no handoff and its project
   records none.
 
-The call returns a group id (`g...`) once the first job has started. A
+The call returns a group id (`g...`) once the first job has started (or is
+queued, when `max_jobs` is full). A
 running `autobahn-client` starts each later job when the one before it has
 ended, checking every `[resume] interval_minutes`. Each job pushes to a
 branch of its own, `task/<ref>-<group id>-<job id>`.

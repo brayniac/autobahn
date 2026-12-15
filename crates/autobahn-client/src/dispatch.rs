@@ -2370,16 +2370,32 @@ impl Dispatcher {
     /// The service passes [`RUNNING_RESUME_BUDGET`] (docs/design.md, "The
     /// client service").
     pub async fn resume_pending_attempts_with(&self, policy: RetryPolicy) -> Vec<String> {
-        let server_now = self.server();
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(self.state_dir.join("jobs"))
             .map(|rd| rd.flatten().map(|e| e.path()).collect())
             .unwrap_or_default();
+        dirs.extend(self.done_pending_attempt_dirs(self.layout().job_ids()).await);
+        self.upload_pending_attempt_dirs(dirs, policy).await
+    }
+
+    /// Upload the pending attempts of `ids` whose jobs are `done` and whose
+    /// supervisor lock is free, retrying each upload under `policy`. Returns
+    /// the attempt ids recorded.
+    pub(crate) async fn resume_pending_attempts_for(
+        &self,
+        ids: Vec<String>,
+        policy: RetryPolicy,
+    ) -> Vec<String> {
+        let dirs = self.done_pending_attempt_dirs(ids).await;
+        self.upload_pending_attempt_dirs(dirs, policy).await
+    }
+
+    async fn done_pending_attempt_dirs(&self, mut todo: Vec<String>) -> Vec<PathBuf> {
         // Control directories whose job is done and whose lock is free; a
         // live owner or a recovery uploads its own. One whose lock is held
         // and that has a pending attempt is tried again for up to
         // RESUME_LOCK_WAIT.
         let layout = self.layout();
-        let mut todo = layout.job_ids();
+        let mut dirs = Vec::new();
         let mut retry = LockRetry::default();
         loop {
             let mut busy = Vec::new();
@@ -2400,6 +2416,15 @@ impl Dispatcher {
             }
             todo = busy;
         }
+        dirs
+    }
+
+    async fn upload_pending_attempt_dirs(
+        &self,
+        dirs: Vec<PathBuf>,
+        policy: RetryPolicy,
+    ) -> Vec<String> {
+        let server_now = self.server();
         let mut recorded = Vec::new();
         for dir in dirs {
             clean_stale_tmp(&dir);

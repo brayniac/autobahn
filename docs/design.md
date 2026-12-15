@@ -2052,8 +2052,8 @@ Policy, checked before anything is claimed:
   state directory ("Job supervisors", subsection 5).
 
 Dispatching one task to several workers from one base commit with one prompt is
-designed in "Attempt groups". The server records groups (AB-535); the
-client does not dispatch them yet.
+designed in "Attempt groups". The server records groups (AB-535, AB-536) and
+the client dispatches them (AB-537).
 
 The config may also set a top-level `dispatch_policy` string: free text on how
 to choose a worker, for example `dispatch_policy = "small tasks whose acceptance
@@ -8820,8 +8820,8 @@ cannot produce them: every job ends with a handoff, which goes into the
 next job's prompt, so no two jobs share a prompt and `dpo_attempts.jsonl`
 is empty for attempts the client records.
 
-Attempt groups ("Attempt groups"; the server part is implemented, the
-client and the export are not) let one dispatch start several jobs from one
+Attempt groups ("Attempt groups"; the server and client parts are
+implemented, the export is not) let one dispatch start several jobs from one
 base with one prompt.
 
 ## Attempt groups
@@ -8892,17 +8892,22 @@ Where the implementation adds to or settles the design text below:
   `group`. A group becoming `finished` records no event: it can happen on
   an attempt upload while the job still holds the lease, and the client's
   lease check would read the event as a lost lease.
-- The job a release belongs to is `job`, else the handoff's
-  `agent.session_id`, else the `agent.session_id` of the holder's newest
-  `task_claimed`. With `job_outcome` set, it decides the slot's move even
-  when the release carries a handoff; without it, a handoff ends the slot
-  and a release with none returns it to `planned`.
-- A handoff's group comes from its `agent.session_id`, else, on a release,
-  the release's job as resolved above, matched against every slot of the
-  task's groups in any state, so a late handoff of a replaced job still
-  counts as a group handoff. A
-  `write_handoff` from the job (a checkpoint, or the side-path handoff
-  after a lost lease) ends a `claimed` slot.
+- The job a release belongs to is the first of `job`, the handoff's
+  `agent.session_id`, and (for the lease holder) the `agent.session_id` of
+  its newest `task_claimed` that fills a slot of one of the task's groups
+  (a job id that fills no slot is skipped). With `job_outcome` set, it
+  decides the slot's move even when the release carries a handoff; without
+  it, a handoff ends the slot and a release with none returns it to
+  `planned`.
+- A handoff's group comes from the first of its `agent.session_id` and its
+  fallback job that fills a slot of any of the task's groups in any state,
+  skipping any job id that fills no slot, so a late handoff of a replaced
+  job still counts as a group handoff. The fallback job is the releasing
+  job on `release_task`, and the `agent.session_id` of the caller's newest
+  `task_claimed` on `write_handoff`. A `write_handoff` whose own
+  `agent.session_id` names a job ends that job's `claimed` slot (a
+  checkpoint, or the side-path handoff after a lost lease); one tagged only
+  through the newest claim leaves the slot as it is.
 - `get_task` returns `group`: the task's `open` or `abandoning` group,
   else its newest, with its slots. `list_handoffs` and `list_attempts`
   return `group` on group handoffs and group attempts.
@@ -8977,13 +8982,21 @@ design text below:
   file and the next pass tries again. `dispatch(task, group)` clears the stop.
 - The pass skips a group whose next slot has a start failure. An error in
   `prepare` after the claim leaves one too, so the lead dispatches that slot.
-- A repeated `dispatch` with the same arguments returns the group's view
-  without dispatching when a slot is claimed.
+- `dispatch` (a first call, a repeated call with the same arguments, or
+  `dispatch(task, group)`) returns the group's view without error when a
+  slot is already claimed by a job of the group, including when a concurrent
+  resume pass started it first.
+- Each group file and lock file records `server`. `sweep` and the resume
+  pass skip files of another server; `dispatch` and `cancel_group` refuse
+  them.
 - The pass dispatches only for groups made by a client with the same profile
-  and client.toml path. It runs after the `[resume.projects]` checks, in MCP
-  clients and in `autobahn-client service`. The job directory sweep's
-  interval also removes the group and lock files of done and canceled tasks;
-  `autobahn-client gc` does not.
+  and client.toml path. It retries pending attempt uploads
+  (`attempt.pending.json`) of its group's `done` jobs under
+  `running_resume_policy()`, and `group_view` warns on any `done` job that
+  still has a pending release or pending attempt upload. It runs after the
+  `[resume.projects]` checks, in MCP clients and in `autobahn-client
+  service`. The job directory sweep's interval also removes the group and
+  lock files of done and canceled tasks; `autobahn-client gc` does not.
 - A group job's end detaches the HEAD of a kept worktree, then deletes the
   local branch and its remote-tracking ref, if the tip was pushed. The next
   job's `git fetch` brings the tracking ref back, so dispatch deletes the
