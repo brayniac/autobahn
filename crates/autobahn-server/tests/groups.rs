@@ -1421,12 +1421,25 @@ fn commit(n: u32) -> String {
     format!("abcdef{n}")
 }
 
-/// Run slot `n` as job `n`: claim, release with a handoff, upload a succeeded
-/// attempt, and review it with `verdict`. Returns the attempt id.
+/// Run slot `n` of group `gid(1)` as job `n`: claim, release with a handoff,
+/// upload a succeeded attempt, and review it with `verdict`. Returns the
+/// attempt id.
 async fn run_slot(w: &World, t: &str, n: u32, verdict: Option<Verdict>) -> String {
-    claim(w, &w.pi, t, &gid(1), i64::from(n), &job(n))
-        .await
-        .unwrap();
+    run_slot_of(w, t, &gid(1), i64::from(n), n, verdict).await
+}
+
+/// Run slot `slot` of `group` as job `n`: claim, release with a handoff,
+/// upload a succeeded attempt, and review it with `verdict`. Returns the
+/// attempt id.
+async fn run_slot_of(
+    w: &World,
+    t: &str,
+    group: &str,
+    slot: i64,
+    n: u32,
+    verdict: Option<Verdict>,
+) -> String {
+    claim(w, &w.pi, t, group, slot, &job(n)).await.unwrap();
     let mut h = handoff(&job(n), &format!("## Done\nwork of job {n}"));
     h.code.as_mut().unwrap().commit = commit(n);
     let code = h.code.clone();
@@ -2064,6 +2077,52 @@ async fn a_selection_of_none_keeps_newer_work_current() {
     assert_eq!(current(&w, &t).await.1.commit, commit(9));
 }
 
+/// The task's current handoff is never a group handoff, so a group's own
+/// handoff that arrives after a selection leaves that selection's handoff
+/// current, and a selection of none still takes it back.
+#[tokio::test]
+async fn a_group_handoff_after_a_selection_leaves_that_selection_current() {
+    let w = world().await;
+    let (t, ids) = finished_group(&w, &[Verdict::Accept]).await;
+    w.svc
+        .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
+        .await
+        .unwrap();
+    // The group's job is the task's last claimant, so its handoff still lands,
+    // later than the selection's.
+    w.clock.advance(MINUTE);
+    let late = w
+        .svc
+        .write_handoff(&w.pi, &t, &handoff(&job(0), "## Done\nlate group work"))
+        .await
+        .unwrap();
+    assert_eq!(late.group.as_deref(), Some(gid(1).as_str()));
+
+    w.clock.advance(MINUTE);
+    let ack = w
+        .svc
+        .select_attempt(&w.lead, &selection(None, None))
+        .await
+        .unwrap();
+    let latest = w
+        .svc
+        .get_task(&w.alice, &t)
+        .await
+        .unwrap()
+        .latest_handoff
+        .unwrap();
+    assert_eq!(ack.handoff_id, Some(latest.id));
+    let (body, code) = current(&w, &t).await;
+    assert_eq!(code.commit, BASE);
+    assert!(
+        body.starts_with(&format!(
+            "Attempt group {}: no attempt was selected.",
+            gid(1)
+        )),
+        "{body}"
+    );
+}
+
 #[tokio::test]
 async fn a_selection_beside_another_open_group_is_refused() {
     let w = world().await;
@@ -2077,11 +2136,73 @@ async fn a_selection_beside_another_open_group_is_refused() {
             &gid(2),
         );
     }
+    // Abandoning the newer group does not open the older one to a selection:
+    // see `a_selection_on_a_group_older_than_the_newest_is_refused`.
     w.svc.abandon_group(&w.lead, &gid(2), "x").await.unwrap();
+    conflict(
+        w.svc
+            .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
+            .await,
+        &gid(2),
+    );
+}
+
+/// A selection settles what the task builds on, so it is made on the task's
+/// newest group: a group created after the one named is built on top of what
+/// that selection would write, whatever its state.
+#[tokio::test]
+async fn a_selection_on_a_group_older_than_the_newest_is_refused() {
+    let w = world().await;
+    let (t, ids) = finished_group(&w, &[Verdict::Accept]).await;
+    // The older group's attempt goes forward: the task's handoff is its commit.
     w.svc
         .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
         .await
         .unwrap();
+    assert_eq!(current(&w, &t).await.1.commit, commit(0));
+
+    // A newer group on that commit, which finishes and is not selected.
+    w.clock.advance(MINUTE);
+    let mut newer = new_group(&t, &gid(2), &["pi"]);
+    newer.base_commit = commit(0);
+    w.svc.create_group(&w.lead, &newer).await.unwrap();
+    let b = run_slot_of(&w, &t, &gid(2), 0, 2, Some(Verdict::Accept)).await;
+    assert_eq!(group_of(&w, &t).await.id, gid(2));
+    assert_eq!(group_of(&w, &t).await.state, GroupState::Finished);
+
+    // A selection on the older group would write a handoff under what the
+    // newer group's job built on, so both kinds are refused by name.
+    for chosen in [Some(ids[0].as_str()), None] {
+        conflict(
+            w.svc
+                .select_attempt(&w.lead, &selection(chosen, None))
+                .await,
+            &gid(2),
+        );
+    }
+    // Nothing was recorded: the task's handoff is the first selection's, and
+    // gid(1) still holds only that selection.
+    assert_eq!(current(&w, &t).await.1.commit, commit(0));
+    let d = w.svc.get_group(&w.alice, &gid(1)).await.unwrap();
+    assert_eq!(
+        d.selection.unwrap().chosen.as_deref(),
+        Some(ids[0].as_str())
+    );
+
+    // The newer group's state does not matter: an abandoned one is still a
+    // group created after gid(1).
+    w.svc.abandon_group(&w.lead, &gid(2), "stop").await.unwrap();
+    conflict(
+        w.svc.select_attempt(&w.lead, &selection(None, None)).await,
+        &gid(2),
+    );
+
+    // The newest group takes the selection: its own attempt goes forward.
+    let mut pick = selection(Some(&b), None);
+    pick.group = gid(2);
+    let ack = w.svc.select_attempt(&w.lead, &pick).await.unwrap();
+    assert_eq!(ack.chosen.as_deref(), Some(b.as_str()));
+    assert_eq!(current(&w, &t).await.1.commit, commit(2));
 }
 
 /// One slot run as job 0 that leaves two group handoffs, then an attempt that

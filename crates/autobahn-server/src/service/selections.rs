@@ -297,7 +297,9 @@ async fn newest_selection(
 /// The handoff a selection of none writes. There is one only when the task's
 /// current handoff is the one the group's previous selection wrote, which
 /// would otherwise keep an attempt nobody chose as the task's next base. A
-/// newer handoff stays current.
+/// newer handoff stays current. The task's current handoff is its newest
+/// handoff that is not a group handoff: a late handoff of one of the group's
+/// jobs says what that job did, not what the task builds on.
 async fn base_handoff(
     conn: &mut SqliteConnection,
     task_id: &str,
@@ -332,6 +334,30 @@ async fn base_handoff(
         commit: g.base_commit.clone(),
     };
     Ok(Some((code, none_body(&g.id, reason, body.as_deref()))))
+}
+
+/// The task's newest group, if one was created after `g`. A newer group's
+/// jobs start from what a selection of `g` would write, so the choice is made
+/// on the task's newest group, whatever the newer group's state: the lead
+/// selects on that group or closes it, not on the one it replaced. Same order
+/// as `task_group`, so this is the group `get_task` and `list_groups` show.
+async fn newer_group(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    group_id: &str,
+) -> Result<Option<(String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT n.id, n.state FROM attempt_groups n \
+         JOIN attempt_groups s ON s.id = ?2 AND s.task_id = n.task_id \
+         WHERE n.task_id = ?1 \
+         AND (n.created_at > s.created_at \
+              OR (n.created_at = s.created_at AND n.id > s.id)) \
+         ORDER BY n.created_at DESC, n.id DESC LIMIT 1",
+    )
+    .bind(task_id)
+    .bind(group_id)
+    .fetch_optional(&mut *conn)
+    .await?)
 }
 
 /// Refuse a selection the group's or the task's state does not allow.
@@ -377,6 +403,12 @@ async fn check_selectable(
             )));
         }
     }
+    if let Some((id, state)) = newer_group(conn, &task.id, &g.id).await? {
+        return Err(Error::Conflict(format!(
+            "{} has a newer attempt group {} ({}); select on it, not on the older {}",
+            task.reference, id, state, g.id
+        )));
+    }
     if let Some(live) = live_group(conn, &task.id).await?
         && live.id != g.id
     {
@@ -406,11 +438,13 @@ async fn check_selectable(
 }
 
 impl Service {
-    /// Record which of a group's attempts goes forward. With one chosen, it
-    /// writes the task's current handoff from it; with none, the task goes to
-    /// ready, and if an earlier selection's handoff is still current it writes
-    /// one at the group's base. A later call records another selection, which
-    /// then counts. Nothing is deleted.
+    /// Record which of a group's attempts goes forward. Only the task's
+    /// newest group takes a selection: a group created after the one named is
+    /// refused, whatever its state. With one chosen, it writes the task's
+    /// current handoff from it; with none, the task goes to ready, and if an
+    /// earlier selection's handoff is still current it writes one at the
+    /// group's base. A later call records another selection, which then
+    /// counts. Nothing is deleted.
     pub async fn select_attempt(&self, actor: &Actor, new: &NewSelection) -> Result<SelectionAck> {
         let group = new.group.trim();
         check_len("group", group)?;

@@ -8940,8 +8940,14 @@ Where `selections.rs` adds to or settles "Choosing":
   handoff is the one this group's previous selection wrote. Its code is the
   group's repository, the base handoff's branch and the base commit; its
   body is a first line with the reason, then the base handoff's body. A
-  newer handoff stays current.
+  newer handoff stays current, and no group handoff ever is the task's
+  current one, so a late handoff of one of the group's jobs leaves an earlier
+  selection's handoff current (AB-563).
 - Refused while the task has another `open` or `abandoning` group.
+- Refused when the task has a group created after the one named, whatever
+  that group's state (AB-563): that group's jobs start from what a selection
+  of the older one would write, so the choice is made on the task's newest
+  group. The refusal names the newer group.
 - `select_attempt` returns an acknowledgement without the reason.
   `list_groups` returns the newest 100 groups with their slots; `get_group`
   returns `{group, attempts, selection}`.
@@ -9629,8 +9635,9 @@ null the group becomes `abandoned` and every client removes its group
 file. With it set the refusal is returned and the file is kept; the lead
 repeats the cancel after the lease ends. A lead uses this to close a
 group it will not select from: the group then takes no `add_group_jobs`,
-and `select_attempt` is still allowed on it (section 5). On a group with a
-selection, `cancel_job` is refused; there is nothing left to cancel.
+and `select_attempt` is still allowed on it (section 5), while an older
+group of the task is then refused. On a group with a selection,
+`cancel_job` is refused; there is nothing left to cancel.
 
 A running job on another machine's state directory is not canceled; the
 returned view names it, and the group stays `abandoning` until that job
@@ -9982,6 +9989,11 @@ Rules, checked by the server:
 - The group is `finished`, or `abandoned` with at least one attempt.
 - The task's `lease_actor_id` is null (section 1).
 - The task has no other `open` or `abandoning` group.
+- The group is the task's newest one: no other group of the task was created
+  after it, whatever that group's state. A selection settles what the task
+  builds on, and a newer group's jobs already start from what a selection of
+  the older group would write, so the choice is made on the newest group.
+  The refusal names the newer group.
 - Every attempt of the group that succeeded and is not replaced has a
   review. Failed attempts need none.
 - `chosen`, when set, is an attempt of the group whose newest review is
@@ -10020,7 +10032,8 @@ Effects, in one database transaction:
   chosen commit with no change to either.
 - With `chosen` null, the task goes to `ready`. If the task's current
   handoff is the one this group's previous selection wrote, a handoff at the
-  group's base replaces it, so the next job starts from the base.
+  group's base replaces it, so the next job starts from the base. A group
+  handoff is never the task's current handoff.
 - An `attempt_selected` event with the group, chosen, ranking and reason.
 
 #### Reviewing the attempts
