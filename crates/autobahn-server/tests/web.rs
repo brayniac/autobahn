@@ -190,6 +190,8 @@ async fn world(ui_exclude: &[&str]) -> World {
                 prompt_template: None,
                 prompt_template_version: None,
                 usage: None,
+                sibling_refs: None,
+                default_branch_commit: None,
                 idempotency_key: None,
             },
         )
@@ -1306,6 +1308,8 @@ fn failed_attempt(task: &str) -> NewAttempt {
         prompt_template: None,
         prompt_template_version: None,
         usage: None,
+        sibling_refs: None,
+        default_branch_commit: None,
         idempotency_key: None,
     }
 }
@@ -2599,6 +2603,8 @@ async fn usage_attempt(
                 prompt_template: None,
                 prompt_template_version: None,
                 usage: Some(usage),
+                sibling_refs: None,
+                default_branch_commit: None,
                 idempotency_key: None,
             },
         )

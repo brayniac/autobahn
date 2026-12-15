@@ -53,6 +53,8 @@ async fn serve(exclude: Vec<String>, allowed_hosts: Vec<String>) -> String {
                 prompt_template: None,
                 prompt_template_version: None,
                 usage: None,
+                sibling_refs: None,
+                default_branch_commit: None,
                 idempotency_key: None,
             },
         )

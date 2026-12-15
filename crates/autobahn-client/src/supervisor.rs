@@ -1443,6 +1443,8 @@ impl Sup {
             usage: None,
             job_id: Some(job.id.clone()),
             served_models: None,
+            sibling_refs: None,
+            default_branch_commit: None,
             idempotency_key: Some(key),
         };
         let notes = dispatch::attach_trajectory(

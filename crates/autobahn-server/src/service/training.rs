@@ -19,7 +19,7 @@ use super::{Service, content, new_id};
 use crate::error::{Error, Result, after_commit};
 use crate::model::{
     Actor, AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Customer, NewAttempt,
-    NewReview, Project, Review, TextSource, Verdict, ts,
+    NewReview, Project, Review, SiblingRef, TextSource, Verdict, ts,
 };
 use crate::usage::Usage;
 
@@ -233,6 +233,25 @@ pub struct TrainingAttempt {
     pub reviews: Vec<Review>,
 }
 
+/// The entries of `refs` whose job has a job id's form, at most
+/// [`super::groups::MAX_GROUP_SLOTS`], each with the source names the client
+/// defines.
+fn clamp_sibling_refs(refs: Vec<SiblingRef>) -> Vec<SiblingRef> {
+    const SOURCES: [&str; 4] = ["input", "server", "other", "unclassified"];
+    refs.into_iter()
+        .filter(|r| autobahn_types::is_job_id(&r.job))
+        .map(|r| SiblingRef {
+            sources: SOURCES
+                .iter()
+                .filter(|s| r.sources.iter().any(|x| x == *s))
+                .map(|s| s.to_string())
+                .collect(),
+            job: r.job,
+        })
+        .take(super::groups::MAX_GROUP_SLOTS)
+        .collect()
+}
+
 impl Service {
     /// Record a headless worker's run. The caller must be able to see the
     /// task; autobahn-client records it as the worker's actor.
@@ -430,6 +449,24 @@ impl Service {
             None => None,
         };
         let group_id = slot.as_ref().map(|(g, _, _)| g.clone());
+        // Both are kept only for an attempt in a group, for every project.
+        // Like served_models, a malformed value is left out, not refused: a
+        // 4xx would lose the whole attempt.
+        let in_group = group_id.is_some();
+        let sibling_refs = a
+            .sibling_refs
+            .clone()
+            .filter(|_| in_group)
+            .map(clamp_sibling_refs)
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(anyhow::Error::from)?;
+        let default_branch_commit = a
+            .default_branch_commit
+            .as_deref()
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| in_group && autobahn_types::valid_commit_sha(c));
         let id = new_id();
         // Model ids are metadata, not content: stored for every project.
         // Capped and truncated rather than rejected: the client treats a 4xx
@@ -448,9 +485,9 @@ impl Service {
              prompt_sha256, prompt_sources, content_notes, trajectory, trajectory_format, diff, \
              created_at, idempotency_key, input_tokens, output_tokens, cache_read_tokens, \
              cache_write_tokens, turns, api_ms, cost_usd, prompt_template, prompt_template_version, \
-             job_id, served_models, group_id) \
+             job_id, served_models, group_id, sibling_refs, default_branch_commit) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&task.id)
@@ -488,6 +525,8 @@ impl Service {
         .bind(&a.job_id)
         .bind(served_models)
         .bind(&group_id)
+        .bind(sibling_refs)
+        .bind(default_branch_commit)
         .execute(&mut *tx)
         .await?;
         // The job's attempt ends its slot when no handoff did.
