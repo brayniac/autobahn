@@ -7,8 +7,40 @@ package when that version is new.
 
 ## Unreleased
 
+### Upgrading from 0.1.27
+
+- autobahn-server: migration 0022 adds a nullable
+  `attempts.default_branch_commit`. It changes no existing row.
+- autobahn-client: the job of an attempt group has a schema-3 `state.json`
+  (AB-537). Single jobs stay at schema 2. A client older than this release
+  does not recover, cancel or extend a group's job, so restart every client
+  that shares a state directory together before dispatching a group.
+- autobahn-client: a client.toml with the new `autobahn_mcp_servers` key is
+  refused by older clients.
+
 ### Added
 
+- autobahn-client: `dispatch` runs an attempt group (AB-537). It takes
+  `workers` (and `samples`, `base`, `handoff`, `repo_url`) in place of
+  `worker`, starts (or queues, under `max_jobs`) the first job and returns a
+  group id; a running client starts each later job once the one before it has
+  ended, every `[resume] interval_minutes`, retrying pending attempt uploads
+  of the group's finished jobs and warning in group views while a finished
+  job still has a pending release or attempt upload or had its attempt upload
+  permanently refused (`attempt.rejected.json`). `wait_job`, `job_status`
+  and `cancel_job` take the group id, and `dispatch` with `group` starts the
+  next job by hand after a failed start. Group and lock files record their
+  server URL (compared as text, ignoring a trailing slash) so clients of
+  different servers sharing a state directory skip (logging once per group at
+  `warn` in the resume pass) or refuse each other's groups. Each job pushes
+  to `task/<ref>-<group id>-<job id>`.
+- autobahn-client, autobahn-server: an attempt of a group records
+  `default_branch_commit`, the head of the remote's default branch when its
+  job started, and `sibling_refs`, the other jobs of the group whose ids
+  appear in its trajectory and where (AB-537). `get_group` returns both. The
+  client.toml key `autobahn_mcp_servers`, at the top level or per worker,
+  names the autobahn MCP servers for that search when the agent registers
+  them under other names than `autobahn` and `autobahn-client`.
 - `autobahn-types`, `autobahn-client`, `autobahn-server`: support
   `trajectory_format = "antigravity-stream-json"` for Antigravity (`agy`)
   workers run with `--output-format stream-json` and

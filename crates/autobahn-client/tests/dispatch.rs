@@ -147,6 +147,7 @@ fn worker(script: &Path) -> WorkerConfig {
         trajectory_stdout: false,
         attribution: None,
         model_name: None,
+        autobahn_mcp_servers: None,
     }
 }
 
@@ -2874,6 +2875,8 @@ async fn a_served_model_that_differs_is_recorded_and_flagged() {
                 usage: None,
                 job_id: None,
                 served_models: Some(vec![]),
+                sibling_refs: None,
+                default_branch_commit: None,
                 idempotency_key: None,
             },
         )

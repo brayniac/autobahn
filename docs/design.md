@@ -2306,8 +2306,8 @@ Policy, checked before anything is claimed:
   state directory ("Job supervisors", subsection 5).
 
 Dispatching one task to several workers from one base commit with one prompt is
-designed in "Attempt groups". The server records groups (AB-535); the
-client does not dispatch them yet.
+designed in "Attempt groups". The server records groups (AB-535, AB-536) and
+the client dispatches them (AB-537).
 
 The config may also set a top-level `dispatch_policy` string: free text on how
 to choose a worker, for example `dispatch_policy = "small tasks whose acceptance
@@ -9088,8 +9088,8 @@ cannot produce them: every job ends with a handoff, which goes into the
 next job's prompt, so no two jobs share a prompt and `dpo_attempts.jsonl`
 is empty for attempts the client records.
 
-Attempt groups ("Attempt groups"; the server part is implemented, the
-client and the export are not) let one dispatch start several jobs from one
+Attempt groups ("Attempt groups"; the server and client parts are
+implemented, the export is not) let one dispatch start several jobs from one
 base with one prompt.
 
 ## Attempt groups
@@ -9100,8 +9100,11 @@ migration 0018, `crates/autobahn-server/src/service/groups.rs`, the group
 rules in `claim_task`, `release_task`, `update_task`, `complete_task` and
 the sweeper (`tasks.rs`), and group handoffs (`handoffs.rs`). So is task 2
 (AB-536): `select_attempt`, `list_groups`, `get_group` and the `catch_up`
-kinds (`selections.rs`). Tasks 3 to 8 (the client, the export, the web UI
-and the skills) are not. The text moved here from `docs/attempt-groups.md`
+kinds (`selections.rs`), and task 3 (AB-537): group dispatch, the resume
+pass, the group cancel and `sibling_refs` in the client
+(`crates/autobahn-client/src/groups.rs` and `sibling_refs.rs`). Tasks 4 to 8
+(re-run and added slots, `select_attempt` in the client, the export, the web
+UI and the skills) are not. The text moved here from `docs/attempt-groups.md`
 (AB-518, PR #152). Bare file names are `dispatch.rs`, `supervisor.rs` and
 `complete.rs` in `crates/autobahn-client/src`, `tasks.rs`, `handoffs.rs`,
 `training.rs`, `attention.rs` and `groups.rs` in
@@ -9157,17 +9160,22 @@ Where the implementation adds to or settles the design text below:
   `group`. A group becoming `finished` records no event: it can happen on
   an attempt upload while the job still holds the lease, and the client's
   lease check would read the event as a lost lease.
-- The job a release belongs to is `job`, else the handoff's
-  `agent.session_id`, else the `agent.session_id` of the holder's newest
-  `task_claimed`. With `job_outcome` set, it decides the slot's move even
-  when the release carries a handoff; without it, a handoff ends the slot
-  and a release with none returns it to `planned`.
-- A handoff's group comes from its `agent.session_id`, else, on a release,
-  the release's job as resolved above, matched against every slot of the
-  task's groups in any state, so a late handoff of a replaced job still
-  counts as a group handoff. A
-  `write_handoff` from the job (a checkpoint, or the side-path handoff
-  after a lost lease) ends a `claimed` slot.
+- The job a release belongs to is the first of `job`, the handoff's
+  `agent.session_id`, and (for the lease holder) the `agent.session_id` of
+  its newest `task_claimed` that fills a slot of one of the task's groups
+  (a job id that fills no slot is skipped). With `job_outcome` set, it
+  decides the slot's move even when the release carries a handoff; without
+  it, a handoff ends the slot and a release with none returns it to
+  `planned`.
+- A handoff's group comes from the first of its `agent.session_id` and its
+  fallback job that fills a slot of any of the task's groups in any state,
+  skipping any job id that fills no slot, so a late handoff of a replaced
+  job still counts as a group handoff. The fallback job is the releasing
+  job on `release_task`, and the `agent.session_id` of the caller's newest
+  `task_claimed` on `write_handoff`. A `write_handoff` whose own
+  `agent.session_id` names a job ends that job's `claimed` slot (a
+  checkpoint, or the side-path handoff after a lost lease); one tagged only
+  through the newest claim leaves the slot as it is.
 - `get_task` returns `group`: the task's `open` or `abandoning` group,
   else its newest, with its slots. `list_handoffs` and `list_attempts`
   return `group` on group handoffs and group attempts.
@@ -9175,8 +9183,8 @@ Where the implementation adds to or settles the design text below:
   reason "task canceled" (or the pending abandon's reason). A move to
   `done` is refused by `update_task`, `complete_task` and `release_task`
   (forced or not) while the task has an `open` or `abandoning` group.
-- `attempts.sibling_refs` exists; `record_attempt` does not take it yet.
-  The request field comes with the client's search (task 3).
+- `record_attempt` takes `sibling_refs` and `default_branch_commit` since
+  task 3 ("As built: the client").
 - The web UI's task page lists every handoff, group handoffs included;
   marking them is task 7.
 
@@ -9222,6 +9230,78 @@ Where `selections.rs` adds to or settles "Choosing":
 - `select_attempt` returns an acknowledgement without the reason.
   `list_groups` returns the newest 100 groups with their slots; `get_group`
   returns `{group, attempts, selection}`.
+
+### As built: the client (AB-537)
+
+Where the client, and the server changes made with it, add to or settle the
+design text below:
+
+- Server: migration 0022 adds `attempts.default_branch_commit`.
+  `record_attempt` takes it and `sibling_refs`, and `get_group` returns both
+  on each attempt. Entries whose `job` is not a job id and sources other than
+  the four are dropped. A `write_handoff` by the holder of a group slot whose
+  `agent.session_id` is missing or names no job of the group is stored as a
+  handoff of that slot's group, as a release's already was.
+- `dispatch` takes `workers`, `samples`, `base`, `handoff` (`latest` or
+  `none`), `repo_url` and `group`. `samples: n` gives each listed worker `n`
+  slots, in the order a, a, b, b. `group` together with `workers` is refused;
+  that form is `add_group_jobs` (task 4).
+- `state.json` has `group`, `group_slot` and `default_branch_commit`. The
+  last is the head of the remote's default branch when the job was prepared,
+  read with `git ls-remote` under a 30 s limit; a failure leaves it null and
+  adds a job warning. It is recorded for group jobs only.
+- The task text hash covers the title, body and acceptance criteria, each
+  preceded by its length. A changed text is a refusal, so the resume pass
+  stops.
+- The refusals that stop the pass are: a missing `env` name, token or gateway
+  setting, a changed task text, no remote with the group's URL, and a task
+  that has a job outside the group. Any other error is recorded in the group
+  file and the next pass tries again. `dispatch(task, group)` clears the stop.
+- The pass skips a group whose next slot has a start failure. An error in
+  `prepare` after the claim leaves one too, so the lead dispatches that slot.
+- `dispatch` (a first call, a repeated call with the same arguments, or
+  `dispatch(task, group)`) returns the group's view without error when a
+  slot is already claimed and running here, or when a concurrent resume pass
+  started the requested slot first. While an earlier slot has released on the
+  server but is still `uploading`, `dispatch(task, group)` for the next slot
+  and a repeated call with the same arguments return an error naming that
+  job. The group is not stopped, so the pass starts the next slot later.
+- Each group file and lock file records `server`, compared as text (ignoring
+  a trailing slash, as pending attempts are). `sweep` and the resume pass
+  skip files of another server (or with no `server`), the resume pass logging
+  each skipped group once at `warn` naming both URLs; `dispatch` and
+  `cancel_group` refuse them.
+- The pass dispatches only for groups made by a client with the same profile
+  and client.toml path. It retries pending attempt uploads
+  (`attempt.pending.json`) of its group's `done` jobs under
+  `running_resume_policy()`, and `group_view` warns on any `done` job that
+  still has a pending release or pending attempt upload, and on any job whose
+  attempt upload was permanently refused (`attempt.rejected.json`). It runs
+  after the `[resume.projects]` checks, in MCP clients and in
+  `autobahn-client service`. The job directory sweep's interval also removes
+  the group and lock files of done and canceled tasks; `autobahn-client gc`
+  does not.
+- A group job's end detaches the HEAD of a kept worktree, then deletes the
+  local branch and its remote-tracking ref, if the tip was pushed. The next
+  job's `git fetch` brings the tracking ref back, so dispatch deletes the
+  group's tracking refs again after its fetch. A fetch by anything else in
+  the repository still brings them back.
+- Dispatch's start-timeout cancel writes `cancel.start-timeout` in the job's
+  control directory; `cancel_job` writes `cancel`.
+- `sibling_refs` is null when the job left no trajectory file, as for a
+  worker with neither `{trajectory_dir}` in its command nor
+  `trajectory_stdout`.
+- In a Claude Code trajectory, `stream_event` lines are skipped, because the
+  whole message follows them. A sibling's id in the input of a call to a
+  listed server is not `input`; it is `unclassified` if no earlier tool
+  result contains it.
+- pi's rule comes from a session captured with pi 1.5.0
+  (`crates/autobahn-client/tests/fixtures/pi-mcp-tool-calls.jsonl`). A
+  directly exposed MCP tool is named `mcp__<server>__<tool>` in
+  `toolName`, with `-` in the server's name written as `_`. By default pi
+  exposes MCP tools only to `codemode` scripts, whose result lists the calls
+  the script made in `details.calls`. Such a result is `server` when every
+  call was to a listed server, else `other`.
 
 ### What happens today
 
@@ -10108,14 +10188,9 @@ deliberate `ls` or a decorated `git log`; a deliberate `git show` of a
 sibling's branch or a `cat` under its job directory also records
 `input`.
 
-For pi-session-jsonl the client reads the tool name of each `toolResult`.
-I have not checked how pi names an MCP tool in its session file: the
-repository's only pi fixture
-(`crates/autobahn-types/tests/fixtures/pi-large-tool-result.jsonl`) has no
-MCP call, and the documented pi command passes `--no-mcp`
-(`config.rs:13`). Implementation task 3 captures a pi session with an MCP
-call, from a command without `--no-mcp`, and writes pi's rule from it;
-the search does not ship for pi-session-jsonl without that rule.
+For pi-session-jsonl the client reads the tool name of each `toolResult`,
+and for a `codemode` result the calls its script made. The rule comes from a
+captured session ("As built: the client").
 
 `autobahn_mcp_servers` is a client.toml key at top level, with an optional
 per-worker override, because a worker's `command` can start it in

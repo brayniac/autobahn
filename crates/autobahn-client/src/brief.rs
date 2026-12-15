@@ -51,6 +51,11 @@ pub struct JobBrief {
     pub warnings: Vec<String>,
     pub error: Option<String>,
     pub queue: Option<QueueView>,
+    /// The attempt group the job belongs to, and the slot it fills.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_slot: Option<i64>,
     pub deadline_ms: Option<u64>,
     /// Left to do and Open questions of the job's handoff. Absent in a job
     /// list.
@@ -74,6 +79,8 @@ impl JobBrief {
             warnings: j.warnings.clone(),
             error: j.error.clone(),
             queue: j.queue.clone(),
+            group: j.group.clone(),
+            group_slot: j.group_slot,
             deadline_ms: j.deadline_ms,
             handoff: if with_handoff {
                 j.handoff.as_ref().map(HandoffSections::new)
@@ -173,6 +180,8 @@ mod tests {
             last_progress_ms: None,
             last_progress: None,
             stopped_after_result: false,
+            group: None,
+            group_slot: None,
         }
     }
 

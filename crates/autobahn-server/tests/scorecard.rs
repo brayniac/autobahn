@@ -147,6 +147,8 @@ async fn attempt(w: &World, task: &str, model: &str, r: Run, verdicts: &[Verdict
                     cost_usd: Some(cost),
                     ..Default::default()
                 }),
+                sibling_refs: None,
+                default_branch_commit: None,
                 idempotency_key: None,
             },
         )
@@ -535,6 +537,8 @@ async fn tokens_without_cost_are_shown_and_cost_stays_absent() {
                 }),
                 job_id: None,
                 served_models: None,
+                sibling_refs: None,
+                default_branch_commit: None,
                 idempotency_key: None,
             },
         )

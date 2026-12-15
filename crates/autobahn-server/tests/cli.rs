@@ -467,6 +467,8 @@ async fn attempt_backfill_usage_through_the_binary() {
             usage,
             job_id: Some(job_id.into()),
             served_models: None,
+            sibling_refs: None,
+            default_branch_commit: None,
             idempotency_key: None,
         };
         let a1 = svc

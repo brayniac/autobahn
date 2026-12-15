@@ -213,6 +213,8 @@ async fn review_attempt_returns_the_verdict_and_counts() {
                 prompt_template: None,
                 prompt_template_version: None,
                 usage: None,
+                sibling_refs: None,
+                default_branch_commit: None,
                 idempotency_key: None,
             },
         )
@@ -553,6 +555,8 @@ async fn measure_result_sizes() {
                 prompt_template: None,
                 prompt_template_version: None,
                 usage: None,
+                sibling_refs: None,
+                default_branch_commit: None,
                 idempotency_key: None,
             },
         )
