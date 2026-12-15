@@ -461,13 +461,7 @@ pub async fn evaluate(
             project: q.project.clone(),
         };
         let hits = svc
-            .search_knowledge_sources(
-                &actor,
-                &q.query,
-                &scope,
-                &[KnowledgeSource::Doc],
-                k as i64,
-            )
+            .search_knowledge_sources(&actor, &q.query, &scope, &[KnowledgeSource::Doc], k as i64)
             .await
             .with_context(|| format!("searching for question {:?}", q.id))?;
         let hit_keys = hits.iter().map(DocKey::from_hit).collect();

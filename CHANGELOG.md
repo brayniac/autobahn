@@ -7,8 +7,19 @@ package when that version is new.
 
 ## Unreleased
 
+## 0.1.27 - 2026-12-15
+
 ### Upgrading from 0.1.26
 
+- Back up the server's database first, with the backup snippet under
+  "Upgrading from 0.1.25" below and `v=0.1.26`. This release adds
+  migrations 0018 to 0021. On the migrated database a 0.1.26
+  `autobahn-server` refuses to start, `serve` and every `autobahn-admin`
+  command included, so going back needs the backup and the rollback
+  snippet there, also with `v=0.1.26`.
+- Upgrade the server before the clients. A 0.1.26 client works with a
+  0.1.27 server. With a 0.1.26 server, a 0.1.27 client's `maintain` still
+  reads at most 500 of a project's tasks (AB-549).
 - autobahn-client: a job's `state.json` is now schema 2 (AB-52). A 0.1.26
   or older client lists a schema-2 job with a warning that a newer client
   wrote it, and does not recover or cancel it. Upgrade every client that
@@ -20,7 +31,7 @@ package when that version is new.
   which has no `pidfd_open` for recovery to watch a worker with.
 - autobahn-server: migration 0018 adds the attempt group tables and a
   nullable `group_id` to `attempts` and `handoffs`. It changes no existing
-  row. Upgrade the server before any client that dispatches groups.
+  row.
 - autobahn-server: open proposed tasks (created or edited by a held actor
   and not yet accepted) are now counted apart from the work (AB-545).
   `project_brief`'s `open_tasks`, `by_workstream` and `counts`, the
@@ -41,13 +52,24 @@ package when that version is new.
 - autobahn-server: migration 0020 drops `docs_fts` and adds `doc_sections_fts`,
   indexing each doc's current version by markdown section (AB-582). No manual
   step is needed: on the first start after upgrading, `Service::open` indexes
-  all existing docs in one transaction, and subsequent starts do nothing. The
-  previous version refuses the upgraded database, so going back needs a backup.
+  all existing docs in one transaction, and subsequent starts do nothing.
+  Any 0.1.27 command that opens the database migrates it. A 0.1.26
+  `serve` still running then fails `search_knowledge` and `write_doc`
+  with "no such table: docs_fts" until it is replaced by 0.1.27.
   `DocHit` keeps `customer`, `project`, `path`, `title` and `snippet`, and adds
   `section_heading`, `section_text` and `section_truncated`. A query with no
   searchable words now returns an empty list instead of an error, and one- and
   two-character terms no longer match as prefixes (which also affects text
   written without spaces between words).
+- autobahn-server: migration 0021 adds the `task_ref_aliases` and
+  `workstream_slug_aliases` tables and columns on `projects`,
+  `project_key_aliases` and `tasks` for `project-merge`. It changes no
+  existing row. Refs can resolve to the wrong task only
+  if a 0.1.26 `serve` process is still running during the merge; upgrade and
+  restart `serve` before running `project-merge` (including `--dry-run`,
+  which applies pending migrations and fills the doc search index). Upgrade
+  the clients before merging too: a 0.1.26 client's `dispatch` does not find
+  an unfinished job recorded under a merged task's old ref.
 - researcher: 0.9.1 is the first version built from this repository. It
   opens the same database as 0.9.0. Upgrading autobahn-server does not install
   or restart it. As for any researcher upgrade, stop its timers and services
@@ -58,6 +80,18 @@ package when that version is new.
 
 ### Added
 
+- autobahn-server: `project-merge SOURCE DEST [--workstream SLUG]
+  [--doc-prefix PREFIX] [--force-training] [--dry-run]` moves a project's
+  tasks, docs, workstreams, events and usage into another project, and leaves
+  the source empty and `done` under the key `SOURCE_MERGED` (AB-586). Moved
+  tasks get new numbers from the destination. `SOURCE-N` keeps resolving in
+  every tool and endpoint, to the task's new ref, and `SOURCE` to the
+  destination. Refused while a task in the source holds a live lease or has an
+  attempt group that can still run jobs, across customers, on a doc path that
+  is taken, and when the effective training settings differ unless
+  `--force-training`; tasks from an opted-out source never have content stored
+  or exported for training. There is no undo. See "Merging a project into
+  another" in `docs/design.md`.
 - researcher 0.9.1: the research tool, which judges new arXiv papers against
   research profiles and files the ones it flags as tasks, is now
   `crates/researcher`, with its own version and Debian package (AB-553). See
@@ -95,8 +129,11 @@ package when that version is new.
   the accepted ones; a full ranking is required with three or more. With a
   chosen attempt, its commit and handoff become the task's current handoff;
   with none, the task goes to ready, and a handoff at the group's base
-  replaces one an earlier selection wrote. `catch_up` reports `group_created`,
-  `group_abandoned` and `attempt_selected`.
+  replaces one an earlier selection wrote when that handoff is still current.
+  A group older than the task's newest group (ignoring a newer group
+  abandoned with no attempt and every slot canceled) takes no selection and
+  cannot be reopened with `add_group_jobs`. `catch_up` reports
+  `group_created`, `group_abandoned` and `attempt_selected`.
 - autobahn-client: `autobahn-client service` runs recovery of jobs whose
   supervisor died, checkpoint records, kept releases and pending attempt
   uploads every 60 s, and the `[resume.projects]` re-dispatch of parked
@@ -120,13 +157,14 @@ package when that version is new.
   client service".
 - autobahn-server: a model scorecard (AB-543), as the `model_scorecard` MCP
   tool and a section on the web `/usage` page. One row per worker, model and
-  task kind: tasks attempted, first-attempt and ever acceptance, mean attempts
+  task kind: tasks with a reviewed attempt, first-attempt and ever acceptance, mean attempts
   until accepted, median and p90 run time, failed attempts, tokens and
   notional cost per accepted task over all attempts, and first and last date
   seen. The kind is the task's
   `design`, `experiment`, `feature`, `bug` or `docs` label, else its
   workstream, else `other`. Attempts with no review are left out of the rates
-  and times and counted.
+  and times and counted. A failed attempt is counted as failed, and is not a
+  rejection unless a review rejected it.
   `/usage.json` has the same figures under `scorecard`.
 - autobahn-server: the `search_tasks` MCP tool takes a `cursor` to read more
   matches than `limit` (AB-549). Pass `""`, then each result's `next_cursor`

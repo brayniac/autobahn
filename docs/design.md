@@ -59,7 +59,8 @@ same audit record whichever interface it came through.
 - **project**: belongs to one customer. Has a globally unique short `key`
   (`WEB`, `INFRA`) used in task references. May name a `repo` URL. The key
   can be changed with `project-rename`; its former keys stay usable as
-  aliases. See "Renaming a project" below.
+  aliases. See "Renaming a project" below. `project-merge` moves one
+  project's contents into another; see "Merging a project into another".
 - **task**: `<KEY>-<n>`, numbered per project. States: `backlog`, `ready`,
   `in_progress`, `review`, `blocked`, `done`, `canceled`. Has at most one
   workstream and any number of labels. `proposed` (a column, so the creator
@@ -140,6 +141,252 @@ Not rewritten:
 - `/metrics` series, which are labelled with the current key. Series under the
   old key stop, and series under the new key start with the project's full
   totals.
+
+## Merging a project into another
+
+`autobahn-server project-merge SOURCE DEST [--workstream SLUG]
+[--doc-prefix PREFIX] [--force-training] [--dry-run]` moves every task, doc,
+workstream and lead-usage window of SOURCE into DEST, with the work recorded
+on them, and leaves SOURCE empty and `done`. It is for a project whose work
+continues in another one. It is CLI only, like `project-rename`, and has no
+undo: back up the database first. Below, SOURCE is
+`OLD` and DEST is `NEW`.
+
+### What happens to each table
+
+| Table | Change |
+| --- | --- |
+| `tasks` | `project_id`, `number` and, for tasks with no workstream, `workstream_id` under `--workstream`. New column `training_withheld` (see "Training"). Moved tasks take numbers from NEW's `next_number` on, in OLD's number order. Ids, states, dates and proposals are kept. |
+| `task_ref_aliases` (new) | One row per moved task for `OLD` and for each key `OLD` was renamed from: `(key, number) -> task id`. |
+| `workstream_slug_aliases` (new) | One row per moved workstream for `OLD` and for each key `OLD` was renamed from, renamed or not: `(key, slug) -> workstream id`. |
+| `project_key_aliases` | `OLD` and all of OLD's aliases point at NEW. New columns `merged` and `doc_prefix`. |
+| `docs` | `project_id` and `path`: `<prefix>/<path>`. Ids and versions are kept. |
+| `workstreams` | `project_id`; `slug` on a collision. |
+| `events` | `project_id`, except on OLD's own project events (below). Ids, times, actors and `data` are kept. |
+| `lead_usage` | `project_id`. |
+| `projects` | NEW: `next_number`, `updated_at`. OLD: `key`, `status`, `summary`, `updated_at` and the new column `merged_into`. |
+
+`attempts`, `attempt_turns`, `reviews`, `handoffs`, `task_labels`,
+`attempt_groups`, `group_jobs`, `group_requests`, `group_selections` and
+`tasks_fts` refer to tasks, attempts or groups by id, and `doc_versions` and
+`doc_sections_fts` to docs by id. They follow their parent with no write.
+`tasks`, `docs`, `events`, `lead_usage`, `workstreams` and
+`project_key_aliases` are the only tables with a `project_id`.
+
+Workstreams move before tasks, because the trigger
+`tasks_workstream_project_update` refuses a task whose workstream is in
+another project.
+
+### Refs
+
+`OLD-N` resolves to the moved task in every tool and endpoint, and responses
+use the new ref (`NEW-M`). Lookups by ref all go through `resolve_task`,
+which matches a ref in one of two ways:
+
+- the key is a project's current key, or a former key with `merged = 0`, and
+  the number is the task's number in that project; or
+- `(key, number)` is in `task_ref_aliases`.
+
+A merged key is never matched the first way. `OLD-5` must not mean `NEW-5`,
+and a number OLD never reached is not found.
+
+`OLD` on its own resolves to NEW through `project_key_aliases`, as after a
+rename: `search_tasks`, `create_task`, `write_doc`, `update_project` and the
+rest act on NEW. So `update_project OLD status=done` closes NEW.
+
+Per-task rows were chosen over a number offset per key. With an offset, a
+lookup is arithmetic that holds only while the numbers have no gaps, each key
+needs an upper bound so that later tasks of NEW are not matched, and merging
+NEW into a third project has to recompute every offset it holds. A row names
+the task's id, so it stays correct through later renames and merges without
+being rewritten. It costs one short row per task and key.
+
+When OLD was itself the destination of an earlier merge, the rows of that
+merge name task ids and need no change; only its key aliases move. When OLD
+was renamed, `OLDER-N` meant `OLD-N`, so each former key with `merged = 0`
+gets its own rows.
+
+A merged key stays reserved. `create_project` and `project-rename` refuse it,
+including a rename of NEW back to it, because `OLD-5` would then have two
+meanings.
+
+### The source project's row
+
+The row stays, so that its settings and history can be read. `projects.key`
+is unique and required, and `OLD` now names NEW, so the row gets the key
+`OLD_MERGED`. `_` is not allowed in a project key, so no project can be
+created or renamed with that form. `get_project` and `project_usage` accept
+it and show an empty project. Keeping `OLD` as the row's key was ruled out:
+the overview and the usage page list projects and then read each one by key,
+and would count NEW twice.
+
+The status is `done`, and `Merged into NEW on <date>: OLD-1..OLD-26 are
+NEW-588..NEW-613.` is put before the summary. `merged_into` holds NEW's id.
+
+The server can be running during the merge, and a request resolves its
+project before it takes the write lock. `create_task`, `write_doc`,
+`create_workstream`, `update_workstream`, `update_project` and
+`record_lead_usage` therefore check `merged_into` again inside their write
+transaction, following `merged_into` to the last project so a chain of merges
+names the live destination rather than an intermediate `_MERGED` row, and
+answer a conflict naming it. The same check refuses writes addressed to
+`OLD_MERGED`. Writes to a task address it by id and read
+its project inside the transaction, so they are applied to the moved task:
+`record_attempt` must not be refused, because the client treats a 4xx as
+permanent and would drop the attempt. A merged row cannot be the source or
+destination of a merge, or be renamed.
+
+### Numbers, docs, workstreams, events, usage
+
+- **Docs.** The prefix defaults to OLD in lower case; `--doc-prefix` sets
+  another, with the rules of a doc path. If a prefixed path exists in NEW, or
+  is over the 200-character limit, the merge is refused and the paths are
+  listed; run it again with another prefix. Nothing is overwritten or given a
+  path the operator did not choose.
+
+  A path given with the project key `OLD` is a path in OLD. The prefix is
+  stored on the alias, and `read_doc`, `write_doc` and the web doc endpoints
+  (`/d/OLD/<path>`, `/d.json/OLD/<path>`) through a merged key use
+  `<prefix>/<path>`: `OLD` and `notes` is NEW's `old/notes`. Without
+  this, a writer still using `OLD` would overwrite NEW's `notes`, and a web
+  link to `/d/OLD/notes` would 404 or show NEW's `notes`.
+  `read_doc` falls back to the path as given when there is no doc at the
+  prefixed path, because `list_docs` for `OLD` lists NEW's docs. `write_doc`
+  takes the path as given only when it already starts with the prefix. After
+  a second merge, of NEW into a third project, both prefixes apply.
+- **Workstreams.** A slug that NEW already has becomes `<old>-<slug>`, with
+  OLD in lower case. The merge is refused if that slug is taken too, in
+  either project, or is over 40 characters. `--workstream SLUG` puts moved
+  tasks that have no workstream into that one. It is looked up in NEW after
+  the move, so it can be a workstream that came from OLD. It must exist.
+
+  To keep callers that still use `OLD` from acting on NEW's colliding slug,
+  the merge writes a row `(key, slug) -> workstream id` in
+  `workstream_slug_aliases` for every moved workstream and each key OLD had
+  (its current key and its `merged = 0` rename aliases; keys merged into OLD
+  earlier already have their rows, which stay valid because they name the
+  workstream's id). Workstreams that were not renamed still get rows, because
+  a later merge of NEW can rename them. Whenever a project key and a
+  workstream slug are given together (`create_task`, `update_workstream`,
+  `search_tasks`, `GET /api/tasks`, `workstream_state_counts` and the web
+  board's `/p/OLD?ws=<slug>`), the slug is looked up in
+  `workstream_slug_aliases` first, and falls back to NEW's slugs when there
+  is no row. `update_task` takes a task ref instead of a project key; it
+  uses the key from the ref the same way, so `update_task OLD-1
+  workstream=core` selects OLD's `core` (`old-core`) while `update_task
+  NEW-5 workstream=core` selects NEW's `core`. Responses and events use the
+  current slug.
+- **Events.** Every event of OLD's tasks, docs and workstreams moves, so a
+  task's history, NEW's activity feed and the events heatmap include them
+  under their original ids and dates. `project_created`, `project_updated`,
+  `project_renamed`, `project_merged` and `training_changed` stay on OLD's
+  row, because they describe that row: a moved `training_changed` would read
+  as a change to NEW's setting.
+- **Usage.** Attempt and review usage is read through the task, and lead
+  usage through `project_id`, so `project_usage`, `usage_by_day`,
+  `task_usage`, `attempt_usage`, the usage pages and `model_scorecard` show
+  it under NEW. Token, cost and turn totals are the sums of the two projects.
+  Three figures are computed again over the joined project, and can differ
+  from a sum: a lead session that worked on both counts once; a lead window
+  is attributed to a task only when one task's lease interval overlaps it, so
+  windows can move between `attributed` and `unattributed` (the total does
+  not change); and a task's scorecard kind can be its workstream, which
+  `--workstream` or a slug collision changes.
+- **`/metrics`.** Counters labelled `project="OLD"` end and NEW's go up by
+  the same amount at the merge.
+
+### Training
+
+The effective training setting of each project (its own, else its
+customer's) governs what is stored and exported. If they differ, the merge is
+refused, and the error gives both settings and where each comes from.
+`--force-training` merges anyway. New attempts at moved tasks then follow
+NEW's setting.
+
+Text stored before the merge follows the setting it was stored under. A
+project that is opted out can still hold attempt content, from a time when it
+was opted in; the export leaves it out because it reads the project's current
+setting. It also holds task bodies and handoffs, which go into the prompt of
+the task's next attempt. Under an opted-in NEW, the export would start
+including both. So when OLD is opted out at the merge, its tasks are marked
+`training_withheld`. `record_attempt` stores no content for a marked task,
+which includes a job that ran before the merge and uploads after it, and
+`training-export` skips every attempt at one, whatever NEW's setting is or
+becomes. The mark is set with equal settings too, since NEW may opt in later,
+and a later merge keeps it. There is no command to clear it.
+
+The other direction needs no mark: content stored under an opted-in OLD stops
+being exported while NEW is opted out.
+
+### Safety
+
+- One `BEGIN IMMEDIATE` transaction. An error leaves the database as it was.
+- Refused while a task in OLD holds a live lease, with the refs listed.
+  There is no `--force`, unlike `project-rename`: a lease ends on release or
+  expiry, and a merge cannot be undone. Leases in NEW do not matter.
+- Refused while a task in OLD has an attempt group that can still run jobs:
+  one that is open or abandoning, or finished with no selection on a task
+  that is not closed (`add_group_jobs` reopens those). The group's jobs must
+  all have the same prompt, and the prompt names the ref.
+- Refused across customers. The customer is the access boundary, and the
+  merge would show OLD's tasks and docs to NEW's members.
+- Refused if SOURCE and DEST are the same project, or if SOURCE is a merged
+  key: `project-merge OLD OTHER` run after `OLD` went into `NEW` would move
+  all of NEW. SOURCE and DEST may be former keys after a rename.
+- `--dry-run` runs the same transaction and rolls it back, so it makes the
+  same checks, gives the same refusals and prints the same report as the
+  merge. Like every admin command it applies pending migrations when it opens
+  the database, and fills the doc search index when that is empty after
+  migration 0020. It changes nothing else; an older server then refuses to
+  start on the database (sqlx reports the unknown migration), and an older
+  `serve` process still running during a merge would resolve the source's
+  refs to the wrong tasks. Upgrade and restart the server before a dry run
+  too.
+- The merge records one `project_merged` event on NEW with `{from, to, keys,
+  source_key, refs, tasks, docs, doc_prefix, events, lead_usage, workstreams,
+  renamed_workstreams, workstream, training, forced_training, withheld_tasks}`.
+  `refs` is a list of runs `{from, to, count}`; there is one run unless OLD's
+  numbers have gaps. `catch_up` reports the event.
+
+The command prints the rows changed per table, the ref range, renamed
+workstreams, the number of tasks withheld from training, and a note when the
+two projects' `repo` differ.
+
+### What the merge does not rewrite
+
+- Text that mentions `OLD-N` or an old doc path: task bodies, docs,
+  handoffs, notes, event `data`, commit messages.
+- Git branches. `task/old-5` keeps its name, and a pickup or dispatch
+  continues on the branch in the handoff, as after a rename. `complete`
+  deletes branches named after the current ref, so old ones are left.
+- NEW's `repo`, `repos` and summary, and OLD's `repo` and `repos`, which stay
+  on its row. A moved task with no handoff is dispatched against NEW's
+  `repo`; if its work is in OLD's repository, pass `repo_url` to `dispatch`.
+  Add OLD's repositories to NEW's `repos` for `maintain`.
+- The client's `[resume.projects.OLD]` in client.toml, and `maintain OLD`
+  timers. Their records are in a directory per configured key, and after the
+  merge they act on all of NEW. Remove them before the merge.
+- The server's `--metrics-exclude-project` and `--ui-exclude-project` lists.
+  An exclusion of `OLD` matches NEW after the merge and hides it all, until
+  `OLD` is removed from the list and the server restarted. That also shows
+  OLD's work under NEW: do not merge a project that must stay hidden into one
+  that is shown. The UI hides `OLD_MERGED` whenever it hides NEW.
+
+`dispatch` in the client looks for an unfinished job of the same task recorded
+under another ref. It asks the server about each unfinished job whose key
+differs from the task's current one. Comparing numbers first, which is enough
+after a rename, would miss a merged task.
+
+### Rollout
+
+The migration adds two tables (`task_ref_aliases` and
+`workstream_slug_aliases`) and four columns, and changes no existing row. An
+older server refuses to start on the migrated database, because sqlx reports
+the unknown migration, so going back to one needs the backup from before the
+migration. Refs can resolve to the wrong task (`OLD-5` as `NEW-5`) only if
+an older `serve` process is still running during the merge. Upgrade and
+restart `serve` first, then run the command from the same release; the merge
+itself needs no restart.
 
 ## Workstreams and labels
 
@@ -1593,7 +1840,7 @@ it.
   summary first to every lead and worker and `repos` decides what
   `maintain` sweeps. `create_customer` is admin-only and also refuses a held
   actor, so a held agent of an admin user cannot create one;
-  `project-rename` and the training settings are CLI-only. With
+  `project-rename`, `project-merge` and the training settings are CLI-only. With
   `can_claim` off (the paper finder) an actor does no task work: it cannot
   take a lease, so it cannot write handoffs or complete tasks.
   `actor-claim HANDLE [--agent NAME] allow|deny` changes an existing
@@ -6695,7 +6942,7 @@ New rows:
 | S3 | A worker that re-execs: as S1, with a worker that runs `exec env -i <test binary> <sleeper args>` (absolute paths; the test binary, because a platform binary's environment cannot be read on macOS, Deviations) before waiting for `go`. The job is not `done` 2 s after recovery starts and finishes after `go`. | Identify the worker by `AUTOBAHN_WORKER` in its environment instead of by pid and start time. | Recovery finds no variable, treats the worker as exited, and finishes before `go`. |
 | S4 | No handoff file: as S1 with a worker that exits without one. The task is `ready`; the handoff starts with the recovery note and has the log tail. | Treat a missing handoff file as usable. | The task goes to `review`. |
 | S5 | Cap while recovery watches: the supervisor has `timeout_ms = 4000`; a worker that never exits; SIGKILL the supervisor after 1 s; recovery stops the group at the recorded `max_deadline_mono_ms`. `end = timed_out`, the worker and `child.pid` are gone, `kill_reason = timed_out`. | Remove the deadline check from the watch. | `wait_job` times out and the worker is alive. |
-| S6 | Idle deadline while recovery watches: `idle_timeout` hook of 2 s in both processes; a worker that prints nothing and never exits. `end = timed_out` within 10 s of recovery's start. | Recovery runs no idle deadline. | The worker is alive after 10 s. |
+| S6 | Idle deadline while recovery watches: `idle_timeout` hook of 2 s in both processes; a worker that prints nothing and never exits. `end = timed_out` within 60 s of recovery's start; the job's cap is 5 minutes. | Recovery runs no idle deadline. | The job is not done after 60 s. |
 | S7 | `extend_job` while recovery watches: as S6, and the test calls `extend_job` for 1 minute right after recovery starts. The worker is alive 10 s later, and `deadline_ms` moved. | Recovery does not read `extend.*` files. | The worker is stopped at the idle deadline. |
 | S8 | Cancel while recovery watches: as S1 before `go`, then `cancel_job` from a third `Dispatcher`. The worker and `child.pid` are gone, `end = canceled`, the task is `ready`. | Recovery does not poll `cancel`. | `cancel_job` times out after 60 s and the worker is alive. |
 | S9 | The kill reason survives a second death: as S5, with the finder's `Dispatcher` set to `exit_after = after_first_signal`; the worker exits on SIGTERM; a third `Dispatcher` without hooks recovers again. `end = timed_out`. | Write `kill_reason` after the signal. | The first recovery dies after the SIGTERM and before the write; the second finds the worker gone and no reason, and ends `supervisor_lost`. |
@@ -8954,6 +9201,15 @@ Where `selections.rs` adds to or settles "Choosing":
   body is a first line with the reason, then the base handoff's body. A
   newer handoff stays current.
 - Refused while the task has another `open` or `abandoning` group.
+- Refused on a group older than the task's newest group (AB-557), ignoring
+  a newer group that never ran (`abandoned`, with no attempt, and whose
+  every remaining slot is `canceled`). "Older" is by insertion order
+  (`rowid`), not `created_at` or the group id. `get_task` (`task_group`)
+  uses the same order but does not skip a group that never ran, so it can
+  show one while the group to select on is an earlier one that
+  `list_groups` returns. `add_group_jobs` refuses to reopen a `finished`
+  group under the same rule. The `select_attempt` error names the newer
+  group and what to do next (section 4).
 - `select_attempt` returns an acknowledgement without the reason.
   `list_groups` returns the newest 100 groups with their slots; `get_group`
   returns `{group, attempts, selection}`.
@@ -9342,7 +9598,7 @@ handoffs. `list_handoffs` returns group handoffs with their group id.
 |---|---|---|
 | `create_group(task, group, repo, base_commit, handoff_id, prompt_sha256, task_text_sha256, workers)` | a trusted actor with `can_claim` | Refused for a proposed, done or canceled task, an experiment task, a task whose `lease_actor_id` is set (live or lapsed and not yet swept), or a task with another `open` or `abandoning` group. Creates the group and one `planned` slot per worker. Idempotent on `group`: a known group id is answered before any other check, and a repeat with the same arguments returns the group and records no event. The first call records `group_created`. |
 | `abandon_group(group, reason)` | the creator or a trusted actor | On a `finished` group with no selection: with `lease_actor_id` null, `finished` to `abandoned` and `group_abandoned` recorded; with it set, refused: the lease may be a `pickup` or a single dispatch (allowed once the group is `finished`), or a group job whose slot ended by its attempt upload while its release has not reached the server, and the event would end that holder's lease check. Refused on a group with a selection. With the task's `lease_actor_id` null: `open` to `abandoned`, `planned` slots dropped, `group_abandoned` recorded. With it set (a live lease, or a lapsed one not yet swept): `open` to `abandoning` with the reason stored on the group row and no task event; the server then refuses every first slot claim and `add_group_jobs`, and applies the abandon (state, dropped slots, `group_abandoned`) in every transaction that clears the task's lease (below). A repeat on an `abandoning` group whose task's `lease_actor_id` is null applies it; otherwise idempotent on an `abandoning` or `abandoned` group. |
-| `add_group_jobs(group, request, workers, replaces?)` | the creator or a trusted actor | Adds `planned` slots (section 4). Refused while the task's `lease_actor_id` is set, once the group has a selection, on an `abandoning` or `abandoned` group, and on a `finished` group while the task has another `open` or `abandoning` group. `request` is an id the client writes to the group file before the call. A known `request` is answered before any other check: a repeat with the same arguments returns the slots it added and records no event, so a call that got no response can be sent again without adding slots twice; a repeat with other arguments is refused. |
+| `add_group_jobs(group, request, workers, replaces?)` | the creator or a trusted actor | Adds `planned` slots (section 4). Refused while the task's `lease_actor_id` is set, once the group has a selection, on an `abandoning` or `abandoned` group, and on a `finished` group while the task has another `open` or `abandoning` group or a newer group (ignoring a newer group that never ran: `abandoned`, with no attempt, and every remaining slot `canceled`). `request` is an id the client writes to the group file before the call. A known `request` is answered before any other check: a repeat with the same arguments returns the slots it added and records no event, so a call that got no response can be sent again without adding slots twice; a repeat with other arguments is refused. |
 
 At most one group per task is `open` or `abandoning` at a time.
 
@@ -9450,8 +9706,11 @@ more slots, so the client removes its file once the server reports the
 selection; after a selection that chose no attempt, a new
 `dispatch(task, workers)` makes a new group. A `finished` group with no
 selection keeps its file for `add_group_jobs`. The server allows a new
-group while the finished one has no selection; `add_group_jobs` on the
-finished group is then refused, so at most one group is `open`. If the
+group while the finished one has no selection; `add_group_jobs` and
+`select_attempt` on the earlier finished group are then refused unless the
+newer group is `abandoned` before any job runs (no attempt and every
+remaining slot `canceled`), so at most one group is `open` and no reopened
+group can run attempts that cannot be selected. If the
 retry's arguments equal the file's, it repeats
 `create_group` with the same id (idempotent) and goes on from the lowest
 `planned` slot. If they differ, the dispatch is refused with the file's
@@ -9641,7 +9900,10 @@ null the group becomes `abandoned` and every client removes its group
 file. With it set the refusal is returned and the file is kept; the lead
 repeats the cancel after the lease ends. A lead uses this to close a
 group it will not select from: the group then takes no `add_group_jobs`,
-and `select_attempt` is still allowed on it (section 5). On a group with a
+and `select_attempt` is still allowed on it while it has an attempt and no
+newer group counts against it (section 5); if it was abandoned before any
+job ran (no attempt and every remaining slot `canceled`), earlier groups'
+`select_attempt` and `add_group_jobs` checks ignore it. On a group with a
 selection, `cancel_job` is refused; there is nothing left to cancel.
 
 A running job on another machine's state directory is not canceled; the
@@ -9668,7 +9930,7 @@ Group state transitions for a cancel, and for a `finished` group:
 | `abandoning` | re-claim by the `claimed` slot's own job | accepted |
 | `finished`, no selection, `lease_actor_id` null | `abandon_group` | `abandoned`; `group_abandoned` (no slot is `planned`, so none is dropped) |
 | `finished`, no selection, `lease_actor_id` set | `abandon_group` | refused; the lease may be a `pickup` or a single dispatch (allowed once the group is `finished`), or a group job whose slot ended by its attempt upload while its release has not reached the server, and the event would end that holder's lease check |
-| `finished`, no selection, `lease_actor_id` null, no other `open` or `abandoning` group | `add_group_jobs` | `open` (section 4) |
+| `finished`, no selection, `lease_actor_id` null, no other `open` or `abandoning` group and no newer group (ignoring one `abandoned` with no attempt and every slot `canceled`) | `add_group_jobs` | `open` (section 4) |
 | `finished` or `abandoned`, with a selection | `abandon_group`, `add_group_jobs` | refused |
 | `abandoned` | `add_group_jobs` | refused |
 
@@ -9906,8 +10168,10 @@ today:
 - The chosen attempt's remote branch, when its work is in the default
   branch by the three tests `complete` uses for `task/<ref>`.
 
-`select_attempt` deletes nothing, so a later selection can still name any
-attempt and `pickup` can fetch its branch. A task whose selection chose no
+`select_attempt` deletes nothing, so a later selection on the task's
+newest group (ignoring a newer group `abandoned` with no attempt and every
+remaining slot `canceled`) can still name any attempt of that group and
+`pickup` can fetch its branch. A task whose selection chose no
 attempt goes back to `ready` with its group branches in place; a later
 group adds more, and `complete` deletes all of them. A project that is not
 opted in to training stores no diff, so after `complete` a not-chosen
@@ -9994,6 +10258,19 @@ Rules, checked by the server:
 - The group is `finished`, or `abandoned` with at least one attempt.
 - The task's `lease_actor_id` is null (section 1).
 - The task has no other `open` or `abandoning` group.
+- The task has no group created after this one, ignoring a newer group
+  that never ran (`abandoned`, with no attempt, and whose every remaining
+  slot is `canceled`; "no attempt" alone is not enough because an attempt
+  upload can arrive after the group is abandoned). The error names the
+  newest group that is not ignored and what to do next: `select on <id>`;
+  `select on <id> once it ends` for an `open` or `abandoning` group; or
+  `select on <id> once its attempt arrives, or start a new group` for an
+  `abandoned` group with no attempt and a slot that is not `canceled`. A
+  newer group
+  may build on an earlier selection of this one, so a later selection here
+  would leave that work out of account: none would write a handoff at this
+  group's base, and choosing the newer group's attempt afterwards would
+  bring the earlier one back.
 - Every attempt of the group that succeeded and is not replaced has a
   review. Failed attempts need none.
 - `chosen`, when set, is an attempt of the group whose newest review is
@@ -10020,7 +10297,9 @@ Effects, in one database transaction:
 
 - A row in `group_selections`. A later `select_attempt` on the same group
   records a new row and the newest one counts, as for reviews, until the
-  task is `done` or `canceled`.
+  task is `done` or `canceled` or the task gets a newer group that counts
+  against it (any newer group except one `abandoned` with no attempt and
+  every remaining slot `canceled`).
 - With a chosen attempt, a task handoff inserted directly (not through
   `write_handoff`, whose lease rules do not fit a task nobody holds),
   authored by the selecting actor: its code is the chosen attempt's
@@ -10577,7 +10856,7 @@ defined for `attention` above), trimmed; if every non-blank line is a
 heading, the text of the first heading that has text, else empty; and
 `handoff.left_to_do`), `attempt_recorded` (outcome in `data`),
 `attempt_reviewed` (verdict in `data`), `lease_expired`, `doc_written`,
-`project_created`, `project_updated`, `project_renamed`,
+`project_created`, `project_updated`, `project_renamed`, `project_merged`,
 `workstream_created`, `workstream_updated`, `group_created`,
 `group_abandoned` and `attempt_selected`. The other
 recorded kinds, `progress`, `lease_renewed`, `customer_created`,
@@ -10958,7 +11237,8 @@ Access:
   the activity feed, the usage pages, every usage total, chart and heatmap, and
   the JSON endpoints, and their project, task, doc, about and `usage.json` pages
   answer 404, the same as a key that names nothing. A key matches a current or
-  former key, so a hidden project stays hidden after `project-rename`. When
+  former key, so a hidden project stays hidden after `project-rename`,
+  and a project merged into a hidden one is hidden with it. When
   neither is given, the list is the `/metrics` exclusion list. An empty
   `AUTOBAHN_UI_EXCLUDE_PROJECTS` hides nothing; `serve` logs a warning when it
   does so while the metrics list excludes projects.

@@ -882,7 +882,8 @@ async fn search_eval_restricts_to_doc_source_so_handoffs_and_reviews_do_not_disp
                 &worker,
                 &t.reference,
                 &NewHandoff {
-                    body: "## canary\ncanary canary canary iOS push notification certificate".into(),
+                    body: "## canary\ncanary canary canary iOS push notification certificate"
+                        .into(),
                     code: None,
                     agent: None,
                 },

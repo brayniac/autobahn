@@ -331,6 +331,9 @@ impl Service {
         .map_err(anyhow::Error::from)?;
 
         let mut tx = self.write_tx().await?;
+        // Read again under the write lock: a project merge may have moved
+        // the task since.
+        let task = super::tasks::fetch_task(&mut tx, &task.id).await?;
         // A retry of an upload that already succeeded. The write
         // transaction is exclusive, so two concurrent retries cannot both
         // pass this check.
@@ -414,10 +417,11 @@ impl Service {
             }
         }
         let opted_in: bool = sqlx::query_scalar(
-            "SELECT COALESCE(p.training, c.training_opt_in) != 0 \
-             FROM projects p JOIN customers c ON c.id = p.customer_id WHERE p.id = ?",
+            "SELECT COALESCE(p.training, c.training_opt_in) != 0 AND t.training_withheld = 0 \
+             FROM tasks t JOIN projects p ON p.id = t.project_id \
+             JOIN customers c ON c.id = p.customer_id WHERE t.id = ?",
         )
-        .bind(&task.project_id)
+        .bind(&task.id)
         .fetch_one(&mut *tx)
         .await?;
         fn keep<T>(opted_in: bool, v: Option<T>) -> Option<T> {
@@ -729,6 +733,7 @@ impl Service {
         }
 
         let mut tx = self.write_tx().await?;
+        let task = super::tasks::fetch_task(&mut tx, &task.id).await?;
         // The caller names the attempt. The client records an attempt after
         // the task is in review, so the task's newest attempt can be an
         // earlier run than the one reviewed.
@@ -1057,6 +1062,8 @@ impl Service {
 
     /// Every attempt with stored content from a project opted in to
     /// training now (its own setting, else its customer's), oldest first.
+    /// Attempts at a task that came from an opted-out project in a merge
+    /// (`tasks.training_withheld`) are left out.
     pub async fn training_attempts(&self) -> Result<Vec<TrainingAttempt>> {
         #[derive(sqlx::FromRow)]
         struct TrainingRow {
@@ -1085,7 +1092,8 @@ impl Service {
              a.base_commit, a.prompt_template, a.prompt_template_version, a.served_models \
              FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id \
              JOIN customers c ON c.id = p.customer_id LEFT JOIN handoffs h ON h.id = a.handoff_id \
-             WHERE COALESCE(p.training, c.training_opt_in) != 0 AND a.prompt IS NOT NULL \
+             WHERE COALESCE(p.training, c.training_opt_in) != 0 AND t.training_withheld = 0 \
+             AND a.prompt IS NOT NULL \
              ORDER BY a.created_at ASC, a.id ASC",
         )
         .fetch_all(&self.pool)

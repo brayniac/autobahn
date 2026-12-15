@@ -655,7 +655,7 @@ async fn group_handoff_is_not_indexed_until_select_attempt_writes_task_handoff()
             }),
             Some(&GroupClaim {
                 group: group_id.into(),
-                slot: 1,
+                slot: 0,
             }),
         )
         .await
@@ -800,7 +800,10 @@ async fn customer_isolation_and_proposed_task_visibility_before_limit() {
         .unwrap();
     let aa = w
         .svc
-        .record_attempt(&w.worker, &sample_attempt(&acme_task, Some(ah.id), None, None))
+        .record_attempt(
+            &w.worker,
+            &sample_attempt(&acme_task, Some(ah.id), None, None),
+        )
         .await
         .unwrap();
     w.svc
@@ -810,7 +813,9 @@ async fn customer_isolation_and_proposed_task_visibility_before_limit() {
             &aa.id,
             &sample_review(
                 Verdict::Reject,
-                vec!["acme_private_review shared_vis_token shared_vis_token shared_vis_token".into()],
+                vec![
+                    "acme_private_review shared_vis_token shared_vis_token shared_vis_token".into(),
+                ],
                 vec![],
                 None,
             ),
@@ -863,7 +868,9 @@ async fn customer_isolation_and_proposed_task_visibility_before_limit() {
             &oa.id,
             &sample_review(
                 Verdict::Reject,
-                vec!["Longer note mentioning globex_public_review and shared_vis_token once.".into()],
+                vec![
+                    "Longer note mentioning globex_public_review and shared_vis_token once.".into(),
+                ],
                 vec![],
                 None,
             ),
@@ -905,7 +912,12 @@ async fn customer_isolation_and_proposed_task_visibility_before_limit() {
 
     assert!(
         w.svc
-            .search_knowledge(&w.carol, "acme_private_handoff acme_private_review", &DocScope::default(), 10)
+            .search_knowledge(
+                &w.carol,
+                "acme_private_handoff acme_private_review",
+                &DocScope::default(),
+                10
+            )
             .await
             .unwrap()
             .is_empty()
@@ -958,7 +970,10 @@ async fn customer_isolation_and_proposed_task_visibility_before_limit() {
         .unwrap();
     let pa = w
         .svc
-        .record_attempt(&w.worker, &sample_attempt(&prop_task, Some(ph.id), None, None))
+        .record_attempt(
+            &w.worker,
+            &sample_attempt(&prop_task, Some(ph.id), None, None),
+        )
         .await
         .unwrap();
     w.svc
@@ -968,7 +983,9 @@ async fn customer_isolation_and_proposed_task_visibility_before_limit() {
             &pa.id,
             &sample_review(
                 Verdict::Reject,
-                vec!["proposed_review_secret proposed_shared proposed_shared proposed_shared".into()],
+                vec![
+                    "proposed_review_secret proposed_shared proposed_shared proposed_shared".into(),
+                ],
                 vec![],
                 None,
             ),
@@ -996,7 +1013,14 @@ async fn customer_isolation_and_proposed_task_visibility_before_limit() {
         .await
         .unwrap();
     w.svc
-        .release_task(&w.worker, &acc_task, Some(TaskState::Review), None, None, false)
+        .release_task(
+            &w.worker,
+            &acc_task,
+            Some(TaskState::Review),
+            None,
+            None,
+            false,
+        )
         .await
         .unwrap();
 
@@ -1069,7 +1093,13 @@ async fn customer_isolation_and_proposed_task_visibility_before_limit() {
     // Accepting the task makes both its handoff and review findable immediately.
     let updated_at = autobahn_server::model::ts::fmt(declined.updated_at);
     w.svc
-        .accept_task(&w.alice, &prop_task, &updated_at, Some(TaskState::Ready), None)
+        .accept_task(
+            &w.alice,
+            &prop_task,
+            &updated_at,
+            Some(TaskState::Ready),
+            None,
+        )
         .await
         .unwrap();
 
@@ -1235,9 +1265,24 @@ async fn project_and_customer_scopes_filter_handoffs_reviews_and_docs_and_source
     assert_eq!(
         id_set(web_hits),
         vec![
-            (KnowledgeSource::Doc, "acme".into(), Some("WEB".into()), "notes/web".into()),
-            (KnowledgeSource::Handoff, "acme".into(), Some("WEB".into()), web_h.clone()),
-            (KnowledgeSource::Review, "acme".into(), Some("WEB".into()), web_r.clone()),
+            (
+                KnowledgeSource::Doc,
+                "acme".into(),
+                Some("WEB".into()),
+                "notes/web".into()
+            ),
+            (
+                KnowledgeSource::Handoff,
+                "acme".into(),
+                Some("WEB".into()),
+                web_h.clone()
+            ),
+            (
+                KnowledgeSource::Review,
+                "acme".into(),
+                Some("WEB".into()),
+                web_r.clone()
+            ),
         ]
     );
 
@@ -1250,9 +1295,24 @@ async fn project_and_customer_scopes_filter_handoffs_reviews_and_docs_and_source
     assert_eq!(
         id_set(api_hits),
         vec![
-            (KnowledgeSource::Doc, "acme".into(), Some("API".into()), "notes/api".into()),
-            (KnowledgeSource::Handoff, "acme".into(), Some("API".into()), api_h.clone()),
-            (KnowledgeSource::Review, "acme".into(), Some("API".into()), api_r.clone()),
+            (
+                KnowledgeSource::Doc,
+                "acme".into(),
+                Some("API".into()),
+                "notes/api".into()
+            ),
+            (
+                KnowledgeSource::Handoff,
+                "acme".into(),
+                Some("API".into()),
+                api_h.clone()
+            ),
+            (
+                KnowledgeSource::Review,
+                "acme".into(),
+                Some("API".into()),
+                api_r.clone()
+            ),
         ]
     );
 
@@ -1265,13 +1325,48 @@ async fn project_and_customer_scopes_filter_handoffs_reviews_and_docs_and_source
     assert_eq!(
         id_set(acme_hits),
         vec![
-            (KnowledgeSource::Doc, "acme".into(), None, "notes/acme-root".into()),
-            (KnowledgeSource::Doc, "acme".into(), Some("API".into()), "notes/api".into()),
-            (KnowledgeSource::Doc, "acme".into(), Some("WEB".into()), "notes/web".into()),
-            (KnowledgeSource::Handoff, "acme".into(), Some("API".into()), api_h.clone()),
-            (KnowledgeSource::Handoff, "acme".into(), Some("WEB".into()), web_h.clone()),
-            (KnowledgeSource::Review, "acme".into(), Some("API".into()), api_r.clone()),
-            (KnowledgeSource::Review, "acme".into(), Some("WEB".into()), web_r.clone()),
+            (
+                KnowledgeSource::Doc,
+                "acme".into(),
+                None,
+                "notes/acme-root".into()
+            ),
+            (
+                KnowledgeSource::Doc,
+                "acme".into(),
+                Some("API".into()),
+                "notes/api".into()
+            ),
+            (
+                KnowledgeSource::Doc,
+                "acme".into(),
+                Some("WEB".into()),
+                "notes/web".into()
+            ),
+            (
+                KnowledgeSource::Handoff,
+                "acme".into(),
+                Some("API".into()),
+                api_h.clone()
+            ),
+            (
+                KnowledgeSource::Handoff,
+                "acme".into(),
+                Some("WEB".into()),
+                web_h.clone()
+            ),
+            (
+                KnowledgeSource::Review,
+                "acme".into(),
+                Some("API".into()),
+                api_r.clone()
+            ),
+            (
+                KnowledgeSource::Review,
+                "acme".into(),
+                Some("WEB".into()),
+                web_r.clone()
+            ),
         ]
     );
 
@@ -1284,9 +1379,24 @@ async fn project_and_customer_scopes_filter_handoffs_reviews_and_docs_and_source
     assert_eq!(
         id_set(globex_hits),
         vec![
-            (KnowledgeSource::Doc, "globex".into(), Some("OPS".into()), "notes/ops".into()),
-            (KnowledgeSource::Handoff, "globex".into(), Some("OPS".into()), ops_h.clone()),
-            (KnowledgeSource::Review, "globex".into(), Some("OPS".into()), ops_r.clone()),
+            (
+                KnowledgeSource::Doc,
+                "globex".into(),
+                Some("OPS".into()),
+                "notes/ops".into()
+            ),
+            (
+                KnowledgeSource::Handoff,
+                "globex".into(),
+                Some("OPS".into()),
+                ops_h.clone()
+            ),
+            (
+                KnowledgeSource::Review,
+                "globex".into(),
+                Some("OPS".into()),
+                ops_r.clone()
+            ),
         ]
     );
 
@@ -1381,7 +1491,9 @@ async fn deduplicates_per_task_across_handoff_and_reviews_and_limit_keeps_best()
                     Verdict::Reject,
                     vec![
                         format!("Review {i} finding A mentioning quorum_dedup with filler words."),
-                        format!("Review {i} finding B also mentioning quorum_dedup with filler words."),
+                        format!(
+                            "Review {i} finding B also mentioning quorum_dedup with filler words."
+                        ),
                     ],
                     vec![],
                     None,
@@ -1472,7 +1584,7 @@ async fn deduplicates_per_task_across_handoff_and_reviews_and_limit_keeps_best()
 }
 
 #[tokio::test]
-async fn upgrade_from_migration_0020_with_filled_docs_backfills_handoffs_and_reviews_once() {
+async fn upgrade_from_migration_0021_with_filled_docs_backfills_handoffs_and_reviews_once() {
     let dir = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}?mode=rwc", dir.path().join("db").display());
 
@@ -1482,10 +1594,10 @@ async fn upgrade_from_migration_0020_with_filled_docs_backfills_handoffs_and_rev
         let before: Vec<_> = m
             .migrations
             .iter()
-            .filter(|x| x.version <= 20)
+            .filter(|x| x.version <= 21)
             .cloned()
             .collect();
-        assert_eq!(before.len(), 20);
+        assert_eq!(before.len(), 21);
         m.migrations = Cow::Owned(before);
         m.run(&pool).await.unwrap();
 
@@ -1614,7 +1726,7 @@ async fn upgrade_from_migration_0020_with_filled_docs_backfills_handoffs_and_rev
         pool.close().await;
     }
 
-    // First start migrates 0020 -> 0021, preserves the 1 doc row, backfills handoffs & reviews.
+    // First start migrates 0021 -> 0022, preserves the 1 doc row, backfills handoffs & reviews.
     let rows_after_first: i64 = {
         let svc = Service::open(&url).await.unwrap();
         let alice = svc.actor_by_id("a1").await.unwrap();
@@ -1630,10 +1742,15 @@ async fn upgrade_from_migration_0020_with_filled_docs_backfills_handoffs_and_rev
 
         // Task 1: older handoff and false claim absent; corrected_handoff and review finding found.
         assert!(
-            svc.search_knowledge(&alice, "legacy_older_handoff_token", &DocScope::default(), 10)
-                .await
-                .unwrap()
-                .is_empty()
+            svc.search_knowledge(
+                &alice,
+                "legacy_older_handoff_token",
+                &DocScope::default(),
+                10
+            )
+            .await
+            .unwrap()
+            .is_empty()
         );
         assert!(
             svc.search_knowledge(&alice, "legacy_false_claim_token", &DocScope::default(), 10)
@@ -1648,7 +1765,12 @@ async fn upgrade_from_migration_0020_with_filled_docs_backfills_handoffs_and_rev
                 .is_empty()
         );
         let corr = svc
-            .search_knowledge(&alice, "legacy_corrected_handoff_token", &DocScope::default(), 10)
+            .search_knowledge(
+                &alice,
+                "legacy_corrected_handoff_token",
+                &DocScope::default(),
+                10,
+            )
             .await
             .unwrap();
         assert_eq!(corr.len(), 1, "{corr:?}");
@@ -1657,7 +1779,12 @@ async fn upgrade_from_migration_0020_with_filled_docs_backfills_handoffs_and_rev
         assert_eq!(corr[0].section_heading.as_deref(), Some("Decisions"));
 
         let rev = svc
-            .search_knowledge(&alice, "legacy_review_finding_token", &DocScope::default(), 10)
+            .search_knowledge(
+                &alice,
+                "legacy_review_finding_token",
+                &DocScope::default(),
+                10,
+            )
             .await
             .unwrap();
         assert_eq!(rev.len(), 1, "{rev:?}");
@@ -1667,7 +1794,12 @@ async fn upgrade_from_migration_0020_with_filled_docs_backfills_handoffs_and_rev
 
         // Task 2: untied attempt keeps original handoff.
         let orig = svc
-            .search_knowledge(&alice, "legacy_untied_original_token", &DocScope::default(), 10)
+            .search_knowledge(
+                &alice,
+                "legacy_untied_original_token",
+                &DocScope::default(),
+                10,
+            )
             .await
             .unwrap();
         assert_eq!(orig.len(), 1, "{orig:?}");
@@ -1714,7 +1846,7 @@ async fn startup_does_not_repeat_backfill_when_only_empty_findings_reviews_exist
         let before: Vec<_> = m
             .migrations
             .iter()
-            .filter(|x| x.version <= 20)
+            .filter(|x| x.version <= 21)
             .cloned()
             .collect();
         m.migrations = Cow::Owned(before);
