@@ -742,7 +742,7 @@ fn create(
             "body": task_body(&c.paper_id, &c.title, &c.abstract_text, project),
             "acceptance": ACCEPTANCE,
             "priority": priority(verdict),
-            "state": "ready",
+            "state": "backlog",
             "labels": [FLAG_LABEL, profile_label(&c.profile)],
         }),
     )?;
@@ -1161,9 +1161,11 @@ mod tests {
     #[test]
     fn an_open_task_has_no_answer() {
         assert_eq!(answer(&fixture("get_task_ready.sse")).unwrap(), None);
-        // A held actor's task: proposed, in backlog.
+        // A backlog flag (trusted actor, not proposed).
         let mut v = fixture("get_task_ready.sse");
         v["task"]["state"] = json!("backlog");
+        assert_eq!(answer(&v).unwrap(), None);
+        // A held actor's task: proposed, in backlog.
         v["task"]["proposed"] = json!(true);
         assert_eq!(answer(&v).unwrap(), None);
         // Completed to review is not an answer yet.

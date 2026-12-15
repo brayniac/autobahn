@@ -227,9 +227,9 @@ with `create_task`:
 - priority 2 for a strong verdict and 3 otherwise; a weak flag whose verdict
   later turns strong is raised to 2 with `update_task`;
 - created by the tool's own actor, which is trusted (the flags in AB have
-  `proposed: false`), in `ready`. The owner decided on 2026-12-14 that new
-  flags go to `backlog`; the research tool's change for that is not made,
-  and making its actor held supersedes it ("Research-tool changes").
+  `proposed: false`), in `backlog` (AB-580; researcher 0.9.0 and older file
+  them in `ready`). Making the actor held makes new flags proposed
+  ("Research-tool changes").
 
 Until this design ships, a lead answers a flag by adding the label
 `relevant` or `not-relevant` and completing the task with one sentence, as
@@ -711,10 +711,9 @@ so steps 1 and 2 apply on each server it posts to.
    a task leased by another actor is refused, as now (the tool passes no
    `force`, and a held actor cannot). Optional: skip the raise on a `done`
    or `canceled` task.
-5. The research tool's pending change that files new flags in `backlog`
-   instead of `ready` is superseded once its actor is held: a held actor's
-   `create_task` puts the task in `backlog` whatever state it asks for.
-   Close it when step 1 is done.
+5. `match post` asks for `backlog` (AB-580). This needs no change once its
+   actor is held: a held actor's `create_task` puts the task in `backlog`
+   whatever state it asks for.
 
 ### Existing flags
 
@@ -1081,8 +1080,8 @@ the same costs (`docs/journal/2026-12-08-experiment-tasks.md`, Decisions).
 
 #### Option 2: `search_tasks` leaves waiting flags out by default
 
-Flags keep their state, `backlog` (or `ready` until the research tool's
-change is made). `search_tasks` (and `GET /api/tasks`) gains
+Flags keep their state, `backlog` (or `ready` for those filed by researcher
+0.9.0 and older). `search_tasks` (and `GET /api/tasks`) gains
 `include_flags`. With it unset, the rule depends on the states the call asks
 for, whether through `open_only` or `states`:
 
@@ -1216,8 +1215,9 @@ What each other reader sees, with no change to it:
   task" and `maintain`'s text search before filing a task can match a flag;
   its title starts with `research:` and its body asks whether a paper is
   relevant, and whether an agent tells that apart from work is not tested.
-- An agent listing `ready` with `search_tasks` sees flags while the research
-  tool still files in `ready`, and not after its change to `backlog`.
+- An agent listing `ready` with `search_tasks` sees the open flags that
+  researcher 0.9.0 and older filed, and not those filed in `backlog` since
+  (AB-580).
 - The research tool: no change at all, in what it calls or what it reads.
 - `maintain`'s all-tasks read returns flags and keeps missing AB's oldest
   done tasks, so this option fails that criterion until the read is paged.

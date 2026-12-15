@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-14
-updated: 2026-12-14
+updated: 2026-12-15
 task: AB-523
 branch: task/ab-523
 prs: []
@@ -438,6 +438,35 @@ commit that adds this paragraph:
 - A work column's "+N more" link keeping `?proposed=false` was untested.
   `the_board_shows_the_inbox_apart` asserts it, and fails when the link is
   built without the filter (one run).
+
+## Interim backlog state for `match post` (AB-580, branch task/ab-580)
+
+Until the research tool's actor is held for the inbox switch-over, `match post`
+now passes `"state": "backlog"` instead of `"state": "ready"` to `create_task`
+(`crates/researcher/src/post.rs`), and the feedback design
+(`crates/researcher/docs/design-feedback.md`, "Task shape"), README
+(`crates/researcher/README.md`) and CLI help text (`crates/researcher/src/main.rs`)
+state `backlog`. Existing flags are unchanged.
+
+Verified in code and tests:
+
+- `answer` and `run_feedback` (`crates/researcher/src/post.rs`) treat every
+  state other than `done` and `canceled` as open, so ordinary and proposed
+  `backlog` flags count as open (`a_backlog_flag_is_counted_as_open` and
+  `answers_are_read_back` in `crates/researcher/tests/contract.rs`, and
+  `an_open_task_has_no_answer` in `crates/researcher/src/post.rs`).
+- `find` (`crates/researcher/src/post.rs`) calls `search_tasks` with
+  `open_only: false` and no state filter, and does not inspect `state`;
+  `a_lost_task_is_found_again` (`crates/researcher/tests/contract.rs`) recovers
+  both a `done` task and a `backlog` task.
+- Mutation checks: restoring `"state": "ready"` fails
+  `a_flag_becomes_a_task`, `a_backlog_flag_is_counted_as_open`,
+  `a_lost_task_is_found_again`, `answers_are_read_back`, and
+  `each_flag_becomes_one_task_in_its_profiles_project`; treating `backlog` as
+  closed in `answer` fails `an_open_task_has_no_answer`,
+  `a_backlog_flag_is_counted_as_open`, `answers_are_read_back`, and
+  `a_held_actors_flag_is_proposed`; adding `"states": ["ready"]` to `find`
+  fails `a_lost_task_is_found_again`.
 
 ## Left to do
 

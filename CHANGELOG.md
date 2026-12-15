@@ -39,10 +39,12 @@ package when that version is new.
   `actor-flags`. Deploy this release before the research tool's actor is
   made held (docs/design.md, "Research flags", upgrade order).
 - researcher: 0.9.1 is the first version built from this repository. It
-  behaves as 0.9.0 does and opens the same database, so an instance on 0.9.0
-  need not upgrade. Upgrading autobahn-server does not install or restart it.
-  As for any researcher upgrade, stop its timers and services and copy its
-  database first; the package does neither, and restarts nothing.
+  opens the same database as 0.9.0. Upgrading autobahn-server does not install
+  or restart it. As for any researcher upgrade, stop its timers and services
+  and copy its database first; the package does neither, and restarts nothing.
+  `match post` now files new flags in `backlog`. Flags already filed keep
+  their state, so find open flags by the `research-flag` label, not by
+  `ready` (AB-580).
 
 ### Added
 
@@ -131,6 +133,9 @@ package when that version is new.
 
 ### Changed
 
+- researcher 0.9.1: `match post` now creates flag tasks in `backlog` instead of
+  `ready`, so new flags do not fill projects' ready queues before the tool's
+  actor is held (AB-580).
 - autobahn-client: recovery of a job whose supervisor died now finishes the
   job (AB-52). Before, it released the task with a note and uploaded no
   attempt, so a worker that had finished lost its work; on 2026-12-13 a
