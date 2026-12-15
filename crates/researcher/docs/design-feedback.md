@@ -3,9 +3,10 @@
 Status: proposed, 2026-12-11. The stream, `serve` and instance directories
 exist. Step 1 of the build order exists: the profile `autobahn` key, schema
 v11 (`posted`, `feedback`), `match post`, `match feedback`, and `daily.sh`
-running them when `[autobahn] post_from` is set. Of the web pages, the
-progress-by-day page exists ("Web UI" below). The rest of the
-feedback loop and the other pages do not.
+running them when `[autobahn] post_from` is set. So does step 3,
+`match labels --from-feedback`, which writes the answers as a labels file for
+`match eval`. Of the web pages, the progress-by-day page exists ("Web UI"
+below). The rest of the feedback loop and the other pages do not.
 
 ## Goal
 
@@ -244,7 +245,11 @@ answer can show from one example.
 ## Using the answers
 
 - `match labels --from-feedback` writes the answered pairs as a labels file.
-  `match eval` then measures any judge change against the leads' answers.
+  Built: a pair's line is its latest answer that is not `none`, a pair whose
+  answers are all `none` gets no line, and answers of a profile with no
+  profile file are left out, `match eval` refusing a label naming one. It runs
+  by hand, not on a timer. `match eval` then measures any judge change against
+  the leads' answers.
   Changes are quoted against the noise floor of the same configuration
   run several times, measured on the leads' labels once there are enough
   of them.
@@ -368,7 +373,7 @@ FTS5 table as well; a LIKE search scans all 1.08M rows. The bundled SQLite
    behind a token setting. Tested against a fake `/mcp` server that serves
    recorded responses.
 2. The progress-by-day page: built, from the schema-11 tables.
-3. `match labels --from-feedback`.
+3. `match labels --from-feedback`: built.
 4. The papers list and search page.
 5. `runs` and the rest of the progress page.
 6. Digest, paper and feedback pages, with the web feedback form.
