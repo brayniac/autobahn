@@ -149,7 +149,8 @@ An unloaded full run took 71 s, against 84 s before the change.
   (`6b0dd479-186-0-0badcafe`), so one copy's scan finds another copy's
   processes. This comes from running copies in parallel; CI runs one copy.
 - `recovery_stops_an_idle_worker` failed once under load: `wait_done`'s
-  timeout ran out with the phase still `recovering`.
+  timeout ran out with the phase still `recovering`. Fixed by AB-562, which
+  raised its wait from 10 s to 60 s: the recovery was slow, not stalled.
 - `recovery_stops_an_engine_the_watched_worker_starts` failed the same way
   once in the 96d5ec7 series. After a panic `Setup`'s `Drop` does not wait,
   so that run's hygiene check also listed the test's recovery, worker and a

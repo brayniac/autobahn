@@ -7674,8 +7674,12 @@ async fn recovery_stops_an_idle_worker() {
     let d2 = b2.build(&s);
     let t = std::time::Instant::now();
     d2.job(&job.id).await.unwrap();
-    let j = wait_done(&d2, &job.id, 10).await;
-    assert!(t.elapsed() < Duration::from_secs(10));
+    // 60 s, as most recovery tests wait. The finish runs about 40 short git
+    // processes, which took about 1 s on an idle machine and 7.5 to 9.8 s
+    // under load (AB-562). The limit still tests the idle deadline: without
+    // it the job would run to its 5 minute cap.
+    let j = wait_done(&d2, &job.id, 60).await;
+    assert!(t.elapsed() < Duration::from_secs(60));
     assert_eq!(j.end.as_deref(), Some("timed_out"), "{j:?}");
     assert!(wait_gone(wp, 2).await);
 }
