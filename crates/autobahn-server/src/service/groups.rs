@@ -101,7 +101,7 @@ fn slot_state(s: &str) -> SlotState {
     SlotState::parse(s).unwrap_or(SlotState::Replaced)
 }
 
-async fn group_row(conn: &mut SqliteConnection, id: &str) -> Result<Option<GroupRow>> {
+pub(crate) async fn group_row(conn: &mut SqliteConnection, id: &str) -> Result<Option<GroupRow>> {
     Ok(sqlx::query_as(group_row_sql!("WHERE id = ?"))
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -502,7 +502,11 @@ fn check_workers(workers: &[String]) -> Result<Vec<String>> {
 }
 
 /// A group id visible to `actor`: the row and its task.
-async fn visible_group(svc: &Service, actor: &Actor, id: &str) -> Result<(GroupRow, Task)> {
+pub(crate) async fn visible_group(
+    svc: &Service,
+    actor: &Actor,
+    id: &str,
+) -> Result<(GroupRow, Task)> {
     let not_found = || Error::NotFound(format!("group {id:?}"));
     let reference: Option<String> = sqlx::query_scalar(
         "SELECT p.key || '-' || t.number FROM attempt_groups g JOIN tasks t ON t.id = g.task_id \

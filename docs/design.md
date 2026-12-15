@@ -8785,8 +8785,9 @@ Status: approved by the owner on 2026-12-14 ("Owner decisions" below). The
 server part of stage 1 (implementation task 1, AB-535) is implemented:
 migration 0018, `crates/autobahn-server/src/service/groups.rs`, the group
 rules in `claim_task`, `release_task`, `update_task`, `complete_task` and
-the sweeper (`tasks.rs`), and group handoffs (`handoffs.rs`). Tasks 2 to 8
-(`select_attempt` and the group reads, the client, the export, the web UI
+the sweeper (`tasks.rs`), and group handoffs (`handoffs.rs`). So is task 2
+(AB-536): `select_attempt`, `list_groups`, `get_group` and the `catch_up`
+kinds (`selections.rs`). Tasks 3 to 8 (the client, the export, the web UI
 and the skills) are not. The text moved here from `docs/attempt-groups.md`
 (AB-518, PR #152). Bare file names are `dispatch.rs`, `supervisor.rs` and
 `complete.rs` in `crates/autobahn-client/src`, `tasks.rs`, `handoffs.rs`,
@@ -8865,6 +8866,40 @@ Where the implementation adds to or settles the design text below:
   The request field comes with the client's search (task 3).
 - The web UI's task page lists every handoff, group handoffs included;
   marking them is task 7.
+
+### As built: choosing and the reads (AB-536)
+
+Where `selections.rs` adds to or settles "Choosing":
+
+- An accepted attempt is one that succeeded, whose slot is not `replaced`
+  and whose newest review is `accept`. Only an accepted attempt can be
+  `chosen` or ranked, so a failed or replaced attempt is refused even with
+  an accept review.
+- A `ranking` lists every accepted attempt, whatever their number; a
+  partial one is refused. It is required when three or more are accepted,
+  with `chosen` null too. The default is `[[chosen], [the other]]`; with
+  `chosen` null it is one tier of every accepted attempt, and it is empty
+  when none is accepted.
+- `agent` and `model` are required. `chosen` must be present, as a string or
+  null.
+- Refused also for a held actor, a `done` or `canceled` task, a proposed
+  task, and a chosen attempt with no pushed commit.
+- "An actor of a job" is one that claimed a slot of the group or recorded
+  one of its attempts.
+- The chosen attempt's handoff is the one the attempt names, else the newest
+  group handoff with its job id as session id. The selection handoff's agent
+  has no session id, which keeps it out of the group. The reason is joined
+  to one line in its first line.
+- A selection changes `tasks.updated_at` only when it changes the state.
+- With `chosen` null a handoff is written only when the task's current
+  handoff is the one this group's previous selection wrote. Its code is the
+  group's repository, the base handoff's branch and the base commit; its
+  body is a first line with the reason, then the base handoff's body. A
+  newer handoff stays current.
+- Refused while the task has another `open` or `abandoning` group.
+- `select_attempt` returns an acknowledgement without the reason.
+  `list_groups` returns the newest 100 groups with their slots; `get_group`
+  returns `{group, attempts, selection}`.
 
 ### What happens today
 
@@ -9901,6 +9936,7 @@ Rules, checked by the server:
 
 - The group is `finished`, or `abandoned` with at least one attempt.
 - The task's `lease_actor_id` is null (section 1).
+- The task has no other `open` or `abandoning` group.
 - Every attempt of the group that succeeded and is not replaced has a
   review. Failed attempts need none.
 - `chosen`, when set, is an attempt of the group whose newest review is
@@ -9937,7 +9973,9 @@ Effects, in one database transaction:
   with a line saying so. It is not a group handoff, so it is the task's
   current handoff, and `pickup` and a later `dispatch` start from the
   chosen commit with no change to either.
-- With `chosen` null, the task goes to `ready`.
+- With `chosen` null, the task goes to `ready`. If the task's current
+  handoff is the one this group's previous selection wrote, a handoff at the
+  group's base replaces it, so the next job starts from the base.
 - An `attempt_selected` event with the group, chosen, ranking and reason.
 
 #### Reviewing the attempts
@@ -10483,10 +10521,11 @@ heading, the text of the first heading that has text, else empty; and
 `handoff.left_to_do`), `attempt_recorded` (outcome in `data`),
 `attempt_reviewed` (verdict in `data`), `lease_expired`, `doc_written`,
 `project_created`, `project_updated`, `project_renamed`,
-`workstream_created` and `workstream_updated`. The other
+`workstream_created`, `workstream_updated`, `group_created`,
+`group_abandoned` and `attempt_selected`. The other
 recorded kinds, `progress`, `lease_renewed`, `customer_created`,
-`training_opt_in_changed`, `training_changed` and `model_changed`, are left
-out. `holding` lists tasks with a live lease at `until`, with the holder.
+`training_opt_in_changed`, `training_changed`, `model_changed` and
+`group_jobs_added`, are left out. `holding` lists tasks with a live lease at `until`, with the holder.
 
 The window depends on `since` and `after_event`:
 
@@ -10579,6 +10618,7 @@ while writes fail.
 | `create_group`, `add_group_jobs`, `abandon_group` | An attempt group's record and slots, called by autobahn-client's dispatch. See "Attempt groups". |
 | `write_handoff`, `list_handoffs` | Checkpoint a task you hold, and read a task's handoffs. |
 | `list_attempts`, `review_attempt` | A task's worker runs, and a structured review of one. |
+| `select_attempt`, `list_groups`, `get_group` | Choose among an attempt group's attempts, and read groups, their attempts and the selection. See "Attempt groups". |
 | `search_knowledge`, `list_docs`, `read_doc`, `write_doc` | Knowledge base. |
 | `attention` | Everything waiting on a person across visible projects. See "Attention and catch-up". |
 | `catch_up` | Structured events since a time, an event id or your last catch-up, plus who holds what. See "Attention and catch-up". |
@@ -10597,6 +10637,7 @@ Write tools return an acknowledgement and never the text the caller sent:
 | `create_task`, `complete_task`, `accept_task` | `ref`, `project`, `title`, `state`, `priority`, `assignee`, `workstream`, `labels`, `lease_holder`, `lease_expires_at`, `updated_at`, `proposed`. No `body`, no `acceptance`. |
 | `update_task` | The same, and `changed`: the names of the fields the call set. |
 | `write_handoff` | `id`, `task`, `author`, `code`, `agent`, `created_at`. No `body`. |
+| `select_attempt` | `id`, `group`, `task`, `chosen`, `ranking`, `handoff_id`, `task_state`, `created_at`. No reason. |
 | `review_attempt` | `id`, `attempt`, `reviewer`, `verdict`, `findings` and `claims` as counts, `created_at`. No findings, claims or corrected handoff. |
 | `write_doc` | The doc summary (path, title, version). The body is not in the result. |
 | `claim_task`, `release_task`, `log_progress` | The whole task (`claim_task` also the latest handoff). The client reads the lease from them. |

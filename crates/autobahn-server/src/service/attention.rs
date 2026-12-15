@@ -27,12 +27,13 @@ pub const DEFAULT_CATCH_UP_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 const MAX_DETAIL_CHARS: usize = 2000;
 
 /// Event kinds `catch_up` reports. `progress`, `lease_renewed`,
-/// `customer_created`, `training_opt_in_changed`, `training_changed` and
-/// `model_changed` are left out. Progress notes and renewals are frequent and
-/// say little about what changed. The other four record account,
-/// data-retention and attempt-label changes that no task or doc depends on;
-/// `get_project` reports a project's effective training setting.
-const CATCH_UP_KINDS: [&str; 16] = [
+/// `customer_created`, `training_opt_in_changed`, `training_changed`,
+/// `model_changed` and `group_jobs_added` are left out. Progress notes and
+/// renewals are frequent and say little about what changed.
+/// `group_jobs_added` repeats what `get_group` shows. The other four record
+/// account, data-retention and attempt-label changes that no task or doc
+/// depends on; `get_project` reports a project's effective training setting.
+const CATCH_UP_KINDS: [&str; 19] = [
     "project_created",
     "project_updated",
     "project_renamed",
@@ -49,6 +50,9 @@ const CATCH_UP_KINDS: [&str; 16] = [
     "attempt_recorded",
     "attempt_reviewed",
     "lease_expired",
+    "group_created",
+    "group_abandoned",
+    "attempt_selected",
 ];
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]

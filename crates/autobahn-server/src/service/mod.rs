@@ -11,6 +11,7 @@ mod groups;
 mod handoffs;
 mod projects;
 pub mod scorecard;
+mod selections;
 mod tasks;
 mod training;
 mod workstreams;
@@ -22,6 +23,7 @@ pub use auth::{ActorSettings, LAST_USED_INTERVAL_MS, TokenInfo};
 pub use docs::DocScope;
 pub use groups::{GroupJobsAdded, MAX_GROUP_SLOTS, NewGroup};
 pub use projects::validate_key as validate_project_key;
+pub use selections::{MAX_LISTED_GROUPS, NewSelection};
 pub use tasks::{GroupClaim, NewTask, TaskFilter, TaskPatch};
 pub use training::{
     MAX_DIFF_BYTES, MAX_PROMPT_BYTES, MAX_TRAJECTORY_BYTES, TrainingAttempt, unsupported,

@@ -219,9 +219,8 @@ fn repeat_for_tool(tool: &str) -> Repeat {
     match tool {
         "whoami" | "get_task" | "list_handoffs" | "list_attempts" | "search_tasks"
         | "project_brief" | "list_projects" | "list_workstreams" | "list_docs" | "read_doc"
-        | "search_knowledge" | "attention" | "catch_up" | "log_progress" | "write_handoff" => {
-            Repeat::Safe
-        }
+        | "search_knowledge" | "attention" | "catch_up" | "list_groups" | "get_group"
+        | "log_progress" | "write_handoff" => Repeat::Safe,
         _ => Repeat::UnsentOnly,
     }
 }
