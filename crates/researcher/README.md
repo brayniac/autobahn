@@ -478,7 +478,9 @@ was retitled, had its link edited out of the body, or was given another
 profile's `research-<profile>` label before the search for it, 30 minutes or
 more after the last attempt, is created again. A pair whose call fails is
 tried again by a run 30 minutes or more after that attempt, not sooner, and
-the command exits 1. A row with a NULL `task_ref` is searched for whatever
+the command exits 1. A pair whose `posted` row cannot be written sends
+nothing and leaves no row, so the next run takes it as a pair never
+attempted. A row with a NULL `task_ref` is searched for whatever
 the pair's current verdict, and created again only if the pair is still a
 flag as above; otherwise the row is kept and searched for again 30 minutes
 later. A weak flag judged strong under the current prompt has its task
@@ -771,8 +773,11 @@ researcher --instance /var/lib/researcher serve
     day, else pending with how many are (in the covering set with the
     fewest); "no harvest log" on an instance filled by pulls. A set covers
     day D when its log has a row for any of D+1 to D+4, and a set with no
-    final day is left out, as `stats` leaves it out. Under each heatmap
-    are its total and its busiest day;
+    final day is left out, as `stats` leaves it out. So a set fetched once
+    for the 20th to the 26th covers the 16th to the 25th. It holds the 16th
+    to the 18th and the 23rd to the 25th at pending, because it lacks some
+    of their D+1 to D+4. Under each heatmap are its total and its busiest
+    day;
   - a table of every strong and weak flag, one row per (paper, profile):
     project (the profile's `autobahn` key, else the profile name), verdict,
     title (linked to arXiv), submission day, and task. The task is the

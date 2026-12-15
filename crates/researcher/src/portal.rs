@@ -1678,6 +1678,43 @@ mod tests {
         );
     }
 
+    /// What README.md states about a set that was fetched for a few days
+    /// only: it covers the four days before that stretch and the stretch
+    /// itself but its last day, and a covered day stays pending unless
+    /// that set has that day's four announce days final too.
+    #[test]
+    fn harvest_state_of_a_one_off_set_reaches_beyond_its_own_days() {
+        let d = |n| NaiveDate::from_ymd_opt(2026, 12, n).unwrap();
+        let log = |days: &[u32]| SetLog {
+            logged: days.iter().map(|n| d(*n)).collect(),
+            finals: days.iter().map(|n| d(*n)).collect(),
+        };
+        // cs is fetched every day and has a final row for the whole month;
+        // physics was fetched once, for the 20th to the 26th, so it covers
+        // the 16th to the 25th.
+        let month: Vec<u32> = (1..=31).collect();
+        let one_off = [20u32, 21, 22, 23, 24, 25, 26];
+        let logs = || [log(&month), log(&one_off)];
+        // Not covered: the 15th waits on cs alone, the 26th has no row for
+        // any of the 27th to the 30th.
+        assert_eq!(harvest_state(Some(&logs()), d(15)), Harvest::Final);
+        assert_eq!(harvest_state(Some(&logs()), d(26)), Harvest::Final);
+        // Covered just before the stretch: only part of D+1 to D+4 was
+        // fetched, so the day holds at pending.
+        assert_eq!(
+            harvest_state(Some(&logs()), d(16)),
+            Harvest::Pending { final_days: 1 }
+        );
+        // Covered before the stretch: the 19th has the 20th to the 23rd,
+        // all final, so it stays final; inside the stretch, the 25th has
+        // the 26th only.
+        assert_eq!(harvest_state(Some(&logs()), d(19)), Harvest::Final);
+        assert_eq!(
+            harvest_state(Some(&logs()), d(25)),
+            Harvest::Pending { final_days: 1 }
+        );
+    }
+
     #[test]
     fn dates_out_of_range_are_rejected() {
         for s in [

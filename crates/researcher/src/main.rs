@@ -1042,7 +1042,7 @@ fn main() -> Result<()> {
             );
             if r.failed + r.raise_failed > 0 {
                 bail!(
-                    "{} calls to {} failed; run match post again in 30 minutes or later. \
+                    "{} pairs failed against {}; run match post again in 30 minutes or later. \
                      Last error: {}",
                     r.failed + r.raise_failed,
                     ab.url,
