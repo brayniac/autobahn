@@ -10765,9 +10765,8 @@ canonical keys. An expected doc that does not exist, that `--user` cannot
 see, or that falls outside the question's own `project` or `customer` scope
 fails as an error in the question file rather than being scored as a miss.
 
-`search-eval` asks `Service::search_knowledge` for `k` hits (`limit = k`), so
-repeated hits for one doc (for example section-level hits) consume slots in the
-returned list and reduce the number of distinct docs scored. Scoring
+`search-eval` asks `Service::search_knowledge` for `k` hits (`limit = k`), which
+returns at most one hit per doc. Scoring
 (`autobahn_server::search_eval::score`) reads only `customer`, `project` and
 `path` from each `DocHit` and ranks by distinct doc (first appearance wins), so
 repeated hits for the same doc do not shift later distinct docs down. Per

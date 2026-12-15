@@ -2940,6 +2940,45 @@ async fn search_knowledge_weights_section_heading_above_body() {
 }
 
 #[tokio::test]
+async fn search_knowledge_limit_keeps_the_best_docs() {
+    let w = world().await;
+    let scope = DocScope {
+        project: Some("WEB".into()),
+        customer: None,
+    };
+    // The best match is written last and its path sorts last, so neither
+    // insertion order nor path order selects it.
+    let docs = [
+        (
+            "notes/a",
+            "Routing with one mention of quasar among other words.",
+        ),
+        (
+            "notes/b",
+            "Storage with one mention of quasar among other words.",
+        ),
+        (
+            "notes/c",
+            "Logging with one mention of quasar among other words.",
+        ),
+        ("notes/z", "quasar quasar quasar"),
+    ];
+    for (path, body) in docs {
+        w.svc
+            .write_doc(&w.alice, &scope, path, "Shared Guide", body, "", None)
+            .await
+            .unwrap();
+    }
+    let hits = w
+        .svc
+        .search_knowledge(&w.alice, "quasar", &scope, 1)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].path, "notes/z", "{hits:?}");
+}
+
+#[tokio::test]
 async fn search_knowledge_caps_query_terms_and_section_heading() {
     let w = world().await;
     let scope = DocScope {

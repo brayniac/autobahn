@@ -104,7 +104,7 @@ pub(crate) fn validate_path(path: &str) -> Result<()> {
 /// `binary_search`.
 const STOPWORD_NT_BASES: &[&str] = &[
     "ain", "aren", "can", "couldn", "didn", "doesn", "don", "hadn", "hasn", "haven", "isn",
-    "mustn", "needn", "shan", "shouldn", "wasn", "weren", "won", "wouldn",
+    "mightn", "mustn", "needn", "oughtn", "shan", "shouldn", "wasn", "weren", "won", "wouldn",
 ];
 
 fn is_stopword(word: &str) -> bool {
@@ -142,18 +142,19 @@ pub(crate) fn knowledge_fts_query(text: &str) -> Option<String> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some((base, rest)) = trimmed.split_once(is_apostrophe) {
-            if !base.is_empty() && !rest.contains(is_apostrophe) && is_contraction_suffix(rest) {
-                let stop = is_stopword(base)
-                    || (rest.eq_ignore_ascii_case("t") && is_stopword_nt_base(base));
-                tokens.push((base, stop));
-                continue;
+        let (stem, negative) = match trimmed.rsplit_once(is_apostrophe) {
+            Some((stem, rest)) if is_contraction_suffix(rest) => {
+                (stem, rest.eq_ignore_ascii_case("t"))
             }
-            for part in trimmed.split(is_apostrophe).filter(|p| !p.is_empty()) {
-                tokens.push((part, is_stopword(part)));
+            _ => (trimmed, false),
+        };
+        for part in stem.split(is_apostrophe) {
+            // FTS5's tokenizer drops `_`, so a part made only of `_` matches
+            // nothing.
+            if part.chars().any(char::is_alphanumeric) {
+                let stop = is_stopword(part) || (negative && is_stopword_nt_base(part));
+                tokens.push((part, stop));
             }
-        } else {
-            tokens.push((trimmed, is_stopword(trimmed)));
         }
     }
     if tokens.is_empty() {
@@ -682,7 +683,9 @@ impl Service {
         // (doc_id UNINDEXED, position UNINDEXED, title, heading, body).
         // Keep `heading`, `body` and `snippet()` out of the first scan so a
         // broad OR query does not load section text or compute snippets for
-        // rows dropped by deduplication or `LIMIT`.
+        // rows dropped by deduplication or `LIMIT`. In the outer query,
+        // `CROSS JOIN` and the unary `+` make SQLite scan the matches once
+        // instead of running the `MATCH` again for each chosen row.
         let mut qb = QueryBuilder::<Sqlite>::new(
             "WITH ranked AS ( \
                 SELECT doc_sections_fts.rowid AS rowid, d.id AS doc_id, \
@@ -723,13 +726,13 @@ impl Service {
                    doc_sections_fts.heading, doc_sections_fts.body, \
                    COALESCE(NULLIF(snippet(doc_sections_fts, 4, '[', ']', '…', 16), ''), \
                             snippet(doc_sections_fts, -1, '[', ']', '…', 16)) AS snippet \
-            FROM chosen ch \
-            CROSS JOIN doc_sections_fts \
+            FROM doc_sections_fts \
+            CROSS JOIN chosen ch \
             WHERE doc_sections_fts MATCH ",
         );
         qb.push_bind(q);
         qb.push(
-            " AND doc_sections_fts.rowid = ch.rowid \
+            " AND ch.rowid = +doc_sections_fts.rowid \
             ORDER BY ch.score ASC, ch.customer ASC, ch.project ASC, ch.path ASC",
         );
         let rows: Vec<DocHitRow> = qb.build_query_as().fetch_all(&self.pool).await?;
@@ -780,6 +783,25 @@ mod tests {
                 assert!(pair[0] < pair[1], "not sorted: {} >= {}", pair[0], pair[1]);
             }
         }
+    }
+
+    #[test]
+    fn knowledge_query_handles_names_with_apostrophes_and_bare_underscores() {
+        assert_eq!(
+            knowledge_fts_query("O'Brien's notes"),
+            Some("\"O\" OR \"Brien\"* OR \"notes\"*".into())
+        );
+        assert_eq!(
+            knowledge_fts_query("mightn't oughtn\u{2019}t latency"),
+            Some("\"latency\"*".into())
+        );
+        assert_eq!(knowledge_fts_query("won's"), Some("\"won\"*".into()));
+        assert_eq!(
+            knowledge_fts_query("won's latency"),
+            Some("\"won\"* OR \"latency\"*".into())
+        );
+        assert_eq!(knowledge_fts_query("why _"), Some("\"why\"*".into()));
+        assert_eq!(knowledge_fts_query("_"), None);
     }
 
     #[test]

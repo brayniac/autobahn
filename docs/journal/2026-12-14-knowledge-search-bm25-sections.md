@@ -61,9 +61,9 @@ Landed in `d5e4549`, `90343f6` and `080a58a`:
   (PARTITION BY doc_id ORDER BY score ASC, position ASC)` so at most one hit
   per doc is returned and applies `LIMIT` over docs. After dedup and `LIMIT`,
   the outer query joins `doc_sections_fts` by `rowid` with a second `MATCH` on
-  the same query in the same statement (`EXPLAIN QUERY PLAN`: `VIRTUAL TABLE
-  INDEX 0:=M5`) to fetch `heading`, `body` and `snippet()` only for the chosen
-  rows. `snippet()` prefers column 4 (`body`) and falls back to `-1` when the
+  the same query in the same statement to fetch `heading`, `body` and
+  `snippet()` only for the chosen rows. `CROSS JOIN` and a unary `+` on
+  `rowid` make SQLite scan the matches once. `snippet()` prefers column 4 (`body`) and falls back to `-1` when the
   section body is empty.
 - `DocHit` (`crates/autobahn-server/src/model.rs`) keeps `customer`, `project`,
   `path`, `title` and `snippet`, and adds `section_heading: Option<String>`
@@ -74,7 +74,7 @@ Landed in `d5e4549`, `90343f6` and `080a58a`:
   heading cap, that a match can lie past the `section_text` cut (shown only in
   `snippet`), and that a piece of a split section is not marked as cut unless
   that piece itself exceeds 1,500 characters.
-- 15 unit tests in `service/docs.rs`, 13 integration tests and 1 ignored
+- 16 unit tests in `service/docs.rs`, 14 integration tests and 1 ignored
   benchmark in `crates/autobahn-server/tests/service.rs`, and structured
   response assertions in `crates/autobahn-server/tests/mcp.rs`.
 
@@ -121,6 +121,15 @@ cargo test --release --locked -p autobahn-server --test service search_knowledge
   only the 10 chosen rowids): median `0.0681 s` (min `0.0270 s`, max
   `0.0856 s`; runs `0.0681 s`, `0.0826 s`, `0.0270 s`, `0.0856 s`, `0.0641 s`).
 
+The second review found that the outer query as written in `90343f6` ran the
+`MATCH` once per chosen row, which repeats the prefix expansion. On a synthetic
+vocabulary of 30,000 words sharing eight 3-letter prefixes, a query of two such
+prefixes with `limit = 100` took 2.33 CPU s, against 0.25 s before `90343f6` and
+0.10 s with one scan (Python's SQLite, one corpus). The outer query now scans
+the matches once. On the benchmark above, four alternating pairs of release runs
+gave medians of 0.056, 0.208, 0.100 and 0.092 s with one `MATCH` per row and
+0.061, 0.033, 0.053 and 0.020 s with one scan, on a heavily loaded machine.
+
 ## Decisions
 
 - **BM25 weights `(0.0, 0.0, 5.0, 2.0, 1.0)` for `(doc_id, position, title,
@@ -150,15 +159,15 @@ cargo test --release --locked -p autobahn-server --test service search_knowledge
   `'ve`)**: splitting strictly on non-alphanumerics turned `"doesn't"` into
   `doesn` + `t` and `"it's"` into `it` + `s`, leaving bare `"t"` and `"s"`
   terms that matched every contraction or possessive in the index. Stripping
-  the suffix on apostrophe-bearing tokens removes those orphan tokens while
+  the suffix on apostrophe-bearing tokens removes those leftover terms while
   keeping standalone `"t"`/`"s"` searchable, and checking negative `'t`
   contraction stems (`doesn't`, `don't`, `won't`, etc.) only when written with
   `'t` drops them as stopwords without dropping standalone words like `"won"`.
 - **Cap distinct query terms at 64 (`MAX_QUERY_TERMS`) and `section_heading` at
   200 characters (`MAX_SECTION_HEADING_CHARS`)**: bounding distinct terms after
-  stopword removal prevents pathologically long queries from building huge FTS5
-  OR trees, and capping `section_heading` prevents an oversized ATX heading line
-  from bloating responses.
+  stopword removal prevents a long query from building an OR expression
+  with thousands of terms, and capping `section_heading` prevents an oversized ATX heading line
+  from making a response arbitrarily large.
 - **Punctuation-only queries return an empty list**: after validating any
   explicit customer or project scope, a query with no alphanumeric/`_` tokens
   (such as a lone `-` or `*`) returns `Ok(vec![])` rather than an error, so
@@ -196,5 +205,7 @@ cargo test --release --locked -p autobahn-server --test service search_knowledge
 
 ## Left to do
 
-Nothing for AB-582. Evaluate ranking quality and tune weights or stopwords once
-AB-581's evaluation tool is available.
+Nothing for AB-582. On the synthetic `search-eval` fixture at `k = 5` (19 scored
+questions), recall@1 is 0.789, recall@5 is 0.895 and MRR@5 is 0.833, against
+0.316 for all three with the previous search; both control questions return
+hits. Run `search-eval` on real questions before changing weights or stopwords.
