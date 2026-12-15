@@ -23,7 +23,7 @@ projects' task numbers collide. Refs are stored outside the database, so every
 ## What landed
 
 - Design: `docs/design.md`, "Merging a project into another".
-- Migration `0020_project_merge.sql`: tables `task_ref_aliases` and
+- Migration `0021_project_merge.sql`: tables `task_ref_aliases` and
   `workstream_slug_aliases`; columns `project_key_aliases.merged` and
   `.doc_prefix`, `projects.merged_into` and `tasks.training_withheld`.
 - `Service::merge_project` in `crates/autobahn-server/src/service/merge.rs`,
@@ -85,7 +85,7 @@ fixed on this branch:
   a merged key's `doc_prefix` on `/d/OLD/...` and `/d.json/OLD/...`; fixed by
   passing the typed key.
 - Colliding workstream slugs under a merged key acted on the destination's
-  workstream; fixed with `workstream_slug_aliases` in migration 0020 and lookups
+  workstream; fixed with `workstream_slug_aliases` in migration 0021 and lookups
   in `create_task`, `update_task`, `update_workstream`, `search_tasks`,
   `search_tasks_page`, `workstream_state_counts` and the web board's `?ws=`.
 - `refuse_merged` (`service/projects.rs`) followed only one `merged_into` hop
@@ -99,8 +99,8 @@ fixed on this branch:
 - `--help` (`main.rs`) and `README.md` said `--dry-run` writes nothing; both
   now state that it applies pending migrations and changes nothing else.
 
-The other two needed no change here: `task/ab-537` also adds a migration 0020,
-so the second of the two to merge renumbers, and the research tool compares
+The other two needed no change here: `task/ab-537` also adds a migration, so
+it takes the next free number when it merges, and the research tool compares
 returned refs with the ones it stored, which differ after a merge.
 
 ## Ruled out
@@ -160,7 +160,8 @@ unset: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
 `merge`, 74 in `web` + 1 ignored screenshot helper) and
 `cargo test -p autobahn-client --test supervisor merged_key` (1 passed) all
 passed. `origin/main` still stops at migration `0019_files_flags.sql`, so
-`0020_project_merge.sql` kept its number.
+the migration was still 0020. It became `0021_project_merge.sql` when #169
+(`0020_doc_sections_fts.sql`) merged first.
 
 Not tested: `record_attempt` and `review_attempt` reading the task again under
 the write lock, which matters only when a merge commits between the two reads.

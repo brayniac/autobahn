@@ -408,7 +408,7 @@ async fn former_keys_resolve_over_mcp_and_the_api() {
         ),
         (
             "write_doc",
-            json!({ "project": "web", "path": "notes", "title": "Notes", "body": "notes", "message": "" }),
+            json!({ "project": "web", "path": "notes", "title": "Notes", "body": "## Details\nnotes body", "message": "" }),
         ),
         ("list_docs", scope.clone()),
         ("read_doc", json!({ "project": "web", "path": "notes" })),
@@ -434,6 +434,17 @@ async fn former_keys_resolve_over_mcp_and_the_api() {
         assert_ne!(r.is_error, Some(true), "{tool}: {t}");
         assert!(t.contains("SITE"), "{tool}: {t}");
         assert!(!t.contains("WEB-"), "{tool}: {t}");
+        if tool == "search_knowledge" {
+            let hit = &r.structured_content.as_ref().unwrap()["items"][0];
+            assert_eq!(hit["customer"], "acme");
+            assert_eq!(hit["project"], "SITE");
+            assert_eq!(hit["path"], "notes");
+            assert_eq!(hit["title"], "Notes");
+            assert_eq!(hit["section_heading"], "Details");
+            assert_eq!(hit["section_text"], "notes body");
+            assert_eq!(hit["section_truncated"], false);
+            assert!(hit["snippet"].as_str().unwrap().contains("[notes]"));
+        }
     }
     for (tool, args) in [
         ("list_handoffs", json!({ "task": "web-1" })),

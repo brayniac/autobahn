@@ -520,6 +520,28 @@ async fn a_merge_moves_everything_and_old_refs_resolve() {
     );
 }
 
+/// Knowledge search finds a moved doc at its new path, under either key.
+#[tokio::test]
+async fn search_knowledge_finds_moved_docs_under_either_key() {
+    let w = world().await;
+    doc(&w, "OLD", "notes", "# Pump\n\nthe flywheel spins")
+        .await
+        .unwrap();
+    merge(&w, "OLD", "NEW").await;
+    for key in ["OLD", "NEW"] {
+        let hits = w
+            .svc
+            .search_knowledge(&w.alice, "flywheel", &scope(key), 10)
+            .await
+            .unwrap();
+        let found: Vec<_> = hits
+            .iter()
+            .map(|h| (h.project.as_deref(), h.path.as_str()))
+            .collect();
+        assert_eq!(found, [(Some("NEW"), "old/notes")], "searched {key}");
+    }
+}
+
 /// A path under the old key means the moved doc, so a writer that still
 /// uses the old key does not overwrite the destination's doc.
 #[tokio::test]
