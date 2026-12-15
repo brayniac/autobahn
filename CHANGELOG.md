@@ -112,9 +112,9 @@ and a `v<digit>` tag builds the server's Debian package.
 - autobahn-server: `autobahn-server search-eval` measures `search_knowledge`
   retrieval (recall@1, recall@k, MRR@k, zero-hit questions and controls) from a
   TOML question file, running as `--user` so customer visibility applies, with
-  `--k` (default 5) and `--json` output (AB-581). Missing or invisible expected
-  docs fail as question-file errors rather than misses, and scoring ranks by
-  distinct doc (`customer`, `project`, `path`). Run against a copy of a live
+  `--k` (default 5) and `--json` output (AB-581). Missing, invisible, or
+  out-of-scope expected docs fail as question-file errors rather than misses,
+  and scoring ranks by distinct doc (`customer`, `project`, `path`). Run against a copy of a live
   database because opening runs pending migrations. See `docs/design.md`,
   "Retrieval evaluation (`search-eval`)".
 

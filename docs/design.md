@@ -10614,8 +10614,9 @@ project, newest first and including progress notes, are in
 `GET /api/activity?customer=&project=&limit=` and in `project_brief`.
 
 There is no CLI subcommand for either query. `autobahn-server`'s CLI
-administers the database and has no caller identity; use the MCP tools or the
-JSON API with a token.
+administers the database and has no caller identity (the exception is
+`search-eval --user`, which evaluates search as a named user); use the MCP
+tools or the JSON API with a token.
 
 ## Docs and concurrency
 
@@ -10686,21 +10687,26 @@ expect = []
 ```
 
 Unknown keys anywhere in the file, duplicate question `id` values, empty `id` or
-`query` fields, and `expect` entries that do not set exactly one of `project` or
-`customer` with a non-empty `path` are refused.
+`query` fields, questions that set both `project` and `customer`, and `expect`
+entries that do not set exactly one of `project` or `customer` with a non-empty
+`path` are refused.
 
-Before running searches, `search-eval` resolves every expected doc through
-`Service::read_doc` as `--user` (resolving project aliases to canonical keys).
-An expected doc that does not exist or that `--user` cannot see fails as an
-error in the question file rather than being scored as a miss.
+Before running searches, `search-eval` resolves each question's scope and every
+expected doc through `Service::read_doc` as `--user` (resolving project aliases
+to canonical keys). An expected doc that does not exist, that `--user` cannot
+see, or that falls outside the question's own `project` or `customer` scope
+fails as an error in the question file rather than being scored as a miss.
 
-Scoring (`autobahn_server::search_eval::score`) reads only `customer`, `project`
-and `path` from each `DocHit` and ranks by distinct doc (first appearance wins),
-so repeated hits for the same doc (for example section-level hits) do not shift
-later docs down. Per question it reports the 1-based distinct-doc rank of the
-first expected doc within top `k` (or `miss` / `control`) and the returned hit
-count; totals report scored question count, recall@1, recall@k, MRR@k, scored
-questions with zero hits, control count, and controls that returned hits.
+`search-eval` asks `Service::search_knowledge` for `k` hits (`limit = k`), so
+repeated hits for one doc (for example section-level hits) consume slots in the
+returned list and reduce the number of distinct docs scored. Scoring
+(`autobahn_server::search_eval::score`) reads only `customer`, `project` and
+`path` from each `DocHit` and ranks by distinct doc (first appearance wins), so
+repeated hits for the same doc do not shift later distinct docs down. Per
+question it reports the 1-based distinct-doc rank of the first expected doc
+within top `k` (or `miss` / `control`) and the returned hit count; totals report
+scored question count, recall@1, recall@k, MRR@k, scored questions with zero
+hits, control count, and controls that returned hits.
 
 `search-eval` performs no database writes itself (it looks up `--user`'s human
 actor read-only via `Service::human_actor`), but opening the database through
