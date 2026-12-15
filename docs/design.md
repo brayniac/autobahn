@@ -70,7 +70,9 @@ same audit record whichever interface it came through.
   model, session id and machine that wrote it. Append-only; the newest one is
   current. See "Handoffs" below.
 - **doc**: markdown scoped to a customer or a project, addressed by a path such
-  as `architecture/overview`. Every write creates a `doc_version`.
+  as `architecture/overview`. Every write creates a `doc_version`. Atomic
+  cross-agent memories are designed separately in
+  [docs/memory.md](memory.md) (AB-585, design only).
 - **event**: append-only log of every mutation, with actor, scope and a JSON
   payload. Activity feeds, project briefs and task history are read from it.
 
@@ -10621,7 +10623,9 @@ JSON API with a token.
 
 `write_doc` takes an optional `base_version`. If it is given and does not
 match the current version, the write fails with a conflict and the caller
-must re-read. Agents are told to always pass it.
+must re-read. Agents are told to always pass it. The design for shared
+agent memories on top of the same SQLite store is in
+[docs/memory.md](memory.md) (AB-585, not yet implemented).
 
 The server opens a pool of connections (8) over one SQLite file in WAL
 mode. Readers do not block the writer, but only one connection writes at
