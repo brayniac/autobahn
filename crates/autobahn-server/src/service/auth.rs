@@ -166,6 +166,21 @@ impl Service {
             .ok_or_else(|| Error::NotFound(format!("actor {id}")))
     }
 
+    /// Look up `handle`'s human actor without writing to the database.
+    /// CLI-only (for example `search-eval --user`); API callers authenticate
+    /// with tokens.
+    pub async fn human_actor(&self, handle: &str) -> Result<Actor> {
+        let row: Option<ActorRow> = sqlx::QueryBuilder::new(ACTOR_SELECT)
+            .push(" WHERE u.handle = ")
+            .push_bind(handle)
+            .push(" AND a.kind = 'human'")
+            .build_query_as()
+            .fetch_optional(&self.pool)
+            .await?;
+        row.map(actor_from_row)
+            .ok_or_else(|| Error::NotFound(format!("user {handle:?}")))
+    }
+
     /// Issue a bearer token for `handle`'s human actor, or for the agent
     /// actor `agent` (created `trusted` if it does not exist). Returns the
     /// token, which is not stored and cannot be recovered.

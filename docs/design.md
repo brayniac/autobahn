@@ -10621,8 +10621,9 @@ project, newest first and including progress notes, are in
 `GET /api/activity?customer=&project=&limit=` and in `project_brief`.
 
 There is no CLI subcommand for either query. `autobahn-server`'s CLI
-administers the database and has no caller identity; use the MCP tools or the
-JSON API with a token.
+administers the database and has no caller identity (the exception is
+`search-eval --user`, which evaluates search as a named user); use the MCP
+tools or the JSON API with a token.
 
 ## Docs and concurrency
 
@@ -10654,6 +10655,73 @@ missing or at least a minute old (`LAST_USED_INTERVAL_MS`). If that write
 fails, the server logs a warning, serves the request, and the next request
 tries again. `token-list` shows the value: up to a minute behind, and more
 while writes fail.
+
+### Retrieval evaluation (`search-eval`)
+
+`autobahn-server search-eval` measures `Service::search_knowledge` retrieval
+against a TOML question file, running as `--user <HANDLE>` so admin status and
+customer visibility apply just as they do over MCP.
+
+Flags:
+- `--questions <FILE>`: path to the TOML question file.
+- `--user <HANDLE>`: user handle to search as.
+- `--k <N>`: cutoff rank `k` for recall@k and MRR@k (1..=100, default 5).
+- `--json`: print per-question results and totals as one JSON object instead of
+  a tab-separated table and summary.
+- `--db <DB>`: SQLite database path (global flag; refused if the file does not
+  exist so a typo does not create an empty database).
+
+Question file format:
+
+```toml
+[[question]]
+id = "deploy-steps"
+query = "how do I deploy the server"
+# optional scope, as in search_knowledge (`project` or `customer`)
+project = "WEB"
+# a hit on any one of these counts as found
+expect = [{ project = "WEB", path = "runbooks/deploy" }]
+
+[[question]]
+id = "onboarding-vpn"
+query = "new engineer vpn certificate"
+# customer-level doc
+expect = [{ customer = "acme", path = "onboarding/access" }]
+
+[[question]]
+id = "control-unrelated"
+query = "iOS push notification certificate"
+# empty expect marks a control: reported separately, not counted in recall
+expect = []
+```
+
+Unknown keys anywhere in the file, duplicate question `id` values, empty `id` or
+`query` fields, questions that set both `project` and `customer`, and `expect`
+entries that do not set exactly one of `project` or `customer` with a non-empty
+`path` are refused.
+
+Before running searches, `search-eval` resolves each question's scope
+(`Service::resolve_project` or `Service::resolve_customer`) and reads every
+expected doc (`Service::read_doc`) as `--user`, resolving project aliases to
+canonical keys. An expected doc that does not exist, that `--user` cannot
+see, or that falls outside the question's own `project` or `customer` scope
+fails as an error in the question file rather than being scored as a miss.
+
+`search-eval` asks `Service::search_knowledge` for `k` hits (`limit = k`), so
+repeated hits for one doc (for example section-level hits) consume slots in the
+returned list and reduce the number of distinct docs scored. Scoring
+(`autobahn_server::search_eval::score`) reads only `customer`, `project` and
+`path` from each `DocHit` and ranks by distinct doc (first appearance wins), so
+repeated hits for the same doc do not shift later distinct docs down. Per
+question it reports the 1-based distinct-doc rank of the first expected doc
+within top `k` (or `miss` / `control`) and the returned hit count; totals report
+scored question count, recall@1, recall@k, MRR@k, scored questions with zero
+hits, control count, and controls that returned hits.
+
+`search-eval` performs no database writes itself (it looks up `--user`'s human
+actor read-only via `Service::human_actor`), but opening the database through
+`Service::open` sets WAL mode and runs any pending migrations, so run it against
+a copy of a live database rather than the live file.
 
 ## MCP tools
 
