@@ -36,6 +36,12 @@ and a `v<digit>` tag builds the server's Debian package.
   actor, so nothing counts as a research flag until an admin runs
   `actor-flags`. Deploy this release before the research tool's actor is
   made held (docs/design.md, "Research flags", upgrade order).
+- autobahn-server: migration 0020 drops `docs_fts` and adds `doc_sections_fts`,
+  indexing each doc's current version by markdown section (AB-582). No manual
+  step is needed: on the first start after upgrading, `Service::open` indexes
+  all existing docs in one transaction, and subsequent starts do nothing.
+  `DocHit` keeps `customer`, `project`, `path`, `title` and `snippet`, and adds
+  `section_heading`, `section_text` and `section_truncated`.
 
 ### Added
 
@@ -112,6 +118,17 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Changed
 
+- autobahn-server: `search_knowledge` now matches any significant query word
+  (OR instead of AND), drops common English stopwords unless every word is a
+  stopword, matches 1-2 character terms exactly while keeping prefix matching
+  for 3+ character terms, and ranks sections by FTS5 BM25 with title (5.0) and
+  section heading (2.0) weighted above body (1.0) (AB-582; `docs/design.md`,
+  "Knowledge search"). Docs are split into sections on markdown ATX headings
+  outside fenced code blocks (with preamble as its own section and sections
+  over 4,000 characters split at paragraph boundaries). Results return at most
+  one hit per doc (its best-matching section), `limit` counts docs, and each
+  `DocHit` includes `section_heading`, `section_text` (capped at 1,500
+  characters) and `section_truncated`. `search_tasks` keeps its AND behavior.
 - autobahn-client: recovery of a job whose supervisor died now finishes the
   job (AB-52). Before, it released the task with a note and uploaded no
   attempt, so a worker that had finished lost its work; on 2026-12-13 a

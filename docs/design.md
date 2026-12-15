@@ -10617,6 +10617,49 @@ There is no CLI subcommand for either query. `autobahn-server`'s CLI
 administers the database and has no caller identity; use the MCP tools or the
 JSON API with a token.
 
+## Knowledge search
+
+Knowledge docs are indexed by markdown section in `doc_sections_fts`
+(migration 0020, replacing the whole-doc `docs_fts` table). Each row holds one
+section of a doc's current version: `doc_id` (UNINDEXED), `position`
+(UNINDEXED), `title`, `heading` and `body`.
+
+- **Section splitting** (`service/docs.rs`, `split_sections`): a doc's body is
+  split on CommonMark ATX headings (`#` through `######`) outside fenced code
+  blocks (`autobahn_types::markdown::{atx_heading, fence_marker}`). Text before
+  the first heading is its own section with an empty heading. Sections longer
+  than 4,000 characters (`MAX_SECTION_CHARS`) are split at paragraph boundaries
+  (falling back to lines and characters for a single oversized block), keeping
+  the same heading with sequential positions. An empty body emits one empty
+  section so the doc remains searchable by title.
+- **Indexing and upgrade**: `write_doc` deletes and re-inserts the doc's
+  section rows in the same transaction as the write. On startup,
+  `Service::open_with` runs `ensure_doc_sections_indexed`, which checks whether
+  `doc_sections_fts` is empty while `docs` has rows; if so, it indexes every
+  doc's current version in one `BEGIN IMMEDIATE` transaction. Subsequent starts
+  see the table populated and do nothing without taking a write lock.
+- **Query building** (`knowledge_fts_query`): splits on characters other than
+  alphanumerics and `_`, drops a fixed list of common English stopwords (unless
+  every word in the query is a stopword, in which case all words are kept),
+  deduplicates case-insensitively, quotes every term so user input cannot cause
+  an FTS5 syntax error, and joins terms with `OR`. Terms of 3 or more
+  characters match as prefixes (`"term"*`); 1-2 character terms match exactly
+  (`"io"`, `"c"`) so they do not fan out across unrelated words under OR. A
+  query with no alphanumeric/`_` tokens (such as `-`) returns an empty list
+  after validating any explicit scope. `search_tasks` keeps its separate
+  `fts_query` with AND semantics.
+- **Ranking, visibility and results**: `search_knowledge` ranks matching
+  sections with `bm25(doc_sections_fts, 0.0, 0.0, 5.0, 2.0, 1.0)` (title 5.0,
+  section heading 2.0, body 1.0). Visibility (`push_visible`) and project or
+  customer scope filters apply inside the CTE before deduplication and `LIMIT`,
+  so docs of customers the actor is not a member of never enter the result set.
+  `ROW_NUMBER() OVER (PARTITION BY doc_id ORDER BY score ASC, position ASC)`
+  keeps at most one hit per doc (its best-matching section), and `limit` counts
+  docs. Each `DocHit` keeps `customer`, `project`, `path`, `title` and
+  `snippet`, and adds `section_heading` (`null` for preamble text before the
+  first heading), `section_text` (capped at 1,500 characters,
+  `MAX_SECTION_TEXT_CHARS`) and `section_truncated`.
+
 ## Docs and concurrency
 
 `write_doc` takes an optional `base_version`. If it is given and does not
@@ -10664,7 +10707,8 @@ while writes fail.
 | `write_handoff`, `list_handoffs` | Checkpoint a task you hold, and read a task's handoffs. |
 | `list_attempts`, `review_attempt` | A task's worker runs, and a structured review of one. |
 | `select_attempt`, `list_groups`, `get_group` | Choose among an attempt group's attempts, and read groups, their attempts and the selection. See "Attempt groups". |
-| `search_knowledge`, `list_docs`, `read_doc`, `write_doc` | Knowledge base. |
+| `search_knowledge` | Full-text search over knowledge docs by markdown section (OR with stopwords, weighted BM25, best section per doc). See "Knowledge search". |
+| `list_docs`, `read_doc`, `write_doc` | Knowledge base docs. |
 | `attention` | Everything waiting on a person across visible projects. See "Attention and catch-up". |
 | `catch_up` | Structured events since a time, an event id or your last catch-up, plus who holds what. See "Attention and catch-up". |
 
