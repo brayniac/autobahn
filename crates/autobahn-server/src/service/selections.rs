@@ -555,6 +555,15 @@ impl Service {
         .bind(now)
         .execute(&mut *tx)
         .await?;
+        // If a review of the chosen attempt already supplied a corrected
+        // handoff, index that instead of the copied uncorrected body.
+        if let (Some(_), Some(hid)) = (chosen_id, handoff_id.as_deref())
+            && let Some(corrected) =
+                super::docs::latest_corrected_handoff(&mut tx, &task.id, hid, None, &actor.id)
+                    .await?
+        {
+            super::docs::replace_handoff_sections(&mut tx, &task.id, hid, &corrected, now).await?;
+        }
         self.record(
             &mut tx,
             Some(actor),

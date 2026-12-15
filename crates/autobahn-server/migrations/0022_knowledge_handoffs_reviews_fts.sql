@@ -34,3 +34,6 @@ CREATE TABLE knowledge_backfill (
 INSERT INTO knowledge_backfill (source, done_at)
 SELECT 'doc', 0
 WHERE EXISTS (SELECT 1 FROM doc_sections_fts WHERE source = 'doc');
+
+CREATE INDEX group_selections_handoff ON group_selections (handoff_id)
+    WHERE handoff_id IS NOT NULL;

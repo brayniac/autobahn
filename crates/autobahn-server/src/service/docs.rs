@@ -544,11 +544,14 @@ async fn insert_review_findings(
 /// handoff, replace the indexed handoff text with the corrected text.
 ///
 /// Attempt-to-handoff tie rule:
-/// 1. If `attempts.handoff_id` is set, the attempt is tied only to that handoff.
+/// 1. If `attempts.handoff_id` is set, the attempt is tied to that handoff.
 /// 2. Otherwise, if `attempts.job_id` is set, the attempt is tied to a handoff
 ///    on the same task whose `session_id = attempts.job_id` and
 ///    `actor_id = attempts.actor_id`.
-/// 3. Otherwise the attempt cannot be tied to a handoff, and the original
+/// 3. In addition, a selection handoff written by `select_attempt` is tied to
+///    the chosen attempt recorded in `group_selections` (`handoff_id = h.id`
+///    and `chosen_attempt_id = a.id`).
+/// 4. Otherwise the attempt cannot be tied to a handoff, and the original
 ///    handoff text stays indexed.
 pub(crate) async fn index_review_in_tx(
     conn: &mut SqliteConnection,
@@ -567,7 +570,7 @@ pub(crate) async fn index_review_in_tx(
         let latest: Option<(String, String, Option<String>)> = sqlx::query_as(
             "SELECT id, actor_id, session_id FROM handoffs \
              WHERE task_id = ? AND group_id IS NULL \
-             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+             ORDER BY created_at DESC, id DESC LIMIT 1",
         )
         .bind(task_id)
         .fetch_optional(&mut *conn)
@@ -579,14 +582,28 @@ pub(crate) async fn index_review_in_tx(
                     .fetch_optional(&mut *conn)
                     .await?;
             if let Some((attempt_handoff_id, attempt_job_id, attempt_actor_id)) = attempt {
-                let tied = match attempt_handoff_id.as_deref() {
+                let direct_tie = match attempt_handoff_id.as_deref() {
                     Some(ah) => ah == latest_id,
                     None => attempt_job_id.as_deref().is_some_and(|j| {
                         latest_session_id.as_deref() == Some(j)
                             && attempt_actor_id == latest_actor_id
                     }),
                 };
-                if tied {
+                let selection_tie = if direct_tie {
+                    false
+                } else {
+                    sqlx::query_scalar(
+                        "SELECT EXISTS ( \
+                             SELECT 1 FROM group_selections \
+                             WHERE handoff_id = ? AND chosen_attempt_id = ? \
+                         )",
+                    )
+                    .bind(&latest_id)
+                    .bind(attempt_id)
+                    .fetch_one(&mut *conn)
+                    .await?
+                };
+                if direct_tie || selection_tie {
                     replace_handoff_sections(conn, task_id, &latest_id, corrected, now).await?;
                 }
             }
@@ -597,7 +614,7 @@ pub(crate) async fn index_review_in_tx(
 
 /// The newest non-null `corrected_handoff` from a review of an attempt tied to
 /// `handoff_id` under the attempt-to-handoff tie rule.
-async fn latest_corrected_handoff(
+pub(crate) async fn latest_corrected_handoff(
     conn: &mut SqliteConnection,
     task_id: &str,
     handoff_id: &str,
@@ -618,6 +635,11 @@ async fn latest_corrected_handoff(
                    AND ?3 IS NOT NULL \
                    AND a.job_id = ?3 \
                    AND a.actor_id = ?4 \
+               ) \
+               OR EXISTS ( \
+                   SELECT 1 FROM group_selections gs \
+                   WHERE gs.handoff_id = ?2 \
+                     AND gs.chosen_attempt_id = a.id \
                ) \
            ) \
          ORDER BY r.created_at DESC, r.rowid DESC \
@@ -673,10 +695,10 @@ impl Service {
                 "SELECT h.task_id, h.id, h.actor_id, h.session_id, h.body \
                  FROM handoffs h \
                  WHERE h.group_id IS NULL \
-                   AND h.rowid = ( \
-                       SELECT h2.rowid FROM handoffs h2 \
+                   AND h.id = ( \
+                       SELECT h2.id FROM handoffs h2 \
                        WHERE h2.task_id = h.task_id AND h2.group_id IS NULL \
-                       ORDER BY h2.created_at DESC, h2.rowid DESC LIMIT 1 \
+                       ORDER BY h2.created_at DESC, h2.id DESC LIMIT 1 \
                    )",
             )
             .fetch_all(&mut *tx)

@@ -2169,3 +2169,430 @@ async fn query_plan_uses_single_fts_scan_in_outer_cross_join() {
         "outer query must scan doc_sections_fts once before probing chosen:\n{plan}"
     );
 }
+
+async fn setup_single_attempt_group(
+    w: &World,
+    task: &str,
+    group_id: &str,
+    job_id: &str,
+    group_handoff_body: &str,
+) -> String {
+    w.svc
+        .claim_task(&w.worker, task, None, None)
+        .await
+        .unwrap();
+    let base_h = w
+        .svc
+        .write_handoff(
+            &w.worker,
+            task,
+            &NewHandoff {
+                body: "## Decisions\nbase_before_selection".into(),
+                code: Some(CodeRef {
+                    repo: "https://example.invalid/repo.git".into(),
+                    branch: Some("task/web-base".into()),
+                    commit: "1111111".into(),
+                }),
+                agent: None,
+            },
+        )
+        .await
+        .unwrap();
+    w.svc
+        .release_task(&w.worker, task, Some(TaskState::Ready), None, None, false)
+        .await
+        .unwrap();
+    w.svc
+        .create_group(
+            &w.alice,
+            &NewGroup {
+                group: group_id.into(),
+                task: task.into(),
+                repo: "https://example.invalid/repo.git".into(),
+                base_commit: "1111111".into(),
+                handoff_id: Some(base_h.id),
+                prompt_sha256: "a".repeat(64),
+                task_text_sha256: "b".repeat(64),
+                workers: vec!["w1".into()],
+            },
+        )
+        .await
+        .unwrap();
+    w.svc
+        .claim_task_in(
+            &w.worker,
+            task,
+            None,
+            Some(&AgentInfo {
+                agent: "worker-bot".into(),
+                model: Some("model-w".into()),
+                session_id: Some(job_id.into()),
+                machine: None,
+            }),
+            Some(&GroupClaim {
+                group: group_id.into(),
+                slot: 0,
+            }),
+        )
+        .await
+        .unwrap();
+    let group_h = w
+        .svc
+        .write_handoff(
+            &w.worker,
+            task,
+            &NewHandoff {
+                body: group_handoff_body.into(),
+                code: Some(CodeRef {
+                    repo: "https://example.invalid/repo.git".into(),
+                    branch: Some("task/web-g1".into()),
+                    commit: "2222222".into(),
+                }),
+                agent: Some(AgentInfo {
+                    agent: "worker-bot".into(),
+                    model: Some("model-w".into()),
+                    session_id: Some(job_id.into()),
+                    machine: None,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    w.svc
+        .release_task_job(
+            &w.worker,
+            task,
+            Some(TaskState::Review),
+            None,
+            None,
+            false,
+            Some(job_id),
+            None,
+        )
+        .await
+        .unwrap();
+    w.svc
+        .record_attempt(
+            &w.worker,
+            &sample_attempt(task, Some(group_h.id), Some(job_id.into()), None),
+        )
+        .await
+        .unwrap()
+        .id
+}
+
+#[tokio::test]
+async fn select_attempt_indexes_corrected_handoff_when_review_precedes_selection() {
+    let w = world().await;
+    let scope = DocScope {
+        project: Some("WEB".into()),
+        customer: None,
+    };
+    let t = create_ready_task(&w.svc, &w.alice, "WEB", "Selection Pre-Review").await;
+    let attempt_id = setup_single_attempt_group(
+        &w,
+        &t,
+        "g19a2b3c4-200-1-0a1b2c3d",
+        "19a2b3c4-200-2-0a1b2c3e",
+        "## Decisions\nselection_pre_false_claim",
+    )
+    .await;
+
+    // Review with corrected_handoff recorded BEFORE select_attempt.
+    w.svc
+        .review_attempt(
+            &w.bob,
+            &t,
+            &attempt_id,
+            &sample_review(
+                Verdict::Accept,
+                vec![],
+                vec![],
+                Some("## Decisions\nselection_pre_corrected_truth".into()),
+            ),
+        )
+        .await
+        .unwrap();
+
+    w.svc
+        .select_attempt(
+            &w.alice,
+            &NewSelection {
+                group: "g19a2b3c4-200-1-0a1b2c3d".into(),
+                chosen: Some(attempt_id),
+                ranking: None,
+                reason: "chosen with corrected handoff".into(),
+                agent: "lead".into(),
+                model: "model-l".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        w.svc
+            .search_knowledge(&w.alice, "selection_pre_false_claim", &scope, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "false claim removed by corrected_handoff must not become searchable on select_attempt"
+    );
+    let hits = w
+        .svc
+        .search_knowledge(&w.alice, "selection_pre_corrected_truth", &scope, 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].source, KnowledgeSource::Handoff);
+    assert_eq!(hits[0].task.as_deref(), Some(t.as_str()));
+    assert_eq!(hits[0].section_heading.as_deref(), Some("Decisions"));
+}
+
+#[tokio::test]
+async fn review_with_corrected_handoff_after_select_attempt_replaces_selection_handoff() {
+    let w = world().await;
+    let scope = DocScope {
+        project: Some("WEB".into()),
+        customer: None,
+    };
+    let t = create_ready_task(&w.svc, &w.alice, "WEB", "Selection Post-Review").await;
+    let attempt_id = setup_single_attempt_group(
+        &w,
+        &t,
+        "g19a2b3c4-201-1-0a1b2c3d",
+        "19a2b3c4-201-2-0a1b2c3e",
+        "## Decisions\nselection_post_false_claim",
+    )
+    .await;
+
+    // Initial accept review has no corrected_handoff.
+    w.svc
+        .review_attempt(
+            &w.bob,
+            &t,
+            &attempt_id,
+            &sample_review(Verdict::Accept, vec![], vec![], None),
+        )
+        .await
+        .unwrap();
+
+    w.svc
+        .select_attempt(
+            &w.alice,
+            &NewSelection {
+                group: "g19a2b3c4-201-1-0a1b2c3d".into(),
+                chosen: Some(attempt_id.clone()),
+                ranking: None,
+                reason: "chosen before correction".into(),
+                agent: "lead".into(),
+                model: "model-l".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        w.svc
+            .search_knowledge(&w.alice, "selection_post_false_claim", &scope, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Later review of the chosen attempt supplies a corrected_handoff.
+    w.svc
+        .review_attempt(
+            &w.bob,
+            &t,
+            &attempt_id,
+            &sample_review(
+                Verdict::Accept,
+                vec![],
+                vec![],
+                Some("## Decisions\nselection_post_corrected_truth".into()),
+            ),
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        w.svc
+            .search_knowledge(&w.alice, "selection_post_false_claim", &scope, 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "post-selection corrected_handoff must replace the selection handoff's indexed text"
+    );
+    let hits = w
+        .svc
+        .search_knowledge(&w.alice, "selection_post_corrected_truth", &scope, 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].source, KnowledgeSource::Handoff);
+    assert_eq!(hits[0].task.as_deref(), Some(t.as_str()));
+    assert_eq!(hits[0].section_heading.as_deref(), Some("Decisions"));
+}
+
+#[tokio::test]
+async fn startup_backfill_uses_corrected_handoff_for_selection_and_matches_latest_handoff_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("db").display());
+
+    {
+        let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+        let mut m = sqlx::migrate!("./migrations");
+        let before: Vec<_> = m
+            .migrations
+            .iter()
+            .filter(|x| x.version <= 21)
+            .cloned()
+            .collect();
+        m.migrations = Cow::Owned(before);
+        m.run(&pool).await.unwrap();
+
+        sqlx::query(
+            "INSERT INTO users (id, handle, display_name, is_admin, created_at) \
+             VALUES ('u1', 'alice', 'Alice', 0, 1000), ('u2', 'bob', 'Bob', 0, 1000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO actors (id, user_id, kind, name, created_at) \
+             VALUES ('a1', 'u1', 'human', 'alice', 1000), ('a2', 'u2', 'human', 'bob', 1000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO customers (id, slug, name, created_at) VALUES ('c1', 'acme', 'Acme', 1000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO customer_members (customer_id, user_id) VALUES ('c1', 'u1'), ('c1', 'u2')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO projects (id, customer_id, key, name, created_at, updated_at) \
+             VALUES ('p1', 'c1', 'WEB', 'Website', 1000, 1000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Task 1: selection handoff tied to chosen attempt via `group_selections`, where the
+        // chosen attempt's review has a `corrected_handoff`.
+        sqlx::query(
+            "INSERT INTO tasks (id, project_id, number, title, body, acceptance, state, priority, created_by, proposed, created_at, updated_at) \
+             VALUES ('t1', 'p1', 1, 'Backfill Selection', '', '', 'review', 2, 'a1', 0, 1000, 1000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO attempt_groups (id, task_id, created_by, created_at, repo, base_commit, prompt_sha256, task_text_sha256, workers, state, updated_at) \
+             VALUES ('g1', 't1', 'a1', 1500, 'https://example.invalid/repo.git', '1111111', 'aaaa', 'bbbb', '[\"w1\"]', 'finished', 1500)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO handoffs (id, task_id, actor_id, body, group_id, created_at) \
+             VALUES ('h-group', 't1', 'a1', '## Decisions\nbackfill_sel_false_claim', 'g1', 2000), \
+                    ('h-sel', 't1', 'a2', 'Attempt group g1: attempt att-g was selected. Reason: ok\n\n## Decisions\nbackfill_sel_false_claim', NULL, 2500)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO attempts (id, task_id, actor_id, agent, outcome, base_commit, handoff_id, prompt_sha256, group_id, created_at) \
+             VALUES ('att-g', 't1', 'a1', 'worker', 'succeeded', '1111111', 'h-group', 'deadbeef', 'g1', 2100)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO reviews (id, attempt_id, actor_id, verdict, findings, claims, corrected_handoff, created_at) \
+             VALUES ('rev-g', 'att-g', 'a2', 'accept', '[]', '[]', '## Decisions\nbackfill_sel_corrected_truth', 2200)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO group_selections (id, group_id, actor_id, chosen_attempt_id, ranking, reason, handoff_id, created_at) \
+             VALUES ('sel-1', 'g1', 'a2', 'att-g', '[[\"att-g\"]]', 'ok', 'h-sel', 2500)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Task 2: two non-group handoffs with identical `created_at` where id order differs
+        // from insertion (rowid) order. `get_task` orders by `created_at DESC, id DESC`, so
+        // 'h-tie-b' is latest even though 'h-tie-a' has a higher rowid.
+        sqlx::query(
+            "INSERT INTO tasks (id, project_id, number, title, body, acceptance, state, priority, created_by, proposed, created_at, updated_at) \
+             VALUES ('t2', 'p1', 2, 'Tie Order Task', '', '', 'review', 2, 'a1', 0, 1000, 1000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO handoffs (id, task_id, actor_id, body, created_at) \
+             VALUES ('h-tie-b', 't2', 'a1', '## Decisions\ntie_winner_by_id_desc', 5000), \
+                    ('h-tie-a', 't2', 'a1', '## Decisions\ntie_loser_higher_rowid', 5000)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        pool.close().await;
+    }
+
+    let svc = Service::open(&url).await.unwrap();
+    let alice = svc.actor_by_id("a1").await.unwrap();
+
+    // Selection backfill indexed the corrected handoff, not the copied false claim.
+    assert!(
+        svc.search_knowledge(&alice, "backfill_sel_false_claim", &DocScope::default(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let sel_hits = svc
+        .search_knowledge(
+            &alice,
+            "backfill_sel_corrected_truth",
+            &DocScope::default(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sel_hits.len(), 1, "{sel_hits:?}");
+    assert_eq!(sel_hits[0].source, KnowledgeSource::Handoff);
+    assert_eq!(sel_hits[0].task.as_deref(), Some("WEB-1"));
+
+    // Latest handoff tie-breaking matches `get_task` (`created_at DESC, id DESC`).
+    let detail = svc.get_task(&alice, "WEB-2").await.unwrap();
+    assert_eq!(
+        detail.latest_handoff.as_ref().map(|h| h.id.as_str()),
+        Some("h-tie-b")
+    );
+    let tie_winner = svc
+        .search_knowledge(&alice, "tie_winner_by_id_desc", &DocScope::default(), 10)
+        .await
+        .unwrap();
+    assert_eq!(tie_winner.len(), 1, "{tie_winner:?}");
+    assert_eq!(tie_winner[0].task.as_deref(), Some("WEB-2"));
+    assert!(
+        svc.search_knowledge(&alice, "tie_loser_higher_rowid", &DocScope::default(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
