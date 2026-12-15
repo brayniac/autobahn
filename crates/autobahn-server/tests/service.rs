@@ -2767,3 +2767,81 @@ async fn upgrade_from_migration_0019_indexes_existing_docs_once() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].section_heading.as_deref(), Some("Throughput"));
 }
+
+#[tokio::test]
+#[ignore = "a measurement; 400 docs and 6,000 sections"]
+async fn search_knowledge_bench_common_words() {
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("bench.db").display());
+    let svc = Service::open(&url).await.unwrap();
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "WEB", "Website", "", None)
+        .await
+        .unwrap();
+    let scope = DocScope {
+        project: Some("WEB".into()),
+        customer: None,
+    };
+
+    // 400 docs x 15 sections = 6,000 sections, each ~2,400 chars with two
+    // common query words ("throughput" and "latency") in every section.
+    let filler = "The service processes queued packets across worker threads while tracking throughput and latency counters for diagnostics. ";
+    // filler is 120 bytes; 20 repetitions = 2,400 chars per section.
+    let sec_body = filler.repeat(20);
+    assert_eq!(sec_body.chars().count(), 2_400);
+
+    let mut full_body = String::new();
+    for s in 0..15 {
+        full_body.push_str(&format!("## Section {s}\n{sec_body}\n\n"));
+    }
+
+    let build_start = Instant::now();
+    for d in 0..400 {
+        svc.write_doc(
+            &alice,
+            &scope,
+            &format!("bench/doc-{d:03}"),
+            &format!("Bench Doc {d}"),
+            &full_body,
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let section_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM doc_sections_fts")
+        .fetch_one(svc.pool())
+        .await
+        .unwrap();
+    assert_eq!(section_count, 6_000);
+    eprintln!(
+        "built corpus: 400 docs, {section_count} sections in {:.3} s",
+        build_start.elapsed().as_secs_f64()
+    );
+
+    // Warmup
+    let hits = svc
+        .search_knowledge(&alice, "throughput latency", &DocScope::default(), 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 10);
+
+    let mut times = Vec::new();
+    for i in 0..5 {
+        let t0 = Instant::now();
+        let hits = svc
+            .search_knowledge(&alice, "throughput latency", &DocScope::default(), 10)
+            .await
+            .unwrap();
+        let dt = t0.elapsed();
+        assert_eq!(hits.len(), 10);
+        eprintln!("run {i}: {:.4} s", dt.as_secs_f64());
+        times.push(dt.as_secs_f64());
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    eprintln!("median: {:.4} s (min {:.4} s, max {:.4} s)", times[2], times[0], times[4]);
+}
