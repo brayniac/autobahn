@@ -26,6 +26,12 @@ same audit record whichever interface it came through.
   git checkpoint and pickup, and dispatches headless workers under the
   person's billing policy (see "Local client" and "Dispatch" below).
 - `autobahn-types` holds the types both serialize.
+- `researcher` (`crates/researcher`) is a separate program, the research
+  tool: it harvests arXiv metadata, judges new papers against research
+  profiles with a local model, and files the ones it flags as tasks. It
+  talks to the server only through `/mcp`, with its own agent token, and has
+  its own version, `.deb`, database and upgrade steps
+  (`crates/researcher/README.md`). See "Research flags".
 
 ## Data model
 
@@ -71,7 +77,9 @@ same audit record whichever interface it came through.
   model, session id and machine that wrote it. Append-only; the newest one is
   current. See "Handoffs" below.
 - **doc**: markdown scoped to a customer or a project, addressed by a path such
-  as `architecture/overview`. Every write creates a `doc_version`.
+  as `architecture/overview`. Every write creates a `doc_version`. Atomic
+  cross-agent memories are designed separately in
+  [docs/memory.md](memory.md) (AB-585, design only).
 - **event**: append-only log of every mutation, with actor, scope and a JSON
   payload. Activity feeds, project briefs and task history are read from it.
 
@@ -455,9 +463,9 @@ owner are at the end of this section.
 
 ### What a flag is
 
-A research tool, kept in a separate private repository, judges arXiv papers
-against a project's profile and files each paper it flags as a task in that
-project with `create_task`:
+The research tool (`crates/researcher`) judges arXiv papers against a
+project's profile and files each paper it flags as a task in that project
+with `create_task`:
 
 - title `research: <paper title>`; the body holds the arXiv link, the
   abstract and the question "Is this paper relevant to KEY";
@@ -465,9 +473,9 @@ project with `create_task`:
 - priority 2 for a strong verdict and 3 otherwise; a weak flag whose verdict
   later turns strong is raised to 2 with `update_task`;
 - created by the tool's own actor, which is trusted (the flags in AB have
-  `proposed: false`), in `ready`. The owner decided on 2026-12-14 that new
-  flags go to `backlog`; the research tool's change for that is not made,
-  and making its actor held supersedes it ("Research-tool changes").
+  `proposed: false`), in `backlog` (AB-580; researcher 0.9.0 and older file
+  them in `ready`). Making the actor held makes new flags proposed
+  ("Research-tool changes").
 
 Until this design ships, a lead answers a flag by adding the label
 `relevant` or `not-relevant` and completing the task with one sentence, as
@@ -860,8 +868,7 @@ answered, or a decline of changed text produces a wrong answer.
 
 ### Research-tool changes
 
-Each is a task in the research tool's own project and repository, except
-the admin step. The research tool runs one token per instance, and each
+Each is a change to `crates/researcher`, except the admin step. The research tool runs one token per instance, and each
 instance posts to its own autobahn server (its `docs/design-feedback.md`),
 so steps 1 and 2 apply on each server it posts to.
 
@@ -950,10 +957,9 @@ so steps 1 and 2 apply on each server it posts to.
    a task leased by another actor is refused, as now (the tool passes no
    `force`, and a held actor cannot). Optional: skip the raise on a `done`
    or `canceled` task.
-5. The research tool's pending change that files new flags in `backlog`
-   instead of `ready` is superseded once its actor is held: a held actor's
-   `create_task` puts the task in `backlog` whatever state it asks for.
-   Close it when step 1 is done.
+5. `match post` asks for `backlog` (AB-580). This needs no change once its
+   actor is held: a held actor's `create_task` puts the task in `backlog`
+   whatever state it asks for.
 
 ### Existing flags
 
@@ -1195,8 +1201,8 @@ returns a bare array with no place for `next_cursor`.
 
 ### Implementation tasks to file
 
-In order. Tasks 1, 2, 6, 7, 8 and 9 are AB; 3 is the research tool's
-project; 4 and 5 are admin steps for the owner.
+In order. Tasks 1, 2, 6, 7, 8 and 9 are AB; 3 is in
+`crates/researcher`; 4 and 5 are admin steps for the owner.
 
 1. AB server and web UI: the `files_flags` actor setting, its migration
    and `actor-flags`; the `proposed` filter on
@@ -1320,8 +1326,8 @@ the same costs (`docs/journal/2026-12-08-experiment-tasks.md`, Decisions).
 
 #### Option 2: `search_tasks` leaves waiting flags out by default
 
-Flags keep their state, `backlog` (or `ready` until the research tool's
-change is made). `search_tasks` (and `GET /api/tasks`) gains
+Flags keep their state, `backlog` (or `ready` for those filed by researcher
+0.9.0 and older). `search_tasks` (and `GET /api/tasks`) gains
 `include_flags`. With it unset, the rule depends on the states the call asks
 for, whether through `open_only` or `states`:
 
@@ -1455,8 +1461,9 @@ What each other reader sees, with no change to it:
   task" and `maintain`'s text search before filing a task can match a flag;
   its title starts with `research:` and its body asks whether a paper is
   relevant, and whether an agent tells that apart from work is not tested.
-- An agent listing `ready` with `search_tasks` sees flags while the research
-  tool still files in `ready`, and not after its change to `backlog`.
+- An agent listing `ready` with `search_tasks` sees the open flags that
+  researcher 0.9.0 and older filed, and not those filed in `backlog` since
+  (AB-580).
 - The research tool: no change at all, in what it calls or what it reads.
 - `maintain`'s all-tasks read returns flags and keeps missing AB's oldest
   done tasks, so this option fails that criterion until the read is paged.
@@ -1553,7 +1560,7 @@ one project is added.
 - A typed column on `tasks` (`kind`, added with `ALTER TABLE ... ADD COLUMN`
   as `proposed` was in 0014): no rebuild, and `update_task` cannot clear it
   by replacing labels. It still needs a migration, a `create_task` field the
-  research tool must set (a change in its repository, after the server), and
+  research tool must set (a change in `crates/researcher`, released after the server), and
   the same reader changes as option 3. Resistance to removal is not wanted
   here: a lead who removes `research-flag` means the task is now work. The
   intake gate chose a column over a label for the opposite reason
@@ -5497,7 +5504,12 @@ never by its arguments:
 - "the worker left N process(es) on the [sweep] keep list; kept running:
   pid 2050 /opt/homebrew/bin/sccache in ..." (AB-80).
 - "processes the worker started were still running after the job-end kill:
-  ..." when the rounds ran out.
+  ..." names the processes of the last scan whose start time still reads as
+  found: ones that SIGKILL did not end within the rounds (at least 5 s, for
+  example a process in uninterruptible sleep, which is also in the "killed"
+  warning) and ones it could not be sent to (for example EPERM for another
+  user's process). One that exited after the last scan read it is not listed
+  (AB-195).
 - "processes not found to be this job's (...) have their working directory
   in the job directory and were left running: ..." for the rest.
 
@@ -10860,14 +10872,17 @@ project, newest first and including progress notes, are in
 `GET /api/activity?customer=&project=&limit=` and in `project_brief`.
 
 There is no CLI subcommand for either query. `autobahn-server`'s CLI
-administers the database and has no caller identity; use the MCP tools or the
-JSON API with a token.
+administers the database and has no caller identity (the exception is
+`search-eval --user`, which evaluates search as a named user); use the MCP
+tools or the JSON API with a token.
 
 ## Docs and concurrency
 
 `write_doc` takes an optional `base_version`. If it is given and does not
 match the current version, the write fails with a conflict and the caller
-must re-read. Agents are told to always pass it.
+must re-read. Agents are told to always pass it. The design for shared
+agent memories on top of the same SQLite store is in
+[docs/memory.md](memory.md) (AB-585, not yet implemented).
 
 The server opens a pool of connections (8) over one SQLite file in WAL
 mode. Readers do not block the writer, but only one connection writes at
@@ -10891,6 +10906,73 @@ missing or at least a minute old (`LAST_USED_INTERVAL_MS`). If that write
 fails, the server logs a warning, serves the request, and the next request
 tries again. `token-list` shows the value: up to a minute behind, and more
 while writes fail.
+
+### Retrieval evaluation (`search-eval`)
+
+`autobahn-server search-eval` measures `Service::search_knowledge` retrieval
+against a TOML question file, running as `--user <HANDLE>` so admin status and
+customer visibility apply just as they do over MCP.
+
+Flags:
+- `--questions <FILE>`: path to the TOML question file.
+- `--user <HANDLE>`: user handle to search as.
+- `--k <N>`: cutoff rank `k` for recall@k and MRR@k (1..=100, default 5).
+- `--json`: print per-question results and totals as one JSON object instead of
+  a tab-separated table and summary.
+- `--db <DB>`: SQLite database path (global flag; refused if the file does not
+  exist so a typo does not create an empty database).
+
+Question file format:
+
+```toml
+[[question]]
+id = "deploy-steps"
+query = "how do I deploy the server"
+# optional scope, as in search_knowledge (`project` or `customer`)
+project = "WEB"
+# a hit on any one of these counts as found
+expect = [{ project = "WEB", path = "runbooks/deploy" }]
+
+[[question]]
+id = "onboarding-vpn"
+query = "new engineer vpn certificate"
+# customer-level doc
+expect = [{ customer = "acme", path = "onboarding/access" }]
+
+[[question]]
+id = "control-unrelated"
+query = "iOS push notification certificate"
+# empty expect marks a control: reported separately, not counted in recall
+expect = []
+```
+
+Unknown keys anywhere in the file, duplicate question `id` values, empty `id` or
+`query` fields, questions that set both `project` and `customer`, and `expect`
+entries that do not set exactly one of `project` or `customer` with a non-empty
+`path` are refused.
+
+Before running searches, `search-eval` resolves each question's scope
+(`Service::resolve_project` or `Service::resolve_customer`) and reads every
+expected doc (`Service::read_doc`) as `--user`, resolving project aliases to
+canonical keys. An expected doc that does not exist, that `--user` cannot
+see, or that falls outside the question's own `project` or `customer` scope
+fails as an error in the question file rather than being scored as a miss.
+
+`search-eval` asks `Service::search_knowledge` for `k` hits (`limit = k`), so
+repeated hits for one doc (for example section-level hits) consume slots in the
+returned list and reduce the number of distinct docs scored. Scoring
+(`autobahn_server::search_eval::score`) reads only `customer`, `project` and
+`path` from each `DocHit` and ranks by distinct doc (first appearance wins), so
+repeated hits for the same doc do not shift later distinct docs down. Per
+question it reports the 1-based distinct-doc rank of the first expected doc
+within top `k` (or `miss` / `control`) and the returned hit count; totals report
+scored question count, recall@1, recall@k, MRR@k, scored questions with zero
+hits, control count, and controls that returned hits.
+
+`search-eval` performs no database writes itself (it looks up `--user`'s human
+actor read-only via `Service::human_actor`), but opening the database through
+`Service::open` sets WAL mode and runs any pending migrations, so run it against
+a copy of a live database rather than the live file.
 
 ## MCP tools
 

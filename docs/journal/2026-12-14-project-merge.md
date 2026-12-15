@@ -79,8 +79,8 @@ can reopen. Documented only: the source's `repo`, the client's
 `[resume.projects]` and `maintain` entries, exclusion lists, and upgrading the
 server before a dry run.
 
-An implementation review of 55643f0 on 2026-12-15 found five issues, all fixed
-on this branch:
+An implementation review of 55643f0 on 2026-12-15 had seven findings. Five are
+fixed on this branch:
 - `web/mod.rs` (`doc_data`) passed the resolved `p.key` to `read_doc`, bypassing
   a merged key's `doc_prefix` on `/d/OLD/...` and `/d.json/OLD/...`; fixed by
   passing the typed key.
@@ -98,6 +98,10 @@ on this branch:
   running during the merge.
 - `--help` (`main.rs`) and `README.md` said `--dry-run` writes nothing; both
   now state that it applies pending migrations and changes nothing else.
+
+The other two needed no change here: `task/ab-537` also adds a migration 0020,
+so the second of the two to merge renumbers, and the research tool compares
+returned refs with the ones it stored, which differ after a merge.
 
 ## Ruled out
 

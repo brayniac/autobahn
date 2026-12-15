@@ -1,0 +1,7 @@
+data: 
+id: 0/1
+retry: 3000
+
+data: {"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"{\"ref\":\"NET-1\",\"project\":\"NET\",\"title\":\"research: fixture capture (test task, ignore)\",\"state\":\"ready\",\"priority\":3,\"assignee\":null,\"workstream\":null,\"labels\":[\"research-flag\",\"research-test\"],\"lease_holder\":null,\"lease_expires_at\":null,\"updated_at\":\"2026-12-15T01:05:11Z\",\"proposed\":false}"}],"structuredContent":{"ref":"NET-1","project":"NET","title":"research: fixture capture (test task, ignore)","state":"ready","priority":3,"assignee":null,"workstream":null,"labels":["research-flag","research-test"],"lease_holder":null,"lease_expires_at":null,"updated_at":"2026-12-15T01:05:11Z","proposed":false},"isError":false}}
+id: 1/1
+
