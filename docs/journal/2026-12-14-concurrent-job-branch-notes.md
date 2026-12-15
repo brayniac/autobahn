@@ -1,6 +1,6 @@
 ---
 status: shipped
-opened: 2026-12-13
+opened: 2026-12-14
 updated: 2026-12-14
 task: AB-193
 branch: task/ab-193
@@ -74,8 +74,8 @@ marker, and the docs and tests for both.
   supervisors design, `docs/design.md`). Clients with other state directories
   hold locks this supervisor cannot see. Reopen if all clients of a repository
   are required to share a state directory.
-- A set difference of note texts between two snapshots (the first AB-193
-  attempt, not merged). A note has no job id, so a note that recurred in a
+- A set difference of note texts between two snapshots (the second AB-193
+  attempt, 3b5d9bd, not merged). A note has no job id, so a note that recurred in a
   second dispatch was dropped.
 
 ## Left to do

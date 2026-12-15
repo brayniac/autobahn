@@ -13,17 +13,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::brief::{ProjectBriefShort, ProjectBriefView, TaskAck, TaskItem, TaskView};
 use crate::model::{
-    Actor, AgentInfo, Attempt, Customer, Detail, Doc, DocHit, DocSummary, Handoff, HandoffAck,
-    NewHandoff, NewReview, Project, ProjectStatus, ReviewAck, Task, TaskState, Workstream,
-    WorkstreamState,
+    Actor, AgentInfo, Attempt, Customer, Detail, Doc, DocHit, DocSummary, Group, Handoff,
+    HandoffAck, JobOutcome, NewHandoff, NewReview, Project, ProjectStatus, ReviewAck, Task,
+    TaskState, Workstream, WorkstreamState,
 };
 use crate::service::accounting::{
     AttemptUsage, LeadMark, NewLeadUsage, ProjectUsage, RecordedLeadUsage, TaskUsage, UsageByDay,
 };
 use crate::service::scorecard::Scorecard;
 use crate::service::{
-    AttentionItem, CatchUp, CatchUpQuery, DocScope, NewTask, NewWorkstream, Service, TaskFilter,
-    TaskPatch, WorkstreamPatch,
+    AttentionItem, CatchUp, CatchUpQuery, DocScope, GroupClaim, GroupJobsAdded, NewGroup, NewTask,
+    NewWorkstream, Service, TaskFilter, TaskPatch, WorkstreamPatch,
 };
 
 const INSTRUCTIONS: &str = "autobahn tracks tasks and project knowledge for a team of people and agents.
@@ -289,6 +289,11 @@ pub struct ClaimArgs {
     pub lease_minutes: Option<i64>,
     /// Your agent name, model and session id.
     pub agent: Option<AgentInfo>,
+    /// Attempt group id, for a dispatched job filling a group slot. Needs
+    /// slot, and agent.session_id set to the job id.
+    pub group: Option<String>,
+    /// The group slot the job fills.
+    pub slot: Option<i64>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -397,6 +402,33 @@ pub struct ReleaseArgs {
     /// Release a lease held by another actor.
     #[serde(default)]
     pub force: bool,
+    /// The releasing dispatch job's id. Sent by autobahn-client on every
+    /// release a job makes.
+    pub job: Option<String>,
+    /// For a release made before the job's worker ran: canceled (by
+    /// cancel_job) or not_started.
+    pub job_outcome: Option<JobOutcome>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AddGroupJobsArgs {
+    /// Attempt group id.
+    pub group: String,
+    /// An id the client chooses for this call and sends unchanged on a
+    /// retry, so a retry does not add slots twice.
+    pub request: String,
+    /// Workers to add, one planned slot each.
+    pub workers: Vec<String>,
+    /// The job id this call re-runs. Needs exactly one worker.
+    pub replaces: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AbandonGroupArgs {
+    /// Attempt group id.
+    pub group: String,
+    /// Why, at most 4 KiB.
+    pub reason: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -818,9 +850,20 @@ impl Mcp {
         Parameters(p): Parameters<ClaimArgs>,
     ) -> Out<Claim> {
         let a = actor(&parts)?;
+        let group = match (p.group, p.slot) {
+            (None, None) => None,
+            (Some(group), Some(slot)) => Some(GroupClaim { group, slot }),
+            _ => return Err("group and slot are given together".to_string()),
+        };
         out(self
             .svc
-            .claim_task_with_handoff(&a, &p.task, p.lease_minutes, p.agent.as_ref())
+            .claim_task_with_handoff_in(
+                &a,
+                &p.task,
+                p.lease_minutes,
+                p.agent.as_ref(),
+                group.as_ref(),
+            )
             .await
             .map(|(task, latest_handoff)| Claim {
                 task,
@@ -1003,15 +1046,56 @@ impl Mcp {
         let a = actor(&parts)?;
         out(self
             .svc
-            .release_task(
+            .release_task_job(
                 &a,
                 &p.task,
                 p.state,
                 p.note.as_deref(),
                 p.handoff.as_ref(),
                 p.force,
+                p.job.as_deref(),
+                p.job_outcome,
             )
             .await)
+    }
+
+    #[tool(
+        description = "Create an attempt group: several dispatched jobs of one task from one base commit and one prompt, run one after another, one planned slot per worker. autobahn-client's dispatch calls it; a person or lead does not. Refused for a proposed, done or canceled task, an experiment task, a task with a lease (live or lapsed), or a task that already has an open or abandoning group. A repeat with the same group id and arguments returns the group."
+    )]
+    async fn create_group(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<NewGroup>,
+    ) -> Out<Group> {
+        let a = actor(&parts)?;
+        out(self.svc.create_group(&a, &p).await)
+    }
+
+    #[tool(
+        description = "Add planned slots to an attempt group, or re-run one job with replaces. Reopens a finished group. Refused while the task has a lease, once the group has a selection, on an abandoning or abandoned group, and on a finished group while the task has another open or abandoning group. A repeat with the same request id and arguments returns the slots it added."
+    )]
+    async fn add_group_jobs(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<AddGroupJobsArgs>,
+    ) -> Out<GroupJobsAdded> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .add_group_jobs(&a, &p.group, &p.request, &p.workers, p.replaces.as_deref())
+            .await)
+    }
+
+    #[tool(
+        description = "Abandon an attempt group: no more of its slots start. With the task's lease set, an open group becomes abandoning and is abandoned when the lease ends; a finished group is refused until the lease ends. Refused once the group has a selection."
+    )]
+    async fn abandon_group(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<AbandonGroupArgs>,
+    ) -> Out<Group> {
+        let a = actor(&parts)?;
+        out(self.svc.abandon_group(&a, &p.group, &p.reason).await)
     }
 
     #[tool(

@@ -4,6 +4,7 @@
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
+use super::groups::{end_job_slot, slot_of_job};
 use super::tasks::{fetch_task, scope};
 use super::{Service, new_id};
 use crate::error::{Error, Result, after_commit};
@@ -12,7 +13,7 @@ use crate::service::projects::normalize_repo;
 use crate::service::tasks::{DEFAULT_LEASE_MINUTES, MINUTE_MS};
 
 const HANDOFF_SELECT: &str = "SELECT h.id, p.key || '-' || t.number AS task, an.display AS author, \
-    h.body, h.repo, h.branch, h.commit_sha, h.agent, h.model, h.session_id, h.machine, h.created_at \
+    h.body, h.repo, h.branch, h.commit_sha, h.agent, h.model, h.session_id, h.machine, h.group_id, h.created_at \
     FROM handoffs h JOIN tasks t ON t.id = h.task_id JOIN projects p ON p.id = t.project_id \
     JOIN actor_names an ON an.id = h.actor_id WHERE 1=1";
 
@@ -29,6 +30,7 @@ struct HandoffRow {
     model: Option<String>,
     session_id: Option<String>,
     machine: Option<String>,
+    group_id: Option<String>,
     created_at: i64,
 }
 
@@ -55,6 +57,7 @@ impl From<HandoffRow> for Handoff {
             body: r.body,
             code,
             agent,
+            group: r.group_id,
             created_at: ts::fmt(r.created_at),
         }
     }
@@ -170,20 +173,30 @@ async fn fetch_handoff(conn: &mut SqliteConnection, id: &str) -> Result<Handoff>
 
 /// Insert a validated handoff for `task` and record a `handoff_written`
 /// event. The caller checks the lease and owns the transaction.
+///
+/// The handoff is a group handoff when its author's job is a job of one of
+/// the task's attempt groups: the job is `agent.session_id`, else `job`
+/// (the releasing job a `release_task` names).
 pub(crate) async fn insert_handoff(
     svc: &Service,
     conn: &mut SqliteConnection,
     actor: &Actor,
     task: &Task,
     h: &NewHandoff,
+    job: Option<&str>,
 ) -> Result<Handoff> {
     let h = validate(h)?;
     let id = new_id();
     let code = h.code.as_ref();
     let agent = h.agent.as_ref();
+    let job = agent.and_then(|a| a.session_id.as_deref()).or(job);
+    let group = match job {
+        Some(j) => slot_of_job(conn, &task.id, j).await?.map(|(g, _, _)| g),
+        None => None,
+    };
     sqlx::query(
         "INSERT INTO handoffs (id, task_id, actor_id, body, repo, branch, commit_sha, agent, model, \
-         session_id, machine, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         session_id, machine, created_at, group_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&task.id)
@@ -197,16 +210,15 @@ pub(crate) async fn insert_handoff(
     .bind(agent.and_then(|a| a.session_id.as_deref()))
     .bind(agent.and_then(|a| a.machine.as_deref()))
     .bind(svc.clock.now())
+    .bind(&group)
     .execute(&mut *conn)
     .await?;
-    svc.record(
-        conn,
-        Some(actor),
-        scope(task),
-        "handoff_written",
-        json!({ "handoff_id": id, "code": code, "agent": agent_json(agent) }),
-    )
-    .await?;
+    let mut data = json!({ "handoff_id": id, "code": code, "agent": agent_json(agent) });
+    if let Some(g) = &group {
+        data["group"] = json!(g);
+    }
+    svc.record(conn, Some(actor), scope(task), "handoff_written", data)
+        .await?;
     fetch_handoff(conn, &id).await
 }
 
@@ -268,7 +280,11 @@ impl Service {
                 task.reference
             )));
         }
-        let h = insert_handoff(self, &mut tx, actor, &task, handoff).await?;
+        let h = insert_handoff(self, &mut tx, actor, &task, handoff, None).await?;
+        // A handoff from a group's job ends the job's slot.
+        if let Some(job) = handoff.agent.as_ref().and_then(|a| a.session_id.as_deref()) {
+            end_job_slot(&mut tx, &task.id, job, now).await?;
+        }
         tx.commit().await?;
         Ok(h)
     }
@@ -281,8 +297,22 @@ impl Service {
         lease_minutes: Option<i64>,
         agent: Option<&AgentInfo>,
     ) -> Result<(Task, Option<Handoff>)> {
+        self.claim_task_with_handoff_in(actor, reference, lease_minutes, agent, None)
+            .await
+    }
+
+    /// `claim_task_in`, then the task's newest handoff, which is never a
+    /// group handoff.
+    pub async fn claim_task_with_handoff_in(
+        &self,
+        actor: &Actor,
+        reference: &str,
+        lease_minutes: Option<i64>,
+        agent: Option<&AgentInfo>,
+        group: Option<&super::tasks::GroupClaim>,
+    ) -> Result<(Task, Option<Handoff>)> {
         let task = self
-            .claim_task(actor, reference, lease_minutes, agent)
+            .claim_task_in(actor, reference, lease_minutes, agent, group)
             .await?;
         // The claim has committed: a BUSY here must not read as "not applied".
         let handoff = after_commit(self.latest_handoff(&task.id).await)?;
@@ -306,12 +336,13 @@ impl Service {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
-    /// The newest handoff for a task id. Visibility is the caller's job.
+    /// The newest handoff for a task id that is not a group handoff: the
+    /// task's current handoff. Visibility is the caller's job.
     pub(crate) async fn latest_handoff(&self, task_id: &str) -> Result<Option<Handoff>> {
         let mut qb = QueryBuilder::<Sqlite>::new(HANDOFF_SELECT);
         qb.push(" AND h.task_id = ")
             .push_bind(task_id.to_string())
-            .push(" ORDER BY h.created_at DESC, h.id DESC LIMIT 1");
+            .push(" AND h.group_id IS NULL ORDER BY h.created_at DESC, h.id DESC LIMIT 1");
         let row: Option<HandoffRow> = qb.build_query_as().fetch_optional(&self.pool).await?;
         Ok(row.map(Into::into))
     }
