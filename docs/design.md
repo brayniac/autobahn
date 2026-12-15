@@ -164,6 +164,7 @@ undo: back up the database first. Below, SOURCE is
 | `workstreams` | `project_id`; `slug` on a collision. |
 | `events` | `project_id`, except on OLD's own project events (below). Ids, times, actors and `data` are kept. |
 | `lead_usage` | `project_id`. |
+| `memories` | `project_id` of rows with `scope = 'project'`, in the same transaction. Both projects belong to one customer, so the `memories_project_customer_update` trigger accepts it. Other scopes have no `project_id`. |
 | `projects` | NEW: `next_number`, `updated_at`. OLD: `key`, `status`, `summary`, `updated_at` and the new column `merged_into`. |
 
 `attempts`, `attempt_turns`, `reviews`, `handoffs`, `task_labels`,
@@ -172,7 +173,7 @@ undo: back up the database first. Below, SOURCE is
 docs by id, `doc_sections_fts` to docs, tasks, handoffs and reviews by id, and
 `knowledge_fts_rowids` to docs and tasks by id. They follow their parent with
 no write.
-`tasks`, `docs`, `events`, `lead_usage`, `workstreams` and
+`tasks`, `docs`, `events`, `lead_usage`, `memories`, `workstreams` and
 `project_key_aliases` are the only tables with a `project_id`.
 
 Workstreams move before tasks, because the trigger
@@ -11015,6 +11016,28 @@ There is no CLI subcommand for either query. `autobahn-server`'s CLI
 administers the database and has no caller identity (the exception is
 `search-eval --user`, which evaluates search as a named user); use the MCP
 tools or the JSON API with a token.
+
+## Shared memory: schema
+
+Migration 0024 adds the tables of the shared memory designed in
+`docs/memory.md`: `memories`, `memories_fts`, `memory_events` and
+`attempt_memories`, nine triggers on `memories`, `attempts.memory_arm` and
+`attempts.memory_fetch_status`, and `tasks.lease_suppress_memories`. Nothing
+reads or writes them yet. `docs/memory.md` Section 1 has the SQL and the table
+of which invariants the schema enforces; `tests/memory_schema.rs` has a
+rejected row for each of them.
+
+`autobahn_types::repo` holds `normalize_url` (moved from
+`autobahn-client`'s `git` module, which re-exports it) and
+`normalize_project_repo`, which also accepts the host-less `owner/name`
+entries of `projects.repos`. `repo_norm` is always produced with
+`normalize_project_repo`.
+
+A prompt may name at most 64 `prompt_sources` (was 16), because each
+delivered agent memory adds its author and model.
+
+`project-merge` moves a source project's `scope = 'project'` memories to the
+target project.
 
 ## Knowledge search
 

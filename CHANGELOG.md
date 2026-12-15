@@ -11,8 +11,9 @@ package when that version is new.
 
 - Back up the server's database first (with the backup snippet under "Upgrading
   from 0.1.25" below and `v=0.1.27`). This release adds migrations
-  0022 and 0023. On a migrated database a 0.1.27 `autobahn-server` refuses to
-  start, so rolling back requires the backup.
+  0022, 0023 and 0024. On a migrated database a 0.1.27 `autobahn-server`
+  refuses to start, so rolling back requires the backup, or the steps for
+  0024 below.
 - Stop the 0.1.27 `serve` process before running any command from the new
   binary against the database. Migration 0023 rebuilds `doc_sections_fts` with
   `source`, `source_id` and `task_id` columns (preserving existing `doc` rows
@@ -35,6 +36,29 @@ package when that version is new.
   `task_state`, `author` and `created_at` fields (omitted in JSON for `doc`
   hits). `path` is omitted in JSON for `handoff` and `review` hits. Existing
   callers reading doc hits keep all previous fields.
+- autobahn-server: migration 0024 adds the empty tables for the shared memory
+  in `docs/memory.md` (AB-1080): `memories`, `memories_fts`, `memory_events`
+  and `attempt_memories`, nine triggers on `memories`, `attempts.memory_arm`,
+  `attempts.memory_fetch_status` and `tasks.lease_suppress_memories`. No tool
+  or command reads or writes them yet, so behaviour is unchanged. Also in this
+  change: a prompt may carry up to 64 `prompt_sources` (was 16), and
+  `project-merge` moves the source project's project-scoped memories to the
+  target.
+- Rolling back only 0024, to keep what was written after the migration:
+  stop `autobahn-server`, then in `sqlite3` on the database run `PRAGMA
+  foreign_keys = ON;` and, in this order, `DROP TABLE attempt_memories;`,
+  `DROP TABLE memory_events;`, `DROP TABLE memories_fts;`, `DROP TABLE
+  memories;`, `ALTER TABLE attempts DROP COLUMN memory_arm;`, `ALTER TABLE
+  attempts DROP COLUMN memory_fetch_status;`, `ALTER TABLE tasks DROP COLUMN
+  lease_suppress_memories;` and `DELETE FROM _sqlx_migrations WHERE version =
+  24;`, then start the previous version. Without the `DELETE` the previous
+  version refuses to start (`VersionMissing`); without the column drops a
+  later upgrade fails on duplicate columns. This drops any memories written
+  since the upgrade; restore the backup instead if they matter. Migrations
+  0022 and 0023 stay applied, which 0.1.27 does not accept, so this reaches
+  the version that shipped 0023, not 0.1.27; to reach 0.1.27 restore the
+  backup. `tests/memory_schema.rs` runs these steps and then the migrations
+  before 0024.
 - autobahn-server: migration 0022 adds a nullable
   `attempts.default_branch_commit`. It changes no existing row.
 - autobahn-client: the job of an attempt group has a schema-3 `state.json`

@@ -52,7 +52,12 @@ async fn seed(svc: Service) -> W {
     svc.add_member("globex", "alice").await.unwrap();
     let mut ids = vec![];
     for (c, k) in [("acme", "AONE"), ("acme", "ATWO"), ("globex", "GONE")] {
-        ids.push(svc.create_project(&alice, c, k, k, "", None).await.unwrap().id);
+        ids.push(
+            svc.create_project(&alice, c, k, k, "", None)
+                .await
+                .unwrap()
+                .id,
+        );
     }
     let mut tasks = vec![];
     for p in ["AONE", "GONE"] {
@@ -193,7 +198,10 @@ async fn scope_columns_must_match_scope() {
     insert(
         &w,
         "ok-repo",
-        &[("scope", q("repository")), ("repo_norm", q("github.com/a/b"))],
+        &[
+            ("scope", q("repository")),
+            ("repo_norm", q("github.com/a/b")),
+        ],
     )
     .await
     .unwrap();
@@ -237,10 +245,7 @@ async fn scope_columns_must_match_scope() {
         .await,
         "CHECK",
     );
-    refused(
-        insert(&w, "bad5", &[("scope", q("galaxy"))]).await,
-        "CHECK",
-    );
+    refused(insert(&w, "bad5", &[("scope", q("galaxy"))]).await, "CHECK");
 }
 
 #[tokio::test]
@@ -277,7 +282,10 @@ async fn user_scope_takes_only_user_and_feedback_without_task_sources() {
         );
     }
     // Other source kinds are fine at user scope.
-    for (i, k) in ["commit", "url", "conversation", "import"].iter().enumerate() {
+    for (i, k) in ["commit", "url", "conversation", "import"]
+        .iter()
+        .enumerate()
+    {
         insert(&w, &format!("k{i}"), &user(&[("source_kind", q(k))]))
             .await
             .unwrap();
@@ -378,7 +386,10 @@ async fn project_must_belong_to_the_memorys_customer() {
     refused(
         update(
             &w,
-            &format!("UPDATE memories SET project_id = {} WHERE id = 'ok'", q(&w.g1)),
+            &format!(
+                "UPDATE memories SET project_id = {} WHERE id = 'ok'",
+                q(&w.g1)
+            ),
         )
         .await,
         "project belongs to another customer",
@@ -394,7 +405,10 @@ async fn project_must_belong_to_the_memorys_customer() {
     // Same-customer move (what project-merge does) is accepted.
     update(
         &w,
-        &format!("UPDATE memories SET project_id = {} WHERE id = 'ok'", q(&w.a2)),
+        &format!(
+            "UPDATE memories SET project_id = {} WHERE id = 'ok'",
+            q(&w.a2)
+        ),
     )
     .await
     .unwrap();
@@ -425,7 +439,10 @@ async fn source_task_must_belong_to_the_memorys_customer() {
     refused(
         update(
             &w,
-            &format!("UPDATE memories SET customer_id = {} WHERE id = 'ok'", q(&w.globex)),
+            &format!(
+                "UPDATE memories SET customer_id = {} WHERE id = 'ok'",
+                q(&w.globex)
+            ),
         )
         .await,
         "source task belongs to another customer",
@@ -449,13 +466,19 @@ async fn active_rows_need_a_trusted_accepting_verifier() {
         insert(
             &w,
             name,
-            &[("status", q("proposed")), ("verified_by_actor_id", q(actor))],
+            &[
+                ("status", q("proposed")),
+                ("verified_by_actor_id", q(actor)),
+            ],
         )
         .await
         .unwrap();
         refused(
-            update(&w, &format!("UPDATE memories SET status = 'active' WHERE id = '{name}'"))
-                .await,
+            update(
+                &w,
+                &format!("UPDATE memories SET status = 'active' WHERE id = '{name}'"),
+            )
+            .await,
             "active memory requires a trusted accepting verifier",
         );
     }
@@ -476,12 +499,17 @@ async fn active_rows_need_a_trusted_accepting_verifier() {
 #[tokio::test]
 async fn active_owner_memory_needs_a_human_verifier() {
     let w = world().await;
-    insert(&w, "ok", &[("authority", q("owner"))]).await.unwrap();
+    insert(&w, "ok", &[("authority", q("owner"))])
+        .await
+        .unwrap();
     refused(
         insert(
             &w,
             "bad",
-            &[("authority", q("owner")), ("verified_by_actor_id", q(&w.agent))],
+            &[
+                ("authority", q("owner")),
+                ("verified_by_actor_id", q(&w.agent)),
+            ],
         )
         .await,
         "owner memory requires a human actor to activate",
@@ -533,7 +561,11 @@ async fn active_user_memory_needs_that_users_human_verifier() {
     refused(insert(&w, "b2", &user(&w.agent, &au)).await, why);
     // Updating user_id on an active user row to another user is refused.
     refused(
-        update(&w, &format!("UPDATE memories SET user_id = {} WHERE id = 'ok'", q(&bu))).await,
+        update(
+            &w,
+            &format!("UPDATE memories SET user_id = {} WHERE id = 'ok'", q(&bu)),
+        )
+        .await,
         why,
     );
     // Moving an active customer row to user scope with a non-user verifier.
@@ -585,7 +617,9 @@ async fn superseded_by_rules() {
     let w = world().await;
     let sup = |by: &str| vec![("status", q("superseded")), ("superseded_by", q(by))];
     insert(&w, "active", &[]).await.unwrap();
-    insert(&w, "prop", &[("status", q("proposed"))]).await.unwrap();
+    insert(&w, "prop", &[("status", q("proposed"))])
+        .await
+        .unwrap();
     // Insert: replacement is active (ok), proposed (refused).
     insert(&w, "old1", &sup("active")).await.unwrap();
     refused(
@@ -617,7 +651,11 @@ async fn superseded_by_rules() {
     );
     // A referenced replacement cannot revert to proposed.
     refused(
-        update(&w, "UPDATE memories SET status = 'proposed' WHERE id = 'active'").await,
+        update(
+            &w,
+            "UPDATE memories SET status = 'proposed' WHERE id = 'active'",
+        )
+        .await,
         "replacement memory cannot revert to proposed",
     );
     // Control: an unreferenced active row can revert to proposed.
@@ -631,12 +669,20 @@ async fn supersession_cycles_of_two_and_three_nodes_are_refused() {
     let w = world().await;
     // Chain a -> b -> c (a is superseded by b, b by c); c is active.
     insert(&w, "c", &[]).await.unwrap();
-    insert(&w, "b", &[("status", q("superseded")), ("superseded_by", q("c"))])
-        .await
-        .unwrap();
-    insert(&w, "a", &[("status", q("superseded")), ("superseded_by", q("b"))])
-        .await
-        .unwrap();
+    insert(
+        &w,
+        "b",
+        &[("status", q("superseded")), ("superseded_by", q("c"))],
+    )
+    .await
+    .unwrap();
+    insert(
+        &w,
+        "a",
+        &[("status", q("superseded")), ("superseded_by", q("b"))],
+    )
+    .await
+    .unwrap();
     // c superseded by a closes a 3-node cycle.
     refused(
         update(
@@ -656,9 +702,13 @@ async fn supersession_cycles_of_two_and_three_nodes_are_refused() {
         "supersession cycle",
     );
     // Control: a longer chain without a cycle is accepted.
-    insert(&w, "z", &[("status", q("superseded")), ("superseded_by", q("a"))])
-        .await
-        .unwrap();
+    insert(
+        &w,
+        "z",
+        &[("status", q("superseded")), ("superseded_by", q("a"))],
+    )
+    .await
+    .unwrap();
 }
 
 /// Rows of a table that must be unchanged by a rollback.
@@ -714,10 +764,12 @@ async fn documented_rollback_leaves_a_database_the_previous_version_accepts() {
             .execute(w.svc.pool())
             .await
             .unwrap();
-        sqlx::query("INSERT INTO memories_fts (memory_id, description, body) VALUES ('m1', 'd', 'b')")
-            .execute(w.svc.pool())
-            .await
-            .unwrap();
+        sqlx::query(
+            "INSERT INTO memories_fts (memory_id, description, body) VALUES ('m1', 'd', 'b')",
+        )
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
         sqlx::query("UPDATE tasks SET lease_suppress_memories = 1")
             .execute(w.svc.pool())
             .await
