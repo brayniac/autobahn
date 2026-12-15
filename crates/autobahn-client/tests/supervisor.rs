@@ -2673,17 +2673,13 @@ fn the_job_end_sweep_takes_only_the_jobs_processes() {
     );
 }
 
-/// AB-195: a process the sweep signalled cannot survive SIGKILL, however
-/// long its exit takes. Under load a killed or self-exiting process is still
-/// in the process table for a while (on macOS it lingers as a zombie until
-/// its parent reaps it, and under background QoS its exit can take
-/// seconds), and the sweep's rounds can end while one is still exiting. The
-/// sweep must not report it as left running: `SweepReport::left` holds only
-/// processes the sweep did not signal and that still run under the start
-/// time it was found with. Each round spawns 24 sleepers that end by
-/// themselves after a staggered delay of 0 to 400 ms, so processes exit
-/// between a scan and the signal's re-read; `left` must be empty every
-/// round.
+/// AB-195: a process that exits between a scan's read and the signal's
+/// re-read is not signalled, so the loop can end with it in the last scan.
+/// The sweep must not report it as left running. Each round spawns 24
+/// sleepers that end by themselves after a staggered delay of 0 to 375 ms,
+/// while the sweep runs; `left` must be empty every round. The race is
+/// timing: the old code failed this in some runs under
+/// `taskpolicy -c background`, not in every run.
 #[test]
 fn a_process_killed_but_not_yet_exited_is_not_reported_left_running() {
     use autobahn_client::procs::sweep_job_processes;
@@ -2711,7 +2707,7 @@ fn a_process_killed_but_not_yet_exited_is_not_reported_left_running() {
         let r = sweep_job_processes(id, &mine, None, &[], Some(&mine)).unwrap();
         assert!(
             r.left.is_empty(),
-            "round {round}: left reported {:?}, but every process was signalled",
+            "round {round}: left reported {:?}",
             r.left.iter().map(|l| l.pid).collect::<Vec<_>>()
         );
         let spawned: Vec<i32> = children.iter().map(|c| c.id() as i32).collect();
@@ -2725,13 +2721,15 @@ fn a_process_killed_but_not_yet_exited_is_not_reported_left_running() {
     }
 }
 
-/// AB-195, the other half: a process the sweep does not signal — one whose
-/// working directory is outside the scope it was given — survives the kill
-/// and must still be reported as left running. The three in the scope are
-/// killed and never reported; the three outside it survive and are reported.
+/// AB-195, the other half: a process that survives is still reported as left
+/// running. One sleeper is signalled but the signal is not sent
+/// (`skip_kill_for_test`), so it is in both `killed` and `left`; one is
+/// outside the scope, so it is only in `left`; one is killed and only in
+/// `killed`.
+#[cfg(debug_assertions)]
 #[test]
 fn a_process_that_survives_the_kill_is_reported_left_running() {
-    use autobahn_client::procs::sweep_job_processes;
+    use autobahn_client::procs::{skip_kill_for_test, sweep_job_processes};
     let id = "6b0dd479-195-1-0badcafe";
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();
@@ -2747,31 +2745,43 @@ fn a_process_that_survives_the_kill_is_reported_left_running() {
             .env("HYGIENE_SKIP", "1");
         c.spawn().unwrap()
     };
-    let in_scope: Vec<std::process::Child> = (0..3).map(|_| spawn(&mine)).collect();
-    let outside: Vec<std::process::Child> = (0..3).map(|_| spawn(t)).collect();
+    let mut dies = spawn(&mine);
+    let mut survives = spawn(&mine);
+    let mut outside = spawn(t);
+    let pid = |c: &std::process::Child| c.id() as i32;
+    skip_kill_for_test(pid(&survives));
     let r = sweep_job_processes(id, &mine, None, &[], Some(&mine)).unwrap();
     let sorted = |mut v: Vec<i32>| {
         v.sort_unstable();
         v
     };
-    let pids = |cs: &[std::process::Child]| sorted(cs.iter().map(|c| c.id() as i32).collect());
     let killed = sorted(r.killed.iter().map(|l| l.pid).collect());
     let left = sorted(r.left.iter().map(|l| l.pid).collect());
-    assert_eq!(killed, pids(&in_scope), "{r:?}");
-    assert_eq!(left, pids(&outside), "{r:?}");
+    assert_eq!(killed, sorted(vec![pid(&dies), pid(&survives)]), "{r:?}");
+    assert_eq!(left, sorted(vec![pid(&survives), pid(&outside)]), "{r:?}");
     // The ones left running really are.
-    for c in &outside {
-        assert!(
-            alive(c.id() as i32),
-            "pid {} was reported left running but is not",
-            c.id()
-        );
+    for c in [&survives, &outside] {
+        assert!(alive(pid(c)), "pid {} is not running", c.id());
     }
     // End them all, and reap them, so the test leaves nothing behind.
-    for mut c in in_scope.into_iter().chain(outside) {
+    for c in [&mut dies, &mut survives, &mut outside] {
         let _ = c.kill();
         let _ = c.wait();
     }
+}
+
+/// `signal_process` returns false when `kill` fails. An invalid signal
+/// number makes it fail with EINVAL and sends nothing.
+#[test]
+fn signal_process_reports_a_failed_kill() {
+    use autobahn_client::procs::{ProcRead, Scope, signal_process, start_time};
+    let me = std::process::id() as i32;
+    let ProcRead::Found(start) = start_time(me) else {
+        panic!("no start time for this process");
+    };
+    let scope = Scope::new(None).unwrap();
+    assert!(signal_process(me, &start, 0, &scope));
+    assert!(!signal_process(me, &start, 10_000, &scope));
 }
 
 /// AB-186: an unmarked `/bin/bash` in the job's worktree, with a
