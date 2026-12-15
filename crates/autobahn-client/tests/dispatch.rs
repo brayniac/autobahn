@@ -2341,7 +2341,8 @@ fn job_branch_records(s: &Setup) -> Vec<String> {
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())
-                // Removing a record leaves a `<record>.removed` marker.
+                // A cleanup that ran `git branch -D` leaves a `<record>.removed`
+                // marker beside the record (AB-556).
                 .filter(|n| !n.ends_with(".removed"))
                 .collect()
         })
