@@ -198,11 +198,12 @@ can call.
 ## Research flags
 
 Status: design (AB-523), approved by the owner on 2026-12-14.
-Implementation task 1, the server and web UI, is built (AB-545): the rest
-of "Server and web UI" below describes the code. Tasks 2 to 9 are not done.
-The owner chose to use proposed tasks as the inbox for flags and answered
-the remaining questions ("Owner decisions" below). The design for that
-choice follows the measured problem; the options weighed before the
+Implementation task 1, the server and web UI, is built (AB-545), and task 8,
+paging ("Paging `search_tasks`" below), is built (AB-549): the rest of
+"Server and web UI" below describes the code. Tasks 2 to 7 and 9 are not
+done. The owner chose to use proposed tasks as the inbox for flags and
+answered the remaining questions ("Owner decisions" below). The design for
+that choice follows the measured problem; the options weighed before the
 decision are kept after it as background, and the questions as put to the
 owner are at the end of this section.
 
@@ -290,13 +291,12 @@ after that move, with read-only calls only (`project_brief` for AB with
   pages by event id from the caller's mark, so a run's flag events take
   pages but do not hide other events.
 - `autobahn-client maintain` links GitHub items to tasks by reading every
-  task in the project: one `search_tasks` call with `open_only: false`,
-  `detail: "full"` and `limit: 500` (`TASK_LIMIT` and `Live::tasks` in
-  `crates/autobahn-client/src/maintain/mod.rs`). Done and canceled tasks
-  sort last, so 23 of AB's 523 are not read, and a GitHub item linked only
-  from one of them is reported as untracked. The limit is older than the
-  flags (its doc comment says a project with more misses links to its oldest
-  done tasks); the flags took AB past it.
+  task in the project. When this was measured it made one `search_tasks`
+  call with `open_only: false`, `detail: "full"` and `limit: 500`. Done and
+  canceled tasks sort last, so 23 of AB's 523 were not read, and a GitHub
+  item linked only from one of them was reported as untracked. The limit was
+  older than the flags; the flags took AB past it. `maintain` now reads every
+  page ("Paging `search_tasks`").
 
 Moving flags to `backlog` emptied `ready` of flags until the research tool's
 next run filed more there. It did not fix
@@ -919,6 +919,33 @@ the SystemsLab experiment prompt, `LABEL` in
   it. Under "answers" the audit is the only check, and it measures wrong
   answers without correcting them: an answer is final once the research
   tool reads it, which is within the hour.
+
+### Paging `search_tasks`
+
+The MCP tool `search_tasks` takes an optional `cursor`. `""` asks for the
+first page, and each result's `next_cursor` asks for the one after it; a
+`next_cursor` of `""` means there is none. `limit` is the page size (default
+50, at most 500), and the other arguments must be the same on every call:
+the cursor records only a position. A string that is neither `""` nor a cursor
+in the form `next_cursor` returns is refused.
+
+Without `cursor` the tool returns what it returned before: the first `limit`
+matches in state, priority and newest-change order, with no `next_cursor`
+field.
+
+A paged read is in task id order instead (`Service::search_tasks_page` in
+`service/tasks.rs`). Ids are UUIDv7, so that is creation order. State,
+priority and `updated_at` change while a read is under way, and a cursor over
+them would skip a task or return it twice. A task id never changes, so a task
+that matches the filters for the whole read is returned exactly once. A task
+created during the read, or one that starts or stops matching, may or may
+not be returned.
+
+`autobahn-client maintain` reads all of a project's tasks in pages of 500
+(`Live::tasks` in `maintain/mod.rs`). A server without paging ignores
+`cursor` and returns no `next_cursor`, so a newer client reads one page from
+it, as an older client does. `GET /api/tasks` takes no cursor, because it
+returns a bare array with no place for `next_cursor`.
 
 ### Implementation tasks to file
 
@@ -7498,7 +7525,7 @@ sweeps"). One run:
 
    With no open sweep task, a leftover `cursor.pending.json` is deleted,
    since the run that wrote it created no task.
-4. Reads the project (`project_brief`) and up to 500 of its tasks, done ones
+4. Reads the project (`project_brief`) and all of its tasks, done ones
    included (`search_tasks`), then sweeps each repository with `gh api`,
    GET only:
    - `repos/{r}`: visibility and default branch.
