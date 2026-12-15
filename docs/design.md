@@ -197,13 +197,14 @@ can call.
 
 ## Research flags
 
-Status: design (AB-523), approved by the owner on 2026-12-14. Implementation
-task 1, the server and web UI, is built (AB-545): the rest of "Server and
-web UI" below describes the code. Tasks 2 to 9 are not done. The owner chose to use proposed tasks as the inbox for flags
-and answered the remaining questions ("Owner decisions" below). The design
-for that choice follows the measured problem; the options weighed before
-the decision are kept after it as background, and the questions as put to
-the owner are at the end of this section.
+Status: design (AB-523), approved by the owner on 2026-12-14.
+Implementation task 1, the server and web UI, is built (AB-545): the rest
+of "Server and web UI" below describes the code. Tasks 2 to 9 are not done.
+The owner chose to use proposed tasks as the inbox for flags and answered
+the remaining questions ("Owner decisions" below). The design for that
+choice follows the measured problem; the options weighed before the
+decision are kept after it as background, and the questions as put to the
+owner are at the end of this section.
 
 ### What a flag is
 
@@ -404,20 +405,30 @@ the owner's decision 2 and their volume (about 1,190 filed on 2026-12-14):
 - `attention` and the Inbox page list other proposed tasks one by one, and
   flags as counts.
 
-A flag is a proposed task that carries the label `research-flag` and was
-created by an actor whose `files_flags` setting is on. `files_flags` is a
-per-actor setting like `can_claim` and `can_accept`: a column on `actors`
-added with `ALTER TABLE ... ADD COLUMN` (as migration 0014 added those two),
-default off, set by `autobahn-admin actor-flags HANDLE [--agent NAME]
-on|off`, needing no restart. It is on for the research tool's actor on each
-server. The label alone is not enough: a held actor may change the labels of
-any proposed task it can see without re-proposing it (`update_task` in
-`service/tasks.rs` re-proposes only a task that is not proposed, and does
-not check who created it), so the maintainer's triage worker, which is held
-because it reads untrusted GitHub text, could otherwise label any proposed
-task `research-flag` and take it out of `attention` and "Needs you". The
-label name is a constant in the server, as `NEEDS_OWNER_LABEL` is
-(`web/mod.rs`).
+A flag is a proposed task that carries the label `research-flag`, was
+created by an actor whose `files_flags` setting is on, and whose title,
+body, acceptance and labels no actor other than its creator has changed.
+`files_flags` is a per-actor setting like `can_claim` and `can_accept`: a
+column on `actors` added with `ALTER TABLE ... ADD COLUMN` (as migration
+0014 added those two), default off, set by `autobahn-admin actor-flags
+HANDLE [--agent NAME] on|off`, needing no restart. It is on for the
+research tool's actor on each server. The label alone is not enough: a held
+actor may change the labels of any proposed task it can see without
+re-proposing it (`update_task` in `service/tasks.rs` re-proposes only a
+task that is not proposed, and does not check who created it), so the
+maintainer's triage worker, which is held because it reads untrusted GitHub
+text, could otherwise label any proposed task `research-flag` and take it
+out of `attention` and "Needs you". The creator test alone is not enough
+either: the triage worker could rewrite an open flag, or edit an accepted
+one, which re-proposes it, and the task would match again. So any
+`task_updated` event on the task by an actor other than its creator that
+set the title, body or acceptance (even to the same text) or changed the
+labels makes it an ordinary proposed task from then on. `accept_task` records `task_accepted`, and a priority,
+state, assignee or workstream change is not a text change, so neither
+counts. A decline that adds a label does count, but a declined task is not
+open. Tested in `a_flag_edited_by_another_actor_returns_to_attention`
+(`tests/research_flags.rs`). The label name is a constant in the server, as
+`NEEDS_OWNER_LABEL` is (`web/mod.rs`).
 
 An open proposed task is always in `backlog`: `create_task` by a held actor
 puts it there, a re-proposing edit moves it there, `update_task` can set no
@@ -496,8 +507,9 @@ as described here, with these details settled in the code:
   Reopen if a re-proposed task's lost history is reported. The test is a
   join to `tasks` on its primary key, one lookup per event scanned; the scan
   runs past every hidden event to reach 20 others, once per project on the
-  overview. The cost is not measured; the implementation needs a test with a
-  few thousand hidden events. The board's activity list and the overview's
+  overview. Measured on a debug build with an in-memory database and 23,000
+  events, 3 runs each: `recent_activity` took 28-36 ms with the filter and
+  29-31 ms without. The board's activity list and the overview's
   last activity come from the brief and follow. The `/activity` page applies
   the same rule in `activity_data` before it keeps the newest 1000
   (`ACTIVITY_LIMIT` in `web/mod.rs`), from one query for the proposed tasks
@@ -1453,12 +1465,13 @@ lease while the task is open and assigned to the viewer.
 ## Intake gate
 
 Agents the owner did not start (a paper finder, the maintainer's triage
-worker) create tasks. Their tokens are for `held` actors, so no lead
-session or worker picks up such a task before someone trusted has looked at
-it (AB-155). The paper finder is not held yet: making it held is
-research-flags implementation task 4 ("Research flags"). The gate covers text as well as creation: nothing a held actor
-wrote into a task's title, body, acceptance or labels is claimable until a
-trusted actor has accepted it.
+worker) create tasks. The triage worker's token is for a `held` actor, so
+no lead session or worker picks up its tasks before someone trusted has
+looked at them (AB-155). The paper finder is not held yet: making it held
+is research-flags implementation task 4 ("Research flags"). The gate covers
+text as well as creation: nothing a held actor wrote into a task's title,
+body, acceptance or labels is claimable until a trusted actor has accepted
+it.
 
 - `create_task` by a held actor sets `tasks.proposed = 1` and puts the task
   in `backlog` whatever state it asked for. The `task_created` event carries
