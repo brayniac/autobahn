@@ -2769,6 +2769,367 @@ async fn upgrade_from_migration_0019_indexes_existing_docs_once() {
 }
 
 #[tokio::test]
+async fn search_knowledge_respects_project_customer_and_unscoped_filters() {
+    let w = world().await;
+    // Give alice access to both customers so visibility does not hide anything;
+    // add a second project under acme.
+    w.svc.add_member("globex", "alice").await.unwrap();
+    w.svc
+        .create_project(&w.alice, "acme", "API", "API Service", "", None)
+        .await
+        .unwrap();
+
+    let web_scope = DocScope {
+        project: Some("WEB".into()),
+        customer: None,
+    };
+    let api_scope = DocScope {
+        project: Some("API".into()),
+        customer: None,
+    };
+    let acme_scope = DocScope {
+        project: None,
+        customer: Some("acme".into()),
+    };
+    let globex_scope = DocScope {
+        project: None,
+        customer: Some("globex".into()),
+    };
+    let ops_scope = DocScope {
+        project: Some("OPS".into()),
+        customer: None,
+    };
+
+    for (scope, path, title) in [
+        (&web_scope, "notes/web", "Web Notes"),
+        (&api_scope, "notes/api", "Api Notes"),
+        (&acme_scope, "notes/acme-root", "Acme Root Notes"),
+        (&ops_scope, "notes/ops", "Ops Notes"),
+    ] {
+        w.svc
+            .write_doc(
+                &w.alice,
+                scope,
+                path,
+                title,
+                "## Scope\nShared scope_marker_zeta details.",
+                "",
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    let key_set = |hits: Vec<autobahn_server::model::DocHit>| {
+        let mut keys: Vec<(String, Option<String>, String)> = hits
+            .into_iter()
+            .map(|h| (h.customer, h.project, h.path))
+            .collect();
+        keys.sort();
+        keys
+    };
+
+    // Project scope returns only that project's doc.
+    let web_hits = w
+        .svc
+        .search_knowledge(&w.alice, "scope_marker_zeta", &web_scope, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        key_set(web_hits),
+        vec![("acme".into(), Some("WEB".into()), "notes/web".into())]
+    );
+
+    let api_hits = w
+        .svc
+        .search_knowledge(&w.alice, "scope_marker_zeta", &api_scope, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        key_set(api_hits),
+        vec![("acme".into(), Some("API".into()), "notes/api".into())]
+    );
+
+    // Customer scope returns that customer's own docs and all its projects' docs,
+    // excluding other customers.
+    let acme_hits = w
+        .svc
+        .search_knowledge(&w.alice, "scope_marker_zeta", &acme_scope, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        key_set(acme_hits),
+        vec![
+            ("acme".into(), None, "notes/acme-root".into()),
+            ("acme".into(), Some("API".into()), "notes/api".into()),
+            ("acme".into(), Some("WEB".into()), "notes/web".into()),
+        ]
+    );
+
+    let globex_hits = w
+        .svc
+        .search_knowledge(&w.alice, "scope_marker_zeta", &globex_scope, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        key_set(globex_hits),
+        vec![("globex".into(), Some("OPS".into()), "notes/ops".into())]
+    );
+
+    // No scope returns every visible matching doc across all customers.
+    let all_hits = w
+        .svc
+        .search_knowledge(&w.alice, "scope_marker_zeta", &DocScope::default(), 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        key_set(all_hits),
+        vec![
+            ("acme".into(), None, "notes/acme-root".into()),
+            ("acme".into(), Some("API".into()), "notes/api".into()),
+            ("acme".into(), Some("WEB".into()), "notes/web".into()),
+            ("globex".into(), Some("OPS".into()), "notes/ops".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn search_knowledge_weights_section_heading_above_body() {
+    let w = world().await;
+    let scope = DocScope {
+        project: Some("WEB".into()),
+        customer: None,
+    };
+    // Equal total token count, identical title, identical heading and body
+    // lengths. `notes/a-body` sorts before `notes/z-heading` on a tie, so a
+    // heading weight strictly greater than body weight is required for
+    // `notes/z-heading` to rank first.
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "notes/a-body",
+            "Shared Guide",
+            "## General Notes\nDetails about quasar routing behavior.",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "notes/z-heading",
+            "Shared Guide",
+            "## Quasar Notes\nDetails about packet routing behavior.",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+
+    let hits = w
+        .svc
+        .search_knowledge(&w.alice, "quasar", &scope, 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert_eq!(hits[0].path, "notes/z-heading", "{hits:?}");
+    assert_eq!(hits[0].section_heading.as_deref(), Some("Quasar Notes"));
+}
+
+#[tokio::test]
+async fn search_knowledge_caps_query_terms_and_section_heading() {
+    let w = world().await;
+    let scope = DocScope {
+        project: Some("WEB".into()),
+        customer: None,
+    };
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "notes/term-64",
+            "Term 64",
+            "## Kept\nContains qterm063 inside the 64-term cap.",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "notes/term-65",
+            "Term 65",
+            "## Dropped\nContains qterm064 past the 64-term cap.",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+
+    let query: String = (0..80)
+        .map(|i| format!("the qterm{i:03}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let hits = w
+        .svc
+        .search_knowledge(&w.alice, &query, &scope, 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].path, "notes/term-64");
+
+    // A 100,000-character heading line is capped in DocHit.
+    let huge_heading = format!("HugeHeading {}", "x".repeat(100_000));
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "notes/huge-heading",
+            "Huge Heading",
+            &format!("## {huge_heading}\nBody mentions giant_heading_marker."),
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    let heading_hits = w
+        .svc
+        .search_knowledge(&w.alice, "giant_heading_marker", &scope, 10)
+        .await
+        .unwrap();
+    assert_eq!(heading_hits.len(), 1);
+    let returned_heading = heading_hits[0].section_heading.as_deref().unwrap();
+    assert!(returned_heading.starts_with("HugeHeading "));
+    assert!(returned_heading.ends_with('…'));
+    assert_eq!(returned_heading.chars().count(), 201);
+}
+
+#[tokio::test]
+async fn two_processes_opening_unfilled_db_backfill_once() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("concurrent.db");
+    let url = format!("sqlite://{}?mode=rwc", db.display());
+
+    // Populate a database with 300 docs (600 sections) and then clear
+    // `doc_sections_fts` so two fresh processes both see an unfilled table
+    // when they run `Service::open`.
+    const DOC_COUNT: usize = 300;
+    {
+        let svc = Service::open(&url).await.unwrap();
+        let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+        svc.create_customer(None, "acme", "Acme").await.unwrap();
+        svc.add_member("acme", "alice").await.unwrap();
+        svc.create_project(&alice, "acme", "WEB", "Website", "", None)
+            .await
+            .unwrap();
+        let mut tx = svc.pool().begin().await.unwrap();
+        let customer_id: String =
+            sqlx::query_scalar("SELECT id FROM customers WHERE slug = 'acme'")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        let project_id: String = sqlx::query_scalar("SELECT id FROM projects WHERE key = 'WEB'")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        for i in 0..DOC_COUNT {
+            let doc_id = format!("d-{i:04}");
+            let path = format!("notes/doc-{i:04}");
+            let title = format!("Doc {i}");
+            let body = format!(
+                "Preamble for doc {i}.\n\n## Details\nSection text for concurrent_backfill_{i}."
+            );
+            sqlx::query(
+                "INSERT INTO docs (id, customer_id, project_id, path, title, current_version, created_at, updated_at) \
+                 VALUES (?, ?, ?, ?, ?, 1, 0, 0)",
+            )
+            .bind(&doc_id)
+            .bind(&customer_id)
+            .bind(&project_id)
+            .bind(&path)
+            .bind(&title)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO doc_versions (doc_id, version, title, body, message, actor_id, created_at) \
+                 VALUES (?, 1, ?, ?, '', ?, 0)",
+            )
+            .bind(&doc_id)
+            .bind(&title)
+            .bind(&body)
+            .bind(&alice.id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        sqlx::query("DELETE FROM doc_sections_fts")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        svc.pool().close().await;
+    }
+
+    let bin = env!("CARGO_BIN_EXE_autobahn-server");
+    let p1 = Command::new(bin)
+        .arg("--db")
+        .arg(&db)
+        .arg("token-list")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let p2 = Command::new(bin)
+        .arg("--db")
+        .arg(&db)
+        .arg("token-list")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let o1 = p1.wait_with_output().unwrap();
+    let o2 = p2.wait_with_output().unwrap();
+    assert!(
+        o1.status.success(),
+        "p1 failed: {}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    assert!(
+        o2.status.success(),
+        "p2 failed: {}",
+        String::from_utf8_lossy(&o2.stderr)
+    );
+
+    let svc = Service::open(&url).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM doc_sections_fts")
+        .fetch_one(svc.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, (DOC_COUNT * 2) as i64);
+
+    let actor_id: String = sqlx::query_scalar("SELECT id FROM actors LIMIT 1")
+        .fetch_one(svc.pool())
+        .await
+        .unwrap();
+    let alice = svc.actor_by_id(&actor_id).await.unwrap();
+    let hits = svc
+        .search_knowledge(&alice, "concurrent_backfill_299", &DocScope::default(), 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].path, "notes/doc-0299");
+}
+
+#[tokio::test]
 #[ignore = "a measurement; 400 docs and 6,000 sections"]
 async fn search_knowledge_bench_common_words() {
     use std::time::Instant;

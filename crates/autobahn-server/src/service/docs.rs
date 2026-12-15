@@ -17,6 +17,13 @@ pub const MAX_SECTION_CHARS: usize = 4_000;
 /// Maximum characters of `section_text` returned in a [`DocHit`].
 pub const MAX_SECTION_TEXT_CHARS: usize = 1_500;
 
+/// Maximum characters of `section_heading` returned in a [`DocHit`].
+pub const MAX_SECTION_HEADING_CHARS: usize = 200;
+
+/// Maximum number of distinct query terms passed to FTS5 in `search_knowledge`
+/// after stopword removal.
+pub const MAX_QUERY_TERMS: usize = 64;
+
 /// Minimum length (in Unicode scalar values) for prefix wildcard matching (`*`)
 /// in `search_knowledge`. Shorter terms (1-2 chars) match exactly so they do
 /// not fan out across unrelated words under OR.
@@ -91,32 +98,75 @@ pub(crate) fn validate_path(path: &str) -> Result<()> {
     }
 }
 
+/// Stems of negative English `'t` contractions (e.g. `doesn't` -> `doesn`)
+/// treated as stopwords only when written with the `'t` contraction suffix,
+/// so standalone words like `won` are not dropped. Kept sorted for
+/// `binary_search`.
+const STOPWORD_NT_BASES: &[&str] = &[
+    "ain", "aren", "can", "couldn", "didn", "doesn", "don", "hadn", "hasn", "haven", "isn",
+    "mustn", "needn", "shan", "shouldn", "wasn", "weren", "won", "wouldn",
+];
+
 fn is_stopword(word: &str) -> bool {
     let lower = word.to_ascii_lowercase();
     STOPWORDS.binary_search(&lower.as_str()).is_ok()
 }
 
+fn is_contraction_suffix(suffix: &str) -> bool {
+    matches!(
+        suffix.to_ascii_lowercase().as_str(),
+        "s" | "t" | "d" | "m" | "ll" | "re" | "ve"
+    )
+}
+
+fn is_stopword_nt_base(base: &str) -> bool {
+    let lower = base.to_ascii_lowercase();
+    STOPWORD_NT_BASES.binary_search(&lower.as_str()).is_ok()
+}
+
 /// Turn free text into an FTS5 OR query for `search_knowledge`.
 ///
-/// Splits on characters other than alphanumerics and `_`, drops English
-/// stopwords (unless every word is a stopword, in which case all words are
-/// kept), deduplicates case-insensitively, quotes every term so user input
-/// cannot produce an FTS5 syntax error, and appends `*` for prefix matching
-/// only on terms of at least [`MIN_PREFIX_CHARS`] characters.
+/// Splits on characters other than alphanumerics, `_` and apostrophes, drops
+/// English contraction remainders (`'s`, `'t`, `'d`, `'m`, `'ll`, `'re`,
+/// `'ve`), drops English stopwords (unless every word is a stopword, in which
+/// case all extracted words are kept), deduplicates case-insensitively, caps at
+/// [`MAX_QUERY_TERMS`] distinct terms, quotes every term so user input cannot
+/// produce an FTS5 syntax error, and appends `*` for prefix matching only on
+/// terms of at least [`MIN_PREFIX_CHARS`] characters.
 pub(crate) fn knowledge_fts_query(text: &str) -> Option<String> {
-    let raw: Vec<&str> = text
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|w| !w.is_empty())
-        .collect();
-    if raw.is_empty() {
+    let is_apostrophe = |c: char| c == '\'' || c == '\u{2019}';
+    // `(token, is_stop)` pairs where `token` contains only alphanumerics and `_`.
+    let mut tokens: Vec<(&str, bool)> = Vec::new();
+    for piece in text.split(|c: char| !c.is_alphanumeric() && c != '_' && !is_apostrophe(c)) {
+        let trimmed = piece.trim_matches(is_apostrophe);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((base, rest)) = trimmed.split_once(is_apostrophe) {
+            if !base.is_empty() && !rest.contains(is_apostrophe) && is_contraction_suffix(rest) {
+                let stop = is_stopword(base)
+                    || (rest.eq_ignore_ascii_case("t") && is_stopword_nt_base(base));
+                tokens.push((base, stop));
+                continue;
+            }
+            for part in trimmed.split(is_apostrophe).filter(|p| !p.is_empty()) {
+                tokens.push((part, is_stopword(part)));
+            }
+        } else {
+            tokens.push((trimmed, is_stopword(trimmed)));
+        }
+    }
+    if tokens.is_empty() {
         return None;
     }
-    let filtered: Vec<&str> = raw.iter().copied().filter(|w| !is_stopword(w)).collect();
-    let chosen = if filtered.is_empty() { raw } else { filtered };
+    let has_non_stop = tokens.iter().any(|&(_, stop)| !stop);
 
-    let mut seen = HashSet::with_capacity(chosen.len());
-    let mut terms = Vec::with_capacity(chosen.len());
-    for w in chosen {
+    let mut seen = HashSet::with_capacity(tokens.len().min(MAX_QUERY_TERMS));
+    let mut terms = Vec::with_capacity(tokens.len().min(MAX_QUERY_TERMS));
+    for (w, stop) in tokens {
+        if has_non_stop && stop {
+            continue;
+        }
         if !seen.insert(w.to_lowercase()) {
             continue;
         }
@@ -124,6 +174,9 @@ pub(crate) fn knowledge_fts_query(text: &str) -> Option<String> {
             terms.push(format!("\"{w}\"*"));
         } else {
             terms.push(format!("\"{w}\""));
+        }
+        if terms.len() >= MAX_QUERY_TERMS {
+            break;
         }
     }
     Some(terms.join(" OR "))
@@ -346,6 +399,16 @@ fn cap_section_text(text: &str) -> (String, bool) {
     match text.char_indices().nth(MAX_SECTION_TEXT_CHARS) {
         Some((i, _)) => (format!("{}…", text[..i].trim_end()), true),
         None => (text.to_string(), false),
+    }
+}
+
+fn cap_section_heading(heading: &str) -> Option<String> {
+    if heading.is_empty() {
+        return None;
+    }
+    match heading.char_indices().nth(MAX_SECTION_HEADING_CHARS) {
+        Some((i, _)) => Some(format!("{}…", heading[..i].trim_end())),
+        None => Some(heading.to_string()),
     }
 }
 
@@ -680,7 +743,7 @@ impl Service {
                     path: r.path,
                     title: r.title,
                     snippet: r.snippet,
-                    section_heading: (!r.heading.is_empty()).then_some(r.heading),
+                    section_heading: cap_section_heading(&r.heading),
                     section_text,
                     section_truncated,
                 }
@@ -709,11 +772,13 @@ mod tests {
 
     #[test]
     fn stopwords_list_is_sorted_and_lowercase() {
-        for w in STOPWORDS {
-            assert_eq!(*w, w.to_ascii_lowercase(), "not lowercase: {w}");
-        }
-        for pair in STOPWORDS.windows(2) {
-            assert!(pair[0] < pair[1], "not sorted: {} >= {}", pair[0], pair[1]);
+        for list in [STOPWORDS, STOPWORD_NT_BASES] {
+            for w in list {
+                assert_eq!(*w, w.to_ascii_lowercase(), "not lowercase: {w}");
+            }
+            for pair in list.windows(2) {
+                assert!(pair[0] < pair[1], "not sorted: {} >= {}", pair[0], pair[1]);
+            }
         }
     }
 
@@ -866,5 +931,134 @@ Deep body.
         assert!(cut);
         assert!(t.ends_with('…'));
         assert_eq!(t.chars().count(), MAX_SECTION_TEXT_CHARS + 1);
+    }
+
+    #[test]
+    fn cap_section_heading_caps_long_headings() {
+        assert_eq!(cap_section_heading(""), None);
+        let exact = "h".repeat(MAX_SECTION_HEADING_CHARS);
+        assert_eq!(cap_section_heading(&exact).as_deref(), Some(exact.as_str()));
+
+        let huge = "h".repeat(100_000);
+        let capped = cap_section_heading(&huge).unwrap();
+        assert!(capped.ends_with('…'));
+        assert_eq!(capped.chars().count(), MAX_SECTION_HEADING_CHARS + 1);
+    }
+
+    #[test]
+    fn knowledge_query_caps_distinct_terms_after_stopwords() {
+        // Interleave stopwords and duplicates; all 64 distinct significant
+        // terms should be kept and terms beyond MAX_QUERY_TERMS dropped.
+        let mut parts = Vec::new();
+        for i in 0..(MAX_QUERY_TERMS + 20) {
+            parts.push("the".to_string());
+            parts.push(format!("term{i:03}"));
+            parts.push(format!("TERM{i:03}"));
+        }
+        let q = knowledge_fts_query(&parts.join(" ")).unwrap();
+        let kept: Vec<&str> = q.split(" OR ").collect();
+        assert_eq!(kept.len(), MAX_QUERY_TERMS);
+        assert_eq!(kept[0], "\"term000\"*");
+        assert_eq!(
+            kept[MAX_QUERY_TERMS - 1],
+            format!("\"term{:03}\"*", MAX_QUERY_TERMS - 1)
+        );
+        assert!(!q.contains(&format!("term{:03}", MAX_QUERY_TERMS)));
+    }
+
+    #[test]
+    fn knowledge_query_drops_contraction_remainders() {
+        assert_eq!(
+            knowledge_fts_query("why doesn't plaintext throughput work"),
+            Some("\"plaintext\"* OR \"throughput\"* OR \"work\"*".into())
+        );
+        assert_eq!(
+            knowledge_fts_query("it's slow when user's token expires"),
+            Some("\"slow\"* OR \"user\"* OR \"token\"* OR \"expires\"*".into())
+        );
+        // Curly apostrophe and other English contractions.
+        assert_eq!(
+            knowledge_fts_query("we\u{2019}re sure they'll see he'd I've can't won\u{2019}t timeout"),
+            Some("\"sure\"* OR \"see\"* OR \"timeout\"*".into())
+        );
+        // Standalone "won" (without 't) is not dropped as a contraction.
+        assert_eq!(
+            knowledge_fts_query("who won the race"),
+            Some("\"won\"* OR \"race\"*".into())
+        );
+        // Non-contraction apostrophe splits like FTS5; outer quotes are trimmed.
+        assert_eq!(
+            knowledge_fts_query("'quoted' o'reilly"),
+            Some("\"quoted\"* OR \"o\" OR \"reilly\"*".into())
+        );
+        // All-stopword contractions fall back without leaving orphan `t` or `s`.
+        assert_eq!(
+            knowledge_fts_query("doesn't it's"),
+            Some("\"doesn\"* OR \"it\"".into())
+        );
+    }
+
+    #[test]
+    fn split_sections_does_not_treat_seven_hashes_as_heading() {
+        let md = "\
+###### Level six
+Body under level six.
+
+####### Seven hashes is not a heading
+Still body under level six.
+";
+        let secs = split_sections(md);
+        assert_eq!(
+            secs,
+            vec![DocSection {
+                heading: "Level six".into(),
+                body: "Body under level six.\n\n####### Seven hashes is not a heading\nStill body under level six.".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn split_sections_splits_oversized_paragraph_without_losing_text() {
+        // Case 1: multi-line single paragraph (no blank lines) over MAX_SECTION_CHARS.
+        let lines: Vec<String> = (0..120)
+            .map(|i| format!("line-{i:03} {}", "word ".repeat(10).trim_end()))
+            .collect();
+        let multi_line_para = lines.join("\n");
+        assert!(multi_line_para.chars().count() > MAX_SECTION_CHARS);
+        let secs = split_sections(&format!("## Huge Multi\n{multi_line_para}"));
+        assert!(secs.len() >= 2, "expected split: {}", secs.len());
+        assert!(
+            secs.iter()
+                .all(|s| s.heading == "Huge Multi" && s.body.chars().count() <= MAX_SECTION_CHARS)
+        );
+        let rejoined_lines: Vec<&str> = secs.iter().flat_map(|s| s.body.lines()).collect();
+        assert_eq!(rejoined_lines, lines);
+
+        // Case 2: single line with spaces over MAX_SECTION_CHARS.
+        let words: Vec<String> = (0..700).map(|i| format!("tok{i:04}")).collect();
+        let single_line = words.join(" ");
+        assert!(single_line.chars().count() > MAX_SECTION_CHARS);
+        let secs = split_sections(&format!("## Huge Single\n{single_line}"));
+        assert!(secs.len() >= 2, "expected split: {}", secs.len());
+        assert!(
+            secs.iter()
+                .all(|s| s.heading == "Huge Single" && s.body.chars().count() <= MAX_SECTION_CHARS)
+        );
+        let rejoined_words: Vec<&str> = secs
+            .iter()
+            .flat_map(|s| s.body.split_whitespace())
+            .collect();
+        assert_eq!(rejoined_words, words);
+
+        // Case 3: single unbroken token (no whitespace) with multi-byte UTF-8 chars over MAX_SECTION_CHARS.
+        let unbroken = "α".repeat(MAX_SECTION_CHARS * 2 + 123);
+        let secs = split_sections(&format!("## Unbroken\n{unbroken}"));
+        assert_eq!(secs.len(), 3);
+        assert!(
+            secs.iter()
+                .all(|s| s.heading == "Unbroken" && s.body.chars().count() <= MAX_SECTION_CHARS)
+        );
+        let rejoined: String = secs.iter().map(|s| s.body.as_str()).collect();
+        assert_eq!(rejoined, unbroken);
     }
 }

@@ -195,12 +195,17 @@ pub struct DocHit {
     pub title: String,
     /// Matching excerpt with hits wrapped in [ ].
     pub snippet: String,
-    /// Heading of the best-matching section, or null if the match is before
-    /// the first heading.
+    /// Heading of the best-matching section (capped at 200 characters), or
+    /// null if the match is before the first heading.
     pub section_heading: Option<String>,
-    /// Text of the best-matching section, capped at 1,500 characters.
+    /// Text of the best-matching section (or section piece, if a section over
+    /// 4,000 characters was split at paragraph boundaries), capped at 1,500
+    /// characters. The match can lie past the cut, in which case only
+    /// `snippet` shows it.
     pub section_text: String,
-    /// True when `section_text` was cut at the character cap.
+    /// True when `section_text` was cut at the 1,500-character cap. A piece of
+    /// a split section is not marked as cut unless that piece itself exceeds
+    /// the cap.
     pub section_truncated: bool,
 }
 
