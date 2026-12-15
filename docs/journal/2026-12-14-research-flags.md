@@ -351,7 +351,96 @@ Round 15 on e8c04df (the same agent): all six fixes hold; verdict ready for
 the owner. One nit, answered in c02a36a: the `proposed: true` check
 was only in the upgrade order, not in the lead step or task 6.
 
+## Implementation task 1 (AB-545, branch task/ab-545)
+
+The server and web UI changes of the design's "Server and web UI", built
+as written. Where the code settled a detail, `docs/design.md` "Server and
+web UI" now lists it.
+
+- `files_flags`: migration `0019_files_flags.sql`,
+  `Service::set_actor_files_flags`, `autobahn-admin actor-flags`
+  (`crates/autobahn-server/src/main.rs`). Not on `Actor` or `whoami`: no
+  check reads it from the caller, only from a task's creator in SQL
+  (`OPEN_FLAG` in `service/mod.rs`).
+- `proposed` on `TaskFilter`, `search_tasks` and `GET /api/tasks`.
+- `project_brief`: `counts` and `inbox` (`Inbox` in `model.rs`, also in
+  `ProjectBriefShort`); `open_tasks` read with `proposed: false`;
+  `PROJECT_SELECT` and `WORKSTREAM_SELECT` count `proposed = 0` only;
+  `workstream_state_counts` leaves out `OPEN_PROPOSED`.
+- `recent_activity` gains `hide_proposed`, true for the brief only;
+  `activity_data` drops events whose task ref is in
+  `proposed_task_refs`, before `ACTIVITY_LIMIT`.
+- `attention` kind `proposed` adds `AND NOT OPEN_FLAG`; `status_badge`
+  takes the open-flag count for the Quiet reason only.
+- Board Inbox column and `?proposed=`, overview `research_flags`, Inbox
+  page `flags` (`open_flags_by_project`); `web/app.rs`, regenerated
+  `web/src/lib/types/api.ts`, the three Svelte pages and `web-dist`.
+
+Decided in the build:
+
+- `?proposed=true` shows the Inbox column alone and `?proposed=false`
+  hides it; an unknown value empties the board with a note, as an
+  unknown `?state=` does. The column is left out under `?ws=` or
+  `?state=`, as the design says, so `?proposed=true&state=ready` is an
+  empty board. Reopen if a lead needs the inbox filtered by workstream.
+- The Quiet reason names flags only when the project has no other open
+  task, as the design states; a project with backlog work and flags keeps
+  "N in backlog, nothing started".
+
+Tests: `crates/autobahn-server/tests/research_flags.rs` (10 tests,
+including the acceptance criterion and the research tool's two
+`search_tasks` calls), `actor_flags_through_the_binary` in `tests/cli.rs`,
+and the web tests in `web/test/`. Existing tests in `tests/intake.rs` and
+`tests/web.rs` were changed where they read a proposed task in the brief,
+the backlog column or the activity feed. Mutation check: removing the
+`attention` exclusion and the brief's event filter together fails three
+of the nine tests (one run, both mutations at once).
+
+Measured once, debug build, in-memory SQLite: `project_brief` with 3,000
+hidden flag events and 25 work tasks took 16 ms. Not measured on the
+production database.
+
+Review of ed2a9a9 (a fresh `/cs:review`): 12 mutations, each killed; no
+code finding blocked. It measured `recent_activity` at 23,000 events, 3
+runs each on a debug build with an in-memory database: 28-36 ms with the
+filter, 29-31 ms without (now in `docs/design.md`). Answered after it:
+
+- Migration number: AB-535 (#156) took 0018, so `files_flags` is
+  `0019_files_flags.sql`, after a rebase onto main with #156 (657edf8).
+- A held actor's edit could keep a task out of `attention`: a triage
+  worker (held, no `files_flags`) that rewrote an open flag, or edited an
+  accepted one (which re-proposes it), left a task that still matched
+  `OPEN_FLAG`. `OPEN_FLAG` now also requires no `task_updated` event by
+  an actor other than the creator that set the title, body or acceptance
+  or changed the labels (657edf8). Test
+  `a_flag_edited_by_another_actor_returns_to_attention`; it fails with the
+  event condition made false, and with the creator exception removed
+  (one run each).
+- `OPEN_FLAG` is built from `RESEARCH_FLAG_LABEL`'s literal with
+  `concat!`, so the label is written once (657edf8).
+- The board's clear-`?ws=` and clear-`?state=` links and a column's "+N
+  more" keep a known `?proposed=` (4592f13).
+- `docs/design.md`: the intake gate no longer calls the paper finder held,
+  and the activity filter's cost is the measurement above (e65b55b).
+
+Review of 64e083e (a fresh `/cs:review`): no code defect found; attempt
+01a27764 was recorded as rejected for doc and test gaps. Answered in the
+commit that adds this paragraph:
+
+- Eight definitions of a flag (README, CHANGELOG, `actor-flags --help`,
+  the `attention` tool description, `Inbox.flags`, two service doc
+  comments, the test file header) left out the edit rule. All state it now.
+- Nothing tested that accept and decline are not text edits. Added
+  `an_accepted_flag_its_creator_edits_is_still_a_flag` and
+  `a_declined_and_reopened_flag_its_creator_edits_is_still_a_flag`. Counting
+  `task_accepted` events in `OPEN_FLAG` fails both; counting state changes
+  fails the second (one run each).
+- A work column's "+N more" link keeping `?proposed=false` was untested.
+  `the_board_shows_the_inbox_apart` asserts it, and fails when the link is
+  built without the filter (one run).
+
 ## Left to do
 
-- File the implementation tasks listed in the design, in its order; the
-  research tool's task goes in its own project.
+- Implementation tasks 2 to 9 in the design's order: `propose-tasks`, the
+  research tool's changes, the admin steps, the skills, the measurement,
+  `maintain` paging and the flag pass.

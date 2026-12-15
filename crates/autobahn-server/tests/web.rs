@@ -307,7 +307,8 @@ async fn overview_lists_visible_projects_with_counts() {
         assert!(body.contains(want), "{want} missing: {body}");
     }
     assert_no_hidden("/", &body);
-    // WEB: one backlog (the proposed task), one in progress, one proposed.
+    // WEB: one in progress and one proposed task, which is in the inbox,
+    // not the backlog. It is not a research flag.
     let row = overview_row(&body, "WEB");
     let counts: Vec<i64> = [
         "backlog",
@@ -316,12 +317,13 @@ async fn overview_lists_visible_projects_with_counts() {
         "review",
         "blocked",
         "proposed",
+        "research_flags",
         "attention",
     ]
     .iter()
     .map(|f| row[f].as_i64().unwrap_or_else(|| panic!("{f}: {row}")))
     .collect();
-    assert_eq!(counts, [1, 0, 1, 0, 0, 1, 1], "{row}");
+    assert_eq!(counts, [0, 0, 1, 0, 0, 1, 0, 1], "{row}");
     // The heatmaps are drawn by the app's own bundle, not the vendored scripts.
     assert!(!body.contains("/static/"), "{body}");
     // The page is the Svelte shell, and `/overview.json` is its data.
@@ -339,7 +341,9 @@ async fn project_page_shows_board_workstreams_activity_and_docs() {
     assert_eq!(data["customer"], "acme");
     assert_eq!(data["status"], "active");
     assert_eq!(column_count(&data, "In progress"), 1, "{data}");
-    assert_eq!(column_count(&data, "Backlog"), 1, "{data}");
+    // The proposed WEB-2 is in the Inbox column, not the backlog.
+    assert_eq!(column_count(&data, "Backlog"), 0, "{data}");
+    assert_eq!(column_count(&data, "Inbox"), 1, "{data}");
     let titles: Vec<String> = data["columns"]
         .as_array()
         .unwrap()
@@ -348,7 +352,14 @@ async fn project_page_shows_board_workstreams_activity_and_docs() {
         .collect();
     assert_eq!(
         titles,
-        ["Backlog", "Ready", "In progress", "Review", "Blocked"]
+        [
+            "Inbox",
+            "Backlog",
+            "Ready",
+            "In progress",
+            "Review",
+            "Blocked"
+        ]
     );
     let wip = card_ref(&data, "WEB-1");
     assert_eq!(wip["reference"], "WEB-1");
@@ -1115,12 +1126,12 @@ async fn a_task_title_with_html_reaches_the_activity_escaped() {
     let w = world(&["SECRET"]).await;
     let body = page(&w, "/activity").await;
     assert!(
-        body.contains("\\u003cu\\u003et-proposed\\u003c/u\\u003e"),
+        body.contains("\\u003cu\\u003et-task\\u003c/u\\u003e"),
         "{body}"
     );
     assert!(!body.contains("<u>"), "raw HTML: {body}");
     let (_, json) = get_with(&w.base, "/activity.json", None).await;
-    assert!(json.contains("\\u003cu\\u003et-proposed"), "{json}");
+    assert!(json.contains("\\u003cu\\u003et-task"), "{json}");
     assert!(!json.contains("<u>"), "{json}");
 }
 

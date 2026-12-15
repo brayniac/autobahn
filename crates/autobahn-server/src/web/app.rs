@@ -99,11 +99,30 @@ pub(super) fn shell<T: Serialize>(page: &str, data: &T) -> Result<Html<String>, 
 // ---- Page data ------------------------------------------------------------
 
 /// `/inbox` and `/inbox.json`: the proposed tasks of every project the UI
-/// shows, newest first.
+/// shows, newest first, research flags left out; and the open research
+/// flags as one row per project.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct InboxData {
     pub items: Vec<InboxItem>,
+    /// Projects with open research flags, by key.
+    pub flags: Vec<InboxFlags>,
+}
+
+/// One project's open research flags on the inbox.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct InboxFlags {
+    /// The project key.
+    pub project: String,
+    /// Open research flags.
+    pub count: i64,
+    /// The oldest flag's creation time, formatted by `ts::fmt` (UTC).
+    pub oldest: String,
+    /// `rel_age` of `oldest`.
+    pub oldest_age: String,
+    /// The project's board with only its Inbox column, `/p/KEY?proposed=true`.
+    pub href: String,
 }
 
 /// One proposed task on the inbox.
@@ -231,7 +250,10 @@ pub(super) struct OverviewRow {
     pub in_progress: i64,
     pub review: i64,
     pub blocked: i64,
+    /// Open proposed tasks that are not research flags, from `attention`.
     pub proposed: usize,
+    /// Open research flags, from the brief's `inbox`.
+    pub research_flags: i64,
     pub attention: usize,
     /// `rel_age` of the last event: "just now", "N min ago", ... or "never".
     pub last_activity: String,
@@ -259,25 +281,35 @@ pub(super) struct ProjectData {
     /// The heading above the board when it is filtered: a workstream's name,
     /// "(none)" or an unknown slug. `None` when the board is unfiltered.
     pub ws_filter: Option<String>,
-    /// The board without `?ws=`, keeping a known `?state=`.
+    /// The board without `?ws=`, keeping a known `?state=` and `?proposed=`.
     pub ws_clear_href: String,
     /// Set when `?ws=` names no workstream in the project; the board is empty.
     pub ws_note: Option<String>,
     /// The column `?state=` narrows the board to, by title, or an unknown
     /// value as given. `None` without `?state=`.
     pub state_filter: Option<String>,
-    /// The board without `?state=`, keeping a known `?ws=`.
+    /// The board without `?state=`, keeping a known `?ws=` and `?proposed=`.
     pub state_clear_href: String,
     /// Set when `?state=` names no column (the board is empty), or has more
     /// tasks than the board lists.
     pub state_note: Option<String>,
+    /// `?proposed=` as shown above the board: "Inbox only" for `true`,
+    /// "Inbox hidden" for `false`, or an unknown value as given. `None`
+    /// without `?proposed=`.
+    pub proposed_filter: Option<String>,
+    /// The board without `?proposed=`, keeping a known `?ws=` and `?state=`.
+    pub proposed_clear_href: String,
+    /// Set when `?proposed=` is not `true` or `false` (the board is empty),
+    /// or the inbox has more tasks than the board lists.
+    pub proposed_note: Option<String>,
     pub columns: Vec<BoardColumn>,
     /// The workstream legend, in creation order.
     pub workstreams: Vec<WsRow>,
     /// The usage section's report over the whole project.
     pub usage: Report,
     pub heatmaps: Heatmaps,
-    /// The offered periods as links that keep a known `?ws=` and `?state=`.
+    /// The offered periods as links that keep a known `?ws=`, `?state=` and
+    /// `?proposed=`.
     pub period_links: Vec<PeriodLink>,
     pub events: Vec<EventRow>,
     pub docs: Vec<DocRow>,
@@ -287,9 +319,11 @@ pub(super) struct ProjectData {
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct BoardColumn {
+    /// The state's title, or "Inbox" for the open proposed tasks (first,
+    /// on a board with neither `?ws=` nor `?state=`).
     pub title: &'static str,
     /// Tasks in this state (and in the `?ws=` workstream), which may exceed
-    /// `cards.len()`.
+    /// `cards.len()`. Open proposed tasks count only in the Inbox column.
     pub count: i64,
     pub cards: Vec<BoardCard>,
     /// The link to the tasks the column leaves out. `None` when it shows them
@@ -303,7 +337,8 @@ pub(super) struct BoardColumn {
 pub(super) struct MoreLink {
     /// Tasks in the column's state that have no card.
     pub count: i64,
-    /// `/p/KEY?state=<state>`, with `ws=` when the board has one.
+    /// `/p/KEY?state=<state>`, with `ws=` when the board has one; for the
+    /// Inbox column, `/p/KEY?proposed=true`.
     pub href: String,
 }
 
@@ -399,6 +434,7 @@ mod tests {
         let decls = [
             InboxData::decl(&cfg),
             InboxItem::decl(&cfg),
+            InboxFlags::decl(&cfg),
             ActivityData::decl(&cfg),
             ActivityItem::decl(&cfg),
             AboutData::decl(&cfg),
@@ -480,6 +516,7 @@ mod tests {
                 created: "2026-12-10 00:00".into(),
                 excerpt: String::new(),
             }],
+            flags: vec![],
         };
         let Html(body) = shell("inbox.html", &data).unwrap();
         assert!(!body.contains(DATA_MARKER), "{body}");

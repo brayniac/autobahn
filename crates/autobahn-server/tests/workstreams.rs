@@ -378,7 +378,7 @@ async fn create_update_and_list_workstreams() {
     // Both changes are in the project activity feed.
     let events = w
         .svc
-        .recent_activity(&w.alice, None, Some("WEB"), 100)
+        .recent_activity(&w.alice, None, Some("WEB"), 100, false)
         .await
         .unwrap();
     let ws_events: Vec<(&str, serde_json::Value)> = events
@@ -549,7 +549,7 @@ async fn task_workstream_and_labels_are_set_cleared_and_recorded() {
     // The task's updates are in the project activity feed too.
     let feed = w
         .svc
-        .recent_activity(&w.alice, None, Some("WEB"), 100)
+        .recent_activity(&w.alice, None, Some("WEB"), 100, false)
         .await
         .unwrap();
     assert_eq!(

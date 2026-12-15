@@ -19,6 +19,23 @@ and a `v<digit>` tag builds the server's Debian package.
 - autobahn-server: migration 0018 adds the attempt group tables and a
   nullable `group_id` to `attempts` and `handoffs`. It changes no existing
   row. Upgrade the server before any client that dispatches groups.
+- autobahn-server: open proposed tasks (created or edited by a held actor
+  and not yet accepted) are now counted apart from the work (AB-545).
+  `project_brief`'s `open_tasks`, `by_workstream` and `counts`, the
+  project's and `list_projects`' `open_tasks`, the workstreams' `open_tasks`
+  and the web UI's backlog column and overview backlog count leave them
+  out; a declined task stays in `counts.canceled`. A reader that summed
+  `counts` to get every task now misses the open proposed ones. The brief's
+  new `inbox` field counts them. `search_tasks` and `GET /api/tasks` with no
+  `proposed` return what they did before, proposed tasks included.
+- autobahn-server: the brief's `recent_events` (MCP and
+  `GET /api/projects/{KEY}`) and the web `/activity` page leave out events
+  of proposed tasks, open or declined. `catch_up` and `GET /api/activity`
+  keep every event.
+- autobahn-server: migration 0019 adds `actors.files_flags`, off for every
+  actor, so nothing counts as a research flag until an admin runs
+  `actor-flags`. Deploy this release before the research tool's actor is
+  made held (docs/design.md, "Research flags", upgrade order).
 
 ### Added
 
@@ -35,6 +52,20 @@ and a `v<digit>` tag builds the server's Debian package.
   `pickup`, the dispatch prompt, attention's open questions) skips it.
   `get_task` shows the task's group. No client creates groups yet, so a
   task without one behaves as before.
+- autobahn-server: research flags (AB-545). A research flag is an open
+  proposed task labelled `research-flag` whose creator has the new
+  per-actor `files_flags` setting on (`actor-flags HANDLE [--agent NAME]
+  on|off`), and whose title, body, acceptance and labels no other actor has
+  changed. `attention` leaves flags out, so they do not set the overview's
+  "Needs you" badge; other proposed tasks still do. `search_tasks` and
+  `GET /api/tasks` take `proposed` (true: only proposed tasks, open or
+  declined; false: none; omitted: both). `project_brief` (full and brief)
+  has `inbox`: the open proposed tasks, how many are flags, and the
+  `created_at` of the oldest of each. The web UI's board has an Inbox
+  column with a `?proposed=true` view of the whole inbox (`?proposed=false`
+  hides the column); the overview has a research flags column, and a
+  project whose only open tasks are flags reads Quiet, "no open tasks, N
+  research flags"; the Inbox page lists open flags per project.
 - autobahn-server: choosing among an attempt group's attempts (AB-536). New
   MCP tools `select_attempt`, `list_groups` and `get_group`.
   `select_attempt` records a chosen attempt (or none) and ranked tiers of

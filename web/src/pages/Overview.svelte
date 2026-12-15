@@ -32,9 +32,13 @@
               class="n"
             >
               Blocked
-            </th><th class="n">Proposed</th><th class="n">Attention</th><th>
-              Last activity
-            </th><th class="n">Spend {data.period.days} d (USD)</th>
+            </th><th class="n">Proposed</th><th class="n">Research flags</th><th
+              class="n"
+            >
+              Attention
+            </th><th> Last activity </th><th class="n">
+              Spend {data.period.days} d (USD)
+            </th>
           </tr>
         </thead>
         <tbody>
@@ -55,6 +59,7 @@
               <td class="n">{r.review}</td>
               <td class="n">{r.blocked}</td>
               <td class="n">{r.proposed}</td>
+              <td class="n">{r.research_flags}</td>
               <td class="n">{r.attention}</td>
               <td title={r.last_activity_at ?? undefined}>
                 {r.last_activity}

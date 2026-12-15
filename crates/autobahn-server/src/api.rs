@@ -245,6 +245,9 @@ struct TasksQ {
     /// Workstream slug; empty for tasks with no workstream.
     workstream: Option<String>,
     label: Option<String>,
+    /// `true`: only proposed tasks; `false`: only tasks that are not;
+    /// omitted: both.
+    proposed: Option<bool>,
     limit: Option<i64>,
 }
 
@@ -274,6 +277,7 @@ async fn tasks(
         mine: q.mine,
         workstream: q.workstream,
         label: q.label,
+        proposed: q.proposed,
         limit: q.limit,
     };
     Ok(Json(svc.search_tasks(&a, &f).await?))
@@ -445,6 +449,7 @@ async fn activity(
             q.customer.as_deref(),
             q.project.as_deref(),
             q.limit.unwrap_or(50),
+            false,
         )
         .await?,
     ))

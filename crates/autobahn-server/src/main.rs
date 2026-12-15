@@ -66,6 +66,20 @@ fn claim_word(can_claim: bool) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum OnOff {
+    On,
+    Off,
+}
+
+fn flags_word(files_flags: bool) -> &'static str {
+    if files_flags {
+        "files research flags"
+    } else {
+        "does not file research flags"
+    }
+}
+
 fn accept_word(can_accept: bool) -> &'static str {
     if can_accept {
         "can accept tasks"
@@ -146,6 +160,21 @@ enum Cmd {
         agent: Option<String>,
         #[arg(value_enum)]
         claim: Claim,
+    },
+    /// Set whether an actor files research flags: on, and a proposed task it
+    /// created that carries the research-flag label, and whose title, body,
+    /// acceptance and labels no other actor has changed, is a flag, left out
+    /// of attention and the "Needs you" badge and counted in the brief's inbox
+    /// and the overview's research flags column. Off by default. Takes
+    /// effect on the next request; turning it off returns the actor's open
+    /// flags to attention as ordinary proposed tasks.
+    ActorFlags {
+        handle: String,
+        /// Agent name, e.g. claude-code. Omit for the user's own actor.
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(value_enum)]
+        flags: OnOff,
     },
     /// Set whether an actor may accept proposed tasks with accept_task:
     /// allow, or deny (for worker actors).
@@ -413,6 +442,16 @@ async fn main() -> anyhow::Result<()> {
                 .set_actor_can_claim(&handle, agent.as_deref(), matches!(claim, Claim::Allow))
                 .await?;
             println!("{} {}", actor.display, claim_word(actor.can_claim));
+        }
+        Cmd::ActorFlags {
+            handle,
+            agent,
+            flags,
+        } => {
+            let (actor, on) = svc
+                .set_actor_files_flags(&handle, agent.as_deref(), matches!(flags, OnOff::On))
+                .await?;
+            println!("{} {}", actor.display, flags_word(on));
         }
         Cmd::ActorIntake {
             handle,

@@ -14,6 +14,7 @@ const row = (over: Partial<OverviewRow>): OverviewRow => ({
   review: 0,
   blocked: 0,
   proposed: 0,
+  research_flags: 0,
   attention: 0,
   last_activity: "never",
   last_activity_at: null,
@@ -38,7 +39,8 @@ const DATA: OverviewData = {
       review: 4,
       blocked: 5,
       proposed: 6,
-      attention: 7,
+      research_flags: 7,
+      attention: 8,
       last_activity: "2 min ago",
       last_activity_at: "2026-12-10 11:58",
       spend_usd: 0.125,
@@ -112,19 +114,28 @@ describe("Overview", () => {
       (c) => c.textContent?.trim(),
     );
     // Distinct counts, so a column showing another column's number fails.
-    expect(cells.slice(2, 9)).toEqual(["1", "2", "3", "4", "5", "6", "7"]);
-    expect(cells[9]).toBe("2 min ago");
+    expect(cells.slice(2, 10)).toEqual([
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+      "6",
+      "7",
+      "8",
+    ]);
+    expect(cells[10]).toBe("2 min ago");
     // 0.125 rounds to even, as Rust's {:.2} does.
-    expect(cells[10]).toBe("0.12");
+    expect(cells[11]).toBe("0.12");
     const tds = container
       .querySelectorAll("tbody tr")[0]
       .querySelectorAll("td");
-    expect(tds[9].getAttribute("title")).toBe("2026-12-10 11:58");
+    expect(tds[10].getAttribute("title")).toBe("2026-12-10 11:58");
     const never = container
       .querySelectorAll("tbody tr")[1]
       .querySelectorAll("td");
-    expect(never[9].hasAttribute("title")).toBe(false);
-    expect(never[10].textContent).toBe("1234.50");
+    expect(never[10].hasAttribute("title")).toBe(false);
+    expect(never[11].textContent).toBe("1234.50");
   });
 
   it("renders names as text and wraps the table in a scroll box", () => {

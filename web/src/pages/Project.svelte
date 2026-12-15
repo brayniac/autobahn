@@ -38,11 +38,19 @@
         <a href={data.state_clear_href}>State: {data.state_filter} ✕</a>
       </p>
     {/if}
+    {#if data.proposed_filter !== null}
+      <p>
+        <a href={data.proposed_clear_href}>{data.proposed_filter} ✕</a>
+      </p>
+    {/if}
     {#if data.ws_note !== null}
       <p class="muted">{data.ws_note}</p>
     {/if}
     {#if data.state_note !== null}
       <p class="muted">{data.state_note}</p>
+    {/if}
+    {#if data.proposed_note !== null}
+      <p class="muted">{data.proposed_note}</p>
     {/if}
     <div class="board">
       {#each data.columns as c (c.title)}
