@@ -691,6 +691,17 @@ impl Repo {
         Ok(())
     }
 
+    /// The head commit of `remote`'s default branch, as `git ls-remote`
+    /// shows it now. Changes no ref.
+    pub async fn remote_head_commit(&self, remote: &str) -> Result<String> {
+        let out = self.git(&["ls-remote", "--", remote, "HEAD"]).await?;
+        out.lines()
+            .filter_map(|l| l.split_once('\t'))
+            .find(|(sha, name)| *name == "HEAD" && valid_commit_sha(sha))
+            .map(|(sha, _)| sha.to_string())
+            .with_context(|| format!("{remote} reports no HEAD"))
+    }
+
     /// The default branch of `remote` and its commit, after fetching it. Uses
     /// `refs/remotes/<remote>/HEAD` when the clone recorded it, else asks the
     /// remote with `ls-remote --symref`.
@@ -885,7 +896,7 @@ impl Repo {
     /// branch may have been deleted after the handoff). A commit that is
     /// only present locally is not enough: the next person could not fetch
     /// it either.
-    async fn fetch_containing(
+    pub(crate) async fn fetch_containing(
         &self,
         remote: &str,
         branch: Option<&str>,

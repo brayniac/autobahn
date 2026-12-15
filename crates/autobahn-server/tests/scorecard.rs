@@ -147,6 +147,8 @@ async fn attempt(w: &World, task: &str, model: &str, r: Run, verdicts: &[Verdict
                     cost_usd: Some(cost),
                     ..Default::default()
                 }),
+                sibling_refs: None,
+                default_branch_commit: None,
                 idempotency_key: None,
             },
         )

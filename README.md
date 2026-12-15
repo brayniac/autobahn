@@ -541,6 +541,50 @@ Under launchd no extra setting is needed: launchd kills the finished
 job's process group, and the supervisor calls `setsid`, so it is in a
 group of its own.
 
+### Attempt groups
+
+An attempt group is several jobs of one task from one base commit with one
+prompt, run one after another, for comparing workers on the same problem
+(docs/design.md, "Attempt groups"). Call `dispatch` with `workers` in place
+of `worker`:
+
+```json
+{"task": "WEB-12", "workers": ["claude", "pi-local"]}
+```
+
+- `samples`: run each listed worker this many times. A single worker needs
+  2 or more. A group has at most 32 jobs.
+- `base`: the commit id to start from. The default is the latest handoff's
+  commit, else the tip of the remote's default branch.
+- `handoff`: `latest` (the default) puts the task's latest handoff in the
+  prompt; `none` leaves it out, and is required when `base` is not that
+  handoff's commit.
+- `repo_url`: the repository, when the task has no handoff and its project
+  records none.
+
+The call returns a group id (`g...`) once the first job has started (or is
+queued, when `max_jobs` is full). A
+running `autobahn-client` starts each later job when the one before it has
+ended, checking every `[resume] interval_minutes`. Each job pushes to a
+branch of its own, `task/<ref>-<group id>-<job id>`.
+
+`wait_job`, `job_status` and `cancel_job` take the group id. `cancel_job`
+ends the whole group; to end one job and go on with the next, pass that
+job's id. When a job cannot be started, the group's `needs_lead` says why;
+fix the cause, then call `dispatch` with the task and `group`. While a group
+is open, `pickup` and a single `dispatch` of its task are refused.
+
+Each attempt records the other jobs of the group whose ids its trajectory
+contains (`sibling_refs`, returned by `get_group`), which shows whether a
+worker could have read an earlier job's work. If your agent registers the
+autobahn MCP servers under other names than `autobahn` and
+`autobahn-client`, list them in client.toml, at the top level or for one
+worker:
+
+```toml
+autobahn_mcp_servers = ["work-tracker", "work-client"]
+```
+
 ### Experiment tasks
 
 A task labelled `experiment` is a question answered by SystemsLab runs

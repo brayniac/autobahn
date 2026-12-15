@@ -58,6 +58,7 @@ struct AttemptRow {
     commit_sha: Option<String>,
     handoff_id: Option<String>,
     sibling_refs: Option<String>,
+    default_branch_commit: Option<String>,
     slot: Option<i64>,
     slot_state: Option<String>,
     claimed_at: Option<i64>,
@@ -96,7 +97,7 @@ impl AttemptRow {
 async fn group_attempts(conn: &mut SqliteConnection, group_id: &str) -> Result<Vec<AttemptRow>> {
     Ok(sqlx::query_as(
         "SELECT a.id, a.job_id, a.worker, a.outcome, a.repo, a.branch, a.commit_sha, \
-         a.handoff_id, a.sibling_refs, j.slot, j.state AS slot_state, j.claimed_at, \
+         a.handoff_id, a.sibling_refs, a.default_branch_commit, j.slot, j.state AS slot_state, j.claimed_at, \
          (SELECT r.verdict FROM reviews r WHERE r.attempt_id = a.id \
           ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1) AS verdict \
          FROM attempts a \
@@ -653,6 +654,7 @@ impl Service {
                     .sibling_refs
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<Vec<SiblingRef>>(s).ok()),
+                default_branch_commit: a.default_branch_commit,
                 started_at: a.claimed_at.map(ts::fmt),
                 id: a.id,
                 job_id: a.job_id,
