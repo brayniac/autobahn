@@ -25,6 +25,7 @@ pub mod experiment;
 pub mod faults;
 pub mod gc;
 pub mod git;
+pub mod groups;
 pub mod jobfiles;
 pub mod lead_usage;
 pub mod lease;
@@ -37,6 +38,7 @@ pub mod review_tier;
 pub mod review_usage;
 pub mod service;
 pub mod shared_state;
+pub mod sibling_refs;
 pub mod supervisor;
 pub mod tracker;
 

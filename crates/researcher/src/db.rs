@@ -1,0 +1,1478 @@
+//! SQLite storage for harvested papers and the harvest log.
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use crate::oai::Record;
+use crate::plan::{HarvestRow, alias};
+
+pub const SCHEMA_VERSION: i64 = 11;
+
+const SCHEMA: &str = r#"
+CREATE TABLE papers (
+    id                TEXT PRIMARY KEY,
+    -- OAI datestamp: the day the record last changed (includes revisions).
+    datestamp         TEXT NOT NULL,
+    -- v1 posting time, RFC 3339 UTC. NULL for deleted records.
+    submitted         TEXT,
+    latest_version    TEXT,
+    latest_posted     TEXT,
+    primary_category  TEXT,
+    title             TEXT,
+    authors           TEXT,
+    abstract          TEXT,
+    comments          TEXT,
+    license           TEXT,
+    deleted           INTEGER NOT NULL DEFAULT 0,
+    harvested_at      TEXT NOT NULL
+);
+CREATE INDEX papers_submitted ON papers (submitted);
+
+CREATE TABLE paper_categories (
+    paper_id   TEXT NOT NULL REFERENCES papers (id) ON DELETE CASCADE,
+    category   TEXT NOT NULL,
+    is_primary INTEGER NOT NULL,
+    PRIMARY KEY (paper_id, category)
+);
+CREATE INDEX paper_categories_category ON paper_categories (category);
+
+-- One row per (set, datestamp day) attempted, or recorded with attempts = 0
+-- by a run that aborted before finishing a request for it
+-- (Db::record_not_attempted). as_of is set only when the
+-- last attempt reached the last page with every record parsed (or skipped
+-- records were accepted).
+CREATE TABLE harvests (
+    set_spec     TEXT NOT NULL,
+    day          TEXT NOT NULL,
+    records      INTEGER NOT NULL,
+    -- Oldest OAI-PMH responseDate among the pages of the last complete
+    -- attempt: the time the stored data is current as of. Can be well before
+    -- attempted_at, because the endpoint's CDN serves cached responses.
+    as_of        TEXT,
+    skipped      INTEGER NOT NULL DEFAULT 0,
+    error        TEXT,
+    -- Attempts so far. Each attempt varies the form of its request URLs
+    -- (Harvester::token_url, first_page_query) to get past the CDN's cache.
+    -- A run that retries a cached empty first page adds one per request.
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    attempted_at TEXT NOT NULL,
+    PRIMARY KEY (set_spec, day)
+);
+"#;
+
+/// Tables added in schema version 4, for the PDF mirror. A version 3
+/// database gets them in place.
+const MIRROR_SCHEMA: &str = r#"
+-- Paper PDFs listed in the GCS bucket (gcs.rs), every version, every
+-- category: a month folder is listed whole.
+CREATE TABLE IF NOT EXISTS gcs_objects (
+    paper_id    TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    name        TEXT NOT NULL,
+    size        INTEGER NOT NULL,
+    md5         BLOB,
+    generation  INTEGER NOT NULL,
+    listed_at   TEXT NOT NULL,
+    PRIMARY KEY (paper_id, version)
+);
+-- Range deletes of the objects under a listed prefix.
+CREATE INDEX IF NOT EXISTS gcs_objects_name ON gcs_objects (name);
+
+-- Bucket folders listed to the last page, and when.
+CREATE TABLE IF NOT EXISTS gcs_prefixes (
+    prefix     TEXT PRIMARY KEY,
+    objects    INTEGER NOT NULL,
+    listed_at  TEXT NOT NULL
+);
+
+-- PDFs stored in the mirror. path is relative to the mirror root.
+CREATE TABLE IF NOT EXISTS pdfs (
+    paper_id    TEXT NOT NULL,
+    version     INTEGER NOT NULL,
+    path        TEXT NOT NULL,
+    size        INTEGER NOT NULL,
+    md5         BLOB,
+    generation  INTEGER NOT NULL,
+    fetched_at  TEXT NOT NULL,
+    PRIMARY KEY (paper_id, version)
+);
+"#;
+
+/// Tables added in schema version 5, for text extracted from mirrored PDFs
+/// (extract.rs). A version 3 or 4 database gets them in place.
+const TEXT_SCHEMA: &str = r#"
+-- One row per mirrored PDF version an extraction was attempted on, for the
+-- generation of the PDF in pdfs at the time. status is 'ok' (path holds the
+-- text), 'empty' (path holds the text, under 200 non-whitespace characters
+-- per page) or 'failed' (error holds why; no file). path is relative to
+-- the mirror root.
+CREATE TABLE IF NOT EXISTS texts (
+    paper_id      TEXT NOT NULL,
+    version       INTEGER NOT NULL,
+    generation    INTEGER NOT NULL,
+    status        TEXT NOT NULL,
+    path          TEXT,
+    bytes         INTEGER,
+    pages         INTEGER,
+    error         TEXT,
+    extractor     TEXT NOT NULL,
+    extracted_at  TEXT NOT NULL,
+    PRIMARY KEY (paper_id, version)
+);
+"#;
+
+/// Tables added in schema version 6, for the matcher (judge.rs). Older
+/// databases get them in place.
+const JUDGE_SCHEMA: &str = r#"
+-- One row per (paper, profile) verdict from one model and one prompt.
+-- prompt is a hash of the request template (system prompt, reply schema,
+-- user-message template, sampling settings), so an edited profile gets new
+-- rows. matches is a JSON array of the profile's problem and implementation
+-- names; secs is the request time.
+CREATE TABLE IF NOT EXISTS judgements (
+    paper_id   TEXT NOT NULL,
+    profile    TEXT NOT NULL,
+    model      TEXT NOT NULL,
+    prompt     TEXT NOT NULL,
+    verdict    TEXT NOT NULL,
+    matches    TEXT NOT NULL,
+    reason     TEXT NOT NULL,
+    secs       REAL NOT NULL,
+    judged_at  TEXT NOT NULL,
+    PRIMARY KEY (paper_id, profile, model, prompt)
+);
+"#;
+
+/// Table added in schema version 7, for the digest (digest.rs). Older
+/// databases get it in place.
+const DIGEST_SCHEMA: &str = r#"
+-- One row per (paper, profile) pair a digest has reported: the verdict it
+-- was reported at and the digest's name (its UTC date).
+CREATE TABLE IF NOT EXISTS digested (
+    paper_id  TEXT NOT NULL,
+    profile   TEXT NOT NULL,
+    verdict   TEXT NOT NULL,
+    digest    TEXT NOT NULL,
+    PRIMARY KEY (paper_id, profile)
+);
+"#;
+
+/// Column added in schema version 8: the judge's one-sentence account of
+/// what a paper does and where its mechanism acts. NULL for verdicts stored
+/// before it was asked for.
+const MECHANISM_SCHEMA: &str = "ALTER TABLE judgements ADD COLUMN mechanism TEXT;";
+
+/// Added in schema version 9, for the metadata stream (stream.rs).
+///
+/// `papers.seq` orders rows by when this database last wrote them: every
+/// insert into `papers`, and every update that does not itself set `seq`,
+/// gives the row the next value of the counter in `papers_seq`. Triggers
+/// assign it, so every write path does, including the stream consumer's.
+/// Rows that exist when the migration runs are numbered 1, 2, ... in `id`
+/// order. `papers` rows are never deleted (a deleted paper is a row with
+/// `deleted = 1`); the counter keeps the sequence increasing even if one
+/// were. SQLite runs one write transaction at a time, so every `seq` a
+/// transaction assigns is greater than those of every transaction committed
+/// before it: a reader that has seen `seq` N has seen every row committed
+/// with a smaller `seq`.
+///
+/// `papers_seq.producer` is a random id made when the table is created. A
+/// stream consumer stores it beside its cursor and refuses to continue if
+/// it changes, which happens when the producer's database is created again
+/// from nothing.
+///
+/// `stream_cursors` holds, per producer base URL, the producer's id and the
+/// last `seq` of that producer's stream that this database has applied.
+const SEQ_SCHEMA: &str = r#"
+ALTER TABLE papers ADD COLUMN seq INTEGER;
+WITH numbered AS (SELECT id, row_number() OVER (ORDER BY id) AS n FROM papers)
+UPDATE papers SET seq = numbered.n FROM numbered WHERE papers.id = numbered.id;
+CREATE UNIQUE INDEX papers_seq_index ON papers (seq);
+CREATE TABLE papers_seq (value INTEGER NOT NULL, producer TEXT NOT NULL);
+INSERT INTO papers_seq (value, producer) SELECT count(*), lower(hex(randomblob(16))) FROM papers;
+CREATE TRIGGER papers_seq_insert AFTER INSERT ON papers
+BEGIN
+    UPDATE papers_seq SET value = value + 1;
+    UPDATE papers SET seq = (SELECT value FROM papers_seq) WHERE id = NEW.id;
+END;
+CREATE TRIGGER papers_seq_update AFTER UPDATE ON papers WHEN NEW.seq IS OLD.seq
+BEGIN
+    UPDATE papers_seq SET value = value + 1;
+    UPDATE papers SET seq = (SELECT value FROM papers_seq) WHERE id = NEW.id;
+END;
+CREATE TABLE stream_cursors (
+    source     TEXT PRIMARY KEY,
+    producer   TEXT NOT NULL,
+    after      INTEGER NOT NULL,
+    pulled_at  TEXT NOT NULL
+);
+"#;
+
+/// Added in schema version 10, for harvesting a set as its subsets
+/// (harvest.rs, `run_fetch`).
+///
+/// `harvest_subsets` has one row per (set, subset, datestamp day) attempted,
+/// with the same columns and meaning as `harvests`. The set's own row in
+/// `harvests` is written from them after each attempt at the day
+/// (`plan::derive_set_day`): complete only when every subset is, with the
+/// oldest subset `as_of`. `harvests` rows written before version 10, from
+/// harvesting the set whole, are kept and read as before.
+///
+/// `oai_sets` holds the endpoint's last `ListSets` answer, per base URL.
+const SUBSET_SCHEMA: &str = r#"
+CREATE TABLE harvest_subsets (
+    set_spec     TEXT NOT NULL,
+    subset       TEXT NOT NULL,
+    day          TEXT NOT NULL,
+    records      INTEGER NOT NULL,
+    as_of        TEXT,
+    skipped      INTEGER NOT NULL DEFAULT 0,
+    error        TEXT,
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    attempted_at TEXT NOT NULL,
+    PRIMARY KEY (set_spec, subset, day)
+);
+CREATE TABLE oai_sets (
+    base_url   TEXT NOT NULL,
+    set_spec   TEXT NOT NULL,
+    listed_at  TEXT NOT NULL,
+    PRIMARY KEY (base_url, set_spec)
+);
+"#;
+
+/// Added in schema version 11, for posting flags as autobahn tasks and
+/// reading the answers back (post.rs).
+///
+/// `posted` has one row per (paper, profile) pair posted as a task. `kind`
+/// is `flag` (a posted flag) or `sample` (a recall sample, not posted
+/// yet). `verdict` is the verdict the task's priority was set for: the
+/// verdict the task was created for (on recovery by search, `strong` if
+/// the found task's priority is 2 or lower, else `weak`), and `strong` once
+/// a weak flag that turned strong has had its raise done or found not
+/// needed (the task already at 2 or lower, or not found). `prompt` is the
+/// prompt hash of the judgement the task was created from, by the
+/// instance's model under the profile's prompt at the time; a raise does
+/// not change it. Rows written by 0.5.0 and earlier have the hash of the
+/// pair's latest judgement, by any model, at the digested verdict. The row
+/// is inserted with `task_ref` NULL before `create_task` and `task_ref` is
+/// filled in after it, so a NULL `task_ref` is a pair whose task may or
+/// may not exist.
+///
+/// `feedback` has one row per answer: from a task (`task_ref` set, `source`
+/// the actor that completed or canceled it, or `missing` for a task autobahn
+/// reports `not found`, `client` NULL) or from the web
+/// form (`source` = `web`, `task_ref` NULL, `client` the client address).
+/// `answer` is `relevant`, `not-relevant` or `none`. A pair can have several
+/// answers; a task has at most one.
+const FEEDBACK_SCHEMA: &str = r#"
+CREATE TABLE posted (
+    paper_id   TEXT NOT NULL,
+    profile    TEXT NOT NULL,
+    task_ref   TEXT,
+    kind       TEXT NOT NULL,
+    verdict    TEXT NOT NULL,
+    prompt     TEXT NOT NULL,
+    posted_at  TEXT NOT NULL,
+    PRIMARY KEY (paper_id, profile)
+);
+CREATE UNIQUE INDEX posted_task ON posted (task_ref);
+CREATE TABLE feedback (
+    paper_id     TEXT NOT NULL,
+    profile      TEXT NOT NULL,
+    source       TEXT NOT NULL,
+    answer       TEXT NOT NULL,
+    reason       TEXT,
+    task_ref     TEXT,
+    client       TEXT,
+    answered_at  TEXT NOT NULL
+);
+CREATE INDEX feedback_pair ON feedback (paper_id, profile);
+CREATE UNIQUE INDEX feedback_task ON feedback (task_ref);
+"#;
+
+/// The partial index `match post`'s candidate query uses
+/// (`post::CANDIDATES`): one lookup per mapped profile by model, profile
+/// and current prompt hash, over flagged rows only. It is not part of the
+/// versioned schema: every [`Db::open`] that can write runs this statement
+/// after the schema is current, so an existing index costs no write lock.
+/// Building it holds the write lock while it reads all of `judgements`,
+/// well under the 30 s a judge's write waits. If the build fails, open logs
+/// a warning and carries on, `match post` warns and the same query scans
+/// `judgements`. A 0.5.0 binary opening a database that has it works.
+///
+/// Measured on 2026-12-14 on a copy of the VM's database taken that day
+/// (schema 11, 3.36 GB, 243,154 judgements, 1,449 of them flagged), on an
+/// Apple M4 Max with a warm page cache, 5 runs each:
+/// - building the index: 37 to 77 ms;
+/// - [`post::CANDIDATES`] for the 14 mapped profiles, timed in sqlite3:
+///   4.6 to 7.6 ms with the index, 0.62 to 1.25 s without it;
+/// - a whole `match post --dry-run` (debug build), which also runs the
+///   other-model count per profile: 0.06 s with the index, 1.75 to
+///   2.62 s without it (5.45 s on the first, cold run).
+///
+/// With the index, `EXPLAIN QUERY PLAN` shows `SEARCH j USING INDEX
+/// judgements_flags (model=? AND profile=? AND prompt=?)`. It is not a
+/// covering index for that query: `judged_at` and the paper are read for
+/// each flagged row it returns, a few hundred rows at most.
+///
+/// The spelling of the filter matters: the query must say
+/// `verdict IN ('strong', 'weak')`, or SQLite does not use the index.
+///
+/// [`post::CANDIDATES`]: crate::post::CANDIDATES
+pub const FLAGS_INDEX: &str = "CREATE INDEX IF NOT EXISTS judgements_flags ON judgements \
+     (model, profile, prompt, paper_id, verdict) WHERE verdict IN ('strong', 'weak')";
+
+/// Create the `judgements_flags` index if the database lacks it and can be
+/// written. A failure is logged, not returned: the index only affects speed.
+fn create_flags_index(conn: &Connection) {
+    let created = conn.is_readonly(rusqlite::MAIN_DB).and_then(|readonly| {
+        if !readonly {
+            conn.execute(FLAGS_INDEX, [])?;
+        }
+        Ok(())
+    });
+    if let Err(e) = created {
+        tracing::warn!("creating the judgements_flags index: {e}");
+    }
+}
+
+/// Where one harvest of a datestamp day is recorded: a set harvested whole
+/// (a row in `harvests`), or one subset of a set harvested as its subsets
+/// (a row in `harvest_subsets`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot<'a> {
+    Set(&'a str),
+    Subset { set: &'a str, subset: &'a str },
+}
+
+impl Slot<'_> {
+    /// The OAI-PMH set requested.
+    pub fn query_set(&self) -> &str {
+        match self {
+            Slot::Set(s) => s,
+            Slot::Subset { subset, .. } => subset,
+        }
+    }
+}
+
+pub struct Db {
+    pub(crate) conn: Connection,
+}
+
+impl Db {
+    /// Whether the database has the `judgements_flags` index
+    /// ([`FLAGS_INDEX`]).
+    pub fn has_flags_index(&self) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                            WHERE type = 'index' AND name = 'judgements_flags')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        Self::init(conn)
+    }
+
+    /// Wrap a connection opened read-only by `serve`, without the schema
+    /// check and migration of [`Db::open`]; the caller has checked the
+    /// version.
+    pub(crate) fn from_read_only(conn: Connection) -> Self {
+        Self { conn }
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        let mut version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version == 0 {
+            let tables: i64 = conn.query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table'",
+                [],
+                |r| r.get(0),
+            )?;
+            if tables > 0 {
+                anyhow::bail!(
+                    "database has tables but no researcher schema version; is it another program's file?"
+                );
+            }
+        }
+        // Another process may hold the write lock: a harvest during a mirror
+        // run, or the reverse. Writers wait up to 30 s (rusqlite's default is
+        // 5 s). Transactions that write start with BEGIN IMMEDIATE: SQLite
+        // does not wait when a transaction that has read tries to start
+        // writing, and returns "database is locked" at once.
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let migrating = matches!(version, 0 | 3..=10);
+        if migrating {
+            // Read the version again under the write lock: another process
+            // may have migrated since the read above, and ALTER TABLE ADD
+            // COLUMN fails if it runs twice. An error below drops the
+            // connection, which rolls the transaction back.
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            version = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        }
+        match version {
+            0 => conn.execute_batch(&format!(
+                "{SCHEMA} {MIRROR_SCHEMA} {TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} \
+                 PRAGMA user_version = {SCHEMA_VERSION};"
+            ))?,
+            3 => conn.execute_batch(&format!(
+                "{MIRROR_SCHEMA} {TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} \
+                 PRAGMA user_version = {SCHEMA_VERSION};"
+            ))?,
+            4 => conn.execute_batch(&format!(
+                "{TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} \
+                 PRAGMA user_version = {SCHEMA_VERSION};"
+            ))?,
+            5 => conn.execute_batch(&format!(
+                "{JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} \
+                 PRAGMA user_version = {SCHEMA_VERSION};"
+            ))?,
+            6 => conn.execute_batch(&format!(
+                "{DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} \
+                 PRAGMA user_version = {SCHEMA_VERSION};"
+            ))?,
+            7 => conn.execute_batch(&format!(
+                "{MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} \
+                 PRAGMA user_version = {SCHEMA_VERSION};"
+            ))?,
+            8 => conn.execute_batch(&format!(
+                "{SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
+            ))?,
+            9 => conn.execute_batch(&format!(
+                "{SUBSET_SCHEMA} {FEEDBACK_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
+            ))?,
+            10 => conn.execute_batch(&format!(
+                "{FEEDBACK_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
+            ))?,
+            SCHEMA_VERSION => {}
+            v @ (1 | 2) => anyhow::bail!(
+                "database schema version {v} is from an earlier build of researcher; \
+                 delete the file and run fetch again"
+            ),
+            v => anyhow::bail!(
+                "database schema version {v} is newer than this binary ({SCHEMA_VERSION})"
+            ),
+        }
+        if migrating {
+            conn.execute_batch("COMMIT")?;
+        }
+        create_flags_index(&conn);
+        Ok(Self { conn })
+    }
+
+    /// Insert or replace a page of records in one transaction.
+    ///
+    /// A record whose datestamp is older than the stored one is ignored, so
+    /// a stale cached page cannot overwrite newer metadata.
+    pub fn upsert_records(&mut self, records: &[Record], now: DateTime<Utc>) -> Result<()> {
+        let now = rfc3339(now);
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut put = tx.prepare_cached(
+                "INSERT INTO papers (id, datestamp, submitted, latest_version, latest_posted,
+                     primary_category, title, authors, abstract, comments, license, deleted, harvested_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                 ON CONFLICT (id) DO UPDATE SET
+                     datestamp = excluded.datestamp, submitted = excluded.submitted,
+                     latest_version = excluded.latest_version, latest_posted = excluded.latest_posted,
+                     primary_category = excluded.primary_category, title = excluded.title,
+                     authors = excluded.authors, abstract = excluded.abstract,
+                     comments = excluded.comments, license = excluded.license,
+                     deleted = excluded.deleted, harvested_at = excluded.harvested_at",
+            )?;
+            let mut stored = tx.prepare_cached("SELECT datestamp FROM papers WHERE id = ?1")?;
+            let mut clear =
+                tx.prepare_cached("DELETE FROM paper_categories WHERE paper_id = ?1")?;
+            let mut cat = tx.prepare_cached(
+                "INSERT OR IGNORE INTO paper_categories (paper_id, category, is_primary) VALUES (?1, ?2, ?3)",
+            )?;
+            for r in records {
+                let datestamp = r.datestamp.to_string();
+                let existing: Option<String> = stored
+                    .query_row(params![r.id], |row| row.get(0))
+                    .optional()?;
+                if existing.is_some_and(|e| e > datestamp) {
+                    continue;
+                }
+                match &r.metadata {
+                    Some(m) => {
+                        let latest = m.versions.last();
+                        put.execute(params![
+                            r.id,
+                            datestamp,
+                            m.submitted().map(rfc3339),
+                            latest.map(|v| v.label.as_str()),
+                            latest.map(|v| rfc3339(v.date)),
+                            m.primary_category(),
+                            m.title,
+                            m.authors,
+                            m.abstract_text,
+                            m.comments,
+                            m.license,
+                            0,
+                            now,
+                        ])?;
+                        clear.execute(params![r.id])?;
+                        for (i, c) in m.categories.iter().enumerate() {
+                            cat.execute(params![r.id, c, i == 0])?;
+                            if let Some(a) = alias(c) {
+                                cat.execute(params![r.id, a, i == 0])?;
+                            }
+                        }
+                    }
+                    None => {
+                        // Deleted: keep whatever metadata we had, mark it.
+                        tx.execute(
+                            "INSERT INTO papers (id, datestamp, deleted, harvested_at) VALUES (?1, ?2, 1, ?3)
+                             ON CONFLICT (id) DO UPDATE SET datestamp = excluded.datestamp,
+                                 deleted = 1, harvested_at = excluded.harvested_at",
+                            params![r.id, datestamp, now],
+                        )?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The stored harvest state of `(set_spec, day)`.
+    pub fn harvest_row(&self, set_spec: &str, day: NaiveDate) -> Result<Option<HarvestRow>> {
+        self.slot_row(Slot::Set(set_spec), day)
+    }
+
+    /// The stored harvest state of `slot` on `day`.
+    pub fn slot_row(&self, slot: Slot, day: NaiveDate) -> Result<Option<HarvestRow>> {
+        let rows = match slot {
+            Slot::Set(set) => self.harvest_rows(
+                "harvests WHERE set_spec = ?1 AND day = ?2",
+                params![set, day.to_string()],
+            )?,
+            Slot::Subset { set, subset } => self.harvest_rows(
+                "harvest_subsets WHERE set_spec = ?1 AND subset = ?2 AND day = ?3",
+                params![set, subset, day.to_string()],
+            )?,
+        };
+        Ok(rows.into_iter().next().map(|(_, r)| r))
+    }
+
+    /// Every stored harvest of `set_spec`, complete or not, by day.
+    pub fn harvests(&self, set_spec: &str) -> Result<Vec<HarvestRow>> {
+        Ok(self
+            .harvest_rows(
+                "harvests WHERE set_spec = ?1 ORDER BY day",
+                params![set_spec],
+            )?
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect())
+    }
+
+    /// The stored subset harvests of `set_spec` on `day`, by subset.
+    pub fn subset_rows(
+        &self,
+        set_spec: &str,
+        day: NaiveDate,
+    ) -> Result<BTreeMap<String, HarvestRow>> {
+        Ok(self
+            .harvest_rows(
+                "harvest_subsets WHERE set_spec = ?1 AND day = ?2",
+                params![set_spec, day.to_string()],
+            )?
+            .into_iter()
+            .collect())
+    }
+
+    /// Rows of `harvests` or `harvest_subsets` (`from` names the table and
+    /// the filter), each with its `subset` (empty for `harvests`).
+    fn harvest_rows(
+        &self,
+        from: &str,
+        args: impl rusqlite::Params,
+    ) -> Result<Vec<(String, HarvestRow)>> {
+        let subset = if from.starts_with("harvest_subsets ") {
+            "subset"
+        } else {
+            "''"
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT day, records, as_of, skipped, error, attempts, {subset} FROM {from}"
+        ))?;
+        let raw = stmt
+            .query_map(args, |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        raw.into_iter()
+            .map(|(day, records, as_of, skipped, error, attempts, subset)| {
+                Ok((
+                    subset,
+                    HarvestRow {
+                        day: NaiveDate::parse_from_str(&day, "%Y-%m-%d")?,
+                        records,
+                        as_of: as_of.as_deref().map(parse_rfc3339).transpose()?,
+                        skipped,
+                        error,
+                        attempts,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Sets with at least one attempted day in `harvests`. Subsets of a set
+    /// harvested as its subsets are not among them, and neither are rows
+    /// written by [`Db::record_not_attempted`].
+    pub fn harvested_sets(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT set_spec FROM harvests WHERE attempts > 0 ORDER BY set_spec",
+        )?;
+        Ok(stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// For every one of `sets` on every one of `days` that has no row in
+    /// `harvests`, write one with no records, `error`, and zero attempts.
+    /// Existing rows are not changed. [`crate::plan::day_state`] reads such a
+    /// row as a day never attempted; its only effect is that the next
+    /// `fetch`'s default `--from` reaches the day.
+    pub fn record_not_attempted(
+        &mut self,
+        sets: &[String],
+        days: &[NaiveDate],
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO harvests (set_spec, day, records, error, attempts, attempted_at)
+                 VALUES (?1, ?2, 0, ?3, 0, ?4)
+                 ON CONFLICT (set_spec, day) DO NOTHING",
+            )?;
+            for day in days {
+                for set in sets {
+                    stmt.execute(params![set, day.to_string(), error, rfc3339(now)])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Record a complete harvest of `(set_spec, day)`.
+    pub fn record_harvest(
+        &self,
+        set_spec: &str,
+        day: NaiveDate,
+        records: usize,
+        skipped: usize,
+        as_of: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.put_harvest(
+            Slot::Set(set_spec),
+            day,
+            records,
+            skipped,
+            Some(as_of),
+            None,
+            now,
+        )
+    }
+
+    /// Record an attempt at `(set_spec, day)` that did not complete. Any
+    /// earlier complete state of the day is replaced.
+    pub fn record_incomplete(
+        &self,
+        set_spec: &str,
+        day: NaiveDate,
+        records: usize,
+        skipped: usize,
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.put_harvest(
+            Slot::Set(set_spec),
+            day,
+            records,
+            skipped,
+            None,
+            Some(error),
+            now,
+        )
+    }
+
+    /// Record an attempt at `slot` on `day`: complete when `as_of` is set,
+    /// otherwise incomplete with `error`. Adds one to the slot's attempts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_harvest(
+        &self,
+        slot: Slot,
+        day: NaiveDate,
+        records: usize,
+        skipped: usize,
+        as_of: Option<DateTime<Utc>>,
+        error: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let (set, subset) = match slot {
+            Slot::Set(set) => (set, None),
+            Slot::Subset { set, subset } => (set, Some(subset)),
+        };
+        let values = params![
+            set,
+            day.to_string(),
+            records as i64,
+            as_of.map(rfc3339),
+            skipped as i64,
+            error,
+            rfc3339(now),
+            subset
+        ];
+        let sql = if subset.is_some() {
+            "INSERT INTO harvest_subsets (set_spec, day, records, as_of, skipped, error, attempts, attempted_at, subset)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)
+             ON CONFLICT (set_spec, subset, day) DO UPDATE SET records = excluded.records,
+                 as_of = excluded.as_of, skipped = excluded.skipped, error = excluded.error,
+                 attempts = harvest_subsets.attempts + 1, attempted_at = excluded.attempted_at"
+        } else {
+            "INSERT INTO harvests (set_spec, day, records, as_of, skipped, error, attempts, attempted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)
+             ON CONFLICT (set_spec, day) DO UPDATE SET records = excluded.records,
+                 as_of = excluded.as_of, skipped = excluded.skipped, error = excluded.error,
+                 attempts = harvests.attempts + 1, attempted_at = excluded.attempted_at"
+        };
+        if subset.is_some() {
+            self.conn.execute(sql, values)?;
+        } else {
+            self.conn.execute(sql, &values[..7])?;
+        }
+        Ok(())
+    }
+
+    /// The sets `base_url` listed in its last stored `ListSets` answer, and
+    /// when that answer was stored.
+    pub fn listed_sets(&self, base_url: &str) -> Result<Option<(Vec<String>, DateTime<Utc>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT set_spec, listed_at FROM oai_sets WHERE base_url = ?1 ORDER BY set_spec",
+        )?;
+        let rows = stmt
+            .query_map([base_url], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let Some((_, listed_at)) = rows.first() else {
+            return Ok(None);
+        };
+        let listed_at = parse_rfc3339(listed_at)?;
+        Ok(Some((
+            rows.into_iter().map(|(s, _)| s).collect(),
+            listed_at,
+        )))
+    }
+
+    /// Replace the stored `ListSets` answer of `base_url`.
+    pub fn store_listed_sets(
+        &mut self,
+        base_url: &str,
+        sets: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM oai_sets WHERE base_url = ?1", [base_url])?;
+        for s in sets {
+            tx.execute(
+                "INSERT OR IGNORE INTO oai_sets (base_url, set_spec, listed_at) VALUES (?1, ?2, ?3)",
+                params![base_url, s, rfc3339(now)],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// New submissions per (v1 UTC day, category) in `[from, until]`.
+    /// With `primary_only`, a paper counts only under its primary category;
+    /// otherwise under every category it is listed in (cross-lists too).
+    pub fn submissions_per_day(
+        &self,
+        from: NaiveDate,
+        until: NaiveDate,
+        categories: &[String],
+        primary_only: bool,
+    ) -> Result<Vec<(NaiveDate, String, i64)>> {
+        let mut sql = String::from(
+            "SELECT substr(p.submitted, 1, 10) AS day, c.category, count(*)
+             FROM papers p JOIN paper_categories c ON c.paper_id = p.id
+             WHERE p.deleted = 0 AND p.submitted IS NOT NULL
+               AND substr(p.submitted, 1, 10) BETWEEN ?1 AND ?2",
+        );
+        if primary_only {
+            sql.push_str(" AND c.is_primary = 1");
+        }
+        sql.push_str(" GROUP BY day, c.category ORDER BY day, c.category");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![from.to_string(), until.to_string()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .filter(|(_, c, _)| categories.is_empty() || categories.contains(c))
+            .map(|(d, c, n)| Ok((NaiveDate::parse_from_str(&d, "%Y-%m-%d")?, c, n)))
+            .collect()
+    }
+
+    /// Every category that has at least one paper.
+    pub fn categories(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT category FROM paper_categories ORDER BY category")?;
+        Ok(stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn paper_count(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT count(*) FROM papers WHERE deleted = 0", [], |r| {
+                r.get(0)
+            })?)
+    }
+}
+
+fn parse_rfc3339(s: &str) -> Result<DateTime<Utc>> {
+    Ok(DateTime::parse_from_rfc3339(s)?.with_timezone(&Utc))
+}
+
+fn rfc3339(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tables(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn has_mechanism_column(conn: &Connection) {
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('judgements') WHERE name = 'mechanism'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "judgements has no mechanism column");
+    }
+
+    fn has_flags_index(conn: &Connection) -> bool {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                            WHERE type = 'index' AND name = 'judgements_flags')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Run `f` and return its result with what it logged on this thread.
+    fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, f);
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        (out, text)
+    }
+
+    /// A database at the current schema with no `judgements_flags` index,
+    /// as 0.5.0 wrote it.
+    fn without_flags_index(path: &Path) {
+        let db = Db::open(path).unwrap();
+        db.conn.execute("DROP INDEX judgements_flags", []).unwrap();
+        assert!(!has_flags_index(&db.conn));
+    }
+
+    #[test]
+    fn a_fresh_database_has_the_flags_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("new.db")).unwrap();
+        assert!(has_flags_index(&db.conn));
+    }
+
+    #[test]
+    fn a_current_database_without_the_flags_index_gains_it_at_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        without_flags_index(&path);
+        let db = Db::open(&path).unwrap();
+        assert!(has_flags_index(&db.conn));
+    }
+
+    // With the index there, the statement must not wait for the write lock:
+    // a judge or a harvest may hold it.
+    #[test]
+    fn open_with_the_flags_index_does_not_wait_for_a_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy.db");
+        Db::open(&path).unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let start = std::time::Instant::now();
+        let (db, log) = logged(|| Db::open(&path));
+        let db = db.unwrap();
+        assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+        assert!(has_flags_index(&db.conn));
+        assert_eq!(log, "");
+    }
+
+    #[test]
+    fn a_read_only_database_is_not_given_the_flags_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ro.db");
+        without_flags_index(&path);
+        let conn =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let (db, log) = logged(|| Db::init(conn));
+        assert!(!has_flags_index(&db.unwrap().conn));
+        assert_eq!(log, "", "no attempt, so nothing to warn about");
+    }
+
+    // `serve` wraps its connection with from_read_only.
+    #[test]
+    fn serve_does_not_try_to_create_the_flags_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("serve.db");
+        without_flags_index(&path);
+        let (db, log) =
+            logged(|| Db::from_read_only(crate::stream::open_read_only(&path).unwrap()));
+        assert!(!has_flags_index(&db.conn));
+        assert_eq!(log, "");
+    }
+
+    // A table of the index's name makes the statement fail.
+    #[test]
+    fn a_failed_flags_index_build_does_not_fail_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fail.db");
+        without_flags_index(&path);
+        Connection::open(&path)
+            .unwrap()
+            .execute("CREATE TABLE judgements_flags (x)", [])
+            .unwrap();
+        let (db, log) = logged(|| Db::open(&path));
+        assert!(!has_flags_index(&db.unwrap().conn));
+        assert!(log.contains("creating the judgements_flags index"), "{log}");
+    }
+
+    #[test]
+    fn version_3_gains_the_mirror_and_text_tables_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v3.db");
+        {
+            // A version 3 database: the base schema only, with a paper.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 3;"))
+                .unwrap();
+            conn.execute(
+                "INSERT INTO papers (id, datestamp, harvested_at) VALUES ('2611.00001', '2026-12-01', 'x')",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        has_mechanism_column(&db.conn);
+        let version: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let t = tables(&db.conn);
+        for want in [
+            "gcs_objects",
+            "gcs_prefixes",
+            "pdfs",
+            "texts",
+            "judgements",
+            "digested",
+            "papers",
+        ] {
+            assert!(t.iter().any(|n| n == want), "{want} missing from {t:?}");
+        }
+        assert_eq!(db.paper_count().unwrap(), 1, "existing data kept");
+        drop(db);
+        // Opening again is a no-op.
+        Db::open(&path).unwrap();
+    }
+
+    #[test]
+    fn version_4_gains_the_text_table_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v4.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "{SCHEMA} {MIRROR_SCHEMA} PRAGMA user_version = 4;"
+            ))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO pdfs VALUES ('2611.00001', 1, 'p', 1, NULL, 1, 'x')",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        has_mechanism_column(&db.conn);
+        let t = tables(&db.conn);
+        assert!(t.iter().any(|n| n == "texts"), "{t:?}");
+        assert!(t.iter().any(|n| n == "judgements"), "{t:?}");
+        let pdfs: i64 = db
+            .conn
+            .query_row("SELECT count(*) FROM pdfs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pdfs, 1, "existing mirror data kept");
+        let v: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        drop(db);
+        Db::open(&path).unwrap();
+    }
+
+    #[test]
+    fn version_5_gains_the_judgements_table_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v5.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "{SCHEMA} {MIRROR_SCHEMA} {TEXT_SCHEMA} PRAGMA user_version = 5;"
+            ))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO texts VALUES ('2611.00001', 1, 1, 'ok', 'p', 1, 1, NULL, 'x', 'x')",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        has_mechanism_column(&db.conn);
+        let t = tables(&db.conn);
+        assert!(t.iter().any(|n| n == "judgements"), "{t:?}");
+        let texts: i64 = db
+            .conn
+            .query_row("SELECT count(*) FROM texts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(texts, 1, "existing text rows kept");
+        let v: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        drop(db);
+        Db::open(&path).unwrap();
+    }
+
+    #[test]
+    fn version_6_gains_the_digested_table_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v6.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "{SCHEMA} {MIRROR_SCHEMA} {TEXT_SCHEMA} {JUDGE_SCHEMA} PRAGMA user_version = 6;"
+            ))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO judgements VALUES ('2611.00001', 'p', 'm', 'h', 'weak', '[]', 'r', 1, 'x')",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        has_mechanism_column(&db.conn);
+        let t = tables(&db.conn);
+        assert!(t.iter().any(|n| n == "digested"), "{t:?}");
+        let judged: i64 = db
+            .conn
+            .query_row("SELECT count(*) FROM judgements", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(judged, 1, "existing verdicts kept");
+        let v: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        drop(db);
+        Db::open(&path).unwrap();
+    }
+
+    #[test]
+    fn version_7_gains_the_mechanism_column_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v7.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "{SCHEMA} {MIRROR_SCHEMA} {TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} \
+                 PRAGMA user_version = 7;"
+            ))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO judgements VALUES ('2611.00001', 'p', 'm', 'h', 'weak', '[]', 'r', 1, 'x')",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let old: Option<String> = db
+            .conn
+            .query_row("SELECT mechanism FROM judgements", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(old, None, "existing verdict kept, with no mechanism");
+        let v: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        drop(db);
+        Db::open(&path).unwrap();
+    }
+
+    fn seqs(conn: &Connection) -> Vec<(String, Option<i64>)> {
+        let mut stmt = conn
+            .prepare("SELECT id, seq FROM papers ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// A version 9 database keeps its whole-set harvest rows unchanged and
+    /// gains the subset tables.
+    #[test]
+    fn version_9_keeps_harvests_and_gains_subset_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v9.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "{SCHEMA} {MIRROR_SCHEMA} {TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} \
+                 {MECHANISM_SCHEMA} {SEQ_SCHEMA} PRAGMA user_version = 9;"
+            ))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO harvests (set_spec, day, records, as_of, skipped, attempts, attempted_at)
+                 VALUES ('cs', '2026-11-02', 1500, '2026-11-09T00:00:00Z', 0, 2, 'x')",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 11, 2).unwrap();
+        let row = db.harvest_row("cs", day).unwrap().unwrap();
+        assert_eq!((row.records, row.attempts), (1500, 2));
+        assert_eq!(
+            row.as_of,
+            Some(parse_rfc3339("2026-11-09T00:00:00Z").unwrap())
+        );
+        assert!(db.subset_rows("cs", day).unwrap().is_empty());
+        assert_eq!(db.harvested_sets().unwrap(), ["cs"]);
+        let t = tables(&db.conn);
+        assert!(t.iter().any(|n| n == "harvest_subsets"), "{t:?}");
+        assert!(t.iter().any(|n| n == "oai_sets"), "{t:?}");
+        let v: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        drop(db);
+        Db::open(&path).unwrap();
+    }
+
+    /// A version 10 database keeps its rows and gains the posting tables.
+    #[test]
+    fn version_10_gains_the_posted_and_feedback_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v10.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "{SCHEMA} {MIRROR_SCHEMA} {TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} \
+                 {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} PRAGMA user_version = 10;"
+            ))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO digested VALUES ('2612.00001', 'p', 'weak', '2026-12-10')",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let t = tables(&db.conn);
+        assert!(t.iter().any(|n| n == "posted"), "{t:?}");
+        assert!(t.iter().any(|n| n == "feedback"), "{t:?}");
+        let digested: i64 = db
+            .conn
+            .query_row("SELECT count(*) FROM digested", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(digested, 1, "existing rows kept");
+        let v: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        drop(db);
+        Db::open(&path).unwrap();
+    }
+
+    #[test]
+    fn version_8_numbers_existing_papers_in_id_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v8.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "{SCHEMA} {MIRROR_SCHEMA} {TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} \
+                 {MECHANISM_SCHEMA} PRAGMA user_version = 8;"
+            ))
+            .unwrap();
+            // Inserted out of id order, so rowid order differs from id order.
+            for id in ["2611.00003", "cs/0701001", "2611.00001", "2611.00002"] {
+                conn.execute(
+                    "INSERT INTO papers (id, datestamp, harvested_at) VALUES (?1, '2026-12-01', 'x')",
+                    [id],
+                )
+                .unwrap();
+            }
+        }
+        let mut db = Db::open(&path).unwrap();
+        assert_eq!(
+            seqs(&db.conn),
+            vec![
+                ("2611.00001".to_string(), Some(1)),
+                ("2611.00002".to_string(), Some(2)),
+                ("2611.00003".to_string(), Some(3)),
+                ("cs/0701001".to_string(), Some(4)),
+            ]
+        );
+        let v: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        let producer: String = db
+            .conn
+            .query_row("SELECT producer FROM papers_seq", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            producer.len() == 32 && producer.bytes().all(|b| b.is_ascii_hexdigit()),
+            "producer id {producer:?}"
+        );
+        // The counter continues after the migrated rows.
+        db.upsert_records(&[deleted_record("2611.00009", "2026-12-02")], Utc::now())
+            .unwrap();
+        assert_eq!(seq_of(&db, "2611.00009"), 5);
+        drop(db);
+        Db::open(&path).unwrap();
+    }
+
+    fn deleted_record(id: &str, day: &str) -> Record {
+        Record {
+            id: id.to_string(),
+            datestamp: NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap(),
+            sets: vec![],
+            metadata: None,
+        }
+    }
+
+    fn live_record(id: &str, day: &str, title: &str) -> Record {
+        use crate::oai::{Metadata, Version};
+        Record {
+            id: id.to_string(),
+            datestamp: NaiveDate::parse_from_str(day, "%Y-%m-%d").unwrap(),
+            sets: vec![],
+            metadata: Some(Metadata {
+                title: title.to_string(),
+                authors: "A".into(),
+                abstract_text: "B".into(),
+                categories: vec!["cs.DC".into()],
+                comments: None,
+                license: None,
+                versions: vec![Version {
+                    label: "v1".into(),
+                    date: Utc::now(),
+                }],
+            }),
+        }
+    }
+
+    // Each way upsert_records writes a papers row gives it a seq greater
+    // than every earlier one; a stale record, which writes nothing, keeps
+    // the stored seq.
+    #[test]
+    fn every_harvest_write_assigns_a_new_seq() {
+        let mut db = Db::open_in_memory().unwrap();
+        let now = Utc::now();
+        let mut last = 0;
+        let mut step = |db: &mut Db, r: Record, what: &str| {
+            let id = r.id.clone();
+            db.upsert_records(&[r], now).unwrap();
+            let s = seq_of(db, &id);
+            assert!(s > last, "{what}: seq {s} is not after {last}");
+            last = s;
+        };
+        step(&mut db, live_record("a", "2026-12-01", "t1"), "insert");
+        step(
+            &mut db,
+            live_record("b", "2026-12-01", "t1"),
+            "second insert",
+        );
+        step(&mut db, live_record("a", "2026-12-02", "t2"), "update");
+        step(
+            &mut db,
+            deleted_record("a", "2026-12-03"),
+            "deletion of a stored paper",
+        );
+        step(
+            &mut db,
+            deleted_record("c", "2026-12-03"),
+            "deletion of an unknown paper",
+        );
+        step(
+            &mut db,
+            live_record("c", "2026-12-04", "t"),
+            "a deleted paper restored",
+        );
+        let before = seq_of(&db, "b");
+        db.upsert_records(&[live_record("b", "2026-11-01", "old")], now)
+            .unwrap();
+        assert_eq!(seq_of(&db, "b"), before, "a stale record wrote the row");
+        let n: i64 = db
+            .conn
+            .query_row("SELECT count(DISTINCT seq) FROM papers", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 3, "seq values are unique");
+    }
+
+    fn seq_of(db: &Db, id: &str) -> i64 {
+        db.conn
+            .query_row("SELECT seq FROM papers WHERE id = ?1", [id], |r| r.get(0))
+            .unwrap()
+    }
+
+    // Another process reads version 7 too, takes the write lock first and
+    // migrates; this open must not run ALTER TABLE a second time.
+    #[test]
+    fn a_migration_finished_by_another_process_is_not_run_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v7.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute_batch(&format!(
+                "{SCHEMA} {MIRROR_SCHEMA} {TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} \
+                 PRAGMA user_version = 7;"
+            ))
+            .unwrap();
+        }
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(&format!(
+                "BEGIN IMMEDIATE; {MECHANISM_SCHEMA} {SEQ_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
+            ))
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            writer.execute_batch("COMMIT").unwrap();
+        });
+        let db = Db::open(&path);
+        release.join().unwrap();
+        let db = db.unwrap();
+        has_mechanism_column(&db.conn);
+    }
+
+    // rusqlite already waits 5 s by default, so this passes without the
+    // explicit busy_timeout too; it shows the migration does not fail
+    // while a writer holds the lock briefly.
+    #[test]
+    fn migration_waits_for_another_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v3.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute_batch(&format!("{SCHEMA} PRAGMA user_version = 3;"))
+                .unwrap();
+        }
+        // Another process holds the write lock for 300 ms.
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            writer.execute_batch("COMMIT").unwrap();
+        });
+        let db = Db::open(&path).unwrap();
+        release.join().unwrap();
+        let version: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+}

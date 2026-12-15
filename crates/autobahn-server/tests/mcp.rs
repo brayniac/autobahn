@@ -408,7 +408,7 @@ async fn former_keys_resolve_over_mcp_and_the_api() {
         ),
         (
             "write_doc",
-            json!({ "project": "web", "path": "notes", "title": "Notes", "body": "notes", "message": "" }),
+            json!({ "project": "web", "path": "notes", "title": "Notes", "body": "## Details\nnotes body", "message": "" }),
         ),
         ("list_docs", scope.clone()),
         ("read_doc", json!({ "project": "web", "path": "notes" })),
@@ -434,6 +434,17 @@ async fn former_keys_resolve_over_mcp_and_the_api() {
         assert_ne!(r.is_error, Some(true), "{tool}: {t}");
         assert!(t.contains("SITE"), "{tool}: {t}");
         assert!(!t.contains("WEB-"), "{tool}: {t}");
+        if tool == "search_knowledge" {
+            let hit = &r.structured_content.as_ref().unwrap()["items"][0];
+            assert_eq!(hit["customer"], "acme");
+            assert_eq!(hit["project"], "SITE");
+            assert_eq!(hit["path"], "notes");
+            assert_eq!(hit["title"], "Notes");
+            assert_eq!(hit["section_heading"], "Details");
+            assert_eq!(hit["section_text"], "notes body");
+            assert_eq!(hit["section_truncated"], false);
+            assert!(hit["snippet"].as_str().unwrap().contains("[notes]"));
+        }
     }
     for (tool, args) in [
         ("list_handoffs", json!({ "task": "web-1" })),
@@ -482,6 +493,79 @@ async fn former_keys_resolve_over_mcp_and_the_api() {
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
+}
+
+/// After `project-merge`, a ref under the old key answers with the task's
+/// new ref over MCP and the JSON API, and not with the destination's own task
+/// of that number.
+#[tokio::test]
+async fn merged_refs_resolve_over_mcp_and_the_api() {
+    let (svc, base) = serve().await;
+    svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    let (actor, tok) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let alice = connect(&base, &tok).await;
+    for (key, titles) in [("NEW", &["n1", "n2"][..]), ("OLD", &["o1", "o2"][..])] {
+        svc.create_project(&actor, "acme", key, key, "", None)
+            .await
+            .unwrap();
+        for t in titles {
+            let args = json!({ "project": key, "title": t, "body": "", "acceptance": "", "state": "ready" });
+            let r = call(&alice, "create_task", args).await;
+            assert_ne!(r.is_error, Some(true), "{}", text(&r));
+        }
+    }
+    svc.merge_project("OLD", "NEW", &Default::default())
+        .await
+        .unwrap();
+
+    for (tool, args) in [
+        ("get_task", json!({ "task": "OLD-2", "detail": "full" })),
+        ("claim_task", json!({ "task": "old-2" })),
+        ("log_progress", json!({ "task": "OLD-2", "note": "n" })),
+        ("update_task", json!({ "task": "OLD-2", "priority": 1 })),
+        (
+            "write_handoff",
+            json!({ "task": "OLD-2", "body": "## Goal\nx" }),
+        ),
+        ("task_usage", json!({ "task": "OLD-2" })),
+        ("search_tasks", json!({ "project": "OLD", "query": "o2" })),
+        (
+            "complete_task",
+            json!({ "task": "OLD-2", "summary": "done" }),
+        ),
+    ] {
+        let r = call(&alice, tool, args).await;
+        let t = text(&r);
+        assert_ne!(r.is_error, Some(true), "{tool}: {t}");
+        assert!(t.contains("NEW-4"), "{tool}: {t}");
+        assert!(!t.contains("OLD-2"), "{tool}: {t}");
+    }
+    let r = call(&alice, "get_task", json!({ "task": "OLD-3" })).await;
+    assert_eq!(r.is_error, Some(true), "{}", text(&r));
+
+    let http = reqwest::Client::new();
+    let get = |path: &str| http.get(format!("{base}{path}")).bearer_auth(&tok).send();
+    for (path, title) in [("/api/tasks/OLD-1", "o1"), ("/api/tasks/old-2", "o2")] {
+        let r = get(path).await.unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["task"]["title"], title, "{path}");
+        let want = if title == "o1" { "NEW-3" } else { "NEW-4" };
+        assert_eq!(v["task"]["ref"], want, "{path}");
+    }
+    let v: serde_json::Value = get("/api/tasks/OLD-2/usage")
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["task"], "NEW-4");
+    assert_eq!(get("/api/tasks/OLD-3").await.unwrap().status(), 404);
 }
 
 #[path = "../../../test-support/hygiene.rs"]
@@ -618,4 +702,179 @@ async fn workstream_and_label_arguments_reach_the_service() {
     open_sorted.sort();
     grouped.sort();
     assert_eq!(grouped, open_sorted, "groups hold refs into open_tasks");
+}
+
+#[tokio::test]
+async fn search_knowledge_sources_work_over_mcp_and_http_api() {
+    let (svc, base) = serve().await;
+    svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_user("bob", "Bob", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.add_member("acme", "bob").await.unwrap();
+    let (alice_actor, tok) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let (bob_actor, _) = svc.create_token("bob", Some("reviewer"), "").await.unwrap();
+    svc.create_project(&alice_actor, "acme", "WEB", "Website", "", None)
+        .await
+        .unwrap();
+
+    let c = connect(&base, &tok).await;
+    // Write a doc, a task handoff, and a review finding all sharing `mcp_source_token`.
+    let r = call(
+        &c,
+        "write_doc",
+        json!({
+            "project": "WEB",
+            "path": "notes/src",
+            "title": "Source Doc",
+            "body": "## Info\nmcp_source_token in doc",
+            "message": ""
+        }),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+
+    let r = call(
+        &c,
+        "create_task",
+        json!({ "project": "WEB", "title": "Handoff Task", "body": "", "acceptance": "", "state": "ready" }),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    let r = call(&c, "claim_task", json!({ "task": "WEB-1" })).await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    let r = call(
+        &c,
+        "write_handoff",
+        json!({ "task": "WEB-1", "body": "## Decisions\nmcp_source_token in handoff" }),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+
+    let r = call(
+        &c,
+        "create_task",
+        json!({ "project": "WEB", "title": "Review Task", "body": "", "acceptance": "", "state": "ready" }),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    let r = call(&c, "claim_task", json!({ "task": "WEB-2" })).await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    let attempt = svc
+        .record_attempt(
+            &alice_actor,
+            &autobahn_server::model::NewAttempt {
+                task: "WEB-2".into(),
+                agent: autobahn_server::model::AgentInfo {
+                    agent: "claude-code".into(),
+                    model: Some("m".into()),
+                    session_id: None,
+                    machine: None,
+                },
+                worker: None,
+                outcome: autobahn_server::model::AttemptOutcome::Succeeded,
+                error: None,
+                base_commit: "1111111".into(),
+                code: None,
+                handoff_id: None,
+                duration_ms: None,
+                prompt: "p".into(),
+                prompt_sources: vec![],
+                prompt_template: None,
+                prompt_template_version: None,
+                trajectory: None,
+                trajectory_format: None,
+                diff: None,
+                idempotency_key: None,
+                usage: None,
+                job_id: None,
+                served_models: None,
+                default_branch_commit: None,
+                sibling_refs: None,
+            },
+        )
+        .await
+        .unwrap();
+    svc.review_attempt(
+        &bob_actor,
+        "WEB-2",
+        &attempt.id,
+        &autobahn_server::model::NewReview {
+            agent: Some(autobahn_server::model::AgentInfo {
+                agent: "reviewer".into(),
+                model: Some("m".into()),
+                session_id: None,
+                machine: None,
+            }),
+            verdict: autobahn_server::model::Verdict::Reject,
+            findings: vec!["mcp_source_token in review".into()],
+            claims: vec![],
+            corrected_handoff: None,
+            corrected_by: None,
+            prompt_template: None,
+            prompt_template_version: None,
+            usage: None,
+            usage_window: None,
+            usage_omitted: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // MCP default returns all 3 sources.
+    let all = call(
+        &c,
+        "search_knowledge",
+        json!({ "query": "mcp_source_token", "project": "WEB" }),
+    )
+    .await;
+    assert_ne!(all.is_error, Some(true), "{}", text(&all));
+    let items = all.structured_content.as_ref().unwrap()["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), 3, "{items:?}");
+
+    // MCP with sources = ["doc"] returns only the doc hit.
+    let docs_only = call(
+        &c,
+        "search_knowledge",
+        json!({ "query": "mcp_source_token", "project": "WEB", "sources": ["doc"] }),
+    )
+    .await;
+    assert_ne!(docs_only.is_error, Some(true), "{}", text(&docs_only));
+    let doc_items = docs_only.structured_content.as_ref().unwrap()["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(doc_items.len(), 1, "{doc_items:?}");
+    assert_eq!(doc_items[0]["source"], "doc");
+    assert_eq!(doc_items[0]["path"], "notes/src");
+
+    // HTTP API `/api/search` supports `sources=handoff,review` and rejects unknown source with 400.
+    let http = reqwest::Client::new();
+    let resp = http
+        .get(format!(
+            "{base}/api/search?q=mcp_source_token&project=WEB&sources=handoff,review"
+        ))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    let arr = body.as_array().unwrap();
+    assert_eq!(arr.len(), 2, "{arr:?}");
+    assert!(arr.iter().all(|h| h["source"] != "doc"));
+
+    let bad = http
+        .get(format!(
+            "{base}/api/search?q=mcp_source_token&sources=bogus"
+        ))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
 }

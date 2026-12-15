@@ -26,6 +26,12 @@ same audit record whichever interface it came through.
   git checkpoint and pickup, and dispatches headless workers under the
   person's billing policy (see "Local client" and "Dispatch" below).
 - `autobahn-types` holds the types both serialize.
+- `researcher` (`crates/researcher`) is a separate program, the research
+  tool: it harvests arXiv metadata, judges new papers against research
+  profiles with a local model, and files the ones it flags as tasks. It
+  talks to the server only through `/mcp`, with its own agent token, and has
+  its own version, `.deb`, database and upgrade steps
+  (`crates/researcher/README.md`). See "Research flags".
 
 ## Data model
 
@@ -53,7 +59,8 @@ same audit record whichever interface it came through.
 - **project**: belongs to one customer. Has a globally unique short `key`
   (`WEB`, `INFRA`) used in task references. May name a `repo` URL. The key
   can be changed with `project-rename`; its former keys stay usable as
-  aliases. See "Renaming a project" below.
+  aliases. See "Renaming a project" below. `project-merge` moves one
+  project's contents into another; see "Merging a project into another".
 - **task**: `<KEY>-<n>`, numbered per project. States: `backlog`, `ready`,
   `in_progress`, `review`, `blocked`, `done`, `canceled`. Has at most one
   workstream and any number of labels. `proposed` (a column, so the creator
@@ -70,7 +77,9 @@ same audit record whichever interface it came through.
   model, session id and machine that wrote it. Append-only; the newest one is
   current. See "Handoffs" below.
 - **doc**: markdown scoped to a customer or a project, addressed by a path such
-  as `architecture/overview`. Every write creates a `doc_version`.
+  as `architecture/overview`. Every write creates a `doc_version`. Atomic
+  cross-agent memories are designed separately in
+  [docs/memory.md](memory.md) (AB-585, design only).
 - **event**: append-only log of every mutation, with actor, scope and a JSON
   payload. Activity feeds, project briefs and task history are read from it.
 
@@ -132,6 +141,254 @@ Not rewritten:
 - `/metrics` series, which are labelled with the current key. Series under the
   old key stop, and series under the new key start with the project's full
   totals.
+
+## Merging a project into another
+
+`autobahn-server project-merge SOURCE DEST [--workstream SLUG]
+[--doc-prefix PREFIX] [--force-training] [--dry-run]` moves every task, doc,
+workstream and lead-usage window of SOURCE into DEST, with the work recorded
+on them, and leaves SOURCE empty and `done`. It is for a project whose work
+continues in another one. It is CLI only, like `project-rename`, and has no
+undo: back up the database first. Below, SOURCE is
+`OLD` and DEST is `NEW`.
+
+### What happens to each table
+
+| Table | Change |
+| --- | --- |
+| `tasks` | `project_id`, `number` and, for tasks with no workstream, `workstream_id` under `--workstream`. New column `training_withheld` (see "Training"). Moved tasks take numbers from NEW's `next_number` on, in OLD's number order. Ids, states, dates and proposals are kept. |
+| `task_ref_aliases` (new) | One row per moved task for `OLD` and for each key `OLD` was renamed from: `(key, number) -> task id`. |
+| `workstream_slug_aliases` (new) | One row per moved workstream for `OLD` and for each key `OLD` was renamed from, renamed or not: `(key, slug) -> workstream id`. |
+| `project_key_aliases` | `OLD` and all of OLD's aliases point at NEW. New columns `merged` and `doc_prefix`. |
+| `docs` | `project_id` and `path`: `<prefix>/<path>`. Ids and versions are kept. |
+| `workstreams` | `project_id`; `slug` on a collision. |
+| `events` | `project_id`, except on OLD's own project events (below). Ids, times, actors and `data` are kept. |
+| `lead_usage` | `project_id`. |
+| `projects` | NEW: `next_number`, `updated_at`. OLD: `key`, `status`, `summary`, `updated_at` and the new column `merged_into`. |
+
+`attempts`, `attempt_turns`, `reviews`, `handoffs`, `task_labels`,
+`attempt_groups`, `group_jobs`, `group_requests`, `group_selections` and
+`tasks_fts` refer to tasks, attempts or groups by id. `doc_versions` refers to
+docs by id, `doc_sections_fts` to docs, tasks, handoffs and reviews by id, and
+`knowledge_fts_rowids` to docs and tasks by id. They follow their parent with
+no write.
+`tasks`, `docs`, `events`, `lead_usage`, `workstreams` and
+`project_key_aliases` are the only tables with a `project_id`.
+
+Workstreams move before tasks, because the trigger
+`tasks_workstream_project_update` refuses a task whose workstream is in
+another project.
+
+### Refs
+
+`OLD-N` resolves to the moved task in every tool and endpoint, and responses
+use the new ref (`NEW-M`). Lookups by ref all go through `resolve_task`,
+which matches a ref in one of two ways:
+
+- the key is a project's current key, or a former key with `merged = 0`, and
+  the number is the task's number in that project; or
+- `(key, number)` is in `task_ref_aliases`.
+
+A merged key is never matched the first way. `OLD-5` must not mean `NEW-5`,
+and a number OLD never reached is not found.
+
+`OLD` on its own resolves to NEW through `project_key_aliases`, as after a
+rename: `search_tasks`, `create_task`, `write_doc`, `update_project` and the
+rest act on NEW. So `update_project OLD status=done` closes NEW.
+
+Per-task rows were chosen over a number offset per key. With an offset, a
+lookup is arithmetic that holds only while the numbers have no gaps, each key
+needs an upper bound so that later tasks of NEW are not matched, and merging
+NEW into a third project has to recompute every offset it holds. A row names
+the task's id, so it stays correct through later renames and merges without
+being rewritten. It costs one short row per task and key.
+
+When OLD was itself the destination of an earlier merge, the rows of that
+merge name task ids and need no change; only its key aliases move. When OLD
+was renamed, `OLDER-N` meant `OLD-N`, so each former key with `merged = 0`
+gets its own rows.
+
+A merged key stays reserved. `create_project` and `project-rename` refuse it,
+including a rename of NEW back to it, because `OLD-5` would then have two
+meanings.
+
+### The source project's row
+
+The row stays, so that its settings and history can be read. `projects.key`
+is unique and required, and `OLD` now names NEW, so the row gets the key
+`OLD_MERGED`. `_` is not allowed in a project key, so no project can be
+created or renamed with that form. `get_project` and `project_usage` accept
+it and show an empty project. Keeping `OLD` as the row's key was ruled out:
+the overview and the usage page list projects and then read each one by key,
+and would count NEW twice.
+
+The status is `done`, and `Merged into NEW on <date>: OLD-1..OLD-26 are
+NEW-588..NEW-613.` is put before the summary. `merged_into` holds NEW's id.
+
+The server can be running during the merge, and a request resolves its
+project before it takes the write lock. `create_task`, `write_doc`,
+`create_workstream`, `update_workstream`, `update_project` and
+`record_lead_usage` therefore check `merged_into` again inside their write
+transaction, following `merged_into` to the last project so a chain of merges
+names the live destination rather than an intermediate `_MERGED` row, and
+answer a conflict naming it. The same check refuses writes addressed to
+`OLD_MERGED`. Writes to a task address it by id and read
+its project inside the transaction, so they are applied to the moved task:
+`record_attempt` must not be refused, because the client treats a 4xx as
+permanent and would drop the attempt. A merged row cannot be the source or
+destination of a merge, or be renamed.
+
+### Numbers, docs, workstreams, events, usage
+
+- **Docs.** The prefix defaults to OLD in lower case; `--doc-prefix` sets
+  another, with the rules of a doc path. If a prefixed path exists in NEW, or
+  is over the 200-character limit, the merge is refused and the paths are
+  listed; run it again with another prefix. Nothing is overwritten or given a
+  path the operator did not choose.
+
+  A path given with the project key `OLD` is a path in OLD. The prefix is
+  stored on the alias, and `read_doc`, `write_doc` and the web doc endpoints
+  (`/d/OLD/<path>`, `/d.json/OLD/<path>`) through a merged key use
+  `<prefix>/<path>`: `OLD` and `notes` is NEW's `old/notes`. Without
+  this, a writer still using `OLD` would overwrite NEW's `notes`, and a web
+  link to `/d/OLD/notes` would 404 or show NEW's `notes`.
+  `read_doc` falls back to the path as given when there is no doc at the
+  prefixed path, because `list_docs` for `OLD` lists NEW's docs. `write_doc`
+  takes the path as given only when it already starts with the prefix. After
+  a second merge, of NEW into a third project, both prefixes apply.
+- **Workstreams.** A slug that NEW already has becomes `<old>-<slug>`, with
+  OLD in lower case. The merge is refused if that slug is taken too, in
+  either project, or is over 40 characters. `--workstream SLUG` puts moved
+  tasks that have no workstream into that one. It is looked up in NEW after
+  the move, so it can be a workstream that came from OLD. It must exist.
+
+  To keep callers that still use `OLD` from acting on NEW's colliding slug,
+  the merge writes a row `(key, slug) -> workstream id` in
+  `workstream_slug_aliases` for every moved workstream and each key OLD had
+  (its current key and its `merged = 0` rename aliases; keys merged into OLD
+  earlier already have their rows, which stay valid because they name the
+  workstream's id). Workstreams that were not renamed still get rows, because
+  a later merge of NEW can rename them. Whenever a project key and a
+  workstream slug are given together (`create_task`, `update_workstream`,
+  `search_tasks`, `GET /api/tasks`, `workstream_state_counts` and the web
+  board's `/p/OLD?ws=<slug>`), the slug is looked up in
+  `workstream_slug_aliases` first, and falls back to NEW's slugs when there
+  is no row. `update_task` takes a task ref instead of a project key; it
+  uses the key from the ref the same way, so `update_task OLD-1
+  workstream=core` selects OLD's `core` (`old-core`) while `update_task
+  NEW-5 workstream=core` selects NEW's `core`. Responses and events use the
+  current slug.
+- **Events.** Every event of OLD's tasks, docs and workstreams moves, so a
+  task's history, NEW's activity feed and the events heatmap include them
+  under their original ids and dates. `project_created`, `project_updated`,
+  `project_renamed`, `project_merged` and `training_changed` stay on OLD's
+  row, because they describe that row: a moved `training_changed` would read
+  as a change to NEW's setting.
+- **Usage.** Attempt and review usage is read through the task, and lead
+  usage through `project_id`, so `project_usage`, `usage_by_day`,
+  `task_usage`, `attempt_usage`, the usage pages and `model_scorecard` show
+  it under NEW. Token, cost and turn totals are the sums of the two projects.
+  Three figures are computed again over the joined project, and can differ
+  from a sum: a lead session that worked on both counts once; a lead window
+  is attributed to a task only when one task's lease interval overlaps it, so
+  windows can move between `attributed` and `unattributed` (the total does
+  not change); and a task's scorecard kind can be its workstream, which
+  `--workstream` or a slug collision changes.
+- **`/metrics`.** Counters labelled `project="OLD"` end and NEW's go up by
+  the same amount at the merge.
+
+### Training
+
+The effective training setting of each project (its own, else its
+customer's) governs what is stored and exported. If they differ, the merge is
+refused, and the error gives both settings and where each comes from.
+`--force-training` merges anyway. New attempts at moved tasks then follow
+NEW's setting.
+
+Text stored before the merge follows the setting it was stored under. A
+project that is opted out can still hold attempt content, from a time when it
+was opted in; the export leaves it out because it reads the project's current
+setting. It also holds task bodies and handoffs, which go into the prompt of
+the task's next attempt. Under an opted-in NEW, the export would start
+including both. So when OLD is opted out at the merge, its tasks are marked
+`training_withheld`. `record_attempt` stores no content for a marked task,
+which includes a job that ran before the merge and uploads after it, and
+`training-export` skips every attempt at one, whatever NEW's setting is or
+becomes. The mark is set with equal settings too, since NEW may opt in later,
+and a later merge keeps it. There is no command to clear it.
+
+The other direction needs no mark: content stored under an opted-in OLD stops
+being exported while NEW is opted out.
+
+### Safety
+
+- One `BEGIN IMMEDIATE` transaction. An error leaves the database as it was.
+- Refused while a task in OLD holds a live lease, with the refs listed.
+  There is no `--force`, unlike `project-rename`: a lease ends on release or
+  expiry, and a merge cannot be undone. Leases in NEW do not matter.
+- Refused while a task in OLD has an attempt group that can still run jobs:
+  one that is open or abandoning, or finished with no selection on a task
+  that is not closed (`add_group_jobs` reopens those). The group's jobs must
+  all have the same prompt, and the prompt names the ref.
+- Refused across customers. The customer is the access boundary, and the
+  merge would show OLD's tasks and docs to NEW's members.
+- Refused if SOURCE and DEST are the same project, or if SOURCE is a merged
+  key: `project-merge OLD OTHER` run after `OLD` went into `NEW` would move
+  all of NEW. SOURCE and DEST may be former keys after a rename.
+- `--dry-run` runs the same transaction and rolls it back, so it makes the
+  same checks, gives the same refusals and prints the same report as the
+  merge. Like every admin command it applies pending migrations when it opens
+  the database, and fills the doc search index when that is empty after
+  migration 0020. It changes nothing else; an older server then refuses to
+  start on the database (sqlx reports the unknown migration), and an older
+  `serve` process still running during a merge would resolve the source's
+  refs to the wrong tasks. Upgrade and restart the server before a dry run
+  too.
+- The merge records one `project_merged` event on NEW with `{from, to, keys,
+  source_key, refs, tasks, docs, doc_prefix, events, lead_usage, workstreams,
+  renamed_workstreams, workstream, training, forced_training, withheld_tasks}`.
+  `refs` is a list of runs `{from, to, count}`; there is one run unless OLD's
+  numbers have gaps. `catch_up` reports the event.
+
+The command prints the rows changed per table, the ref range, renamed
+workstreams, the number of tasks withheld from training, and a note when the
+two projects' `repo` differ.
+
+### What the merge does not rewrite
+
+- Text that mentions `OLD-N` or an old doc path: task bodies, docs,
+  handoffs, notes, event `data`, commit messages.
+- Git branches. `task/old-5` keeps its name, and a pickup or dispatch
+  continues on the branch in the handoff, as after a rename. `complete`
+  deletes branches named after the current ref, so old ones are left.
+- NEW's `repo`, `repos` and summary, and OLD's `repo` and `repos`, which stay
+  on its row. A moved task with no handoff is dispatched against NEW's
+  `repo`; if its work is in OLD's repository, pass `repo_url` to `dispatch`.
+  Add OLD's repositories to NEW's `repos` for `maintain`.
+- The client's `[resume.projects.OLD]` in client.toml, and `maintain OLD`
+  timers. Their records are in a directory per configured key, and after the
+  merge they act on all of NEW. Remove them before the merge.
+- The server's `--metrics-exclude-project` and `--ui-exclude-project` lists.
+  An exclusion of `OLD` matches NEW after the merge and hides it all, until
+  `OLD` is removed from the list and the server restarted. That also shows
+  OLD's work under NEW: do not merge a project that must stay hidden into one
+  that is shown. The UI hides `OLD_MERGED` whenever it hides NEW.
+
+`dispatch` in the client looks for an unfinished job of the same task recorded
+under another ref. It asks the server about each unfinished job whose key
+differs from the task's current one. Comparing numbers first, which is enough
+after a rename, would miss a merged task.
+
+### Rollout
+
+The migration adds two tables (`task_ref_aliases` and
+`workstream_slug_aliases`) and four columns, and changes no existing row. An
+older server refuses to start on the migrated database, because sqlx reports
+the unknown migration, so going back to one needs the backup from before the
+migration. Refs can resolve to the wrong task (`OLD-5` as `NEW-5`) only if
+an older `serve` process is still running during the merge. Upgrade and
+restart `serve` first, then run the command from the same release; the merge
+itself needs no restart.
 
 ## Workstreams and labels
 
@@ -209,9 +466,9 @@ owner are at the end of this section.
 
 ### What a flag is
 
-A research tool, kept in a separate private repository, judges arXiv papers
-against a project's profile and files each paper it flags as a task in that
-project with `create_task`:
+The research tool (`crates/researcher`) judges arXiv papers against a
+project's profile and files each paper it flags as a task in that project
+with `create_task`:
 
 - title `research: <paper title>`; the body holds the arXiv link, the
   abstract and the question "Is this paper relevant to KEY";
@@ -219,9 +476,9 @@ project with `create_task`:
 - priority 2 for a strong verdict and 3 otherwise; a weak flag whose verdict
   later turns strong is raised to 2 with `update_task`;
 - created by the tool's own actor, which is trusted (the flags in AB have
-  `proposed: false`), in `ready`. The owner decided on 2026-12-14 that new
-  flags go to `backlog`; the research tool's change for that is not made,
-  and making its actor held supersedes it ("Research-tool changes").
+  `proposed: false`), in `backlog` (AB-580; researcher 0.9.0 and older file
+  them in `ready`). Making the actor held makes new flags proposed
+  ("Research-tool changes").
 
 Until this design ships, a lead answers a flag by adding the label
 `relevant` or `not-relevant` and completing the task with one sentence, as
@@ -614,8 +871,7 @@ answered, or a decline of changed text produces a wrong answer.
 
 ### Research-tool changes
 
-Each is a task in the research tool's own project and repository, except
-the admin step. The research tool runs one token per instance, and each
+Each is a change to `crates/researcher`, except the admin step. The research tool runs one token per instance, and each
 instance posts to its own autobahn server (its `docs/design-feedback.md`),
 so steps 1 and 2 apply on each server it posts to.
 
@@ -704,10 +960,9 @@ so steps 1 and 2 apply on each server it posts to.
    a task leased by another actor is refused, as now (the tool passes no
    `force`, and a held actor cannot). Optional: skip the raise on a `done`
    or `canceled` task.
-5. The research tool's pending change that files new flags in `backlog`
-   instead of `ready` is superseded once its actor is held: a held actor's
-   `create_task` puts the task in `backlog` whatever state it asks for.
-   Close it when step 1 is done.
+5. `match post` asks for `backlog` (AB-580). This needs no change once its
+   actor is held: a held actor's `create_task` puts the task in `backlog`
+   whatever state it asks for.
 
 ### Existing flags
 
@@ -949,8 +1204,8 @@ returns a bare array with no place for `next_cursor`.
 
 ### Implementation tasks to file
 
-In order. Tasks 1, 2, 6, 7, 8 and 9 are AB; 3 is the research tool's
-project; 4 and 5 are admin steps for the owner.
+In order. Tasks 1, 2, 6, 7, 8 and 9 are AB; 3 is in
+`crates/researcher`; 4 and 5 are admin steps for the owner.
 
 1. AB server and web UI: the `files_flags` actor setting, its migration
    and `actor-flags`; the `proposed` filter on
@@ -1074,8 +1329,8 @@ the same costs (`docs/journal/2026-12-08-experiment-tasks.md`, Decisions).
 
 #### Option 2: `search_tasks` leaves waiting flags out by default
 
-Flags keep their state, `backlog` (or `ready` until the research tool's
-change is made). `search_tasks` (and `GET /api/tasks`) gains
+Flags keep their state, `backlog` (or `ready` for those filed by researcher
+0.9.0 and older). `search_tasks` (and `GET /api/tasks`) gains
 `include_flags`. With it unset, the rule depends on the states the call asks
 for, whether through `open_only` or `states`:
 
@@ -1209,8 +1464,9 @@ What each other reader sees, with no change to it:
   task" and `maintain`'s text search before filing a task can match a flag;
   its title starts with `research:` and its body asks whether a paper is
   relevant, and whether an agent tells that apart from work is not tested.
-- An agent listing `ready` with `search_tasks` sees flags while the research
-  tool still files in `ready`, and not after its change to `backlog`.
+- An agent listing `ready` with `search_tasks` sees the open flags that
+  researcher 0.9.0 and older filed, and not those filed in `backlog` since
+  (AB-580).
 - The research tool: no change at all, in what it calls or what it reads.
 - `maintain`'s all-tasks read returns flags and keeps missing AB's oldest
   done tasks, so this option fails that criterion until the read is paged.
@@ -1307,7 +1563,7 @@ one project is added.
 - A typed column on `tasks` (`kind`, added with `ALTER TABLE ... ADD COLUMN`
   as `proposed` was in 0014): no rebuild, and `update_task` cannot clear it
   by replacing labels. It still needs a migration, a `create_task` field the
-  research tool must set (a change in its repository, after the server), and
+  research tool must set (a change in `crates/researcher`, released after the server), and
   the same reader changes as option 3. Resistance to removal is not wanted
   here: a lead who removes `research-flag` means the task is now work. The
   intake gate chose a column over a label for the opposite reason
@@ -1586,7 +1842,7 @@ it.
   summary first to every lead and worker and `repos` decides what
   `maintain` sweeps. `create_customer` is admin-only and also refuses a held
   actor, so a held agent of an admin user cannot create one;
-  `project-rename` and the training settings are CLI-only. With
+  `project-rename`, `project-merge` and the training settings are CLI-only. With
   `can_claim` off (the paper finder) an actor does no task work: it cannot
   take a lease, so it cannot write handoffs or complete tasks.
   `actor-claim HANDLE [--agent NAME] allow|deny` changes an existing
@@ -2052,8 +2308,8 @@ Policy, checked before anything is claimed:
   state directory ("Job supervisors", subsection 5).
 
 Dispatching one task to several workers from one base commit with one prompt is
-designed in "Attempt groups". The server records groups (AB-535); the
-client does not dispatch them yet.
+designed in "Attempt groups". The server records groups (AB-535, AB-536) and
+the client dispatches them (AB-537).
 
 The config may also set a top-level `dispatch_policy` string: free text on how
 to choose a worker, for example `dispatch_policy = "small tasks whose acceptance
@@ -2236,10 +2492,24 @@ Two marks tell a job that autobahn made a change (AB-193):
   a third line `set <millis>`, the current time, immediately before the two
   config writes and again immediately after them. The second write covers a
   job whose first snapshot fell between the first stamp and the config writes.
-- A removal marker. Removing a record, by a job's own cleanup, `complete` or
-  the sweep, first writes `<record file name>.removed` holding
-  `removed <millis>`. Markers older than seven days are deleted the next time a
-  record is removed.
+- A removal marker. The cleanup that deletes a job branch (a job's own
+  cleanup, a group job's after a failure, `complete` or the sweep) writes `<record file name>.removed` holding
+  `removed <millis>` before its `git branch -D` and again after the delete
+  succeeds. The write before covers a job whose last snapshot falls right after
+  `branch -D`; the write after covers a job whose first snapshot fell between
+  the first marker and `branch -D`. When `branch -D` fails, the marker is
+  removed only if the branch still exists; if the branch is gone, another
+  cleanup normally deleted it, and the marker stays. If a worker deleted it
+  just before the failed `branch -D`, that marker hides the worker's deletion
+  from the informational line. A cleanup that finds the branch
+  already gone deletes nothing and writes no marker. Markers older than seven
+  days are deleted the next time a pre-delete marker is written. A process that
+  dies between the first marker and the delete leaves the branch, its config
+  and its record where they are, and the marker with them: a job that starts
+  later ignores that marker, because it predates that job's first snapshot, and
+  one already running keeps the entries, since nothing was removed. If the
+  worker of a job already running deletes that branch later, the marker keeps
+  the deletion off the informational line.
 
 A mark counts for a job when it is no earlier than the millisecond that job's
 first snapshot began. A worker can write records, stamps and markers. With them
@@ -2281,12 +2551,10 @@ them. Entries are handled by who created the branch:
   removal is listed on its own line: "Job-branch upstreams removed during the
   job that matched another autobahn job's record and that no job's cleanup
   removed: `<branch> (<remote> <merge>)`". A worker that deleted the branch,
-  with or without its record, gives that line, unless an autobahn cleanup of
-  the same branch also ran during the job: that cleanup writes a marker even
-  when the branch was already gone (AB-556). So does a cleanup by an autobahn
-  that predates the marker, or one caught between `git branch -D` and the
-  marker. A key or the local branch left is "config: changed".
-  Dispatch never changes an existing value.
+  with or without its record, gives that line even if a later autobahn cleanup
+  finds the branch already gone and removes its kept worktree and record; so
+  does a cleanup by an autobahn that predates the marker. A key or the local
+  branch left is "config: changed". Dispatch never changes an existing value.
 
 A record matches only when the recorded merge is `refs/heads/<branch>` or the
 branch is `<merge branch>-<job id>`, where the job id is dispatch's, in the
@@ -2570,7 +2838,8 @@ it at its deadline (Worker deadlines) or kills it when any client on the
 machine calls `cancel_job`.
 When the worker exits, the supervisor commits what it left, pushes, and
 releases the task with the worker's handoff: to `review` if it exited 0, else `ready`. If the worker
-wrote no handoff, the client writes one from the tail of its log. The
+wrote no handoff, the client writes one from the tail of its log (an
+Antigravity worker's is built without log text; see `trajectory_format`). The
 client reads `$AUTOBAHN_HANDOFF_PATH` only if it is a regular file, then
 tries to remove whatever is at that path, a directory with its contents; if a
 directory cannot be removed, the job fails. A process that left the worker's
@@ -5251,7 +5520,12 @@ never by its arguments:
 - "the worker left N process(es) on the [sweep] keep list; kept running:
   pid 2050 /opt/homebrew/bin/sccache in ..." (AB-80).
 - "processes the worker started were still running after the job-end kill:
-  ..." when the rounds ran out.
+  ..." names the processes of the last scan whose start time still reads as
+  found: ones that SIGKILL did not end within the rounds (at least 5 s, for
+  example a process in uninterruptible sleep, which is also in the "killed"
+  warning) and ones it could not be sent to (for example EPERM for another
+  user's process). One that exited after the last scan read it is not listed
+  (AB-195).
 - "processes not found to be this job's (...) have their working directory
   in the job directory and were left running: ..." for the rest.
 
@@ -6683,7 +6957,7 @@ New rows:
 | S3 | A worker that re-execs: as S1, with a worker that runs `exec env -i <test binary> <sleeper args>` (absolute paths; the test binary, because a platform binary's environment cannot be read on macOS, Deviations) before waiting for `go`. The job is not `done` 2 s after recovery starts and finishes after `go`. | Identify the worker by `AUTOBAHN_WORKER` in its environment instead of by pid and start time. | Recovery finds no variable, treats the worker as exited, and finishes before `go`. |
 | S4 | No handoff file: as S1 with a worker that exits without one. The task is `ready`; the handoff starts with the recovery note and has the log tail. | Treat a missing handoff file as usable. | The task goes to `review`. |
 | S5 | Cap while recovery watches: the supervisor has `timeout_ms = 4000`; a worker that never exits; SIGKILL the supervisor after 1 s; recovery stops the group at the recorded `max_deadline_mono_ms`. `end = timed_out`, the worker and `child.pid` are gone, `kill_reason = timed_out`. | Remove the deadline check from the watch. | `wait_job` times out and the worker is alive. |
-| S6 | Idle deadline while recovery watches: `idle_timeout` hook of 2 s in both processes; a worker that prints nothing and never exits. `end = timed_out` within 10 s of recovery's start. | Recovery runs no idle deadline. | The worker is alive after 10 s. |
+| S6 | Idle deadline while recovery watches: `idle_timeout` hook of 2 s in both processes; a worker that prints nothing and never exits. `end = timed_out` within 60 s of recovery's start; the job's cap is 5 minutes. | Recovery runs no idle deadline. | The job is not done after 60 s. |
 | S7 | `extend_job` while recovery watches: as S6, and the test calls `extend_job` for 1 minute right after recovery starts. The worker is alive 10 s later, and `deadline_ms` moved. | Recovery does not read `extend.*` files. | The worker is stopped at the idle deadline. |
 | S8 | Cancel while recovery watches: as S1 before `go`, then `cancel_job` from a third `Dispatcher`. The worker and `child.pid` are gone, `end = canceled`, the task is `ready`. | Recovery does not poll `cancel`. | `cancel_job` times out after 60 s and the worker is alive. |
 | S9 | The kill reason survives a second death: as S5, with the finder's `Dispatcher` set to `exit_after = after_first_signal`; the worker exits on SIGTERM; a third `Dispatcher` without hooks recovers again. `end = timed_out`. | Write `kill_reason` after the signal. | The first recovery dies after the SIGTERM and before the write; the second finds the worker gone and no reason, and ends `supervisor_lost`. |
@@ -7984,7 +8258,23 @@ The content:
   paths, and does not repeat the prompt. In a job's worktree the
   auto-memory directory is the main checkout's, the one interactive
   sessions in that repository use. The worker writes
-  these files, so they are the agent's own account.
+  these files, so they are the agent's own account. Antigravity (`agy`) run
+  with `--output-format stream-json` uses
+  `trajectory_format = "antigravity-stream-json"` and requires
+  `trajectory_stdout = true`. For Antigravity workers (`trajectory_format =
+  "antigravity-stream-json"` or `agent = "antigravity"`), no transcript text
+  is sent to the server: the client extracts only aggregate token and turn
+  counts (`input_tokens`, `output_tokens`, `cache_read_tokens`, `turns`)
+  from `stdout.jsonl` (only when `trajectory_format` is set), leaves
+  `trajectory`, `trajectory_format`,
+  `cache_write_tokens`, `api_ms` and `cost_usd` unset on the attempt (and the
+  server drops any trajectory sent with that format or agent), and builds any
+  fallback handoff (when the worker wrote no `.autobahn-handoff.md`) solely
+  from the last `result` event's `status` and `finished_reason` (leaving out
+  `response` and `error`), the exit status and the local log path(s), never
+  tailing `stdout.jsonl` or `worker.log`. `gc` keeps
+  `trajectory/stdout.jsonl` to `job_dir_retention_days` rather than
+  `uploaded_retention_days`.
 - `git diff` from the start commit to the worktree's files, untracked
   ones included, taken before the worktree is removed and cut to 2 MiB.
   Prefixes, colour, rename detection, algorithm, context, file order, path
@@ -8190,7 +8480,8 @@ the `modelUsage` of 675 recorded result lines) and scales them to
 split is an approximation when a run mixes models, since one set of ratios is
 applied to every model's tokens. For pi,
 it sums each message's `usage.cost` parts. An attempt sent without a
-trajectory has no breakdown.
+trajectory has no breakdown (including `antigravity-stream-json`, for which
+no transcript reaches the server and no list price is recorded).
 
 #### Review usage
 
@@ -8820,8 +9111,8 @@ cannot produce them: every job ends with a handoff, which goes into the
 next job's prompt, so no two jobs share a prompt and `dpo_attempts.jsonl`
 is empty for attempts the client records.
 
-Attempt groups ("Attempt groups"; the server part is implemented, the
-client and the export are not) let one dispatch start several jobs from one
+Attempt groups ("Attempt groups"; the server and client parts are
+implemented, the export is not) let one dispatch start several jobs from one
 base with one prompt.
 
 ## Attempt groups
@@ -8832,8 +9123,11 @@ migration 0018, `crates/autobahn-server/src/service/groups.rs`, the group
 rules in `claim_task`, `release_task`, `update_task`, `complete_task` and
 the sweeper (`tasks.rs`), and group handoffs (`handoffs.rs`). So is task 2
 (AB-536): `select_attempt`, `list_groups`, `get_group` and the `catch_up`
-kinds (`selections.rs`). Tasks 3 to 8 (the client, the export, the web UI
-and the skills) are not. The text moved here from `docs/attempt-groups.md`
+kinds (`selections.rs`), and task 3 (AB-537): group dispatch, the resume
+pass, the group cancel and `sibling_refs` in the client
+(`crates/autobahn-client/src/groups.rs` and `sibling_refs.rs`). Tasks 4 to 8
+(re-run and added slots, `select_attempt` in the client, the export, the web
+UI and the skills) are not. The text moved here from `docs/attempt-groups.md`
 (AB-518, PR #152). Bare file names are `dispatch.rs`, `supervisor.rs` and
 `complete.rs` in `crates/autobahn-client/src`, `tasks.rs`, `handoffs.rs`,
 `training.rs`, `attention.rs` and `groups.rs` in
@@ -8889,17 +9183,22 @@ Where the implementation adds to or settles the design text below:
   `group`. A group becoming `finished` records no event: it can happen on
   an attempt upload while the job still holds the lease, and the client's
   lease check would read the event as a lost lease.
-- The job a release belongs to is `job`, else the handoff's
-  `agent.session_id`, else the `agent.session_id` of the holder's newest
-  `task_claimed`. With `job_outcome` set, it decides the slot's move even
-  when the release carries a handoff; without it, a handoff ends the slot
-  and a release with none returns it to `planned`.
-- A handoff's group comes from its `agent.session_id`, else, on a release,
-  the release's job as resolved above, matched against every slot of the
-  task's groups in any state, so a late handoff of a replaced job still
-  counts as a group handoff. A
-  `write_handoff` from the job (a checkpoint, or the side-path handoff
-  after a lost lease) ends a `claimed` slot.
+- The job a release belongs to is the first of `job`, the handoff's
+  `agent.session_id`, and (for the lease holder) the `agent.session_id` of
+  its newest `task_claimed` that fills a slot of one of the task's groups
+  (a job id that fills no slot is skipped). With `job_outcome` set, it
+  decides the slot's move even when the release carries a handoff; without
+  it, a handoff ends the slot and a release with none returns it to
+  `planned`.
+- A handoff's group comes from the first of its `agent.session_id` and its
+  fallback job that fills a slot of any of the task's groups in any state,
+  skipping any job id that fills no slot, so a late handoff of a replaced
+  job still counts as a group handoff. The fallback job is the releasing
+  job on `release_task`, and the `agent.session_id` of the caller's newest
+  `task_claimed` on `write_handoff`. A `write_handoff` whose own
+  `agent.session_id` names a job ends that job's `claimed` slot (a
+  checkpoint, or the side-path handoff after a lost lease); one tagged only
+  through the newest claim leaves the slot as it is.
 - `get_task` returns `group`: the task's `open` or `abandoning` group,
   else its newest, with its slots. `list_handoffs` and `list_attempts`
   return `group` on group handoffs and group attempts.
@@ -8907,8 +9206,8 @@ Where the implementation adds to or settles the design text below:
   reason "task canceled" (or the pending abandon's reason). A move to
   `done` is refused by `update_task`, `complete_task` and `release_task`
   (forced or not) while the task has an `open` or `abandoning` group.
-- `attempts.sibling_refs` exists; `record_attempt` does not take it yet.
-  The request field comes with the client's search (task 3).
+- `record_attempt` takes `sibling_refs` and `default_branch_commit` since
+  task 3 ("As built: the client").
 - The web UI's task page lists every handoff, group handoffs included;
   marking them is task 7.
 
@@ -8942,9 +9241,90 @@ Where `selections.rs` adds to or settles "Choosing":
   body is a first line with the reason, then the base handoff's body. A
   newer handoff stays current.
 - Refused while the task has another `open` or `abandoning` group.
+- Refused on a group older than the task's newest group (AB-557), ignoring
+  a newer group that never ran (`abandoned`, with no attempt, and whose
+  every remaining slot is `canceled`). "Older" is by insertion order
+  (`rowid`), not `created_at` or the group id. `get_task` (`task_group`)
+  uses the same order but does not skip a group that never ran, so it can
+  show one while the group to select on is an earlier one that
+  `list_groups` returns. `add_group_jobs` refuses to reopen a `finished`
+  group under the same rule. The `select_attempt` error names the newer
+  group and what to do next (section 4).
 - `select_attempt` returns an acknowledgement without the reason.
   `list_groups` returns the newest 100 groups with their slots; `get_group`
   returns `{group, attempts, selection}`.
+
+### As built: the client (AB-537)
+
+Where the client, and the server changes made with it, add to or settle the
+design text below:
+
+- Server: migration 0022 adds `attempts.default_branch_commit`.
+  `record_attempt` takes it and `sibling_refs`, and `get_group` returns both
+  on each attempt. Entries whose `job` is not a job id and sources other than
+  the four are dropped. A `write_handoff` by the holder of a group slot whose
+  `agent.session_id` is missing or names no job of the group is stored as a
+  handoff of that slot's group, as a release's already was.
+- `dispatch` takes `workers`, `samples`, `base`, `handoff` (`latest` or
+  `none`), `repo_url` and `group`. `samples: n` gives each listed worker `n`
+  slots, in the order a, a, b, b. `group` together with `workers` is refused;
+  that form is `add_group_jobs` (task 4).
+- `state.json` has `group`, `group_slot` and `default_branch_commit`. The
+  last is the head of the remote's default branch when the job was prepared,
+  read with `git ls-remote` under a 30 s limit; a failure leaves it null and
+  adds a job warning. It is recorded for group jobs only.
+- The task text hash covers the title, body and acceptance criteria, each
+  preceded by its length. A changed text is a refusal, so the resume pass
+  stops.
+- The refusals that stop the pass are: a missing `env` name, token or gateway
+  setting, a changed task text, no remote with the group's URL, and a task
+  that has a job outside the group. Any other error is recorded in the group
+  file and the next pass tries again. `dispatch(task, group)` clears the stop.
+- The pass skips a group whose next slot has a start failure. An error in
+  `prepare` after the claim leaves one too, so the lead dispatches that slot.
+- `dispatch` (a first call, a repeated call with the same arguments, or
+  `dispatch(task, group)`) returns the group's view without error when a
+  slot is already claimed and running here, or when a concurrent resume pass
+  started the requested slot first. While an earlier slot has released on the
+  server but is still `uploading`, `dispatch(task, group)` for the next slot
+  and a repeated call with the same arguments return an error naming that
+  job. The group is not stopped, so the pass starts the next slot later.
+- Each group file and lock file records `server`, compared as text (ignoring
+  a trailing slash, as pending attempts are). `sweep` and the resume pass
+  skip files of another server (or with no `server`), the resume pass logging
+  each skipped group once at `warn` naming both URLs; `dispatch` and
+  `cancel_group` refuse them.
+- The pass dispatches only for groups made by a client with the same profile
+  and client.toml path. It retries pending attempt uploads
+  (`attempt.pending.json`) of its group's `done` jobs under
+  `running_resume_policy()`, and `group_view` warns on any `done` job that
+  still has a pending release or pending attempt upload, and on any job whose
+  attempt upload was permanently refused (`attempt.rejected.json`). It runs
+  after the `[resume.projects]` checks, in MCP clients and in
+  `autobahn-client service`. The job directory sweep's interval also removes
+  the group and lock files of done and canceled tasks; `autobahn-client gc`
+  does not.
+- A group job's end detaches the HEAD of a kept worktree, then deletes the
+  local branch and its remote-tracking ref, if the tip was pushed. The next
+  job's `git fetch` brings the tracking ref back, so dispatch deletes the
+  group's tracking refs again after its fetch. A fetch by anything else in
+  the repository still brings them back.
+- Dispatch's start-timeout cancel writes `cancel.start-timeout` in the job's
+  control directory; `cancel_job` writes `cancel`.
+- `sibling_refs` is null when the job left no trajectory file, as for a
+  worker with neither `{trajectory_dir}` in its command nor
+  `trajectory_stdout`.
+- In a Claude Code trajectory, `stream_event` lines are skipped, because the
+  whole message follows them. A sibling's id in the input of a call to a
+  listed server is not `input`; it is `unclassified` if no earlier tool
+  result contains it.
+- pi's rule comes from a session captured with pi 1.5.0
+  (`crates/autobahn-client/tests/fixtures/pi-mcp-tool-calls.jsonl`). A
+  directly exposed MCP tool is named `mcp__<server>__<tool>` in
+  `toolName`, with `-` in the server's name written as `_`. By default pi
+  exposes MCP tools only to `codemode` scripts, whose result lists the calls
+  the script made in `details.calls`. Such a result is `server` when every
+  call was to a listed server, else `other`.
 
 ### What happens today
 
@@ -9330,7 +9710,7 @@ handoffs. `list_handoffs` returns group handoffs with their group id.
 |---|---|---|
 | `create_group(task, group, repo, base_commit, handoff_id, prompt_sha256, task_text_sha256, workers)` | a trusted actor with `can_claim` | Refused for a proposed, done or canceled task, an experiment task, a task whose `lease_actor_id` is set (live or lapsed and not yet swept), or a task with another `open` or `abandoning` group. Creates the group and one `planned` slot per worker. Idempotent on `group`: a known group id is answered before any other check, and a repeat with the same arguments returns the group and records no event. The first call records `group_created`. |
 | `abandon_group(group, reason)` | the creator or a trusted actor | On a `finished` group with no selection: with `lease_actor_id` null, `finished` to `abandoned` and `group_abandoned` recorded; with it set, refused: the lease may be a `pickup` or a single dispatch (allowed once the group is `finished`), or a group job whose slot ended by its attempt upload while its release has not reached the server, and the event would end that holder's lease check. Refused on a group with a selection. With the task's `lease_actor_id` null: `open` to `abandoned`, `planned` slots dropped, `group_abandoned` recorded. With it set (a live lease, or a lapsed one not yet swept): `open` to `abandoning` with the reason stored on the group row and no task event; the server then refuses every first slot claim and `add_group_jobs`, and applies the abandon (state, dropped slots, `group_abandoned`) in every transaction that clears the task's lease (below). A repeat on an `abandoning` group whose task's `lease_actor_id` is null applies it; otherwise idempotent on an `abandoning` or `abandoned` group. |
-| `add_group_jobs(group, request, workers, replaces?)` | the creator or a trusted actor | Adds `planned` slots (section 4). Refused while the task's `lease_actor_id` is set, once the group has a selection, on an `abandoning` or `abandoned` group, and on a `finished` group while the task has another `open` or `abandoning` group. `request` is an id the client writes to the group file before the call. A known `request` is answered before any other check: a repeat with the same arguments returns the slots it added and records no event, so a call that got no response can be sent again without adding slots twice; a repeat with other arguments is refused. |
+| `add_group_jobs(group, request, workers, replaces?)` | the creator or a trusted actor | Adds `planned` slots (section 4). Refused while the task's `lease_actor_id` is set, once the group has a selection, on an `abandoning` or `abandoned` group, and on a `finished` group while the task has another `open` or `abandoning` group or a newer group (ignoring a newer group that never ran: `abandoned`, with no attempt, and every remaining slot `canceled`). `request` is an id the client writes to the group file before the call. A known `request` is answered before any other check: a repeat with the same arguments returns the slots it added and records no event, so a call that got no response can be sent again without adding slots twice; a repeat with other arguments is refused. |
 
 At most one group per task is `open` or `abandoning` at a time.
 
@@ -9438,8 +9818,11 @@ more slots, so the client removes its file once the server reports the
 selection; after a selection that chose no attempt, a new
 `dispatch(task, workers)` makes a new group. A `finished` group with no
 selection keeps its file for `add_group_jobs`. The server allows a new
-group while the finished one has no selection; `add_group_jobs` on the
-finished group is then refused, so at most one group is `open`. If the
+group while the finished one has no selection; `add_group_jobs` and
+`select_attempt` on the earlier finished group are then refused unless the
+newer group is `abandoned` before any job runs (no attempt and every
+remaining slot `canceled`), so at most one group is `open` and no reopened
+group can run attempts that cannot be selected. If the
 retry's arguments equal the file's, it repeats
 `create_group` with the same id (idempotent) and goes on from the lowest
 `planned` slot. If they differ, the dispatch is refused with the file's
@@ -9629,7 +10012,10 @@ null the group becomes `abandoned` and every client removes its group
 file. With it set the refusal is returned and the file is kept; the lead
 repeats the cancel after the lease ends. A lead uses this to close a
 group it will not select from: the group then takes no `add_group_jobs`,
-and `select_attempt` is still allowed on it (section 5). On a group with a
+and `select_attempt` is still allowed on it while it has an attempt and no
+newer group counts against it (section 5); if it was abandoned before any
+job ran (no attempt and every remaining slot `canceled`), earlier groups'
+`select_attempt` and `add_group_jobs` checks ignore it. On a group with a
 selection, `cancel_job` is refused; there is nothing left to cancel.
 
 A running job on another machine's state directory is not canceled; the
@@ -9656,7 +10042,7 @@ Group state transitions for a cancel, and for a `finished` group:
 | `abandoning` | re-claim by the `claimed` slot's own job | accepted |
 | `finished`, no selection, `lease_actor_id` null | `abandon_group` | `abandoned`; `group_abandoned` (no slot is `planned`, so none is dropped) |
 | `finished`, no selection, `lease_actor_id` set | `abandon_group` | refused; the lease may be a `pickup` or a single dispatch (allowed once the group is `finished`), or a group job whose slot ended by its attempt upload while its release has not reached the server, and the event would end that holder's lease check |
-| `finished`, no selection, `lease_actor_id` null, no other `open` or `abandoning` group | `add_group_jobs` | `open` (section 4) |
+| `finished`, no selection, `lease_actor_id` null, no other `open` or `abandoning` group and no newer group (ignoring one `abandoned` with no attempt and every slot `canceled`) | `add_group_jobs` | `open` (section 4) |
 | `finished` or `abandoned`, with a selection | `abandon_group`, `add_group_jobs` | refused |
 | `abandoned` | `add_group_jobs` | refused |
 
@@ -9825,14 +10211,9 @@ deliberate `ls` or a decorated `git log`; a deliberate `git show` of a
 sibling's branch or a `cat` under its job directory also records
 `input`.
 
-For pi-session-jsonl the client reads the tool name of each `toolResult`.
-I have not checked how pi names an MCP tool in its session file: the
-repository's only pi fixture
-(`crates/autobahn-types/tests/fixtures/pi-large-tool-result.jsonl`) has no
-MCP call, and the documented pi command passes `--no-mcp`
-(`config.rs:13`). Implementation task 3 captures a pi session with an MCP
-call, from a command without `--no-mcp`, and writes pi's rule from it;
-the search does not ship for pi-session-jsonl without that rule.
+For pi-session-jsonl the client reads the tool name of each `toolResult`,
+and for a `codemode` result the calls its script made. The rule comes from a
+captured session ("As built: the client").
 
 `autobahn_mcp_servers` is a client.toml key at top level, with an optional
 per-worker override, because a worker's `command` can start it in
@@ -9894,8 +10275,10 @@ today:
 - The chosen attempt's remote branch, when its work is in the default
   branch by the three tests `complete` uses for `task/<ref>`.
 
-`select_attempt` deletes nothing, so a later selection can still name any
-attempt and `pickup` can fetch its branch. A task whose selection chose no
+`select_attempt` deletes nothing, so a later selection on the task's
+newest group (ignoring a newer group `abandoned` with no attempt and every
+remaining slot `canceled`) can still name any attempt of that group and
+`pickup` can fetch its branch. A task whose selection chose no
 attempt goes back to `ready` with its group branches in place; a later
 group adds more, and `complete` deletes all of them. A project that is not
 opted in to training stores no diff, so after `complete` a not-chosen
@@ -9982,6 +10365,19 @@ Rules, checked by the server:
 - The group is `finished`, or `abandoned` with at least one attempt.
 - The task's `lease_actor_id` is null (section 1).
 - The task has no other `open` or `abandoning` group.
+- The task has no group created after this one, ignoring a newer group
+  that never ran (`abandoned`, with no attempt, and whose every remaining
+  slot is `canceled`; "no attempt" alone is not enough because an attempt
+  upload can arrive after the group is abandoned). The error names the
+  newest group that is not ignored and what to do next: `select on <id>`;
+  `select on <id> once it ends` for an `open` or `abandoning` group; or
+  `select on <id> once its attempt arrives, or start a new group` for an
+  `abandoned` group with no attempt and a slot that is not `canceled`. A
+  newer group
+  may build on an earlier selection of this one, so a later selection here
+  would leave that work out of account: none would write a handoff at this
+  group's base, and choosing the newer group's attempt afterwards would
+  bring the earlier one back.
 - Every attempt of the group that succeeded and is not replaced has a
   review. Failed attempts need none.
 - `chosen`, when set, is an attempt of the group whose newest review is
@@ -10008,7 +10404,9 @@ Effects, in one database transaction:
 
 - A row in `group_selections`. A later `select_attempt` on the same group
   records a new row and the newest one counts, as for reviews, until the
-  task is `done` or `canceled`.
+  task is `done` or `canceled` or the task gets a newer group that counts
+  against it (any newer group except one `abandoned` with no attempt and
+  every remaining slot `canceled`).
 - With a chosen attempt, a task handoff inserted directly (not through
   `write_handoff`, whose lease rules do not fit a task nobody holds),
   authored by the selecting actor: its code is the chosen attempt's
@@ -10565,7 +10963,7 @@ defined for `attention` above), trimmed; if every non-blank line is a
 heading, the text of the first heading that has text, else empty; and
 `handoff.left_to_do`), `attempt_recorded` (outcome in `data`),
 `attempt_reviewed` (verdict in `data`), `lease_expired`, `doc_written`,
-`project_created`, `project_updated`, `project_renamed`,
+`project_created`, `project_updated`, `project_renamed`, `project_merged`,
 `workstream_created`, `workstream_updated`, `group_created`,
 `group_abandoned` and `attempt_selected`. The other
 recorded kinds, `progress`, `lease_renewed`, `customer_created`,
@@ -10614,14 +11012,123 @@ project, newest first and including progress notes, are in
 `GET /api/activity?customer=&project=&limit=` and in `project_brief`.
 
 There is no CLI subcommand for either query. `autobahn-server`'s CLI
-administers the database and has no caller identity; use the MCP tools or the
-JSON API with a token.
+administers the database and has no caller identity (the exception is
+`search-eval --user`, which evaluates search as a named user); use the MCP
+tools or the JSON API with a token.
+
+## Knowledge search
+
+Knowledge docs, each task's latest non-group handoff, and review findings are
+indexed together in `doc_sections_fts` (migration 0023). Each row holds one
+section or finding piece: `source` (UNINDEXED: `'doc'`, `'handoff'` or
+`'review'`), `source_id` (UNINDEXED: `docs.id`, `handoffs.id` or `reviews.id`),
+`task_id` (UNINDEXED: empty for docs, `tasks.id` for handoffs and reviews),
+`position` (UNINDEXED), `title` (doc title for docs; empty for handoffs and
+reviews so a task title does not make unrelated findings match), `heading` and
+`body`.
+
+- **Section splitting** (`service/docs.rs`, `split_sections`): a doc body, a
+  handoff body, or each non-empty review finding is split on CommonMark ATX
+  headings (`#` through `######`) outside fenced code blocks
+  (`autobahn_types::markdown::{atx_heading, fence_marker}`). Text before the
+  first heading is its own section with an empty heading. Sections longer than
+  4,000 characters (`MAX_SECTION_CHARS`) are split at paragraph boundaries
+  (falling back to lines and characters for a single oversized block), keeping
+  the same heading with sequential positions. An empty doc body emits one empty
+  section so the doc remains searchable by title.
+- **Handoffs, reviews and the attempt-to-handoff tie rule**: only a task's
+  latest non-group handoff (`group_id IS NULL`, ordered by `created_at DESC,
+  id DESC`, matching `latest_handoff`) is indexed; recording a newer non-group
+  handoff replaces the previous one in the index, and group handoffs
+  (`group_id IS NOT NULL`) are not indexed. For reviews, only non-empty entries
+  in `findings` are indexed; `claims` and attempt trajectories are excluded.
+  When a review supplies a `corrected_handoff` for an attempt tied to the
+  task's latest non-group handoff, the corrected text is indexed in place of
+  the handoff's original body; recording a later non-group handoff replaces it.
+  An attempt `a` is tied to a non-group handoff `h` on the same task when
+  (1) `a.handoff_id = h.id`, or (2) `a.handoff_id IS NULL`, `a.job_id` and
+  `h.session_id` are non-null and equal, `a.actor_id = h.actor_id`, and the
+  review is not older than `h`, or (3) a `group_selections` row has
+  `handoff_id = h.id` and `chosen_attempt_id = a.id`. A selection of none
+  copies the group's base handoff, so an attempt tied to the base handoff is
+  tied to the copy. If several reviews have a `corrected_handoff`, the newest
+  is indexed. A hit on corrected text keeps the original handoff's `author` and
+  `created_at`, and `get_task` returns the uncorrected body. If an attempt cannot be tied to the latest
+  handoff, the original handoff body stays indexed.
+- **Indexing, rowid tracking and startup fill**: `knowledge_fts_rowids`
+  (`WITHOUT ROWID`, primary key `(source, item_key, fts_rowid)`) maps each
+  replaceable item (`('doc', doc_id)` and `('handoff', task_id)`) to its
+  `doc_sections_fts` rowids so replacing a doc or a task's handoff deletes old
+  sections by `rowid` inside the write transaction without scanning the FTS
+  table. `write_doc` replaces the doc's rows; `write_handoff`, `release_task`
+  (when given a handoff), and `select_attempt` replace the task's handoff rows
+  when `group_id IS NULL` (`select_attempt` also applies any existing
+  `corrected_handoff` of the chosen attempt, or of the base handoff for a
+  selection of none, after writing `group_selections`);
+  `review_attempt` appends finding rows and replaces the task's handoff rows
+  when a tied `corrected_handoff` is present. `rename_project` and
+  `project-merge` need no reindex because customer slug, project key, doc path,
+  task ref (`tp.key || '-' || t.number`), task state, author and creation time
+  are read from the base tables at query time. On startup, `Service::open_with`
+  runs `ensure_doc_sections_indexed`, which checks each source (`doc`,
+  `handoff`, `review`) separately against `knowledge_backfill`, the source
+  table and `doc_sections_fts` in a read-only query, then re-checks and fills
+  any unindexed source inside one `BEGIN IMMEDIATE` transaction before marking
+  `knowledge_backfill`. Subsequent starts take no write lock and do nothing,
+  even when existing rows produce no FTS rows (such as reviews whose
+  findings are only whitespace). The server does not answer requests until the
+  fill ends.
+- **Query building** (`knowledge_fts_query`): splits on characters other than
+  alphanumerics, `_` and apostrophes, drops English contraction remainders
+  (`'s`, `'t`, `'d`, `'m`, `'ll`, `'re`, `'ve`), drops a fixed list of common
+  English stopwords and negative `'t` contractions (unless every word in the
+  query is a stopword, in which case all extracted words are kept),
+  deduplicates case-insensitively, caps at 64 distinct terms
+  (`MAX_QUERY_TERMS`), quotes every term so user input cannot cause an FTS5
+  syntax error, and joins terms with `OR`. Terms of 3 or more characters match
+  as prefixes (`"term"*`); 1-2 character terms match exactly (`"io"`, `"c"`) so
+  they do not fan out across unrelated words under OR. A query with no
+  searchable words (such as `-`) returns an empty list after validating any
+  explicit scope. `search_tasks` keeps its separate `fts_query` with AND
+  semantics.
+- **Ranking, visibility and results**: `search_knowledge` (and
+  `search_knowledge_sources`, exposed via the MCP `sources` array and
+  `GET /api/search?sources=`) ranks matching rows in a CTE with
+  `bm25(doc_sections_fts, 0.0, 0.0, 0.0, 0.0, 5.0, 2.0, 1.0)` (title 5.0,
+  section heading 2.0, body 1.0), selecting only `rowid`, `source`,
+  `source_id`, `task_id`, `score` and `position` during the first scan.
+  Customer visibility (`push_visible` on `COALESCE(d.customer_id,
+  tp.customer_id)`), proposed-task exclusion (`t.proposed = 0`, checked at
+  query time so accepting a task makes its handoff and reviews findable without
+  reindexing), `sources` filtering (`doc`, `handoff`, `review`; empty means
+  all), and project or customer scope filters apply inside the CTE before
+  deduplication and `LIMIT`. `ROW_NUMBER() OVER (PARTITION BY CASE WHEN source
+  = 'doc' THEN 'd:' || source_id ELSE 't:' || task_id END ORDER BY score ASC,
+  ...)` keeps at most one hit per doc and at most one hit per task across its
+  handoff and reviews, and `limit` (clamped to 1..=100; default 10 over MCP,
+  20 over HTTP API) counts returned hits. After deduplication and `LIMIT`, the
+  outer query joins `doc_sections_fts` with `CROSS JOIN` and a unary `+` on
+  `rowid` so SQLite scans the matches once to read `heading`, `body` and
+  `snippet()` (preferring column 6 `body`, falling back to `-1` when empty)
+  only for the chosen rows. Each `DocHit` carries `source`, `customer`,
+  `project`, `title` (doc title for docs, task title for handoffs and reviews),
+  `snippet`, `section_heading` (`null` for preamble text before the first
+  heading or a headingless finding; capped at 200 characters,
+  `MAX_SECTION_HEADING_CHARS`), `section_text` (capped at 1,500 characters,
+  `MAX_SECTION_TEXT_CHARS`) and `section_truncated`. Doc hits carry `path`
+  (omitted in JSON for handoff and review hits); handoff and review hits carry
+  `task`, `task_state`, `author` and `created_at` (omitted in JSON for doc
+  hits). When `section_text` is cut, the match can lie past the cut so only
+  `snippet` shows it; a piece of a section split at 4,000 characters is not
+  marked as cut unless that piece itself exceeds 1,500 characters.
 
 ## Docs and concurrency
 
 `write_doc` takes an optional `base_version`. If it is given and does not
 match the current version, the write fails with a conflict and the caller
-must re-read. Agents are told to always pass it.
+must re-read. Agents are told to always pass it. The design for shared
+agent memories on top of the same SQLite store is in
+[docs/memory.md](memory.md) (AB-585, not yet implemented).
 
 The server opens a pool of connections (8) over one SQLite file in WAL
 mode. Readers do not block the writer, but only one connection writes at
@@ -10646,6 +11153,73 @@ fails, the server logs a warning, serves the request, and the next request
 tries again. `token-list` shows the value: up to a minute behind, and more
 while writes fail.
 
+### Retrieval evaluation (`search-eval`)
+
+`autobahn-server search-eval` measures `Service::search_knowledge` retrieval
+against a TOML question file, running as `--user <HANDLE>` so admin status and
+customer visibility apply just as they do over MCP.
+
+Flags:
+- `--questions <FILE>`: path to the TOML question file.
+- `--user <HANDLE>`: user handle to search as.
+- `--k <N>`: cutoff rank `k` for recall@k and MRR@k (1..=100, default 5).
+- `--json`: print per-question results and totals as one JSON object instead of
+  a tab-separated table and summary.
+- `--db <DB>`: SQLite database path (global flag; refused if the file does not
+  exist so a typo does not create an empty database).
+
+Question file format:
+
+```toml
+[[question]]
+id = "deploy-steps"
+query = "how do I deploy the server"
+# optional scope, as in search_knowledge (`project` or `customer`)
+project = "WEB"
+# a hit on any one of these counts as found
+expect = [{ project = "WEB", path = "runbooks/deploy" }]
+
+[[question]]
+id = "onboarding-vpn"
+query = "new engineer vpn certificate"
+# customer-level doc
+expect = [{ customer = "acme", path = "onboarding/access" }]
+
+[[question]]
+id = "control-unrelated"
+query = "iOS push notification certificate"
+# empty expect marks a control: reported separately, not counted in recall
+expect = []
+```
+
+Unknown keys anywhere in the file, duplicate question `id` values, empty `id` or
+`query` fields, questions that set both `project` and `customer`, and `expect`
+entries that do not set exactly one of `project` or `customer` with a non-empty
+`path` are refused.
+
+Before running searches, `search-eval` resolves each question's scope
+(`Service::resolve_project` or `Service::resolve_customer`) and reads every
+expected doc (`Service::read_doc`) as `--user`, resolving project aliases to
+canonical keys. An expected doc that does not exist, that `--user` cannot
+see, or that falls outside the question's own `project` or `customer` scope
+fails as an error in the question file rather than being scored as a miss.
+
+`search-eval` calls `Service::search_knowledge_sources` with `sources = [Doc]`
+and `limit = k`, so handoff and review hits do not displace docs and each doc
+appears at most once. Scoring
+(`autobahn_server::search_eval::score`) reads only `customer`, `project` and
+`path` from each `DocHit` and ranks by distinct doc (first appearance wins), so
+repeated hits for the same doc do not shift later distinct docs down. Per
+question it reports the 1-based distinct-doc rank of the first expected doc
+within top `k` (or `miss` / `control`) and the returned hit count; totals report
+scored question count, recall@1, recall@k, MRR@k, scored questions with zero
+hits, control count, and controls that returned hits.
+
+`search-eval` performs no database writes itself (it looks up `--user`'s human
+actor read-only via `Service::human_actor`), but opening the database through
+`Service::open` sets WAL mode and runs any pending migrations, so run it against
+a copy of a live database rather than the live file.
+
 ## MCP tools
 
 | Tool | Purpose |
@@ -10664,7 +11238,8 @@ while writes fail.
 | `write_handoff`, `list_handoffs` | Checkpoint a task you hold, and read a task's handoffs. |
 | `list_attempts`, `review_attempt` | A task's worker runs, and a structured review of one. |
 | `select_attempt`, `list_groups`, `get_group` | Choose among an attempt group's attempts, and read groups, their attempts and the selection. See "Attempt groups". |
-| `search_knowledge`, `list_docs`, `read_doc`, `write_doc` | Knowledge base. |
+| `search_knowledge` | Full-text search over knowledge docs, each task's latest handoff, and review findings (OR with stopwords, weighted BM25, optional `sources` filter, at most one hit per doc and one per task). See "Knowledge search". |
+| `list_docs`, `read_doc`, `write_doc` | Knowledge base docs. |
 | `attention` | Everything waiting on a person across visible projects. See "Attention and catch-up". |
 | `catch_up` | Structured events since a time, an event id or your last catch-up, plus who holds what. See "Attention and catch-up". |
 
@@ -10823,7 +11398,8 @@ Access:
   the activity feed, the usage pages, every usage total, chart and heatmap, and
   the JSON endpoints, and their project, task, doc, about and `usage.json` pages
   answer 404, the same as a key that names nothing. A key matches a current or
-  former key, so a hidden project stays hidden after `project-rename`. When
+  former key, so a hidden project stays hidden after `project-rename`,
+  and a project merged into a hidden one is hidden with it. When
   neither is given, the list is the `/metrics` exclusion list. An empty
   `AUTOBAHN_UI_EXCLUDE_PROJECTS` hides nothing; `serve` logs a warning when it
   does so while the metrics list excludes projects.

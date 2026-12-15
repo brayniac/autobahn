@@ -9,6 +9,7 @@ pub mod daily;
 mod docs;
 mod groups;
 mod handoffs;
+mod merge;
 mod projects;
 pub mod scorecard;
 mod selections;
@@ -22,11 +23,14 @@ pub use attention::{
 pub use auth::{ActorSettings, LAST_USED_INTERVAL_MS, TokenInfo};
 pub use docs::DocScope;
 pub use groups::{GroupJobsAdded, MAX_GROUP_SLOTS, NewGroup};
+pub use merge::MergeOptions;
 pub use projects::validate_key as validate_project_key;
 pub use selections::{MAX_LISTED_GROUPS, NewSelection};
 pub use tasks::{GroupClaim, NewTask, TaskFilter, TaskPatch};
 pub use training::{
-    MAX_DIFF_BYTES, MAX_PROMPT_BYTES, MAX_TRAJECTORY_BYTES, TrainingAttempt, unsupported,
+    BackfillEntry, BackfillItem, BackfillReport, BackfillStatus, MAX_DIFF_BYTES, MAX_PROMPT_BYTES,
+    MAX_TRAJECTORY_BYTES, TrainingAttempt, parse_backfill_jsonl, read_backfill_jobs_dir,
+    unsupported, write_backfill_jsonl,
 };
 pub use workstreams::{MAX_LABEL_LEN, MAX_LABELS, NewWorkstream, WorkstreamPatch};
 
@@ -144,7 +148,9 @@ impl Service {
             .run(&pool)
             .await
             .map_err(|e| Error::Other(e.into()))?;
-        Ok(Self { pool, clock })
+        let svc = Self { pool, clock };
+        svc.ensure_doc_sections_indexed().await?;
+        Ok(svc)
     }
 
     pub fn clock(&self) -> &Clock {

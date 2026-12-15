@@ -2,7 +2,7 @@
   import Layout from "../lib/Layout.svelte";
   import Heatmap from "../lib/Heatmap.svelte";
   import { projectHref } from "../lib/data";
-  import { usd } from "../lib/format";
+  import { costSummary } from "../lib/format";
   import type { OverviewData } from "../lib/types/api";
 
   let { data }: { data: OverviewData } = $props();
@@ -64,7 +64,9 @@
               <td title={r.last_activity_at ?? undefined}>
                 {r.last_activity}
               </td>
-              <td class="n spend">{usd(r.spend_usd)}</td>
+              <td class="n spend">
+                {costSummary(r.spend_usd, r.spend_with_cost, r.spend_records)}
+              </td>
             </tr>
           {/each}
         </tbody>

@@ -17,6 +17,9 @@ use autobahn_server::model::{Actor, TaskState};
 use autobahn_server::service::{NewTask, Service};
 use serde_json::{Value, json};
 
+#[path = "supervisor/groups.rs"]
+mod groups;
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = hygiene::git_command(dir, args).output().unwrap();
     assert!(
@@ -246,6 +249,7 @@ fn worker(script: &Path) -> WorkerConfig {
         trajectory_stdout: false,
         attribution: None,
         model_name: None,
+        autobahn_mcp_servers: None,
     }
 }
 
@@ -386,6 +390,14 @@ fn sleeper() {
         std::fs::write(portfile, l.local_addr().unwrap().port().to_string()).unwrap();
         l
     });
+    // Exit after a delay of a few milliseconds (AB-195): the process ends
+    // by itself while a sweep is running, so one exiting between a scan's
+    // read and the signal's re-read is common.
+    if let Some(ms) = std::env::var_os("AUTOBAHN_TEST_EXIT_AFTER_MS") {
+        let ms = ms.to_string_lossy().parse::<u64>().unwrap_or(0);
+        std::thread::sleep(Duration::from_millis(ms));
+        std::process::exit(0);
+    }
     if std::env::var_os("AUTOBAHN_TEST_SLEEP").is_some() {
         // Longer than any test waits, for a helper a test expects something
         // else to end.
@@ -2765,6 +2777,117 @@ fn the_job_end_sweep_takes_only_the_jobs_processes() {
     );
 }
 
+/// AB-195: a process that exits between a scan's read and the signal's
+/// re-read is not signalled, so the loop can end with it in the last scan.
+/// The sweep must not report it as left running. Each round spawns 24
+/// sleepers that end by themselves after a staggered delay of 0 to 375 ms,
+/// while the sweep runs; `left` must be empty every round. The race is
+/// timing: the old code failed this in some runs under
+/// `taskpolicy -c background`, not in every run.
+#[test]
+fn a_process_that_exits_after_the_last_scan_is_not_reported_left_running() {
+    use autobahn_client::procs::sweep_job_processes;
+    let id = "6b0dd479-195-0-0badcafe";
+    let tmp = tempfile::tempdir().unwrap();
+    let mine = tmp.path().join("worktree");
+    std::fs::create_dir_all(&mine).unwrap();
+    let argv = sleeper_argv();
+    for round in 0..25 {
+        let mut children = Vec::new();
+        for i in 0..24 {
+            let mut c = Command::new(&argv[0]);
+            c.args(&argv[1..])
+                .current_dir(&mine)
+                .env("AUTOBAHN_WORKER", id)
+                .env(
+                    "AUTOBAHN_TEST_EXIT_AFTER_MS",
+                    ((round * 24 + i) % 16 * 25).to_string(),
+                )
+                .env("HYGIENE_SKIP", "1");
+            children.push(c.spawn().unwrap());
+        }
+        // No worker start time: every sleeper's environment is readable, so
+        // rule 1 alone takes each of them.
+        let r = sweep_job_processes(id, &mine, None, &[], Some(&mine)).unwrap();
+        assert!(
+            r.left.is_empty(),
+            "round {round}: left reported {:?}",
+            r.left.iter().map(|l| l.pid).collect::<Vec<_>>()
+        );
+        let spawned: Vec<i32> = children.iter().map(|c| c.id() as i32).collect();
+        for l in &r.killed {
+            assert!(spawned.contains(&l.pid), "round {round}: killed {l}");
+        }
+        for mut c in children {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// AB-195, the other half: a process that survives is still reported as left
+/// running. One sleeper is signalled but the signal is not sent
+/// (`skip_kill_for_test`), so it is in both `killed` and `left`; one is
+/// outside the scope, so it is only in `left`; one is killed and only in
+/// `killed`.
+#[cfg(debug_assertions)]
+#[test]
+fn a_process_that_survives_the_kill_is_reported_left_running() {
+    use autobahn_client::procs::{skip_kill_for_test, sweep_job_processes};
+    let id = "6b0dd479-195-1-0badcafe";
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path();
+    let mine = t.join("worktree");
+    std::fs::create_dir_all(&mine).unwrap();
+    let argv = sleeper_argv();
+    let spawn = |cwd: &Path| {
+        let mut c = Command::new(&argv[0]);
+        c.args(&argv[1..])
+            .current_dir(cwd)
+            .env("AUTOBAHN_WORKER", id)
+            .env("AUTOBAHN_TEST_SLEEP", "1")
+            .env("HYGIENE_SKIP", "1");
+        c.spawn().unwrap()
+    };
+    let mut dies = spawn(&mine);
+    let mut survives = spawn(&mine);
+    let mut outside = spawn(t);
+    let pid = |c: &std::process::Child| c.id() as i32;
+    skip_kill_for_test(pid(&survives));
+    let r = sweep_job_processes(id, &mine, None, &[], Some(&mine)).unwrap();
+    let sorted = |mut v: Vec<i32>| {
+        v.sort_unstable();
+        v
+    };
+    let killed = sorted(r.killed.iter().map(|l| l.pid).collect());
+    let left = sorted(r.left.iter().map(|l| l.pid).collect());
+    assert_eq!(killed, sorted(vec![pid(&dies), pid(&survives)]), "{r:?}");
+    assert_eq!(left, sorted(vec![pid(&survives), pid(&outside)]), "{r:?}");
+    // The ones left running really are.
+    for c in [&survives, &outside] {
+        assert!(alive(pid(c)), "pid {} is not running", c.id());
+    }
+    // End them all, and reap them, so the test leaves nothing behind.
+    for c in [&mut dies, &mut survives, &mut outside] {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+/// `signal_process` returns false when `kill` fails. An invalid signal
+/// number makes it fail with EINVAL and sends nothing.
+#[test]
+fn signal_process_reports_a_failed_kill() {
+    use autobahn_client::procs::{ProcRead, Scope, signal_process, start_time};
+    let me = std::process::id() as i32;
+    let ProcRead::Found(start) = start_time(me) else {
+        panic!("no start time for this process");
+    };
+    let scope = Scope::new(None).unwrap();
+    assert!(signal_process(me, &start, 0, &scope));
+    assert!(!signal_process(me, &start, 10_000, &scope));
+}
+
 /// AB-186: an unmarked `/bin/bash` in the job's worktree, with a
 /// `/bin/sleep` child, whose nearest ancestor with a readable environment
 /// has no `AUTOBAHN_WORKER` entry, is not the job's. That is a shell the
@@ -3355,6 +3478,56 @@ async fn a_job_under_a_former_key_is_found_by_the_task_scan() {
         .unwrap_err();
     assert!(
         format!("{err:#}").contains(&format!("job {} on SITE-1 is being recovered", job.id)),
+        "{err:#}"
+    );
+    let j = wait_done(&d2, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{j:?}");
+}
+
+/// The same after WEB is merged into another project, where the task's
+/// number changes with its key.
+#[tokio::test]
+async fn a_job_under_a_merged_key_is_found_by_the_task_scan() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    kill_supervisor_and_finish(&s, &job.id).await;
+    expire_leases(&s).await;
+    s.svc.sweep_expired_leases().await.unwrap();
+    let web = s.svc.get_project(&s.admin, "WEB").await.unwrap();
+    s.svc
+        .create_project(
+            &s.admin,
+            &web.customer,
+            "SITE",
+            "Site",
+            "",
+            web.repo.as_deref(),
+        )
+        .await
+        .unwrap();
+    s.svc
+        .create_task(
+            &s.admin,
+            autobahn_server::service::NewTask {
+                project: "SITE".into(),
+                title: "first".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    s.svc
+        .merge_project("WEB", "SITE", &Default::default())
+        .await
+        .unwrap();
+    let d2 = D::new(gated(&s)).build(&s);
+    let err = d2
+        .dispatch("SITE-2", "pi-local", &s.repo)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains(&format!("job {} on SITE-2 is being recovered", job.id)),
         "{err:#}"
     );
     let j = wait_done(&d2, &job.id, 60).await;
@@ -5387,6 +5560,120 @@ async fn gc_removes_a_kept_worktree_after_its_retention() {
     let r = sweep(&s, &gc_options(ended + 15 * DAY_MS)).await;
     assert_eq!(removed_paths(&r), vec![jd.clone()], "{}", r.render());
     assert!(!jd.exists());
+}
+
+/// A worker deletes another job's kept branch by hand, and the real `gc::sweep`
+/// cleans up that kept job's worktree and record before the worker's job ends.
+/// Because the branch was already gone, the sweep runs no `branch -D` and
+/// writes no removal marker, so the running job still reports the worker's
+/// deletion on its informational line (AB-560).
+#[tokio::test]
+async fn a_gc_sweep_after_a_worker_deletes_a_kept_branch_still_reports_it() {
+    let s = setup().await;
+    let deleted = s.tmp.path().join("deleted");
+    let swept = s.tmp.path().join("swept");
+    // Job 1 detaches its worktree so another worker can delete its local
+    // branch, then fails so its worktree, branch, config and record are kept.
+    let keep_script = script(
+        &s,
+        "keep.sh",
+        "git checkout --quiet --detach HEAD\nexit 3\n",
+    );
+    let delete_script = script(
+        &s,
+        "delete-and-wait.sh",
+        &format!(
+            "git branch --quiet -D task/web-1\n\
+             touch '{deleted}'\n\
+             i=0\n\
+             while [ ! -e '{swept}' ] && [ \"$i\" -lt 300 ]; do\n\
+               sleep 0.1\n\
+               i=$((i + 1))\n\
+             done\n\
+             if [ ! -e '{swept}' ]; then\n\
+               echo 'sweep did not finish' >&2\n\
+               exit 1\n\
+             fi\n\
+             printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\n",
+            deleted = deleted.display(),
+            swept = swept.display(),
+        ),
+    );
+    let mut builder = D::new(worker(&keep_script));
+    builder
+        .workers
+        .push(("deleter".into(), worker(&delete_script)));
+    let d = builder.build(&s);
+
+    let j1 = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let j1 = wait_done(&d, &j1.id, 60).await;
+    assert_eq!(j1.state, JobState::Failed, "{j1:?}");
+    assert_eq!(j1.branch, "task/web-1");
+    let wt1 = job_dir(&s, &j1.id).join("worktree");
+    assert!(wt1.exists(), "failed job's worktree must be kept");
+    assert!(branch_exists(&s, "task/web-1"));
+    let repo = autobahn_client::git::Repo::open(&s.repo).await.unwrap();
+    assert!(autobahn_client::shared_state::has_job_branch_record(&repo, "task/web-1").await);
+    wait_jobs_unused(&s).await;
+    let ended = ended_ms(&s, &j1.id);
+
+    // Start job 2, wait until its worker has deleted task/web-1, then run the
+    // real gc::sweep over job 1's kept worktree while job 2 is still running.
+    let j2 = d.dispatch("WEB-2", "deleter", &s.repo).await.unwrap();
+    let t0 = std::time::Instant::now();
+    while !deleted.exists() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(30),
+            "job 2 never deleted task/web-1"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!branch_exists(&s, "task/web-1"));
+
+    // Retry briefly if job 1's supervisor has not yet dropped its lock.
+    let opts = gc_options(ended + 4 * DAY_MS);
+    let t0 = std::time::Instant::now();
+    let report = loop {
+        let r = sweep_now(&s, &opts).await;
+        if !wt1.exists() || t0.elapsed() >= Duration::from_secs(10) {
+            break r;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    // Unblock job 2 before asserting so a failing assertion never leaves the
+    // worker polling for `swept`.
+    std::fs::write(&swept, "").unwrap();
+    let j2 = wait_done(&d, &j2.id, 60).await;
+    assert!(
+        removed_paths(&report).contains(&wt1),
+        "sweep did not remove job 1's kept worktree: {}",
+        report.render()
+    );
+    assert!(!wt1.exists());
+    assert!(
+        !autobahn_client::shared_state::has_job_branch_record(&repo, "task/web-1").await,
+        "sweep did not remove job 1's branch record"
+    );
+    assert_eq!(j2.state, JobState::Succeeded, "{j2:?}");
+    assert!(
+        j2.warnings.iter().any(|w| {
+            w.contains(
+                "Job-branch upstreams removed during the job that matched another autobahn \
+                 job's record and that no job's cleanup removed:",
+            ) && w.contains("task/web-1")
+        }),
+        "expected informational line naming task/web-1, got: {:?}",
+        j2.warnings
+    );
+    let hex: String = "task/web-1".bytes().map(|b| format!("{b:02x}")).collect();
+    let marker = s
+        .repo
+        .join(".git/autobahn-job-branches")
+        .join(format!("{hex}.removed"));
+    assert!(
+        !marker.exists(),
+        "sweep wrote a removal marker even though task/web-1 was already gone"
+    );
 }
 
 fn mkfifo_at(path: &Path) {
@@ -7574,8 +7861,12 @@ async fn recovery_stops_an_idle_worker() {
     let d2 = b2.build(&s);
     let t = std::time::Instant::now();
     d2.job(&job.id).await.unwrap();
-    let j = wait_done(&d2, &job.id, 10).await;
-    assert!(t.elapsed() < Duration::from_secs(10));
+    // 60 s, as most recovery tests wait. The finish runs about 40 short git
+    // processes, which took about 1 s on an idle machine and 7.5 to 9.8 s
+    // under load (AB-562). The limit still tests the idle deadline: without
+    // it the job would run to its 5 minute cap.
+    let j = wait_done(&d2, &job.id, 60).await;
+    assert!(t.elapsed() < Duration::from_secs(60));
     assert_eq!(j.end.as_deref(), Some("timed_out"), "{j:?}");
     assert!(wait_gone(wp, 2).await);
 }

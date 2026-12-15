@@ -20,6 +20,11 @@ pub const CLAUDE_STREAM: &str = "claude-stream-json";
 /// writes under its `projects/<cwd>/` directory. Read by autobahn-client for
 /// review usage; never uploaded as a trajectory.
 pub const CLAUDE_TRANSCRIPT: &str = "claude-transcript-jsonl";
+/// The trajectory format autobahn-client records for Antigravity (`agy`)
+/// run with `--output-format stream-json`. Usage-only: autobahn-client
+/// extracts token and turn counts from the stream and does not upload the
+/// transcript content.
+pub const ANTIGRAVITY_STREAM: &str = "antigravity-stream-json";
 
 /// Starts the text of a tool error the server returns when a statement
 /// failed with SQLITE_BUSY or SQLITE_LOCKED. The statement did not write and
@@ -303,11 +308,35 @@ pub struct NewAttempt {
     /// model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_models: Option<Vec<String>>,
+    /// For an attempt of a group's job: the other jobs of its group whose ids
+    /// its trajectory holds, and where (docs/design.md, "Attempts are not
+    /// independent"). An empty list means the search ran and found none; None
+    /// means it did not run. The server keeps it only for an attempt in a
+    /// group, whether or not the project is opted in to training.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sibling_refs: Option<Vec<SiblingRef>>,
+    /// For an attempt of a group's job: the commit at the head of the
+    /// remote's default branch when the job started. It differs from
+    /// `base_commit` when the branch moved after the group was made, which
+    /// can put an earlier slot's merged work in a later slot's reach.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch_commit: Option<String>,
     /// Chosen by the client once per attempt and sent unchanged on every
     /// retry. A second request from the same actor with the same key returns
     /// the attempt already stored instead of recording another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+}
+
+/// A sibling job's id found in a group attempt's trajectory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SiblingRef {
+    pub job: String,
+    /// Where it appeared: `input` (the input of a tool call that is not to an
+    /// autobahn MCP server), `server` (the result of a call to one), `other`
+    /// (any other tool result) or `unclassified` (the model's own text with
+    /// no earlier tool result holding it, or a format with no parser).
+    pub sources: Vec<String>,
 }
 
 /// The author of a piece of text: an actor's display name ("alice" for a

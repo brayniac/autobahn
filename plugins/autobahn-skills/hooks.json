@@ -1,0 +1,25 @@
+{
+  "autobahn-notices": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "out=$(command -v autobahn-client >/dev/null 2>&1 && autobahn-client notices --hook antigravity 2>/dev/null); if [ -n \"$out\" ]; then printf '%s\\n' \"$out\"; else printf '{}\\n'; fi",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "out=$(command -v autobahn-client >/dev/null 2>&1 && autobahn-client notices --hook antigravity 2>/dev/null); if [ -n \"$out\" ]; then printf '%s\\n' \"$out\"; else printf '{}\\n'; fi",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "out=$(command -v autobahn-client >/dev/null 2>&1 && autobahn-client notices --hook antigravity 2>/dev/null); if [ -n \"$out\" ]; then printf '%s\\n' \"$out\"; else printf '{}\\n'; fi",
+        "timeout": 10
+      }
+    ]
+  }
+}

@@ -124,6 +124,49 @@ async fn project_rename_through_the_binary() {
 }
 
 #[tokio::test]
+async fn project_merge_through_the_binary() {
+    use autobahn_server::service::{NewTask, Service};
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("autobahn.db");
+    let url = format!("sqlite://{}", db.display());
+    {
+        let svc = Service::open(&url).await.unwrap();
+        let admin = svc.create_user("root", "Root", true).await.unwrap();
+        svc.create_customer(None, "acme", "Acme").await.unwrap();
+        for (key, repo) in [("OLD", Some("https://example.com/old.git")), ("AB", None)] {
+            svc.create_project(&admin, "acme", key, key, "", repo)
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                let new = NewTask {
+                    project: key.into(),
+                    title: "t".into(),
+                    ..Default::default()
+                };
+                svc.create_task(&admin, new).await.unwrap();
+            }
+        }
+        svc.pool().close().await;
+    }
+    let dry = stdout(&run(&db, &["project-merge", "old", "ab", "--dry-run"]));
+    assert!(dry.starts_with("dry run, nothing written"), "{dry}");
+    for line in [
+        "refs: OLD-1..OLD-2 are AB-3..AB-4",
+        "  tasks: 2",
+        "  task_ref_aliases: 2",
+        "note: OLD's repository is https://example.com/old.git and AB's is not set",
+    ] {
+        assert!(dry.contains(line), "{line}: {dry}");
+    }
+    let out = stdout(&run(&db, &["project-merge", "old", "ab"]));
+    assert!(out.starts_with("merged project OLD into AB"), "{out}");
+    let again = run(&db, &["project-merge", "old", "ab"]);
+    assert!(!again.status.success());
+    let err = String::from_utf8_lossy(&again.stderr);
+    assert!(err.contains("already merged into AB"), "{err}");
+}
+
+#[tokio::test]
 async fn token_create_held_and_actor_intake_through_the_binary() {
     use autobahn_server::service::Service;
     let dir = tempfile::tempdir().unwrap();
@@ -359,4 +402,251 @@ fn actor_flags_through_the_binary() {
             .status
             .success()
     );
+}
+
+#[tokio::test]
+async fn attempt_backfill_usage_through_the_binary() {
+    use autobahn_server::model::{AgentInfo, AttemptOutcome, NewAttempt, TaskState};
+    use autobahn_server::service::{NewTask, Service};
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("autobahn.db");
+    let url = format!("sqlite://{}", db.display());
+    let job_empty = "6b0dd479-1-0-aaaaaaaa";
+    let job_existing = "6b0dd479-1-0-bbbbbbbb";
+    let job_missing = "6b0dd479-1-0-cccccccc";
+    let (a_empty, a_existing) = {
+        let svc = Service::open(&url).await.unwrap();
+        let admin = svc.create_user("root", "Root", true).await.unwrap();
+        let (worker, _) = svc
+            .create_token("root", Some("antigravity"), "")
+            .await
+            .unwrap();
+        svc.create_customer(None, "acme", "Acme").await.unwrap();
+        svc.create_project(&admin, "acme", "WEB", "Web", "", None)
+            .await
+            .unwrap();
+        let t = svc
+            .create_task(
+                &admin,
+                NewTask {
+                    project: "WEB".into(),
+                    title: "t".into(),
+                    state: Some(TaskState::Ready),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        svc.claim_task(&worker, &t.reference, None, None)
+            .await
+            .unwrap();
+        let mk = |job_id: &str, usage: Option<autobahn_types::usage::Usage>| NewAttempt {
+            task: t.reference.clone(),
+            agent: AgentInfo {
+                agent: "antigravity".into(),
+                model: Some("gemini-synth".into()),
+                ..Default::default()
+            },
+            worker: Some("agy".into()),
+            outcome: AttemptOutcome::Succeeded,
+            error: None,
+            base_commit: "93d4dfc".into(),
+            code: None,
+            handoff_id: None,
+            duration_ms: Some(1000),
+            prompt: "p".into(),
+            prompt_sources: vec![],
+            prompt_template: None,
+            prompt_template_version: None,
+            trajectory: None,
+            trajectory_format: None,
+            diff: None,
+            usage,
+            job_id: Some(job_id.into()),
+            served_models: None,
+            sibling_refs: None,
+            default_branch_commit: None,
+            idempotency_key: None,
+        };
+        let a1 = svc
+            .record_attempt(&worker, &mk(job_empty, None))
+            .await
+            .unwrap()
+            .id;
+        let a2 = svc
+            .record_attempt(
+                &worker,
+                &mk(
+                    job_existing,
+                    Some(autobahn_types::usage::Usage {
+                        input_tokens: Some(7),
+                        ..Default::default()
+                    }),
+                ),
+            )
+            .await
+            .unwrap()
+            .id;
+        svc.pool().close().await;
+        (a1, a2)
+    };
+
+    let jsonl_path = dir.path().join("usage.jsonl");
+    let jsonl = format!(
+        "{{\"job\":\"{job_empty}\",\"model\":\"gemini-synth\",\"conversation_id\":\"c1\",\"duration_seconds\":5.0,\"usage\":{{\"input_tokens\":400,\"output_tokens\":100,\"cache_read_tokens\":800,\"total_tokens\":500}}}}\n\
+         {{\"job\":\"{job_existing}\",\"usage\":{{\"input_tokens\":999}}}}\n\
+         {{\"job\":\"{job_missing}\",\"usage\":{{\"input_tokens\":12}}}}\n"
+    );
+    std::fs::write(&jsonl_path, &jsonl).unwrap();
+
+    // Dry run via --jsonl FILE.
+    let dry = stdout(&run(
+        &db,
+        &[
+            "attempt-backfill-usage",
+            "--jsonl",
+            jsonl_path.to_str().unwrap(),
+            "--dry-run",
+        ],
+    ));
+    assert!(dry.contains("dry run, nothing written"), "{dry}");
+    assert!(
+        dry.contains(&format!("would fill {job_empty} (attempt {a_empty})")),
+        "{dry}"
+    );
+    assert!(
+        dry.contains(&format!(
+            "skip {job_existing} (attempt {a_existing}): already has usage"
+        )),
+        "{dry}"
+    );
+    assert!(
+        dry.contains(&format!("skip {job_missing}: no attempt found")),
+        "{dry}"
+    );
+    // Record without `turns` prints a warning so the operator knows before writing.
+    assert!(dry.contains("warning") && dry.contains("no turns"), "{dry}");
+
+    // Real run via `--jsonl -` (stdin).
+    let mut child = Command::new(env!("CARGO_BIN_EXE_autobahn-server"))
+        .arg("--db")
+        .arg(&db)
+        .args(["attempt-backfill-usage", "--jsonl", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(jsonl.as_bytes())
+        .unwrap();
+    let out = stdout(&child.wait_with_output().unwrap());
+    assert!(
+        out.contains(&format!("filled {job_empty} (attempt {a_empty})")),
+        "{out}"
+    );
+    assert!(
+        out.contains("summary: 1 filled, 1 already had usage, 1 had no attempt"),
+        "{out}"
+    );
+
+    // Repeated run fills nothing.
+    let rep = stdout(&run(
+        &db,
+        &[
+            "attempt-backfill-usage",
+            "--jsonl",
+            jsonl_path.to_str().unwrap(),
+        ],
+    ));
+    assert!(
+        rep.contains("summary: 0 filled, 2 already had usage, 1 had no attempt"),
+        "{rep}"
+    );
+
+    // `--jobs-dir DIR --print-jsonl` opens NO database (works even when --db
+    // points to a path inside a nonexistent directory), emits only job, model,
+    // conversation_id, duration_seconds, turns and usage (zero transcript text),
+    // and its output round-trips into `--jsonl -`.
+    let jobs_dir = dir.path().join("jobs");
+    let job_print = "6b0dd479-2-0-00000004";
+    let agy_dir = jobs_dir.join(job_print);
+    std::fs::create_dir_all(&agy_dir).unwrap();
+    std::fs::write(
+        agy_dir.join("worker.log"),
+        concat!(
+            r#"{"event":"init","conversation_id":"conv-print-1","init":{"model":"gemini-synth"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"tool_info":{"output":"SECRET_PRINT_MARKER"},"usage":{"input_tokens":120,"output_tokens":30,"cache_read_tokens":500,"total_tokens":150}}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"usage":{"input_tokens":80,"output_tokens":20,"cache_read_tokens":400,"total_tokens":100}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"completed","response":"SECRET_PRINT_RESP","duration_seconds":14.5,"num_turns":1,"usage":{"input_tokens":200,"output_tokens":50,"cache_read_tokens":900,"total_tokens":250}}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let non_agy_dir = jobs_dir.join("6b0dd479-2-0-nonagy00");
+    std::fs::create_dir_all(&non_agy_dir).unwrap();
+    std::fs::write(non_agy_dir.join("worker.log"), "plain stderr log\n").unwrap();
+
+    let missing_db = dir.path().join("no-such-dir").join("never-opened.db");
+    let printed = stdout(&run(
+        &missing_db,
+        &[
+            "attempt-backfill-usage",
+            "--jobs-dir",
+            jobs_dir.to_str().unwrap(),
+            "--print-jsonl",
+        ],
+    ));
+    assert!(
+        !missing_db.exists(),
+        "--print-jsonl must not open or create a database"
+    );
+    assert!(!printed.contains("SECRET_PRINT_MARKER"), "{printed}");
+    assert!(!printed.contains("SECRET_PRINT_RESP"), "{printed}");
+    assert!(!printed.contains("nonagy00"), "{printed}");
+    let lines: Vec<&str> = printed.lines().collect();
+    assert_eq!(lines.len(), 1, "{printed}");
+    let parsed: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(parsed["job"], job_print);
+    assert_eq!(parsed["model"], "gemini-synth");
+    assert_eq!(parsed["conversation_id"], "conv-print-1");
+    assert_eq!(parsed["duration_seconds"], 14.5);
+    assert_eq!(parsed["turns"], 2);
+    assert_eq!(parsed["usage"]["input_tokens"], 200);
+    assert_eq!(parsed["usage"]["output_tokens"], 50);
+    assert_eq!(parsed["usage"]["cache_read_tokens"], 900);
+
+    // Pipe the printed JSONL into `--jsonl - --dry-run` (verifies round-trip).
+    let mut pipe = Command::new(env!("CARGO_BIN_EXE_autobahn-server"))
+        .arg("--db")
+        .arg(&db)
+        .args(["attempt-backfill-usage", "--jsonl", "-", "--dry-run"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pipe.stdin
+        .take()
+        .unwrap()
+        .write_all(printed.as_bytes())
+        .unwrap();
+    let pipe_out = stdout(&pipe.wait_with_output().unwrap());
+    assert!(
+        pipe_out.contains(&format!("skip {job_print}: no attempt found")),
+        "{pipe_out}"
+    );
+    assert!(!pipe_out.contains("no turns"), "{pipe_out}");
+
+    // Requires one of --jobs-dir or --jsonl.
+    assert!(!run(&db, &["attempt-backfill-usage"]).status.success());
 }

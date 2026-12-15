@@ -66,18 +66,33 @@ pub struct AttemptUsage {
 }
 
 /// Sums over a set of usage records. A record without usage adds to
-/// `records` only.
+/// `records` only. `cost_usd` is `None` when no record in the group has a
+/// recorded cost (`with_cost == 0`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, JsonSchema)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct UsageTotals {
     pub records: usize,
     pub with_usage: usize,
+    /// Records in the group with a recorded `cost_usd`. When less than
+    /// `records`, `cost_usd` omits the uncosted records.
+    pub with_cost: usize,
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
     pub cache_write_tokens: i64,
     pub turns: i64,
-    pub cost_usd: f64,
+    pub cost_usd: Option<f64>,
+}
+
+/// Descending order for optional costs: known costs largest first, then
+/// unknown (`None`).
+pub(crate) fn cmp_cost_desc(a: Option<f64>, b: Option<f64>) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => y.total_cmp(&x),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
 }
 
 impl UsageTotals {
@@ -93,7 +108,10 @@ impl UsageTotals {
         s(&mut self.cache_read_tokens, u.cache_read_tokens);
         s(&mut self.cache_write_tokens, u.cache_write_tokens);
         s(&mut self.turns, u.turns);
-        self.cost_usd += u.cost_usd.unwrap_or(0.0);
+        if let Some(c) = u.cost_usd {
+            self.with_cost += 1;
+            self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + c);
+        }
     }
 
     /// Every token the totals count: input, output, cache read and cache
@@ -108,12 +126,15 @@ impl UsageTotals {
     pub fn merge(&mut self, o: &UsageTotals) {
         self.records += o.records;
         self.with_usage += o.with_usage;
+        self.with_cost += o.with_cost;
         self.input_tokens = self.input_tokens.saturating_add(o.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(o.output_tokens);
         self.cache_read_tokens = self.cache_read_tokens.saturating_add(o.cache_read_tokens);
         self.cache_write_tokens = self.cache_write_tokens.saturating_add(o.cache_write_tokens);
         self.turns = self.turns.saturating_add(o.turns);
-        self.cost_usd += o.cost_usd;
+        if let Some(c) = o.cost_usd {
+            self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + c);
+        }
     }
 }
 
@@ -201,8 +222,12 @@ pub struct WorkerUsage {
     pub attempt_totals: UsageTotals,
     /// Reviews of this worker's attempts.
     pub review_totals: UsageTotals,
+    /// Of `attempts`, those with a recorded cost. With fewer than `attempts`,
+    /// `cost_per_accepted_task_usd` omits the uncosted attempts.
+    pub attempts_with_cost: usize,
     /// (attempt cost + review cost) / `tasks_accepted`, over every attempt by
-    /// this worker and model, accepted or not. Absent with no accepted task.
+    /// this worker and model, accepted or not. Absent with no accepted task or
+    /// when no attempt in the group has a recorded cost.
     pub cost_per_accepted_task_usd: Option<f64>,
 }
 
@@ -675,6 +700,7 @@ impl Service {
                         tasks_accepted: 0,
                         attempt_totals: UsageTotals::default(),
                         review_totals: UsageTotals::default(),
+                        attempts_with_cost: 0,
                         cost_per_accepted_task_usd: None,
                     },
                     Default::default(),
@@ -699,9 +725,13 @@ impl Service {
             .map(|(mut w, tasks)| {
                 w.tasks_accepted = tasks.len();
                 w.acceptance_rate = (w.reviewed > 0).then(|| w.accepted as f64 / w.reviewed as f64);
-                w.cost_per_accepted_task_usd = (w.tasks_accepted > 0).then(|| {
-                    (w.attempt_totals.cost_usd + w.review_totals.cost_usd) / w.tasks_accepted as f64
-                });
+                w.attempts_with_cost = w.attempt_totals.with_cost;
+                w.cost_per_accepted_task_usd = (w.tasks_accepted > 0 && w.attempts_with_cost > 0)
+                    .then(|| {
+                        (w.attempt_totals.cost_usd.unwrap_or(0.0)
+                            + w.review_totals.cost_usd.unwrap_or(0.0))
+                            / w.tasks_accepted as f64
+                    });
                 w
             })
             .collect();
@@ -961,9 +991,7 @@ impl Service {
             })
             .collect();
         out.tasks.sort_by(|a, b| {
-            b.total
-                .cost_usd
-                .total_cmp(&a.total.cost_usd)
+            cmp_cost_desc(a.total.cost_usd, b.total.cost_usd)
                 .then(b.total.tokens().cmp(&a.total.tokens()))
                 .then_with(|| a.task.cmp(&b.task))
         });
@@ -1034,6 +1062,7 @@ impl Service {
             }
         }
         let mut tx = self.write_tx().await?;
+        super::projects::refuse_merged(&mut tx, &p.id).await?;
         let (mark, _) = stream_mark(&mut tx, actor, session, agent).await?;
         let mut recorded = 0;
         let mut skipped = 0;

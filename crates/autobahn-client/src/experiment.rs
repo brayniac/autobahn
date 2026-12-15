@@ -695,7 +695,8 @@ pub async fn resume_configured(
 /// interval_minutes` of the current client.toml (`every` overrides it, for
 /// tests). With the interval 0 no pass runs, and the config is read again
 /// after [`crate::config::DEFAULT_RESUME_INTERVAL_MINUTES`]. Each outcome
-/// is logged. Never returns; run it in a task of its own, never in a
+/// is logged. A pass also dispatches the next slot of each attempt group
+/// ([`crate::groups::resume_groups`]). Never returns; run it in a task of its own, never in a
 /// dispatched worker's client.
 pub async fn resume_configured_every(
     dispatcher: Arc<Dispatcher>,
@@ -728,6 +729,8 @@ pub async fn resume_configured_every(
                     Err(e) => tracing::warn!("resume {project}: {e:#}"),
                 }
             }
+            // The next slot of each attempt group, for every project.
+            crate::groups::resume_and_log(&dispatcher, &token).await;
         }
         tokio::time::sleep(interval.unwrap_or(off)).await;
     }

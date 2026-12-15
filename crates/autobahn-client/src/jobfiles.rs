@@ -23,13 +23,25 @@ use crate::procs::StartTime;
 /// Schema 2 (AB-52, docs/design.md "Stage 2", S11) adds the stage-2 fields
 /// below. A schema-1 client refuses to recover, cancel or sweep a schema-2
 /// job, so it cannot rewrite the file without them.
-pub const SCHEMA: u32 = 2;
+///
+/// Schema 3 (AB-537, docs/design.md "Attempt groups", section 1) adds
+/// `group` and `group_slot` and is written only for a job of an attempt
+/// group: an older client then ignores group jobs, while single jobs keep
+/// schema 2 ([`SINGLE_SCHEMA`]).
+pub const SCHEMA: u32 = 3;
+/// The schema of a job outside an attempt group.
+pub const SINGLE_SCHEMA: u32 = 2;
 /// The newest `spec.json` version this client reads and writes.
 pub const SPEC_VERSION: u32 = 1;
 
 pub const STATE_FILE: &str = "state.json";
 pub const SPEC_FILE: &str = "spec.json";
+/// Written by `cancel_job`: the job's release says `canceled`.
 pub const CANCEL_FILE: &str = "cancel";
+/// Written by `dispatch` when the supervisor did not report a start in
+/// time. The supervisor ends the job as for [`CANCEL_FILE`], but the
+/// release says `not_started`, so a group's slot returns to `planned`.
+pub const START_TIMEOUT_FILE: &str = "cancel.start-timeout";
 pub const LOCK_FILE: &str = "supervisor.lock";
 pub const SUPERVISOR_LOG: &str = "supervisor.log";
 /// The prefix of an `extend_job` request file in the control directory.
@@ -297,6 +309,18 @@ pub struct State {
     /// monotonic clock. A later recovery adds no idle period (S6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch_started_mono_ms: Option<u64>,
+    /// The attempt group the job belongs to, and the group slot it fills
+    /// (docs/design.md, "Attempt groups"). `slot` above is the job's
+    /// `max_jobs` slot. Both are written by `dispatch` before the claim and
+    /// never changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_slot: Option<i64>,
+    /// The head commit of the remote's default branch when a group job
+    /// started. Absent outside a group, and when the remote did not answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch_commit: Option<String>,
     pub job: Job,
 }
 
@@ -357,7 +381,7 @@ fn strip_trailing_separators(p: PathBuf) -> PathBuf {
 impl State {
     pub fn new(job: Job, prior_state: String, worker_actor: String) -> Self {
         Self {
-            schema: SCHEMA,
+            schema: SINGLE_SCHEMA,
             client_version: env!("CARGO_PKG_VERSION").to_string(),
             phase: Phase::Dispatching,
             end: None,
@@ -393,17 +417,33 @@ impl State {
             deadline_mono_ms: None,
             max_deadline_mono_ms: None,
             watch_started_mono_ms: None,
+            group: None,
+            group_slot: None,
+            default_branch_commit: None,
             job,
         }
     }
 
+    /// Mark the job as filling `slot` of `group`, which needs schema 3.
+    pub fn set_group(&mut self, group: &str, slot: i64) {
+        self.schema = SCHEMA;
+        self.group = Some(group.to_string());
+        self.group_slot = Some(slot);
+    }
+
+    /// The group and slot the job fills.
+    pub fn group_job(&self) -> Option<(String, i64)> {
+        Some((self.group.clone()?, self.group_slot?))
+    }
+
     /// Upgrade a schema-1 state to schema 2: a stage-1 owner had the job
-    /// (S11). Returns whether it changed anything; the caller writes it.
+    /// (S11). Schemas 2 and 3 are left alone. Returns whether it changed
+    /// anything; the caller writes it.
     pub fn upgrade_schema(&mut self) -> bool {
-        if self.schema >= SCHEMA {
+        if self.schema >= SINGLE_SCHEMA {
             return false;
         }
-        self.schema = SCHEMA;
+        self.schema = SINGLE_SCHEMA;
         self.stage1_owned = true;
         true
     }
@@ -420,6 +460,8 @@ impl State {
         }
         j.last_progress_ms = self.last_progress_ms;
         j.last_progress = self.last_progress.clone();
+        j.group = self.group.clone();
+        j.group_slot = self.group_slot;
         if self.schema > SCHEMA {
             j.warnings.push(format!(
                 "state.json has schema {}, newer than this client's {SCHEMA} (written by client \
@@ -500,6 +542,11 @@ pub struct Spec {
     /// from before AB-192) is not checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_url: Option<String>,
+    /// The MCP server names whose tool results the sibling search counts
+    /// as `server` (client.toml's `autobahn_mcp_servers`, the worker's
+    /// override first). A spec from before AB-537 gets the default.
+    #[serde(default = "crate::config::default_mcp_servers")]
+    pub autobahn_mcp_servers: Vec<String>,
 }
 
 fn is_default_push(p: &PushConfig) -> bool {
@@ -543,6 +590,7 @@ impl Spec {
                 trajectory_stdout: false,
                 attribution: None,
                 model_name: None,
+                autobahn_mcp_servers: None,
             },
             timeout_ms: 0,
             idle_timeout_ms: None,
@@ -573,6 +621,7 @@ impl Spec {
             push: PushConfig::default(),
             sweep: SweepConfig::default(),
             remote_url: None,
+            autobahn_mcp_servers: crate::config::default_mcp_servers(),
         }
     }
 
@@ -615,6 +664,21 @@ impl Layout {
 
     pub fn job_dir(&self, id: &str) -> PathBuf {
         self.state_dir.join("jobs").join(id)
+    }
+
+    pub fn groups(&self) -> PathBuf {
+        self.state_dir.join("groups")
+    }
+
+    /// The group file of an attempt group this state directory dispatches.
+    pub fn group_file(&self, group: &str) -> PathBuf {
+        self.groups().join(format!("{group}.json"))
+    }
+
+    /// Held for each update of the group file. Never held with the task
+    /// lock or during a server call.
+    pub fn group_lock(&self, group: &str) -> PathBuf {
+        self.groups().join(format!("{group}.lock"))
     }
 
     pub fn locks(&self) -> PathBuf {
@@ -874,7 +938,7 @@ mod tests {
     use super::*;
 
     const V1_EXTRA: &str = include_str!("../tests/fixtures/state-v1-extra.json");
-    const V3: &str = include_str!("../tests/fixtures/state-v3.json");
+    const V4: &str = include_str!("../tests/fixtures/state-v4.json");
 
     fn tmpdir() -> PathBuf {
         // A per-process counter makes the name unique among this process's
@@ -947,19 +1011,35 @@ mod tests {
     }
 
     /// Row 35: a schema-1 file with an extra field and an unknown phase
-    /// parses; a schema-3 file parses and is shown with a warning.
+    /// parses; a schema-4 file parses and is shown with a warning.
     #[test]
     fn state_files_from_other_versions_parse() {
         let s: State = serde_json::from_str(V1_EXTRA).unwrap();
         assert_eq!(s.phase, Phase::Unknown("hibernating".into()));
         assert_eq!(s.phase.as_str(), "hibernating");
-        let s: State = serde_json::from_str(V3).unwrap();
-        assert_eq!(s.schema, 3);
+        let s: State = serde_json::from_str(V4).unwrap();
+        assert_eq!(s.schema, 4);
         let j = s.job_view();
         assert!(
-            j.warnings.iter().any(|w| w.contains("schema 3")),
+            j.warnings.iter().any(|w| w.contains("schema 4")),
             "{:?}",
             j.warnings
         );
+    }
+
+    /// `upgrade_schema` marks only a schema-1 job as once owned by a
+    /// stage-1 supervisor, which changes how its lease is classified.
+    #[test]
+    fn upgrade_schema_changes_only_schema_1() {
+        let mut s: State = serde_json::from_str(V1_EXTRA).unwrap();
+        assert_eq!(s.schema, 1);
+        assert!(s.upgrade_schema());
+        assert_eq!((s.schema, s.stage1_owned), (2, true));
+        for schema in [2, 3] {
+            s.schema = schema;
+            s.stage1_owned = false;
+            assert!(!s.upgrade_schema());
+            assert_eq!((s.schema, s.stage1_owned), (schema, false));
+        }
     }
 }

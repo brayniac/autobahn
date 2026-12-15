@@ -1,0 +1,19 @@
+//! Harvest arXiv metadata over OAI-PMH into SQLite, and mirror the PDFs of
+//! chosen categories from arXiv's GCS bucket.
+
+pub mod autobahn;
+pub mod db;
+pub mod digest;
+pub mod extract;
+pub mod gcs;
+pub mod harvest;
+pub mod heatmap;
+pub mod instance;
+pub mod judge;
+pub mod mirror;
+pub mod oai;
+pub mod plan;
+pub mod portal;
+pub mod post;
+pub mod profile;
+pub mod stream;

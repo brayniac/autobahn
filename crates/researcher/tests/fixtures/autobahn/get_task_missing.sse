@@ -1,0 +1,7 @@
+data: 
+id: 0/5
+retry: 3000
+
+data: {"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"not found: task \"NET-99999\""}],"isError":true}}
+id: 1/5
+

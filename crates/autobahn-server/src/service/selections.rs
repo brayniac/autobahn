@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
-use super::groups::{GroupRow, fetch_group, group_row, live_group, visible_group};
+use super::groups::{GroupRow, fetch_group, group_row, live_group, newer_group, visible_group};
 use super::handoffs::{MAX_HANDOFF_BYTES, check_len, insert_handoff};
 use super::tasks::{fetch_task, scope};
 use super::{Service, new_id, push_visible};
@@ -58,6 +58,7 @@ struct AttemptRow {
     commit_sha: Option<String>,
     handoff_id: Option<String>,
     sibling_refs: Option<String>,
+    default_branch_commit: Option<String>,
     slot: Option<i64>,
     slot_state: Option<String>,
     claimed_at: Option<i64>,
@@ -96,7 +97,7 @@ impl AttemptRow {
 async fn group_attempts(conn: &mut SqliteConnection, group_id: &str) -> Result<Vec<AttemptRow>> {
     Ok(sqlx::query_as(
         "SELECT a.id, a.job_id, a.worker, a.outcome, a.repo, a.branch, a.commit_sha, \
-         a.handoff_id, a.sibling_refs, j.slot, j.state AS slot_state, j.claimed_at, \
+         a.handoff_id, a.sibling_refs, a.default_branch_commit, j.slot, j.state AS slot_state, j.claimed_at, \
          (SELECT r.verdict FROM reviews r WHERE r.attempt_id = a.id \
           ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1) AS verdict \
          FROM attempts a \
@@ -361,6 +362,27 @@ async fn check_selectable(
             task.lease_holder.as_deref().unwrap_or("?")
         )));
     }
+    // Its jobs' base predates the newer group, which may build on an earlier
+    // selection, so a selection here would not account for that work.
+    if let Some(newer) = newer_group(conn, &task.id, &g.id).await? {
+        let next = match newer.state {
+            GroupState::Finished => format!("select on {}", newer.id),
+            GroupState::Open | GroupState::Abandoning => {
+                format!("select on {} once it ends", newer.id)
+            }
+            GroupState::Abandoned if newer.has_attempt => format!("select on {}", newer.id),
+            GroupState::Abandoned => format!(
+                "select on {} once its attempt arrives, or start a new group",
+                newer.id
+            ),
+        };
+        return Err(Error::Conflict(format!(
+            "{} has a newer attempt group {} ({}); {next}",
+            task.reference,
+            newer.id,
+            newer.state.as_str()
+        )));
+    }
     match g.state() {
         GroupState::Finished => {}
         GroupState::Abandoned if !attempts.is_empty() => {}
@@ -534,6 +556,16 @@ impl Service {
         .bind(now)
         .execute(&mut *tx)
         .await?;
+        // If a review already corrected the handoff this one copies (the chosen
+        // attempt's, or the base handoff for a selection of none), index the
+        // corrected text instead of the copied body.
+        if let Some(hid) = handoff_id.as_deref()
+            && let Some(corrected) =
+                super::docs::latest_corrected_handoff(&mut tx, &task.id, hid, None, &actor.id)
+                    .await?
+        {
+            super::docs::replace_handoff_sections(&mut tx, &task.id, hid, &corrected, now).await?;
+        }
         self.record(
             &mut tx,
             Some(actor),
@@ -632,6 +664,7 @@ impl Service {
                     .sibling_refs
                     .as_deref()
                     .and_then(|s| serde_json::from_str::<Vec<SiblingRef>>(s).ok()),
+                default_branch_commit: a.default_branch_commit,
                 started_at: a.claimed_at.map(ts::fmt),
                 id: a.id,
                 job_id: a.job_id,

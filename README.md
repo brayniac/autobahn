@@ -14,11 +14,12 @@ handoffs and the MCP tool list.
 | `crates/autobahn-server` | Shared team server: MCP, JSON API, storage, lease sweeper. Binary `autobahn-server`. |
 | `crates/autobahn-client` | Local stdio MCP for one agent on one machine: git checkpoint and pickup coupled with the server, and dispatch of headless workers under a billing policy. Binary `autobahn-client`. |
 | `crates/autobahn-types` | Types both sides serialize. |
-| `plugins/autobahn-skills` | The `autobahn` and `delegate` agent skills, packaged for Claude Code, pi and Codex. |
+| `crates/researcher` | The research tool, a separate program that files arXiv papers as `research-flag` tasks. Binary `researcher`. See [Research tool](#research-tool). |
+| `plugins/autobahn-skills` | The `autobahn` and `delegate` agent skills, packaged for Claude Code, Antigravity, pi and Codex. |
 
 ## Quickstart
 
-To connect Claude Code, Codex or pi to a running server, see
+To connect Claude Code, Antigravity, Codex or pi to a running server, see
 [docs/agents.md](docs/agents.md).
 
 ```sh
@@ -82,7 +83,41 @@ command = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--mod
 trajectory_format = "claude-stream-json"   # the format the uploaded trajectory is labelled with
 trajectory_stdout = true                   # upload stdout as the trajectory; needs autobahn-client 0.1.2 or later
 token_env = "AUTOBAHN_TOKEN_CLAUDE_WORKER"
+
+[workers.agy]
+agent = "antigravity"
+model = "gemini-example"
+billing = "subscription"
+headless = true
+command = ["agy", "--output-format", "stream-json", "--model", "{model}", "{prompt}"]
+trajectory_format = "antigravity-stream-json"  # usage-only: extracts counts, never uploads transcript content
+trajectory_stdout = true                       # capture stdout into trajectory/stdout.jsonl (stderr stays in worker.log)
+token_env = "AUTOBAHN_TOKEN_AGY_WORKER"
 ```
+
+`trajectory_format` names the format of the worker's stream or session files
+(`pi-session-jsonl`, `claude-stream-json` or `antigravity-stream-json`).
+`trajectory_stdout = true` writes the worker's stdout to
+`trajectory/stdout.jsonl` (leaving stderr in `worker.log`) and requires
+`trajectory_format`; `antigravity-stream-json` requires
+`trajectory_stdout = true`. For `pi-session-jsonl` and `claude-stream-json`,
+the client uploads the trajectory with the attempt (kept by the server only
+for projects opted in to training). For Antigravity workers
+(`trajectory_format = "antigravity-stream-json"` or `agent = "antigravity"`),
+no transcript content is sent to the server: the client extracts only
+aggregate token and turn counts (`input_tokens`, `output_tokens`,
+`cache_read_tokens`, `turns`) from `stdout.jsonl` and leaves `trajectory`,
+`trajectory_format` and `cost_usd` unset on the attempt; if the worker writes
+no `.autobahn-handoff.md`, the fallback handoff includes only the last
+`result` event's `status` and `finished_reason` (never `response`, `error`,
+or any tail of `stdout.jsonl` or `worker.log`), the exit status and the local
+log path(s). `gc` keeps `trajectory/stdout.jsonl` for
+`job_dir_retention_days` rather than `uploaded_retention_days`. Counts are
+extracted only when `trajectory_format` is set. Without
+`trajectory_format = "antigravity-stream-json"`, `agent` must be `antigravity`
+(any case); another name is handled as a standard worker, and its log tail can
+reach the server. See "Antigravity headless" in `docs/agents.md` for running
+`agy` without a terminal.
 
 Without the `--no-*` flags, pi's system prompt lists the skills,
 extensions and prompt templates installed on the machine, with their
@@ -341,6 +376,9 @@ agent (paths are relative to a checkout of this repository):
 claude plugin marketplace add ./
 claude plugin install autobahn-skills@autobahn
 
+# Antigravity (or point ~/.gemini/config/plugins.json at ./plugins to load in place)
+agy plugin install ./plugins/autobahn-skills
+
 # pi (the root package.json points pi at the skills directory)
 pi install ./
 
@@ -537,6 +575,50 @@ Under launchd no extra setting is needed: launchd kills the finished
 job's process group, and the supervisor calls `setsid`, so it is in a
 group of its own.
 
+### Attempt groups
+
+An attempt group is several jobs of one task from one base commit with one
+prompt, run one after another, for comparing workers on the same problem
+(docs/design.md, "Attempt groups"). Call `dispatch` with `workers` in place
+of `worker`:
+
+```json
+{"task": "WEB-12", "workers": ["claude", "pi-local"]}
+```
+
+- `samples`: run each listed worker this many times. A single worker needs
+  2 or more. A group has at most 32 jobs.
+- `base`: the commit id to start from. The default is the latest handoff's
+  commit, else the tip of the remote's default branch.
+- `handoff`: `latest` (the default) puts the task's latest handoff in the
+  prompt; `none` leaves it out, and is required when `base` is not that
+  handoff's commit.
+- `repo_url`: the repository, when the task has no handoff and its project
+  records none.
+
+The call returns a group id (`g...`) once the first job has started (or is
+queued, when `max_jobs` is full). A
+running `autobahn-client` starts each later job when the one before it has
+ended, checking every `[resume] interval_minutes`. Each job pushes to a
+branch of its own, `task/<ref>-<group id>-<job id>`.
+
+`wait_job`, `job_status` and `cancel_job` take the group id. `cancel_job`
+ends the whole group; to end one job and go on with the next, pass that
+job's id. When a job cannot be started, the group's `needs_lead` says why;
+fix the cause, then call `dispatch` with the task and `group`. While a group
+is open, `pickup` and a single `dispatch` of its task are refused.
+
+Each attempt records the other jobs of the group whose ids its trajectory
+contains (`sibling_refs`, returned by `get_group`), which shows whether a
+worker could have read an earlier job's work. If your agent registers the
+autobahn MCP servers under other names than `autobahn` and
+`autobahn-client`, list them in client.toml, at the top level or for one
+worker:
+
+```toml
+autobahn_mcp_servers = ["work-tracker", "work-client"]
+```
+
 ### Experiment tasks
 
 A task labelled `experiment` is a question answered by SystemsLab runs
@@ -607,11 +689,13 @@ handoff with no park lines.
 | `actor-flags HANDLE [--agent NAME] on\|off` | Whether an actor files research flags (off for every actor). A proposed task created by an actor with it on that carries the label `research-flag`, and whose title, body, acceptance and labels no other actor has changed, is a flag: `attention` and the Inbox page's list leave it out, so it does not set "Needs you", and the brief's `inbox`, the overview's research flags column and the Inbox page's flags table count it. Turn it on for the research tool's actor, together with `actor-intake ... held`. Turning it off with flags open returns each one to `attention`. See "Research flags" in the design doc. |
 | `customer-add`, `member-add` | Customers and who can see them. Non-admin users see only customers they are members of. |
 | `project-rename OLD NEW [--force]` | Change a project's key, e.g. `AB` to `AUTOBAHN`. Task refs change with it (`AB-12` becomes `AUTOBAHN-12`). The old key stays an alias: `AB` and `AB-12` keep resolving everywhere, and responses use the new key. Refused if NEW is in use as a key or former key, or while a task in the project holds a live lease (the error names them) unless `--force`. Text mentioning old refs, git branches (work continues on the handoff's `task/ab-12`), client job records and external config are not rewritten. See "Renaming a project" in the design doc. |
+| `project-merge SOURCE DEST [--workstream SLUG] [--doc-prefix PREFIX] [--force-training] [--dry-run]` | Move SOURCE's tasks, docs, workstreams, events and usage into DEST, and leave SOURCE empty and `done` under the key `SOURCE_MERGED`. Moved tasks get new numbers; `SOURCE-N` keeps resolving everywhere, to the moved task, and `SOURCE` to DEST. Docs move under `--doc-prefix` (default: SOURCE in lower case). `--workstream` is for moved tasks that have none. Refused while a task in SOURCE holds a live lease or has an attempt group that can still run jobs, across customers, on a doc path that is taken, and when the effective training settings differ unless `--force-training`. There is no undo: upgrade the server, back up the database, and run it with `--dry-run` first, which prints the rows changed per table and the new refs, applies pending migrations, fills the doc search index if an upgrade left it empty, and changes nothing else. Before the merge, remove SOURCE from client.toml's `[resume.projects]` and from `maintain` timers. If SOURCE is in an exclusion list (`AUTOBAHN_METRICS_EXCLUDE_PROJECTS`, `AUTOBAHN_UI_EXCLUDE_PROJECTS`), the merge hides DEST too. See "Merging a project into another" in the design doc. |
 | `export DIR [--commit]` | Write every doc's current version to `DIR` as markdown and optionally commit it. |
 | `training-opt-in CUSTOMER [--off]` | Opt a customer in to (or out of) training, the default for its projects. Attempt prompts, trajectories and diffs are stored only for projects whose effective setting is in (see `project-training`). |
 | `project-training PROJECT in\|out\|inherit` | Set a project's training setting, overriding its customer's in either direction; `inherit` follows the customer. PROJECT may be a former key. Prints the effective value and where it comes from. `get_project` and `list_projects` show the same as `training` and `training_source`. |
 | `training-export DIR [--exclude-model GLOB]... [--label-map-file FILE] [--map-label OLD=NEW]...` | Write reviewed attempts from opted-in projects to `DIR` as JSONL for SFT and DPO. Flags records whose served model differs from the requested one, and renames model labels from `/etc/autobahn/label-map` or FILE. See the design doc. |
 | `training-backfill-usage` | Fill token, turn and timing columns of attempts that have a stored trajectory and no usage yet. `GET /metrics` (no token; see the design doc) serves them as Prometheus text. |
+| `attempt-backfill-usage --jobs-dir DIR \| --jsonl FILE [--dry-run] [--print-jsonl]` | Fill token and turn usage on attempts that currently have none, matching each job id to its attempt (`attempts.job_id`, falling back to `handoffs.session_id` when `job_id` is NULL). Reads either saved `<DIR>/<job-id>/worker.log` (or `trajectory/stdout.jsonl`) files as `antigravity-stream-json`, or a JSON-lines file (`-` for stdin, e.g. piped over SSH) of `{job, model, conversation_id, duration_seconds, turns, usage}` (`turns` may also be inside `usage`; records without `turns` print a warning because `turns` cannot be refilled later). With `--jobs-dir DIR --print-jsonl`, prints those JSON-lines records (counts and ids only, no transcript text) to stdout without opening the database, for piping to `--jsonl -` on the server. Refuses to overwrite attempts that already have usage recorded, skips any record with negative or over-limit counts (so it can be corrected and rerun), warns when the record's model differs from the attempt's, is safe to repeat, and records a `usage_backfilled` event per filled attempt. Run with `--dry-run` first. |
 
 ## Web UI
 
@@ -675,7 +759,7 @@ All routes need `Authorization: Bearer <token>`.
 | `GET /api/tasks/{KEY-N}/handoffs?limit=` | Handoffs, newest first |
 | `GET /api/docs?customer=&project=` | Doc index |
 | `GET /api/docs/read?project=&customer=&path=&version=` | One doc |
-| `GET /api/search?q=&customer=&project=` | Doc search hits |
+| `GET /api/search?q=&customer=&project=&sources=&limit=` | Knowledge search hits across docs, task handoffs and review findings (`sources` comma-separated `doc`, `handoff`, `review`; default all) |
 | `GET /api/activity?customer=&project=&limit=` | Events, newest first |
 | `GET /api/attention?project=` | What is waiting on a person, across visible projects |
 | `GET /api/catchup?since=&after_event=&projects=&limit=` | Events in a window (RFC 3339 `since`, an event id `after_event`, comma-separated project keys), oldest first, and current lease holders |
@@ -747,13 +831,44 @@ Remove them by hand to delete the data.
 Once rack-ci's configuration on delta lists `brayniac/autobahn` with
 `release = true`, a `v*` tag builds the package on rack-ci (`.rack-ci.toml`,
 `.rack-release.sh`) and publishes it to the rack's internal apt repository.
+The same tag builds and publishes the research tool's package when its
+version is not published yet.
+
+## Research tool
+
+`crates/researcher` harvests arXiv metadata into its own SQLite database,
+judges new papers against research profiles with a local model, and, when
+configured to, files each paper it flags as a `research-flag` task through
+this server's `/mcp` endpoint (`create_task`, `get_task`, `search_tasks`,
+`update_task`). Its [README](crates/researcher/README.md) covers running it,
+its configuration and its package. Real profiles are kept outside this
+repository; `crates/researcher/profiles/examples/` has made-up ones.
+
+It is released apart from the server:
+
+- It has its own version, in `crates/researcher/Cargo.toml`. A `v*` tag
+  builds `researcher_<version>-1_amd64.deb` only when the apt repository does
+  not have that version, so a change to the tool ships only if its pull
+  request raises the version.
+- Installing or upgrading `autobahn-server` enables and restarts its service.
+  The `researcher` package leaves its units disabled on install and does not
+  restart them on upgrade: a new version can migrate the tool's database, an
+  older binary cannot open it afterwards, and so the units must be stopped
+  and the database copied before the upgrade.
 
 ## Development
 
 ```sh
-cargo test
-cargo clippy --all-targets
+cargo test --workspace --exclude researcher
+cargo test -p researcher
+bash crates/researcher/tests/scripts.sh
+cargo clippy --workspace --all-targets
 ```
+
+rack-ci runs the research tool's tests in a check of their own
+(`.rack-ci.toml`, `[checks.researcher]`). `crates/researcher/tests/contract.rs`
+runs the tool against the server, so a change to the four tools it calls can
+fail there.
 
 These need no Node: the web UI's built files are committed in
 `crates/autobahn-server/web-dist/` and embedded by `build.rs`.

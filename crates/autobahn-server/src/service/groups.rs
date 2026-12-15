@@ -121,6 +121,45 @@ pub(crate) async fn live_group(
     .await?)
 }
 
+/// A newer group on the same task that keeps an older group from being
+/// selected or reopened.
+pub(crate) struct NewerGroup {
+    pub id: String,
+    pub state: GroupState,
+    pub has_attempt: bool,
+}
+
+/// The task's newest group created after `group_id` that counts against it,
+/// if any. A newer group that never ran (`abandoned`, with no attempt, and
+/// whose every remaining slot is `canceled`) is ignored. The row id orders
+/// them: group ids are the caller's, and the clock can step back.
+pub(crate) async fn newer_group(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    group_id: &str,
+) -> Result<Option<NewerGroup>> {
+    let row: Option<(String, String, bool)> = sqlx::query_as(
+        "SELECT g.id, g.state, \
+         EXISTS (SELECT 1 FROM attempts a WHERE a.group_id = g.id) \
+         FROM attempt_groups g \
+         WHERE g.task_id = ?1 \
+         AND g.rowid > (SELECT rowid FROM attempt_groups WHERE id = ?2) \
+         AND (g.state != 'abandoned' \
+              OR EXISTS (SELECT 1 FROM attempts a WHERE a.group_id = g.id) \
+              OR EXISTS (SELECT 1 FROM group_jobs j WHERE j.group_id = g.id AND j.state != 'canceled')) \
+         ORDER BY g.rowid DESC LIMIT 1",
+    )
+    .bind(task_id)
+    .bind(group_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.map(|(id, state, has_attempt)| NewerGroup {
+        id,
+        state: GroupState::parse(&state).unwrap_or(GroupState::Abandoned),
+        has_attempt,
+    }))
+}
+
 async fn has_selection(conn: &mut SqliteConnection, group_id: &str) -> Result<bool> {
     Ok(
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM group_selections WHERE group_id = ?)")
@@ -754,6 +793,15 @@ impl Service {
                         task.reference, other.id, other.state
                     )));
                 }
+                if let Some(newer) = newer_group(&mut tx, &task.id, &g.id).await? {
+                    return Err(Error::Conflict(format!(
+                        "{} has a newer attempt group {} ({}); group {group} cannot reopen \
+                         because its attempts could not be selected",
+                        task.reference,
+                        newer.id,
+                        newer.state.as_str()
+                    )));
+                }
             }
             GroupState::Open => {}
         }
@@ -935,12 +983,12 @@ impl Service {
     }
 
     /// The group `get_task` shows: the task's open or abandoning group,
-    /// else its newest.
+    /// else its newest (by insertion order, matching [`newer_group`]).
     pub(crate) async fn task_group(&self, task_id: &str) -> Result<Option<Group>> {
         let mut conn = self.pool.acquire().await?;
         let id: Option<String> = sqlx::query_scalar(
             "SELECT id FROM attempt_groups WHERE task_id = ? \
-             ORDER BY state IN ('open', 'abandoning') DESC, created_at DESC, id DESC LIMIT 1",
+             ORDER BY state IN ('open', 'abandoning') DESC, rowid DESC LIMIT 1",
         )
         .bind(task_id)
         .fetch_optional(&mut *conn)

@@ -1,0 +1,1205 @@
+# researcher
+
+Harvests arXiv paper metadata into SQLite and counts new submissions per day
+and category, mirrors the PDFs and text of chosen categories, validates
+research profiles of the projects papers are matched against, and judges
+papers against those profiles with a language model.
+
+## Run
+
+Run the commands in this file from `crates/researcher/`. cargo builds into
+`target/` at the root of the repository, two directories up.
+
+```sh
+cargo build --release -p researcher
+
+# Harvest the cs set for a date range (datestamp days, UTC).
+../../target/release/researcher --db data/researcher.db fetch \
+    --from 2026-11-01 --until 2026-12-07
+
+# New submissions per day by v1 date, for some categories. The default range
+# ends at the latest day with 4 harvested and refreshed datestamp days after it.
+../../target/release/researcher --db data/researcher.db stats \
+    --category cs.DC --category cs.OS --category cs.PF \
+    --category cs.DB --category cs.NI --daily
+```
+
+`--db` defaults to `researcher.db` in the current directory, or `$RESEARCHER_DB`,
+or the database of the instance given with `--instance` (see Instances).
+
+## How harvesting works
+
+`fetch` uses arXiv's OAI-PMH endpoint (`https://oaipmh.arxiv.org/oai`) in the
+`arXivRaw` format, one datestamp day per request series, following resumption
+tokens to the end of each day.
+
+A set with category sets under it is harvested as those category sets. arXiv
+lists them in its `ListSets` answer: for `cs` (the default `--set`) they are
+the 40 sets `cs:cs:AI` through `cs:cs:SY`. `fetch` requests each category's
+day separately and stores the records as they arrive. A paper listed in
+several categories arrives once per category, and the upsert by arXiv id
+keeps one row. A set with no sets under it (`cs:cs:PF`, `physics:gr-qc`) is
+harvested whole. For one day (2026-12-04) the 40 cs category sets together
+held exactly the 1,481 identifiers of `set=cs`, in 2,260 records.
+
+Cost: a cs day is about 40 requests, one per category, where requesting
+`set=cs` whole takes 2 or 3. Before the first category request of a day on
+which no category has records stored, `fetch` requests the first page of
+`set=cs` for that day. If that page has records, they are stored and the
+categories are requested as usual, so the day's first harvest takes 41
+requests. If it answers `noRecordsMatch` (a weekend day, for example), the
+day is recorded complete after that one request and no category is
+requested. At the default 3 s delay, 40 requests took 142 s (about 3.5 s
+each), so a day with records takes about 2.5 minutes and a first harvest of
+60 days about 2.5 hours, less about 2.5 minutes for each day without
+records.
+
+A daily run with the default `--refresh-days` of 3 harvests again every day
+less than 3 days old, plus the day that becomes final in that run: 4 days.
+When all 4 have records that is about 160 requests (40 for each of the
+three days harvested before, 41 for the new day) and about 10 minutes; each
+of the 4 without records takes 1 request instead.
+
+The `ListSets` answer is one more request. It is stored in the database and
+requested again when it is more than 24 hours old and a day needs
+harvesting. If that request fails, `fetch` logs a warning and uses the
+stored answer however old it is; it fails only when none is stored, and
+stops if the endpoint is unreachable.
+
+Each attempted day gets a row in `harvests`; a day harvested as category
+sets also gets one row per category in `harvest_subsets`. A category's day is
+complete when the last page has arrived and every record on every page
+parsed. Otherwise it is recorded as incomplete with the reason, and the next
+`fetch` tries it again, however old it is. The set's day is complete only
+when every category's day is, and is current as of the oldest of them. The
+next `fetch` requests only the categories that are incomplete or not yet
+refreshed. `--accept-skipped` records a day as complete despite records that
+failed to parse. A failed day does not stop the run, and `fetch` then exits
+non-zero. If the endpoint is still unreachable after retries, or answers 401,
+403 or 404, or asks for a wait over 600 s, the run stops at that day.
+
+Days harvested by 0.1.0, which requested `set=cs` whole, have only a
+`harvests` row for `cs`. Those rows are read as before: a final day is not
+harvested again, and `stats` counts it. A day of them that is incomplete or
+not yet refreshed is harvested again as category sets, and its `cs` row is
+then overwritten (its `attempts` count carries over) by one derived from the
+categories. A day recorded complete from an empty first page of `set=cs`
+is recorded without requesting any category; rows from earlier attempts at
+its categories stay in `harvest_subsets` and take no part.
+
+Paging is by offset. A past day's list only loses records, as revisions
+move them to later days, so a page generated after an earlier page can miss
+a record that shifted between them. A day whose later page was generated
+more than 5 minutes after an earlier page is recorded as incomplete. Once a
+day's list has stopped growing, a later page generated before an earlier
+one can only repeat records. That a past day's list keeps its order and only
+shrinks is inferred, not verified. A page holds 1,300 records. Whole, a cs
+day is 1,500 to 3,200 records, and its pages were often generated hours
+apart, so such days failed this check. From 2026-11-01 to 2026-12-09 the
+largest cs category-day in the database was cs.LG with 979 records. The
+database keeps only each paper's latest datestamp, so that is a lower bound
+on what the endpoint returned for the day. A category-day over 1,300
+records would span two pages and is checked the same way.
+
+The CDN in front of the endpoint caches each URL, and the cache key includes
+the parameter order. Every re-attempt of a day uses another of the 120 orders
+of the first page's five query parameters, so its first page is fresh unless
+another run, from this or another database, requested that order while it is
+still cached. A later page cached from before then is older than the first
+page and is accepted. The resumption-token request cycles through four forms
+(parameter order, and the token as received or encoded again; two when the
+token holds `& + =`, or when encoding it again changes nothing); a day whose
+token pages are all cached from before D+3 stays unrefreshed until the CDN
+drops them.
+
+The CDN also caches `noRecordsMatch` answers for hours. A request for a day
+made before its records exist would leave that URL answering empty after the
+announcement, and a day was reported with no records for hours after its
+announcement because `fetch` trusted the cached empty answer. When a first
+page answers `noRecordsMatch` with a `responseDate` more than 15 minutes
+before the request, `fetch` asks again in the next parameter order, at most 3
+more times in the same run, each counting as an attempt. If all 4 answers are
+cached, the day is recorded as empty as of the oldest of them, and is
+harvested again while that is less than `--refresh-days` after the day. A
+fresh empty answer, as on a weekend, takes one request. A local clock more
+than 15 minutes fast makes every empty answer look cached, which costs 3
+extra requests for each.
+
+arXiv serves OAI-PMH through a CDN. Captured responses were up to 21 hours
+old, and the Identify response was 25 days old. `fetch` records each day's
+oldest OAI-PMH `responseDate` and harvests the day again until that is at
+least `--refresh-days` (default 3) after the day. Without `--from`, `fetch`
+starts early enough to include every stored day that is incomplete, not
+yet refreshed, or recorded as not attempted by an aborted run. It reports days at least `--refresh-days` old for which the
+endpoint still served an old cached response.
+
+A backfill walks the datestamp days backwards, from `--until` to `--from`, one
+day at a time, each day's `harvests` row written before the next day starts. A
+run interrupted or stopped early therefore leaves the newest days done, which
+are the ones the judge window uses. A run that aborts (the endpoint is
+unreachable after retries, answers 401, 403 or 404, or asks for a wait over
+600 s) records every set and day from `--from` to the day it stopped at
+that has no row, so the next `fetch` without
+`--from` reaches them. The day whose whole-set first page ended the run
+keeps that error and its attempt count, so the next attempt takes another
+parameter order of it. A process killed outright (a signal, a power
+loss) records nothing for them: run it again with the same `--from`.
+
+A record's datestamp is the day it last changed, so a harvest includes
+revisions of old papers. `stats` counts by the v1 posting date instead. A
+paper submitted on day D gets datestamp D+1 or later. Of the 3,597 cs papers
+submitted 2026-11-02 to 2026-11-06 that still had only a v1, observed for at
+least 31 days (harvest of 2026-12-07), 96.6% had datestamp D+4 or earlier and
+98.4% D+7 or earlier; the longest observed lag was 33 days. A metadata change
+without a new version also moves the datestamp, so part of that tail may be
+later edits. `stats` therefore ends by default at the latest day D whose
+datestamp days D+1 through D+4 are harvested and refreshed, and warns about
+datestamp days from `--from` + 1 to `--until` + 4 that are not.
+
+arXiv lists some categories under two names (cs.SY and eess.SY, cs.NA and
+math.NA, cs.IT and math.IT, math.MP and math-ph, math.ST and stat.TH,
+q-fin.EC and econ.GN). A paper listed under either name is stored under
+both, so `stats` counts it under both.
+
+`tests/fixtures/oai/README.md` lists what the captured responses showed and
+what was not captured.
+
+arXiv's OAI Identify response permits metadata harvesting through OAI-PMH and
+says full-content harvesting is not permitted except by special arrangement.
+`fetch` harvests metadata only; PDFs come from arXiv's bulk bucket (below).
+
+## PDF mirror
+
+`mirror` copies the PDFs of chosen categories from arXiv's public Google Cloud
+Storage bucket, `gs://arxiv-dataset`, into a directory, normally an NFS share.
+It reads the bucket anonymously over HTTPS and never fetches from arxiv.org.
+
+```sh
+# List the bucket folders that hold wanted papers (about 5 minutes and 3
+# million objects the first time).
+../../target/release/researcher --db data/researcher.db mirror index
+
+# Wanted papers, their size in the bucket, and how many are mirrored.
+../../target/release/researcher --db data/researcher.db mirror status
+
+# Download what is missing, newest submissions first.
+../../target/release/researcher --db data/researcher.db mirror fetch \
+    --root /Volumes/arxiv --jobs 4
+```
+
+A paper is wanted when the database has it, not deleted, in one of the mirror
+categories: cs.AI, cs.AR, cs.CL, cs.CR, cs.DB, cs.DC, cs.DS, cs.LG, cs.NI,
+cs.OS and cs.PF by default, or those given with `--category`. The mirror
+keeps the newest version the bucket has of each; a version stored earlier is
+kept when a newer one arrives.
+
+The bucket has one object per paper version, in the month folder of the
+paper's id: `arxiv/arxiv/pdf/2611/2611.00001v1.pdf`, and for old-style ids
+`arxiv/cs/pdf/0701/0701001v1.pdf` for `cs/0701001`. It is updated in batches
+one to two weeks apart (`tests/fixtures/gcs/README.md`). `index` lists a month
+folder whole the first time, and again once its listing is `--relist-days`
+(default 6) old, until a listing has been made 60 days after the month ended.
+After that, a paper in the month whose metadata names a version the listings
+lack, posted no more than 45 days before the later of the month's and the
+paper's last listing, has its own versions listed. A listing removes the
+stored objects under its prefix that the bucket no longer has. `--all` lists
+again every month folder that holds a wanted paper.
+
+`fetch` stores each object at its name less the leading `arxiv/` under
+`--root`, writing to a `.part.<pid>` file and renaming it once its length and
+MD5 match the listing. When the bucket answers 404 or has another generation of
+an object, `fetch` lists that paper's versions again and tries its newest
+version once more. It refuses a root without a `.researcher-mirror` file,
+checked at the start and before each new folder, so that an unmounted share,
+which leaves an empty local directory or none, is not filled. It stops after
+20 consecutive failed or missing downloads. `index` and `fetch` take a lock
+on `<db>.mirror-lock`, so only one runs at a time on a database. A run that
+crashed can leave a `.part.<pid>` file, which can be deleted. On macOS
+`fetch` deletes the 4 KB `._<name>` file the NFS client writes beside each new
+file and folder to hold the `com.apple.provenance` attribute.
+
+### Text
+
+`mirror extract` runs poppler's `pdftotext` (`brew install poppler`) on the
+newest stored version of each mirrored paper, newest submissions first, and
+writes its output to `<root>/text/<pdf path>.txt`, through a
+`.part.<pid>` file that a crashed run can leave behind. A failed extraction
+removes any earlier text for that PDF version.
+
+```sh
+../../target/release/researcher --db data/researcher.db mirror extract \
+    --root /Volumes/arxiv
+```
+
+The file is pdftotext's UTF-8 output unchanged: reading order, one form feed
+after each page, words broken across lines left hyphenated. Each PDF tried
+gets a row in `texts`: `ok`, `empty` (fewer than 200 non-whitespace characters
+per page, expected for a scan or for glyphs with no character map; the file is
+still written) or `failed` (pdftotext exited non-zero or ran past
+`--timeout-secs`, default 120; its stderr is kept, and no file is written).
+Each PDF version is tried once; `--retry` tries the `empty` and `failed` ones
+again, and a PDF that `fetch` stores again in a new GCS generation is
+extracted again. A run whose first 20 results are all failures stops and exits
+non-zero; PDFs that failed before do not count. `extract` takes its own lock,
+`<db>.extract-lock`, so it can run beside a `fetch`. `mirror status` counts
+the newest stored version of each paper, so its text counts add up to the
+papers mirrored. `tests/fixtures/pdftotext/README.md` lists what pdftotext
+produced on real papers.
+
+The mirror tables are schema version 4, the text table version 5, the
+judgements table version 6, the `digested` table version 7, and the judgements
+`mechanism` column version 8, and `papers.seq` and the stream tables
+version 9. Opening a version 3 to 8 database with this build migrates it in
+place, after which an older build refuses to open it.
+
+Upgrading to version 9 numbers every existing paper, under the database's
+write lock: it took 14.8 s on a copy of the 1,076,102-paper database. A
+command that writes meanwhile waits up to 30 s for the lock.
+
+Upgrading an instance that runs from the Debian package means backing the
+database up with `VACUUM INTO`, checking the copy's integrity, and
+installing the new package while no researcher unit is running
+(`researcher-daily`, `researcher-post`, `researcher-feedback` and
+`researcher-serve`). The first command the new binary runs migrates the
+database. Each migration is one-way: an older binary then
+refuses the database. For any other instance, rebuild every binary that opens
+its database at the same time.
+
+`tests/fixtures/gcs/README.md` lists what the captured bucket responses showed.
+
+## Research profiles
+
+A profile is a TOML file describing the open problems of one project a
+paper could help with, and the techniques it has built that a newer paper
+could improve on (`[[implementations]]`, with the arXiv ids of the papers
+each follows). Every `*.toml` in the profiles directory is a profile. The
+directory is `--profiles <dir>`, else the instance's `config.toml` key
+`profiles` (see Instances), else `profiles/` in the current directory.
+This repository holds no real profiles: keep them in a repository of
+their own and point the instance at its checkout, for example
+`profiles = "profiles-repo/profiles"`. On a packaged instance,
+`researcher-daily.service` pulls that checkout before each run (see Debian
+package). `profiles/examples/` holds two made-up profiles that show the
+format, and the tests use them:
+
+```sh
+../../target/release/researcher --profiles profiles/examples profile check
+```
+
+`docs/profile-brief.md` says how an agent drafts a profile from a project's
+repositories.
+`researcher profile check` validates every profile, or the files given.
+A profile's optional `autobahn = "<project key>"` names the autobahn project
+`match post` creates its flags in; a profile without it gets no tasks. It is
+not part of the judge's prompt, so adding it does not re-judge anything.
+
+## Matching
+
+`match judge` asks a language model, for each paper and profile, whether the
+paper would help the project. It sends one request per (paper, profile) to an
+OpenAI-compatible chat completions API (llama-server, vLLM):
+the profile's summary, problems, implementations, exclusions and criteria as
+the system prompt, and the paper's title and abstract as the user message. A
+JSON schema in the request limits the reply to, in this order: one sentence
+naming what the paper builds or measures and the layer where its mechanism
+acts, the names of the profile's problems and implementations it bears on,
+one sentence of reason, and a verdict (`strong`, `weak` or `none`).
+llama-server generates the fields in the schema's order, so the mechanism
+sentence comes before the verdict; other servers have not been checked. All four are stored; the digest shows all but the
+mechanism. The request turns off Qwen's reasoning block
+(`chat_template_kwargs`). llama-server and vLLM accept that
+key; a server that rejects unknown request fields answers 400 to every
+request, and the run stops after 10 of them.
+
+```sh
+# Papers first posted in the last 7 days, against every profile.
+../../target/release/researcher --db data/researcher.db match judge \
+    --model qwen3.6-35b-a3b
+
+# A date range, one profile, against a llama-server on port 4242.
+../../target/release/researcher --db data/researcher.db match judge \
+    --url http://127.0.0.1:4242/v1 --model qwen4-35b-a3b \
+    --profile netstack --since 2026-11-01 --until 2026-12-01
+```
+
+`--url` defaults to the inference gateway, `http://127.0.0.1:8090/v1`
+(`$RESEARCHER_LLM_URL`); the gateway requires a token, so with that URL and
+no token the run fails before its first request. `--model` is required
+(`$RESEARCHER_LLM_MODEL`). The match commands read profiles from the
+profiles directory: `--profiles <dir>`, else the instance's `profiles` key,
+else `profiles/` in the current directory (see Research profiles).
+Papers are read 500 at a time, newest submissions first, and each batch
+is judged profile by profile, so consecutive requests share a system prompt
+the server can keep cached. `--limit N` stops after N pairs. Pairs already
+judged are skipped before the limit is counted, so a small limit may judge
+only the first profile; with `--labels`, pairs are taken in file order. Each
+verdict is stored in `judgements` under the model name and a hash of the
+request without the model and paper (system prompt, reply schema,
+user-message template, sampling settings). A pair already judged by the same
+model with the same prompt is skipped, so a run can be repeated; another
+model, or an edited profile (summary, problem, implementation, exclusion or
+criteria text; keywords are not in the prompt), gets its own rows and leaves the
+earlier ones in place. A request is retried on a network error, 5xx or 429; a
+reply that does not parse, or that names something not in the profile,
+counts as failed and is not stored. A run stops after 10 consecutive failures
+and prints the last error. `--jobs` (default 1) sets how many requests are in
+flight. If `RESEARCHER_LLM_TOKEN` is set and not blank, each request carries
+its trimmed value as `Authorization: Bearer <token>`, which the inference
+gateway requires; otherwise an instance's `[judge] token_file` supplies
+it. At the start the run logs how many pairs it has to judge,
+and every 100 pairs it logs the pairs attempted (judged or failed), that
+total, pairs per second, and the time left at that rate.
+
+`match eval --labels FILE --model M` compares stored verdicts with labels,
+one `<paper id> <profile> <yes|no>` per line (`#` starts a comment; a pair
+may appear once; a profile with no file in the profiles directory is an
+error; labels for a profile left out by `--profile` are skipped and
+counted). Run
+`match judge --labels FILE` first; it judges exactly the labelled pairs.
+`match eval` counts only verdicts made with the current profiles, and prints
+the verdicts of the papers labelled relevant and of those labelled not
+relevant, then each relevant paper judged `none` and each irrelevant paper
+judged `strong`.
+
+Measured on 2026-12-08 with Qwen3.6-35B-A3B (Q4_K_M, llama-server on an M4
+Max, one request at a time). A prototype script sending a near-identical
+prompt (no name enum in the reply schema, `max_tokens` 400) with reasoning
+off measured 0.8 to 5.6 s per request (about 1 s once the profile prefix was
+cached) and 51 to 111 reply tokens over 41 requests. With reasoning on it
+measured 6.9 to 38.6 s and 723 to 1,887 reply tokens, more than the 512
+`match judge` allows. An earlier build of `match judge`, which judged paper
+by paper, averaged 1.6 s per request over 20 pairs (4 papers by 5 profiles):
+2.7 to 4.3 s for each profile's first request, 0.75 to 1.6 s after.
+
+`match digest --model M --out FILE` writes a markdown digest of the pairs
+the model flagged `strong` or `weak` that no earlier digest reported, then
+records them in `digested`; without `--out` it prints the digest and
+records nothing. It reports every stored verdict from the model,
+whatever its profile or submission date. A pair is reported once as weak,
+and again if a later verdict is strong. Only the model's most recent verdict
+on a pair counts, so a pair judged weak and then, after a profile edit,
+none is not reported. Papers with a strong verdict come first, each with
+its pairs in this digest, the problems and implementations each verdict
+names, and its reason; the other papers follow grouped by profile and by
+the first problem or implementation named. The pairs are recorded in a
+transaction that commits only after the file is written. If the write or
+the commit fails, the files this run wrote are removed and the pairs are
+left for the next digest. An existing `--out` file is an error, and nothing
+is recorded. `--by-profile` also writes each profile's flags to
+`<dir>/<profile>/<name>`, where `<dir>` and `<name>` are `--out`'s directory
+and file name, for the profiles with flags. An existing profile file, or a
+profile name that is not a valid directory name, fails the run the same
+way. With `--skip-empty`, a digest with no flags writes no file and records
+nothing; without it, the file is written with no flags in it.
+
+### Posting flags to autobahn
+
+`match post` and `match feedback` need an instance whose `config.toml` has
+an `[autobahn]` table (see Instances). They call autobahn's `/mcp` endpoint
+at `<url>/mcp` with the token in `token_file`, and implement
+`docs/design-feedback.md`.
+
+`match post` runs under `<db>.post-lock` and `match feedback` under
+`<db>.feedback-lock`, so each can run while the other does. When another run
+holds the command's lock, it does nothing and exits 1, or with `--if-free`
+exits 3 with one log line. Only a held lock exits 3: a lock file that cannot
+be opened exits 1 with or without the flag. In the Debian package,
+`researcher-post.timer` runs `match post --if-free --skip-old` every 2
+minutes and `researcher-feedback.timer` runs `match feedback --if-free`
+every hour (see Debian package). Since `match post` reads `judgements`, the
+post timer posts a flag about 2 minutes after the judge stores it, digested
+or not.
+
+From the UTC date `[autobahn] post_from` on, `match post` creates one task
+for each (paper, profile) pair that has no task yet, whose profile has an
+`autobahn` key, whose paper is not deleted, and whose judgement by the
+model (`--model`, else `RESEARCHER_LLM_MODEL`, else `[judge] model`) under
+the profile's current prompt hash is `strong` or `weak`. A pair reported in
+a digest dated before `post_from` at that verdict or a stronger one is not
+posted. A flag under an earlier prompt hash, after a profile edit or a
+release that changes the hash, is not posted until the pair is judged under
+the current one, and then only if it is still a flag. A flag from another
+model is not posted; the summary line counts those pairs, and when some of
+them were judged in the last 24 hours the run logs a warning naming the
+models. `--dry-run` prints what a run would create, search for and raise,
+and makes no call to autobahn and no change to `posted`. Like every command
+that opens the database for writing, it creates the `judgements_flags`
+index if it is missing.
+
+The candidate query uses a partial index on `judgements`,
+`judgements_flags`. There is no manual step: every command that opens the
+database for writing creates the index when it is missing (`serve` opens it
+read-only and does not). The build holds the write lock; it took 0.06 s on
+the VM's database, well under the 30 s a judge's write waits. If the build
+fails, the command logs a warning and carries on. While another process
+holds a write transaction, the build first waits up to the 30 s busy
+timeout, so a database without the index can delay a command by that much.
+Without the index `match post` also logs a warning and scans `judgements` instead: on a copy
+of the VM's database with 243,000 judgements, a run took about 2 s without
+the index and 0.06 s with it.
+
+To recover when the build keeps failing, fix the cause the warning names,
+or run the statement by hand. The package does not depend on `sqlite3`, so
+install it first if it is missing. Run it as the `researcher` user: run as
+root, it can leave root-owned `-wal` and `-shm` files beside the database,
+which the researcher units cannot open.
+
+```sh
+sudo -u researcher sqlite3 /var/lib/researcher/researcher.db \
+  "CREATE INDEX IF NOT EXISTS judgements_flags ON judgements (model, profile, prompt, paper_id, verdict) WHERE verdict IN ('strong', 'weak')"
+```
+
+The task is created in state `backlog`, in the profile's project,
+titled `research: <paper title>`, labelled `research-flag` and
+`research-<profile>`, priority 2 for a strong flag and 3 for a weak one. Its
+body is the arXiv link, the title, the abstract, the question and how to
+answer; it leaves out everything the judge wrote (verdict, reason, mechanism
+sentence, matched problems). Each task is recorded in `posted`. The row is
+committed with `task_ref` NULL before `create_task`, and a row left with
+`task_ref` NULL (a run that stopped in between, or a call whose result was
+lost) is first looked for in the project: a task titled `research: ...`
+whose body has the paper's arXiv link, not recorded for another pair, and
+not labelled `research-<profile>` for another profile, where another
+profile is one in the run's plan or one with a `posted` row, other than the
+pair's own. It is
+recorded with the verdict its `create_task` was sent with. So a pair is
+posted at most once provided the lost task can still be found: a task that
+was retitled, had its link edited out of the body, or was given another
+profile's `research-<profile>` label before the search for it, 30 minutes or
+more after the last attempt, is created again. A pair whose call fails is
+tried again by a run 30 minutes or more after that attempt, not sooner, and
+the command exits 1. A pair whose `posted` row cannot be written sends
+nothing and leaves no row, so the next run takes it as a pair never
+attempted. A row with a NULL `task_ref` is searched for whatever
+the pair's current verdict, and created again only if the pair is still a
+flag as above; otherwise the row is kept and searched for again 30 minutes
+later. A weak flag judged strong under the current prompt has its task
+raised from priority 3 to 2, unless `match feedback` has recorded its
+answer; a priority the lead set to 2 or lower is left alone. The raise waits
+until 30 minutes after the task was created, found or last tried. A task
+autobahn reports `not found` in a project the actor can see is not raised and
+not tried again. An actor that autobahn holds gets its tasks created proposed, in backlog; their refs are
+recorded the same way.
+
+A pair is old when the judgement it was posted for is more than 7 days old,
+or is gone: for a row with a NULL `task_ref`, the pair's earliest judgement
+under the prompt hash recorded in `posted`; for a raise, its strong
+judgement under the current prompt. A call that fails for
+an old pair does not make the command exit 1, unless autobahn is unreachable
+(no connection, a timeout, HTTP 5xx, 401, 404 or 429). The run prints one
+warning with the number of old pairs left to retry or raise. With
+`--skip-old` the run leaves them alone; a pair never attempted before is
+attempted whatever its age.
+
+A lead answers by adding the label `relevant` or `not-relevant` and
+completing the task with a one-sentence summary. `match feedback` reads
+every posted task that has no answer recorded under its ref with `get_task`,
+and records each done or canceled one in `feedback`: the label as the
+answer (`none` with neither label or both, or for a canceled task), the
+completion summary as the reason, and the completing actor as the source.
+Open tasks, proposed ones included, are read again next run. The answer is
+read once, at the first `match feedback` run after the task is done or
+canceled: a label added after that run is not read, and a task reopened
+after it is not read again, which is why the task body says to label
+before completing. autobahn answers `not found` for a task the token's
+actor cannot see as well as for one that does not exist, so on `not found`
+the task's project is checked with `search_tasks`. If the project can be
+read, the task is absent from it (for example after autobahn's database was
+restored) and is recorded as `none` with source `missing` and not read
+again. If it cannot, and on any other error, the task is skipped, nothing
+is recorded, and the command exits 1. A token for another actor, or a
+`url` and `token_file` for another autobahn instance, is caught this way
+unless that actor can see a project with the same key; then its tasks are
+recorded `missing`. A task whose project is itself gone, for example after
+a restore from before the project existed, fails on every run until its
+`posted` row is removed by hand. `match feedback` needs `url` and
+`token_file`, not `post_from`. A pair may have several answers, for example
+a task's and one from a web form.
+
+Deployment hazards:
+
+- `Profile` rejects unknown keys, and a packaged instance pulls its
+  profiles checkout before each daily run. A profile that carries
+  `autobahn =` fails to load on a researcher release without this key, so
+  add the key to profiles only once the instance runs a release that has
+  `match post`.
+- Opening the database with a binary that has schema v11 migrates it to
+  v11. An earlier release refuses to open it ("database schema version 11
+  is newer than this binary"), so once that has happened, rolling the
+  package back to an earlier version leaves every command that opens the
+  database failing.
+
+## Daily run
+
+On Linux, the Debian package's `researcher-daily.timer` starts `daily.sh`
+every day at 14:00 UTC against the instance in `/var/lib/researcher`; see
+Debian package. `scripts/install-daily.sh` and launchd, described below,
+run it on a Mac.
+
+`scripts/daily.sh` runs `fetch`, `match judge` and `match digest`, then, for an
+instance with `[autobahn] post_from` set, `match feedback --if-free` and
+`match post --if-free`. A feedback skipped because another run holds its
+lock is left to that run. A skipped post is tried again every
+`POST_RETRY_WAIT` seconds (default 30), 21 tries in all, the last about 10
+minutes after the first; a post still skipped then is logged. Neither skip
+makes the run fail. `POST_RETRY_WAIT` must be a whole number, or the run
+exits 1 before the fetch. The fetch
+harvests each datestamp day from 60 days ago through today that is not yet
+final; a final day costs no request. A day before the window that was left
+incomplete is not retried; `fetch` with no `--from` retries it. The judge
+takes papers first posted from 60 days ago, or from `START` if that is
+later, through today, and skips pairs already judged. A run therefore
+catches up after a host that was off for up to 60 days, and judges papers
+whose datestamp arrives a week or more after submission. Of the cs papers
+submitted 2026-11-01 to 2026-11-24 that still had only a v1, 244 of 14,480
+(1.7%) had a datestamp 7 or more days after submission; the datestamp is the
+record's last change, so some of those were first announced earlier.
+
+The digest goes to `data/digest/<UTC date>.md`, and each profile's part of
+it to `data/digest/<profile>/` under the same file name; a profile with no
+flags gets no file. When that date already has a digest or a profile
+digest, the name is `<UTC date>T<HHMMSS>Z.md` instead. The judge runs even
+when the fetch fails, and the digest even when the judge fails; the script
+exits 1 if any of the three failed. It judges with
+`Qwen/Qwen4-35B-A3B/gguf/q4_k_m` (the model's name in the model registry) through the
+inference gateway at `http://127.0.0.1:8090/v1`, two requests in
+flight, and appends its output
+to `data/daily/<UTC date>.log`. The binary, database, URL, model, number of
+parallel requests, window, `START`, log directory, digest directory and
+token file are environment settings at the top of the script; `START` is
+unset by default, and the installed agent sets it. Run by hand without
+`START`, the script judges all 60 days, about 535,000 pairs or 10 days, and
+holds the judge lock for that long. `fetch` fails at once if another `fetch`
+holds `<db>.fetch-lock`, and `match judge` if another judge holds
+`<db>.judge-lock`. The script reads a bearer token from
+`TOKEN_FILE` and exports it as `RESEARCHER_LLM_TOKEN`. When `URL` is the
+gateway and `TOKEN_FILE` is unset, `TOKEN_FILE` defaults to
+`~/.config/researcher/judge-token` if that file exists and
+`RESEARCHER_LLM_TOKEN` is not exported. Another `URL` gets no token from the
+default file; set `TOKEN_FILE` or `RESEARCHER_LLM_TOKEN` to send one. A
+`TOKEN_FILE` that is set replaces `RESEARCHER_LLM_TOKEN`. If `URL` is the
+gateway and there is neither a token file nor a `RESEARCHER_LLM_TOKEN`, the
+script exits 1 before the fetch, with the message on stderr (under
+launchd, in `data/daily/launchd.log`). The model name
+is also the gateway's class, so `MODEL` must be a class the gateway serves,
+as the default is, and one the token's classes in the gateway's
+`tokens.toml` include.
+
+At about 1.66 s per pair with two requests in flight (measured over the
+3,965 pairs of 2026-11-27, with a second model server sharing the GPU), a
+day of papers (about 686, by 13 profiles) takes about 4.1 h. With the default
+`START`, the first run judges the papers from 7 days before the install day
+through the day of the run, about 8 days or 33 h. The window grows by a day
+each day, up to 60 days. Editing a profile re-judges that profile's pairs in
+the window: about 2.5 h on the first run, up to about 19 h at 60 days. A
+change to the judge's instructions re-judges every pair: about 33 h on the
+first run, up to about 10 days at 60 days. A new profile is judged over the
+whole window on the next run, the same cost as editing one. These figures scale the 1.66 s
+measurement; the time the mechanism sentence adds per reply has not been
+measured. While a judge runs, the next day's judge fails on the lock and the
+script exits 1. A judge that is stopped loses nothing already judged: each
+verdict is stored as it arrives.
+
+```sh
+# Run it every day at 06:00 local time (HOUR and MINUTE change the time).
+scripts/install-daily.sh
+# Stop running it.
+scripts/install-daily.sh --uninstall
+```
+
+The installer writes a launchd agent, `local.researcher.daily`, to
+`~/Library/LaunchAgents`. If the Mac is asleep at the scheduled time,
+launchd runs the job when it wakes; if it is off, or no one is logged in,
+that run is skipped. Reinstalling stops a run in progress. The agent runs
+`daily.sh` with `START` set to the `START` given to
+the installer, or else the one an installed agent already has, or else 7
+days before the install day (UTC). `URL`, `TOKEN_FILE`, `MODEL` and `JOBS`
+are passed to `daily.sh` the same way, given or kept from the installed
+agent; when neither sets one, `daily.sh`'s default applies. Uninstalling
+forgets these settings and prints them; pass them to the installer again to
+keep them. A reinstall cannot drop a kept setting, so uninstall first to
+return one to its default. Two exceptions keep the gateway's token away
+from other servers: a reinstall that gives `URL` without `TOKEN_FILE`
+drops the installed `TOKEN_FILE`, and an installed `TOKEN_FILE` that is
+`~/.config/researcher/judge-token` is never kept, since `daily.sh`
+uses that file for the gateway by default. Installing that file with a
+`URL` other than the gateway is refused. Papers first
+posted before `START` are not judged by the daily run;
+`scripts/backfill.sh <date> <START>` judges them one day at a time and
+writes a digest after each day (see Backfill).
+
+## Backfill
+
+`scripts/backfill.sh SINCE UNTIL` judges the papers first posted from
+`SINCE` up to, not including, `UNTIL`, one posted-day at a time, newest day
+first. For each day it runs `match judge --since DAY --until DAY+1`, then
+`match digest --skip-empty`. A stop or a reboot leaves every finished day
+judged and reported. A rerun over the same dates judges only the pairs with
+no verdict from the same model and prompt, and writes no digest for a day
+with nothing to report. The judge lock is held for one day at a time and
+released while that day's digest runs, so a daily run whose judge starts in
+that gap ends the walk.
+
+Each day's digest goes to `data/digest/<UTC date>T<HHMMSS>Z-backfill-<DAY>.md`,
+and each flagged profile's part to `data/digest/<profile>/` under the same
+file name. Like the daily digest, it includes every flag no earlier digest
+reported, from other runs and other dates, so a daily run's flags can land
+in a backfill digest, and a day's digest can hold flags from days judged
+earlier. A daily run names its digest `<UTC date>.md` unless a file of that
+name exists; a backfill digest never has that name, so it does not push the
+daily digest to the `T<HHMMSS>Z` name.
+
+`STOP_AFTER` (seconds) is a budget for the whole walk, for a model server
+that shuts down at a known time. When it runs out during a day, that day's
+judge stops (the verdicts stored before the stop are kept), that day's digest
+is still written, and no further day starts. A day whose judge or digest
+fails does not end the walk: the walk goes on and the script exits 1 at the
+end. A judge that fails because another judge run holds the lock ends the
+walk, after that day's digest, since every later day would fail the same way.
+Judge output reaches the log as it is produced.
+
+Output of the whole walk is appended to one log, `data/backfill/<SINCE>.log`.
+`URL`, `MODEL`, `JOBS` and `TOKEN_FILE` work as in `daily.sh`, so by default
+the judge goes through the gateway with the token in
+`~/.config/researcher/judge-token`. On an instance that posts flags as
+tasks, run it with the `MODEL` in `/etc/researcher/daily.env` (empty there
+means the instance's `[judge] model`): `match post` posts only that model's
+flags, so a backfill judged with another model creates no tasks.
+
+```sh
+# One day, on another model server, stopping after an hour.
+URL=http://gpu-host.example:8081/v1 JOBS=16 STOP_AFTER=3600 \
+  scripts/backfill.sh 2026-11-26 2026-11-27
+```
+
+## Serving papers to other instances
+
+`researcher serve` makes the papers table available to other researcher
+instances, so they can pull metadata from this one instead of harvesting
+arXiv themselves.
+
+```sh
+# Default address 127.0.0.1:8095; give a LAN address to serve other machines.
+../../target/release/researcher --db data/researcher.db serve --listen 192.0.2.20:8095
+```
+
+The database is opened read-only, and must already be at this binary's
+schema version: `serve` does not migrate it, so run another command on it
+(`fetch`, for example) after upgrading the binary. The database is in WAL
+mode, so `serve` still creates and writes `<db>-shm` and `<db>-wal` beside
+it and needs write access to that directory. It has no authentication;
+anyone who can reach the address can read the paper metadata and, through
+the progress pages, the verdicts, flags and task refs. It runs until killed
+and logs one line per request.
+
+Every insert or update of a `papers` row gives the row the next value of a
+counter, stored in `papers.seq`, so `seq` orders rows by when this database
+last wrote them. Triggers assign it, so every write path does: a harvested
+record, a deletion, and a row applied from another instance's stream. When a
+database is upgraded to schema version 9, its existing rows are numbered in
+`id` order.
+
+### The stream
+
+`GET /stream?after=<seq>&limit=<n>` returns the stream. `after` defaults to
+0 and `limit` to 1000; a `limit` over 10,000 is reduced to 10,000. The body
+is JSON lines (`application/x-ndjson`): one line per paper with `seq`
+greater than `after`, in `seq` order, then an end line.
+
+```json
+{"paper":{"id":"2612.00001","datestamp":"2026-12-03","submitted":"2026-12-01T18:00:00Z","latest_version":"v1","latest_posted":"2026-12-01T18:00:00Z","primary_category":"cs.DC","title":"...","authors":"...","abstract":"...","comments":null,"license":null,"deleted":0,"harvested_at":"2026-12-04T06:01:12Z","seq":1043211,"categories":[{"category":"cs.DC","is_primary":1}]}}
+{"end":{"last":1043211,"more":false,"head":1043211,"producer":"5f0c2a9e41b37d86a1c4e0f29b7d3e58"}}
+```
+
+A paper line carries every `papers` column and the paper's
+`paper_categories` rows. `last` is the last `seq` sent, or `after` when the
+page is empty; `more` says whether rows with a greater `seq` remain; `head`
+is the producer's counter, the largest `seq` it has assigned; `producer` is
+a random id the producer's database made when its schema was created or
+upgraded to version 9. Ask
+for the next page with `after=<last>`. A body that does not end with the end
+line was cut off. A deleted paper appears as a row with `deleted` 1 and
+whatever metadata the producer kept, as it is stored. A row changed several
+times between two requests appears once, at its latest `seq`.
+
+### Progress pages
+
+`serve` also answers progress pages for a browser. Open
+`http://127.0.0.1:8095/` on the machine running it:
+
+```sh
+# The instance's database, profiles, [judge] model and [autobahn] post_from.
+researcher --instance /var/lib/researcher serve
+# Or name them; --profiles is the profiles directory, such as a checkout of
+# the profiles repository, and --model (or RESEARCHER_LLM_MODEL) picks whose
+# verdicts count.
+../../target/release/researcher --db data/researcher.db \
+  --profiles profiles-repo/profiles \
+  serve --model Qwen/Qwen4-35B-A3B/gguf/q4_k_m
+```
+
+- `/` (also `/days`) has, from the top:
+  - the judge's activity, from `judgements.judged_at` of any model:
+    verdicts stored in the last 10 minutes and the rate, the latest verdict
+    and how long ago it was, and the pairs of the heatmaps' weeks not yet
+    judged with the time left at that rate. Under it, the model, the number
+    of profiles and the posting rule (below);
+  - totals for the last 7 days, the last 30 days and all time: papers,
+    flags (strong and weak) and how many of the flags have a task. The 7
+    and 30 days are submission days (the UTC date of the v1 posting time)
+    ending on `?until=YYYY-MM-DD` (default today). Their papers are those
+    `match judge` would judge (not deleted, with a title and an abstract);
+    the all-time papers are every row of `papers`, in any state, because
+    counting only judgeable papers reads the whole table (1 to 2.7 s on a
+    1.08M-paper database);
+  - two calendar heatmaps, papers per day and flags per day, as SVG: one
+    column per week, Sunday first, 5 levels scaled to the busiest day.
+    They cover the last 26 weeks to `until` (`?weeks=N`, at most 156). Each
+    square links to `/day/<date>`, and its tooltip gives the papers, the
+    pairs judged of pairs expected (papers × profiles), the strong and
+    weak flags and the harvest state of that day. The harvest is final
+    when datestamp days D+1 to D+4 are complete and refreshed (by the
+    default `--refresh-days`, 3) in every harvested set that covers the
+    day, else pending with how many are (in the covering set with the
+    fewest); "no harvest log" on an instance filled by pulls. A set covers
+    day D when its log has a row for any of D+1 to D+4, and a set with no
+    final day is left out, as `stats` leaves it out. So a set fetched once
+    for the 20th to the 26th covers the 16th to the 25th. It holds the 16th
+    to the 18th and the 23rd to the 25th at pending, because it lacks some
+    of their D+1 to D+4. Under each heatmap are its total and its busiest
+    day;
+  - a table of every strong and weak flag, one row per (paper, profile):
+    project (the profile's `autobahn` key, else the profile name), verdict,
+    title (linked to arXiv), submission day, and task. The task is the
+    `posted` task ref, linked to `<[autobahn] url>/t/<ref>` when the
+    instance has an `[autobahn] url`; "awaiting" when `match post` would
+    create a task for the flag (below); otherwise blank.
+- The table sorts by a column with `?sort=project|verdict|title|submitted|task`
+  and `&order=asc|desc`. Each column header links to that sort, and the
+  current column's link reverses it. The default is submitted, newest
+  first; ties go strong before weak, then the most matched problems and
+  implementations, then the most recently judged. Ties in any other sort
+  fall back to that order. Task refs sort by their number (`PK-9` before
+  `PK-10`), then flags awaiting a task, then the rest.
+- The table filters with `?project=` (a project key or a profile name),
+  `?verdict=strong|weak`, `?task=posted|awaiting|none` and `?q=`, a
+  case-insensitive substring of the title; the form above the table sets
+  them, and an empty value filters nothing. The filters change the table
+  only, not the totals or the heatmaps. The page shows how many rows match
+  and 200 at a time, with `?page=N`. Sort and page links keep every other
+  parameter; a new sort or filter starts again at page 1. An unknown
+  parameter, or a bad value of any of them, answers 400 saying why; so
+  does a `project` that is no profile's key or name.
+- A flag awaits a task when `match post` would create one for it (see
+  Posting flags to autobahn): its profile has an `autobahn` key, it has no
+  task yet, and no digest dated before `[autobahn] post_from` reported the
+  pair at its verdict or a stronger one. A `posted` row with no task ref
+  counts while its pair still meets these rules, however old it is. Once
+  it is old (more than 7 days, see Posting flags to autobahn), the post
+  timer, which runs with `--skip-old`, leaves it; a run without
+  `--skip-old`, such as the daily run, still retries it. Before
+  `post_from` no flag awaits a task. Without `post_from` (serve run without
+  an instance that sets it), the page says posting is off.
+- `/day/YYYY-MM-DD` lists every strong and weak flag of that day by
+  profile, strong first, then the most matches, then the most recently
+  judged. Each shows the title linked to arXiv, the profile, the matched
+  names, the task ref if posted, and the judge's mechanism sentence (its
+  reason, for verdicts stored before the mechanism was asked for).
+
+Judged pairs, verdicts and flags count only verdicts from the model under
+each profile's current prompt hash. Profiles are read on every request, so
+after a profile edit its pairs show as not judged until the judge runs on
+them again. The digest uses each pair's latest verdict from the model under
+any prompt, so a day's digest can include pairs the page no longer counts as
+flags. `match post` uses the current prompt, as the page does.
+
+The pages reload every 30 seconds (a meta refresh), except `/` with a
+filter, sort or page parameter, so a filtered view stays put. Without a
+model, they answer 503 saying how to set one; without the profiles
+directory, 500. A date outside the years 1000 to 9999, or one that is not
+`YYYY-MM-DD`, answers 400. A panic while answering one request answers
+that request with 500 and leaves the worker thread serving. `/stream`
+works either way.
+
+`/` on a copy of a development database (1.08M papers, 165k judgements, 451
+flags under the current prompts, 17 profiles, with `[autobahn] post_from`
+and `url` set) took 0.75 to 4.1 s over 20 requests, median 1.06 s, on a
+host at load average 53 to 67; the fastest request seen was 0.33 s. In
+sqlite3 on that copy, the papers per day of 26 weeks took 0.09 to 0.39 s
+and the pairs judged per day 0.22 to 0.43 s. `/?weeks=156` took 2.2 to 6.4 s
+under the same load, and `/day/<date>` 0.04 to 0.12 s. The awaiting
+count runs `match post`'s candidate query once per profile with a project;
+on a copy of the VM's database with 243,000 judgements, that query for 14
+profiles took 4.6 to 7.6 ms with the `judgements_flags` index and 0.62 to
+1.25 s without it, timed in sqlite3.
+
+## Pulling from another instance
+
+`fetch --from <URL>`, with the base URL of a `serve`, pulls its stream
+instead of harvesting arXiv. An instance whose `config.toml` sets `from` does
+the same on a plain `fetch`.
+
+```sh
+../../target/release/researcher --db work.db fetch --from http://producer.example:8095
+```
+
+It requests pages of 10,000 rows (`--page-size`) after the cursor it stored
+for that URL, 0 the first time, until the end line says no more rows remain.
+Each page is applied in one transaction, together with the new cursor: each
+paper replaces the stored row of its id, its categories replace the stored
+ones, and deletions carry over. A page whose end line is missing is not
+applied. An interrupted pull therefore resumes after the last page that
+committed, without gaps or repeats, and a pull with nothing new writes
+nothing. The consumer's `papers` and `paper_categories` rows equal the
+producer's in every column but `seq`: the consumer numbers rows by its own
+writes, so it could serve a stream in turn. The cursor is kept per URL in the
+`stream_cursors` table, so a new URL for the same producer starts again from
+0; applying the same rows again is harmless. The harvest options (`--set`,
+`--until`, a date `--from`, ...) do not apply to a pull, and a date `--from`
+or `--until` with a stream source is an error. A pull fills only `papers`
+and `paper_categories`; `stats` needs the harvest log, which a pull does not
+copy, so run it on the producer. Takes the same `<db>.fetch-lock` as a
+harvest.
+
+The cursor is stored with the producer's id. A pull fails, and applies
+nothing, if the producer's id has changed (its database was created again)
+or its `head` is behind the cursor (its database went back to an earlier
+copy). Either way the rows it changes next would get `seq` values the
+cursor has already passed, and would never be pulled. `fetch --restart`
+forgets the cursor and pulls every row from 0. Rows the consumer holds that
+the producer no longer has are kept; for an exact copy, start a new consumer
+database. A restored copy keeps its id, so if the producer writes past the
+consumer's cursor before the consumer next pulls, neither check fires. After
+restoring a producer's database from a backup, give it a new id so its
+consumers fail and are restarted:
+
+```sh
+sqlite3 data/researcher.db "UPDATE papers_seq SET producer = lower(hex(randomblob(16)))"
+```
+
+A full pull of 1.08 million synthetic papers (about 1,350 bytes of title,
+authors and abstract each, one to three categories) from a `serve` on the
+same Mac took 124 s in one run and moved 1.95 GB in 108 pages. Reading the
+same pages with curl took 29 s, so most of the time is the consumer parsing
+and writing its database. Over a gigabit LAN, 1.95 GB adds about 16 s of
+transfer. A second pull with nothing new took 0.5 s. Later pulls move only
+the rows changed since.
+
+## Instances
+
+An instance is a directory holding one researcher's settings and data: its
+`config.toml`, database, profiles, digests and logs. `--instance <dir>`, or
+`RESEARCHER_INSTANCE`, selects one. Without it, the database is `researcher.db` (or `--db`, or
+`$RESEARCHER_DB`) and profiles are read from `profiles/`, both relative to
+the current directory, and the scripts use `data/`. In `crates/researcher/` that
+`profiles/` has no profiles of its own (only `profiles/examples/`, which is
+not read), so a judge run there needs `--profiles` or an instance.
+
+`<dir>/config.toml` must exist; every key in it is optional, and an unknown
+key is an error. Relative paths are relative to the instance directory.
+
+```toml
+db = "researcher.db"   # the defaults
+profiles = "profiles"
+digest = "digest"
+logs = "logs"
+
+# Where fetch gets papers: omitted, or source = "oai", harvests arXiv;
+# from = "<URL>" pulls another instance's stream instead.
+from = "http://producer.example:8095"
+
+[judge]
+url = "http://127.0.0.1:8090/v1"
+model = "Qwen/Qwen4-35B-A3B/gguf/q4_k_m"
+token_file = "judge-token"    # sent as the bearer token
+
+[autobahn]                    # match post and match feedback
+url = "https://autobahn.example"   # requests go to <url>/mcp
+token_file = "autobahn-token"      # this instance's autobahn token
+post_from = "2026-12-15"      # first UTC date to post flags; unset, nothing
+                              # is posted and daily.sh skips both commands
+```
+
+A flag or environment variable overrides `config.toml`: `--db` or
+`RESEARCHER_DB`, `--profiles`, `--digest-dir`, `--log-dir`, `--url` or
+`RESEARCHER_LLM_URL`, `--model` or `RESEARCHER_LLM_MODEL`, a URL given to
+`fetch --from`, and `RESEARCHER_LLM_TOKEN` over `token_file`. An exported
+`RESEARCHER_DB` therefore wins over the instance's database. The binary
+does not choose file names in the digest or log directory; the scripts do.
+`researcher --instance <dir> instance get <db|profiles|digest|logs|source|post-from>`
+prints a resolved setting (`post-from` prints an empty line when it is not
+set), and the scripts use it to find those
+directories. A path from `config.toml` or an instance default is printed
+absolute; one given by a flag or environment variable is printed as given.
+
+`scripts/daily.sh` and `scripts/backfill.sh` take `INSTANCE`. With it, every
+command gets `--instance`; the database, profiles, judge URL, model and token
+file come from `config.toml`; digests go to the instance's digest directory
+and logs to `<logs>/daily` or `<logs>/backfill`. If `config.toml` sets
+`from`, the daily fetch pulls from it. If it sets `[autobahn] post_from`,
+`daily.sh` runs `match feedback` and then `match post` after the digest (see
+Daily run). `DB`, `URL`, `MODEL`, `TOKEN_FILE`,
+`LOG_DIR` and `DIGEST_DIR` still override when set. With an instance,
+`TOKEN_FILE` has no default and the scripts do not check for a token, so
+`config.toml`'s `token_file` is used; a judge against the gateway with no
+token at all fails at the judge step, after the fetch.
+`scripts/install-daily.sh`
+takes `LABEL` (default `local.researcher.daily`) and `INSTANCE`, so agents
+for two instances can be installed side by side at different times.
+
+### Setting up a second instance
+
+This sets up a second instance, for example one on a laptop that judges
+papers against a different set of projects, which pulls paper metadata from
+the instance that harvests arXiv. Keep the instance directory outside this
+repository, so that its profiles, verdicts and digests are never committed
+here; data only flows from the producer to it.
+
+1. On the producer, run `serve` on an address the second machine can reach
+   (see above).
+2. Create the instance directory with its profiles and `config.toml`:
+
+   ```sh
+   mkdir -p ~/research-work/profiles
+   # Write ~/research-work/profiles/<project>.toml for each project;
+   # `researcher --instance ~/research-work profile check` validates them.
+   cat > ~/research-work/config.toml <<'TOML'
+   from = "http://producer.example:8095"
+
+   [judge]
+   url = "http://gateway.example/v1"
+   model = "Qwen/Qwen4-35B-A3B/gguf/q4_k_m"
+   token_file = "judge-token"
+
+   [autobahn]
+   url = "https://tracker.example"
+   token_file = "autobahn-token"
+   TOML
+   ```
+
+   Put the judge's bearer token in `~/research-work/judge-token` and this
+   instance's autobahn token in `~/research-work/autobahn-token`. Nothing is
+   posted until `[autobahn] post_from` is set.
+3. Pull once by hand; the first pull copies every paper:
+
+   ```sh
+   ../../target/release/researcher --instance ~/research-work fetch
+   ```
+
+4. Install its daily job under its own label, at a time after the
+   producer's daily run has fetched, so it pulls that day's papers:
+
+   ```sh
+   LABEL=local.researcher.work INSTANCE=~/research-work HOUR=8 MINUTE=0 \
+       scripts/install-daily.sh
+   ```
+
+   Its digests go to `~/research-work/digest/` and its logs to
+   `~/research-work/logs/daily/`. `LABEL=local.researcher.work
+   scripts/install-daily.sh --uninstall` removes it.
+
+## Debian package
+
+`cargo deb` builds `researcher_<version>-1_<arch>.deb` on Linux, and
+`.rack-release.sh` builds it into `dist/` (see Releasing). It
+installs:
+
+- `/usr/bin/researcher`;
+- `daily.sh`, `backfill.sh`, `post.sh`, `pull-profiles.sh` and `lib.sh` in
+  `/usr/share/researcher/scripts`,
+  with a file `/usr/share/researcher/packaged` that marks this copy. There,
+  `RESEARCHER` defaults to `/usr/bin/researcher` instead of
+  `../../target/release/researcher`, and the scripts exit 1 unless
+  `INSTANCE` is set (the `data/` defaults of `daily.sh` and `backfill.sh`
+  would be under `/usr/share/researcher`);
+- `researcher-daily.service`, `researcher-daily.timer`,
+  `researcher-daily-retry.timer`, `researcher-post.service`,
+  `researcher-post.timer`, `researcher-feedback.service`,
+  `researcher-feedback.timer` and `researcher-serve.service` in
+  `/usr/lib/systemd/system`.
+
+`postinst` creates the system user and group `researcher` if they do not
+exist, and leaves an existing user as it is. It creates
+`/var/lib/researcher` if it is missing. On a first install (no version of
+the package configured before, including after a purge), an existing
+`/var/lib/researcher` gets owner and group `researcher`. Upgrades, and a
+reinstall after `dpkg -r`, leave it alone, and nothing under it is changed.
+It also creates `/etc/researcher`. The package never enables, starts or
+restarts the units, on install or upgrade; removing it stops them.
+
+`researcher-daily.service` is a oneshot that runs `daily.sh` as
+`researcher` with `INSTANCE=/var/lib/researcher` and
+`HOME=/var/lib/researcher`, so git reads its configuration from the
+instance directory. ssh takes `~` from the passwd entry, not from `HOME`.
+`postinst` sets that to `/var/lib/researcher` when it creates the user, so
+a deploy key goes in `/var/lib/researcher/.ssh`. On a host whose passwd
+home is elsewhere, set the checkout's `core.sshCommand` to name the key and
+`UserKnownHostsFile` under `/var/lib/researcher`; `ProtectHome=yes` hides
+`/home`. Before the run it runs `pull-profiles.sh`, stopped after 10
+minutes: that runs `git pull --ff-only` in the git checkout holding the
+instance's profiles directory (`researcher instance get profiles`), and
+does nothing when that directory is not in a git checkout. If the pull
+fails, git's error is in the journal and the run goes on with the profiles
+the checkout has.
+`/etc/researcher/daily.env`, if present, sets `daily.sh`'s variables
+(`START`, `JOBS`, `WINDOW_DAYS`, ...); the package does not ship it. The
+unit mounts `/var/lib/researcher` before it starts, when fstab or a mount
+unit names it, and the start fails if it cannot be mounted. It runs with
+`ProtectSystem=strict`, writing only `/var/lib/researcher`.
+
+A digest directory outside the instance directory, such as one on a
+network share, needs a drop-in that lets the unit write it and, when it is
+a mount, requires it. `match digest` creates its directory, so a run with
+the share unmounted would write the digest under the empty mount point and
+record its flags as reported; with `RequiresMountsFor` the start fails
+instead, after the mount unit's timeout.
+
+```ini
+# /etc/systemd/system/researcher-daily.service.d/digest.conf
+[Unit]
+RequiresMountsFor=/mnt/share
+
+[Service]
+ReadWritePaths=/mnt/share
+```
+
+Run `systemctl daemon-reload` after adding it. `TimeoutStartSec=23h` stops
+a run 23 h after it starts, for example one blocked on a hard-mounted NFS
+share, so a run started at
+14:00 is stopped before the next day's start. A run started later (the
+retry timer, a catch-up at boot, a manual start) that is still going at
+14:00 makes that start do nothing. Verdicts stored before the stop are kept,
+and the next run's digest reports the flags this one did not. A judge
+backlog longer than 23 h is therefore stopped each day before its digest;
+set `START` in `daily.env` so the first run's judge window is short (the
+fetch still covers `WINDOW_DAYS`).
+
+`researcher-daily.timer` starts the service every day at 14:00 UTC, and,
+with `Persistent=true`, at boot if that time passed while the machine was
+off. `researcher-daily-retry.timer` starts it again at 20:00 UTC, to judge
+pairs left pending when the judge's server was unreachable; the judge skips
+pairs already judged, but the retry writes a second digest that day, named
+`<date>T<HHMMSS>Z.md` for the UTC time its digest step started, even when it
+has no new flags. The retry timer is enabled separately. A start while a
+run is in progress does nothing.
+
+A packaged instance's `config.toml` might read:
+
+```toml
+# /var/lib/researcher/config.toml
+profiles = "profiles-repo/profiles"   # a checkout of the profiles repository
+digest = "/mnt/share/digest"          # with the drop-in above
+
+[judge]
+url = "https://gateway.example:7420/v1"
+model = "Qwen/Qwen4-35B-A3B/gguf/q4_k_m"
+token_file = "judge-token"            # mode 0600, owned by researcher
+
+[autobahn]
+url = "http://127.0.0.1:7400"
+token_file = "autobahn-token"
+post_from = "2026-11-27"
+```
+
+The profiles checkout is cloned as `researcher` (git refuses a repository
+owned by another user), with a deploy key in `/var/lib/researcher/.ssh`
+and the git host's key in `/var/lib/researcher/.ssh/known_hosts`: the
+service has no terminal to accept it.
+
+`researcher-post.service` and `researcher-feedback.service` are oneshots
+that run `post.sh post` and `post.sh feedback` as `researcher`, with the
+daily service's `INSTANCE`, `HOME`, `daily.env` and sandbox. `post.sh` exits
+0 without running anything while `[autobahn] post_from` is unset, so an
+instance that does not post does not fail. Otherwise it runs `match post
+--if-free --skip-old` (with `--model "$MODEL"` when `daily.env` sets
+`MODEL`) or `match feedback --if-free`, and its exit status is
+the unit's; `SuccessExitStatus=3` makes a run skipped on a held lock a
+success. Neither unit pulls the profiles, and neither writes the digest
+directory, so both run while a digest share is unavailable. An exception is while a digest holds the
+database's write lock across a blocked write to the share: their writes
+then fail and are tried again after it. `researcher-post.timer` starts the
+post service every 2 minutes and `researcher-feedback.timer` the feedback
+service every hour, on the hour. `TimeoutStartSec` stops a hung post run
+after 10 minutes and a feedback run after 30. The package installs both
+timers disabled. On an instance that already posts, install the release,
+run `match post` once by hand and then enable them. On a new instance, enable them after its first
+judge run.
+
+```sh
+sudo -u researcher /usr/bin/researcher --instance /var/lib/researcher match post
+sudo systemctl enable --now researcher-post.timer researcher-feedback.timer
+journalctl -u researcher-post.service -u researcher-feedback.service
+```
+
+`researcher-serve.service` runs `researcher serve` on the instance as
+`researcher`, on the address in `/etc/researcher/serve.env`, which the
+package does not ship:
+
+```sh
+# /etc/researcher/serve.env: the host's LAN address
+LISTEN=192.0.2.10:7440
+```
+
+Without the file or `LISTEN` the start fails with a message in the journal,
+and systemd retries every 5 s (`Restart=on-failure`). The package installs
+the unit disabled, and it stays disabled until it is enabled
+(`systemctl enable --now researcher-serve`). An upgrade does not restart it,
+so run `systemctl restart researcher-serve` afterwards. It runs with
+`ProtectSystem=strict`, writing only `/var/lib/researcher`, for the
+database's `-shm` and `-wal` files.
+
+```sh
+sudo systemctl enable --now researcher-daily.timer        # start the schedule
+sudo systemctl enable --now researcher-daily-retry.timer  # optional 20:00 retry
+sudo systemctl start researcher-daily.service             # one run now; blocks until it ends
+journalctl -u researcher-daily.service                    # git pull and systemd's view
+ls /var/lib/researcher/logs/daily/                        # daily.sh's log, one file per day
+```
+
+## Test
+
+```sh
+cargo test -p researcher
+bash tests/scripts.sh
+```
+
+`tests/contract.rs` runs `match post` and `match feedback`'s calls against
+this repository's autobahn server, in the same process. `tests/autobahn.rs`
+runs them against a fake server that answers from captured responses and can
+fail in ways the real one does not on request.
+
+`tests/scripts.sh` runs `daily.sh`, `backfill.sh` and `post.sh` against a
+fake `researcher` binary in a scratch directory and checks the arguments each
+call gets. It makes no network request and does not touch `data/`.
+`daily.sh` and `backfill.sh` run on macOS and Linux; `install-daily.sh`
+is macOS only (launchd); on Linux the Debian package's systemd timer
+schedules `daily.sh`. rack-ci's `researcher` check (`.rack-ci.toml` at the
+root of the repository) runs both, with `cargo fmt` and `cargo clippy`, on
+the pi target for each pull request that can affect this crate.
+
+`DISPOSABLE_VM=1 bash tests/package.sh` builds the package with the repository's
+`.rack-release.sh`, installs it, and runs `researcher-daily.service`,
+`researcher-post.service`, `researcher-feedback.service` and
+`researcher-serve.service` against a scratch instance with a fake
+`researcher`, a local stub server and a local NFS export. It installs
+packages and changes users, `/etc` and `/var/lib/researcher`, so run it
+only in a disposable Debian 13 VM.
+
+### Releasing
+
+The crate keeps its own version, apart from the workspace's. A `v*` tag names
+the workspace version, and the repository's `.rack-release.sh` builds
+`autobahn-server` for every tag and `researcher` only when the apt repository
+does not have this crate's version yet. To release a change to this crate,
+raise `version` in its `Cargo.toml` (and `Cargo.lock`) in the same pull
+request; the next `v*` tag publishes it. Without the new version the tag
+publishes nothing for it, and the release log says `researcher <version> is
+already published`.
+
+## License
+
+Licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or
+the [MIT license](LICENSE-MIT), at your option. Unless you explicitly state
+otherwise, any contribution intentionally submitted for inclusion in this work
+by you, as defined in the Apache-2.0 license, shall be dual licensed as above,
+without any additional terms or conditions.

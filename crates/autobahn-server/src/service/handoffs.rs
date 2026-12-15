@@ -175,8 +175,9 @@ async fn fetch_handoff(conn: &mut SqliteConnection, id: &str) -> Result<Handoff>
 /// event. The caller checks the lease and owns the transaction.
 ///
 /// The handoff is a group handoff when its author's job is a job of one of
-/// the task's attempt groups: the job is `agent.session_id`, else `job`
-/// (the releasing job a `release_task` names).
+/// the task's attempt groups: the job is `agent.session_id`, or, when that
+/// is missing or fills no slot, `job` (the job the caller's lease belongs
+/// to).
 pub(crate) async fn insert_handoff(
     svc: &Service,
     conn: &mut SqliteConnection,
@@ -189,11 +190,11 @@ pub(crate) async fn insert_handoff(
     let id = new_id();
     let code = h.code.as_ref();
     let agent = h.agent.as_ref();
-    let job = agent.and_then(|a| a.session_id.as_deref()).or(job);
-    let group = match job {
-        Some(j) => slot_of_job(conn, &task.id, j).await?.map(|(g, _, _)| g),
-        None => None,
-    };
+    let session = agent.and_then(|a| a.session_id.as_deref());
+    let group = slot_job(conn, &task.id, &[session, job])
+        .await?
+        .map(|(_, g)| g);
+    let now = svc.clock.now();
     sqlx::query(
         "INSERT INTO handoffs (id, task_id, actor_id, body, repo, branch, commit_sha, agent, model, \
          session_id, machine, created_at, group_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -209,10 +210,15 @@ pub(crate) async fn insert_handoff(
     .bind(agent.and_then(|a| a.model.as_deref()))
     .bind(agent.and_then(|a| a.session_id.as_deref()))
     .bind(agent.and_then(|a| a.machine.as_deref()))
-    .bind(svc.clock.now())
+    .bind(now)
     .bind(&group)
     .execute(&mut *conn)
     .await?;
+    // A group handoff is never a task's current handoff; only non-group
+    // handoffs replace the task's indexed handoff sections.
+    if group.is_none() {
+        super::docs::replace_handoff_sections(conn, &task.id, &id, &h.body, now).await?;
+    }
     let mut data = json!({ "handoff_id": id, "code": code, "agent": agent_json(agent) });
     if let Some(g) = &group {
         data["group"] = json!(g);
@@ -220,6 +226,42 @@ pub(crate) async fn insert_handoff(
     svc.record(conn, Some(actor), scope(task), "handoff_written", data)
         .await?;
     fetch_handoff(conn, &id).await
+}
+
+/// The first of `jobs` that fills a slot of one of the task's groups, and
+/// its group.
+pub(crate) async fn slot_job(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    jobs: &[Option<&str>],
+) -> Result<Option<(String, String)>> {
+    for job in jobs {
+        if let Some(job) = job
+            && let Some((group, _, _)) = slot_of_job(conn, task_id, job).await?
+        {
+            return Ok(Some((job.to_string(), group)));
+        }
+    }
+    Ok(None)
+}
+
+/// The session id of `actor`'s newest `task_claimed` on the task: for a
+/// dispatched job, its job id.
+pub(crate) async fn newest_claim_session(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    actor_id: &str,
+) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar::<_, Option<String>>(
+        "SELECT json_extract(data, '$.agent.session_id') FROM events \
+         WHERE task_id = ? AND actor_id = ? AND kind = 'task_claimed' \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(task_id)
+    .bind(actor_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten())
 }
 
 /// Whether `actor` made the most recent claim on `task` and nobody holds a
@@ -280,8 +322,15 @@ impl Service {
                 task.reference
             )));
         }
-        let h = insert_handoff(self, &mut tx, actor, &task, handoff, None).await?;
-        // A handoff from a group's job ends the job's slot.
+        // The caller holds the lease or last held it. A handoff whose session
+        // id fills no slot belongs to the job of the caller's newest claim:
+        // it is stored as that job's group handoff, so it does not become
+        // the task's current handoff.
+        let job = newest_claim_session(&mut tx, &id, &actor.id).await?;
+        let h = insert_handoff(self, &mut tx, actor, &task, handoff, job.as_deref()).await?;
+        // A handoff naming a group's job ends the job's slot. One that only
+        // the claim ties to the job does not: it may be a stray checkpoint
+        // made while the job runs.
         if let Some(job) = handoff.agent.as_ref().and_then(|a| a.session_id.as_deref()) {
             end_job_slot(&mut tx, &task.id, job, now).await?;
         }

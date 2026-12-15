@@ -1,0 +1,37 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    # The user may exist already, created by hand; leave it as it is.
+    if ! getent group researcher >/dev/null; then
+        addgroup --system researcher
+    fi
+    if ! getent passwd researcher >/dev/null; then
+        adduser --system --ingroup researcher --home /var/lib/researcher \
+            --no-create-home --shell /usr/sbin/nologin researcher
+    fi
+    # The instance directory. It may be the mount point of a disk that is
+    # not mounted yet, or the mounted disk's root. On a first install (no
+    # version configured before, including after a purge; $2 is empty), an
+    # existing directory gets owner and group researcher. Upgrades, and a
+    # reinstall after dpkg -r, leave it as it is. Nothing under it is
+    # touched.
+    if [ -d /var/lib/researcher ]; then
+        if [ -z "$2" ]; then
+            chown researcher:researcher /var/lib/researcher
+        fi
+    else
+        install -d -o researcher -g researcher -m 0750 /var/lib/researcher
+    fi
+    # For daily.env (START, JOBS, WINDOW_DAYS), which the package does not
+    # ship.
+    install -d -m 0755 /etc/researcher
+fi
+
+#DEBHELPER#
+
+# No postinst snippet reloads systemd for units that are neither enabled
+# nor started. Reload so new and changed unit files apply.
+if [ "$1" = "configure" ] && [ -d /run/systemd/system ]; then
+    systemctl --system daemon-reload >/dev/null || true
+fi

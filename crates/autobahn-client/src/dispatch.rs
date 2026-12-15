@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 
 use crate::config::{Billing, Config, PushConfig, WorkerConfig};
 use crate::git::{PushTarget, Repo, ScopedValue, normalize_url};
+use crate::groups::GroupFile;
 use crate::jobfiles::{self, CANCEL_FILE, LOCK_FILE, Layout, Owner, Phase, Spec, State};
 use crate::procs;
 use crate::shared_state::{self, Isolation};
@@ -102,7 +103,7 @@ const STREAM_RESULT_TAIL_BYTES: u64 = 1024 * 1024;
 pub(crate) const HANDOFF_FILE_BYTES: u64 = 4 * MAX_HANDOFF_BODY as u64;
 /// Largest prompt passed as a command-line argument. Linux limits a single
 /// argument to 128 KiB; a longer prompt needs a stdin-mode command.
-const MAX_ARG_PROMPT: usize = 96 * 1024;
+pub(crate) const MAX_ARG_PROMPT: usize = 96 * 1024;
 /// Where the worker writes its handoff, relative to the worktree root. The
 /// supervisor reads it and deletes it before committing, so it never lands
 /// in the task's branch. A relative name, because a model given an absolute
@@ -217,6 +218,11 @@ pub struct Job {
     /// `finishing`, `stopping`, `uploading`, `recovering` or `done`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
+    /// The attempt group the job belongs to, and the slot it fills.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_slot: Option<i64>,
     /// Why the job ended, once `done`: `succeeded`, `failed`, `timed_out`,
     /// `canceled`, `start_failed`, `terminated` or `supervisor_lost`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -370,6 +376,53 @@ pub struct JobOptions {
     /// a handoff is refused when it differs from the handoff's `code.repo`
     /// (AB-192).
     pub repo_url: Option<String>,
+    /// The attempt group slot the job fills: the base, the repository, the
+    /// prompt and its sources come from the group file
+    /// (docs/design.md, "What a group job takes from the group").
+    pub group: Option<GroupJob>,
+}
+
+/// A slot of an attempt group to dispatch, with the group's file.
+#[derive(Debug, Clone)]
+pub struct GroupJob {
+    pub file: Arc<GroupFile>,
+    pub slot: i64,
+}
+
+/// A refusal of a group job that repeats until someone changes something:
+/// the resume pass stops for the group ([`crate::groups`]). Any other error
+/// is tried again at the next interval.
+#[derive(Debug)]
+pub struct Refusal {
+    pub msg: String,
+    /// The unfinished job on the task that the refusal names, if any.
+    pub job: Option<String>,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+impl Refusal {
+    pub(crate) fn of(e: anyhow::Error) -> anyhow::Error {
+        Refusal {
+            msg: format!("{e:#}"),
+            job: None,
+        }
+        .into()
+    }
+
+    fn has_job(task: &str, id: &str, phase: &Phase) -> anyhow::Error {
+        Refusal {
+            msg: format!("{task} already has a job on this machine (job {id}, phase {phase})"),
+            job: Some(id.to_string()),
+        }
+        .into()
+    }
 }
 
 /// How a [`Dispatcher`] is built beyond its config.
@@ -425,19 +478,55 @@ pub struct Dispatcher {
     state_dir: PathBuf,
     /// The client process's environment, captured once. Workers get a
     /// filtered copy.
-    parent_env: Vec<(String, String)>,
+    pub(crate) parent_env: Vec<(String, String)>,
     machine: Option<String>,
     /// Waits between retries of an attempt upload.
     retry_delays: Vec<Duration>,
     supervisor_program: PathBuf,
     hooks: Hooks,
     dispatch_hooks: DispatchHooks,
+    /// `(group_id, current_server)` pairs already logged as skipped by
+    /// `groups::resume_groups` because the group file's server differs.
+    skipped_server_groups: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 #[derive(Deserialize)]
 struct Claim {
     task: Value,
     latest_handoff: Option<Handoff>,
+}
+
+/// Where a job starts and what it pushes to ([`Dispatcher::choose_base`]).
+pub(crate) struct Base {
+    /// A commit, or `HEAD`.
+    pub rev: String,
+    pub desc: String,
+    pub remote: String,
+    pub remote_branch: String,
+    /// The URL the job's remote must fetch from, checked again at spawn
+    /// (`Spec::remote_url`).
+    pub remote_url: Option<String>,
+    /// The code of the job's failure handoffs.
+    pub code: Option<CodeRef>,
+    pub warnings: Vec<String>,
+}
+
+/// Who wrote the parts of the prompt `render_prompt` makes.
+pub(crate) fn prompt_sources_of(task: &Value, handoff: Option<&Handoff>) -> Vec<TextSource> {
+    let mut out = Vec::new();
+    if let Some(author) = task["created_by"].as_str() {
+        out.push(TextSource {
+            author: author.to_string(),
+            model: None,
+        });
+    }
+    if let Some(h) = handoff {
+        out.push(TextSource {
+            author: h.author.clone(),
+            model: h.agent.as_ref().and_then(|a| a.model.clone()),
+        });
+    }
+    out
 }
 
 /// What `dispatch` decides before the supervisor runs (its steps 6 and 7).
@@ -529,10 +618,21 @@ impl Dispatcher {
                 .unwrap_or_else(supervisor::own_program),
             hooks: opts.hooks,
             dispatch_hooks: opts.dispatch_hooks,
+            skipped_server_groups: std::sync::Mutex::new(std::collections::HashSet::new()),
         })
     }
 
-    fn layout(&self) -> Layout {
+    /// Record that `groups::resume_groups` skipped `group` for `server`;
+    /// returns `true` the first time for this `(group, server)` pair so the
+    /// caller logs it once.
+    pub(crate) fn note_skipped_server_group(&self, group: &str, server: &str) -> bool {
+        self.skipped_server_groups
+            .lock()
+            .unwrap()
+            .insert((group.to_string(), server.to_string()))
+    }
+
+    pub(crate) fn layout(&self) -> Layout {
         Layout::new(&self.state_dir)
     }
 
@@ -545,7 +645,7 @@ impl Dispatcher {
 
     /// This client's Claude Code profile, as [`jobfiles::profile_dir`] names
     /// it.
-    fn profile(&self) -> Option<String> {
+    pub(crate) fn profile(&self) -> Option<String> {
         jobfiles::profile_dir(self.env_var("CLAUDE_CONFIG_DIR"), self.env_var("HOME"))
     }
 
@@ -553,7 +653,7 @@ impl Dispatcher {
     /// client's Claude Code profile and its config file. `None` when the
     /// profile cannot be told (`CLAUDE_CONFIG_DIR` and `HOME` both unset);
     /// `notices` then never reports the job without `--any-profile`.
-    fn dispatcher_id(&self) -> Option<jobfiles::DispatcherId> {
+    pub(crate) fn dispatcher_id(&self) -> Option<jobfiles::DispatcherId> {
         let get = |k: &str| self.env_var(k);
         Some(jobfiles::DispatcherId {
             profile: self.profile()?,
@@ -569,7 +669,7 @@ impl Dispatcher {
 
     /// Whether this process may act as a finder: never in a dispatched
     /// worker's own client.
-    fn may_find(&self) -> bool {
+    pub(crate) fn may_find(&self) -> bool {
         !in_worker(&self.parent_env)
     }
 
@@ -615,7 +715,7 @@ impl Dispatcher {
         warnings
     }
 
-    fn current(&self) -> Arc<Config> {
+    pub(crate) fn current(&self) -> Arc<Config> {
         self.live.lock().unwrap().clone()
     }
 
@@ -658,7 +758,7 @@ impl Dispatcher {
 
     /// `server` for a config already read, so a caller that holds a
     /// snapshot takes the URL from it rather than re-reading the file.
-    fn server_of(&self, cfg: &Config) -> String {
+    pub(crate) fn server_of(&self, cfg: &Config) -> String {
         if self.server_pinned {
             return self.start_server.clone();
         }
@@ -740,7 +840,7 @@ impl Dispatcher {
 
     /// A sentence naming worker `name`'s `env` variables that the client's
     /// environment does not set, or `None` when it sets them all.
-    fn missing_env_message(&self, name: &str, w: &WorkerConfig) -> Option<String> {
+    pub(crate) fn missing_env_message(&self, name: &str, w: &WorkerConfig) -> Option<String> {
         let missing = self.missing_env(w);
         if missing.is_empty() {
             return None;
@@ -771,7 +871,7 @@ impl Dispatcher {
     }
 
     /// Jobs on `task` that are not `done`, as (id, phase).
-    fn unfinished_on_task(&self, task: &str) -> Vec<(String, Phase)> {
+    pub(crate) fn unfinished_on_task(&self, task: &str) -> Vec<(String, Phase)> {
         let layout = self.layout();
         layout
             .job_ids()
@@ -786,15 +886,16 @@ impl Dispatcher {
 
     /// As [`Self::unfinished_on_task`], with `task` the server's current ref,
     /// and also jobs recorded under a former ref of the same task (a job
-    /// dispatched as AB-12 before AB was renamed). A recorded ref that
-    /// differs from `task` but has the same number is resolved with
-    /// `get_task`; one that cannot be resolved is not counted.
-    async fn unfinished_on_resolved_task(
+    /// dispatched as AB-12 before AB was renamed, or before it was merged
+    /// into another project, which changes the number too). A recorded ref
+    /// with another key than `task`'s is resolved with `get_task`; one that
+    /// cannot be resolved is not counted.
+    pub(crate) async fn unfinished_on_resolved_task(
         &self,
         task: &str,
         tracker: &Tracker,
     ) -> Vec<(String, Phase)> {
-        let number = |r: &str| r.rsplit_once('-').map(|(_, n)| n.to_string());
+        let key = |r: &str| r.rsplit_once('-').map(|(k, _)| k.to_ascii_uppercase());
         let layout = self.layout();
         let mut out = Vec::new();
         for id in layout.job_ids() {
@@ -806,7 +907,7 @@ impl Dispatcher {
             }
             let same = if s.job.task.eq_ignore_ascii_case(task) {
                 true
-            } else if number(&s.job.task) == number(task) {
+            } else if key(&s.job.task) != key(task) {
                 match tracker
                     .call::<Value>("get_task", json!({ "task": s.job.task, "detail": "full" }))
                     .await
@@ -865,7 +966,15 @@ impl Dispatcher {
             }
             // A failed dispatch has no job, so the warnings go in the error.
             Err(e) if !warnings.is_empty() => {
-                Err(anyhow::anyhow!("{e:#} (warnings: {})", warnings.join("; ")))
+                let msg = format!("{e:#} (warnings: {})", warnings.join("; "));
+                Err(match e.downcast_ref::<Refusal>() {
+                    Some(r) => Refusal {
+                        msg,
+                        job: r.job.clone(),
+                    }
+                    .into(),
+                    None => anyhow!(msg),
+                })
             }
             Err(e) => Err(e),
         }
@@ -888,15 +997,17 @@ impl Dispatcher {
         if opts.require_env
             && let Some(m) = &missing_env_msg
         {
-            bail!("{m}; {MISSING_ENV_FIX}");
+            return Err(Refusal::of(anyhow!("{m}; {MISSING_ENV_FIX}")));
         }
-        let token = w.resolve_token(worker, &self.parent_env)?;
+        let token = w
+            .resolve_token(worker, &self.parent_env)
+            .map_err(Refusal::of)?;
         // A `gateway = true` worker's inference goes to the `[gateway]`
         // endpoint. Resolve the URL and read the token file here, before
         // the claim, so a missing or unreadable token file fails the
         // dispatch with the task unchanged (docs/inference-gateway.md, A2).
         let gateway_env = if w.gateway {
-            cfg.gateway.resolve(worker)?
+            cfg.gateway.resolve(worker).map_err(Refusal::of)?
         } else {
             Vec::new()
         };
@@ -941,14 +1052,14 @@ impl Dispatcher {
                         continue;
                     }
                     if matches!(st.phase, Phase::Unknown(_)) || st.schema > jobfiles::SCHEMA {
-                        bail!("{task} already has a job on this machine (job {id}, phase {phase})");
+                        return Err(Refusal::has_job(task, &id, &phase));
                     }
                     self.find(&id, lock, Some(task_lock.try_clone()?), st)
                         .await?;
                     bail!("job {id} on {task} is being recovered; dispatch again when it is done");
                 }
                 None => {
-                    bail!("{task} already has a job on this machine (job {id}, phase {phase})")
+                    return Err(Refusal::has_job(task, &id, &phase));
                 }
             }
         }
@@ -958,6 +1069,18 @@ impl Dispatcher {
             .await?;
         if let Some(holder) = current["task"]["lease_holder"].as_str() {
             bail!("{task} is leased by {holder}; it can be dispatched once released");
+        }
+        if let Some(g) = &opts.group {
+            let now = crate::groups::task_text_sha256(&current["task"]);
+            if now != g.file.task_text_sha256 {
+                return Err(Refusal::of(anyhow!(
+                    "the title, body or acceptance criteria of {task} changed since group {} was \
+                     made, and every job of a group runs the same prompt; restore the text, or \
+                     abandon the group with cancel_job {}",
+                    g.file.id,
+                    g.file.id
+                )));
+            }
         }
         let prior_state = current["task"]["state"]
             .as_str()
@@ -1003,6 +1126,8 @@ impl Dispatcher {
             last_progress_ms: None,
             last_progress: None,
             stopped_after_result: false,
+            group: None,
+            group_slot: None,
         };
         let mut st = State::new(job, prior_state.clone(), worker_actor.clone());
         st.dispatcher = self.dispatcher_id().map(|mut d| {
@@ -1012,6 +1137,9 @@ impl Dispatcher {
             }
             d
         });
+        if let Some(g) = &opts.group {
+            st.set_group(&g.file.id, g.slot);
+        }
         let ctl_lock = self.create_ctl(&id, &mut st)?;
         let ctl = layout.ctl(&id);
         let abandon = |id: &str| {
@@ -1032,13 +1160,13 @@ impl Dispatcher {
             session_id: Some(id.clone()),
             machine: self.machine.clone(),
         };
-        let claim: Claim = match tracker
-            .call(
-                "claim_task",
-                json!({ "task": task, "lease_minutes": LEASE_MINUTES, "agent": agent }),
-            )
-            .await
-        {
+        let mut claim_args =
+            json!({ "task": task, "lease_minutes": LEASE_MINUTES, "agent": agent });
+        if let Some(g) = &opts.group {
+            claim_args["group"] = json!(g.file.id);
+            claim_args["slot"] = json!(g.slot);
+        }
+        let claim: Claim = match tracker.call("claim_task", claim_args).await {
             Ok(c) => c,
             Err(e) => {
                 abandon(&id);
@@ -1057,13 +1185,20 @@ impl Dispatcher {
             let note = crate::lease::release_note_with(&id, &format!("dispatch failed: {e:#}"));
             let tracker = tracker.clone();
             let task = task.to_string();
+            let job = id.clone();
             async move {
                 // Give the task back, in the state it was in, so it does
                 // not sit leased by a worker that never started.
                 let _: Result<Value> = tracker
                     .call(
                         "release_task",
-                        json!({ "task": task, "state": state, "note": note }),
+                        json!({
+                            "task": task,
+                            "state": state,
+                            "note": note,
+                            "job": job,
+                            "job_outcome": "not_started",
+                        }),
                     )
                     .await;
             }
@@ -1074,7 +1209,9 @@ impl Dispatcher {
         // `--repo` directory, which need not be a clone of the project's
         // repository, and pushes nothing, so it is not anchored.
         let prepared = async {
-            let project_repo = if let Some(url) = &opts.repo_url {
+            let project_repo = if opts.group.is_some() {
+                None
+            } else if let Some(url) = &opts.repo_url {
                 Some(url.clone())
             } else if opts.no_push {
                 None
@@ -1092,6 +1229,7 @@ impl Dispatcher {
                 &worktree,
                 project_repo.as_deref(),
                 opts.repo_url.is_some(),
+                opts.group.as_ref().map(|g| g.file.as_ref()),
             )
             .await
         };
@@ -1104,19 +1242,22 @@ impl Dispatcher {
             }
         };
         prepared.warnings.extend(missing_env_msg);
-        let mut prompt_sources = Vec::new();
-        if let Some(author) = claim.task["created_by"].as_str() {
-            prompt_sources.push(TextSource {
-                author: author.to_string(),
-                model: None,
-            });
-        }
-        if let Some(h) = &claim.latest_handoff {
-            prompt_sources.push(TextSource {
-                author: h.author.clone(),
-                model: h.agent.as_ref().and_then(|a| a.model.clone()),
-            });
-        }
+        let (prompt_sources, prompt_template, prompt_template_version) = match &opts.group {
+            Some(g) => (
+                g.file.prompt_sources.clone(),
+                g.file.prompt_template.clone(),
+                g.file.prompt_template_version.clone(),
+            ),
+            None => {
+                let name = prompt_template_name(&claim.task);
+                (
+                    prompt_sources_of(&claim.task, claim.latest_handoff.as_ref()),
+                    name.to_string(),
+                    prompt_template_version_of(name),
+                )
+            }
+        };
+        let mcp_servers = cfg.mcp_servers(&w);
         let timeout = w.max_duration();
         let mut cfg = w.clone();
         cfg.token = None;
@@ -1134,8 +1275,8 @@ impl Dispatcher {
             machine: self.machine.clone(),
             prompt: prepared.prompt.clone(),
             prompt_sources,
-            prompt_template: prompt_template_name(&claim.task).to_string(),
-            prompt_template_version: prompt_template_version_of(prompt_template_name(&claim.task)),
+            prompt_template,
+            prompt_template_version,
             program: prepared.program.clone(),
             args: prepared.args.clone(),
             stdin_prompt: prepared.stdin_prompt,
@@ -1160,6 +1301,7 @@ impl Dispatcher {
             no_push: opts.no_push,
             push: self.current().push.clone(),
             sweep: self.current().sweep.clone(),
+            autobahn_mcp_servers: mcp_servers,
         };
         st.job.branch = prepared.branch.clone();
         st.job.base = prepared.base_desc.clone();
@@ -1251,7 +1393,7 @@ impl Dispatcher {
                 return Ok(lock);
             }
             if let Some((id, phase)) = self.unfinished_on_task(task).first() {
-                bail!("{task} already has a job on this machine (job {id}, phase {phase})");
+                return Err(Refusal::has_job(task, id, phase));
             }
             if started.elapsed() >= wait {
                 bail!("{task} already has a dispatch in progress on this machine");
@@ -1266,7 +1408,7 @@ impl Dispatcher {
     /// [`INTERRUPTED_DISPATCH_WAIT`] for it to reach `done`. `Ok(true)` when
     /// it did; `Ok(false)` for any other job, or one still not done, which
     /// the later steps refuse as before.
-    async fn settle_interrupted_dispatch(&self, id: &str) -> Result<bool> {
+    pub(crate) async fn settle_interrupted_dispatch(&self, id: &str) -> Result<bool> {
         let ctl = self.layout().ctl(id);
         let from_dispatch =
             |s: &State| s.recovering_from.as_ref().unwrap_or(&s.phase) == &Phase::Dispatching;
@@ -1390,7 +1532,13 @@ impl Dispatcher {
                         let _: Result<Value> = tracker
                             .call(
                                 "release_task",
-                                json!({ "task": task, "state": state, "note": crate::lease::release_note_with(id, &format!("dispatch failed: the supervisor did not start ({status})")) }),
+                                json!({
+                                    "task": task,
+                                    "state": state,
+                                    "note": crate::lease::release_note_with(id, &format!("dispatch failed: the supervisor did not start ({status})")),
+                                    "job": id,
+                                    "job_outcome": "not_started",
+                                }),
                             )
                             .await;
                         let _ = std::fs::remove_dir_all(layout.job_dir(id));
@@ -1421,7 +1569,7 @@ impl Dispatcher {
                 }
             }
             if started.elapsed() >= limit {
-                let _ = std::fs::write(ctl.join(CANCEL_FILE), b"");
+                let _ = std::fs::write(ctl.join(jobfiles::START_TIMEOUT_FILE), b"");
                 bail!(
                     "job {id}: the supervisor did not report the worker started within {limit:?}; \
                      a cancel was requested. See {} and use wait_job with job id {id}.",
@@ -1460,7 +1608,7 @@ impl Dispatcher {
 
     /// Read job `id`'s state, starting its recovery if its owner is dead
     /// and `find` is set.
-    async fn observe(&self, id: &str, find: bool) -> Result<State> {
+    pub(crate) async fn observe(&self, id: &str, find: bool) -> Result<State> {
         if id.is_empty() || id.starts_with('.') || id.contains('/') {
             bail!("no job {id:?} on this machine");
         }
@@ -1602,7 +1750,7 @@ impl Dispatcher {
     /// it to this client's profile again (AB-99). A dispatched worker's own
     /// client does not mark: its caller is not the lead. Nor does a client
     /// whose profile cannot be told. See [`jobfiles::mark_reported`].
-    async fn note_delivered(&self, job: &Job) {
+    pub(crate) async fn note_delivered(&self, job: &Job) {
         if self.may_find()
             && job.end.as_deref().is_some_and(|e| e != "succeeded")
             && let Some(profile) = self.profile()
@@ -1770,30 +1918,25 @@ impl Dispatcher {
         left
     }
 
-    /// The checks and choices `dispatch` makes before the worktree exists:
-    /// the base, the branches, the prompt, the handoff-path check, hook
-    /// isolation, and the command. `project_repo` is the repository URL
-    /// recorded on the task's project, if any, or the dispatch's `repo_url`
-    /// when `from_dispatch`.
-    #[allow(clippy::too_many_arguments)]
-    async fn prepare(
+    /// The commit a job starts from, the branch it pushes to, and the
+    /// remote: from the task's latest handoff, else the default branch of
+    /// the remote that fetches from `project_repo` (the repository URL
+    /// recorded on the task's project, or the dispatch's `repo_url` when
+    /// `from_dispatch`), else of the default remote.
+    pub(crate) async fn choose_base(
         &self,
         repo: &Repo,
-        w: &WorkerConfig,
-        worker: &str,
         task: &str,
-        claim: &Claim,
-        id: &str,
-        worktree: &Path,
+        latest_handoff: Option<&Handoff>,
         project_repo: Option<&str>,
         from_dispatch: bool,
-    ) -> Result<Prepared> {
+    ) -> Result<Base> {
         // Start from the latest handoff's commit when it is in this
         // repository, else from HEAD. The handoff's branch, when it names
         // one, is kept even if the task's ref has changed since (a project
         // rename turns AB-12 into AUTOBAHN-12, and the work stays on
         // task/ab-12); only a task without one gets task/<current ref>.
-        let code = claim.latest_handoff.as_ref().and_then(|h| h.code.clone());
+        let code = latest_handoff.and_then(|h| h.code.clone());
         let mut warnings = Vec::new();
         let mut base = "HEAD".to_string();
         let mut remote_branch = format!("task/{}", task.to_ascii_lowercase());
@@ -1889,6 +2032,106 @@ impl Dispatcher {
                 }
             }
         };
+        Ok(Base {
+            rev: base,
+            desc: base_desc,
+            remote,
+            remote_branch,
+            remote_url,
+            code,
+            warnings,
+        })
+    }
+
+    /// What [`Self::choose_base`] is for a group job: the group file's base
+    /// commit and repository URL, whose remote is looked up for each job,
+    /// and a branch of the job's own.
+    async fn group_base(&self, repo: &Repo, task: &str, g: &GroupFile, id: &str) -> Result<Base> {
+        let remote = find_remote(repo, &g.repo).await.map_err(|e| {
+            Refusal::of(e.context(format!(
+                "group {} pushes to {}, the repository chosen when it was made (an earlier job's \
+                 worker can leave a `git remote set-url` or `url.<base>.insteadOf` in the \
+                 repository's config)",
+                g.id, g.repo
+            )))
+        })?;
+        let present = async || {
+            repo.git(&["cat-file", "-e", &format!("{}^{{commit}}", g.base_commit)])
+                .await
+        };
+        repo.git(&["fetch", "--quiet", "--", &remote]).await?;
+        // The fetch brought back the remote-tracking refs of the group's
+        // earlier jobs, which their ends deleted (`forget_group_branch` in
+        // supervisor.rs).
+        let earlier = crate::groups::job_branch(task, &g.id, "");
+        let refs = repo
+            .git(&[
+                "for-each-ref",
+                "--format=%(refname)",
+                &format!("refs/remotes/{remote}/{earlier}*"),
+            ])
+            .await?;
+        for r in refs.lines() {
+            repo.git(&["update-ref", "-d", r]).await?;
+        }
+        present()
+            .await
+            .with_context(|| format!("the group's base commit {} is gone", g.base_commit))?;
+        Ok(Base {
+            rev: g.base_commit.clone(),
+            desc: format!("group {} base {}", g.id, g.base_commit),
+            remote,
+            remote_branch: crate::groups::job_branch(task, &g.id, id),
+            remote_url: Some(g.repo.clone()),
+            code: Some(CodeRef {
+                repo: g.repo.clone(),
+                branch: None,
+                commit: g.base_commit.clone(),
+            }),
+            warnings: Vec::new(),
+        })
+    }
+
+    /// The checks and choices `dispatch` makes before the worktree exists:
+    /// the base, the branches, the prompt, the handoff-path check, hook
+    /// isolation, and the command. `project_repo` is the repository URL
+    /// recorded on the task's project, if any, or the dispatch's `repo_url`
+    /// when `from_dispatch`.
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare(
+        &self,
+        repo: &Repo,
+        w: &WorkerConfig,
+        worker: &str,
+        task: &str,
+        claim: &Claim,
+        id: &str,
+        worktree: &Path,
+        project_repo: Option<&str>,
+        from_dispatch: bool,
+        group: Option<&GroupFile>,
+    ) -> Result<Prepared> {
+        let Base {
+            rev: base,
+            desc: base_desc,
+            remote,
+            remote_branch,
+            remote_url,
+            code,
+            warnings,
+        } = match group {
+            Some(g) => self.group_base(repo, task, g, id).await?,
+            None => {
+                self.choose_base(
+                    repo,
+                    task,
+                    claim.latest_handoff.as_ref(),
+                    project_repo,
+                    from_dispatch,
+                )
+                .await?
+            }
+        };
         // A branch checked out in another worktree cannot be checked out
         // again, so a worker that would collide gets its own local name.
         // It still pushes to remote_branch, through its upstream config.
@@ -1917,7 +2160,10 @@ impl Dispatcher {
         let wt = worktree.to_str().context("worktree path is not UTF-8")?;
         let _ = wt;
         // The checks that refuse a dispatch run before the worktree exists.
-        let prompt = render_prompt(task, &claim.task, claim.latest_handoff.as_ref());
+        let prompt = match group {
+            Some(g) => g.prompt.clone(),
+            None => render_prompt(task, &claim.task, claim.latest_handoff.as_ref()),
+        };
         let job_dir = worktree.parent().context("worktree has no parent")?;
         let trajectory_dir = job_dir.join(TRAJECTORY_DIR);
         std::fs::create_dir_all(&trajectory_dir)?;
@@ -2139,16 +2385,35 @@ impl Dispatcher {
     /// The service passes [`RUNNING_RESUME_BUDGET`] (docs/design.md, "The
     /// client service").
     pub async fn resume_pending_attempts_with(&self, policy: RetryPolicy) -> Vec<String> {
-        let server_now = self.server();
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(self.state_dir.join("jobs"))
             .map(|rd| rd.flatten().map(|e| e.path()).collect())
             .unwrap_or_default();
+        dirs.extend(
+            self.done_pending_attempt_dirs(self.layout().job_ids())
+                .await,
+        );
+        self.upload_pending_attempt_dirs(dirs, policy).await
+    }
+
+    /// Upload the pending attempts of `ids` whose jobs are `done` and whose
+    /// supervisor lock is free, retrying each upload under `policy`. Returns
+    /// the attempt ids recorded.
+    pub(crate) async fn resume_pending_attempts_for(
+        &self,
+        ids: Vec<String>,
+        policy: RetryPolicy,
+    ) -> Vec<String> {
+        let dirs = self.done_pending_attempt_dirs(ids).await;
+        self.upload_pending_attempt_dirs(dirs, policy).await
+    }
+
+    async fn done_pending_attempt_dirs(&self, mut todo: Vec<String>) -> Vec<PathBuf> {
         // Control directories whose job is done and whose lock is free; a
         // live owner or a recovery uploads its own. One whose lock is held
         // and that has a pending attempt is tried again for up to
         // RESUME_LOCK_WAIT.
         let layout = self.layout();
-        let mut todo = layout.job_ids();
+        let mut dirs = Vec::new();
         let mut retry = LockRetry::default();
         loop {
             let mut busy = Vec::new();
@@ -2169,6 +2434,15 @@ impl Dispatcher {
             }
             todo = busy;
         }
+        dirs
+    }
+
+    async fn upload_pending_attempt_dirs(
+        &self,
+        dirs: Vec<PathBuf>,
+        policy: RetryPolicy,
+    ) -> Vec<String> {
+        let server_now = self.server();
         let mut recorded = Vec::new();
         for dir in dirs {
             clean_stale_tmp(&dir);
@@ -3087,7 +3361,13 @@ pub(crate) async fn release_after_finish(
     let released: Result<Value> = tracker
         .call(
             "release_task",
-            json!({ "task": task, "state": state, "handoff": handoff, "note": note }),
+            json!({
+                "task": task,
+                "state": state,
+                "handoff": handoff,
+                "note": note,
+                "job": agent.session_id,
+            }),
         )
         .await;
     if let Err(err) = released {
@@ -3125,6 +3405,17 @@ pub(crate) async fn release_after_finish(
     })
 }
 
+/// Whether a worker is an Antigravity (`agy`) worker whose transcript must
+/// never be sent to the server (neither as an attempt trajectory nor in a
+/// fallback handoff). Covers both `trajectory_format =
+/// "antigravity-stream-json"` and workers configured with `agent =
+/// "antigravity"` without a trajectory format (whose stream goes to
+/// `worker.log`).
+pub(crate) fn is_antigravity_worker(agent: &str, trajectory_format: Option<&str>) -> bool {
+    trajectory_format == Some(autobahn_types::ANTIGRAVITY_STREAM)
+        || agent.eq_ignore_ascii_case("antigravity")
+}
+
 /// Read the trajectory into `attempt`, dropping it if the request would be
 /// over the server's body limit. Returns notes for the job's warnings.
 pub(crate) fn attach_trajectory(
@@ -3144,6 +3435,16 @@ pub(crate) fn attach_trajectory(
     // model than the one asked for.
     attempt.served_models =
         served_models_of_files(&dir, only, attempt.trajectory_format.as_deref());
+    // Antigravity streams are usage-only: record counts without uploading
+    // transcript content (AB-592).
+    if is_antigravity_worker(&attempt.agent.agent, attempt.trajectory_format.as_deref()) {
+        if attempt.trajectory_format.as_deref() == Some(autobahn_types::ANTIGRAVITY_STREAM) {
+            attempt.usage = usage_of_files(&dir, only, attempt.trajectory_format.as_deref());
+        }
+        attempt.trajectory = None;
+        attempt.trajectory_format = None;
+        return notes;
+    }
     match read_trajectory(
         &dir,
         only,
@@ -3181,9 +3482,10 @@ pub(crate) fn attach_trajectory(
 }
 
 /// Usage read from the trajectory files, one line at a time. A line over
-/// `MAX_USAGE_LINE` bytes is skipped, so memory use is at most one such line
-/// however large the files are. `None` if the format has none or a file is
-/// not a readable regular file with UTF-8 lines.
+/// `MAX_USAGE_LINE` bytes or not valid UTF-8 is skipped, so memory use is at
+/// most one such line however large the files are and a truncated line from a
+/// killed process does not drop earlier counts. `None` if the format has none
+/// or a file is not a readable regular file.
 fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Option<usage::Usage> {
     let mut ex = usage::LineExtractor::new(format?)?;
     feed_trajectory_files(dir, only, &mut |l| ex.feed(l)).and_then(|_| ex.finish())
@@ -3205,9 +3507,18 @@ fn served_models_of_files(
     feed_trajectory_files(dir, only, &mut |l| ex.feed(l)).map(|_| ex.finish())
 }
 
+/// The job's trajectory files, in order.
+pub(crate) fn trajectory_files(job_dir: &Path, stdout_only: bool) -> Vec<PathBuf> {
+    let only = stdout_only.then_some(TRAJECTORY_STDOUT_FILE);
+    list_trajectory_files(&job_dir.join(TRAJECTORY_DIR), only)
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect()
+}
+
 /// Feed every trajectory file's lines to `ex`, skipping lines over
-/// `MAX_USAGE_LINE` bytes. `None` when a file is not a readable regular file
-/// or a line is not UTF-8.
+/// `MAX_USAGE_LINE` bytes or not valid UTF-8. `None` when a file is not a
+/// readable regular file.
 fn feed_trajectory_files(dir: &Path, only: Option<&str>, ex: &mut impl FnMut(&str)) -> Option<()> {
     use std::os::unix::fs::OpenOptionsExt;
     for (path, _) in list_trajectory_files(dir, only) {
@@ -3226,8 +3537,8 @@ fn feed_trajectory_files(dir: &Path, only: Option<&str>, ex: &mut impl FnMut(&st
 
 /// Pass each line of `r` to `feed`, without its `\n` or `\r\n`, skipping
 /// lines over `max` bytes (counting a `\r` before the newline) without
-/// holding them. `None` on a read error or a
-/// line that is not UTF-8.
+/// holding them, and skipping lines that are not valid UTF-8 (for example a
+/// mid-character truncation when a worker is killed). `None` on a read error.
 fn feed_lines(mut r: impl std::io::BufRead, max: usize, mut feed: impl FnMut(&str)) -> Option<()> {
     use std::io::{BufRead, Read};
     let mut buf = Vec::new();
@@ -3250,7 +3561,10 @@ fn feed_lines(mut r: impl std::io::BufRead, max: usize, mut feed: impl FnMut(&st
             r.skip_until(b'\n').ok()?;
             continue;
         }
-        feed(std::str::from_utf8(&buf).ok()?);
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        feed(line);
     }
 }
 
@@ -3558,12 +3872,66 @@ fn stream_result(p: &Path) -> Option<String> {
     })
 }
 
+/// How to build a fallback handoff when the worker wrote none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FallbackKind {
+    /// Standard worker: include the Claude `result` text or tail of stdout/stderr.
+    Standard,
+    /// Antigravity (`agy`) worker: never include raw stdout or `worker.log`
+    /// text; include only the last `result` event's `status` and
+    /// `finished_reason`, the exit status, and the local path of the log.
+    Antigravity,
+}
+
+/// From the last `{"event":"result"}` line in an Antigravity stream-json
+/// file: only its `result.status` and `result.finished_reason`. `response`
+/// and `error` are intentionally omitted because either can hold transcript
+/// text. Bounded to the last `STREAM_RESULT_TAIL_BYTES`.
+fn agy_stream_result(p: &Path) -> Option<(Option<String>, Option<String>)> {
+    let mut b = tail_regular(p, STREAM_RESULT_TAIL_BYTES + 1)?;
+    let mut skip_first = false;
+    if b.len() as u64 > STREAM_RESULT_TAIL_BYTES {
+        let before = b.remove(0);
+        skip_first = before != b'\n';
+    }
+    let text = String::from_utf8_lossy(&b);
+    let mut lines = text.lines();
+    if skip_first {
+        lines.next();
+    }
+    let v = lines.rev().find_map(|l| {
+        if !l.contains("\"result\"") {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_str(l).ok()?;
+        (v["event"] == "result").then_some(v)
+    })?;
+    // Only a short token is passed on: these fields go to the server, and
+    // free text in them could quote the transcript.
+    let clean = |s: Option<&str>| {
+        s.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+            let token = s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b));
+            if token { s } else { "unrecognised" }.to_string()
+        })
+    };
+    let status = clean(v["result"]["status"].as_str());
+    let finished_reason = clean(v["result"]["finished_reason"].as_str());
+    Some((status, finished_reason))
+}
+
 /// The handoff the worker wrote. If it wrote none (or its handoff file was
 /// too long to use, in which case `written_note` replaces the first
-/// sentence): the tail of `log`, preceded,
-/// when `stdout` is given, by the `result` text of its last result line, or
-/// `Claude Code ended with <subtype>` if that line has no `result`, or the
-/// tail of `stdout` if it has no result line or is not a regular file.
+/// sentence):
+/// - For [`FallbackKind::Standard`]: the tail of `log`, preceded,
+///   when `stdout` is given, by the `result` text of its last result line, or
+///   `Claude Code ended with <subtype>` if that line has no `result`, or the
+///   tail of `stdout` if it has no result line or is not a regular file.
+/// - For [`FallbackKind::Antigravity`]: never tails `stdout` or `log`; builds
+///   the text only from the last `result` event's `status` and
+///   `finished_reason`, `exit_code`, and the local path(s) of the log.
+///
 /// Capped at the server's limit.
 pub(crate) fn handoff_body(
     written: Option<&str>,
@@ -3571,34 +3939,79 @@ pub(crate) fn handoff_body(
     stdout: Option<&Path>,
     error: Option<&str>,
     written_note: Option<&str>,
+    fallback: FallbackKind,
+    exit_code: Option<i32>,
 ) -> String {
     let mut body = match written {
         Some(s) if !s.trim().is_empty() => s.to_string(),
         _ => {
             let lead = written_note.unwrap_or("The worker wrote no handoff.");
-            let mut parts = Vec::new();
-            if let Some(out) = stdout {
-                let r = stream_result(out).unwrap_or_else(|| file_tail(out));
-                if !r.trim().is_empty() {
-                    parts.push(format!(
-                        "The end of its output:\n\n```\n{}\n```\n",
-                        truncated(&r, LOG_TAIL_BYTES)
-                    ));
+            match fallback {
+                FallbackKind::Antigravity => {
+                    let stream = stdout.unwrap_or(log);
+                    let mut details = Vec::new();
+                    match agy_stream_result(stream) {
+                        Some((status, finished_reason)) => {
+                            let mut fields = Vec::new();
+                            if let Some(s) = status {
+                                fields.push(format!("status={s}"));
+                            }
+                            if let Some(r) = finished_reason {
+                                fields.push(format!("finished_reason={r}"));
+                            }
+                            if fields.is_empty() {
+                                details.push(
+                                    "Antigravity result event had no status or finished_reason."
+                                        .to_string(),
+                                );
+                            } else {
+                                details.push(format!("Antigravity result: {}.", fields.join(", ")));
+                            }
+                        }
+                        None => {
+                            details.push("No Antigravity result event was recorded.".to_string());
+                        }
+                    }
+                    if let Some(code) = exit_code {
+                        details.push(format!("Exit status: {code}."));
+                    }
+                    if let Some(out) = stdout {
+                        details.push(format!(
+                            "Local log: {} (stderr: {}).",
+                            out.display(),
+                            log.display()
+                        ));
+                    } else {
+                        details.push(format!("Local log: {}.", log.display()));
+                    }
+                    format!("{lead}\n\n{}\n", details.join("\n"))
                 }
-            }
-            let tail = file_tail(log);
-            if !tail.trim().is_empty() {
-                let what = if stdout.is_some() {
-                    "The end of its stderr"
-                } else {
-                    "The end of its output"
-                };
-                parts.push(format!("{what}:\n\n```\n{tail}\n```\n"));
-            }
-            if parts.is_empty() {
-                format!("{lead} It left no output.\n")
-            } else {
-                format!("{lead}\n\n{}", parts.join("\n"))
+                FallbackKind::Standard => {
+                    let mut parts = Vec::new();
+                    if let Some(out) = stdout {
+                        let r = stream_result(out).unwrap_or_else(|| file_tail(out));
+                        if !r.trim().is_empty() {
+                            parts.push(format!(
+                                "The end of its output:\n\n```\n{}\n```\n",
+                                truncated(&r, LOG_TAIL_BYTES)
+                            ));
+                        }
+                    }
+                    let tail = file_tail(log);
+                    if !tail.trim().is_empty() {
+                        let what = if stdout.is_some() {
+                            "The end of its stderr"
+                        } else {
+                            "The end of its output"
+                        };
+                        parts.push(format!("{what}:\n\n```\n{tail}\n```\n"));
+                    }
+                    if parts.is_empty() {
+                        format!("{lead} It left no output.\n")
+                    } else {
+                        format!("{lead}\n\n{}", parts.join("\n"))
+                    }
+                }
             }
         }
     };
@@ -3687,7 +4100,8 @@ pub(crate) async fn worktree_present(repo: &Repo, worktree: &Path) -> bool {
 
 /// Remove a job's worktree and local branch, skipping parts already gone:
 /// `git worktree remove --force` only if the worktree is still registered,
-/// `git branch -D` only if the branch exists.
+/// and `git branch -D` only if the branch exists, with the removal marker
+/// written before and after it ([`shared_state::delete_job_branch`]).
 pub(crate) async fn remove_worktree_parts(
     repo: &Repo,
     worktree: &Path,
@@ -3699,19 +4113,7 @@ pub(crate) async fn remove_worktree_parts(
     } else {
         let _ = repo.git(&["worktree", "prune"]).await;
     }
-    if repo
-        .git(&[
-            "show-ref",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ])
-        .await
-        .is_ok()
-    {
-        repo.git(&["branch", "--quiet", "-D", branch]).await?;
-    }
-    Ok(())
+    shared_state::delete_job_branch(repo, branch).await
 }
 
 /// Remove a job's worktree and the local branch it was created with.
@@ -3720,11 +4122,10 @@ async fn remove_worktree(repo_root: &Path, worktree: &Path, branch: &str) -> Res
     let repo = Repo::open(repo_root).await?;
     let wt = worktree.to_str().context("worktree path is not UTF-8")?;
     repo.git(&["worktree", "remove", "--force", wt]).await?;
-    repo.git(&["branch", "--quiet", "-D", branch]).await?;
-    Ok(())
+    shared_state::delete_job_branch(&repo, branch).await
 }
 
-async fn find_remote(repo: &Repo, url: &str) -> Result<String> {
+pub(crate) async fn find_remote(repo: &Repo, url: &str) -> Result<String> {
     let want = normalize_url(url);
     for r in repo.git(&["remote"]).await?.lines() {
         if normalize_url(&repo.git(&["remote", "get-url", r]).await?) == want {
@@ -4017,7 +4418,7 @@ fn owner_alive(st: &State) -> bool {
     }
 }
 
-fn new_job_id() -> String {
+pub(crate) fn new_job_id() -> String {
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
     let t = std::time::SystemTime::now()
@@ -4196,7 +4597,9 @@ mod tests {
             .read_dir()
             .unwrap()
             .count();
-        assert_eq!(gone, 1, "the record is replaced by its removal marker");
+        // Nothing else is left: the removal marker is the branch delete's work,
+        // and this cleanup removed no branch.
+        assert_eq!(gone, 0);
         assert!(!shared_state::has_job_branch_record(&repo, "task/k").await);
         assert!(
             shared_state::job_branch_values(&repo, "task/k")
@@ -4260,16 +4663,46 @@ mod tests {
         );
     }
 
-    /// A line over the cap is skipped and the next one read whole; `\r\n` is
-    /// stripped, and a last line of exactly the cap with no newline is kept.
+    /// A line over the cap or not valid UTF-8 is skipped and the rest read
+    /// whole; `\r\n` is stripped, and a last line of exactly the cap with no
+    /// newline is kept.
     #[test]
-    fn an_over_long_usage_line_is_skipped() {
-        let input = b"short\r\n0123456789abcdef-over\nlast\nexact-len-16byte";
+    fn an_over_long_or_non_utf8_usage_line_is_skipped() {
+        let input = b"short\r\n0123456789abcdef-over\n\xffbad\nlast\nexact-len-16byte";
         let mut fed = Vec::new();
         feed_lines(&input[..], 16, |l| fed.push(l.to_string())).unwrap();
         assert_eq!(fed, ["short", "last", "exact-len-16byte"]);
-        // A line that is not UTF-8 gives None.
-        assert!(feed_lines(&b"ok\n\xff\n"[..], 16, |_| {}).is_none());
+    }
+
+    /// A non-UTF-8 line (e.g. a killed worker truncated mid-character) does not
+    /// drop the usage extracted from valid lines before or after it.
+    #[test]
+    fn non_utf8_line_in_agy_log_keeps_step_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let tdir = dir.path().join(TRAJECTORY_DIR);
+        std::fs::create_dir_all(&tdir).unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(
+            br#"{"event":"step_update","step_update":{"usage":{"input_tokens":110,"output_tokens":25,"cache_read_tokens":300}}}"#,
+        );
+        bytes.extend_from_slice(b"\n");
+        bytes.extend_from_slice(b"truncated \xff\xfe bytes\n");
+        bytes.extend_from_slice(
+            br#"{"event":"step_update","step_update":{"usage":{"input_tokens":40,"output_tokens":15,"cache_read_tokens":200}}}"#,
+        );
+        bytes.extend_from_slice(b"\n");
+        bytes.extend_from_slice(b"partial final \xc3");
+        std::fs::write(tdir.join(TRAJECTORY_STDOUT_FILE), &bytes).unwrap();
+        let u = usage_of_files(
+            &tdir,
+            Some(TRAJECTORY_STDOUT_FILE),
+            Some(autobahn_types::ANTIGRAVITY_STREAM),
+        )
+        .expect("step usage preserved across non-UTF-8 lines");
+        assert_eq!(u.input_tokens, Some(150));
+        assert_eq!(u.output_tokens, Some(40));
+        assert_eq!(u.cache_read_tokens, Some(500));
+        assert_eq!(u.turns, Some(2));
     }
 
     /// A trajectory over the upload cap is left out, and its usage is sent
@@ -4330,6 +4763,47 @@ mod tests {
         assert!(attempt.trajectory.is_none());
         let u = attempt.usage.unwrap();
         assert_eq!((u.output_tokens, u.turns), (Some(77), Some(4)));
+    }
+
+    /// Antigravity streams upload usage only: transcript content is never
+    /// attached, and no `TRAJECTORY_LEFT_OUT` warning is emitted.
+    #[test]
+    fn antigravity_stream_attaches_usage_only_without_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let tdir = dir.path().join(TRAJECTORY_DIR);
+        std::fs::create_dir_all(&tdir).unwrap();
+        let text = concat!(
+            r#"{"event":"init","conversation_id":"conv-1","init":{"model":"gemini-synth"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"usage":{"input_tokens":100,"output_tokens":20,"thinking_tokens":5,"cache_read_tokens":400,"total_tokens":120}}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"usage":{"input_tokens":50,"output_tokens":30,"thinking_tokens":10,"cache_read_tokens":600,"total_tokens":80}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"completed","duration_seconds":5.5,"num_turns":1,"usage":{"input_tokens":150,"output_tokens":50,"thinking_tokens":15,"cache_read_tokens":1000,"total_tokens":200}}}"#,
+            "\n",
+        );
+        std::fs::write(tdir.join(TRAJECTORY_STDOUT_FILE), text).unwrap();
+        let mut attempt: NewAttempt = serde_json::from_value(serde_json::json!({
+            "task": "AB-1",
+            "agent": {"agent": "antigravity"},
+            "outcome": "succeeded",
+            "base_commit": "93d4dfc",
+            "prompt": "p",
+            "trajectory_format": autobahn_types::ANTIGRAVITY_STREAM,
+        }))
+        .unwrap();
+        let notes = attach_trajectory(&mut attempt, dir.path(), dir.path(), true);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(attempt.trajectory.is_none());
+        assert!(attempt.trajectory_format.is_none());
+        let u = attempt.usage.unwrap();
+        assert_eq!(u.input_tokens, Some(150));
+        assert_eq!(u.output_tokens, Some(50));
+        assert_eq!(u.cache_read_tokens, Some(1000));
+        assert_eq!(u.cache_write_tokens, None);
+        assert_eq!(u.turns, Some(2));
+        assert_eq!(u.api_ms, None);
+        assert_eq!(u.cost_usd, None);
     }
 
     #[test]
@@ -4491,11 +4965,131 @@ mod tests {
         let log = dir.path().join("worker.log");
         std::fs::write(&log, b"some stderr\n").unwrap();
         let note = "The worker's handoff file was over 262144 bytes and was not used.";
-        let body = handoff_body(None, &log, None, None, Some(note));
+        let body = handoff_body(
+            None,
+            &log,
+            None,
+            None,
+            Some(note),
+            FallbackKind::Standard,
+            None,
+        );
         assert!(body.starts_with(note), "{body}");
         assert!(!body.contains("wrote no handoff"), "{body}");
         assert!(body.contains(note), "{body}");
         assert!(body.contains("some stderr"), "{body}");
+    }
+
+    #[test]
+    fn antigravity_workers_are_matched_by_agent_in_any_case_or_by_format() {
+        assert!(is_antigravity_worker("Antigravity", None));
+        assert!(is_antigravity_worker(
+            "other",
+            Some(autobahn_types::ANTIGRAVITY_STREAM)
+        ));
+        assert!(!is_antigravity_worker("pi", Some("pi-session-jsonl")));
+    }
+
+    #[test]
+    fn agy_stream_result_drops_free_text() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("stdout.jsonl");
+        std::fs::write(
+            &p,
+            "{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"finished_reason\":\"read the secret file\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            agy_stream_result(&p),
+            Some((Some("ERROR".into()), Some("unrecognised".into())))
+        );
+    }
+
+    #[test]
+    fn agy_fallback_handoff_omits_transcript_and_keeps_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("worker.log");
+        let out = dir.path().join("stdout.jsonl");
+        let stream = concat!(
+            r#"{"event":"step_update","step_update":{"tool_info":{"output":"SECRET_TOOL_MARKER"}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"error","finished_reason":"quota","response":"SECRET_RESPONSE_MARKER","error":"SECRET_ERROR_MARKER"}}"#,
+            "\n",
+        );
+        std::fs::write(&out, stream).unwrap();
+        std::fs::write(&log, "SECRET_STDERR_MARKER\n").unwrap();
+
+        let body = handoff_body(
+            None,
+            &log,
+            Some(&out),
+            Some("worker exited with exit status: 1"),
+            None,
+            FallbackKind::Antigravity,
+            Some(1),
+        );
+        assert!(body.contains("status=error"), "{body}");
+        assert!(body.contains("finished_reason=quota"), "{body}");
+        assert!(body.contains("Exit status: 1."), "{body}");
+        assert!(body.contains(&out.display().to_string()), "{body}");
+        assert!(body.contains(&log.display().to_string()), "{body}");
+        for marker in [
+            "SECRET_TOOL_MARKER",
+            "SECRET_RESPONSE_MARKER",
+            "SECRET_ERROR_MARKER",
+            "SECRET_STDERR_MARKER",
+        ] {
+            assert!(!body.contains(marker), "{marker} leaked into {body}");
+        }
+
+        // Same when trajectory_stdout is off and the stream is in worker.log.
+        std::fs::write(&log, stream).unwrap();
+        let body_log = handoff_body(
+            None,
+            &log,
+            None,
+            Some("worker exited with exit status: 1"),
+            None,
+            FallbackKind::Antigravity,
+            Some(1),
+        );
+        assert!(body_log.contains("status=error"), "{body_log}");
+        assert!(body_log.contains("finished_reason=quota"), "{body_log}");
+        assert!(body_log.contains(&log.display().to_string()), "{body_log}");
+        for marker in [
+            "SECRET_TOOL_MARKER",
+            "SECRET_RESPONSE_MARKER",
+            "SECRET_ERROR_MARKER",
+        ] {
+            assert!(
+                !body_log.contains(marker),
+                "{marker} leaked into {body_log}"
+            );
+        }
+
+        // Killed before any result event.
+        std::fs::write(
+            &out,
+            r#"{"event":"step_update","step_update":{"tool_info":{"output":"SECRET_KILLED_MARKER"}}}"#,
+        )
+        .unwrap();
+        let body_killed = handoff_body(
+            None,
+            &log,
+            Some(&out),
+            Some("canceled"),
+            None,
+            FallbackKind::Antigravity,
+            None,
+        );
+        assert!(
+            body_killed.contains("No Antigravity result event"),
+            "{body_killed}"
+        );
+        assert!(
+            !body_killed.contains("SECRET_KILLED_MARKER"),
+            "{body_killed}"
+        );
     }
 
     #[test]
@@ -4555,6 +5149,8 @@ mod tests {
             last_progress_ms: None,
             last_progress: None,
             stopped_after_result: false,
+            group: None,
+            group_slot: None,
         }
     }
 

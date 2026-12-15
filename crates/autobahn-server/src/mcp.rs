@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::brief::{ProjectBriefShort, ProjectBriefView, TaskAck, TaskItem, TaskView};
 use crate::model::{
     Actor, AgentInfo, Attempt, Customer, Detail, Doc, DocHit, DocSummary, Group, GroupDetail,
-    GroupState, Handoff, HandoffAck, JobOutcome, NewHandoff, NewReview, Project, ProjectStatus,
-    ReviewAck, SelectionAck, Task, TaskState, Workstream, WorkstreamState,
+    GroupState, Handoff, HandoffAck, JobOutcome, KnowledgeSource, NewHandoff, NewReview, Project,
+    ProjectStatus, ReviewAck, SelectionAck, Task, TaskState, Workstream, WorkstreamState,
 };
 use crate::service::accounting::{
     AttemptUsage, LeadMark, NewLeadUsage, ProjectUsage, RecordedLeadUsage, TaskUsage, UsageByDay,
@@ -479,10 +479,13 @@ impl From<DocScopeArgs> for DocScope {
 #[derive(Deserialize, JsonSchema)]
 pub struct SearchKnowledgeArgs {
     pub query: String,
-    /// Restrict to one project's docs.
+    /// Restrict to one project's docs, handoffs and reviews.
     pub project: Option<String>,
-    /// Restrict to a customer's docs, including its projects.
+    /// Restrict to a customer's docs, handoffs and reviews, including its projects.
     pub customer: Option<String>,
+    /// Restrict to these sources (`doc`, `handoff`, `review`). Default: all sources.
+    #[serde(default)]
+    pub sources: Vec<KnowledgeSource>,
     /// Default 10.
     pub limit: Option<i64>,
 }
@@ -1104,7 +1107,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Create an attempt group: several dispatched jobs of one task from one base commit and one prompt, run one after another, one planned slot per worker. autobahn-client's dispatch calls it; a person or lead does not. Refused for a proposed, done or canceled task, an experiment task, a task with a lease (live or lapsed), or a task that already has an open or abandoning group. A repeat with the same group id and arguments returns the group."
+        description = "Create an attempt group: several dispatched jobs of one task from one base commit and one prompt, run one after another, one planned slot per worker. autobahn-client's dispatch calls it; a person or lead does not. Refused for a proposed, done or canceled task, an experiment task, a task with a lease (live or lapsed), or a task that already has an open or abandoning group. Once created, earlier groups of the task cannot be selected or reopened unless this group is abandoned before any job runs (no attempt and every slot canceled). A repeat with the same group id and arguments returns the group."
     )]
     async fn create_group(
         &self,
@@ -1116,7 +1119,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Add planned slots to an attempt group, or re-run one job with replaces. Reopens a finished group. Refused while the task has a lease, once the group has a selection, on an abandoning or abandoned group, and on a finished group while the task has another open or abandoning group. A repeat with the same request id and arguments returns the slots it added."
+        description = "Add planned slots to an attempt group, or re-run one job with replaces. Reopens a finished group. Refused while the task has a lease, once the group has a selection, on an abandoning or abandoned group, and on a finished group while the task has another open or abandoning group or a newer group (ignoring a newer group abandoned with no attempt and every slot canceled). A repeat with the same request id and arguments returns the slots it added."
     )]
     async fn add_group_jobs(
         &self,
@@ -1143,7 +1146,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Record which attempt of a finished (or abandoned) attempt group goes forward. chosen is an attempt id, or null for none. Review every succeeded attempt first (review_attempt); only attempts that succeeded, were not replaced and whose newest review is accept can be chosen or ranked. ranking is tiers of attempt ids, best first, listing every accepted attempt with chosen in the first tier; it is required when three or more are accepted. With a chosen attempt, its commit and handoff become the task's current handoff, so pickup and dispatch start from it; with null the task goes to ready, and if the handoff of this group's earlier selection is still the current one, a handoff at the group's base replaces it. Deletes nothing; calling again records a new selection that replaces the last. Refused while the task has a lease or another open group, and for an actor that cannot accept or that ran a job of the group."
+        description = "Record which attempt of a finished (or abandoned) attempt group goes forward. chosen is an attempt id, or null for none. Review every succeeded attempt first (review_attempt); only attempts that succeeded, were not replaced and whose newest review is accept can be chosen or ranked. ranking is tiers of attempt ids, best first, listing every accepted attempt with chosen in the first tier; it is required when three or more are accepted. With a chosen attempt, its commit and handoff become the task's current handoff, so pickup and dispatch start from it; with null the task goes to ready, and if the handoff of this group's earlier selection is still the current one, a handoff at the group's base replaces it. Deletes nothing; calling again records a new selection that replaces the last. Refused while the task has a lease or another open group, on a group older than the task's newest group (ignoring a newer group abandoned with no attempt and every slot canceled), and for an actor that cannot accept or that ran a job of the group."
     )]
     async fn select_attempt(
         &self,
@@ -1199,7 +1202,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Full-text search over knowledge docs. Returns matching docs with an excerpt; use read_doc for the full text."
+        description = "Full-text search over knowledge docs (by markdown section), each task's latest handoff (by markdown section, using a review's corrected_handoff when tied to that handoff) and review findings (excluding claims and trajectories). Unaccepted proposed tasks are left out. Matches items containing any significant query word (common English stopwords are ignored unless every word is one; up to 64 distinct terms after stopword removal; terms of 3+ characters match as prefixes), ranked by BM25 with title and section heading weighted above body. Pass sources (any of doc, handoff, review) to restrict; default is all sources. Returns at most one hit per doc and one per task (with source, snippet, section_heading capped at 200 characters, section_text capped at 1,500 characters, section_truncated; handoff and review hits also carry task, task_state, author and created_at); limit counts returned hits. When section_text is cut, the match can lie past the cut so only snippet shows it; a piece of a section split at 4,000 characters is not marked as cut unless that piece exceeds 1,500 characters. Use read_doc for a full doc, get_task for a task's handoff and list_attempts for its reviews. When a review corrected the handoff, the hit shows the corrected text with the original author and time, while get_task returns the uncorrected body; read corrected_handoff in list_attempts."
     )]
     async fn search_knowledge(
         &self,
@@ -1213,7 +1216,7 @@ impl Mcp {
         };
         list(
             self.svc
-                .search_knowledge(&a, &p.query, &scope, p.limit.unwrap_or(10))
+                .search_knowledge_sources(&a, &p.query, &scope, &p.sources, p.limit.unwrap_or(10))
                 .await,
         )
     }
@@ -1281,7 +1284,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed, updated or accepted, handoffs (title line and Left to do), attempts and review verdicts, expired leases, attempt groups created, abandoned and selected from; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include doc_written, project_created, project_updated, project_renamed, workstream_created and workstream_updated."
+        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed, updated or accepted, handoffs (title line and Left to do), attempts and review verdicts, expired leases, attempt groups created, abandoned and selected from; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include doc_written, project_created, project_updated, project_renamed, project_merged, workstream_created and workstream_updated."
     )]
     async fn catch_up(
         &self,

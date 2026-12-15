@@ -36,8 +36,8 @@ use crate::dispatch::{
 use crate::gc;
 use crate::git::{PushTarget, Repo};
 use crate::jobfiles::{
-    self, CANCEL_FILE, End, FinishInput, LOCK_FILE, Layout, Owner, Phase, SUPERVISOR_LOG,
-    SideBranch, Spec, State, WorkerProc,
+    self, CANCEL_FILE, End, FinishInput, LOCK_FILE, Layout, Owner, Phase, START_TIMEOUT_FILE,
+    SUPERVISOR_LOG, SideBranch, Spec, State, WorkerProc,
 };
 use crate::lease;
 use crate::procs::{self, ProcRead, SUPERVISOR_ENV};
@@ -854,7 +854,12 @@ pub async fn complete_pending_release(
             let r = tracker
                 .call::<Value>(
                     "release_task",
-                    json!({ "task": p.task, "state": p.state, "handoff": p.handoff }),
+                    json!({
+                        "task": p.task,
+                        "state": p.state,
+                        "handoff": p.handoff,
+                        "job": p.job,
+                    }),
                 )
                 .await;
             match r {
@@ -1269,12 +1274,54 @@ impl Sup {
         })
     }
 
+    fn fallback_kind(&self) -> dispatch::FallbackKind {
+        if dispatch::is_antigravity_worker(
+            &self.spec.worker_config.agent,
+            self.spec.worker_config.trajectory_format.as_deref(),
+        ) {
+            dispatch::FallbackKind::Antigravity
+        } else {
+            dispatch::FallbackKind::Standard
+        }
+    }
+
+    fn handoff_body(
+        &self,
+        written: Option<&str>,
+        error: Option<&str>,
+        written_note: Option<&str>,
+        exit_code: Option<i32>,
+    ) -> String {
+        handoff_body(
+            written,
+            &self.log(),
+            self.stdout_file().as_deref(),
+            error,
+            written_note,
+            self.fallback_kind(),
+            exit_code,
+        )
+    }
+
     fn machine(&self) -> &str {
         self.spec.machine.as_deref().unwrap_or("this machine")
     }
 
+    /// `cancel_job` asked for the job's end, or `dispatch` gave up waiting
+    /// for its start.
     fn cancel_requested(&self) -> bool {
-        self.ctl.join(CANCEL_FILE).exists()
+        self.ctl.join(CANCEL_FILE).exists() || self.ctl.join(START_TIMEOUT_FILE).exists()
+    }
+
+    /// The outcome of a job canceled before its worker ran: only a
+    /// `cancel_job` is `canceled`. After `dispatch`'s start-timeout cancel
+    /// the job's group slot may be dispatched again.
+    fn canceled_outcome(&self) -> JobOutcome {
+        if self.ctl.join(CANCEL_FILE).exists() {
+            JobOutcome::Canceled
+        } else {
+            JobOutcome::NotStarted
+        }
     }
 
     /// Whether the job was dispatched with the experiment prompt template.
@@ -1294,6 +1341,7 @@ impl Sup {
             agent: self.agent.clone(),
             ctl: self.ctl.clone(),
             state: self.state.clone(),
+            group: st.group_job(),
             clock_offset_ms: self
                 .hooks
                 .clock_offset_ms
@@ -1329,9 +1377,9 @@ impl Sup {
         &self,
         state: &str,
         note: Option<String>,
-        handoff: Option<&NewHandoff>,
+        with: With<'_>,
     ) -> (bool, String) {
-        let (r, what) = self.release_checked_r(state, note, handoff).await;
+        let (r, what) = self.release_checked_r(state, note, with).await;
         (r == Rel::Released, what)
     }
 
@@ -1341,7 +1389,7 @@ impl Sup {
         &self,
         state: &str,
         note: Option<String>,
-        handoff: Option<&NewHandoff>,
+        with: With<'_>,
     ) -> (Rel, String) {
         let Some(secure) = self.secure() else {
             return (Rel::No, "no token, so nothing was released".into());
@@ -1382,9 +1430,15 @@ impl Sup {
             Some(n) => lease::release_note_with(&self.id, &n),
             None => lease::release_note(&self.id),
         };
-        let mut args = json!({ "task": self.spec.task, "state": state, "note": note });
-        if let Some(h) = handoff {
-            args["handoff"] = json!(h);
+        let mut args = json!({
+            "task": self.spec.task,
+            "state": state,
+            "note": note,
+            "job": self.id,
+        });
+        match with {
+            With::Handoff(h) => args["handoff"] = json!(h),
+            With::NoRun(o) => args["job_outcome"] = json!(o.as_str()),
         }
         match secure.tracker.call::<Value>("release_task", args).await {
             Ok(_) => {
@@ -1398,6 +1452,24 @@ impl Sup {
                 format!("released nothing: the server did not respond to the release: {e:#}"),
             ),
         }
+    }
+
+    /// The other jobs of the group that this job's trajectory mentions.
+    /// `None` outside a group. The siblings' ids come from the state
+    /// directory, so a server that does not answer changes nothing.
+    fn sibling_refs(&self) -> Option<Vec<autobahn_types::SiblingRef>> {
+        let group = self.st().group?;
+        let siblings: Vec<String> = crate::groups::local_jobs(&self.layout, &group)
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| *id != self.id)
+            .collect();
+        crate::sibling_refs::search(
+            &dispatch::trajectory_files(&self.spec.job_dir, self.stdout_file().is_some()),
+            self.spec.worker_config.trajectory_format.as_deref(),
+            &siblings,
+            &self.spec.autobahn_mcp_servers,
+        )
     }
 
     fn new_attempt(
@@ -1443,6 +1515,8 @@ impl Sup {
             usage: None,
             job_id: Some(job.id.clone()),
             served_models: None,
+            sibling_refs: self.sibling_refs(),
+            default_branch_commit: self.st().default_branch_commit,
             idempotency_key: Some(key),
         };
         let notes = dispatch::attach_trajectory(
@@ -2040,7 +2114,7 @@ async fn queue_stage(sup: &mut Sup, max: u32) -> Result<Next<()>> {
                 .release_checked(
                     release_state(&st.prior_state),
                     Some(format!("job {} canceled while queued", sup.id)),
-                    None,
+                    With::NoRun(sup.canceled_outcome()),
                 )
                 .await;
             tracing::info!("job {}: canceled while queued; {what}", sup.id);
@@ -2372,6 +2446,22 @@ async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
         )?;
     }
     let base_commit = job_repo.head().await?;
+    let (default_branch_commit, default_branch_warning) = if sup.st().group.is_some()
+        && !spec.remote.is_empty()
+    {
+        match default_branch_head(&job_repo, &spec.remote).await {
+            Ok(c) => (Some(c), None),
+            Err(e) => (
+                None,
+                Some(format!(
+                    "the head of {}'s default branch at the job's start was not recorded: {e:#}",
+                    spec.remote
+                )),
+            ),
+        }
+    } else {
+        (None, None)
+    };
     // Before the snapshot, so this job does not report its own line as a
     // change to `info/exclude`.
     let exclude_warning = shared_state::exclude_handoff_file(&repo)
@@ -2402,9 +2492,22 @@ async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
     sup.save(|s| {
         s.push_target = Some(push_target);
         s.job.base_commit = base_commit;
+        s.default_branch_commit = default_branch_commit;
         s.job.warnings.extend(exclude_warning);
+        s.job.warnings.extend(default_branch_warning);
     })?;
     Ok((stdout, log_file))
+}
+
+/// How long a group job's start waits for the remote's default branch.
+const DEFAULT_BRANCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The remote's default branch's head, read when a group job starts. The
+/// jobs of a group start from one base while the default branch moves on.
+async fn default_branch_head(repo: &Repo, remote: &str) -> Result<String> {
+    tokio::time::timeout(DEFAULT_BRANCH_TIMEOUT, repo.remote_head_commit(remote))
+        .await
+        .map_err(|_| anyhow!("no answer within {DEFAULT_BRANCH_TIMEOUT:?}"))?
 }
 
 /// A start that failed before a worker program ran: clean up, release into
@@ -2416,12 +2519,17 @@ async fn failed_start(sup: &Sup, end: End, error: String) -> Result<()> {
         error = format!("{error}; and removing the job's worktree and branch failed: {c:#}");
     }
     let st = sup.st();
+    let outcome = if end == End::Canceled {
+        sup.canceled_outcome()
+    } else {
+        JobOutcome::NotStarted
+    };
     if !st.released {
         let (released, what) = sup
             .release_checked(
                 release_state(&st.prior_state),
                 Some(format!("dispatch failed: {error}")),
-                None,
+                With::NoRun(outcome),
             )
             .await;
         tracing::info!("job {}: {what}", sup.id);
@@ -3439,13 +3547,7 @@ async fn stop(
             let body = cap(format!(
                 "**The job was stopped by {name}** (job {}). {what_happens}\n\n{}",
                 sup.id,
-                handoff_body(
-                    written.0.as_deref(),
-                    &sup.log(),
-                    sup.stdout_file().as_deref(),
-                    None,
-                    written.1.as_deref(),
-                )
+                sup.handoff_body(written.0.as_deref(), None, written.1.as_deref(), None)
             ));
             let h = NewHandoff {
                 body,
@@ -3456,7 +3558,7 @@ async fn stop(
                 .release_checked_r(
                     lost_state(&st.prior_state),
                     Some(format!("stopped by {name}")),
-                    Some(&h),
+                    With::Handoff(&h),
                 )
                 .await;
             tracing::info!("job {}: stop path: {what}", sup.id);
@@ -3473,7 +3575,7 @@ async fn stop(
                         "job {} was stopped by {name} before its worker started",
                         sup.id
                     )),
-                    None,
+                    With::NoRun(JobOutcome::NotStarted),
                 )
                 .await;
             tracing::info!("job {}: stop path: {what}", sup.id);
@@ -3523,13 +3625,7 @@ async fn stop(
             let st = sup.st();
             if !st.released && st.lease_lost.is_some() && no_response.is_none() {
                 let c = code.as_ref().map(|c| c.commit.clone());
-                let tail = handoff_body(
-                    written.0.as_deref(),
-                    &sup.log(),
-                    sup.stdout_file().as_deref(),
-                    None,
-                    written.1.as_deref(),
-                );
+                let tail = sup.handoff_body(written.0.as_deref(), None, written.1.as_deref(), None);
                 match side_handoff(sup, &target, &side, c.as_deref(), &tail).await {
                     Ok(n) => {
                         not_released = Some(match not_released {
@@ -3598,7 +3694,8 @@ async fn stop(
     // on the other paths, so a caller that sees `done` sees the cleanup and
     // the task lock is free. A SIGKILL during it leaves the job in
     // `stopping`, which recovery finishes; the sweep removes what is left.
-    let gc_notes = job_end_cleanup(sup).await;
+    let mut gc_notes = job_end_cleanup(sup).await;
+    gc_notes.extend(forget_group_branch(sup).await);
     sup.save(|s| {
         s.job.warnings.extend(gc_notes);
         finish_done(s, End::Terminated, Some(error));
@@ -3715,16 +3812,14 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
     // 2.
     let handoff_path = sup.worktree().join(HANDOFF_FILE);
     let (written, written_note) = read_handoff_file(&handoff_path);
-    let stdout_file = sup.stdout_file();
     let compute = |error: Option<&str>| {
         let is_workers =
             error.is_none() && written.as_deref().is_some_and(|s| !s.trim().is_empty());
-        let body = handoff_body(
+        let body = sup.handoff_body(
             written.as_deref(),
-            &sup.log(),
-            stdout_file.as_deref(),
             error,
             written_note.as_deref(),
+            lr.exit_code,
         );
         let body = match &lr.stop_note {
             Some(n) => cap(format!("{n}\n\n{body}")),
@@ -3808,12 +3903,11 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
         }
     })?;
     in_finishing_git_hook(sup);
-    let tail = handoff_body(
+    let tail = sup.handoff_body(
         written.as_deref(),
-        &sup.log(),
-        stdout_file.as_deref(),
         None,
         written_note.as_deref(),
+        lr.exit_code,
     );
     let tail = match &lr.stop_note {
         Some(n) => format!("{n}\n\n{tail}"),
@@ -3912,6 +4006,31 @@ enum Ended {
     /// The server gave no response before a push or a release; the job is
     /// left at its resume point for the next recovery (S2 step 5).
     Exit,
+}
+
+/// Why a job is released with no handoff: its worker never ran
+/// (docs/design.md, "Attempt groups", section 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobOutcome {
+    Canceled,
+    NotStarted,
+}
+
+impl JobOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            JobOutcome::Canceled => "canceled",
+            JobOutcome::NotStarted => "not_started",
+        }
+    }
+}
+
+/// What a release carries: a handoff once the worker ran, else why it did
+/// not run.
+#[derive(Clone, Copy)]
+enum With<'a> {
+    Handoff(&'a NewHandoff),
+    NoRun(JobOutcome),
 }
 
 /// What [`Sup::release_checked_r`] did.
@@ -4304,7 +4423,8 @@ async fn finish_job(
     sup.exit_point("after_pending_removed");
     // 8. Build output and worker scratch; the attempt is in the pending
     // file or on the server, and the files it was built from stay.
-    let gc_notes = job_end_cleanup(sup).await;
+    let mut gc_notes = job_end_cleanup(sup).await;
+    gc_notes.extend(forget_group_branch(sup).await);
     let seen = sig.and_then(|g| g.seen_in.lock().ok().and_then(|s| s.clone()));
     sup.save(|s| {
         s.job.warnings.extend(gc_notes);
@@ -4492,6 +4612,7 @@ async fn fallback(
                             "state": fallback_state,
                             "handoff": fallback,
                             "note": lease::release_note(&sup.id),
+                            "job": sup.id,
                         }),
                     )
                     .await
@@ -4620,6 +4741,72 @@ async fn job_end_cleanup(sup: &Sup) -> Vec<String> {
         ));
     }
     notes
+}
+
+/// For a job of an attempt group whose work is pushed: detach a kept
+/// worktree's HEAD, and delete the job's local branch and its
+/// remote-tracking ref, so that `git branch -a` in the shared repository does
+/// not show a later job of the group this one's work. A `git fetch` brings
+/// the ref back (docs/design.md, "Attempts are not independent"). A branch
+/// whose tip was not pushed is kept. Returns warnings.
+async fn forget_group_branch(sup: &Sup) -> Option<String> {
+    let st = sup.st();
+    let spec = &sup.spec;
+    if st.group.is_none()
+        || spec.branch.is_empty()
+        || sup.git_blocked.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return None;
+    }
+    let pushed: Vec<String> = st
+        .job
+        .code
+        .iter()
+        .map(|c| c.commit.clone())
+        .chain(
+            st.side_branch
+                .iter()
+                .filter(|b| b.pushed)
+                .filter_map(|b| b.commit.clone()),
+        )
+        .collect();
+    if pushed.is_empty() {
+        return None;
+    }
+    let r: Result<()> = async {
+        let repo = Repo::open(&spec.repo_root).await?;
+        let local = format!("refs/heads/{}", spec.branch);
+        let tip = repo
+            .git(&["rev-parse", "--verify", "--quiet", &local])
+            .await
+            .ok();
+        if let Some(t) = &tip {
+            if !pushed.contains(t) {
+                bail!("its tip {t} was not pushed");
+            }
+            if spec.worktree.exists() {
+                let wt = Repo::open(&spec.worktree).await?;
+                if wt.branch().await.ok().as_deref() == Some(spec.branch.as_str()) {
+                    // Detaches HEAD without touching the files.
+                    wt.git(&["update-ref", "--no-deref", "HEAD", t]).await?;
+                }
+            }
+            shared_state::delete_job_branch(&repo, &spec.branch).await?;
+            shared_state::forget_job_branch(&repo, &spec.branch).await;
+        }
+        let tracking = format!("refs/remotes/{}/{}", spec.remote, spec.branch);
+        if repo
+            .git(&["show-ref", "--verify", "--quiet", &tracking])
+            .await
+            .is_ok()
+        {
+            repo.git(&["update-ref", "-d", &tracking]).await?;
+        }
+        Ok(())
+    }
+    .await;
+    r.err()
+        .map(|e| format!("the local branch {} is kept: {e:#}", spec.branch))
 }
 
 /// The result rule: `succeeded` if `error` is null; otherwise the worker's
@@ -4929,7 +5116,7 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                     .release_checked_r(
                         release_state(&st.prior_state),
                         Some("dispatch died before the supervisor started".into()),
-                        None,
+                        With::NoRun(JobOutcome::NotStarted),
                     )
                     .await;
                 if r == Rel::NoResponse {
@@ -4951,7 +5138,7 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                 .release_checked_r(
                     release_state(&st.prior_state),
                     Some(format!("the supervisor died in phase {lost_phase}")),
-                    None,
+                    With::NoRun(JobOutcome::NotStarted),
                 )
                 .await;
             if r == Rel::NoResponse {
@@ -4971,7 +5158,7 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                     .release_checked_r(
                         release_state(&st.prior_state),
                         Some(format!("the supervisor died in phase {lost_phase}")),
-                        None,
+                        With::NoRun(JobOutcome::NotStarted),
                     )
                     .await;
                 if r == Rel::NoResponse {
@@ -5036,7 +5223,11 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                 let to = lost_state(&st.prior_state);
                 sup.pause_point("recovery_before_finish_release").await;
                 let (r, w) = sup
-                    .release_checked_r(to, Some("recovery after finish failed".into()), Some(&h))
+                    .release_checked_r(
+                        to,
+                        Some("recovery after finish failed".into()),
+                        With::Handoff(&h),
+                    )
                     .await;
                 if r == Rel::NoResponse {
                     exit_no_response(&sup, "the release", &w)?;
@@ -5124,6 +5315,7 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
             "no shared repository state comparison was made: the supervisor died before it".into(),
         );
     }
+    warnings.extend(forget_group_branch(&sup).await);
     let stopped = sup.st().stopped_by.clone();
     sup.save(|s| {
         s.job.warnings.extend(warnings);
@@ -5522,12 +5714,11 @@ fn record_finish_input(
     } else {
         cap(format!(
             "{note}\n\n{}",
-            handoff_body(
+            sup.handoff_body(
                 written.as_deref(),
-                &sup.log(),
-                sup.stdout_file().as_deref(),
                 Some(&error),
                 written_note.as_deref(),
+                None,
             )
         ))
     };
@@ -5592,12 +5783,11 @@ async fn finishing_args(
     let body = match &fi.body {
         Some(b) => b.clone(),
         None => {
-            let b = handoff_body(
+            let b = sup.handoff_body(
                 written.0.as_deref(),
-                &sup.log(),
-                sup.stdout_file().as_deref(),
                 fi.error.as_deref(),
                 written.1.as_deref(),
+                fi.exit_code,
             );
             // The live supervisor puts its stop note before the body when it
             // saves it; the note was not saved, so recovery writes its own.
@@ -5654,13 +5844,7 @@ async fn recover_stopping(
     let side = target.as_ref().map(|t| side_branch_name(t, &sup.id));
     let blocked = sup.check_git_blocked();
     let name = st.stopped_by.clone().unwrap_or_else(|| "a signal".into());
-    let body_tail = handoff_body(
-        written.0.as_deref(),
-        &sup.log(),
-        sup.stdout_file().as_deref(),
-        None,
-        written.1.as_deref(),
-    );
+    let body_tail = sup.handoff_body(written.0.as_deref(), None, written.1.as_deref(), None);
     sup.pause_point("recovery_before_stop_release").await;
     let mut no_response: Option<String> = None;
     if !st.released && sup.tracker.is_some() {
@@ -5685,7 +5869,7 @@ async fn recover_stopping(
             .release_checked_r(
                 lost_state(&st.prior_state),
                 Some(format!("stopped by {name}")),
-                Some(&h),
+                With::Handoff(&h),
             )
             .await;
         if r == Rel::NoResponse {
@@ -6028,12 +6212,11 @@ async fn recovery_handoff(
     }
     let tail = match saved {
         Some(b) => b,
-        None => handoff_body(
+        None => sup.handoff_body(
             written.0.as_deref(),
-            &sup.log(),
-            sup.stdout_file().as_deref(),
             None,
             written.1.as_deref(),
+            st.finish_input.as_ref().and_then(|f| f.exit_code),
         ),
     };
     NewHandoff {
@@ -6068,6 +6251,10 @@ mod tests {
         assert_eq!(side_branch_name(&t(&side), id), format!("task/ab-1-{id}"));
         let nested = "task/ab-1-6b170158-11687-0-53a7e32e-6b170159-11687-1-0123abcd";
         assert_eq!(side_branch_name(&t(nested), id), format!("task/ab-1-{id}"));
+        // A group job's side branch is its own branch.
+        let own = crate::groups::job_branch("AB-1", "g6b170158-11687-0-53a7e32e", id);
+        assert_eq!(own, format!("task/ab-1-g6b170158-11687-0-53a7e32e-{id}"));
+        assert_eq!(side_branch_name(&t(&own), id), own);
         assert_eq!(
             side_branch_name(&t("task/ab-1-fix-2-3-x"), id),
             format!("task/ab-1-fix-2-3-x-{id}")

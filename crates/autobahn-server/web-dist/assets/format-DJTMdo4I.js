@@ -1,1 +1,0 @@
-function e(e){let t=e*8;if(Number.isInteger(t)&&t%2!=0){let t=Math.trunc(e*100);return((t%2==0?t:t+Math.sign(e))/100).toFixed(2)}return e.toFixed(2)}function t(e){return e.toLocaleString(`en-US`)}function n(e){return e<6e4?`${Math.round(e/1e3)} s`:`${Math.round(e/6e4)} min`}function r(e,t){return t===0?`-`:`${Math.round(100*e/t)}% (${e}/${t})`}export{e as i,t as n,r,n as t};

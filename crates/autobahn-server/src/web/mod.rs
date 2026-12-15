@@ -263,7 +263,8 @@ type Page = std::result::Result<Html<String>, WebError>;
 
 /// Current keys of the projects the UI hides. Each configured key may be a
 /// project's current key or a former one; both are hidden, along with the
-/// project's current key, so an exclusion survives `project-rename`.
+/// project's current key, so an exclusion survives `project-rename`. A
+/// project merged into a hidden one is hidden too.
 struct Hidden(HashSet<String>);
 
 impl Hidden {
@@ -279,6 +280,9 @@ impl Hidden {
                 Err(e) => return Err(e),
             }
         }
+        // A merged project's row names the project it went into.
+        let list: Vec<String> = keys.iter().cloned().collect();
+        keys.extend(svc.keys_merged_into(&list).await?);
         Ok(Hidden(keys))
     }
 
@@ -611,8 +615,7 @@ async fn overview_data(
         let spend = svc
             .usage_in_period(&v, &p.key, Some(&period.from))
             .await?
-            .total
-            .cost_usd;
+            .total;
         let n = |s: &str| brief.counts.get(s).copied().unwrap_or(0);
         let kinds = attention.get(&p.key).cloned().unwrap_or_default();
         let (attn, proposed) = if let Some(t) = attention_total.get(&p.key) {
@@ -634,7 +637,9 @@ async fn overview_data(
                 None => "never".to_string(),
             },
             last_activity_at: brief.recent_events.first().map(|e| ts::fmt(e.at)),
-            spend_usd: spend,
+            spend_usd: spend.cost_usd,
+            spend_records: spend.records,
+            spend_with_cost: spend.with_cost,
             key: p.key,
             name: p.name,
             customer: p.customer,
@@ -741,7 +746,14 @@ async fn project(
     // leaves the board empty with a note, not an error; the slug is checked
     // against the project's workstreams first so an invalid slug never
     // reaches the service's validation.
-    let ws_sel = selection(q.ws.as_deref());
+    let ws_sel = match selection(q.ws.as_deref()) {
+        Some(s) if s != "-" => Some(
+            svc.resolve_workstream_slug(&p.id, &key, &s)
+                .await?
+                .unwrap_or(s),
+        ),
+        other => other,
+    };
     let ws_known = ws_sel
         .as_deref()
         .is_some_and(|s| s == "-" || workstreams.iter().any(|w| w.slug == s));
@@ -1181,9 +1193,17 @@ struct UsageRow {
 
 impl UsageRow {
     fn new(label: &'static str, totals: &crate::service::accounting::UsageTotals) -> Self {
+        let cost = match totals.cost_usd {
+            None if totals.records == 0 => "-".to_string(),
+            None => "unknown".to_string(),
+            Some(c) if totals.with_cost < totals.records => {
+                format!("{c:.2} ({}/{})", totals.with_cost, totals.records)
+            }
+            Some(c) => format!("{c:.2}"),
+        };
         Self {
             label,
-            cost: format!("{:.2}", totals.cost_usd),
+            cost,
             totals: totals.clone(),
         }
     }
@@ -1308,9 +1328,11 @@ async fn doc_data(
     let v = viewer();
     let hidden = Hidden::load(svc, &v, ui).await?;
     let p = hidden.project(svc, &v, project).await?;
+    // Pass the project key as typed so read_doc applies a merged key's
+    // doc_prefix instead of reading the destination's own doc at `path`.
     let scope = DocScope {
         customer: None,
-        project: Some(p.key.clone()),
+        project: Some(project.to_string()),
     };
     let d = svc.read_doc(&v, &scope, path, None).await?;
     Ok(app::DocData {

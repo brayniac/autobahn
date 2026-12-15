@@ -116,6 +116,8 @@ async fn attempt(w: &World, t: &str, trajectory: String, format: &str, model: &s
         prompt_template: None,
         prompt_template_version: None,
         usage: None,
+        sibling_refs: None,
+        default_branch_commit: None,
         idempotency_key: None,
     };
     w.svc.record_attempt(&w.worker, &a).await.unwrap().id
@@ -278,14 +280,18 @@ async fn task_rollup_sums_attempts_and_reviews() {
     assert_eq!(u.total.input_tokens, 320);
     assert_eq!(u.total.output_tokens, 100);
     assert_eq!(u.total.cache_read_tokens, 2000);
-    assert_eq!((u.total.records, u.total.with_usage), (4, 4));
-    assert!((u.total.cost_usd - 3.75).abs() < 1e-9);
+    assert_eq!(
+        (u.total.records, u.total.with_usage, u.total.with_cost),
+        (4, 4, 4)
+    );
+    assert!((u.total.cost_usd.unwrap() - 3.75).abs() < 1e-9);
 
     // Per worker and model: one accepted task cost every attempt and review.
     let p = w.svc.project_usage(&w.alice, "WEB").await.unwrap();
     assert_eq!(p.workers.len(), 1);
     let wk = &p.workers[0];
     assert_eq!((wk.attempts, wk.reviewed, wk.accepted), (2, 2, 1));
+    assert_eq!(wk.attempts_with_cost, 2);
     assert_eq!(wk.acceptance_rate, Some(0.5));
     assert_eq!(wk.tasks_accepted, 1);
     assert!((wk.cost_per_accepted_task_usd.unwrap() - 3.75).abs() < 1e-9);
@@ -434,4 +440,256 @@ async fn project_rollup_groups_reviews_by_template() {
             None
         ]
     );
+}
+
+/// Uncosted, partially costed and fully costed groups in `project_usage`,
+/// `task_usage`, `usage_by_day` and `usage_in_period`: uncosted work never
+/// shows as $0.00 (`cost_usd` and `cost_per_accepted_task_usd` are `None`),
+/// and partially costed groups keep the summed cost alongside `with_cost` /
+/// `attempts_with_cost`.
+#[tokio::test]
+async fn uncosted_and_partially_costed_groups_never_show_as_free() {
+    let w = world().await;
+
+    let record_usage_attempt = |task_ref: String, worker_name: &str, model: &str, usage: Usage| {
+        let svc = w.svc.clone();
+        let actor = w.worker.clone();
+        let worker_name = worker_name.to_string();
+        let model = model.to_string();
+        async move {
+            svc.claim_task(&actor, &task_ref, None, None).await.unwrap();
+            svc.release_task(&actor, &task_ref, None, None, None, false)
+                .await
+                .unwrap();
+            let a = NewAttempt {
+                job_id: None,
+                served_models: None,
+                task: task_ref,
+                agent: AgentInfo {
+                    agent: "antigravity".into(),
+                    model: Some(model),
+                    ..Default::default()
+                },
+                worker: Some(worker_name),
+                outcome: AttemptOutcome::Succeeded,
+                error: None,
+                base_commit: "93d4dfc".into(),
+                code: None,
+                handoff_id: None,
+                duration_ms: Some(1000),
+                prompt: "p".into(),
+                prompt_sources: vec![],
+                trajectory: None,
+                trajectory_format: None,
+                diff: None,
+                prompt_template: None,
+                prompt_template_version: None,
+                usage: Some(usage),
+                sibling_refs: None,
+                default_branch_commit: None,
+                idempotency_key: None,
+            };
+            svc.record_attempt(&actor, &a).await.unwrap().id
+        }
+    };
+
+    // 1. None costed: accepted attempt with tokens and no cost (even with a
+    //    costed review, cost_per_accepted_task_usd stays None because no
+    //    attempt in the group has a cost).
+    let t_none = task(&w).await;
+    let a_none = record_usage_attempt(
+        t_none.clone(),
+        "agy",
+        "gemini-uncosted",
+        Usage {
+            input_tokens: Some(1000),
+            output_tokens: Some(200),
+            turns: Some(2),
+            cost_usd: None,
+            ..Default::default()
+        },
+    )
+    .await;
+    w.svc
+        .review_attempt(
+            &w.reviewer,
+            &t_none,
+            &a_none,
+            &review(Verdict::Accept, Some(review_usage(50, 0.50))),
+        )
+        .await
+        .unwrap();
+
+    // 2. Some costed: one $4.00 attempt and one uncosted attempt on two
+    //    accepted tasks for the same (worker, model).
+    let t_some1 = task(&w).await;
+    let a_some1 = record_usage_attempt(
+        t_some1.clone(),
+        "mixed",
+        "mixed-model",
+        Usage {
+            input_tokens: Some(500),
+            output_tokens: Some(100),
+            turns: Some(1),
+            cost_usd: Some(4.0),
+            ..Default::default()
+        },
+    )
+    .await;
+    w.svc
+        .review_attempt(
+            &w.reviewer,
+            &t_some1,
+            &a_some1,
+            &review(Verdict::Accept, None),
+        )
+        .await
+        .unwrap();
+
+    let t_some2 = task(&w).await;
+    let a_some2 = record_usage_attempt(
+        t_some2.clone(),
+        "mixed",
+        "mixed-model",
+        Usage {
+            input_tokens: Some(600),
+            output_tokens: Some(150),
+            turns: Some(2),
+            cost_usd: None,
+            ..Default::default()
+        },
+    )
+    .await;
+    w.svc
+        .review_attempt(
+            &w.reviewer,
+            &t_some2,
+            &a_some2,
+            &review(Verdict::Accept, None),
+        )
+        .await
+        .unwrap();
+
+    // 3. All costed: two $3.00 attempts on two accepted tasks.
+    let t_all1 = task(&w).await;
+    let a_all1 = record_usage_attempt(
+        t_all1.clone(),
+        "priced",
+        "priced-model",
+        Usage {
+            input_tokens: Some(200),
+            output_tokens: Some(50),
+            turns: Some(1),
+            cost_usd: Some(3.0),
+            ..Default::default()
+        },
+    )
+    .await;
+    w.svc
+        .review_attempt(
+            &w.reviewer,
+            &t_all1,
+            &a_all1,
+            &review(Verdict::Accept, None),
+        )
+        .await
+        .unwrap();
+
+    let t_all2 = task(&w).await;
+    let a_all2 = record_usage_attempt(
+        t_all2.clone(),
+        "priced",
+        "priced-model",
+        Usage {
+            input_tokens: Some(200),
+            output_tokens: Some(50),
+            turns: Some(1),
+            cost_usd: Some(3.0),
+            ..Default::default()
+        },
+    )
+    .await;
+    w.svc
+        .review_attempt(
+            &w.reviewer,
+            &t_all2,
+            &a_all2,
+            &review(Verdict::Accept, None),
+        )
+        .await
+        .unwrap();
+
+    let pu = w.svc.project_usage(&w.alice, "WEB").await.unwrap();
+    let by_model = |m: &str| {
+        pu.workers
+            .iter()
+            .find(|x| x.model.as_deref() == Some(m))
+            .unwrap()
+    };
+
+    let none_w = by_model("gemini-uncosted");
+    assert_eq!(none_w.attempts, 1);
+    assert_eq!(none_w.tasks_accepted, 1);
+    assert_eq!(none_w.attempts_with_cost, 0);
+    assert_eq!(none_w.attempt_totals.with_cost, 0);
+    assert_eq!(none_w.attempt_totals.cost_usd, None);
+    assert_eq!(none_w.attempt_totals.tokens(), 1200);
+    assert_eq!(none_w.cost_per_accepted_task_usd, None);
+
+    let some_w = by_model("mixed-model");
+    assert_eq!(some_w.attempts, 2);
+    assert_eq!(some_w.tasks_accepted, 2);
+    assert_eq!(some_w.attempts_with_cost, 1);
+    assert_eq!(some_w.attempt_totals.with_cost, 1);
+    assert_eq!(some_w.attempt_totals.cost_usd, Some(4.0));
+    assert_eq!(some_w.cost_per_accepted_task_usd, Some(2.0));
+
+    let all_w = by_model("priced-model");
+    assert_eq!(all_w.attempts, 2);
+    assert_eq!(all_w.tasks_accepted, 2);
+    assert_eq!(all_w.attempts_with_cost, 2);
+    assert_eq!(all_w.attempt_totals.with_cost, 2);
+    assert_eq!(all_w.attempt_totals.cost_usd, Some(6.0));
+    assert_eq!(all_w.cost_per_accepted_task_usd, Some(3.0));
+
+    // task_usage on uncosted attempt + costed review: attempt_totals is None,
+    // total has 1 of 2 costed ($0.50).
+    let tu = w.svc.task_usage(&w.alice, &t_none).await.unwrap();
+    assert_eq!(tu.attempt_totals.cost_usd, None);
+    assert_eq!(tu.attempt_totals.with_cost, 0);
+    assert_eq!(tu.review_totals.cost_usd, Some(0.50));
+    assert_eq!(tu.review_totals.with_cost, 1);
+    assert_eq!(tu.total.cost_usd, Some(0.50));
+    assert_eq!((tu.total.records, tu.total.with_cost), (2, 1));
+
+    // task_usage on uncosted attempt + uncosted review: total is None.
+    let tu_uncosted = w.svc.task_usage(&w.alice, &t_some2).await.unwrap();
+    assert_eq!(tu_uncosted.total.cost_usd, None);
+    assert_eq!(
+        (tu_uncosted.total.records, tu_uncosted.total.with_cost),
+        (2, 0)
+    );
+
+    // usage_in_period & usage_by_day preserve with_cost and None vs Some.
+    let period = w.svc.usage_in_period(&w.alice, "WEB", None).await.unwrap();
+    assert_eq!(period.attempts.records, 5);
+    assert_eq!(period.attempts.with_cost, 3);
+    assert_eq!(period.attempts.cost_usd, Some(10.0));
+    let uncosted_row = period
+        .by_model
+        .iter()
+        .find(|m| m.model.as_deref() == Some("gemini-uncosted"))
+        .unwrap();
+    assert_eq!(uncosted_row.totals.cost_usd, None);
+    assert_eq!(uncosted_row.totals.with_cost, 0);
+
+    let daily = w
+        .svc
+        .usage_by_day(&w.alice, "WEB", None, None)
+        .await
+        .unwrap();
+    assert_eq!(daily.days.len(), 1);
+    assert_eq!(daily.days[0].attempts.records, 5);
+    assert_eq!(daily.days[0].attempts.with_cost, 3);
+    assert_eq!(daily.days[0].attempts.cost_usd, Some(10.0));
 }

@@ -11,6 +11,10 @@
 //!   `parent_tool_use_id` set was made by a subagent; its turn records that
 //!   id in [`Turn::subagent`].
 //! - `pi-session-jsonl`: one assistant `message`.
+//! - `antigravity-stream-json` is not supported here: `autobahn-client` sends
+//!   only aggregate usage counts for Antigravity workers (no transcript
+//!   reaches the server, so `record_attempt` has no stream to parse), and
+//!   there is no recorded list price for these models (`cost_split`).
 //!
 //! A turn's context is `input + cache_read + cache_write`, the size of the
 //! prompt it was sent. [`Turn::context_growth`] is the next turn's context in

@@ -190,6 +190,8 @@ async fn world(ui_exclude: &[&str]) -> World {
                 prompt_template: None,
                 prompt_template_version: None,
                 usage: None,
+                sibling_refs: None,
+                default_branch_commit: None,
                 idempotency_key: None,
             },
         )
@@ -995,6 +997,151 @@ async fn an_exclusion_survives_a_project_rename() {
     }
 }
 
+/// A hidden project's merged rows name it, so they are hidden with it,
+/// whichever of the two keys is listed.
+#[tokio::test]
+async fn an_exclusion_hides_projects_merged_into_a_hidden_one() {
+    for listed in ["SECRET", "GONE"] {
+        let w = world(&[listed]).await;
+        let root = w.svc.create_user("merger", "M", true).await.unwrap();
+        let customer = w.svc.get_project(&root, "SECRET").await.unwrap().customer;
+        w.svc
+            .create_project(&root, &customer, "GONE", "Gone", "", None)
+            .await
+            .unwrap();
+        w.svc
+            .merge_project("GONE", "SECRET", &Default::default())
+            .await
+            .unwrap();
+        for path in ["/p/GONE_MERGED", "/p/GONE", "/p/SECRET"] {
+            let (status, _) = get_with(&w.base, path, None).await;
+            assert_eq!(status, 404, "{listed}: {path}");
+        }
+        let body = page(&w, "/").await;
+        assert!(!body.contains("GONE"), "{listed}: {body}");
+    }
+}
+
+/// Web doc pages under a merged key apply its `doc_prefix`, including when a
+/// path exists in both projects, and fall back to the destination's own doc.
+#[tokio::test]
+async fn web_doc_pages_under_a_merged_key_read_the_moved_doc() {
+    let w = world(&[]).await;
+    let root = w.svc.create_user("merger", "M", true).await.unwrap();
+    let customer = w.svc.get_project(&root, "WEB").await.unwrap().customer;
+    w.svc
+        .create_project(&root, &customer, "GONE", "Gone", "", None)
+        .await
+        .unwrap();
+    let write = |project: &'static str, path: &'static str, body: &'static str| {
+        let svc = &w.svc;
+        let root = &root;
+        let scope = autobahn_server::service::DocScope {
+            project: Some(project.into()),
+            customer: None,
+        };
+        async move {
+            svc.write_doc(root, &scope, path, path, body, "", None)
+                .await
+                .unwrap();
+        }
+    };
+    write("WEB", "notes", "dst notes").await;
+    write("WEB", "only-dst", "dst only").await;
+    write("GONE", "notes", "gone notes").await;
+    write("GONE", "only-gone", "gone only").await;
+    w.svc
+        .merge_project("GONE", "WEB", &Default::default())
+        .await
+        .unwrap();
+
+    for (key, path, want_path, want_body, forbid_body) in [
+        ("GONE", "notes", "gone/notes", "gone notes", "dst notes"),
+        ("gone", "notes", "gone/notes", "gone notes", "dst notes"),
+        ("GONE", "only-gone", "gone/only-gone", "gone only", "dst"),
+        ("GONE", "only-dst", "only-dst", "dst only", "gone"),
+        ("WEB", "notes", "notes", "dst notes", "gone notes"),
+    ] {
+        let html_url = format!("/d/{key}/{path}");
+        let html_body = page(&w, &html_url).await;
+        let html_data = page_data(&html_url, &html_body);
+        let json_url = format!("/d.json/{key}/{path}");
+        let (status, json_body) = get_with(&w.base, &json_url, None).await;
+        assert_eq!(status, 200, "{json_url}: {json_body}");
+        let json_data: serde_json::Value = serde_json::from_str(&json_body).unwrap();
+        for (label, data) in [(&html_url, html_data), (&json_url, json_data)] {
+            assert_eq!(data["project"], "WEB", "{label}: {data}");
+            assert_eq!(data["path"], want_path, "{label}: {data}");
+            let rendered = data["html"].as_str().unwrap();
+            assert!(rendered.contains(want_body), "{label}: {rendered}");
+            assert!(!rendered.contains(forbid_body), "{label}: {rendered}");
+        }
+    }
+}
+
+/// The web board's `?ws=` filter under a merged key resolves a colliding
+/// workstream slug to the moved workstream, not the destination's.
+#[tokio::test]
+async fn web_board_workstream_filter_under_a_merged_key_selects_the_moved_workstream() {
+    let w = world(&[]).await;
+    let root = w.svc.create_user("merger", "M", true).await.unwrap();
+    let customer = w.svc.get_project(&root, "WEB").await.unwrap().customer;
+    w.svc
+        .create_project(&root, &customer, "GONE", "Gone", "", None)
+        .await
+        .unwrap();
+    for (project, name) in [("WEB", "Dest Core"), ("GONE", "Gone Core")] {
+        w.svc
+            .create_workstream(
+                &root,
+                autobahn_server::service::NewWorkstream {
+                    project: project.into(),
+                    slug: "core".into(),
+                    name: name.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    task(
+        &w.svc,
+        &root,
+        NewTask {
+            project: "WEB".into(),
+            title: "dest-core-task".into(),
+            state: Some(TaskState::Ready),
+            workstream: Some("core".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    task(
+        &w.svc,
+        &root,
+        NewTask {
+            project: "GONE".into(),
+            title: "gone-core-task".into(),
+            state: Some(TaskState::Ready),
+            workstream: Some("core".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    w.svc
+        .merge_project("GONE", "WEB", &Default::default())
+        .await
+        .unwrap();
+
+    let body = page(&w, "/p/GONE?ws=core").await;
+    let data = page_data("/p/GONE?ws=core", &body);
+    assert_eq!(data["ws_filter"], "Gone Core", "{data}");
+    assert!(data["ws_note"].is_null(), "{data}");
+    let columns = data["columns"].to_string();
+    assert!(columns.contains("gone-core-task"), "{columns}");
+    assert!(!columns.contains("dest-core-task"), "{columns}");
+}
+
 #[tokio::test]
 async fn without_an_exclusion_every_project_shows() {
     let w = world(&[]).await;
@@ -1306,6 +1453,8 @@ fn failed_attempt(task: &str) -> NewAttempt {
         prompt_template: None,
         prompt_template_version: None,
         usage: None,
+        sibling_refs: None,
+        default_branch_commit: None,
         idempotency_key: None,
     }
 }
@@ -2599,6 +2748,8 @@ async fn usage_attempt(
                 prompt_template: None,
                 prompt_template_version: None,
                 usage: Some(usage),
+                sibling_refs: None,
+                default_branch_commit: None,
                 idempotency_key: None,
             },
         )
@@ -2949,6 +3100,353 @@ async fn a_hidden_project_is_absent_from_usage_pages_json_totals_and_heatmaps() 
     );
     let h = json(&open, "/heatmaps.json").await;
     assert!(h.to_string().contains(SECRET_TOKENS), "{h}");
+}
+
+/// An attempt with token counts and no cost (`cost_usd: None`, as for agy
+/// workers) still shows its tokens across `/usage`, `/p/KEY`, `/heatmaps.json`,
+/// the model scorecard and the task page, without inventing a cost.
+#[tokio::test]
+async fn usage_pages_and_scorecard_show_tokens_for_an_attempt_without_cost() {
+    let w = world(&[]).await;
+    let alice = w.svc.authenticate(&w.token).await.unwrap();
+    let (worker, _) = w
+        .svc
+        .create_token("alice", Some("antigravity"), "")
+        .await
+        .unwrap();
+    let (reviewer, _) = w
+        .svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let t = task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "WEB".into(),
+            title: "Agy task".into(),
+            state: Some(TaskState::Ready),
+            labels: vec!["feature".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    w.svc.claim_task(&worker, &t, None, None).await.unwrap();
+    let attempt_id = w
+        .svc
+        .record_attempt(
+            &worker,
+            &NewAttempt {
+                task: t.clone(),
+                agent: AgentInfo {
+                    agent: "antigravity".into(),
+                    model: Some("gemini-no-cost".into()),
+                    ..Default::default()
+                },
+                worker: Some("agy".into()),
+                outcome: AttemptOutcome::Succeeded,
+                error: None,
+                base_commit: "93d4dfc".into(),
+                code: None,
+                handoff_id: None,
+                duration_ms: Some(15_000),
+                prompt: "p".into(),
+                prompt_sources: vec![],
+                prompt_template: None,
+                prompt_template_version: None,
+                trajectory: None,
+                trajectory_format: None,
+                diff: None,
+                usage: Some(autobahn_server::usage::Usage {
+                    input_tokens: Some(3000),
+                    output_tokens: Some(500),
+                    cache_read_tokens: Some(10_000),
+                    turns: Some(4),
+                    cost_usd: None,
+                    ..Default::default()
+                }),
+                job_id: None,
+                served_models: None,
+                sibling_refs: None,
+                default_branch_commit: None,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    w.svc
+        .review_attempt(
+            &reviewer,
+            &t,
+            &attempt_id,
+            &NewReview {
+                verdict: Verdict::Accept,
+                findings: vec![],
+                claims: vec![],
+                corrected_handoff: None,
+                corrected_by: None,
+                agent: Some(AgentInfo {
+                    agent: "claude-code".into(),
+                    model: Some("claude-opus-5-5".into()),
+                    ..Default::default()
+                }),
+                prompt_template: None,
+                prompt_template_version: None,
+                usage: None,
+                usage_window: None,
+                usage_omitted: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // /usage.json: projects, kinds, by_model, top_tasks, daily, scorecard.
+    let u = json(&w, "/usage.json?days=7").await;
+    assert_eq!(u["kinds"]["attempts"]["tokens"], 13_500, "{u}");
+    assert_eq!(u["kinds"]["attempts"]["with_usage"], 1, "{u}");
+    assert_eq!(u["kinds"]["attempts"]["with_cost"], 0, "{u}");
+    assert_eq!(
+        u["kinds"]["attempts"]["cost_usd"],
+        serde_json::Value::Null,
+        "{u}"
+    );
+    let model_row = u["by_model"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["model"] == "gemini-no-cost")
+        .expect("gemini-no-cost row in by_model");
+    assert_eq!(model_row["tokens"], 13_500, "{model_row}");
+    assert_eq!(model_row["with_cost"], 0, "{model_row}");
+    assert_eq!(
+        model_row["cost_usd"],
+        serde_json::Value::Null,
+        "{model_row}"
+    );
+    let task_row = u["top_tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["task"] == t)
+        .expect("task row in top_tasks");
+    assert_eq!(task_row["tokens"], 13_500, "{task_row}");
+    assert_eq!(task_row["with_cost"], 0, "{task_row}");
+    assert_eq!(task_row["cost_usd"], serde_json::Value::Null, "{task_row}");
+    let day_row = u["daily"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["day"] == today(&w))
+        .expect("today in daily");
+    assert_eq!(day_row["tokens"], 13_500, "{day_row}");
+    assert_eq!(day_row["with_cost"], 0, "{day_row}");
+    assert_eq!(day_row["cost_usd"], serde_json::Value::Null, "{day_row}");
+    let card_row = u["scorecard"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["model"] == "gemini-no-cost")
+        .expect("gemini-no-cost in scorecard");
+    assert_eq!(card_row["attempts_with_tokens"], 1, "{card_row}");
+    assert_eq!(card_row["attempts_with_cost"], 0, "{card_row}");
+    assert_eq!(card_row["tokens_per_accepted_task"], 13_500.0, "{card_row}");
+    assert_eq!(
+        card_row["cost_per_accepted_task_usd"],
+        serde_json::Value::Null,
+        "{card_row}"
+    );
+
+    // /p/WEB/usage.json, /overview.json and /heatmaps.json.
+    let p = json(&w, "/p/WEB/usage.json?days=7").await;
+    assert_eq!(p["usage"]["kinds"]["attempts"]["tokens"], 13_500, "{p}");
+    assert_eq!(
+        p["usage"]["kinds"]["attempts"]["cost_usd"],
+        serde_json::Value::Null,
+        "{p}"
+    );
+    let ph = p["heatmaps"]["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["day"] == today(&w))
+        .unwrap();
+    assert_eq!(ph["tokens"], 13_500, "{ph}");
+    assert_eq!(ph["with_cost"], 0, "{ph}");
+    assert_eq!(ph["cost_usd"], serde_json::Value::Null, "{ph}");
+    let h = json(&w, "/heatmaps.json").await;
+    let hd = h["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["day"] == today(&w))
+        .unwrap();
+    assert_eq!(hd["tokens"], 13_500, "{hd}");
+    assert_eq!(hd["with_cost"], 0, "{hd}");
+    assert_eq!(hd["cost_usd"], serde_json::Value::Null, "{hd}");
+    let ov = json(&w, "/overview.json?days=7").await;
+    let web_ov = ov["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["key"] == "WEB")
+        .unwrap();
+    assert_eq!(web_ov["spend_usd"], serde_json::Value::Null, "{web_ov}");
+    assert_eq!(web_ov["spend_with_cost"], 0, "{web_ov}");
+    assert_eq!(web_ov["spend_records"], 4, "{web_ov}");
+
+    // Task page /t/REF shows the token count and "unknown" cost in both the
+    // attempts table and the usage summary table (never 0.00).
+    let task_html = page(&w, &format!("/t/{t}")).await;
+    assert!(task_html.contains("13500"), "{task_html}");
+    assert!(task_html.contains("unknown"), "{task_html}");
+    assert!(!task_html.contains("no usage"), "{task_html}");
+    assert!(
+        !task_html.contains("<td>0.00</td>"),
+        "uncosted task summary must not show 0.00: {task_html}"
+    );
+
+    // Add a costed attempt ($4.00) on the same task: now partially costed
+    // across /usage.json, /p/WEB/usage.json, /heatmaps.json, /overview.json
+    // and /t/REF.
+    let t2 = task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "WEB".into(),
+            title: "All costed task".into(),
+            state: Some(TaskState::Ready),
+            labels: vec!["feature".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    w.svc
+        .record_attempt(
+            &worker,
+            &NewAttempt {
+                task: t.clone(),
+                agent: AgentInfo {
+                    agent: "claude-code".into(),
+                    model: Some("claude-costed".into()),
+                    ..Default::default()
+                },
+                worker: Some("claude".into()),
+                outcome: AttemptOutcome::Succeeded,
+                error: None,
+                base_commit: "93d4dfc".into(),
+                code: None,
+                handoff_id: None,
+                duration_ms: Some(15_000),
+                prompt: "p2".into(),
+                prompt_sources: vec![],
+                prompt_template: None,
+                prompt_template_version: None,
+                trajectory: None,
+                trajectory_format: None,
+                diff: None,
+                usage: Some(autobahn_server::usage::Usage {
+                    input_tokens: Some(1000),
+                    output_tokens: Some(200),
+                    turns: Some(2),
+                    cost_usd: Some(4.0),
+                    ..Default::default()
+                }),
+                job_id: None,
+                served_models: None,
+                sibling_refs: None,
+                default_branch_commit: None,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    w.svc.claim_task(&worker, &t2, None, None).await.unwrap();
+    w.svc
+        .record_attempt(
+            &worker,
+            &NewAttempt {
+                task: t2.clone(),
+                agent: AgentInfo {
+                    agent: "claude-code".into(),
+                    model: Some("claude-costed".into()),
+                    ..Default::default()
+                },
+                worker: Some("claude".into()),
+                outcome: AttemptOutcome::Succeeded,
+                error: None,
+                base_commit: "93d4dfc".into(),
+                code: None,
+                handoff_id: None,
+                duration_ms: Some(15_000),
+                prompt: "p3".into(),
+                prompt_sources: vec![],
+                prompt_template: None,
+                prompt_template_version: None,
+                trajectory: None,
+                trajectory_format: None,
+                diff: None,
+                usage: Some(autobahn_server::usage::Usage {
+                    input_tokens: Some(500),
+                    output_tokens: Some(100),
+                    turns: Some(1),
+                    cost_usd: Some(2.0),
+                    ..Default::default()
+                }),
+                job_id: None,
+                served_models: None,
+                sibling_refs: None,
+                default_branch_commit: None,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Some costed (kinds.attempts: 2 of 4 costed = $6.00; task t: 1 of 3
+    // records costed = $4.00) and all costed (claude-costed: 2 of 2 = $6.00;
+    // task t2: 1 of 1 = $2.00).
+    let u2 = json(&w, "/usage.json?days=7").await;
+    assert_eq!(u2["kinds"]["attempts"]["records"], 4, "{u2}");
+    assert_eq!(u2["kinds"]["attempts"]["with_cost"], 2, "{u2}");
+    assert!(cents(&u2["kinds"]["attempts"]["cost_usd"], 6.0), "{u2}");
+    let ov2 = json(&w, "/overview.json?days=7").await;
+    let web_ov2 = ov2["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["key"] == "WEB")
+        .unwrap();
+    assert!(cents(&web_ov2["spend_usd"], 6.0), "{web_ov2}");
+    assert_eq!(web_ov2["spend_with_cost"], 2, "{web_ov2}");
+    assert_eq!(web_ov2["spend_records"], 6, "{web_ov2}");
+    let all_model = u2["by_model"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["model"] == "claude-costed")
+        .unwrap();
+    assert_eq!(all_model["records"], 2, "{all_model}");
+    assert_eq!(all_model["with_cost"], 2, "{all_model}");
+    assert!(cents(&all_model["cost_usd"], 6.0), "{all_model}");
+    let mixed_html = page(&w, &format!("/t/{t}")).await;
+    assert!(
+        mixed_html.contains("<td>4.00 (1/2)</td>"),
+        "partially costed Attempts row must show costed count: {mixed_html}"
+    );
+    assert!(
+        mixed_html.contains("<td>4.00 (1/3)</td>"),
+        "partially costed Total row must show costed count: {mixed_html}"
+    );
+    let all_html = page(&w, &format!("/t/{t2}")).await;
+    assert!(
+        all_html.contains("<td>2.00</td>"),
+        "all-costed task summary shows plain cost: {all_html}"
+    );
+    assert!(
+        !all_html.contains("2.00 ("),
+        "all-costed task summary must not append a fraction: {all_html}"
+    );
 }
 
 /// The Heatmaps JSON of a page: the data block holds it as `heatmaps`.
@@ -3336,17 +3834,27 @@ async fn the_period_leaves_out_older_records() {
     );
     let week = json(&w, "/usage.json?days=7").await;
     assert!(cents(&week["kinds"]["total"]["cost_usd"], 0.5), "{week}");
-    assert!(cents(&week["kinds"]["attempts"]["cost_usd"], 0.0), "{week}");
-    assert!(cents(&week["kinds"]["reviews"]["cost_usd"], 0.0), "{week}");
-    assert!(
-        cents(&week["kinds"]["lead_unattributed"]["cost_usd"], 0.0),
+    assert_eq!(
+        week["kinds"]["attempts"]["cost_usd"],
+        serde_json::Value::Null,
+        "{week}"
+    );
+    assert_eq!(
+        week["kinds"]["reviews"]["cost_usd"],
+        serde_json::Value::Null,
+        "{week}"
+    );
+    assert_eq!(
+        week["kinds"]["lead_unattributed"]["cost_usd"],
+        serde_json::Value::Null,
         "{week}"
     );
     assert!(!week["by_model"].to_string().contains("m-usage"), "{week}");
     assert!(month["by_model"].to_string().contains("m-usage"), "{month}");
     let body = page(&w, "/?days=7").await;
-    assert!(
-        cents(&overview_row(&body, "OPS")["spend_usd"], 0.0),
+    assert_eq!(
+        overview_row(&body, "OPS")["spend_usd"],
+        serde_json::Value::Null,
         "{body}"
     );
 }

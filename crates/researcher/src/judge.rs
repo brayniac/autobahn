@@ -1,0 +1,1717 @@
+//! Judge papers against research profiles with a language model served
+//! over an OpenAI-compatible chat completions API (llama-server,
+//! vLLM). One request per (paper, profile): the profile is the system
+//! prompt and the paper's title and abstract the user message. The reply is
+//! constrained by a JSON schema to, in order, one sentence on what the paper
+//! builds and where its mechanism acts, the names of the profile's problems
+//! and implementations it bears on, one sentence of reason, and a verdict
+//! (`strong`, `weak` or `none`).
+//!
+//! Each verdict is stored with the model name and a hash of the request
+//! template (system prompt, reply schema, user-message template and sampling
+//! settings), so verdicts from different models, or from before and after a
+//! profile edit, are kept side by side and a changed profile is judged again.
+
+use crate::db::Db;
+use crate::profile::Profile;
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use md5::{Digest, Md5};
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+use tracing::{debug, info, warn};
+
+/// A run stops after this many consecutive requests that fail (HTTP errors
+/// after retries, or replies that do not parse).
+const MAX_CONSECUTIVE_FAILURES: usize = 10;
+
+const INSTRUCTIONS: &str = "\
+You screen arXiv papers for one engineering project, described below. Decide \
+whether the paper could help with one of its open problems, or improves on, \
+replaces or contradicts one of the techniques it has built.
+
+Answer with these fields, in this order.
+mechanism: one sentence: what the paper builds or \
+measures, and the layer or component where its mechanism acts (for example \
+the Linux TCP send path, NIC hardware, a GPU kernel, an LLM serving \
+scheduler).
+matches: the names of the problems or techniques it bears on; empty if none.
+reason: one sentence.
+verdict: \"strong\" if the paper addresses one of the listed problems or \
+techniques directly; \"weak\" if it is in the same area and might be worth a \
+look; \"none\" otherwise. Most papers are \"none\". A paper on a topic listed \
+under \"would not help\" is \"none\".
+";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    Strong,
+    Weak,
+    None,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Strong => "strong",
+            Verdict::Weak => "weak",
+            Verdict::None => "none",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "strong" => Some(Verdict::Strong),
+            "weak" => Some(Verdict::Weak),
+            "none" => Some(Verdict::None),
+            _ => None,
+        }
+    }
+}
+
+/// The model's reply, as constrained by [`Prompt::schema`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Judgement {
+    pub mechanism: String,
+    pub verdict: Verdict,
+    pub matches: Vec<String>,
+    pub reason: String,
+}
+
+/// The system prompt and reply schema for one profile.
+#[derive(Debug, Clone)]
+pub struct Prompt {
+    pub profile: String,
+    pub system: String,
+    /// Names a reply may list in `matches`.
+    pub names: Vec<String>,
+    /// First 16 hex digits of the MD5 of the request body without a model
+    /// or paper: the system prompt, the reply schema, the user-message
+    /// template and the sampling settings.
+    pub hash: String,
+}
+
+impl Prompt {
+    pub fn new(p: &Profile) -> Self {
+        let line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut s = String::from(INSTRUCTIONS);
+        s.push_str(&format!(
+            "\nProject: {}\n\n{}\n\nOpen problems:\n",
+            p.title,
+            line(&p.summary)
+        ));
+        for pr in &p.problems {
+            s.push_str(&format!("- {}: {}\n", pr.name, line(&pr.detail)));
+        }
+        s.push_str(
+            "\nTechniques already built (a newer paper could improve on, replace or \
+             contradict them):\n",
+        );
+        for im in &p.implementations {
+            s.push_str(&format!("- {}: {}\n", im.name, line(&im.detail)));
+        }
+        if !p.exclude.is_empty() {
+            s.push_str("\nTopics that look related but would not help:\n");
+            for e in &p.exclude {
+                s.push_str(&format!("- {e}\n"));
+            }
+        }
+        if let Some(c) = &p.criteria {
+            s.push_str(
+                "\nRules for this project's verdicts, which take precedence over the \
+                 general rules above:\n",
+            );
+            s.push_str(c.trim());
+            s.push('\n');
+        }
+        let names: Vec<String> = p
+            .problems
+            .iter()
+            .map(|x| x.name.clone())
+            .chain(p.implementations.iter().map(|x| x.name.clone()))
+            .collect();
+        let mut prompt = Prompt {
+            profile: p.name.clone(),
+            system: s,
+            names,
+            hash: String::new(),
+        };
+        let template = serde_json::to_string(&prompt.request("", "", "")).expect("serializable");
+        let digest = Md5::digest(template.as_bytes());
+        prompt.hash = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+        prompt
+    }
+
+    /// The JSON schema replies must follow.
+    pub fn schema(&self) -> serde_json::Value {
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            // The model writes the fields in this order (llama-server
+            // follows the order of `properties`): what the paper does and
+            // where, then what it bears on and why, then the verdict.
+            "required": ["mechanism", "matches", "reason", "verdict"],
+            "properties": {
+                "mechanism": {"type": "string"},
+                "matches": {"type": "array", "items": {"type": "string", "enum": self.names}},
+                "reason": {"type": "string"},
+                "verdict": {"type": "string", "enum": ["strong", "weak", "none"]}
+            }
+        })
+    }
+
+    /// The chat completions request body for one paper.
+    pub fn request(&self, model: &str, title: &str, abstract_: &str) -> serde_json::Value {
+        let line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        json!({
+            "model": model,
+            "temperature": 0,
+            "max_tokens": 512,
+            "messages": [
+                {"role": "system", "content": self.system},
+                {"role": "user", "content": format!("Title: {}\n\nAbstract: {}", line(title), line(abstract_))}
+            ],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "verdict", "strict": true, "schema": self.schema()}
+            },
+            // Qwen chat templates: answer without a reasoning block.
+            // llama-server and vLLM accept the key; a server
+            // that rejects unknown request fields answers 400.
+            "chat_template_kwargs": {"enable_thinking": false}
+        })
+    }
+}
+
+/// Parse a chat completions response body into a judgement, checking that
+/// every match is one of `names`.
+pub fn parse_reply(body: &str, names: &[String]) -> Result<Judgement> {
+    #[derive(Deserialize)]
+    struct Resp {
+        choices: Vec<Choice>,
+    }
+    #[derive(Deserialize)]
+    struct Choice {
+        message: Message,
+        finish_reason: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Message {
+        content: Option<String>,
+    }
+    let resp: Resp = serde_json::from_str(body).context("parsing the response body")?;
+    let Some(choice) = resp.choices.into_iter().next() else {
+        bail!("the response has no choices");
+    };
+    if choice.finish_reason.as_deref() == Some("length") {
+        bail!("the reply was cut off at max_tokens");
+    }
+    let content = choice.message.content.unwrap_or_default();
+    let j: Judgement = serde_json::from_str(content.trim())
+        .with_context(|| format!("parsing the reply {content:?}"))?;
+    if let Some(bad) = j.matches.iter().find(|m| !names.contains(m)) {
+        bail!("the reply names {bad:?}, which is not in the profile");
+    }
+    Ok(j)
+}
+
+/// An OpenAI-compatible chat completions endpoint.
+pub struct Server {
+    client: reqwest::blocking::Client,
+    /// `<base>/chat/completions`, e.g. `http://127.0.0.1:8081/v1/chat/completions`.
+    url: String,
+    pub model: String,
+    /// Sent as `Authorization: Bearer <token>` when set.
+    token: Option<String>,
+    max_retries: u32,
+    retry_base: Duration,
+}
+
+impl Server {
+    /// `base` is the API root, e.g. `http://127.0.0.1:8081/v1`.
+    pub fn new(base: &str, model: &str) -> Result<Self> {
+        let client = reqwest::blocking::Client::builder()
+            .user_agent(concat!("researcher/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(600))
+            .build()?;
+        Ok(Self {
+            client,
+            url: format!("{}/chat/completions", base.trim_end_matches('/')),
+            model: model.to_string(),
+            token: None,
+            max_retries: 4,
+            retry_base: Duration::from_secs(5),
+        })
+    }
+
+    /// Send `token` as a bearer token with every request, for an endpoint
+    /// that requires one (the inference gateway). `None` sends none.
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token;
+        self
+    }
+
+    pub fn with_retry_base(mut self, retry_base: Duration) -> Self {
+        self.retry_base = retry_base;
+        self
+    }
+
+    /// Judge one paper. Retries network errors, 5xx and 429; a 4xx or a
+    /// reply that does not parse is an error at once.
+    pub fn judge(&self, prompt: &Prompt, title: &str, abstract_: &str) -> Result<Judgement> {
+        let body = serde_json::to_vec(&prompt.request(&self.model, title, abstract_))?;
+        let mut last = String::new();
+        for attempt in 1..=self.max_retries {
+            let mut req = self
+                .client
+                .post(&self.url)
+                .header("content-type", "application/json")
+                .body(body.clone());
+            if let Some(token) = &self.token {
+                req = req.bearer_auth(token);
+            }
+            match req.send() {
+                Ok(resp) if resp.status().is_success() => {
+                    let text = resp.text()?;
+                    return parse_reply(&text, &prompt.names);
+                }
+                Ok(resp)
+                    if resp.status().is_server_error()
+                        || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS =>
+                {
+                    last = format!("HTTP {} from {}", resp.status(), self.url);
+                }
+                Ok(resp) => {
+                    let status = resp.status();
+                    let mut text = resp.text().unwrap_or_default();
+                    text.truncate(text.floor_char_boundary(300));
+                    bail!("HTTP {status} from {}: {text}", self.url);
+                }
+                Err(e) => last = e.to_string(),
+            }
+            if attempt < self.max_retries {
+                let wait = self.retry_base * attempt;
+                warn!(attempt, error = %last, wait_secs = wait.as_secs(), "retrying");
+                sleep(wait);
+            }
+        }
+        bail!(
+            "giving up after {} attempts; last error: {last}",
+            self.max_retries
+        )
+    }
+}
+
+/// Load the named profiles (every *.toml in `dir` if none are named) and
+/// build their prompts. Fails if any profile does not pass `profile check`.
+pub fn load_prompts(dir: &Path, names: &[String]) -> Result<Vec<Prompt>> {
+    let files: Vec<PathBuf> = if names.is_empty() {
+        toml_files(dir)?
+    } else {
+        let mut unique: Vec<&String> = Vec::new();
+        for n in names {
+            if !unique.contains(&n) {
+                unique.push(n);
+            }
+        }
+        unique
+            .iter()
+            .map(|n| dir.join(format!("{n}.toml")))
+            .collect()
+    };
+    let mut prompts = Vec::new();
+    for path in &files {
+        let p = crate::profile::load(path).with_context(|| {
+            format!(
+                "loading profiles from {}; without --instance or --profiles, match commands \
+                 read profiles/ in the current directory; name the profiles directory with \
+                 --profiles or an instance's profiles key",
+                dir.display()
+            )
+        })?;
+        let errors = crate::profile::check(&p, path.file_stem().and_then(|s| s.to_str()));
+        if !errors.is_empty() {
+            bail!(
+                "{} fails profile check: {}",
+                path.display(),
+                errors.join("; ")
+            );
+        }
+        prompts.push(Prompt::new(&p));
+    }
+    if prompts.is_empty() {
+        bail!("no profiles in {}", dir.display());
+    }
+    Ok(prompts)
+}
+
+/// The autobahn project key of each profile in `dir` that has one. Fails if
+/// any profile does not pass `profile check`.
+pub fn profile_projects(dir: &Path) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut out = std::collections::BTreeMap::new();
+    for path in toml_files(dir)? {
+        let p = crate::profile::load(&path)?;
+        let errors = crate::profile::check(&p, path.file_stem().and_then(|s| s.to_str()));
+        if !errors.is_empty() {
+            bail!(
+                "{} fails profile check: {}",
+                path.display(),
+                errors.join("; ")
+            );
+        }
+        if let Some(key) = p.autobahn {
+            out.insert(p.name, key);
+        }
+    }
+    Ok(out)
+}
+
+/// Every *.toml in `dir`, sorted.
+pub fn toml_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .with_context(|| {
+            format!(
+                "reading {}; without --instance or --profiles, profiles are read from \
+                 profiles/ in the current directory; name the profiles directory with \
+                 --profiles or an instance's profiles key",
+                dir.display()
+            )
+        })?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+        .collect();
+    found.sort();
+    Ok(found)
+}
+
+/// Which (paper, profile) pairs to judge.
+#[derive(Debug, Clone)]
+pub enum Scope {
+    /// Papers first posted in [since, until). Each bound is a UTC date
+    /// `YYYY-MM-DD` or a time in the stored form `YYYY-MM-DDTHH:MM:SSZ`;
+    /// bounds are compared with `submitted` as text.
+    Window { since: String, until: String },
+    /// Exactly these pairs (from a labels file).
+    Pairs(Vec<(String, String)>),
+}
+
+#[derive(Debug, Clone)]
+pub struct JudgePlan {
+    pub scope: Scope,
+    pub jobs: usize,
+    pub limit: Option<usize>,
+}
+
+/// Papers read from the database per round of a window: bounds memory to
+/// one round's titles and abstracts whatever the window's size.
+const CHUNK_PAPERS: usize = 500;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct JudgeReport {
+    pub strong: usize,
+    pub weak: usize,
+    pub none: usize,
+    pub failed: usize,
+    /// Pairs whose paper is not in the database or has no abstract.
+    pub missing: usize,
+    pub stopped: bool,
+    /// The most recent failure, for the error a stopped run exits with.
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct Job {
+    paper_id: Arc<str>,
+    prompt: usize,
+    title: Arc<str>,
+    abstract_: Arc<str>,
+}
+
+fn done(db: &Db, paper_id: &str, p: &Prompt, model: &str) -> Result<bool> {
+    Ok(db.conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM judgements WHERE paper_id = ?1 AND profile = ?2
+                        AND model = ?3 AND prompt = ?4)",
+        params![paper_id, p.profile, model, p.hash],
+        |r| r.get(0),
+    )?)
+}
+
+type Paper = (Arc<str>, Arc<str>, Arc<str>);
+
+/// A position in a window: the (submitted, id) of the last paper read.
+type Position = (String, String);
+
+/// Pairs among `papers` with no verdict from this model and prompt,
+/// profile by profile, so consecutive requests share a system prompt the
+/// server may have cached.
+fn pending(db: &Db, prompts: &[Prompt], model: &str, papers: &[Paper]) -> Result<Vec<Job>> {
+    let mut jobs = Vec::new();
+    for (i, p) in prompts.iter().enumerate() {
+        for (id, title, abstract_) in papers {
+            if !done(db, id, p, model)? {
+                jobs.push(Job {
+                    paper_id: id.clone(),
+                    prompt: i,
+                    title: title.clone(),
+                    abstract_: abstract_.clone(),
+                });
+            }
+        }
+    }
+    Ok(jobs)
+}
+
+/// The next `CHUNK_PAPERS` papers of a window after `after` (submitted,
+/// id), newest submissions first, and the position to continue from.
+fn window_chunk(
+    db: &Db,
+    since: &str,
+    until: &str,
+    after: Option<&Position>,
+) -> Result<(Vec<Paper>, Option<Position>)> {
+    let mut stmt = db.conn.prepare(
+        "SELECT id, submitted, title, abstract FROM papers
+         WHERE deleted = 0 AND submitted >= ?1 AND submitted < ?2
+           AND title IS NOT NULL AND abstract IS NOT NULL
+           AND (?3 IS NULL OR (submitted, id) < (?3, ?4))
+         ORDER BY submitted DESC, id DESC
+         LIMIT ?5",
+    )?;
+    let (a_sub, a_id) = match after {
+        Some((s, i)) => (Some(s.as_str()), Some(i.as_str())),
+        None => (None, None),
+    };
+    let mut last = None;
+    let mut papers = Vec::new();
+    let rows = stmt.query_map(
+        params![since, until, a_sub, a_id, CHUNK_PAPERS as i64],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        },
+    )?;
+    for row in rows {
+        let (id, submitted, title, abstract_) = row?;
+        last = Some((submitted, id.clone()));
+        papers.push((Arc::from(id), Arc::from(title), Arc::from(abstract_)));
+    }
+    Ok((papers, last))
+}
+
+fn record(db: &Db, job: &Job, p: &Prompt, model: &str, j: &Judgement, secs: f64) -> Result<()> {
+    db.conn.execute(
+        "INSERT INTO judgements (paper_id, profile, model, prompt, verdict, matches, reason,
+                                 secs, judged_at, mechanism)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT (paper_id, profile, model, prompt) DO UPDATE SET
+             verdict = excluded.verdict, matches = excluded.matches, reason = excluded.reason,
+             secs = excluded.secs, judged_at = excluded.judged_at,
+             mechanism = excluded.mechanism",
+        params![
+            &*job.paper_id,
+            p.profile,
+            model,
+            p.hash,
+            j.verdict.as_str(),
+            serde_json::to_string(&j.matches)?,
+            j.reason,
+            secs,
+            Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            j.mechanism
+        ],
+    )?;
+    Ok(())
+}
+
+/// Judge every pair in `plan.scope` that has no verdict from this model and
+/// prompt, `plan.jobs` requests at a time. A window is read
+/// [`CHUNK_PAPERS`] papers at a time, newest submissions first.
+pub fn run_judge(
+    db: &mut Db,
+    server: &Server,
+    prompts: &[Prompt],
+    plan: &JudgePlan,
+) -> Result<JudgeReport> {
+    let mut report = JudgeReport::default();
+    let mut run = Run {
+        consecutive: 0,
+        done: 0,
+        total: 0,
+        started: Instant::now(),
+    };
+    let mut left = plan.limit.unwrap_or(usize::MAX);
+    match &plan.scope {
+        Scope::Pairs(pairs) => {
+            let mut jobs = Vec::new();
+            for (id, profile) in pairs {
+                let Some(i) = prompts.iter().position(|p| &p.profile == profile) else {
+                    bail!("no profile named {profile:?}");
+                };
+                let row: Option<(Option<String>, Option<String>)> = db
+                    .conn
+                    .query_row(
+                        "SELECT title, abstract FROM papers WHERE id = ?1 AND deleted = 0",
+                        params![id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok();
+                let Some((Some(title), Some(abstract_))) = row else {
+                    report.missing += 1;
+                    continue;
+                };
+                if !done(db, id, &prompts[i], &server.model)? {
+                    jobs.push(Job {
+                        paper_id: Arc::from(id.as_str()),
+                        prompt: i,
+                        title: Arc::from(title),
+                        abstract_: Arc::from(abstract_),
+                    });
+                }
+            }
+            jobs.truncate(left);
+            run.total = jobs.len();
+            info!(model = %server.model, profiles = prompts.len(), pairs = run.total, "judging");
+            run_jobs(db, server, prompts, plan.jobs, jobs, &mut report, &mut run)?;
+        }
+        Scope::Window { since, until } => {
+            run.total = window_todo(db, since, until, prompts, &server.model)?.min(left);
+            info!(model = %server.model, profiles = prompts.len(), pairs = run.total, "judging");
+            let mut after: Option<Position> = None;
+            while left > 0 && !report.stopped {
+                let (papers, last) = window_chunk(db, since, until, after.as_ref())?;
+                if papers.is_empty() {
+                    break;
+                }
+                let mut jobs = pending(db, prompts, &server.model, &papers)?;
+                jobs.truncate(left);
+                left -= jobs.len();
+                run_jobs(db, server, prompts, plan.jobs, jobs, &mut report, &mut run)?;
+                after = last;
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Pairs in [since, until) with no verdict from this model and prompt.
+fn window_todo(
+    db: &Db,
+    since: &str,
+    until: &str,
+    prompts: &[Prompt],
+    model: &str,
+) -> Result<usize> {
+    let mut stmt = db.conn.prepare(
+        "SELECT count(*) FROM papers p
+         WHERE p.deleted = 0 AND p.submitted >= ?1 AND p.submitted < ?2
+           AND p.title IS NOT NULL AND p.abstract IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM judgements j WHERE j.paper_id = p.id
+                           AND j.profile = ?3 AND j.model = ?4 AND j.prompt = ?5)",
+    )?;
+    let mut total = 0;
+    for p in prompts {
+        let n: i64 = stmt.query_row(params![since, until, p.profile, model, p.hash], |r| {
+            r.get(0)
+        })?;
+        total += n as usize;
+    }
+    Ok(total)
+}
+
+/// `secs` as `1h05m`, or `7m` under an hour.
+fn hours_minutes(secs: f64) -> String {
+    let m = (secs / 60.0).round() as u64;
+    if m >= 60 {
+        format!("{}h{:02}m", m / 60, m % 60)
+    } else {
+        format!("{m}m")
+    }
+}
+
+/// State carried across the rounds of one run.
+struct Run {
+    consecutive: usize,
+    done: usize,
+    /// Pairs the run expects to judge, counted when it starts.
+    total: usize,
+    started: Instant,
+}
+
+fn run_jobs(
+    db: &mut Db,
+    server: &Server,
+    prompts: &[Prompt],
+    workers: usize,
+    jobs: Vec<Job>,
+    report: &mut JudgeReport,
+    run: &mut Run,
+) -> Result<()> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
+    let queue = Mutex::new(jobs.into_iter());
+    let stop = AtomicBool::new(false);
+    // Bounded, so after a stop at most `workers` finished results wait here
+    // beyond the one each worker holds.
+    let (tx, rx) = mpsc::sync_channel::<(Job, f64, Result<Judgement>)>(workers.max(1));
+    std::thread::scope(|scope| -> Result<()> {
+        for _ in 0..workers.max(1) {
+            let tx = tx.clone();
+            let (queue, stop) = (&queue, &stop);
+            scope.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    let Some(job) = queue.lock().unwrap().next() else {
+                        break;
+                    };
+                    let t = Instant::now();
+                    let result = server.judge(&prompts[job.prompt], &job.title, &job.abstract_);
+                    if tx.send((job, t.elapsed().as_secs_f64(), result)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for (job, secs, result) in rx {
+            run.done += 1;
+            let p = &prompts[job.prompt];
+            match result {
+                Ok(j) => {
+                    run.consecutive = 0;
+                    match j.verdict {
+                        Verdict::Strong => report.strong += 1,
+                        Verdict::Weak => report.weak += 1,
+                        Verdict::None => report.none += 1,
+                    }
+                    if j.verdict != Verdict::None {
+                        info!(paper = %job.paper_id, profile = %p.profile, verdict = j.verdict.as_str(),
+                              reason = %j.reason, "match");
+                    } else {
+                        debug!(paper = %job.paper_id, profile = %p.profile, "none");
+                    }
+                    record(db, &job, p, &server.model, &j, secs)?;
+                }
+                Err(e) => {
+                    let error = format!("{e:#}");
+                    report.failed += 1;
+                    run.consecutive += 1;
+                    warn!(paper = %job.paper_id, profile = %p.profile, error = %error,
+                          "judging failed");
+                    report.last_error = Some(error);
+                    if run.consecutive >= MAX_CONSECUTIVE_FAILURES && !report.stopped {
+                        warn!(
+                            consecutive = run.consecutive,
+                            "stopping after consecutive failures"
+                        );
+                        report.stopped = true;
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            if run.done.is_multiple_of(100) {
+                let per_s = run.done as f64 / run.started.elapsed().as_secs_f64();
+                let left = run.total.saturating_sub(run.done);
+                info!(
+                    done = run.done,
+                    total = run.total,
+                    per_s = format!("{per_s:.2}"),
+                    left = hours_minutes(left as f64 / per_s),
+                    "progress"
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A hand label: whether a paper would help a profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Label {
+    pub paper_id: String,
+    pub profile: String,
+    pub relevant: bool,
+}
+
+/// Parse a labels file: one `<paper id> <profile> <yes|no>` per line,
+/// separated by whitespace; `#` starts a comment. A (paper, profile) pair
+/// may appear once.
+pub fn parse_labels(text: &str) -> Result<Vec<Label>> {
+    let mut out: Vec<Label> = Vec::new();
+    let mut seen = std::collections::HashMap::new();
+    for (n, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let relevant = match f.as_slice() {
+            [_, _, "yes"] => true,
+            [_, _, "no"] => false,
+            _ => bail!(
+                "line {}: expected `<paper id> <profile> <yes|no>`: {raw:?}",
+                n + 1
+            ),
+        };
+        if let Some(first) = seen.insert((f[0], f[1]), n + 1) {
+            bail!(
+                "line {}: {} {} is already labelled on line {first}",
+                n + 1,
+                f[0],
+                f[1]
+            );
+        }
+        out.push(Label {
+            paper_id: f[0].to_string(),
+            profile: f[1].to_string(),
+            relevant,
+        });
+    }
+    Ok(out)
+}
+
+/// Verdicts against hand labels, for one model and the current prompts.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EvalReport {
+    /// Labelled relevant, by verdict.
+    pub relevant: [usize; 3],
+    /// Labelled not relevant, by verdict.
+    pub irrelevant: [usize; 3],
+    /// Labels with no verdict from this model and prompt.
+    pub unjudged: usize,
+    /// Labelled relevant but judged `none`: (paper, profile).
+    pub missed: Vec<(String, String)>,
+    /// Labelled not relevant but judged `strong`: (paper, profile).
+    pub false_strong: Vec<(String, String)>,
+}
+
+fn verdict_index(v: Verdict) -> usize {
+    match v {
+        Verdict::Strong => 0,
+        Verdict::Weak => 1,
+        Verdict::None => 2,
+    }
+}
+
+pub fn evaluate(db: &Db, prompts: &[Prompt], model: &str, labels: &[Label]) -> Result<EvalReport> {
+    let mut r = EvalReport::default();
+    for l in labels {
+        let Some(p) = prompts.iter().find(|p| p.profile == l.profile) else {
+            bail!("no profile named {:?}", l.profile);
+        };
+        let v: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT verdict FROM judgements WHERE paper_id = ?1 AND profile = ?2
+                 AND model = ?3 AND prompt = ?4",
+                params![l.paper_id, l.profile, model, p.hash],
+                |row| row.get(0),
+            )
+            .ok();
+        let Some(v) = v.as_deref().and_then(Verdict::parse) else {
+            r.unjudged += 1;
+            continue;
+        };
+        let pair = (l.paper_id.clone(), l.profile.clone());
+        if l.relevant {
+            r.relevant[verdict_index(v)] += 1;
+            if v == Verdict::None {
+                r.missed.push(pair);
+            }
+        } else {
+            r.irrelevant[verdict_index(v)] += 1;
+            if v == Verdict::Strong {
+                r.false_strong.push(pair);
+            }
+        }
+    }
+    Ok(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    fn netstack() -> Profile {
+        crate::profile::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/examples/netstack.toml"),
+        )
+        .unwrap()
+    }
+
+    /// A chat completions response whose message content is `content`.
+    fn completion(content: &str, finish: &str) -> String {
+        json!({"choices": [{"message": {"role": "assistant", "content": content},
+                            "finish_reason": finish}]})
+        .to_string()
+    }
+
+    /// A fake chat server. `reply` maps the request body to (status, body).
+    /// Returns the base URL and a request counter.
+    fn serve(
+        reply: impl Fn(&serde_json::Value) -> (u16, String) + Send + 'static,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let count2 = count.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut len = 0;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h == "\r\n" || h.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                count2.fetch_add(1, Ordering::SeqCst);
+                let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let (status, body) = reply(&req);
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: {}\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+            }
+        });
+        (format!("http://{addr}/v1"), count)
+    }
+
+    /// The paper title in a request.
+    fn title_of(req: &serde_json::Value) -> String {
+        let user = req["messages"][1]["content"].as_str().unwrap();
+        user.lines()
+            .next()
+            .unwrap()
+            .trim_start_matches("Title: ")
+            .to_string()
+    }
+
+    /// Papers posted one minute apart from 2026-11-10 00:00 UTC, in order.
+    fn db_with_papers(titles: &[(&str, &str)]) -> Db {
+        let db = Db::open_in_memory().unwrap();
+        let base = chrono::DateTime::parse_from_rfc3339("2026-11-10T00:00:00Z").unwrap();
+        for (i, (id, title)) in titles.iter().enumerate() {
+            let at = (base + chrono::Duration::minutes(i as i64))
+                .to_utc()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            db.conn
+                .execute(
+                    "INSERT INTO papers (id, datestamp, submitted, title, abstract, harvested_at)
+                     VALUES (?1, 'x', ?2, ?3, 'An abstract.', 'x')",
+                    params![id, at, title],
+                )
+                .unwrap();
+        }
+        db
+    }
+
+    /// A reply with this verdict and no matches.
+    fn verdict(v: &str) -> (u16, String) {
+        (
+            200,
+            completion(
+                &format!(r#"{{"mechanism":"m","verdict":"{v}","matches":[],"reason":"r"}}"#),
+                "stop",
+            ),
+        )
+    }
+
+    /// A profile written in the test, so its prompt hash depends only on
+    /// this code.
+    fn fixed_profile() -> Profile {
+        toml::from_str(
+            r#"
+name = "fixed"
+title = "A fixed profile"
+sources = ["x"]
+summary = "A summary."
+categories = ["cs.OS"]
+exclude = ["An excluded topic"]
+[[problems]]
+name = "Problem one"
+detail = "Problem detail."
+keywords = ["k"]
+[[implementations]]
+name = "Implementation one"
+detail = "Implementation detail."
+keywords = ["k"]
+"#,
+        )
+        .unwrap()
+    }
+
+    /// The request head of one call to `server`, from a listener that
+    /// answers with a `none` verdict.
+    fn request_head(server: impl FnOnce(&str) -> Server) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let head = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let (mut head, mut len) = (String::new(), 0);
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                if h == "\r\n" || h.is_empty() {
+                    break;
+                }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+                head.push_str(&h);
+            }
+            reader.read_exact(&mut vec![0; len]).unwrap();
+            let body = verdict("none").1;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            head
+        });
+        let prompt = Prompt::new(&fixed_profile());
+        server(&base).judge(&prompt, "T", "A").unwrap();
+        head.join().unwrap()
+    }
+
+    #[test]
+    fn sends_the_token_only_when_set() {
+        let with = request_head(|b| server(b).with_token(Some("s3cret".into())));
+        assert!(
+            with.to_ascii_lowercase()
+                .contains("authorization: bearer s3cret\r\n"),
+            "{with}"
+        );
+        let without = request_head(|b| server(b).with_token(None));
+        assert!(
+            !without.to_ascii_lowercase().contains("authorization"),
+            "{without}"
+        );
+    }
+
+    fn server(base: &str) -> Server {
+        Server::new(base, "test-model")
+            .unwrap()
+            .with_retry_base(Duration::from_millis(1))
+    }
+
+    fn window() -> JudgePlan {
+        JudgePlan {
+            scope: Scope::Window {
+                since: "2026-11-01".into(),
+                until: "2026-12-01".into(),
+            },
+            jobs: 2,
+            limit: None,
+        }
+    }
+
+    #[test]
+    fn prompt_lists_the_profile_and_restricts_matches_to_its_names() {
+        let p = netstack();
+        let prompt = Prompt::new(&p);
+        assert!(prompt.system.starts_with("You screen arXiv papers"));
+        for pr in &p.problems {
+            assert!(
+                prompt.system.contains(&format!("- {}: ", pr.name)),
+                "{}",
+                pr.name
+            );
+        }
+        for e in &p.exclude {
+            assert!(prompt.system.contains(e));
+        }
+        assert_eq!(
+            prompt.names.len(),
+            p.problems.len() + p.implementations.len()
+        );
+        let schema = prompt.schema();
+        assert_eq!(
+            schema["properties"]["matches"]["items"]["enum"]
+                .as_array()
+                .unwrap()
+                .len(),
+            prompt.names.len()
+        );
+        for im in &p.implementations {
+            assert!(
+                prompt.system.contains(&format!("- {}: ", im.name)),
+                "{}",
+                im.name
+            );
+        }
+        let req = prompt.request("m", "A  title\n", "An\nabstract");
+        assert_eq!(req["model"], "m");
+        assert_eq!(req["response_format"]["type"], "json_schema");
+        assert_eq!(req["response_format"]["json_schema"]["schema"], schema);
+        assert_eq!(
+            req["messages"][1]["content"],
+            "Title: A title\n\nAbstract: An abstract"
+        );
+        assert_eq!(req["messages"][0]["content"], prompt.system.as_str());
+        assert_eq!(req["chat_template_kwargs"]["enable_thinking"], false);
+    }
+
+    #[test]
+    fn hours_minutes_rounds_to_the_minute() {
+        assert_eq!(hours_minutes(29.0), "0m");
+        assert_eq!(hours_minutes(59.0 * 60.0), "59m");
+        assert_eq!(hours_minutes(3600.0), "1h00m");
+        assert_eq!(hours_minutes(3900.0), "1h05m");
+    }
+
+    #[test]
+    fn window_todo_counts_pairs_without_a_verdict_from_this_prompt() {
+        let db = db_with_papers(&[
+            ("2611.00001", "A"),
+            ("2611.00002", "B"),
+            ("2611.00003", "C"),
+        ]);
+        let a = Prompt::new(&fixed_profile());
+        let mut other = fixed_profile();
+        other.name = "other".into();
+        let b = Prompt::new(&other);
+        let j = Judgement {
+            mechanism: "m".into(),
+            verdict: Verdict::None,
+            matches: vec![],
+            reason: "r".into(),
+        };
+        let job = |id: &str| Job {
+            paper_id: Arc::from(id),
+            prompt: 0,
+            title: Arc::from("t"),
+            abstract_: Arc::from("a"),
+        };
+        record(&db, &job("2611.00001"), &a, "m", &j, 1.0).unwrap();
+        record(&db, &job("2611.00002"), &a, "other-model", &j, 1.0).unwrap();
+        let prompts = [a, b];
+        // Three papers, two profiles, one pair judged by model m.
+        assert_eq!(
+            window_todo(&db, "2026-11-10", "2026-11-11", &prompts, "m").unwrap(),
+            5
+        );
+        // The third paper is posted at 00:02, outside [00:00, 00:02).
+        assert_eq!(
+            window_todo(&db, "2026-11-10", "2026-11-10T00:02:00Z", &prompts, "m").unwrap(),
+            3
+        );
+    }
+
+    #[test]
+    fn criteria_follow_the_profile_with_line_breaks_kept() {
+        let mut p = fixed_profile();
+        let without = Prompt::new(&p);
+        assert!(!without.system.contains("Rules for this project"));
+        p.criteria = Some("\nStrong when:\n- one\n- two\n".into());
+        let with = Prompt::new(&p);
+        assert!(
+            with.system.ends_with(
+                "- An excluded topic\n\nRules for this project's verdicts, which take \
+                 precedence over the general rules above:\nStrong when:\n- one\n- two\n"
+            ),
+            "{}",
+            with.system
+        );
+        assert_ne!(without.hash, with.hash);
+    }
+
+    #[test]
+    fn the_reply_names_the_mechanism_first_and_must_include_it() {
+        let schema = Prompt::new(&fixed_profile()).schema();
+        let props: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(props, ["mechanism", "matches", "reason", "verdict"]);
+        assert_eq!(schema["required"][0], "mechanism");
+        let names = vec!["A".to_string()];
+        let missing = completion(r#"{"verdict":"none","matches":[],"reason":"r"}"#, "stop");
+        assert!(parse_reply(&missing, &names).is_err());
+    }
+
+    #[test]
+    fn editing_a_profile_changes_the_prompt_hash() {
+        let p = netstack();
+        let a = Prompt::new(&p);
+        assert_eq!(a.hash.len(), 16);
+        assert_eq!(a.hash, Prompt::new(&p).hash, "stable");
+        let mut edited = netstack();
+        edited.problems[0].detail.push_str(" One more sentence.");
+        assert_ne!(a.hash, Prompt::new(&edited).hash);
+        // The golden hash of a profile written here: a change to the
+        // request template, or to how serde_json orders keys, changes it.
+        assert_eq!(Prompt::new(&fixed_profile()).hash, "2e17081b43bce11d");
+        // Keywords are not in the prompt, so editing them changes nothing.
+        let mut kw = netstack();
+        kw.problems[0].keywords.push("another keyword".into());
+        assert_eq!(a.hash, Prompt::new(&kw).hash);
+    }
+
+    #[test]
+    fn parses_and_checks_replies() {
+        let names = vec!["A".to_string(), "B".to_string()];
+        let ok = completion(
+            r#"{"mechanism":"m","verdict":"weak","matches":["B"],"reason":"r"}"#,
+            "stop",
+        );
+        assert_eq!(
+            parse_reply(&ok, &names).unwrap(),
+            Judgement {
+                mechanism: "m".into(),
+                verdict: Verdict::Weak,
+                matches: vec!["B".into()],
+                reason: "r".into()
+            }
+        );
+        let bad_name = completion(
+            r#"{"mechanism":"m","verdict":"weak","matches":["C"],"reason":"r"}"#,
+            "stop",
+        );
+        assert!(
+            parse_reply(&bad_name, &names)
+                .unwrap_err()
+                .to_string()
+                .contains("\"C\"")
+        );
+        let cut = completion(r#"{"mechanism":"m","verdict":"weak","matc"#, "length");
+        assert!(
+            parse_reply(&cut, &names)
+                .unwrap_err()
+                .to_string()
+                .contains("max_tokens")
+        );
+        let not_json = completion("I think it is relevant.", "stop");
+        assert!(parse_reply(&not_json, &names).is_err());
+        let bad_verdict = completion(
+            r#"{"mechanism":"m","verdict":"maybe","matches":[],"reason":"r"}"#,
+            "stop",
+        );
+        assert!(parse_reply(&bad_verdict, &names).is_err());
+        assert!(parse_reply(r#"{"choices":[]}"#, &names).is_err());
+    }
+
+    #[test]
+    fn parses_labels() {
+        let l = parse_labels("# header\n2611.00001 caching yes\n\n2611.00002  netstack no # why\n")
+            .unwrap();
+        assert_eq!(
+            l,
+            [
+                Label {
+                    paper_id: "2611.00001".into(),
+                    profile: "caching".into(),
+                    relevant: true
+                },
+                Label {
+                    paper_id: "2611.00002".into(),
+                    profile: "netstack".into(),
+                    relevant: false
+                },
+            ]
+        );
+        let e = parse_labels("2611.00001 caching maybe\n").unwrap_err();
+        assert!(e.to_string().contains("line 1"), "{e}");
+    }
+
+    #[test]
+    fn judges_each_pair_once_per_model_and_prompt() {
+        let (base, count) = serve(|req| {
+            let v = if title_of(req).contains("unikernel") {
+                "strong"
+            } else {
+                "none"
+            };
+            (
+                200,
+                completion(
+                    &format!(r#"{{"mechanism":"m","verdict":"{v}","matches":[],"reason":"r"}}"#),
+                    "stop",
+                ),
+            )
+        });
+        let mut db =
+            db_with_papers(&[("2611.00001", "A unikernel paper"), ("2611.00002", "Other")]);
+        let prompts = vec![Prompt::new(&netstack())];
+        let r = run_judge(&mut db, &server(&base), &prompts, &window()).unwrap();
+        assert_eq!((r.strong, r.weak, r.none, r.failed), (1, 0, 1, 0));
+        let (verdict, model, hash): (String, String, String) = db
+            .conn
+            .query_row(
+                "SELECT verdict, model, prompt FROM judgements WHERE paper_id = '2611.00001'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((verdict.as_str(), model.as_str()), ("strong", "test-model"));
+        assert_eq!(hash, prompts[0].hash);
+
+        // A second run sends nothing.
+        let again = run_judge(&mut db, &server(&base), &prompts, &window()).unwrap();
+        assert_eq!(again, JudgeReport::default());
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+
+        // Another model, or an edited profile, judges again.
+        let other = Server::new(&base, "other-model").unwrap();
+        assert_eq!(
+            run_judge(&mut db, &other, &prompts, &window())
+                .unwrap()
+                .none,
+            1
+        );
+        let mut edited = netstack();
+        edited.summary.push_str(" Edited.");
+        let r = run_judge(&mut db, &server(&base), &[Prompt::new(&edited)], &window()).unwrap();
+        assert_eq!(r.strong + r.none, 2);
+        let rows: i64 = db
+            .conn
+            .query_row("SELECT count(*) FROM judgements", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 6, "earlier verdicts kept");
+    }
+
+    #[test]
+    fn retries_server_errors_and_stops_on_repeated_failures() {
+        // The first request to each title gets a 503, the second succeeds.
+        let tries = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+        let t2 = tries.clone();
+        let (base, _) = serve(move |req| {
+            let mut t = t2.lock().unwrap();
+            let n = t.entry(title_of(req)).or_default();
+            *n += 1;
+            if *n == 1 {
+                (503, "busy".into())
+            } else {
+                (
+                    200,
+                    completion(
+                        r#"{"mechanism":"m","verdict":"none","matches":[],"reason":"r"}"#,
+                        "stop",
+                    ),
+                )
+            }
+        });
+        let mut db = db_with_papers(&[("2611.00001", "One")]);
+        let prompts = vec![Prompt::new(&netstack())];
+        let r = run_judge(&mut db, &server(&base), &prompts, &window()).unwrap();
+        assert_eq!((r.none, r.failed), (1, 0));
+
+        // Every reply unparseable: the run stops near the limit.
+        let (base, count) = serve(|_| (200, completion("not json", "stop")));
+        let titles: Vec<(String, String)> = (0..40)
+            .map(|i| (format!("2611.{i:05}"), format!("Paper {i}")))
+            .collect();
+        let refs: Vec<(&str, &str)> = titles
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let mut db = db_with_papers(&refs);
+        let mut plan = window();
+        plan.jobs = 1;
+        let r = run_judge(&mut db, &server(&base), &prompts, &plan).unwrap();
+        assert!(r.stopped);
+        let max = MAX_CONSECUTIVE_FAILURES + 2 * plan.jobs;
+        assert!(
+            (MAX_CONSECUTIVE_FAILURES..=max).contains(&r.failed),
+            "{r:?}"
+        );
+        assert_eq!(count.load(Ordering::SeqCst), r.failed);
+        let rows: i64 = db
+            .conn
+            .query_row("SELECT count(*) FROM judgements", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "failures are not recorded");
+    }
+
+    #[test]
+    fn failures_between_successes_do_not_stop_the_run() {
+        // Every other paper gets an unparseable reply.
+        let (base, _) = serve(|req| {
+            let n: usize = title_of(req).trim_start_matches("Paper ").parse().unwrap();
+            if n.is_multiple_of(2) {
+                (200, completion("not json", "stop"))
+            } else {
+                (
+                    200,
+                    completion(
+                        r#"{"mechanism":"m","verdict":"none","matches":[],"reason":"r"}"#,
+                        "stop",
+                    ),
+                )
+            }
+        });
+        let n = 3 * MAX_CONSECUTIVE_FAILURES;
+        let titles: Vec<(String, String)> = (0..n)
+            .map(|i| (format!("2611.{i:05}"), format!("Paper {i}")))
+            .collect();
+        let refs: Vec<(&str, &str)> = titles
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let mut db = db_with_papers(&refs);
+        let mut plan = window();
+        plan.jobs = 1;
+        let r = run_judge(&mut db, &server(&base), &[Prompt::new(&netstack())], &plan).unwrap();
+        assert!(!r.stopped);
+        assert_eq!((r.none, r.failed), (n / 2, n / 2));
+    }
+
+    #[test]
+    fn window_bounds_order_and_chunks() {
+        // Titles the server saw, in order.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let (base, _) = serve(move |req| {
+            seen2.lock().unwrap().push((
+                req["messages"][0]["content"].as_str().unwrap().len(),
+                title_of(req),
+            ));
+            verdict("none")
+        });
+        let mut db = db_with_papers(&[("2611.00001", "Old"), ("2611.00002", "New")]);
+        for (id, at, deleted) in [
+            ("2611.00010", "2026-11-01T00:00:00Z", 0), // since: in
+            ("2611.00011", "2026-12-01T00:00:00Z", 0), // until: out
+            ("2611.00012", "2026-11-20T00:00:00Z", 1), // deleted: out
+        ] {
+            db.conn
+                .execute(
+                    "INSERT INTO papers (id, datestamp, submitted, title, abstract, deleted,
+                                         harvested_at)
+                     VALUES (?1, 'x', ?2, ?1, 'An abstract.', ?3, 'x')",
+                    params![id, at, deleted],
+                )
+                .unwrap();
+        }
+        let prompts = vec![Prompt::new(&netstack()), Prompt::new(&fixed_profile())];
+        let mut plan = window();
+        plan.jobs = 1;
+        let r = run_judge(&mut db, &server(&base), &prompts, &plan).unwrap();
+        assert_eq!(r.none, 6);
+        let seen = seen.lock().unwrap().clone();
+        let titles: Vec<&str> = seen.iter().map(|(_, t)| t.as_str()).collect();
+        // Profile by profile, newest submissions first within each.
+        assert_eq!(
+            titles,
+            ["New", "Old", "2611.00010", "New", "Old", "2611.00010"]
+        );
+        assert_eq!(seen[0].0, seen[2].0);
+        assert_ne!(seen[0].0, seen[3].0);
+
+        // More papers than one round reads, with a limit that spans rounds.
+        let n = CHUNK_PAPERS * 2 + 10;
+        let titles: Vec<(String, String)> = (0..n)
+            .map(|i| (format!("2611.{i:05}"), format!("Paper {i}")))
+            .collect();
+        let refs: Vec<(&str, &str)> = titles
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let (base, count) = serve(|_| verdict("none"));
+        let mut db = db_with_papers(&refs);
+        let prompts = vec![Prompt::new(&fixed_profile())];
+        let mut plan = window();
+        plan.jobs = 4;
+        plan.limit = Some(CHUNK_PAPERS + 5);
+        let r = run_judge(&mut db, &server(&base), &prompts, &plan).unwrap();
+        assert_eq!(r.none, CHUNK_PAPERS + 5);
+        plan.limit = None;
+        let r = run_judge(&mut db, &server(&base), &prompts, &plan).unwrap();
+        assert_eq!(r.none, n - CHUNK_PAPERS - 5, "the rest, each once");
+        assert_eq!(count.load(Ordering::SeqCst), n);
+    }
+
+    fn insert(
+        db: &Db,
+        id: &str,
+        submitted: Option<&str>,
+        title: Option<&str>,
+        abstract_: Option<&str>,
+    ) {
+        db.conn
+            .execute(
+                "INSERT INTO papers (id, datestamp, submitted, title, abstract, harvested_at)
+                 VALUES (?1, 'x', ?2, ?3, ?4, 'x')",
+                params![id, submitted, title, abstract_],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn ties_across_rounds_and_incomplete_rows() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let (base, _) = serve(move |req| {
+            seen2.lock().unwrap().push(title_of(req));
+            verdict("none")
+        });
+        let mut db = Db::open_in_memory().unwrap();
+        let n = CHUNK_PAPERS * 2 + 7;
+        for i in 0..n {
+            let id = format!("2611.{i:05}");
+            insert(
+                &db,
+                &id,
+                Some("2026-11-10T00:00:00Z"),
+                Some(&id),
+                Some("A."),
+            );
+        }
+        insert(
+            &db,
+            "2611.90001",
+            Some("2026-11-10T00:00:00Z"),
+            None,
+            Some("A."),
+        );
+        insert(
+            &db,
+            "2611.90002",
+            Some("2026-11-10T00:00:00Z"),
+            Some("T"),
+            None,
+        );
+        insert(&db, "2611.90003", None, Some("T"), Some("A."));
+        let mut plan = window();
+        plan.jobs = 4;
+        let r = run_judge(
+            &mut db,
+            &server(&base),
+            &[Prompt::new(&fixed_profile())],
+            &plan,
+        )
+        .unwrap();
+        assert_eq!((r.none, r.failed), (n, 0));
+        let mut seen = seen.lock().unwrap().clone();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), n, "every paper once, none skipped");
+    }
+
+    #[test]
+    fn a_stop_ends_the_window() {
+        let (base, count) = serve(|_| (200, completion("not json", "stop")));
+        let titles: Vec<(String, String)> = (0..CHUNK_PAPERS * 2)
+            .map(|i| (format!("2611.{i:05}"), format!("P{i}")))
+            .collect();
+        let refs: Vec<(&str, &str)> = titles
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let mut db = db_with_papers(&refs);
+        let mut plan = window();
+        plan.jobs = 1;
+        let r = run_judge(
+            &mut db,
+            &server(&base),
+            &[Prompt::new(&fixed_profile())],
+            &plan,
+        )
+        .unwrap();
+        assert!(r.stopped);
+        // One worker: at most one result in the channel and one in hand
+        // beyond the failure that stopped the run.
+        let sent = count.load(Ordering::SeqCst);
+        assert!(
+            (MAX_CONSECUTIVE_FAILURES..=MAX_CONSECUTIVE_FAILURES + 2).contains(&sent),
+            "{sent}"
+        );
+        assert!(r.last_error.is_some());
+    }
+
+    #[test]
+    fn time_bounds_include_since_and_exclude_until() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let (base, _) = serve(move |req| {
+            seen2.lock().unwrap().push(title_of(req));
+            verdict("none")
+        });
+        let mut db = Db::open_in_memory().unwrap();
+        insert(
+            &db,
+            "a",
+            Some("2026-11-10T00:00:00Z"),
+            Some("AtSince"),
+            Some("A."),
+        );
+        insert(
+            &db,
+            "b",
+            Some("2026-11-10T06:00:00Z"),
+            Some("Between"),
+            Some("A."),
+        );
+        insert(
+            &db,
+            "c",
+            Some("2026-11-10T12:00:00Z"),
+            Some("AtUntil"),
+            Some("A."),
+        );
+        let plan = JudgePlan {
+            scope: Scope::Window {
+                since: "2026-11-10T00:00:00Z".into(),
+                until: "2026-11-10T12:00:00Z".into(),
+            },
+            jobs: 1,
+            limit: None,
+        };
+        run_judge(
+            &mut db,
+            &server(&base),
+            &[Prompt::new(&fixed_profile())],
+            &plan,
+        )
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["Between", "AtSince"]);
+    }
+
+    #[test]
+    fn stores_matches_and_times_and_keeps_the_last_error() {
+        let p = fixed_profile();
+        let (base, _) = serve(|req| {
+            if title_of(req) == "Good" {
+                (
+                    200,
+                    completion(
+                        r#"{"mechanism":"where","verdict":"strong","matches":["Implementation one"],"reason":"r"}"#,
+                        "stop",
+                    ),
+                )
+            } else {
+                (400, r#"{"error":"unknown field"}"#.into())
+            }
+        });
+        let mut db = db_with_papers(&[("2611.00001", "Good"), ("2611.00002", "Bad")]);
+        let r = run_judge(&mut db, &server(&base), &[Prompt::new(&p)], &window()).unwrap();
+        assert_eq!((r.strong, r.failed), (1, 1));
+        assert!(r.last_error.unwrap().contains("HTTP 400"));
+        let (matches, secs, mechanism): (String, f64, String) = db
+            .conn
+            .query_row("SELECT matches, secs, mechanism FROM judgements", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(matches, r#"["Implementation one"]"#);
+        assert_eq!(mechanism, "where");
+        assert!(secs > 0.0);
+    }
+
+    #[test]
+    fn rejects_duplicate_labels() {
+        let e = parse_labels("2611.00001 caching yes\n2611.00001 caching no\n").unwrap_err();
+        assert!(
+            e.to_string().contains("line 2") && e.to_string().contains("line 1"),
+            "{e}"
+        );
+        // The same paper for another profile is fine.
+        assert_eq!(
+            parse_labels("2611.00001 caching yes\n2611.00001 netstack no\n")
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn labels_scope_and_evaluation() {
+        let (base, _) = serve(|req| {
+            let v = match title_of(req).as_str() {
+                "Relevant, found" => "weak",
+                "Irrelevant, flagged" => "strong",
+                _ => "none",
+            };
+            (
+                200,
+                completion(
+                    &format!(r#"{{"mechanism":"m","verdict":"{v}","matches":[],"reason":"r"}}"#),
+                    "stop",
+                ),
+            )
+        });
+        let mut db = db_with_papers(&[
+            ("2611.00001", "Relevant, found"),
+            ("2611.00002", "Relevant, missed"),
+            ("2611.00003", "Irrelevant, flagged"),
+            ("2611.00004", "Irrelevant, passed"),
+            ("2611.00005", "Not in the labels"),
+        ]);
+        let labels = parse_labels(
+            "2611.00001 netstack yes\n2611.00002 netstack yes\n\
+             2611.00003 netstack no\n2611.00004 netstack no\n2601.99999 netstack yes\n",
+        )
+        .unwrap();
+        let prompts = vec![Prompt::new(&netstack())];
+        let plan = JudgePlan {
+            scope: Scope::Pairs(
+                labels
+                    .iter()
+                    .map(|l| (l.paper_id.clone(), l.profile.clone()))
+                    .collect(),
+            ),
+            jobs: 1,
+            limit: None,
+        };
+        let r = run_judge(&mut db, &server(&base), &prompts, &plan).unwrap();
+        assert_eq!((r.strong + r.weak + r.none, r.missing), (4, 1));
+        let again = run_judge(&mut db, &server(&base), &prompts, &plan).unwrap();
+        assert_eq!(
+            (again.strong + again.weak + again.none, again.missing),
+            (0, 1)
+        );
+
+        let e = evaluate(&db, &prompts, "test-model", &labels).unwrap();
+        assert_eq!(e.relevant, [0, 1, 1]);
+        assert_eq!(e.irrelevant, [1, 0, 1]);
+        assert_eq!(e.unjudged, 1);
+        assert_eq!(
+            e.missed,
+            [("2611.00002".to_string(), "netstack".to_string())]
+        );
+        assert_eq!(
+            e.false_strong,
+            [("2611.00003".to_string(), "netstack".to_string())]
+        );
+        // Verdicts made before the profile was edited are not counted.
+        let mut edited = netstack();
+        edited.summary.push_str(" Edited.");
+        let e = evaluate(&db, &[Prompt::new(&edited)], "test-model", &labels).unwrap();
+        assert_eq!(e.unjudged, 5);
+        // Another model's verdicts are not counted.
+        assert_eq!(
+            evaluate(&db, &prompts, "other", &labels).unwrap().unjudged,
+            5
+        );
+        // A label for an unknown profile is an error.
+        let bad = parse_labels("2611.00001 nosuch yes\n").unwrap();
+        assert!(evaluate(&db, &prompts, "test-model", &bad).is_err());
+    }
+}

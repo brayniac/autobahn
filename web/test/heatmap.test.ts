@@ -11,10 +11,42 @@ const DATA: Heatmaps = {
   from: "2026-12-06",
   to: "2026-12-12",
   days: [
-    { day: "2026-12-06", events: 1, completed: 0, cost_usd: 0.125, tokens: 10 },
-    { day: "2026-12-07", events: 2, completed: 1, cost_usd: 0.5, tokens: 1500 },
-    { day: "2026-12-09", events: 4, completed: 2, cost_usd: 1.0, tokens: 3000 },
-    { day: "2026-12-10", events: 8, completed: 0, cost_usd: 2.0, tokens: 40 },
+    {
+      day: "2026-12-06",
+      events: 1,
+      completed: 0,
+      cost_usd: 0.125,
+      records: 1,
+      with_cost: 1,
+      tokens: 10,
+    },
+    {
+      day: "2026-12-07",
+      events: 2,
+      completed: 1,
+      cost_usd: 0.5,
+      records: 1,
+      with_cost: 1,
+      tokens: 1500,
+    },
+    {
+      day: "2026-12-09",
+      events: 4,
+      completed: 2,
+      cost_usd: 1.0,
+      records: 1,
+      with_cost: 1,
+      tokens: 3000,
+    },
+    {
+      day: "2026-12-10",
+      events: 8,
+      completed: 0,
+      cost_usd: 2.0,
+      records: 1,
+      with_cost: 1,
+      tokens: 40,
+    },
   ],
   note: "note",
   not_covered: "not covered",
@@ -170,6 +202,50 @@ describe("Heatmap", () => {
     await fireEvent.click(cost);
     expect(cost.getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByText(/^Notional cost: \$3\.62 in total/)).toBeTruthy();
+  });
+
+  it("shows unknown cost for uncosted days and costed counts for mixed days", () => {
+    render(Heatmap, {
+      data: {
+        ...DATA,
+        days: [
+          {
+            day: "2026-12-10",
+            events: 1,
+            completed: 1,
+            cost_usd: null,
+            records: 2,
+            with_cost: 0,
+            tokens: 13500,
+          },
+        ],
+      },
+    });
+    expect(
+      screen.getByText("Notional cost: unknown (0/2 records costed)"),
+    ).toBeTruthy();
+
+    render(Heatmap, {
+      data: {
+        ...DATA,
+        days: [
+          {
+            day: "2026-12-10",
+            events: 2,
+            completed: 2,
+            cost_usd: 4.0,
+            records: 2,
+            with_cost: 1,
+            tokens: 15000,
+          },
+        ],
+      },
+    });
+    expect(
+      screen.getByText(
+        /^Notional cost: \$4\.00 \(1\/2 records costed\) in total, 1 active days, busiest day \$4\.00$/,
+      ),
+    ).toBeTruthy();
   });
 
   it("an empty period has no busiest day and all squares empty", () => {
