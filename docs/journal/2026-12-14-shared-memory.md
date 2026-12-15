@@ -4,7 +4,7 @@ opened: 2026-12-14
 updated: 2026-12-15
 task: AB-585
 branch: task/ab-585
-prs: []
+prs: [163]
 ---
 
 # Shared memory: record, write rules and delivery to agents
