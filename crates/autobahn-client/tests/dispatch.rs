@@ -6484,9 +6484,11 @@ async fn the_maintain_live_backend_reads_every_page_of_tasks() {
     assert!((1..=1001).all(|n| refs.contains(&format!("WEB-{n}"))));
 }
 
+type CursorOfPage = fn(usize) -> String;
+
 /// A server whose `search_tasks` returns no tasks and, for its `n`th page,
 /// the cursor `cursor(n)`.
-async fn paging_stub(cursor: fn(usize) -> String) -> String {
+async fn paging_stub(cursor: CursorOfPage) -> String {
     use axum::{Json, http::StatusCode, response::IntoResponse};
     use serde_json::{Value, json};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6532,7 +6534,7 @@ async fn paging_stub(cursor: fn(usize) -> String) -> String {
 async fn the_maintain_live_backend_bounds_its_read_of_tasks() {
     use autobahn_client::maintain::{Backend, Live};
     let s = setup().await;
-    let cases: [(fn(usize) -> String, &str); 2] = [
+    let cases: [(CursorOfPage, &str); 2] = [
         (
             |_| "0001".into(),
             r#"cursor did not advance: "0001" after "0001""#,
