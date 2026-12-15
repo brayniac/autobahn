@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-14
-updated: 2026-12-14
+updated: 2026-12-15
 task: AB-585
 branch: task/ab-585
 prs: []
@@ -23,8 +23,8 @@ headless workers, and statistically valid measurement.
 Design revised in `docs/memory.md` (linked from `docs/design.md`, "Data model"
 and "Docs and concurrency") after round-1 design review (commit `2c7261f`),
 owner/lead decisions on 2026-12-14, and round-2 design review (commit
-`32ab709`). Outcome open: waiting for owner answers to the five open questions
-in `docs/memory.md` section 11 before filing the 12 implementation PRs. No Rust
+`32ab709`). The choices in `docs/memory.md` section 11 are settled. Outcome
+open: the 13 implementation tasks are not filed or built. No Rust
 code or SQLite migration was added.
 
 Summary of the revised design in `docs/memory.md`:
@@ -97,7 +97,8 @@ Summary of the revised design in `docs/memory.md`:
   local read-only cache, and import) rather than a smaller first version.
 - **Owner (2026-12-14)**: Only the owner (under `actors.kind = 'human'`) may
   activate an `authority = 'owner'` memory; any agent, trusted or not, can only
-  propose one. Replaces Option A of earlier Open Question 1.
+  propose one. This replaces the first draft's
+  proposal.
 - **Lead (2026-12-14)**: Extend the same `actors.kind = 'human'` activation
   requirement to `scope = 'user'` memories because they reach every customer's
   work.
@@ -106,6 +107,21 @@ Summary of the revised design in `docs/memory.md`:
   without the profile's MCP servers (`--strict-mcp-config`), so it cannot call
   the profile's MCP servers as the lead's actor (`docs/design.md`, "Attempt
   groups").
+- **Owner (2026-12-15)**: Keep passwordless SSH to `autobahn-admin` and allow a
+  token file, and report every activation with an audit notice. Closing both
+  routes was recommended and not chosen. *Reopen condition*: a memory is
+  activated that the owner did not approve.
+- **Owner (2026-12-15)**: Owner-approved `feedback` rules at `user` scope go to
+  headless workers; `mem_type = 'user'` entries do not.
+- **Owner (2026-12-15)**: After Stage 1 passes, run the 50/50 live holdout.
+- **Owner (2026-12-15)**: `export` includes memories except `user`-scoped ones.
+- **Lead (2026-12-15)**: The export needs its own private repository, because it
+  holds every customer's content in one tree (`docs/memory.md`, section 11).
+- **Lead (2026-12-15)**: The local cache lives under
+  `<state_dir>/memory-cache/`, not in Claude Code's auto-memory directory.
+- **Lead (2026-12-15)**: The audit notice is listed for 14 days, and no MCP
+  tool or command dismisses it. An agent that can change the database directly
+  can still remove it.
 - Dedicated `memories` table + `memory_events` + `attempt_memories`, keeping
   `docs` for long-form documents (`docs/memory.md`, section 1) and `AGENTS.md`
   for public repository conventions (`docs/memory.md`, Problem and proposal).
@@ -117,7 +133,7 @@ Summary of the revised design in `docs/memory.md`:
 - Server-only writes with read-only local `MEMORY.md` cache and hash tamper
   recovery instead of two-way sync (`docs/memory.md`, section 8).
 - Two-stage measurement: Stage 1 targeted replay experiment as primary gate
-  (Task 8), followed by optional Stage 2 live 50/50 holdout (`docs/memory.md`,
+  (Task 8), followed by the Stage 2 live 50/50 holdout (`docs/memory.md`,
   section 9).
 
 ## Ruled out
@@ -228,7 +244,7 @@ Round-2 design review of commit `32ab709` (18 items, all addressed):
   network access (`docs/agents.md`, "Codex headless"); required closing both the
   human-token and SSH `autobahn-admin` routes (noting passwordless sudo can mint
   a human token and `ssh-agent` may allow unprompted key use, unverified); added
-  Open Question 5 on closing both routes; specified that `memory-approve --batch`
+  an owner question on closing both routes; specified that `memory-approve --batch`
   prints every item, prompts for confirmation, and sends only exact displayed
   `(id, updated_at)` pairs.
 - Schema, triggers, and service rules: added `user_id` to
@@ -300,7 +316,6 @@ met):
 
 ## Left to do
 
-- Owner answers to the five open questions in `docs/memory.md` section 11.
 - Execute Tasks 1–7 and run Stage 1 targeted replay (Task 8) before proceeding
   to Tasks 9–12.
 - Verify Claude Code's local memory file format, auto-memory disable setting/
