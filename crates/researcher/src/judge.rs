@@ -354,7 +354,6 @@ pub fn load_prompts(dir: &Path, names: &[String]) -> Result<Vec<Prompt>> {
     Ok(prompts)
 }
 
-/// Every *.toml in `dir`, sorted.
 /// The autobahn project key of each profile in `dir` that has one. Fails if
 /// any profile does not pass `profile check`.
 pub fn profile_projects(dir: &Path) -> Result<std::collections::BTreeMap<String, String>> {
@@ -376,6 +375,7 @@ pub fn profile_projects(dir: &Path) -> Result<std::collections::BTreeMap<String,
     Ok(out)
 }
 
+/// Every *.toml in `dir`, sorted.
 pub fn toml_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
         .with_context(|| {

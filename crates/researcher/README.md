@@ -761,8 +761,11 @@ researcher --instance /var/lib/researcher serve
     day, else pending with how many are (in the covering set with the
     fewest); "no harvest log" on an instance filled by pulls. A set covers
     day D when its log has a row for any of D+1 to D+4, and a set with no
-    final day is left out, as `stats` leaves it out. Under each heatmap
-    are its total and its busiest day;
+    final day is left out, as `stats` leaves it out. So a set fetched once
+    for the 20th to the 26th covers the 16th to the 25th. It holds the 16th
+    to the 18th and the 23rd to the 25th at pending, because it lacks some
+    of their D+1 to D+4. Under each heatmap are its total and its busiest
+    day;
   - a table of every strong and weak flag, one row per (paper, profile):
     project (the profile's `autobahn` key, else the profile name), verdict,
     title (linked to arXiv), submission day, and task. The task is the
