@@ -1,0 +1,38 @@
+# captured 2026-12-08T20:46:47Z
+# GET https://storage.googleapis.com/storage/v1/b/arxiv-dataset/o?prefix=arxiv/cs/pdf/0701/&maxResults=3&fields=items(name,size,md5Hash,generation),nextPageToken
+HTTP/2 200 
+content-type: application/json; charset=UTF-8
+x-guploader-uploadid: AFy3sg1mFQVo0J5lb6C1Fro8ATJO6002U8fX_7KJ3fSb6p9pva5aU0lSWyPNUX0KSiSlnm3l
+date: Tue, 08 Dec 2026 20:46:47 GMT
+vary: Origin
+vary: X-Origin
+cache-control: private, max-age=0, must-revalidate, no-transform
+expires: Tue, 08 Dec 2026 20:46:47 GMT
+x-goog-gcs-base-ts: 1a25768ab0f
+content-length: 597
+server: UploadServer
+alt-svc: h3=":443"; ma=2592000,h3-29=":443"; ma=2592000
+
+{
+  "nextPageToken": "Ch9hcnhpdi9jcy9wZGYvMDcwMS8wNzAxMDAzdjEucGRm",
+  "items": [
+    {
+      "name": "arxiv/cs/pdf/0701/0701001v1.pdf",
+      "generation": "1593689059712581",
+      "size": "182419",
+      "md5Hash": "HA8AFlNr2qNmIae70mGdOw=="
+    },
+    {
+      "name": "arxiv/cs/pdf/0701/0701002v1.pdf",
+      "generation": "1593689059731727",
+      "size": "320146",
+      "md5Hash": "6O8iQK+Fg3U5Et/e3TQGpw=="
+    },
+    {
+      "name": "arxiv/cs/pdf/0701/0701003v1.pdf",
+      "generation": "1593689059728993",
+      "size": "119548",
+      "md5Hash": "E8yaVHZ5hJNkFdlg0QAomA=="
+    }
+  ]
+}

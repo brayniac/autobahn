@@ -1,0 +1,212 @@
+#!/bin/bash
+# Daily run: harvest new arXiv metadata, judge new papers against the
+# profiles, then write a digest of the new flags. The fetch and the judge
+# look back WINDOW_DAYS (default 60) days, the judge no earlier than START,
+# so a run catches up after a Mac that was off for up to that long, and
+# judges papers whose datestamp arrives days after submission:
+#   fetch --from <WINDOW_DAYS days ago>: harvests each datestamp day from then
+#     through today that is not yet final. Final days cost no request. A
+#     day before the window left incomplete is not retried; fetch with no
+#     --from retries it.
+#   match judge --since <the later of WINDOW_DAYS days ago and START>:
+#     judges papers first posted from then through today, skipping pairs
+#     already judged. Papers first posted before START (YYYY-MM-DD, not in
+#     the future; default unset) are not judged. install-daily.sh sets it.
+#     Unset, the judge covers all WINDOW_DAYS days.
+#   match digest: writes the papers flagged strong or weak that no earlier
+#     digest reported to $DIGEST_DIR/<UTC date>.md, and each flagged
+#     profile's part to $DIGEST_DIR/<profile>/ under the same file name.
+#     If that date already has a digest or a profile digest, the name is
+#     <UTC date>T<HHMMSS>Z.md instead.
+#   match feedback, then match post: only with an instance whose
+#     config.toml sets [autobahn] post_from. The feedback reads the answers
+#     of tasks posted earlier; the post creates a task for each flag the
+#     judge gave (MODEL, passed as --model when set) under each mapped
+#     profile's current prompt, from post_from on, that has none.
+#     researcher-post.timer posts the same flags every 2 minutes, so this
+#     post is a catch-up for pairs the timer skipped as old (--skip-old)
+#     or that failed. Both run with --if-free
+#     and exit 3 when another run (researcher-feedback.service,
+#     researcher-post.service or a hand run) holds their lock. A skipped
+#     feedback is left to that run. A skipped post is tried again every
+#     POST_RETRY_WAIT seconds (a whole number, default 30), 21 tries in all,
+#     so the last is about 10 minutes after the first; a post still skipped
+#     then is logged. A skip is not a failure.
+# Without an instance, URL defaults to the inference gateway,
+# http://127.0.0.1:8090/v1. The judge sends the bearer token in the file
+# TOKEN_FILE, which the script exports as RESEARCHER_LLM_TOKEN. Without an
+# instance, when URL is the gateway and TOKEN_FILE is unset, TOKEN_FILE
+# defaults to ~/.config/researcher/judge-token if that file exists
+# and RESEARCHER_LLM_TOKEN is not exported; another URL gets no token from
+# the default file. A TOKEN_FILE that is set replaces RESEARCHER_LLM_TOKEN.
+# If URL is the gateway and there is no token file and no
+# RESEARCHER_LLM_TOKEN, the script exits 1 before the fetch. MODEL must be
+# a class the gateway serves, as the default is, and one the token's
+# classes in the gateway's tokens.toml include.
+# The judge runs even if the fetch fails, the digest even if the judge
+# fails, and the feedback and the post whatever failed before them, so
+# papers fetched and verdicts stored before a failure are still used. Exits
+# 1 if any command failed.
+#
+# Output is appended to $LOG_DIR/<UTC date the run started>.log. Run from
+# anywhere; paths are relative to the repository root.
+# RESEARCHER defaults to target/release/researcher in a checkout and to
+# /usr/bin/researcher in the Debian package's copy
+# (/usr/share/researcher/scripts), which also requires INSTANCE.
+#
+# INSTANCE (default unset) names an instance directory (see the README).
+# With it, every command gets --instance, the database, profiles, judge URL,
+# model and token file come from its config.toml, the digests go to its
+# digest directory and the log to <its log directory>/daily. If its
+# config.toml sets `from`, the fetch pulls from that URL instead of
+# harvesting, and WINDOW_DAYS only sets the judge's window. DB, URL, MODEL,
+# TOKEN_FILE, LOG_DIR and DIGEST_DIR, when set, still override.
+set -u
+INSTANCE=${INSTANCE:-}
+if [ -n "$INSTANCE" ]; then
+    INSTANCE=$(cd "$INSTANCE" && pwd -P) || exit 1
+fi
+cd "$(dirname "$0")/.." || exit 1
+source scripts/lib.sh || exit 1
+require_instance_if_packaged
+
+RESEARCHER=${RESEARCHER:-$RESEARCHER_DEFAULT}
+JOBS=${JOBS:-2}
+WINDOW_DAYS=${WINDOW_DAYS:-60}
+START=${START:-}
+POST_RETRY_WAIT=${POST_RETRY_WAIT:-30}
+POST_TRIES=21
+TOKEN_FILE=${TOKEN_FILE:-}
+GATEWAY=http://127.0.0.1:8090/v1
+GATEWAY_TOKEN_FILE=${HOME:-}/.config/researcher/judge-token
+if [ -n "$INSTANCE" ]; then
+    r=("$RESEARCHER" --instance "$INSTANCE")
+    if [ -n "${DB:-}" ]; then r+=(--db "$DB"); fi
+    URL=${URL:-}
+    MODEL=${MODEL:-}
+    LOG_DIR=${LOG_DIR:-$("${r[@]}" instance get logs)/daily} || exit 1
+    DIGEST_DIR=${DIGEST_DIR:-$("${r[@]}" instance get digest)} || exit 1
+    source=$("${r[@]}" instance get source) || exit 1
+    # Empty unless the instance's [autobahn] post_from is set.
+    post_from=$("${r[@]}" instance get post-from) || exit 1
+else
+    # An instance named in the environment would change the profiles.
+    unset RESEARCHER_INSTANCE
+    DB=${DB:-data/researcher.db}
+    r=("$RESEARCHER" --db "$DB")
+    URL=${URL:-$GATEWAY}
+    MODEL=${MODEL:-Qwen/Qwen4-35B-A3B/gguf/q4_k_m}
+    LOG_DIR=${LOG_DIR:-data/daily}
+    DIGEST_DIR=${DIGEST_DIR:-data/digest}
+    source=oai
+    post_from=
+fi
+# Empty URL or MODEL: the instance's config.toml decides.
+judge=()
+if [ -n "$URL" ]; then judge+=(--url "$URL"); fi
+if [ -n "$MODEL" ]; then judge+=(--model "$MODEL"); fi
+
+if ! [[ "$WINDOW_DAYS" =~ ^[0-9]+$ ]]; then
+    echo "WINDOW_DAYS must be a whole number of days: $WINDOW_DAYS" >&2
+    exit 1
+fi
+if ! [[ "$POST_RETRY_WAIT" =~ ^[0-9]+$ ]]; then
+    echo "POST_RETRY_WAIT must be a whole number of seconds: $POST_RETRY_WAIT" >&2
+    exit 1
+fi
+from=$(date_days_before "$(date_today)" "$WINDOW_DAYS") || exit 1
+since=$from
+if [ -n "$START" ]; then
+    if ! date_valid "$START"; then
+        echo "START must be a date, YYYY-MM-DD: $START" >&2
+        exit 1
+    fi
+    if [[ "$START" > "$(date_today)" ]]; then
+        echo "START is in the future: $START" >&2
+        exit 1
+    fi
+    # ISO dates compare correctly as strings.
+    if [[ "$START" > "$since" ]]; then since=$START; fi
+fi
+
+# Without an instance, use the gateway's token file when URL is the
+# gateway, TOKEN_FILE is unset and RESEARCHER_LLM_TOKEN is blank. The binary
+# also prefers RESEARCHER_LLM_TOKEN. The default applies only when URL is
+# the gateway.
+if [ -z "$INSTANCE" ] && [ -z "$TOKEN_FILE" ] && [ "${URL%/}" = "$GATEWAY" ] \
+    && [ -f "$GATEWAY_TOKEN_FILE" ] \
+    && ! [[ "${RESEARCHER_LLM_TOKEN:-}" =~ [^[:space:]] ]]; then
+    TOKEN_FILE=$GATEWAY_TOKEN_FILE
+fi
+if [ -n "$TOKEN_FILE" ]; then
+    RESEARCHER_LLM_TOKEN=$(cat "$TOKEN_FILE") || exit 1
+    [ -n "$RESEARCHER_LLM_TOKEN" ] || { echo "$TOKEN_FILE is empty" >&2; exit 1; }
+    export RESEARCHER_LLM_TOKEN
+elif [ -z "$INSTANCE" ] && [ "${URL%/}" = "$GATEWAY" ] \
+    && ! [[ "${RESEARCHER_LLM_TOKEN:-}" =~ [^[:space:]] ]]; then
+    echo "$GATEWAY is the inference gateway, which requires a token, and" \
+        "$GATEWAY_TOKEN_FILE does not exist: set TOKEN_FILE or" \
+        "RESEARCHER_LLM_TOKEN, or URL to another server" >&2
+    exit 1
+fi
+export NO_COLOR=1
+mkdir -p "$LOG_DIR" || exit 1
+exec >>"$LOG_DIR/$(date -u +%Y-%m-%d).log" 2>&1
+
+if [ "$source" = oai ]; then
+    fetch=(fetch --from "$from")
+    echo "== $(date -u +%FT%TZ) start: fetch from $from, judge from $since"
+else
+    fetch=(fetch)
+    echo "== $(date -u +%FT%TZ) start: pull from $source, judge from $since"
+fi
+status=0
+# keep_awake keeps a Mac from idle sleep while a command runs.
+if ! keep_awake "${r[@]}" "${fetch[@]}"; then
+    echo "== fetch failed"
+    status=1
+fi
+if ! keep_awake "${r[@]}" match judge --since "$since" \
+    ${judge[@]+"${judge[@]}"} --jobs "$JOBS"; then
+    echo "== match judge failed"
+    status=1
+fi
+now=$(date -u +%FT%H%M%SZ)
+digest=$DIGEST_DIR/${now%%T*}.md
+if [ -e "$digest" ] || ls "$DIGEST_DIR"/*/"${now%%T*}.md" > /dev/null 2>&1; then
+    digest=$DIGEST_DIR/$now.md
+fi
+if ! "${r[@]}" match digest ${MODEL:+--model "$MODEL"} \
+    --out "$digest" --by-profile; then
+    echo "== match digest failed"
+    status=1
+fi
+if [ -n "$post_from" ]; then
+    # Exit 3 from --if-free: another run holds the lock. Not a failure.
+    rc=0
+    "${r[@]}" match feedback --if-free || rc=$?
+    if [ "$rc" = 3 ]; then
+        echo "== match feedback skipped: another run is reading feedback"
+    elif [ "$rc" != 0 ]; then
+        echo "== match feedback failed"
+        status=1
+    fi
+    # The run holding the post lock is most often a timer tick posting this
+    # run's digest, which may not try the old pairs this run does, so wait.
+    tries=1
+    while :; do
+        rc=0
+        "${r[@]}" match post --if-free ${MODEL:+--model "$MODEL"} || rc=$?
+        if [ "$rc" != 3 ] || [ "$tries" -ge "$POST_TRIES" ]; then break; fi
+        tries=$((tries + 1))
+        sleep "$POST_RETRY_WAIT"
+    done
+    if [ "$rc" = 3 ]; then
+        echo "== match post skipped: the lock was held on all $POST_TRIES tries"
+    elif [ "$rc" != 0 ]; then
+        echo "== match post failed"
+        status=1
+    fi
+fi
+echo "== $(date -u +%FT%TZ) end, exit $status"
+exit $status

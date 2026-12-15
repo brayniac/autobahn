@@ -1,0 +1,25 @@
+# received 2026-12-07T20:47:26Z
+# GET https://oaipmh.arxiv.org/oai?verb=ListRecords&resumptionToken=bogus
+HTTP/2 200 
+via: 1.1 google, 1.1 varnish, 1.1 varnish, 1.1 varnish
+content-type: text/xml
+server: Google Frontend
+x-cloud-trace-context: 9b715e5ec62f387c08648c5a4a1c6dfa
+accept-ranges: bytes
+age: 20356
+date: Mon, 07 Dec 2026 20:47:26 GMT
+x-served-by: cache-lga-kjfk8660021-LGA, cache-lga-kjfk8660021-LGA, cache-lga-kjfk8660021-LGA, cache-bfi-kbfi7400107-BFI
+x-cache: MISS, HIT, MISS
+x-timer: S1796676446.149920,VS0,VE65
+content-length: 564
+
+<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/" 
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://www.openarchives.org/OAI/2.0/ http://www.openarchives.org/OAI/2.0/OAI-PMH.xsd">
+    <responseDate>2026-12-07T15:08:10Z</responseDate>
+                <request>http://oaipmh.arxiv.org/oai</request>
+
+
+    <error code='badResumptionToken'>The value of the resumptionToken argument is invalid or expired. Reason: Token decoding failed or format is invalid.</error>
+</OAI-PMH>
