@@ -665,7 +665,7 @@ fn each_flag_becomes_one_task_in_its_profiles_project() {
     let first = &created[0];
     assert_eq!(first["project"], "SCHED");
     assert_eq!(first["title"], "research: A paper on paging, 2612.00001");
-    assert_eq!(first["state"], "ready");
+    assert_eq!(first["state"], "backlog");
     assert_eq!(first["priority"], 3);
     assert_eq!(
         first["labels"],
@@ -673,6 +673,7 @@ fn each_flag_becomes_one_task_in_its_profiles_project() {
     );
     assert_eq!(first["acceptance"], post::ACCEPTANCE);
     let strong = created.iter().find(|a| a["project"] == "GPU").unwrap();
+    assert_eq!(strong["state"], "backlog");
     assert_eq!(strong["priority"], 2);
     assert_eq!(
         s.task_ref("2612.00001", "scheduler").as_deref(),
