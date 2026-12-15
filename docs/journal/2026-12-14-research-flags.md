@@ -346,7 +346,7 @@ The server and web UI changes of the design's "Server and web UI", built
 as written. Where the code settled a detail, `docs/design.md` "Server and
 web UI" now lists it.
 
-- `files_flags`: migration `0018_files_flags.sql`,
+- `files_flags`: migration `0019_files_flags.sql`,
   `Service::set_actor_files_flags`, `autobahn-admin actor-flags`
   (`crates/autobahn-server/src/main.rs`). Not on `Actor` or `whoami`: no
   check reads it from the caller, only from a task's creator in SQL

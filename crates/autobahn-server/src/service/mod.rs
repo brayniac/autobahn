@@ -61,17 +61,40 @@ const EVENT_SELECT: &str = "SELECT e.id, e.at, an.display AS actor, e.kind, c.sl
 /// `proposed = 1` in `canceled` and is not open.
 pub(crate) const OPEN_PROPOSED: &str = "(t.proposed = 1 AND t.state NOT IN ('done', 'canceled'))";
 
+/// The research-flag label as a literal, so [`OPEN_FLAG`] can be built from
+/// it with `concat!`.
+macro_rules! research_flag_label {
+    () => {
+        "research-flag"
+    };
+}
+
 /// The label the research tool files flags with ("Research flags" in the
-/// design). [`OPEN_FLAG`] spells it out in SQL.
-pub const RESEARCH_FLAG_LABEL: &str = "research-flag";
+/// design).
+pub const RESEARCH_FLAG_LABEL: &str = research_flag_label!();
 
 /// SQL condition, over a task aliased `t`, for an open research flag: an
 /// open proposed task carrying [`RESEARCH_FLAG_LABEL`] whose creator has
-/// `files_flags` on. The label alone is not enough, because a held actor
-/// can relabel any proposed task without re-proposing it.
-pub(crate) const OPEN_FLAG: &str = "(t.proposed = 1 AND t.state NOT IN ('done', 'canceled') \
-    AND EXISTS (SELECT 1 FROM task_labels fl WHERE fl.task_id = t.id AND fl.label = 'research-flag') \
-    AND t.created_by IN (SELECT id FROM actors WHERE files_flags = 1))";
+/// `files_flags` on, and whose title, body, acceptance and labels no other
+/// actor has edited. The label alone is not enough, because a held actor
+/// can relabel any proposed task without re-proposing it. The edit check
+/// stops a held actor without `files_flags` from moving a task out of
+/// `attention` by rewriting a flag, or an accepted flag (which a held
+/// actor's edit re-proposes). A `task_updated` event that only accepts,
+/// declines or changes priority, state, assignee or workstream is not a
+/// text edit.
+pub(crate) const OPEN_FLAG: &str = concat!(
+    "(t.proposed = 1 AND t.state NOT IN ('done', 'canceled') ",
+    "AND EXISTS (SELECT 1 FROM task_labels fl WHERE fl.task_id = t.id AND fl.label = '",
+    research_flag_label!(),
+    "') AND t.created_by IN (SELECT id FROM actors WHERE files_flags = 1) ",
+    "AND NOT EXISTS (SELECT 1 FROM events fe WHERE fe.task_id = t.id ",
+    "AND fe.kind = 'task_updated' AND fe.actor_id IS NOT t.created_by ",
+    "AND (json_extract(fe.data, '$.title') IS NOT NULL ",
+    "OR json_extract(fe.data, '$.body') IS NOT NULL ",
+    "OR json_extract(fe.data, '$.acceptance') IS NOT NULL ",
+    "OR json_extract(fe.data, '$.labels') IS NOT NULL)))"
+);
 
 /// What an event is about. `customer_id` is required; the rest narrow it.
 #[derive(Default)]

@@ -358,6 +358,99 @@ async fn an_answered_flag_leaves_the_inbox() {
     assert!(proposed_items(&items).is_empty());
 }
 
+/// A text edit by an actor other than the flag's creator makes it an
+/// ordinary proposed task, back in `attention`: a held triage worker that
+/// rewrites an open flag, or edits an accepted one (which re-proposes it),
+/// cannot move it out of "Needs you". The creator's own edit, a trusted
+/// accept and a priority change by another actor keep it a flag.
+#[tokio::test]
+async fn a_flag_edited_by_another_actor_returns_to_attention() {
+    let w = world().await;
+    let edit = |task: String, who: Actor, patch: TaskPatch| {
+        let svc = w.svc.clone();
+        async move { svc.update_task(&who, &task, patch).await.unwrap() }
+    };
+    let body = |b: &str| TaskPatch {
+        body: Some(b.into()),
+        ..Default::default()
+    };
+
+    // Rewritten while open.
+    let open = flag(&w, "RES", "2412.00010").await;
+    edit(
+        open.clone(),
+        w.papers.clone(),
+        body("the creator's own edit"),
+    )
+    .await;
+    edit(
+        open.clone(),
+        w.scout.clone(),
+        TaskPatch {
+            priority: Some(2),
+            ..Default::default()
+        },
+    )
+    .await;
+    let items = w.svc.attention(&w.lead, Some("RES")).await.unwrap();
+    assert!(proposed_items(&items).is_empty(), "{items:?}");
+    edit(
+        open.clone(),
+        w.scout.clone(),
+        body("rewritten by the scout"),
+    )
+    .await;
+    let items = w.svc.attention(&w.lead, Some("RES")).await.unwrap();
+    assert_eq!(proposed_items(&items), vec![open.clone()]);
+
+    // Accepted, then edited by the scout, which re-proposes it.
+    let accepted = flag(&w, "RES", "2412.00011").await;
+    accept(&w, &accepted).await;
+    assert!(
+        !w.svc
+            .resolve_task(&w.lead, &accepted)
+            .await
+            .unwrap()
+            .proposed
+    );
+    edit(
+        accepted.clone(),
+        w.scout.clone(),
+        body("edited after accept"),
+    )
+    .await;
+    assert!(
+        w.svc
+            .resolve_task(&w.lead, &accepted)
+            .await
+            .unwrap()
+            .proposed
+    );
+    let items = w.svc.attention(&w.lead, Some("RES")).await.unwrap();
+    let mut want = vec![open.clone(), accepted.clone()];
+    want.sort();
+    assert_eq!(proposed_items(&items), want);
+
+    // A relabel by the scout counts too.
+    let relabelled = flag(&w, "RES", "2412.00012").await;
+    edit(
+        relabelled.clone(),
+        w.scout.clone(),
+        TaskPatch {
+            labels: Some(vec!["research-flag".into(), "urgent".into()]),
+            ..Default::default()
+        },
+    )
+    .await;
+    let items = w.svc.attention(&w.lead, Some("RES")).await.unwrap();
+    assert!(proposed_items(&items).contains(&relabelled), "{items:?}");
+
+    // None of the three counts as a flag anywhere else either.
+    let b = w.svc.project_brief(&w.lead, "RES").await.unwrap();
+    assert_eq!(b.inbox.tasks, 3);
+    assert_eq!(b.inbox.flags, 0);
+}
+
 /// `search_tasks` and `GET /api/tasks` take `proposed`: true for proposed
 /// tasks (open or declined), false for the rest, omitted for both.
 #[tokio::test]

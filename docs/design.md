@@ -437,7 +437,7 @@ treatment under a label and actor setting of their own.
 All in `crates/autobahn-server` and the web UI it serves. Built in AB-545
 as described here, with these details settled in the code:
 
-- `files_flags` is migration 0018; `actor-flags` prints "files research
+- `files_flags` is migration 0019; `actor-flags` prints "files research
   flags" or "does not file research flags". The flag test is `OPEN_FLAG`
   and the open-proposed test `OPEN_PROPOSED` (`service/mod.rs`); the label
   is `RESEARCH_FLAG_LABEL` there, not in `web/mod.rs`.
