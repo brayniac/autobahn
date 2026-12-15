@@ -218,7 +218,10 @@ sudo systemctl daemon-reload
 sudo install -d -o researcher -g researcher /opt/profiles.git
 sudo -u researcher git init -q --bare -b main /opt/profiles.git
 tmp=$(sudo -u researcher mktemp -d)
-sudo -u researcher sh -c "cd $tmp && git init -q -b main && mkdir profiles && echo one > profiles/one && git add -A && git -c user.name=t -c user.email=t@t commit -qm one && git push -q /opt/profiles.git main"
+# match post refuses a profiles directory with no profile in it.
+sudo -u researcher mkdir "$tmp/profiles"
+sudo -u researcher tee "$tmp/profiles/netstack.toml" <profiles/examples/netstack.toml >/dev/null
+sudo -u researcher sh -c "cd $tmp && git init -q -b main && git add -A && git -c user.name=t -c user.email=t@t commit -qm one && git push -q /opt/profiles.git main"
 sudo -u researcher git clone -q /opt/profiles.git /var/lib/researcher/profiles-repo
 sudo -u researcher sh -c "cd $tmp && echo two > second && git add second && git -c user.name=t -c user.email=t@t commit -qm two && git push -q /opt/profiles.git main"
 want_head=$(sudo -u researcher git -C /opt/profiles.git rev-parse main)
