@@ -2029,3 +2029,741 @@ async fn a_cursor_applies_the_filter_and_visibility_to_every_page() {
         assert!(matches!(e, Err(Error::Invalid(_))), "{cursor}: {e:?}");
     }
 }
+
+#[tokio::test]
+async fn search_knowledge_question_with_stopwords_ranks_right_doc_first() {
+    let w = world().await;
+    let scope = DocScope {
+        project: Some("WEB".into()),
+        customer: None,
+    };
+    // Distractor doc: has lots of stopwords and only one weak word.
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "handoffs/weekly",
+            "Weekly Handoff",
+            "Why did the team work on the build and on the queue when it was slow.",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    // Target doc: holds "scheduler", "latency" and "arm64", but NOT "regress",
+    // "why" or "did". No single doc holds every word of the question.
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "perf/arm64-notes",
+            "Scheduler Latency on ARM64",
+            "## Findings\nScheduler latency increased on arm64 hosts after enabling tickless idle.",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    // Unrelated doc.
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "runbooks/backups",
+            "Backups",
+            "Nightly snapshots run at 02:00 UTC.",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+
+    let hits = w
+        .svc
+        .search_knowledge(
+            &w.alice,
+            "why did the scheduler latency regress on arm64",
+            &scope,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0].path, "perf/arm64-notes", "{hits:?}");
+    assert_eq!(hits[0].section_heading.as_deref(), Some("Findings"));
+
+    // All-stopwords query still searches without error.
+    let stop_hits = w
+        .svc
+        .search_knowledge(&w.alice, "why did the on", &scope, 10)
+        .await
+        .unwrap();
+    assert!(!stop_hits.is_empty(), "{stop_hits:?}");
+    assert_eq!(stop_hits[0].path, "handoffs/weekly");
+}
+
+#[tokio::test]
+async fn search_knowledge_ranks_two_rare_words_above_repeated_common_word_in_longer_doc() {
+    let w = world().await;
+    let scope = DocScope {
+        project: Some("WEB".into()),
+        customer: None,
+    };
+    // Populate a small corpus where "widget" is common across many docs.
+    for i in 0..8 {
+        w.svc
+            .write_doc(
+                &w.alice,
+                &scope,
+                &format!("notes/common-{i}"),
+                &format!("Common Note {i}"),
+                "Routine widget maintenance check and status summary.",
+                "",
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    // A much longer doc repeating the common word "widget" many times.
+    let long_body = format!(
+        "## Background\n{} {}",
+        "widget ".repeat(25),
+        "filler context paragraph describing routine operations and checklists. ".repeat(30),
+    );
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "notes/long-common",
+            "Long Operations Guide",
+            &long_body,
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    // A concise doc matching two rare query words ("quorum" and "epoch").
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "notes/rare-pair",
+            "Cluster Election",
+            "## Recovery\nAdvance the epoch before forming a new quorum.",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+
+    let hits = w
+        .svc
+        .search_knowledge(&w.alice, "widget quorum epoch", &scope, 10)
+        .await
+        .unwrap();
+    assert!(hits.len() >= 2, "{hits:?}");
+    assert_eq!(hits[0].path, "notes/rare-pair", "{hits:?}");
+
+    // Title weight is higher than body weight for equal-length docs.
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "notes/in-body",
+            "General Reference",
+            "Details about fenwick indexing strategy.",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "notes/in-title",
+            "Fenwick Reference",
+            "Details about tree indexing strategy.",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    let title_hits = w
+        .svc
+        .search_knowledge(&w.alice, "fenwick", &scope, 10)
+        .await
+        .unwrap();
+    assert_eq!(title_hits.len(), 2, "{title_hits:?}");
+    assert_eq!(title_hits[0].path, "notes/in-title", "{title_hits:?}");
+}
+
+#[tokio::test]
+async fn search_knowledge_returns_matching_section_and_ignores_fenced_headings() {
+    let w = world().await;
+    let scope = DocScope {
+        project: Some("WEB".into()),
+        customer: None,
+    };
+    let body = "\
+Preamble text with quartz before any heading.
+
+## Setup
+Prepare the environment:
+```sh
+# Fake Heading Inside Fence
+## Second Fake Heading
+echo zirconium
+```
+Still under setup with cobalt.
+
+## Rollback
+Restore the previous snapshot safely.
+";
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "guides/deploy",
+            "Deploy Guide",
+            body,
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Preamble before first heading has no section_heading.
+    let preamble = w
+        .svc
+        .search_knowledge(&w.alice, "quartz", &scope, 10)
+        .await
+        .unwrap();
+    assert_eq!(preamble.len(), 1);
+    assert_eq!(preamble[0].section_heading, None);
+    assert!(preamble[0].section_text.contains("quartz"));
+    assert!(!preamble[0].section_truncated);
+
+    // Match inside fenced code block after `# Fake Heading Inside Fence` stays in Setup.
+    let fenced = w
+        .svc
+        .search_knowledge(&w.alice, "zirconium", &scope, 10)
+        .await
+        .unwrap();
+    assert_eq!(fenced.len(), 1);
+    assert_eq!(fenced[0].section_heading.as_deref(), Some("Setup"));
+    assert!(fenced[0].section_text.contains("zirconium"));
+    assert!(!fenced[0].section_truncated);
+
+    // Match after fence still belongs to Setup.
+    let after_fence = w
+        .svc
+        .search_knowledge(&w.alice, "cobalt", &scope, 10)
+        .await
+        .unwrap();
+    assert_eq!(after_fence.len(), 1);
+    assert_eq!(after_fence[0].section_heading.as_deref(), Some("Setup"));
+
+    // Match in later real heading names that heading.
+    let rollback = w
+        .svc
+        .search_knowledge(&w.alice, "snapshot", &scope, 10)
+        .await
+        .unwrap();
+    assert_eq!(rollback.len(), 1);
+    assert_eq!(rollback[0].section_heading.as_deref(), Some("Rollback"));
+    assert_eq!(
+        rollback[0].section_text,
+        "Restore the previous snapshot safely."
+    );
+    assert!(!rollback[0].section_truncated);
+
+    // Section longer than 1,500 chars is capped and flagged as truncated, and a
+    // section longer than 4,000 chars splits at paragraph boundaries.
+    let p1 = format!("First paragraph alpha_chunk. {}", "a ".repeat(1_100));
+    let p2 = format!("Second paragraph beta_chunk. {}", "b ".repeat(1_100));
+    let long_md = format!("## Giant Section\n{p1}\n\n{p2}");
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "guides/long",
+            "Long Guide",
+            &long_md,
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    let long_hits = w
+        .svc
+        .search_knowledge(&w.alice, "beta_chunk", &scope, 10)
+        .await
+        .unwrap();
+    assert_eq!(long_hits.len(), 1);
+    assert_eq!(
+        long_hits[0].section_heading.as_deref(),
+        Some("Giant Section")
+    );
+    assert!(
+        long_hits[0]
+            .section_text
+            .starts_with("Second paragraph beta_chunk.")
+    );
+    assert!(long_hits[0].section_truncated);
+    assert!(
+        long_hits[0].section_text.chars().count() <= 1_501,
+        "len={}",
+        long_hits[0].section_text.chars().count()
+    );
+}
+
+#[tokio::test]
+async fn search_knowledge_deduplicates_per_doc_and_limit_counts_docs() {
+    let w = world().await;
+    let scope = DocScope {
+        project: Some("WEB".into()),
+        customer: None,
+    };
+    let multi = "\
+## Intro
+Brief mention of caching.
+
+## Caching Strategy
+Deep discussion of caching eviction and caching warmup for hot shards.
+
+## Notes
+Another note about caching.
+
+## Appendix
+Final remark on caching.
+";
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "arch/cache-one",
+            "Cache One",
+            multi,
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "arch/cache-two",
+            "Cache Two",
+            "## Overview\nSecondary caching guide.\n\n## More\nMore caching notes.",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "arch/cache-three",
+            "Cache Three",
+            "## Summary\nThird caching reference.",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+
+    // One doc with 4 matching sections yields 1 hit, and limit=2 returns 2 distinct docs.
+    let top2 = w
+        .svc
+        .search_knowledge(&w.alice, "caching", &scope, 2)
+        .await
+        .unwrap();
+    assert_eq!(top2.len(), 2, "{top2:?}");
+    assert_ne!(top2[0].path, top2[1].path);
+
+    let all = w
+        .svc
+        .search_knowledge(&w.alice, "caching", &scope, 10)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 3, "{all:?}");
+    let one = all.iter().find(|h| h.path == "arch/cache-one").unwrap();
+    assert_eq!(one.section_heading.as_deref(), Some("Caching Strategy"));
+}
+
+#[tokio::test]
+async fn search_knowledge_drops_old_version_text_after_write_doc() {
+    let w = world().await;
+    let scope = DocScope {
+        project: Some("WEB".into()),
+        customer: None,
+    };
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "runbooks/upgrade",
+            "Upgrade",
+            "## Old Steps\nRun legacy_amber_script before restart.",
+            "v1",
+            Some(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        w.svc
+            .search_knowledge(&w.alice, "legacy_amber_script", &scope, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "runbooks/upgrade",
+            "Upgrade",
+            "## New Steps\nRun modern_cobalt_tool before restart.",
+            "v2",
+            Some(1),
+        )
+        .await
+        .unwrap();
+    assert!(
+        w.svc
+            .search_knowledge(&w.alice, "legacy_amber_script", &scope, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let hits = w
+        .svc
+        .search_knowledge(&w.alice, "modern_cobalt_tool", &scope, 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].section_heading.as_deref(), Some("New Steps"));
+}
+
+#[tokio::test]
+async fn search_knowledge_accepts_fts5_syntax_without_error() {
+    let w = world().await;
+    let scope = DocScope {
+        project: Some("WEB".into()),
+        customer: None,
+    };
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "notes/syntax",
+            "Syntax",
+            "## Examples\nSample text with near and or words for testing.",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+
+    for q in [
+        "\"unclosed quote",
+        "\"hello\" \"world\"",
+        "*",
+        "sample*",
+        "NEAR(",
+        "NEAR(sample text, 2)",
+        "OR",
+        "AND OR NOT",
+        "-",
+        "- sample",
+        "sample - text",
+        "\"\" * NEAR( OR -",
+    ] {
+        let res = w.svc.search_knowledge(&w.alice, q, &scope, 10).await;
+        assert!(res.is_ok(), "query {q:?} errored: {res:?}");
+    }
+}
+
+#[tokio::test]
+async fn search_knowledge_short_terms_match_exactly() {
+    let w = world().await;
+    let scope = DocScope {
+        project: Some("WEB".into()),
+        customer: None,
+    };
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "notes/io",
+            "IO Notes",
+            "## Polling\nCheck io latency when buffers drain.",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    w.svc
+        .write_doc(
+            &w.alice,
+            &scope,
+            "notes/iops",
+            "Storage Metrics",
+            "## Counters\nTrack iops and ioctl counts.",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 2-character term "io" matches exact token only, not "iops"/"ioctl".
+    let hits = w
+        .svc
+        .search_knowledge(&w.alice, "io", &scope, 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].path, "notes/io");
+
+    // 3-character term "lat" still matches prefix "latency".
+    let prefix_hits = w
+        .svc
+        .search_knowledge(&w.alice, "lat", &scope, 10)
+        .await
+        .unwrap();
+    assert_eq!(prefix_hits.len(), 1, "{prefix_hits:?}");
+    assert_eq!(prefix_hits[0].path, "notes/io");
+}
+
+#[tokio::test]
+async fn search_knowledge_never_returns_other_customers_section_text() {
+    let w = world().await;
+    w.svc
+        .write_doc(
+            &w.alice,
+            &DocScope {
+                project: Some("WEB".into()),
+                customer: None,
+            },
+            "secrets/keys",
+            "Acme Secrets",
+            "## Private Vault\nacme_private_marker shared_dispatch_topic",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+    w.svc
+        .write_doc(
+            &w.carol,
+            &DocScope {
+                project: Some("OPS".into()),
+                customer: None,
+            },
+            "ops/notes",
+            "Globex Ops",
+            "## Public Ops\nglobex_ops_marker shared_dispatch_topic",
+            "",
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Carol (globex only) searches with a query that matches both docs.
+    let hits = w
+        .svc
+        .search_knowledge(
+            &w.carol,
+            "acme_private_marker shared_dispatch_topic",
+            &DocScope::default(),
+            10,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].customer, "globex");
+    assert!(!hits[0].section_text.contains("acme_private_marker"));
+    assert!(!hits[0].snippet.contains("acme_private_marker"));
+    assert_ne!(hits[0].section_heading.as_deref(), Some("Private Vault"));
+
+    // Explicit scope on acme is refused even for a punctuation-only query.
+    assert!(matches!(
+        w.svc
+            .search_knowledge(
+                &w.carol,
+                "-",
+                &DocScope {
+                    customer: Some("acme".into()),
+                    project: None,
+                },
+                10,
+            )
+            .await,
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn upgrade_from_migration_0019_indexes_existing_docs_once() {
+    use std::borrow::Cow;
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("db").display());
+    {
+        let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+        let mut m = sqlx::migrate!("./migrations");
+        let before: Vec<_> = m
+            .migrations
+            .iter()
+            .filter(|x| x.version < 20)
+            .cloned()
+            .collect();
+        assert_eq!(before.len(), 19);
+        m.migrations = Cow::Owned(before);
+        m.run(&pool).await.unwrap();
+
+        sqlx::query(
+            "INSERT INTO users (id, handle, display_name, is_admin, created_at) \
+             VALUES ('u1', 'alice', 'Alice', 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO actors (id, user_id, kind, name, created_at) \
+             VALUES ('a1', 'u1', 'human', 'alice', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO customers (id, slug, name, created_at) VALUES ('c1', 'acme', 'Acme', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO customer_members (customer_id, user_id) VALUES ('c1', 'u1')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO projects (id, customer_id, key, name, created_at, updated_at) \
+             VALUES ('p1', 'c1', 'WEB', 'Website', 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Doc 1 with two versions: only v2 (current_version) should be indexed.
+        sqlx::query(
+            "INSERT INTO docs (id, customer_id, project_id, path, title, current_version, created_at, updated_at) \
+             VALUES ('d1', 'c1', 'p1', 'arch/net', 'Network Guide', 2, 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO doc_versions (doc_id, version, title, body, message, actor_id, created_at) \
+             VALUES ('d1', 1, 'Network Guide', '## Old\nobsolete_v1_token', 'v1', 'a1', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO doc_versions (doc_id, version, title, body, message, actor_id, created_at) \
+             VALUES ('d1', 2, 'Network Guide', 'Intro preamble.\n\n## Throughput\ncurrent_v2_token details', 'v2', 'a1', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO docs_fts (doc_id, title, body) VALUES ('d1', 'Network Guide', 'current_v2_token')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Doc 2 with empty body, searchable by title.
+        sqlx::query(
+            "INSERT INTO docs (id, customer_id, project_id, path, title, current_version, created_at, updated_at) \
+             VALUES ('d2', 'c1', 'p1', 'empty', 'Placeholder Title', 1, 0, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO doc_versions (doc_id, version, title, body, message, actor_id, created_at) \
+             VALUES ('d2', 1, 'Placeholder Title', '', 'v1', 'a1', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+    }
+
+    // First start after upgrade migrates and backfills existing docs.
+    let rows_after_first: i64 = {
+        let svc = Service::open(&url).await.unwrap();
+        let alice = svc.actor_by_id("a1").await.unwrap();
+
+        // Old docs_fts table was dropped.
+        let old_exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE name = 'docs_fts'")
+                .fetch_one(svc.pool())
+                .await
+                .unwrap();
+        assert_eq!(old_exists, 0);
+
+        // Current version found with section heading; old version not found.
+        let hits = svc
+            .search_knowledge(&alice, "current_v2_token", &DocScope::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].path, "arch/net");
+        assert_eq!(hits[0].section_heading.as_deref(), Some("Throughput"));
+        assert_eq!(hits[0].section_text, "current_v2_token details");
+
+        assert!(
+            svc.search_knowledge(&alice, "obsolete_v1_token", &DocScope::default(), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let title_hits = svc
+            .search_knowledge(&alice, "Placeholder", &DocScope::default(), 10)
+            .await
+            .unwrap();
+        assert_eq!(title_hits.len(), 1, "{title_hits:?}");
+        assert_eq!(title_hits[0].path, "empty");
+
+        // Doc 1 has 2 sections (preamble + Throughput) and Doc 2 has 1 section -> 3 rows.
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM doc_sections_fts")
+            .fetch_one(svc.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 3);
+        count
+    };
+
+    // Second start does nothing and does not duplicate rows.
+    let svc2 = Service::open(&url).await.unwrap();
+    let rows_after_second: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM doc_sections_fts")
+        .fetch_one(svc2.pool())
+        .await
+        .unwrap();
+    assert_eq!(rows_after_second, rows_after_first);
+    let alice = svc2.actor_by_id("a1").await.unwrap();
+    let hits = svc2
+        .search_knowledge(&alice, "current_v2_token", &DocScope::default(), 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].section_heading.as_deref(), Some("Throughput"));
+}

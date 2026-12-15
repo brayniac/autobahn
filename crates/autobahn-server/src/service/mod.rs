@@ -144,7 +144,9 @@ impl Service {
             .run(&pool)
             .await
             .map_err(|e| Error::Other(e.into()))?;
-        Ok(Self { pool, clock })
+        let svc = Self { pool, clock };
+        svc.ensure_doc_sections_indexed().await?;
+        Ok(svc)
     }
 
     pub fn clock(&self) -> &Clock {
