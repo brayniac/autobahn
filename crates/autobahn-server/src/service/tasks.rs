@@ -88,6 +88,12 @@ pub struct TaskFilter {
     pub limit: Option<i64>,
 }
 
+impl TaskFilter {
+    fn page_size(&self) -> i64 {
+        self.limit.unwrap_or(50).clamp(1, 500)
+    }
+}
+
 fn check_priority(p: Option<i64>) -> Result<()> {
     match p {
         Some(p) if !(0..=3).contains(&p) => {
@@ -1065,7 +1071,67 @@ impl Service {
         Ok(expired.len() as u64)
     }
 
+    /// The first `f.limit` matching tasks: in_progress, review, blocked,
+    /// ready, backlog, then done and canceled; by priority, then newest change
+    /// first. [`Service::search_tasks_page`] reads past the limit.
     pub async fn search_tasks(&self, actor: &Actor, f: &TaskFilter) -> Result<Vec<Task>> {
+        let mut qb = self.task_query(actor, f).await?;
+        qb.push(
+            " ORDER BY CASE t.state WHEN 'in_progress' THEN 0 WHEN 'review' THEN 1 WHEN 'blocked' THEN 2 \
+             WHEN 'ready' THEN 3 WHEN 'backlog' THEN 4 ELSE 5 END, t.priority, t.updated_at DESC LIMIT ",
+        )
+        .push_bind(f.page_size());
+        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+    }
+
+    /// One page of at most `f.limit` matching tasks, and the cursor for the
+    /// next page, empty when this is the last one. An empty `cursor` reads the
+    /// first page.
+    ///
+    /// Pages are in task id order, not in [`Service::search_tasks`]' order:
+    /// an id never changes, and state, priority and `updated_at` do, which
+    /// would move a task across a page boundary between two calls. A task that
+    /// matches the filter for the whole read is returned exactly once. One
+    /// created, or starting or ceasing to match, during the read may or may
+    /// not be returned.
+    pub async fn search_tasks_page(
+        &self,
+        actor: &Actor,
+        f: &TaskFilter,
+        cursor: &str,
+    ) -> Result<(Vec<Task>, String)> {
+        // The comparison with ids is on text, so only the form ids are stored
+        // in is accepted. Any other string, another spelling of a UUID
+        // included, compares as some other position and would repeat or skip
+        // tasks without an error.
+        let canonical =
+            uuid::Uuid::try_parse(cursor).is_ok_and(|u| u.hyphenated().to_string() == cursor);
+        if !cursor.is_empty() && !canonical {
+            return Err(Error::Invalid(format!(
+                "unknown cursor {cursor:?}: pass \"\" for the first page, then each result's next_cursor"
+            )));
+        }
+        let limit = f.page_size();
+        let mut qb = self.task_query(actor, f).await?;
+        // Every id sorts after "". One row past the page tells whether another
+        // page follows.
+        qb.push(" AND t.id > ")
+            .push_bind(cursor.to_string())
+            .push(" ORDER BY t.id LIMIT ")
+            .push_bind(limit + 1);
+        let mut tasks: Vec<Task> = qb.build_query_as().fetch_all(&self.pool).await?;
+        let limit = limit as usize;
+        let next = if tasks.len() > limit {
+            tasks.truncate(limit);
+            tasks[limit - 1].id.clone()
+        } else {
+            String::new()
+        };
+        Ok((tasks, next))
+    }
+
+    /// The task rows `actor` can see that match `f`, without order or limit.
+    async fn task_query(&self, actor: &Actor, f: &TaskFilter) -> Result<QueryBuilder<Sqlite>> {
         let mut qb = QueryBuilder::<Sqlite>::new(TASK_SELECT);
         push_visible(&mut qb, actor, "p.customer_id");
         if let Some(key) = &f.project {
@@ -1114,12 +1180,7 @@ impl Service {
                 .push_bind(actor.user_id.clone())
                 .push("))");
         }
-        qb.push(
-            " ORDER BY CASE t.state WHEN 'in_progress' THEN 0 WHEN 'review' THEN 1 WHEN 'blocked' THEN 2 \
-             WHEN 'ready' THEN 3 WHEN 'backlog' THEN 4 ELSE 5 END, t.priority, t.updated_at DESC LIMIT ",
-        )
-        .push_bind(f.limit.unwrap_or(50).clamp(1, 500));
-        Ok(qb.build_query_as().fetch_all(&self.pool).await?)
+        Ok(qb)
     }
 
     /// Task counts by state for one workstream of a project. An empty

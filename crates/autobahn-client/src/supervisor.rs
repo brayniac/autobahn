@@ -2268,7 +2268,8 @@ async fn branch_exists(repo: &Repo, branch: &str) -> bool {
 }
 
 /// Create the job's branch and worktree and set the branch's upstream:
-/// the record, then `git worktree add -b`, then the two config entries.
+/// the record, then `git worktree add -b`, then the two config entries with a
+/// stamp on the record before and after them.
 async fn add_job_worktree(
     repo: &Repo,
     branch: &str,
@@ -2299,14 +2300,16 @@ async fn add_job_worktree(
     .await?;
     repo.git(&["worktree", "add", "--quiet", "-b", branch, wt, base_rev])
         .await?;
+    // Stamp the record on both sides of the two writes, so that a job running
+    // in this repository at the same time does not report these entries
+    // (AB-193; see `mark_job_branch_upstreams_set`).
+    let merge = format!("refs/heads/{remote_branch}");
+    shared_state::mark_job_branch_upstreams_set(repo, branch, remote, &merge).await?;
     repo.git(&["config", &format!("branch.{}.remote", branch), remote])
         .await?;
-    repo.git(&[
-        "config",
-        &format!("branch.{}.merge", branch),
-        &format!("refs/heads/{}", remote_branch),
-    ])
-    .await?;
+    repo.git(&["config", &format!("branch.{}.merge", branch), &merge])
+        .await?;
+    shared_state::mark_job_branch_upstreams_set(repo, branch, remote, &merge).await?;
     Ok(())
 }
 
@@ -6164,6 +6167,12 @@ mod tests {
                 .is_err()
         );
         assert!(shared_state::has_job_branch_record(&repo, branch).await);
+        // The add failed before the stamp, so the record claims nothing.
+        assert!(
+            shared_state::job_branch_stamp(&repo, branch)
+                .await
+                .is_none()
+        );
         failed_start_cleanup(&root, &wt, branch).await.unwrap();
         assert!(!shared_state::has_job_branch_record(&repo, branch).await);
         // The successful order: the branch, its record and its upstream.
@@ -6171,10 +6180,42 @@ mod tests {
             .await
             .unwrap();
         assert!(shared_state::has_job_branch_record(&repo, branch).await);
+        // The record carries the stamp that keeps another job's report from
+        // naming the branch, and it was written again after the config
+        // (AB-193).
+        assert!(
+            shared_state::job_branch_stamp(&repo, branch)
+                .await
+                .is_some()
+        );
+        let common = root.join(".git");
+        let name: String = branch.bytes().map(|b| format!("{b:02x}")).collect();
+        let mtime = |p: PathBuf| std::fs::metadata(p).unwrap().modified().unwrap();
+        assert!(
+            mtime(common.join("autobahn-job-branches").join(name)) >= mtime(common.join("config"))
+        );
         assert_eq!(repo.push_target(branch).await.unwrap().remote, "origin");
         failed_start_cleanup(&root, &wt, branch).await.unwrap();
         assert!(!shared_state::has_job_branch_record(&repo, branch).await);
         assert!(!wt.exists());
+        // The record is stamped before the config is written: a
+        // `post-checkout` hook leaves `config.lock`, so the first `git config`
+        // fails.
+        let hook = root.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        let lock = root.join(".git/config.lock");
+        std::fs::write(&hook, format!("#!/bin/sh\n: > '{}'\n", lock.display())).unwrap();
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let err = add_job_worktree(&repo, "task/ab-2", "origin", "task/ab-2", wts, "HEAD")
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("config"), "{err:#}");
+        assert!(
+            shared_state::job_branch_stamp(&repo, "task/ab-2")
+                .await
+                .is_some()
+        );
     }
 
     /// A job that picked a branch name another job already created (two

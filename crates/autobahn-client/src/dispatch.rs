@@ -3987,9 +3987,10 @@ pub fn render_command(
 /// Remove the job branch's record unless `branch.<branch>.remote` or `.merge`
 /// is still in the config. The record changes how another process's job
 /// reports the entries, whether it was running when they were written or
-/// started while they remain: with it they are on the informational line,
-/// without it they are "config: changed". An unset of an absent key fails, so
-/// this checks the keys, not the unsets.
+/// started while they remain: with it they are matched by a record, silent
+/// when it is stamped during that job and otherwise on the informational line;
+/// without it they are "config: changed". An unset of an absent key
+/// fails, so this checks the keys, not the unsets.
 pub(crate) async fn forget_if_no_entries(repo: &Repo, branch: &str) {
     let mut left = false;
     for key in ["remote", "merge"] {
@@ -4195,7 +4196,8 @@ mod tests {
             .read_dir()
             .unwrap()
             .count();
-        assert_eq!(gone, 0);
+        assert_eq!(gone, 1, "the record is replaced by its removal marker");
+        assert!(!shared_state::has_job_branch_record(&repo, "task/k").await);
         assert!(
             shared_state::job_branch_values(&repo, "task/k")
                 .await

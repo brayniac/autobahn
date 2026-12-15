@@ -197,8 +197,9 @@ can call.
 
 ## Research flags
 
-Status: design (AB-523), approved by the owner on 2026-12-14, not
-implemented. The owner chose to use proposed tasks as the inbox for flags
+Status: design (AB-523), approved by the owner on 2026-12-14. Only
+implementation task 8, paging ("Paging `search_tasks`" below), is
+implemented (AB-549). The owner chose to use proposed tasks as the inbox for flags
 and answered the remaining questions ("Owner decisions" below). The design
 for that choice follows the measured problem; the options weighed before
 the decision are kept after it as background, and the questions as put to
@@ -288,13 +289,12 @@ after that move, with read-only calls only (`project_brief` for AB with
   pages by event id from the caller's mark, so a run's flag events take
   pages but do not hide other events.
 - `autobahn-client maintain` links GitHub items to tasks by reading every
-  task in the project: one `search_tasks` call with `open_only: false`,
-  `detail: "full"` and `limit: 500` (`TASK_LIMIT` and `Live::tasks` in
-  `crates/autobahn-client/src/maintain/mod.rs`). Done and canceled tasks
-  sort last, so 23 of AB's 523 are not read, and a GitHub item linked only
-  from one of them is reported as untracked. The limit is older than the
-  flags (its doc comment says a project with more misses links to its oldest
-  done tasks); the flags took AB past it.
+  task in the project. When this was measured it made one `search_tasks`
+  call with `open_only: false`, `detail: "full"` and `limit: 500`. Done and
+  canceled tasks sort last, so 23 of AB's 523 were not read, and a GitHub
+  item linked only from one of them was reported as untracked. The limit was
+  older than the flags; the flags took AB past it. `maintain` now reads every
+  page ("Paging `search_tasks`").
 
 Moving flags to `backlog` emptied `ready` of flags until the research tool's
 next run filed more there. It did not fix
@@ -882,6 +882,33 @@ the SystemsLab experiment prompt, `LABEL` in
   it. Under "answers" the audit is the only check, and it measures wrong
   answers without correcting them: an answer is final once the research
   tool reads it, which is within the hour.
+
+### Paging `search_tasks`
+
+The MCP tool `search_tasks` takes an optional `cursor`. `""` asks for the
+first page, and each result's `next_cursor` asks for the one after it; a
+`next_cursor` of `""` means there is none. `limit` is the page size (default
+50, at most 500), and the other arguments must be the same on every call:
+the cursor records only a position. A string that is neither `""` nor a cursor
+in the form `next_cursor` returns is refused.
+
+Without `cursor` the tool returns what it returned before: the first `limit`
+matches in state, priority and newest-change order, with no `next_cursor`
+field.
+
+A paged read is in task id order instead (`Service::search_tasks_page` in
+`service/tasks.rs`). Ids are UUIDv7, so that is creation order. State,
+priority and `updated_at` change while a read is under way, and a cursor over
+them would skip a task or return it twice. A task id never changes, so a task
+that matches the filters for the whole read is returned exactly once. A task
+created during the read, or one that starts or stops matching, may or may
+not be returned.
+
+`autobahn-client maintain` reads all of a project's tasks in pages of 500
+(`Live::tasks` in `maintain/mod.rs`). A server without paging ignores
+`cursor` and returns no `next_cursor`, so a newer client reads one page from
+it, as an older client does. `GET /api/tasks` takes no cursor, because it
+returns a bare array with no place for `next_cursor`.
 
 ### Implementation tasks to file
 
@@ -2158,8 +2185,24 @@ sweep removes the record with the kept worktree ("Job directories"), and
 `complete` removes the record of each local branch it deletes. A branch deleted
 any other way keeps its record.
 
-A worker can write record files, so a record never makes a change silent.
-Entries are handled by who created the branch:
+Two marks tell a job that autobahn made a change (AB-193):
+
+- A stamp. After `git worktree add -b`, the supervisor rewrites the record with
+  a third line `set <millis>`, the current time, immediately before the two
+  config writes and again immediately after them. The second write covers a
+  job whose first snapshot fell between the first stamp and the config writes.
+- A removal marker. Removing a record, by a job's own cleanup, `complete` or
+  the sweep, first writes `<record file name>.removed` holding
+  `removed <millis>`. Markers older than seven days are deleted the next time a
+  record is removed.
+
+A mark counts for a job when it is no earlier than the millisecond that job's
+first snapshot began. A worker can write records, stamps and markers. With them
+it can keep an upstream it planted for another job's branch, or a job branch it
+deleted, off the two warning lines described below. It cannot keep a changed
+value or a partial removal off "config: changed". The marks are there so that
+autobahn's own writes are not reported; they do not catch a worker that forges
+them. Entries are handled by who created the branch:
 
 - A branch this process created is compared against the values held in this
   process's memory, which a worker cannot change. When they match, the entries
@@ -2167,32 +2210,37 @@ Entries are handled by who created the branch:
   process created are silent; entries matching only a record are listed on the
   informational line.
 - Another process's branch is matched against its record. An entry that appeared
-  during the job and matches is not reported as "config: changed". It is listed
-  on its own warning line: "Branch upstreams set during the job that match
-  another autobahn job's record (check if you did not expect another dispatch):
-  `<branch> -> <remote> <merge>`". A branch with only one of the two keys is
-  labelled ("remote <r>, merge not set"). If the local branch already existed
-  before the job with no record file, the entry is reported as "config: changed"
-  instead, because dispatch writes upstreams only for branches it has just
-  created. The supervisor writes the record before `git worktree add -b` creates
-  the branch and sets the upstream after it, so another job's snapshot never
-  sees a job branch without its record. It writes nothing if a local branch of
-  that name already exists (someone made it after dispatch chose the name), and
-  the start fails. When `worktree add` fails, the failed-start cleanup removes
-  the record only if no local branch of that name exists: a branch that does is
-  not this job's, and its record may be another job's.
+  during the job and matches is not reported as "config: changed". When the
+  record is stamped for this job, nothing is reported. Otherwise (a record from
+  an autobahn that predates the stamp, or one written by hand) the entry is
+  listed on its own warning line: "Branch upstreams set during the job that
+  match another autobahn job's record and that no dispatch set (check if you
+  did not expect this): `<branch> -> <remote> <merge>`". A branch with only one
+  of the two keys is labelled ("remote <r>, merge not set"). If the local
+  branch already existed before the job with no record file, the entry is
+  reported as "config: changed" instead, because dispatch writes upstreams only
+  for branches it has just created. The supervisor writes the record before `git
+  worktree add -b` creates the branch, so another job's snapshot never sees a
+  job branch without its record. It writes nothing if a local branch of that
+  name already exists (someone made it after dispatch chose the name), and the
+  start fails. When `worktree add` fails, the failed-start cleanup removes the
+  record only if no local branch of that name exists: a branch that does is not
+  this job's, and its record may be another job's.
 - A `branch.<b>.remote` or `.merge` key present both before and after with a
-  different value is reported as "config: changed", whatever the records say.
-  So is the removal of a key that is not in this process's memory, with one
-  exception: if every entry the branch had before was matched only by a record,
-  and after the job both keys and the local branch are gone, that matches what
-  another job's cleanup does. The record file may remain, because cleanup runs
-  `git branch -D`, which removes the branch and its config section, before it
-  removes the record. It is listed on its own line:
-  "Job-branch upstreams removed during the job that matched another autobahn
-  job's record: `<branch> (<remote> <merge>)`". A worker can forge such a
-  removal, and it then appears on that line. A key or the local branch left
-  is "config: changed".
+  different value is reported as "config: changed", whatever the records and
+  marks say. So is the removal of a key that is not in this process's memory,
+  with one exception: every entry the branch had before was matched only by a
+  record, and after the job both keys and the local branch are gone. With a
+  removal marker for this job, that is autobahn's cleanup and nothing is
+  reported. Without one, whether or not the record file is still there, the
+  removal is listed on its own line: "Job-branch upstreams removed during the
+  job that matched another autobahn job's record and that no job's cleanup
+  removed: `<branch> (<remote> <merge>)`". A worker that deleted the branch,
+  with or without its record, gives that line, unless an autobahn cleanup of
+  the same branch also ran during the job: that cleanup writes a marker even
+  when the branch was already gone (AB-556). So does a cleanup by an autobahn
+  that predates the marker, or one caught between `git branch -D` and the
+  marker. A key or the local branch left is "config: changed".
   Dispatch never changes an existing value.
 
 A record matches only when the recorded merge is `refs/heads/<branch>` or the
@@ -4816,6 +4864,12 @@ see; and a worker running as the same user can create a control directory
 and hold a `flock` in it, so a live lock does not show that the record is
 genuine. The warning is informational and never blocks a job.
 
+Superseded by AB-193 (journal `2026-12-14-concurrent-job-branch-notes.md`):
+the extra warnings appeared on most overlapping jobs and are no longer
+accepted. They are silenced by the stamp and removal marker in "Shared
+repository state" above, not by a supervisor lock. A record without a stamp
+still exempts nothing from the warning line.
+
 #### Worker deadlines
 
 Added in AB-65 (journal `2026-12-03-worker-deadlines.md`). The supervisor
@@ -5446,7 +5500,10 @@ Existing tests whose assertions or helpers change (every other test in
   warning for its sibling ("Shared repository state with one supervisor
   per job"), whose text (`shared_state.rs:857-863`) does not contain
   "config". Its doc comment, "neither reports it", becomes "neither
-  reports a change". I have not run this; it is read from the code.
+  reports a change". I have not run this; it is read from the code. AB-193
+  later showed the filter cannot see this bug at all, since no
+  branch-upstream warning contains "config", and added
+  `two_jobs_in_one_repository_do_not_report_each_others_branch` beside it.
 
 `a_dispatched_worker_cannot_pickup_checkpoint_or_dispatch`
 (`tests/worker_guard.rs:86-101`) calls `job_status` without an id in a
@@ -7453,7 +7510,7 @@ sweeps"). One run:
 
    With no open sweep task, a leftover `cursor.pending.json` is deleted,
    since the run that wrote it created no task.
-4. Reads the project (`project_brief`) and up to 500 of its tasks, done ones
+4. Reads the project (`project_brief`) and all of its tasks, done ones
    included (`search_tasks`), then sweeps each repository with `gh api`,
    GET only:
    - `repos/{r}`: visibility and default branch.
