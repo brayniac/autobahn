@@ -92,6 +92,13 @@ The tests are `crates/autobahn-server/tests/merge.rs`,
 the dry-run rollback and others) each failed at least one of them, and
 comparing numbers again in the client failed the last one.
 
+On a Mac at a load average near 190, fmt and clippy passed and the workspace
+tests had 14 failures, all in `autobahn-client`. 13 in `tests/dispatch.rs`
+timed out waiting for a job and passed when run again. The other,
+`recovery_stops_an_idle_worker`, has a 10 s wall-clock limit: it also failed 3
+of 4 runs with the base commit's `dispatch.rs`, and with a longer wait its job
+finished. A full run at normal load has not been done.
+
 Not tested: `record_attempt` and `review_attempt` reading the task again under
 the write lock, which matters only when a merge commits between the two reads.
 
