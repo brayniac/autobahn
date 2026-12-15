@@ -10,6 +10,7 @@ mod docs;
 mod groups;
 mod handoffs;
 mod projects;
+pub mod scorecard;
 mod tasks;
 mod training;
 mod workstreams;

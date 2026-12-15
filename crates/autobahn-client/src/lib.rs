@@ -35,6 +35,7 @@ pub mod procs;
 pub mod progress;
 pub mod review_tier;
 pub mod review_usage;
+pub mod service;
 pub mod shared_state;
 pub mod supervisor;
 pub mod tracker;

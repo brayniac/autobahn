@@ -20,6 +20,7 @@ use crate::model::{
 use crate::service::accounting::{
     AttemptUsage, LeadMark, NewLeadUsage, ProjectUsage, RecordedLeadUsage, TaskUsage, UsageByDay,
 };
+use crate::service::scorecard::Scorecard;
 use crate::service::{
     AttentionItem, CatchUp, CatchUpQuery, DocScope, GroupClaim, GroupJobsAdded, NewGroup, NewTask,
     NewWorkstream, Service, TaskFilter, TaskPatch, WorkstreamPatch,
@@ -327,6 +328,16 @@ pub struct UsageByDayArgs {
     pub from: Option<String>,
     /// Last day, `YYYY-MM-DD` (UTC), inclusive. Default: the latest.
     pub to: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ScorecardArgs {
+    /// Project key, e.g. "WEB". Default: every project you can see.
+    pub project: Option<String>,
+    /// First day, `YYYY-MM-DD` (UTC), inclusive: a worker and model's task is
+    /// counted when its first attempt on the task was recorded on or after
+    /// it. Default: all time.
+    pub from: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -952,6 +963,22 @@ impl Mcp {
         out(self
             .svc
             .usage_by_day(&a, &p.project, p.from.as_deref(), p.to.as_deref())
+            .await)
+    }
+
+    #[tool(
+        description = "Model scorecard: one row per task kind, worker and model, with tasks attempted, first-attempt and ever acceptance, mean attempts until accepted, median and p90 run time, failed attempts, tokens and notional cost per accepted task (over all attempts), and first and last date seen. Attempts with no review are left out of the rates and times and counted. Rows with fewer than 10 tasks have small_sample set. Kind comes from the task's labels, else its workstream (kind_source says which). Read note for the exact definitions."
+    )]
+    async fn model_scorecard(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ScorecardArgs>,
+    ) -> Out<Scorecard> {
+        let a = actor(&parts)?;
+        let one = p.project.map(|k| [k]);
+        out(self
+            .svc
+            .model_scorecard(&a, one.as_ref().map(|k| &k[..]), p.from.as_deref())
             .await)
     }
 

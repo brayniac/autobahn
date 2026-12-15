@@ -4331,6 +4331,17 @@ async fn finish_job(
     Ok(Ended::Done)
 }
 
+/// The start of the warning a recovery adds when `whoami` gets no response.
+const WHOAMI_WARNING: &str = "the server did not respond to whoami";
+
+/// Put `w` in `warnings` in place of any earlier warning starting with
+/// `prefix`, so a recovery repeated while the server is down (by the
+/// service, every pass) leaves one warning, not one per try.
+fn replace_warning(warnings: &mut Vec<String>, prefix: &str, w: String) {
+    warnings.retain(|x| !x.starts_with(prefix));
+    warnings.push(w);
+}
+
 /// The end of a job whose `finish_input` recovery wrote (S7): `timed_out`,
 /// `canceled` or `terminated` from `kill_reason`, else `supervisor_lost`. The job is
 /// failed whatever `finish` returned.
@@ -4779,11 +4790,9 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
             // The server does not respond: leave the job for the next
             // recovery (S2 step 5), unless a worker must be watched first.
             Err(e) if from != Phase::Running => {
-                let w = format!(
-                    "the server did not respond to whoami; the next recovery retries ({e:#})"
-                );
+                let w = format!("{WHOAMI_WARNING}; the next recovery retries ({e:#})");
                 tracing::warn!("job {id}: {w}");
-                sup.save(|s| s.job.warnings.push(w))?;
+                sup.save(|s| replace_warning(&mut s.job.warnings, WHOAMI_WARNING, w))?;
                 return Ok(());
             }
             Err(e) => {
@@ -4872,11 +4881,9 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                 // Still no response: the job stays at `recovering_from =
                 // finishing` for the next recovery (S2 step 5).
                 Err(e) => {
-                    let w = format!(
-                        "the server did not respond to whoami; the next recovery retries ({e:#})"
-                    );
+                    let w = format!("{WHOAMI_WARNING}; the next recovery retries ({e:#})");
                     tracing::warn!("job {id}: {w}");
-                    sup.save(|s| s.job.warnings.push(w))?;
+                    sup.save(|s| replace_warning(&mut s.job.warnings, WHOAMI_WARNING, w))?;
                     return Ok(());
                 }
             }

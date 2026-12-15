@@ -1,5 +1,5 @@
 //! Token spend and daily activity in the web UI (AB-158): the `/usage`
-//! page, the usage section of a project page, the heatmaps on the overview
+//! page (with the model scorecard, AB-543), the usage section of a project page, the heatmaps on the overview
 //! and project pages, and the JSON endpoints beside them.
 //!
 //! Every figure comes from the service layer: `usage_in_period` (spend by
@@ -22,6 +22,7 @@ use crate::error::Error;
 use crate::model::Actor;
 use crate::service::Service;
 use crate::service::accounting::{COST_NOTE, SpendKind, UsageTotals};
+use crate::service::scorecard::Scorecard;
 use autobahn_types::lead::DAY_MS;
 
 /// The period a page covers when the request gives none, the periods it
@@ -427,6 +428,34 @@ pub(super) async fn heatmaps(
 
 // ---- /usage ---------------------------------------------------------------
 
+/// The `/usage` page's data and the JSON of `/usage.json`: the usage report
+/// and the model scorecard for the same projects and period.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct UsageData {
+    #[serde(flatten)]
+    pub report: Report,
+    pub scorecard: Scorecard,
+}
+
+async fn usage_data(
+    svc: &Service,
+    v: &Actor,
+    hidden: &Hidden,
+    days: Option<i64>,
+) -> Result<UsageData, Error> {
+    let projects = visible_projects(svc, v, hidden).await?;
+    let period = Period::ending(svc.clock().now(), days);
+    let keys: Vec<String> = projects.iter().map(|p| p.key.clone()).collect();
+    let scorecard = svc
+        .model_scorecard(v, Some(&keys), Some(&period.from))
+        .await?;
+    Ok(UsageData {
+        report: report(svc, v, &projects, period, TOP_TASKS_ALL).await?,
+        scorecard,
+    })
+}
+
 /// `/usage`: the report as the Svelte app's data.
 pub(super) async fn usage_page(
     State(svc): State<Service>,
@@ -435,10 +464,8 @@ pub(super) async fn usage_page(
 ) -> Page {
     let v = viewer();
     let hidden = Hidden::load(&svc, &v, &ui).await?;
-    let projects = visible_projects(&svc, &v, &hidden).await?;
-    let period = Period::ending(svc.clock().now(), q.days);
-    let report = report(&svc, &v, &projects, period, TOP_TASKS_ALL).await?;
-    Ok(super::app::shell("usage.html", &report)?)
+    let data = usage_data(&svc, &v, &hidden, q.days).await?;
+    Ok(super::app::shell("usage.html", &data)?)
 }
 
 pub(super) async fn usage_json(
@@ -448,11 +475,7 @@ pub(super) async fn usage_json(
 ) -> Result<Response, WebError> {
     let v = viewer();
     let hidden = Hidden::load(&svc, &v, &ui).await?;
-    let projects = visible_projects(&svc, &v, &hidden).await?;
-    let period = Period::ending(svc.clock().now(), q.days);
-    Ok(json_response(
-        &report(&svc, &v, &projects, period, TOP_TASKS_ALL).await?,
-    ))
+    Ok(json_response(&usage_data(&svc, &v, &hidden, q.days).await?))
 }
 
 /// `/heatmaps.json`: the overview's heatmaps, over every visible project.

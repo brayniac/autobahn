@@ -195,6 +195,1176 @@ There is no `autobahn-admin` subcommand for workstreams; they are managed
 through the MCP tools above, which any member of the project's customer
 can call.
 
+## Research flags
+
+Status: design (AB-523), approved by the owner on 2026-12-14, not
+implemented. The owner chose to use proposed tasks as the inbox for flags
+and answered the remaining questions ("Owner decisions" below). The design
+for that choice follows the measured problem; the options weighed before
+the decision are kept after it as background, and the questions as put to
+the owner are at the end of this section.
+
+### What a flag is
+
+A research tool, kept in a separate private repository, judges arXiv papers
+against a project's profile and files each paper it flags as a task in that
+project with `create_task`:
+
+- title `research: <paper title>`; the body holds the arXiv link, the
+  abstract and the question "Is this paper relevant to KEY";
+- labels `research-flag` and `research-<profile>`;
+- priority 2 for a strong verdict and 3 otherwise; a weak flag whose verdict
+  later turns strong is raised to 2 with `update_task`;
+- created by the tool's own actor, which is trusted (the flags in AB have
+  `proposed: false`), in `ready`. The owner decided on 2026-12-14 that new
+  flags go to `backlog`; the research tool's change for that is not made,
+  and making its actor held supersedes it ("Research-tool changes").
+
+Until this design ships, a lead answers a flag by adding the label
+`relevant` or `not-relevant` and completing the task with one sentence, as
+the flag's body asks (`task_body` in the tool's `src/post.rs`). That takes
+two calls, `update_task` with the whole new label list and then
+`complete_task`.
+
+The tool reads answers by calling `get_task` on each task ref it recorded. A
+task is answered only when `state` is `done` or `canceled`, compared as a
+string; any other state is open. A canceled task is recorded as no answer.
+Once an answer is recorded, including no answer, the task is not read again
+(`run_feedback` in its `src/post.rs`). If the ref of a task it created was
+lost, it recovers it with `search_tasks` given `query` (the paper id),
+`open_only: false`, `detail: "full"`, no label or state filter and `limit:
+500` (`find` in its `src/post.rs`). It also calls `search_tasks` with only
+`project` and `limit: 1` to check the project is readable.
+
+### Effect on the brief, the board, activity and maintain
+
+On 2026-12-14 the tool's first run filed about 1,190 flags across 14 projects
+in `ready`, 319 in AB. AB's lead answered the 19 strong ones and moved the
+300 weak ones to `backlog`. Measured on the production server on 2026-12-14
+after that move, with read-only calls only (`project_brief` for AB with
+`detail: "full"`; `search_tasks` for AB with `label: "research-flag"`,
+`open_only: false` and `limit: 500`); the figures are not in the tree:
+
+- AB's counts: 316 backlog, 5 ready, 5 in progress, 1 blocked, 181 done, 15
+  canceled, 523 in all. The label search returned 300 in backlog (all
+  priority 3) and 19 done (9 `relevant`, 10 `not-relevant`). AB has 16
+  backlog tasks and 204 tasks in all that are not flags.
+- `project_brief`'s `open_tasks` is one `search_tasks` call with a limit of
+  100, in state order (backlog last among open states), then priority, then
+  `updated_at` descending (`Service::project_brief` in
+  `service/projects.rs`, `Service::search_tasks` in `service/tasks.rs`). For
+  AB it returned 100 tasks: 80 flags and 9 of the 16 backlog tasks that are
+  not flags. The other 7 are priority 3 and sort after the flags shown.
+  `by_workstream`'s group with no workstream holds the 80 flags. A second
+  call later the same day again held 80 flags; by then 9 of AB's 16 ready
+  tasks were new flags (AB-524 to AB-532, priority 3), filed in `ready`
+  because the research tool's change is not made.
+- `counts` keeps flags while `open_tasks` leaves most of them out of reach:
+  `counts.backlog` reads 316 where the brief lists 9 backlog tasks that are
+  not flags.
+- The board (`/p/{KEY}`) takes up to 20 cards per column from its own
+  `search_tasks` call with the same order, so the backlog column shows
+  priority 1 and 2 work first, then flags ahead of older priority 3 work. Its
+  count, from `project_brief`'s `counts`, reads 316.
+- The overview's backlog column and its badge's last rule ("N in backlog,
+  nothing started", `status_badge` in `web/mod.rs`) count flags.
+  `list_projects`' `open_tasks` (`PROJECT_SELECT` in
+  `service/projects.rs`) counts them too: 327 for AB.
+- Activity. `Service::recent_activity` (`service/mod.rs`) returns every
+  event of the project, newest first. The brief takes 20 of them
+  (`service/projects.rs`; `detail: "brief"` keeps 5, `BRIEF_EVENTS` in
+  `brief.rs`), the board lists them, and the overview's "last activity" is
+  the first (`web/mod.rs`, the `OverviewRow` it builds). Each flag adds a
+  `task_created` event when filed, a `task_updated` event when the research
+  tool raises its priority, and one per lead change (a bulk move of 300 flags
+  is 300 `task_updated` events), then `task_updated` and `task_completed`
+  when answered. During and after a research run those events can fill
+  the brief's 20 and set the overview's last activity, so a project with no
+  work reads as active. That is inferred from these event counts, not
+  observed: at the time of the second brief call above, AB's 20 newest
+  events were all work events. `catch_up`
+  (`service/attention.rs`) includes `task_created`, `task_updated` and
+  `task_completed` (`CATCH_UP_KINDS`), returns 200 events by default and
+  pages by event id from the caller's mark, so a run's flag events take
+  pages but do not hide other events.
+- `autobahn-client maintain` links GitHub items to tasks by reading every
+  task in the project: one `search_tasks` call with `open_only: false`,
+  `detail: "full"` and `limit: 500` (`TASK_LIMIT` and `Live::tasks` in
+  `crates/autobahn-client/src/maintain/mod.rs`). Done and canceled tasks
+  sort last, so 23 of AB's 523 are not read, and a GitHub item linked only
+  from one of them is reported as untracked. The limit is older than the
+  flags (its doc comment says a project with more misses links to its oldest
+  done tasks); the flags took AB past it.
+
+Moving flags to `backlog` emptied `ready` of flags until the research tool's
+next run filed more there. It did not fix
+the brief: with the flags in `ready`, which sorts before `backlog`, the brief
+held about 89 flags and no backlog tasks (computed from the counts, not
+measured: 100 less the 11 open tasks that are not flags and are not in
+`backlog`); after the move it held 80 flags and 9 of the 16 backlog tasks
+that are not flags. It did not fix the board's backlog column, the activity
+list or the maintain read either. The AB-523 task body gives the intake as
+about 45 flags a weekday across projects under the old profiles; that figure
+is not measured here. A project's open flags grow by the flags that arrive
+less the ones its lead answers.
+
+No skill mentions research flags (`plugins/autobahn-skills/skills`), so
+nothing tells a lead to answer them. The research tool's body for a flag
+says that a canceled task is recorded as no answer (`task_body` in its
+`src/post.rs`).
+
+### Owner decisions (2026-12-14)
+
+The design first weighed seven options and recommended option 3, a
+label-based exclusion (kept below as background). The owner chose an
+untriaged inbox instead: flags wait in it, accepted ones move to backlog,
+and declined ones are recorded as not relevant. autobahn already has that
+shape as proposed tasks ("Intake gate"): a held actor's tasks are created
+proposed, in `backlog`; `claim_task`, `release_task` and `complete_task`
+refuse a proposed task; `attention` lists open ones under kind `proposed`
+and the web UI's Inbox page shows them; `accept_task` moves one to
+`backlog` or `ready`; `update_task` with state `canceled` declines one and
+needs `can_accept`.
+
+1. Proposed tasks are the inbox for flags. The research tool's actor becomes
+   held, so its flags arrive proposed; the tool's own design allows that
+   (its `docs/design-feedback.md`, the paragraph on the token, which says a
+   held actor's `create_task` returns the task proposed, in backlog, and
+   that its feedback reading treats a proposed task as open). Accepting a
+   flag means it is relevant, and it becomes a backlog task. Declining it
+   means it is not relevant, recorded as `canceled` plus the label
+   `not-relevant`.
+2. Open flags have no effect on the overview badge, including the "Needs
+   you" badge that proposed tasks set today. They add a count column to the
+   overview.
+3. Cadence: a `maintain` sweep answers flags if a local worker's relevance
+   judgements can be trusted; otherwise a `lead-resume` step answers them
+   when the lead is out of other work. The design says how trust is
+   established.
+4. Flags do not expire. Each stays open until answered.
+5. No new task state and no separate declined state (option 1 is not
+   chosen).
+
+The owner then answered the three questions at the end of this section,
+each with the recommended option:
+
+6. The flags already filed as ordinary tasks are marked proposed by a
+   one-off admin subcommand (`propose-tasks`), run after the research
+   tool's actor is held.
+7. A sweep is trusted when the model agrees with the leads on at least 85%
+   of the sample, is no more than 10 points below the lead-lead control,
+   and declines no more than 3 of the first 30 flags leads accepted.
+8. A trusted sweep judges: it labels each flag `judged-relevant` or
+   `judged-not-relevant` with a note, and a lead applies or overrides the
+   verdict.
+
+### Criteria
+
+A design meets the problem when, in a project with flags:
+
+- `project_brief`'s `open_tasks` lists every open task that is not proposed
+  whenever there are 100 or fewer of them, and the brief reports how many
+  tasks and how many flags are in the inbox;
+- the board's backlog column and its count leave out proposed tasks, and
+  the board shows the inbox apart;
+- the overview's backlog column and badge leave out flags, and the overview
+  has a flags column;
+- the brief's `recent_events`, the board's activity list, the overview's
+  last activity and the web `/activity` page are not filled by events of
+  flags that wait in the inbox or were declined;
+- `attention` and the Inbox page stay usable with hundreds of open flags;
+- answering a flag takes a fixed, small number of calls, stated below;
+- the research tool reads an accept as relevant and a decline as not
+  relevant, and keeps reading the flags answered the old way.
+
+Not covered: answering flags; moving flags between projects; the 100 and
+500 limits themselves; how the research tool batches or caps what it files;
+the MCP `catch_up` tool and `GET /api/activity`, which keep every event
+(reopen if a lead reports that `catch_up` after a research run is too long
+to use). The `maintain` read limit is not changed by this design: an open
+flag is a task whether proposed or not, so the read still misses AB's oldest
+done tasks; paging it stays a separate task (implementation task 8).
+
+### Which proposed tasks are the inbox
+
+Every proposed task leaves the backlog readers and goes to the inbox, not
+only flags. A proposed task cannot be claimed, dispatched or completed until
+a trusted actor accepts it, so counting it as backlog misreports the
+dispatchable work whoever filed it. Today the other source is the
+maintainer's triage worker, whose actor is held ("Intake gate"). On
+2026-12-14 `attention` over every project returned no item of kind
+`proposed`, so outside flags the change moves nothing that exists today.
+
+Flags differ from other proposed tasks in two places only, both because of
+the owner's decision 2 and their volume (about 1,190 filed on 2026-12-14):
+
+- the badge: open flags do not set "Needs you"; other proposed tasks still
+  do;
+- `attention` and the Inbox page list other proposed tasks one by one, and
+  flags as counts.
+
+A flag is a proposed task that carries the label `research-flag` and was
+created by an actor whose `files_flags` setting is on. `files_flags` is a
+per-actor setting like `can_claim` and `can_accept`: a column on `actors`
+added with `ALTER TABLE ... ADD COLUMN` (as migration 0014 added those two),
+default off, set by `autobahn-admin actor-flags HANDLE [--agent NAME]
+on|off`, needing no restart. It is on for the research tool's actor on each
+server. The label alone is not enough: a held actor may change the labels of
+any proposed task it can see without re-proposing it (`update_task` in
+`service/tasks.rs` re-proposes only a task that is not proposed, and does
+not check who created it), so the maintainer's triage worker, which is held
+because it reads untrusted GitHub text, could otherwise label any proposed
+task `research-flag` and take it out of `attention` and "Needs you". The
+label name is a constant in the server, as `NEEDS_OWNER_LABEL` is
+(`web/mod.rs`).
+
+An open proposed task is always in `backlog`: `create_task` by a held actor
+puts it there, a re-proposing edit moves it there, `update_task` can set no
+state on it but `canceled`, and `claim_task` refuses it
+(`service/tasks.rs`). A declined task keeps `proposed = 1` in state
+`canceled`, so "open proposed" below means `proposed = 1` and a state other
+than `done` or `canceled`.
+
+Decided here: other proposed tasks keep setting "Needs you". The intake
+gate exists so a trusted person looks at what an agent the owner did not
+start has filed, and none are waiting today. Reopen when another held actor
+files more than a few tasks a day; its tasks would then need the flags'
+treatment under a label and actor setting of their own.
+
+### Server and web UI
+
+All in `crates/autobahn-server` and the web UI it serves.
+
+- `search_tasks` and `GET /api/tasks` gain an additive `proposed` filter:
+  `true` returns only proposed tasks, `false` only tasks that are not,
+  omitted returns both, as now. It is a field of `TaskFilter`. The lead's
+  flag step lists the inbox with it, and the server's own readers below set
+  it.
+- `project_brief`:
+  - `open_tasks` is read with `proposed: false`, so `by_workstream`, built
+    from it, loses proposed tasks too. AB's 16 backlog tasks that are not
+    flags all fit in its 100 once the open flags are proposed.
+  - `counts` leaves out open proposed tasks (its `GROUP BY state` query
+    gains `AND NOT (proposed = 1 AND state NOT IN ('done', 'canceled'))`),
+    so `counts.backlog` is the backlog that can be dispatched and equals
+    `search_tasks` with `states: ["backlog"]` and `proposed: false`.
+    Declined tasks stay in `counts.canceled`.
+  - The brief adds `inbox`: the number of open proposed tasks, how many of
+    them are flags, and the `created_at` of the oldest of each.
+    It is in the full brief and in `ProjectBriefShort` (`brief.rs`), the
+    default `detail: "brief"` shape the lead skills read.
+  - The brief's own `project.open_tasks` and `list_projects`' `open_tasks`
+    (both `PROJECT_SELECT` in `service/projects.rs`), and each
+    workstream's `open_tasks` in `by_workstream` and `list_workstreams`
+    (`service/workstreams.rs`; a held actor may set a task's workstream),
+    leave out open proposed tasks too, so every open-task count in the
+    brief agrees. This changes what public numbers mean (see "Choices that
+    are hard to reverse").
+- Activity: the brief's `recent_activity` call leaves out events whose task
+  is proposed when read (`tasks.proposed = 1`, whatever the state), in the
+  SQL before `LIMIT`, so the brief still gets 20 events after a research
+  run. Events with no task are kept. An open flag and a declined one (which
+  keeps the marker in `canceled`) are both proposed, so neither a research
+  run's `task_created` events nor a batch of declines fills the list; an
+  accepted flag is no longer proposed, so its events, the `task_accepted`
+  one included, show as any task's do. A held actor's edit of an accepted
+  task's text or labels makes it proposed again ("Intake gate"), and its
+  whole history then leaves these views until it is accepted again; decided
+  here as accepted, because that task is back waiting for a trusted reader.
+  Reopen if a re-proposed task's lost history is reported. The test is a
+  join to `tasks` on its primary key, one lookup per event scanned; the scan
+  runs past every hidden event to reach 20 others, once per project on the
+  overview. The cost is not measured; the implementation needs a test with a
+  few thousand hidden events. The board's activity list and the overview's
+  last activity come from the brief and follow. The `/activity` page applies
+  the same rule in `activity_data` before it keeps the newest 1000
+  (`ACTIVITY_LIMIT` in `web/mod.rs`), from one query for the proposed tasks
+  of the projects it reads.
+- `attention`: kind `proposed` leaves out flags.
+  `attention` has no limit (`Service::attention` in
+  `service/attention.rs`), and one item per flag would put about 1,190
+  items in every call after one research run. The flag counts are in the
+  brief's `inbox` and on the overview. The overview's "Needs you" count is
+  built from `attention` items, so flags leave that badge with no change to
+  its rule.
+- The Inbox page (`inbox_data` in `web/mod.rs`) reads `attention` and
+  calls `resolve_task` once per item, so it follows: it lists other
+  proposed tasks as now, and adds a "Research flags" table with one row per
+  project, its count of open flags and the age of the oldest, each linking
+  to that project's board. The page reads no brief, so the counts come
+  from one grouped query over open flags.
+- The board (`/p/{KEY}`):
+  - the backlog column's cards are read with `proposed: false`, and its
+    count is `counts.backlog`, which leaves them out already;
+  - under `?ws=`, `workstream_state_counts` (`service/tasks.rs`) leaves out
+    open proposed tasks;
+  - a new Inbox column, on the unfiltered board only, shows the brief's
+    inbox count and up to 20 cards from `search_tasks` with `proposed:
+    true` and `states: ["backlog"]`, in the usual order (priority, then
+    newest change first), so strong flags come first. It links to a new
+    `?proposed=true` filter for the rest. It is hidden under `?ws=` and
+    `?state=`, as option 3's flags section was, so its count and cards
+    cover the same tasks.
+- The overview: the backlog column is `counts.backlog`, so it loses
+  proposed tasks; the existing `proposed` column, from `attention`, keeps
+  counting other proposed tasks; a new `research_flags` column gives the
+  open flags from the brief's `inbox`. The badge's Ready and Quiet rules
+  read `counts`, so they ignore the inbox, and a project whose only open
+  tasks are flags reads Quiet with the reason "no open tasks, N research
+  flags". `status_badge` (`web/mod.rs`) reads only `attention` and `counts`
+  today, so it gains the open-flag count as an argument for that reason;
+  its rules do not change.
+- The new fields go in `OverviewRow`, the board data and `InboxData` in
+  `web/app.rs`, which `ts_rs` generates into `web/src/lib/types/api.ts`,
+  rendered by `Overview.svelte`, `Project.svelte` and `Inbox.svelte`.
+
+The web UI stays read-only; accepting and declining are MCP calls.
+
+What a caller can no longer do: read open proposed tasks from
+`project_brief`'s `open_tasks` or `by_workstream`, or count them in
+`counts` or `open_tasks`; read the events of any proposed task, open or
+declined, from `recent_events`, over MCP or `GET /api/projects/{key}`; and
+list open flags through `attention`. It reads them
+with `search_tasks` and `proposed: true`, or `catch_up` for their events.
+`search_tasks` with no `proposed` returns what it returns today.
+
+An older client or skill: the brief it reads has no open proposed tasks and
+no events of proposed tasks, and it does not report `inbox`. Nothing it
+sends changes meaning. An older server ignores `proposed` in `search_tasks`
+(`SearchTasksArgs` has no `deny_unknown_fields`), so a skill that relies on
+the filter needs the new server.
+
+### Answering a flag
+
+Per flag, with the actor held and no server change:
+
+| Answer | Calls | What each does |
+|---|---|---|
+| read | one `search_tasks` with `detail: "full"` per batch, or `get_task` | the body (abstract) and `updated_at`, which `accept_task` needs |
+| accept (relevant) | 2 | `log_progress` with one sentence; then `accept_task` with `updated_at` |
+| decline (not relevant) | 2 | `log_progress` with one sentence; then `update_task` with `state: "canceled"` and the whole label list plus `not-relevant`, in one call |
+
+`complete_task` refuses a proposed task, and an accepted flag is not
+finished but new backlog work, so the sentence goes in a progress note.
+`log_progress` needs no lease. The note is written first: the research tool
+reads an answer as soon as it exists (hourly, by its feedback timer, per
+its `docs/design-feedback.md`), and a note written after that read is never
+read (change 2 below). `log_progress` does not move `updated_at`
+(`service/tasks.rs`), so the `updated_at` the lead read still passes
+`accept_task`'s check. If the accept or decline is then refused, the note
+stands with no answer; the lead reads the flag again and answers it; the
+note already written counts as the reason if the answer is the same, and a
+lead that now answers the other way writes a new note first. A decline
+replaces the label list with the one the lead read plus `not-relevant`, so a
+label added after the read is dropped. Apart from the measurement's
+`agreement-sample` label, written when each draw of the sample is made
+("Cadence"), the judging pass is the only automated writer of labels on a
+flag; a label it writes while a lead step runs can be dropped this way, and
+the lead step then answers that flag without the verdict, which is accepted.
+An accept needs no `relevant` label: the `task_accepted` event records it,
+and the research tool reads that (change 2 below). The tool reads the
+sentence from the newest `progress` event by the answering actor at or
+before the accept or decline.
+
+Weighed and not chosen: a one-write form, with `labels` and `note` on
+`accept_task` and a new `decline_task(task, updated_at, labels, note)`. It
+saves one call per flag and gives a decline the `updated_at` check that
+`accept_task` has. It adds public tool surface that is hard to remove, and
+the check prevents few errors on a decline: between a lead's read and its
+decline, the only writes the research tool makes are a priority raise.
+Reopen if leads' call counts become the limit on how many flags are
+answered, or a decline of changed text produces a wrong answer.
+
+### Research-tool changes
+
+Each is a task in the research tool's own project and repository, except
+the admin step. The research tool runs one token per instance, and each
+instance posts to its own autobahn server (its `docs/design-feedback.md`),
+so steps 1 and 2 apply on each server it posts to.
+
+1. Make its actor held. On each autobahn server host it posts to, an
+   autobahn admin (the owner) runs `sudo autobahn-admin actor-intake <actor>
+   held` (README, the admin table and "Intake gate" row), with `--agent` if
+   its token was created for an agent, where `<actor>` is the handle its
+   token was created with, and runs `sudo autobahn-admin actor-flags <actor>
+   on` with the same `--agent`. Flags it already filed stay as they are
+   ("Changing an actor's intake" in "Intake gate"). Its token keeps
+   `--worker --no-claim`. Run it only after implementation task 1 is
+   released on that server: before it, each new flag counts toward "Needs
+   you" in every project it reaches, and the Inbox page and `attention` list
+   each one.
+2. Its feedback reading (`answer` and `run_feedback` in its `src/post.rs`).
+   An accept is a `task_accepted` event; a decline is a `task_updated`
+   event with `declined: true` (`update_task` in `service/tasks.rs`).
+   - A task that is open (not `done` or `canceled`) and proposed is waiting,
+     and has no answer recorded, as today. This covers an accepted flag that
+     a held actor's label edit has made proposed again.
+   - Otherwise, if the task has an accept or a decline, the newest of them
+     at the time of the read is the answer: an accept is relevant, a
+     decline not relevant, whether or not it carries `not-relevant`. Source
+     and time are that event's actor and time.
+   - The reason is the newest `progress` note by the same actor at or
+     before that event; with none, the answer is recorded with no reason.
+   - A task that is `done` or `canceled` and has neither event is read as
+     today, so the flags answered the old way keep their answers.
+   - An answer once read is final. `run_feedback` reads only tasks with no
+     `feedback` row, so a later change is not seen: a decline reversed by
+     `accept_task` after the read stays not relevant, and an accepted flag
+     canceled later stays relevant. Decided here as accepted: a reversal is
+     a lead correcting its own answer, and a re-read would add a
+     `search_tasks` per project per hour (paged, which needs task 8) to find
+     answered flags whose `updated_at` is newer than their `feedback` row,
+     then a `get_task` for each of those, since a search returns no event
+     history. Cost: the tool's records keep a wrong answer that autobahn
+     shows corrected, and the weekly audit under "Cadence" can measure such
+     errors but not correct them. Reopen if the audit or a lead reports
+     wrong answers in the tool's records; the change then is a re-read of
+     flags whose autobahn `updated_at` is newer than their `feedback` row.
+
+   Precedence in the two cases where answers and edits cross:
+
+   - A held actor's label edit (the judging pass's `judged-*` label, under
+     owner question 3's first option) lands on a flag a lead has just
+     accepted. The edit re-proposes it (`update_task` re-proposes a task
+     that is not proposed, has no live lease and is not in `review` or
+     `blocked`, and moves it to `backlog`). If the tool read the
+     accept first, the accept is final; if not, the flag is waiting again,
+     the lead step lists it, and the lead's next accept or decline is the
+     newest answer. Cost: one more lead read of that flag. The pass reads
+     `proposed` before writing, so only a write inside that gap hits it.
+   - A lead declines a flag and later accepts it (`accept_task` takes a
+     declined task). Before the tool's read the accept is the newest answer;
+     after it, the decline stands, as above.
+
+   It must be deployed on every instance before any lead declines a flag on
+   that instance's server: the current reading records a canceled task as no
+   answer and never reads it again (`run_feedback`), so a decline read by
+   the old code is lost for good. An accept read by the old code is not
+   lost: the task is still open, so it is read again after the upgrade. The
+   tool already calls `get_task` each hour for every posted task with no
+   answer (`run_feedback`); with no expiry (decision 4) that number grows
+   with the open flags, as it does today. Not changed here; reopen if the
+   hourly run's length becomes a problem, when a `search_tasks` per project
+   would cut the per-task reads to the tasks that changed.
+3. The flag body (`task_body`): replace "How to answer" (add a label,
+   complete the task, a canceled task is no answer) with accept for
+   relevant and decline for not relevant, each followed by one sentence as
+   a progress note. Flags filed before the change keep the old text; the
+   lead skill's step says to ignore it. Deploy it on an instance only after
+   that server's actor is held (implementation task 4): a flag filed by a
+   trusted actor is not proposed, so `accept_task` refuses it ("not
+   proposed; nothing to accept") and a cancel records no decline, and a
+   lead following the new text on it would lose the answer.
+4. The priority raise (`raise` in its `src/post.rs`) on a held actor's
+   behalf. Checked against `update_task` in `service/tasks.rs`: priority is
+   not one of the fields whose change by a held actor re-proposes a task
+   (title, body, acceptance, labels), and a held actor may set it. So a
+   raise on a proposed flag succeeds and leaves it proposed; on an accepted
+   flag it succeeds and does not re-propose it; on a declined one it
+   succeeds and changes nothing that matters. A write to a proposed task
+   moves its `updated_at` into the next second, so a lead who read the flag
+   before a raise is refused by `accept_task` and reads it again. A raise on
+   a task leased by another actor is refused, as now (the tool passes no
+   `force`, and a held actor cannot). Optional: skip the raise on a `done`
+   or `canceled` task.
+5. The research tool's pending change that files new flags in `backlog`
+   instead of `ready` is superseded once its actor is held: a held actor's
+   `create_task` puts the task in `backlog` whatever state it asks for.
+   Close it when step 1 is done.
+
+### Existing flags
+
+About 1,190 flags are filed as ordinary tasks; AB's 300 open ones are in
+`backlog`, and flags filed since are in `ready` (9 in AB at the second
+brief call above). Making the actor held does not change them. Three ways
+were weighed; the owner chose the first (decision 6).
+
+- A one-off admin subcommand, `autobahn-admin propose-tasks --label
+  research-flag [--project KEY] [--dry-run]` (name to be settled in the
+  task). It selects tasks that carry the label, were created by an actor
+  with `files_flags` on, are in `backlog` or `ready` with no live lease, have
+  `proposed = 0`, have no `task_accepted` event, and carry neither
+  `relevant` nor `not-relevant` (those are answered or half-answered the
+  old way). For each it sets `proposed = 1` and state `backlog`, moves
+  `updated_at` to the next second as a re-proposing edit does ("Intake
+  gate"), and records a `task_updated` event with `reproposed: true`. It
+  runs one transaction per project. A second run, or a run after a partial
+  failure, selects only the tasks not yet done: the first run's tasks are
+  proposed, and accepted ones are excluded by their `task_accepted` event.
+  Run it after step 1 above, so no trusted flag is filed after it. The
+  flags then join the inbox and are answered like new ones. Cost: a
+  subcommand with tests, and one event per flag on one day, which the
+  activity filter above hides; `catch_up` callers page through them.
+  Recommended.
+- Leave them as they are and answer them the old way (label and
+  `complete_task`). No server work, but they stay in `backlog` and `ready`,
+  so every measured effect above stays until they are answered, and leads
+  follow two procedures.
+- The research tool re-proposes them itself, once held, by changing each
+  flag's labels. That needs a label change with no other use and about
+  1,190 `update_task` calls. Not recommended.
+
+### Cadence
+
+The owner's decision 3 has two branches. The lead step comes first,
+because trust in a local model's judgements has to be measured, and the
+measurement needs lead answers.
+
+Lead step (until a sweep is trusted). `lead-resume` gains a step run when
+nothing is in review, no dispatch is waiting and no job has finished
+unreviewed: read the brief's `inbox`; if it has open flags, list up to 10
+with `search_tasks` (`project`, `label: "agreement-sample"`, `proposed:
+true`, `detail: "full"`, `limit: 10`), then fill the rest of the 10 with the
+same call on `label: "research-flag"`, skipping refs already listed; read
+each, and answer it as in "Answering a flag", note first, only if the task
+as read shows `proposed: true`. Stop as soon as other work arrives.
+`lead-suspend` carries the inbox count into the lead handoff. `search_tasks`
+orders by priority and then by newest change, so strong flags come first
+and, within a priority, the newest; while flags arrive faster than leads
+answer them, the oldest weak flags wait indefinitely (no expiry, decision
+4). Decided here: accepted, because the research tool reads an answer
+whenever it is given and an old flag is not more likely to be relevant than
+a new one. Reopen if the owner wants flags answered oldest first, which
+needs an order option on `search_tasks`.
+
+Sweep (once trusted). The design implements the owner's "`maintain` sweep"
+as its own client command rather than inside `maintain`, for the reasons
+below; the decision is otherwise unchanged. The `maintain` sweep cannot host
+it as it is:
+
+- `autobahn-client maintain` creates a sweep task only when the GitHub diff
+  is not empty, so a project with no new GitHub items would get no flag
+  pass (`crates/autobahn-client/src/maintain/mod.rs`, its doc comment);
+- the sweep's worker must be `claude-code` with no built-in tools
+  (`triage_worker_problems` in the same file), so a local-model worker is
+  refused;
+- the `maintain` skill text is compiled into the client (`maintain::SKILL`),
+  so a skill change reaches a sweep worker only with a client release.
+
+So a sweep is an AB client change: a flag pass, its own client command
+(`autobahn-client flags PROJECT`, name to be settled in the task) run on its
+own timer for each project that receives flags. It is not a step of
+`sweep()` in `maintain`, because `sweep()` returns before reading tasks
+while a sweep task is in progress, before its interval or while retrying,
+and fails on a project with no repository or when no repository can be read
+(`crates/autobahn-client/src/maintain/mod.rs`), so flags would wait on
+GitHub. It is not a dispatched agent either. The one-MCP-server restriction
+cannot be enforced on a non-`claude-code` worker: `triage_worker_problems`
+refuses any other agent because it cannot check that agent's tool allowlist,
+and a pi worker run on untrusted abstracts would have its shell and file
+tools. So the flag pass gives the model no tools. The client reads the open
+flags with `search_tasks`, sends each flag's inputs (as in the measurement
+below) to the inference gateway the local workers use, with a fixed prompt,
+parses a verdict and a sentence from the reply, and makes the autobahn calls
+itself with its own token. A reply that does not parse leaves the flag for
+the lead step. Because the model has no tools, the worst an abstract written
+to mislead it can do is produce a wrong verdict; and the pass sends the
+model exactly the inputs the measurement used, so the measured agreement is
+the agreement of the pass.
+
+A dispatched worker could not accept or decline in any case: its token is
+held or a worker token, and accepting or declining needs a trusted actor
+with `can_accept` ("Intake gate"). A dedicated trusted triage actor does
+not fix that under dispatch: dispatch records attempts with the worker's
+token, and `record_attempt` sets `can_accept` false for the recording
+actor (`service/training.rs`), so such an actor loses it after its first
+run. The client command records no attempt. What the pass does was owner
+question 3; the owner chose the first form (decision 8):
+
+- It judges, with a held token of its own: it writes a progress note, then
+  adds a label (`judged-relevant` or `judged-not-relevant`) to each flag. A
+  held actor may change a proposed task's labels while it is in `backlog`
+  and unleased; the task stays proposed, and the edit moves its
+  `updated_at`. The lead step reads each flag and applies or overrides the
+  verdict, so the intake gate keeps a trusted reader on every accept. The
+  lead checks the model's verdict instead of judging from the abstract
+  alone, and still reads each flag. Cost: the lead sees the verdict before
+  answering, so its answer is anchored to the model's, and the research tool
+  reads that anchored answer as the ground truth for its own judge. The
+  research tool keeps its own judge's output out of the flag body for this
+  reason (`task_body` in its `src/post.rs`; its `docs/design-feedback.md`,
+  task shape). The weekly audit below is then the only unanchored measure of
+  the model.
+- It judges, hidden: the pass records its verdicts in the client's own
+  state, not on the task, and the lead answers without seeing them. This
+  keeps the lead's answers unanchored and turns every lead answer into a
+  measurement of the model, but saves the lead nothing; it is the
+  measurement run continuously. Listed as a variant, not recommended for
+  that reason.
+- It answers, with a trusted token of its own (`actor-accept ... allow`,
+  `actor-claim ... deny`): no lead time. Its accepts put third-party text
+  into claimable backlog with no trusted reader, which is what the intake
+  gate exists to prevent. The research tool reads the model's answers as
+  the leads' (`feedback.source` records the pass's actor, so they can be
+  told apart and left out), so its feedback stops measuring its judge
+  against a lead. A wrong decline is final once the tool reads it
+  ("Research-tool changes", change 2); the audit measures such errors and
+  corrects none.
+
+Measuring agreement before a sweep is trusted (implementation task 7, an
+ordinary AB task; not labelled `experiment`, which would dispatch it with
+the SystemsLab experiment prompt, `LABEL` in
+`crates/autobahn-client/src/experiment.rs`):
+
+- Who runs it: a dispatched `claude-code` worker writes a script in the
+  task's branch and runs it in three steps; leads answer between the
+  first and second.
+  1. Draw: pick the sample at random from open flags in projects with at
+     least one flag answered by a trusted actor since task 6 reached leads
+     (a project with no lead answers no flags), in the proportions of strong
+     (priority 2) and weak (priority 3) flags. If the research tool posts
+     recall samples by then (planned in its `docs/design-feedback.md`; their
+     priority is not its judge's verdict), the draw leaves them out, from a
+     list of their refs the tool's owner exports. Copy each flag's title,
+     abstract, priority and the project's brief summary into its own file
+     under `<client state_dir>/agreement/<task ref>/` on the dispatching
+     machine. Not the repository, because AB is public and the files carry
+     other projects' keys and summaries; not the job's directory, because
+     steps 2 and 3 run in later dispatches and the control session reads the
+     same files. The branch holds the script and the aggregate figures only.
+     Then add the label `agreement-sample` to each flag. The flags are
+     proposed already, so the edit cannot re-propose them, whoever makes it
+     (`update_task` re-proposes only a task that is not proposed). It moves
+     `updated_at`, so a lead that read a sampled flag just before the draw
+     is refused by `accept_task` and reads it again, and a decline built
+     from that earlier read drops the label. The script reads answers by
+     ref, so neither affects the measurement.
+  2. Model: after the leads have answered, run the model on each file
+     through the inference gateway, with the prompt the flag pass would
+     use.
+  3. Control and report: a second lead session answers 50 of the first
+     150 files blind, and the script computes the figures below from the
+     leads' answers (read with `get_task`), the model's, and the
+     control's.
+- How leads answer the sample first: the `lead-resume` flag step lists
+  flags labelled `agreement-sample` before any others, in every project.
+  The step is written that way from the start (task 6), so no lead needs
+  to be told; with no sample open the list is empty. A lead sees the
+  label, so it knows the flag is measured; that is accepted.
+- Sample size: AB's 19 answered flags were all strong, so the share of
+  weak flags that are relevant is not known. The sample starts at 150 and
+  grows in draws of 50 until it holds 30 lead accepts, up to 300 flags:
+  150 at a relevant share of 20%, 300 at 10%. If 300 flags hold fewer than
+  30 accepts, the false-decline rate is reported with its wider interval
+  and the owner decides on it.
+- Duration: the lead step answers up to 10 flags when a lead has no
+  other work, and I do not know how often leads reach that point. At two
+  such steps a day across the sampled projects (20 answers a day), 150
+  answers take about 8 days and 300 about 15. The task records the rate
+  it sees, and if it is far slower, the owner can ask a lead session to
+  answer the sample as its own work.
+- Inputs and asymmetry: the model sees only its file. The file includes
+  the priority, which is the research tool's own verdict (strong or weak),
+  because the lead sees it on the task and the flag pass would see it
+  too; so both are anchored to it equally. The lead also has its session
+  context, the flag's labels and the task history, which the model does
+  not, so the comparison measures the model on less context than the
+  lead had. The control lead answers from the same files as the model.
+- Report, each with a 95% interval: the agreement rate; Cohen's kappa; and
+  the false-decline rate, the share of the lead's accepts the model
+  declined, which is the error nothing later corrects.
+- Precision: at 90% agreement, 150 flags give about ±5 points and the
+  50-flag control about ±8; their difference about ±10, so a gap between
+  model and control smaller than about 10 points cannot be resolved. A
+  false-decline rate of 3 in 30 has an interval of about 4 to 26%.
+- The bar (owner decision 7): model agreement of at
+  least 85% on the sample, no lower than the control's by more than 10
+  points, and no more than 3 of the first 30 lead accepts declined.
+- Audit, under either form of question 3: after a pass starts, the pass
+  copies 20 flags a week into files under the client's state directory,
+  as in step 1, before it judges or answers them, and a lead session
+  answers those files blind; pooled over four
+  weeks (80 flags, about ±7 points at 90%). If the pooled agreement falls
+  below the bar's agreement threshold (the control and false-decline parts
+  apply only to task 7), the pass stops and the lead step resumes. Under
+  "judges" the audit is the unanchored check on the model; the lead's
+  own reading corrects each wrong verdict before the research tool reads
+  it. Under "answers" the audit is the only check, and it measures wrong
+  answers without correcting them: an answer is final once the research
+  tool reads it, which is within the hour.
+
+### Implementation tasks to file
+
+In order. Tasks 1, 2, 6, 7, 8 and 9 are AB; 3 is the research tool's
+project; 4 and 5 are admin steps for the owner.
+
+1. AB server and web UI: the `files_flags` actor setting, its migration
+   and `actor-flags`; the `proposed` filter on
+   `search_tasks` and `GET /api/tasks`; `project_brief`'s `open_tasks`,
+   `counts`, `inbox` (full and `ProjectBriefShort`) and open-task counts,
+   with `list_projects`' and the workstream counts; the activity filter for
+   the brief and the `/activity` page; `attention` leaving out flags; the
+   Inbox page's flags table; the board's backlog column,
+   `workstream_state_counts`, Inbox column and `?proposed=` filter; the
+   overview's `research_flags` column; the `web/app.rs` fields, generated
+   types and Svelte pages; tests for each, including that the research
+   tool's two `search_tasks` calls return what they return today. Update
+   this section, "Intake gate" (it calls the paper finder held, which it is
+   not yet, and has a stray "it."), "Web UI", the README and the
+   `project_brief`, `search_tasks` and `attention` tool descriptions.
+2. AB server: `propose-tasks` (decision 6).
+3. Research tool: the feedback reading, the flag body and the optional
+   raise check (research-tool changes 2 to 4), with the flag body
+   deployed separately and later (upgrade order below); close its
+   backlog change (5).
+4. Admin, the owner, on each server: `actor-intake` and `actor-flags` for
+   the research tool's actor.
+5. Admin, the owner: `propose-tasks`.
+6. AB skills: the `lead-resume` step, with the `agreement-sample` flags
+   first and the `proposed: true` check, and the count in `lead-suspend`.
+7. AB task (not labelled `experiment`): the agreement measurement above,
+   drawn once task 6 has reached leads.
+8. AB client and server, unchanged from the earlier draft: paging for
+   `maintain`'s all-tasks read (an additive cursor on `search_tasks`, then
+   the client loop). Independent of the rest.
+9. AB client, if task 7 meets the bar: the flag pass as its own client
+   command and timer per project that receives flags, calling the inference
+   gateway with no tools and the measured prompt and inputs, as a judging
+   pass (decision 8), with its weekly audit copies; and the admin step
+   creating its held token. Released with the client.
+
+Upgrade order, per server: task 1 first, so held flags never reach "Needs
+you" or `attention`; then task 3's feedback reading (change 2) on every
+research-tool instance that posts to that server, before any lead declines a
+flag there; then task 4; then task 3's flag body (change 3), only after task
+4, so no flag filed by a trusted actor tells a lead to accept it; then 2 and
+5; then 6, which must not reach leads before the feedback reading is
+deployed. Task 7 is drawn after 6 reaches leads; task 9 ships only after 7
+meets the bar, and needs task 1's `proposed` filter on every server it
+reads. A skill release reaches every lead on a machine at once, so task 6
+ships only once task 1 is on every server those leads read: an older server
+ignores `proposed`, so the step would list trusted flags, and canceling one
+records no decline. The step answers a flag only if the task as read shows
+`proposed: true` ("Cadence"). Older skills against the new server lose
+proposed tasks from the brief and do not report `inbox`; nothing they send
+changes meaning. Task 8 is independent.
+
+### Options weighed before the owner's decision
+
+The options below were written before the owner chose and are kept as
+background; the owner chose none of them. Options 2 to 5 keep flags as
+ordinary tasks and exclude them by label in some readers; the owner chose
+the proposed-task inbox, which autobahn already has. Option 1, a new state,
+is ruled out by the owner's decision 5. Options 6 and 7 move flags to
+another project.
+
+#### Option 1: a new task state
+
+A state such as `question` (not `inbox`: `/inbox` already lists proposed
+tasks), between `backlog` and `done`.
+
+Changes:
+
+- `TaskState` in `crates/autobahn-types/src/lib.rs` gains a variant. Every
+  MCP tool's schema that names a state picks it up.
+- A migration. `tasks.state` has a `CHECK` constraint
+  (`crates/autobahn-server/migrations/0001_init.sql`), which SQLite cannot
+  alter, so the migration rebuilds `tasks`: its columns added since
+  (`in_progress_from` in 0009, `workstream_id` in 0011, `proposed` in 0014),
+  the indexes `tasks_state`, `tasks_lease` and `tasks_workstream`, and the
+  triggers `tasks_workstream_project_insert` and
+  `tasks_workstream_project_update`, with foreign keys from `events`,
+  `handoffs`, `attempts` and `task_labels` pointing at it. None of migrations
+  0001 to 0017 rebuilds `tasks`.
+- `service/tasks.rs`: the `ORDER BY` in `search_tasks`; `claim_task`, which
+  moves only `backlog`, `ready` and `review` to `in_progress` and records
+  `in_progress_from`; the lease sweeper, which returns an expired task to
+  `ready` unless it came from `review` (0009); `update_task`'s rule that
+  moving to `ready` or `backlog` unassigns; `accept_task`'s target states.
+  If `open_only` is redefined to leave the new state out, every caller using
+  the default excludes flags without a change; if not, only callers that
+  filter by state do.
+- The client: `lease.rs`, `dispatch.rs` and `supervisor.rs` map a prior
+  state they do not know to `ready` when they release a task, so each needs
+  the new state added.
+- The web UI: `BOARD_STATES` and `status_badge` in `web/mod.rs`, the overview
+  row struct in `web/app.rs`, the generated `web/src/lib/types/api.ts`,
+  `Overview.svelte` and `Project.svelte`.
+- The skills that name states: `autobahn`, `delegate`, `experiment`,
+  `lead-resume`, `lead-suspend`, `maintain`.
+- The research tool creates flags in the new state, or the server puts a
+  `research-flag` task there when it is created.
+- Activity is not changed by a state; it needs the same event filter as
+  option 3.
+
+An older client or the research tool:
+
+- autobahn-client uses `TaskState` only for its own tool arguments
+  (`release_state` in `crates/autobahn-client/src/lib.rs` and
+  `checkpoints.rs`) and reads states in server responses as strings, so an
+  older client does not fail on a task in the new state. An older client
+  that releases such a task sends it to `ready`.
+- The research tool keeps reading answers: the new state is neither `done`
+  nor `canceled`, so it counts as open. If it sets the state itself, it must
+  be deployed after the server, because an older server refuses an unknown
+  state in `create_task`.
+- `maintain` can leave flags out by listing every other state in `states`.
+
+Lead skills: `lead-resume` and `lead-suspend` read the brief and search
+`review`, `in_progress`, `blocked` and `needs-owner`, so they lose waiting
+flags if `open_only` is redefined, and otherwise see them in the brief in the
+new state.
+
+Parked experiments reuse `blocked` with a label instead of a new state, for
+the same costs (`docs/journal/2026-12-08-experiment-tasks.md`, Decisions).
+
+#### Option 2: `search_tasks` leaves waiting flags out by default
+
+Flags keep their state, `backlog` (or `ready` until the research tool's
+change is made). `search_tasks` (and `GET /api/tasks`) gains
+`include_flags`. With it unset, the rule depends on the states the call asks
+for, whether through `open_only` or `states`:
+
+- A call that gives no `label`, does not set `mine`, and asks only for open
+  states (the default `open_only`, or `states` with no `done` or
+  `canceled`) leaves out tasks labelled `research-flag` that are in
+  `backlog` or `ready`.
+- Any other call returns them, as now: one with a `label` or `mine: true`,
+  or one that asks for `done` or `canceled` (`open_only: false` with no
+  `states`, or `states` naming either). Asking for all seven states and
+  `open_only: false` therefore return the same tasks.
+- `include_flags: true` returns them in every case; `false` leaves out every
+  task labelled `research-flag`, in any state.
+
+A flag someone has claimed, or sent to review or done, is no longer waiting
+for an answer in a queue, so it shows wherever its state shows. A call with
+a `label` (`needs-owner`, `experiment`, `research-<profile>`) sees flags
+carrying that label, so the lead skills' `needs-owner` search and the
+overview's "Needs you" rule, which reads `open_tasks_labelled` in
+`service/attention.rs`, agree. `mine: true` lists a caller's own tasks, so a
+flag assigned to the caller shows there.
+
+What that does to each existing reader, with no change to the reader:
+
+- `project_brief`'s `open_tasks` and `by_workstream` lose the flags, and the
+  brief adds `research_flags` as in option 3.
+- The board and the overview change as in option 3.
+- A skill or agent that looks for work with `search_tasks`, no `label` and
+  open states (the `autobahn` skill's "find a task", the MCP server's
+  instructions, `maintain`'s search for an existing task before filing one)
+  no longer sees waiting flags.
+- The research tool's recovery search (`open_only: false`) and its
+  readability check (`limit: 1`, no other filter) keep working: the first
+  sees flags, and the second checks only that the call succeeds (`visible`
+  in its `src/post.rs`), so an empty result is fine. `get_task` is
+  unchanged.
+- `maintain`'s all-tasks read (`open_only: false`) still returns flags. It
+  needs `include_flags: false`, a client change.
+- Activity: needs option 3's event filter as well.
+
+What a caller can no longer do by default: list waiting flags together with
+other open work in one call, or find a waiting flag by text with `query`
+and the default `open_only`. It passes `include_flags: true` or `label:
+"research-flag"`.
+
+Mixed versions:
+
+- `SearchTasksArgs` has no `deny_unknown_fields`, and rmcp deserializes tool
+  arguments with `serde_json::from_value`, so an older server ignores
+  `include_flags` and behaves as now.
+- An older skill against a newer server loses waiting flags from the brief
+  and from its open-state searches that give no `label`, which is the
+  intent, and does not report `research_flags`.
+- An older client's `maintain` against a newer server reads flags, as now.
+- The `maintain` skill text is compiled into the client
+  (`maintain::SKILL`, `include_str!`) and copied into each sweep task, so a
+  change to it reaches a sweep worker only with a client release.
+- Order: server first; client and skills after, in any order.
+
+`include_flags` is a public parameter, and the default changes what every
+open-state search returns; both are hard to reverse.
+
+#### Option 3: leave waiting flags out of the brief, the board and the overview only
+
+The server's own readers leave flags out; `search_tasks` and `GET
+/api/tasks` keep their defaults and return what they return today. The
+exclusion is a field of `TaskFilter` that only the server sets, not an MCP
+or REST argument. The paging task filed with this option (see
+"Earlier recommendation") adds an additive cursor parameter to `search_tasks`.
+
+Changes, all in `crates/autobahn-server` and the web UI it serves:
+
+- `Service::project_brief`: its `open_tasks` read leaves out tasks labelled
+  `research-flag` in `backlog` or `ready`, so `by_workstream`, which is
+  built from `open_tasks`, loses them too. A flag that is claimed, in
+  review, blocked or done shows as any task does. The brief adds
+  `research_flags`: the open flags' count per state and the `created_at` of
+  the oldest, in both the full brief and `ProjectBriefShort` (`brief.rs`),
+  the default `detail: "brief"` shape that the lead skills read.
+- Activity: the brief's `recent_activity` call leaves out events whose task
+  carries `research-flag` when read. The filter is in the SQL, before
+  `LIMIT`, so the brief still gets 20 events after a run; events with no
+  task are kept. It adds one `task_labels` lookup per event scanned, by its
+  `(task_id, label)` primary key (`migrations/0011_workstreams.sql`), and
+  the scan runs past every flag event to reach 20 others, once per project
+  on the overview; the cost is not measured, and the implementation needs a
+  test with a few thousand flag events. The board's activity list and the
+  overview's last activity come from the brief, so both follow. A flag a
+  lead turns into work by removing the label gets its events back.
+- The `/activity` page: `activity_data` drops events whose task currently
+  carries `research-flag` before keeping the newest 1000, from one query
+  for the flag tasks of the projects it reads. The REST activity feed (`GET
+  /api/activity`, `api.rs`) and the MCP `catch_up` tool are unchanged and
+  keep every event.
+- The board: the per-column calls set the same field. The backlog and ready
+  column counts subtract those states' entries in `research_flags`; under
+  `?ws=`, where the counts come from `workstream_state_counts`, that query
+  leaves out flags in `backlog` or `ready`. A "Research flags" section shows
+  the count of flags in `backlog` and `ready` and up to 20 cards from
+  `search_tasks` with `label: "research-flag"` and `states: ["backlog",
+  "ready"]`, so a claimed flag shows only in its state's column. The states
+  are set explicitly: the board builds its filters from
+  `TaskFilter::default()`, whose `open_only` is false. The section shows
+  only on the unfiltered board, so its count and cards cover the whole
+  project; it is hidden under `?ws=` and `?state=`. It links to a new
+  `?label=research-flag` filter.
+- The web UI: the overview column and the board section are new fields of
+  `OverviewRow` and the board data in `web/app.rs`, which `ts_rs` generates
+  into `web/src/lib/types/api.ts`, rendered by `Overview.svelte` and
+  `Project.svelte`.
+- The overview: the ready and backlog columns subtract the open flags in
+  each state, and a new column gives the open flags. The badge's Ready and
+  Quiet rules count open tasks without flags, and a project whose only open
+  tasks are flags reads "no open tasks, N research flags". A proposed flag
+  (one filed by a held actor) counts toward "Needs you" as any proposed
+  task does; the research tool's actor is trusted, so none are proposed
+  today.
+- `counts`, `list_projects`' `open_tasks` and the brief's own
+  `project.open_tasks` (both from `PROJECT_SELECT`) keep counting flags, so
+  `counts` stays equal to what `search_tasks` with `states` returns.
+
+`research-flag` would be a constant in one place in the server, as
+`NEEDS_OWNER_LABEL` is for the badge (`web/mod.rs`).
+
+What each other reader sees, with no change to it:
+
+- `search_tasks` returns what it returns today, to every caller. The skills'
+  calls ask for `review`, `in_progress` or `blocked`, or for a label
+  (`needs-owner`, `experiment`, the maintain sweep label), so flags in
+  `backlog` or `ready` do not reach them. The `autobahn` skill's "find a
+  task" and `maintain`'s text search before filing a task can match a flag;
+  its title starts with `research:` and its body asks whether a paper is
+  relevant, and whether an agent tells that apart from work is not tested.
+- An agent listing `ready` with `search_tasks` sees flags while the research
+  tool still files in `ready`, and not after its change to `backlog`.
+- The research tool: no change at all, in what it calls or what it reads.
+- `maintain`'s all-tasks read returns flags and keeps missing AB's oldest
+  done tasks, so this option fails that criterion until the read is paged.
+  Paging is needed anyway once a project has 500 tasks that are not flags;
+  with it, `maintain` reads flags too and links them as any task.
+- An older client or skill: the brief it reads has no waiting flags and no
+  flag events, and it does not report `research_flags`. Nothing it sends
+  changes meaning.
+
+What a caller can no longer do: read waiting flags from `project_brief`'s
+`open_tasks` or `by_workstream`, or flag events from its `recent_events`,
+over MCP or `GET /api/projects/{key}` (`api.rs`). It gets them from
+`search_tasks` with `label: "research-flag"`, or from `GET /api/activity`
+or `catch_up`.
+
+Lead skills: `lead-resume` orients with the brief, so it no longer sees
+waiting flags; once they leave the brief, `research_flags` is the only
+signal a lead gets, which is why the earlier draft asked about a cadence.
+`lead-suspend` searches only states flags do not wait in and the
+`needs-owner` label. `maintain` is as above.
+
+Order: a server release (the web UI ships in it). Skills that report
+`research_flags` follow it, in any order with the client.
+
+#### Option 4: order flags last within their state
+
+`search_tasks` sorts a task labelled `research-flag` after the tasks of the
+same state that are not, before priority. No parameter and no new field.
+
+- The brief: AB's 16 backlog tasks that are not flags come before its 300
+  backlog flags, so the brief lists every open task that is not a flag
+  while there are 100 or fewer, and fills the rest of its 100 with flags.
+  It reports no flag count unless `research_flags` is added as in option 3.
+  This holds only while flags are in `backlog`: flags in `ready` sort before
+  every `backlog` task, so the 9 in AB's `ready` still come first.
+- The board: each column shows work before flags, but its counts include
+  flags and the flags are not shown apart.
+- Activity is unchanged.
+- `maintain`: the order is by state first, so done tasks still come after
+  every open flag, and the 23 are still missed.
+- Every `search_tasks` caller sees the new order, including the research
+  tool, which does not depend on order.
+
+It fails the board, activity and maintain criteria.
+
+#### Option 5: keep `backlog`, add a count
+
+`project_brief` adds `research_flags` as in option 3; nothing else changes.
+
+This tells a lead how many flags wait. It meets none of the other criteria:
+AB's brief still misses 7 of its 16 backlog tasks that are not flags, the
+board's backlog column still interleaves flags with priority 3 work, flag
+events still fill the activity list, and `maintain` still misses done tasks.
+Each of those gets worse as unanswered flags accumulate. It is enough only
+if every lead answers its flags every day.
+
+#### Option 6: a separate project per project
+
+The research tool's profile setting names the project a profile's flags go
+to. Pointing it at a second project per project (`ABR` beside `AB`) needs no
+change in autobahn: each work project's brief, board, activity and maintain
+read lose the flags, and the overview shows a row per flag project with its
+count.
+
+Against it: a flag is a question about the work project, and a lead oriented
+on `AB` does not see `ABR` unless the skills are taught to look; 14 projects
+would gain a sibling; and the question's project, its docs and its
+`search_knowledge` scope are no longer the same. Moving the flags already
+filed means recreating them, which loses the refs the research tool has
+recorded; leaving them in place leaves today's 300 in AB.
+
+#### Option 7: one shared project for every project's flags
+
+The same research-tool setting points every profile at one project (`RF`).
+No autobahn change; the work projects lose flags as in option 6, and only
+one project is added.
+
+- A lead finds their project's flags in `RF` with `label:
+  "research-<profile>"`; the count per work project is that search's
+  length, not a field of the work project's brief, and the overview shows
+  one row for all of them.
+- A project belongs to one customer, and visibility is per customer
+  (`push_visible`), so whoever can see `RF` sees every project's flags, and
+  an actor that cannot see `RF`'s customer sees none. Whether the 14
+  projects span customers is not checked here.
+- `RF`'s own brief and board have the problem this section describes, with
+  every row a flag.
+- The question's project, docs and `search_knowledge` scope differ from the
+  work project's, and the filed flags have to be recreated or left in place,
+  as in option 6.
+
+#### Other options considered
+
+- A typed column on `tasks` (`kind`, added with `ALTER TABLE ... ADD COLUMN`
+  as `proposed` was in 0014): no rebuild, and `update_task` cannot clear it
+  by replacing labels. It still needs a migration, a `create_task` field the
+  research tool must set (a change in its repository, after the server), and
+  the same reader changes as option 3. Resistance to removal is not wanted
+  here: a lead who removes `research-flag` means the task is now work. The
+  intake gate chose a column over a label for the opposite reason
+  (`docs/journal/2026-12-09-intake-gate.md`, Ruled out).
+- Changes in the research tool alone: stop filing into a project with more
+  than N open flags, or file one digest task per project per day. Both need
+  no autobahn change. The digest changes how answers are recorded (one task,
+  many papers), which the tool's feedback reading does not support. Both are
+  the research tool's design, outside this task.
+
+#### Comparison
+
+| | 1: state | 2: `search_tasks` default | 3: server readers | 4: sort | 5: count | 6: project each | 7: shared project |
+|---|---|---|---|---|---|---|---|
+| Migration | rebuild `tasks` | none | none | none | none | none | none |
+| Brief criterion | yes | yes | yes | with the count, and only while flags are in `backlog` | no | for new flags; filed ones stay unless recreated | for new flags; filed ones stay unless recreated |
+| Board criterion | yes | yes | yes | no | no | as for the brief | as for the brief |
+| Activity criterion | with option 3's filter | with option 3's filter | yes | no | no | as for the brief | as for the brief |
+| Maintain criterion | with a client change | with a client change | with paging | no | no | as for the brief | as for the brief |
+| New public parameter | a state | `include_flags` | a paging cursor on `search_tasks`, additive | none | none | none | none |
+| Client change | release fallbacks, `maintain` | `maintain` | `maintain`'s paging loop | none | none | none | none |
+| Research tool change | none if the server sets the state | none | none | none | none | config per profile; filed flags recreated or left | config; filed flags recreated or left |
+| A `search_tasks` caller that does nothing | excluded if it filters by state, or by default if `open_only` is redefined | excluded if it asks for open states only with no `label` | sees flags, as now | sees flags last | sees flags | excluded | excluded |
+
+#### Earlier recommendation: option 3 (not chosen)
+
+The earlier draft recommended option 3 (the brief, the board and the
+overview leave flags in `backlog` or `ready` out by label, through a
+`TaskFilter` field only the server sets), with `maintain`'s read paged as a
+separate task. It met the brief, board and activity criteria with no
+migration and no research-tool change. The owner chose the proposed-task
+inbox instead: flags wait untriaged, an accept turns one into backlog work
+and a decline records it as not relevant, using the intake gate autobahn
+already has rather than a second exclusion mechanism keyed on a label.
+Parts of option 3 carry over to the design above: the brief's count of
+waiting flags, the activity filter (keyed on the proposed marker instead of
+the label), the overview column, and the board's separate section.
+Options 2, 4 and 5 are not chosen for the same reason. The paging task
+(task 8) is kept.
+
+### Choices that are hard to reverse
+
+- `proposed` on `search_tasks` and `GET /api/tasks`, `inbox` on
+  `project_brief`, and the `research_flags` overview field: public fields.
+  Removing one later breaks readers that use it.
+- `counts`, the brief's `project.open_tasks`, `list_projects`' and the
+  workstreams' `open_tasks` leaving out open proposed tasks: a change in
+  what existing public numbers mean. A reader that summed `counts` to get
+  every task now misses the open proposed ones.
+- `propose-tasks`: it records a re-proposal on about 1,190 tasks.
+  It can be undone only by accepting or declining each.
+- A sweep that answers through a trusted triage actor (question 3's third
+  option, not chosen): its accepts are in backlog and its declines are read by the
+  research tool, and neither is undone by stopping the sweep.
+- Making the research tool's actor held is easy to reverse (`actor-intake
+  ... trusted`), but flags filed while it was held stay proposed.
+- Turning `files_flags` off for an actor with open flags: they become
+  ordinary proposed tasks, so each one returns to `attention`, the Inbox
+  page's list and "Needs you" (about 1,190 items and every project with
+  flags at once). Safe order: stop the research tool posting to that
+  server (making its actor trusted instead brings back the crowding
+  measured above), answer or decline every open flag it filed, then turn
+  the setting off. Removing the column later is a migration and needs the
+  same order.
+- Answers are final once the research tool reads them (research-tool
+  change 2): a lead's later correction stays in autobahn only.
+
+Easy to reverse: the server's own readers leaving proposed tasks out of the
+brief's lists, the board and the activity views; no caller passes anything
+new for them. `attention` leaving out flags is the reader side of
+`files_flags`, above.
+
+### Questions for the owner
+
+Answered on 2026-12-14 (owner decisions 6 to 8); kept as asked.
+
+1. What happens to the about 1,190 flags already filed as ordinary tasks?
+   - A one-off admin subcommand marks the open ones proposed, after the
+     research tool's actor is held (recommended): one AB server task and one
+     admin run; the measured effects end at once, and every flag is
+     answered one way.
+   - Leave them and answer them the old way (label, then `complete_task`):
+     no server work, but the brief, board, overview and activity stay
+     crowded until they are answered, and leads follow two procedures.
+   - The research tool re-proposes them by editing each flag's labels: no
+     AB work, about 1,190 calls and a label change with no other use.
+2. What agreement between a local model and the leads makes a sweep
+   trusted ("Cadence", measuring agreement)?
+   - Model agreement of at least 85% on the sample, no lower than the
+     lead-lead control's by more than 10 points, and no more than 3 of the
+     first 30 lead accepts declined (recommended): 150 to 300 lead answers,
+     depending on how many flags are relevant, and 50 control answers
+     before a sweep can start; a gap under about 10 points between model
+     and leads goes undetected.
+   - The same with no control: 50 fewer lead answers, but a bar the leads
+     themselves may not meet.
+   - No sweep: leads answer every flag. No experiment and no client work;
+     each flag costs a lead one read and two calls.
+3. Once trusted, does the sweep answer flags or only judge them?
+   - It judges: it labels each flag `judged-relevant` or
+     `judged-not-relevant` with a note, and a lead reads each flag and
+     applies or overrides the verdict (recommended): every accept still has
+     a trusted reader; the lead checks the model's verdict instead of
+     judging from the abstract alone, and still reads each flag. Cost: leads
+     see the verdict before answering, so their answers, which the research
+     tool reads as ground truth for its own judge, are anchored to the
+     model's; the tool keeps its own judge's verdict out of the flag body
+     for this reason. The weekly blind audit is the only unanchored measure
+     of the model.
+   - It judges, hidden: verdicts stay in the client's state and leads
+     answer blind. Answers stay unanchored and each one measures the
+     model, but the pass saves the lead nothing.
+   - It answers, through a client command with a trusted triage token: no
+     lead time, but third-party text reaches claimable backlog with no
+     trusted reader; the research tool's feedback becomes the model's
+     output instead of a lead's (`feedback.source` names the pass's actor,
+     so those rows can be left out of the tool's evaluation); a wrong
+     decline is final once the tool reads it, so the weekly audit measures
+     such errors but corrects none; and the token can accept any proposed
+     task its user can see.
+
 ## Task leases
 
 An actor claims a task before working on it. A claim sets
@@ -1527,7 +2697,8 @@ would let two processes hold it.
 Not covered: a `checkpoint` made with no state directory (`Client` with
 `state_dir: None`, as library callers construct it) keeps no record, so only
 a retry completes it, and a retry after a recorded handoff writes a second
-one. A record is completed only at client start; a client that stays up
+one. A record is completed at client start, and on every pass of
+`autobahn-client service` (The client service); an MCP client that stays up
 does not look for records another client left. A retry with a different
 body records a new handoff.
 
@@ -5192,9 +6363,10 @@ supervisors and workers included, then SIGKILL after a grace period. A
 supervisor in the worker stage starts the stop path; one in `finishing` or
 `uploading` records `stopped_by` and continues; one queued releases. Each
 gets as far as the grace period lets it. After the restart nothing runs
-until a client starts, which can be hours later; the client's startup scan
-then finds every job not `done` with a free lock and starts a recovery for
-each (subsection 2, "Who finds dead jobs").
+until a client starts, which can be hours later, or until
+`autobahn-client service` starts at login (The client service, AB-51); the
+startup scan then finds every job not `done` with a free lock and starts a
+recovery for each (subsection 2, "Who finds dead jobs").
 
 What each recovery finds:
 
@@ -5787,6 +6959,439 @@ build output in kept worktrees, worktrees of jobs that ended over three days
 ago with no unpushed work, and job directories that ended over fourteen days
 ago. On a machine with old jobs the first sweep can free most of `jobs/`.
 
+### The client service (AB-51)
+
+Job supervisors outlive the client (stage 1), and recovery finishes a dead
+supervisor's job (stage 2, AB-52). What starts that work is a running MCP
+client: its start-up task (`main.rs`), its `job_status`, `wait_job` and
+`dispatch` calls, and its loops. With no session open, after a reboot or
+when a supervisor crashes, nothing:
+
+- recovers a dead job. A worker still running after its supervisor died is
+  not watched: its deadline is not enforced and its lease is not renewed,
+  so the sweeper returns the task to `ready`, where it can be dispatched
+  again while the first worker runs;
+- sends a kept release, so the task's lease lapses instead;
+- uploads a pending attempt, so its usage is missing from the server;
+- completes a checkpoint record;
+- resumes a parked experiment task.
+
+Each waits for the next session, which can be hours away on a machine where
+no lead is working. `autobahn-client service` runs that work with no session.
+
+The 2026-12-11 entry `docs/journal/2026-12-11-experiment-resume-loop.md`
+ruled out "a LaunchAgent/systemd installer with a token file", because the
+token needs writing once per machine and keeping rotated, and a resumed
+attempt waits for a lead's review anyway. Its reopen condition was that
+leads need work done on a machine where no session is connected for hours,
+which is the case this service is for. The rotation cost stays: a rotated
+token must be written to the env file again (Install, below). A resumed
+dispatch from the service spends the worker's billing with no lead present;
+its attempt still waits for a lead's review.
+
+#### The command
+
+`autobahn-client service [--env-file F] [--config C] [--state-dir D]
+[--server URL] [--token T] [--machine M] [--every SECS] [--once]` is not an
+MCP server: it reads nothing on stdin and takes no `--agent`. `--config`,
+`--state-dir`, `--server` and `--token` default as the MCP client's do
+(`AUTOBAHN_CONFIG`, `AUTOBAHN_STATE_DIR`, `AUTOBAHN_URL`, `AUTOBAHN_TOKEN`,
+then client.toml's `server`). It:
+
+1. Reads `--env-file`, if given, in `main` before the runtime starts (so
+   `set_var` runs with one thread), and sets each variable in its own
+   environment.
+2. Exits 2 in a dispatched worker's environment (`AUTOBAHN_WORKER` set), as
+   the MCP client skips its start-up work there.
+3. Takes `<state_dir>/service.lock` (`procs::try_lock`, held for the
+   process's life), before it checks its token or reads client.toml. If
+   another process holds it, it logs that once and tries again every
+   interval, checking its binary and env file between tries (Upgrade,
+   below); with `--once` it exits 0. It does not exit 0 without `--once`:
+   neither launchd (`KeepAlive.SuccessfulExit = false`) nor systemd
+   (`Restart=on-failure`) restarts a successful exit, so a second service
+   that exited would stay down after the first one stopped.
+4. Runs one pass (below), then spawns two loops: the `[resume.projects]`
+   passes (`experiment::resume_configured_every`, every `[resume]
+   interval_minutes`) and the hourly job-directory sweep
+   (`Dispatcher::sweep_job_dirs`). The MCP client's third loop, for kept
+   releases (`resume_kept_releases_every`), is not needed: every pass sends
+   them.
+5. Every `--every` seconds (default 60): checks its binary and env file
+   (Upgrade, below), re-reads client.toml (`Dispatcher::refresh`), and runs
+   a pass. Passes run one after another; a long pass delays the next.
+
+With `--once` it runs one pass, one `[resume.projects]` pass (none when
+`[resume] interval_minutes = 0`, as the loop) and one sweep, then exits 0.
+That form is for a launchd `StartInterval` job or a systemd timer (Ruled
+out, below).
+
+A pass (`service::pass`) is the MCP client's start-up work:
+
+1. start a recovery for every job whose supervisor lock is free and whose
+   phase is not `done`. The service leaves such a job (lock free, phase
+   not `done` and known, schema not newer) whose worker's token does not
+   resolve from its config and environment
+   (`Dispatcher::recover_dead_jobs_with_tokens`) and logs it once: a
+   recovery without the token pushes, releases and uploads nothing (S5
+   step 4) and ends the job, so an MCP client that has the token would
+   never get it. An MCP client recovers every such job;
+2. complete the checkpoint records of the service's server and actor
+   (`checkpoints::resume`);
+3. send kept releases (`release.pending.json`);
+4. upload pending attempts (`attempt.pending.json`).
+
+Recovery comes first because starting it needs no response from the
+server. Steps 2 to 4 are retried under the supervisor's policy with its
+budget cut to 10 s (`RUNNING_RESUME_BUDGET`, as the running client's
+kept-release loop does), at start as well as later: the pass repeats every
+minute, and at boot the service can start before the network is up, where
+the 15-minute supervisor budget would hold the pass for 15 minutes per
+pending file. An MCP client's start runs the same function, in the same
+order (`Mode::ClientStart`), with the supervisor's budgets.
+
+After each pass the service writes the time to
+`<state_dir>/service/heartbeat`, so a person or a later check can tell a
+service that has stopped passing.
+
+The MCP client does its start-up work and runs its loops whether or not a
+service runs. With both, the work is done by whichever process gets each
+lock first (Coexistence, below).
+
+#### Configuration, state directory and token
+
+The service is configured by the same variables as the MCP client of the
+profile it serves, plus the ones a worker needs. `--env-file` holds them.
+Format: one `NAME=VALUE` per line, split at the first `=`; `NAME` is
+`[A-Za-z_][A-Za-z0-9_]*`; the value is the rest of the line with no quoting,
+escaping or trimming; blank lines and lines whose first non-blank character
+is `#` are skipped; any other line without `=` makes the file unreadable. It
+is not a systemd `EnvironmentFile=`, which unquotes. A variable in the file
+replaces the inherited one. An env file, rather than the unit's own
+environment settings, because:
+
+- launchd has no environment-file directive, and its `EnvironmentVariables`
+  would put the token in the plist under `~/Library/LaunchAgents`, which
+  other software reads as configuration. The env file is mode 0600 in the
+  state directory.
+- Dispatch and recovery take a worker's variables from the client's
+  environment (`Dispatcher::worker_env`, `WorkerConfig::resolve_token`): a
+  worker's `env` names (`CLAUDE_CONFIG_DIR` among them) and `token_env`.
+  The service needs them for a resumed dispatch to run, and for a recovery
+  or a kept release to act with the worker's token.
+
+The token is `AUTOBAHN_TOKEN`: the token of the profile's MCP registration,
+so the service acts as the same actor. Checkpoint records are completed only
+for the actor that wrote them, and the resume pass reads tasks with this
+token; the workers claim with their own tokens from `[workers]`.
+
+What the service cannot use is waited out, not exited on. With no token or a
+client.toml that does not parse, it holds `service.lock` (The command, step
+3), logs the error once and tries again every interval. An env file that
+cannot be read is waited out the same way before the lock is taken, because
+the env file can set `AUTOBAHN_STATE_DIR`, which locates the lock. Each wait
+ends when the file is fixed or the binary or env file changes (which
+restarts it). An exit would make launchd or systemd start it again every 10
+s. With `--once` it exits 1 instead, so a timer's next run can start. The
+command line is parsed before the env file is read, so `--help` and usage
+errors are answered whatever the file holds.
+
+#### Install
+
+`autobahn-client service install [--name N] [--every SECS] [--env NAME]...
+[--token-stdin] [--print] [--force] [--kind launchd|systemd]`, run in the
+environment of the profile it serves (a shell with that profile's
+`AUTOBAHN_CONFIG`, `AUTOBAHN_STATE_DIR`, `CLAUDE_CONFIG_DIR` and the `PATH`
+its workers need):
+
+1. Loads client.toml and refuses without a token: `AUTOBAHN_TOKEN`, or the
+   first line of stdin with `--token-stdin` (so the token is not in the
+   shell's history).
+2. Writes `<state_dir>/service/env`, mode 0600, with the variables set in
+   its environment out of: `dispatch::BASE_ENV` (what every worker gets:
+   `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_ALL`, `LC_CTYPE`,
+   `TERM`, `TMPDIR` and the `XDG_*_HOME` four), `AUTOBAHN_TOKEN`,
+   `AUTOBAHN_URL`, `AUTOBAHN_CONFIG`, `AUTOBAHN_STATE_DIR`,
+   `AUTOBAHN_MACHINE`, `CLAUDE_CONFIG_DIR`, `SYSTEMSLAB_URL`, every worker's
+   `env` names and `token_env`, and each `--env` name. `AUTOBAHN_CONFIG` and
+   `AUTOBAHN_STATE_DIR` are written as the resolved absolute paths even when
+   unset. `RUST_LOG` is written only when named with `--env`, since
+   supervisors inherit the service's environment. It prints the names it
+   wrote (no values) and the names a worker lists that are not set.
+   `SSH_AUTH_SOCK` is not written: on macOS its path changes at each boot.
+   Install prints a reminder to check that a push works from the service's
+   environment.
+3. Writes the unit for the platform, naming the binary by the path install
+   was started with, not its resolved target. On Linux `current_exe`
+   resolves symlinks, so a unit written from it would name a versioned
+   target (a Homebrew Cellar path, say) and keep running that version after
+   the symlink is pointed at a new one. A shell passes `argv[0]` as typed,
+   so install resolves it the way the shell did (`resolve_own_path` in
+   `crates/autobahn-client/src/service.rs`), checking that the candidate
+   file has the same device and inode as `current_exe` (following
+   symlinks):
+   - absolute: `argv[0]`, when it matches `current_exe`;
+   - a bare name: the first `PATH` entry holding a file of that name that
+     matches `current_exe`, by the path found;
+   - relative with a `/`: `argv[0]` joined to the current directory, when
+     it matches `current_exe`;
+   - otherwise (no match, or not a file): `current_exe`.
+
+   The unit, by platform:
+   - macOS: `~/Library/LaunchAgents/autobahn.client.<name>.plist` with
+     `ProgramArguments` = the binary, `service`, `--env-file <file>` (and
+     `--every` when given); `RunAtLoad` true; `KeepAlive` =
+     `{ SuccessfulExit = false }`; `AbandonProcessGroup` true;
+     `ProcessType` `Interactive`; `SoftResourceLimits.NumberOfFiles`
+     65536; and `StandardOutPath` and `StandardErrorPath` =
+     `<state_dir>/service/service.log`.
+   - Linux: `~/.config/systemd/user/autobahn-client-<name>.service` (or
+     under `$XDG_CONFIG_HOME`) with `ExecStart` the same command,
+     `Restart=on-failure`, `RestartSec=10`, `KillMode=process`,
+     `LimitNOFILE=65536`, and `WantedBy=default.target`.
+4. Prints the commands that load it (`launchctl bootout` then `launchctl
+   bootstrap gui/<uid> <plist>`; `systemctl --user daemon-reload`,
+   `systemctl --user enable --now <unit>`, and `loginctl enable-linger`).
+   It does not run them, so install changes only files and can be re-run.
+
+`--name` defaults to the state directory's last path component (`autobahn`
+for `~/.local/state/autobahn`). Install refuses to replace an existing unit
+that does not name this state directory's env file, unless `--force`.
+`--print` writes nothing and prints the env file, then the unit. In the env
+file it prints, `<redacted>` replaces the value of `AUTOBAHN_TOKEN`, of
+every worker's `token_env`, and of every variable outside
+`dispatch::BASE_ENV` and the fixed list in step 2. A worker's `env` name or
+an `--env` name outside those lists (an API key, say) is redacted; one on
+them (for example `CLAUDE_CONFIG_DIR`, `PATH`, `AUTOBAHN_URL` or
+`SYSTEMSLAB_URL`) is shown, so a URL with credentials in it is printed. The
+env file on disk holds every value.
+
+Supervisors and workers started by the service inherit the unit's
+resources. `ProcessType` unset would give the agent launchd's background
+limits, which throttle CPU and I/O (`man launchd.plist`), and launchd's
+default soft open-file limit for an agent is 256 (`launchctl limit
+maxfiles`), too few for a build. The MCP client's workers inherit the
+session's limits instead.
+
+`AbandonProcessGroup` and `KillMode=process` keep the service's stop from
+killing what it started. Supervisors and recoveries call `setsid`, so they
+are outside the service's process group and launchd's group kill does not
+reach them. systemd kills by cgroup, which they stay in, so the default
+`KillMode=control-group` would kill every job a resumed dispatch or a
+recovery started whenever the service stops or restarts for an upgrade.
+
+When it runs. macOS: at login, in the `gui/<uid>` domain, until logout. A
+LaunchDaemon would run before login, but in the system domain, without the
+user's login keychain; I don't know whether Claude Code's subscription
+credentials on macOS can be read from there, so the design does not use one.
+Linux: when the user's systemd manager starts, at the first login, or at
+boot with `loginctl enable-linger`. Without linger the user manager stops
+at the last logout and, I expect (not tested), takes the unit's cgroup with
+it, including the supervisors and workers the service started; jobs
+started from a session survive logout under the default
+`KillUserProcesses=no`. Install prints `loginctl enable-linger` for that
+reason.
+
+#### Coexistence with MCP clients
+
+The service and any number of MCP clients run on one state directory. Every
+piece of start-up work already runs in several processes at once whenever
+two sessions of one profile are open, and each is guarded per job, per
+record or per project. The service adds a third process that takes the same
+locks. It differs from an MCP client in one way, its environment, which is
+the env file: a job whose worker token the service lacks is left to MCP
+clients (The command, pass step 1). Each place:
+
+| Work | Guard | Two processes at once |
+| --- | --- | --- |
+| Checkpoint records (`checkpoints::resume`) | Each record's `.lock`, held by `checkpoint` for its whole call; `resume` skips a record whose lock is held (`try_lock`). | One completes the record. A `checkpoint` in progress holds the lock, so the service never completes a record under it. A retried `checkpoint` after the service completed its record finds the handoff recorded and returns it, as after a client start. |
+| Recovery (`recover_dead_jobs`, `job_status`, `wait_job`, `dispatch`) | `supervisor.lock`, taken with `flock(LOCK_NB)` by the finder and passed to the recovery process, which holds it to the end; then the task lock, waited for up to 60 s. | One recovery per job. A finder that loses the lock starts nothing. |
+| Kept releases (start, `resume_kept_releases_every`, each pass) | `supervisor.lock`, held for the release's calls; a held lock is retried for `RESUME_LOCK_WAIT` (1 s), then left. | One sends it. The other skips the job, or finds the file gone. |
+| Pending attempts (`resume_pending_attempts`) | `supervisor.lock` only to read that the job is `done`; the upload runs without it. | Both can send one file. The server stores one attempt per idempotency key and returns it to the second send; each removes the file, and a missing file is ignored. `clean_stale_tmp` removes only temporary files older than 600 s; a writer renames its temporary file within one call. |
+| `[resume.projects]` pass | `<state_dir>/experiments/<PROJECT>/lock`; `resumed.json`; the claim `dispatch` makes before it returns; `dispatch` refusing a task with an unfinished job. | One pass per project at a time; the other logs a skip. A task is dispatched once. |
+| Job-directory sweep | `gc.lock` per state directory. | The second sweep does nothing. |
+| Worker slots (`max_jobs`) and the queue | `<state_dir>/locks/worker-<hex>-<n>.lock`, held by a supervisor while its job holds the slot; `queue-<hex>.seq` under a `flock` (Job supervisors, subsection 4). | Shared by every dispatcher on the state directory, the service's resumed dispatches included. |
+| The service itself | `service.lock`, taken before the token and config waits (an env file that cannot be read is waited out before it). | A second service on the same state directory waits for the lock, trying every interval, and takes over when the first stops. With `--once` it exits 0. |
+
+Not start-up work and untouched: `notices` (run by a hook in a session) and
+`mark_reported`. The service reports nothing to sessions.
+
+A recovery that gets no response to `whoami` records a warning on the job.
+The service starts one each pass while the server is down, so the warning
+replaces the previous one of its kind instead of adding another.
+
+#### Several profiles
+
+One service per state directory. The owner's two Claude profiles have
+separate state directories, and each directory comes with its own
+client.toml, token and `CLAUDE_CONFIG_DIR`. A service covering several
+directories would hold a set of those per directory, which is several
+services in one process, and a fault in one (a client.toml that does not
+parse, a revoked token, a pass stuck on a hung `systemslab`) would delay the
+others' passes and mix their logs. Every lock and record is already per
+state directory. Two services cost two launchd agents or two user units;
+`service install --name` keeps them apart.
+
+#### Billing
+
+A resumed dispatch from the service runs the worker in
+`[resume.projects.<KEY>] worker` of that state directory's client.toml,
+with `CLAUDE_CONFIG_DIR` and the other `env` names from the service's
+environment, which is the env file. So it bills the profile whose
+environment `service install` was run in: the profile that owns the state
+directory, which is also the profile whose MCP client resumes the task when
+the service is not running. A worker that lists `CLAUDE_CONFIG_DIR` in
+`env` when the env file has none is refused before the project lock
+(`Dispatcher::require_env`), as for the MCP client; the pass logs it and
+counts no try. The resumed job records the service's profile
+(`JobOptions::no_session` keeps it from recording a session), so `notices`
+tells every session of that profile. A recovery starts no worker and bills
+nothing new.
+
+#### Logs
+
+Logs go to stderr, filtered by `RUST_LOG`, default `info` for the service
+(the MCP client's default is `warn`, since its stderr goes to the agent's
+log). A pass logs each checkpoint record, release and attempt it
+completes, and each job it leaves for want of a token once; recoveries log
+to their job's `supervisor.log`; a resume pass logs as described in "Park
+and resume". On macOS launchd appends stderr to
+`<state_dir>/service/service.log`. Before each pass the service empties
+that file when it is over 16 MiB (`LOG_LIMIT`), and only when stderr is a
+regular file opened with `O_APPEND`, so the next line starts the file
+again. On Linux the journal keeps the log.
+
+With the server down, each server call of a pass logs a warning per retry
+(`Tracker::retrying`), several per call, and an unreachable host costs at
+least the 30 s first-try timeout (`tracker::try_timeout`) even under the
+10 s budget. A pass with N pending files then takes about N × 30 s and logs
+about 1 KB per file. With ten pending files that is about 14 MB a day,
+which the 16 MiB limit bounds.
+
+#### Upgrade
+
+At start, before it reads the env file, the service records the path of
+its binary and of its env file, with each file's device, inode, size and
+modification time. The binary's path is found as install finds it (step 3);
+launchd and systemd start it by the absolute path the unit names. The
+identity is read through a symlink, so pointing the unit's symlink at a new
+binary is a change.
+Before each pass it reads them again from those paths; if any differs, or a
+file is gone, it logs which and exits with status 75. launchd
+(`KeepAlive.SuccessfulExit = false`, restarted after its 10 s throttle) and
+systemd (`Restart=on-failure`, `RestartSec=10`) start it again, with the
+new binary and env file. The identity is recorded at start, so a file
+renamed over the path (as `cargo install` does) is a change.
+The exit happens between passes; the `[resume.projects]` and sweep loops
+run concurrently and can be stopped in the middle of a step, each of which
+is safe to repeat (Interrupted tool calls), and the next service repeats
+it.
+
+Recoveries and resumed dispatches start the supervisor from
+`supervisor::own_program`: on Linux `/proc/self/exe`, the running image; on
+macOS the path. A recovery started by an old service runs the old binary to
+its end. On Linux, later ones from the same old service run the old image
+too, until it exits at the next pass.
+
+A binary replaced in place, or one macOS kills for its code signature
+after the file changes, ends the service without the exit-75 path. launchd
+restarts it, since a kill is not a successful exit; the step it was in is
+repeated by the next pass. If launchd fails to spawn the new binary, the
+service stays down; `service/heartbeat` stops advancing and nothing
+reports it yet (Left out, below).
+
+#### When the server is unreachable
+
+The service does not exit. Each step leaves its file or job for the next
+pass: a checkpoint record stays; a recovery exits at its resume point after
+its retry budget (S2 step 5), and a later pass starts another, one at a
+time per job by the lock; a kept release or pending attempt is tried under
+the 10 s budget per pass; a resume pass that cannot list tasks logs it. The
+sweep needs no server. The work completes within one interval of the
+server coming back, plus the time of the pass.
+
+#### Review panels
+
+The service is not the panel runner (docs/review-panel.md, "One runner and
+resume"; AB-43), and does not run panels. It is where the runner can go: a
+long-lived process per state directory that has the repositories, the
+config and a loop. The runner protocol already lets several runners
+coexist (a conditional take-over on `panels.runner` and
+`panels.heartbeat_at`), so it can run in the service and in MCP clients
+alike. The hook is `service::spawn_loops`, which spawns the loops the
+service runs beside its passes: the panel runner would be one more, with
+the panel actor's token from client.toml's `[panel]`.
+
+#### Ruled out
+
+- A launchd `StartInterval` job or systemd timer running one pass and
+  exiting, as the default. It would read the binary and env file afresh
+  each run, removing the exit-75 check and the long-lived log. It is not
+  the default because the panel runner needs a long-lived process (it
+  writes a heartbeat every minute and holds leases across rounds), and
+  `[resume] interval_minutes` and the hourly sweep would need their own
+  timestamps between runs. `--once` exists, so switching is a change to
+  the unit file. Reopen if the long-lived form shows restart or upgrade
+  trouble on macOS.
+- Moving `dispatch`, `wait_job` and `job_status` into the service as an RPC
+  target. Supervisors own jobs and the MCP client calls them directly;
+  nothing in this design needs a call to go through the service. Reopen if
+  a piece of work is found that two processes on one state directory cannot
+  share.
+- The MCP client skipping its start-up work while `service.lock` is held.
+  It would save repeated work that the locks above already make safe, and
+  a machine whose service is stopped or broken would then lose its start-up
+  recovery. Reopen if the duplicated work is measured to cost something.
+- One service for several state directories (Several profiles, above).
+- A macOS LaunchDaemon, to run before login (When it runs, above).
+- `service install` loading the unit. It would make install depend on
+  `launchctl` and `systemctl` and be untestable without them. Reopen if
+  people forget the load step.
+
+#### Left out
+
+- Reporting a stopped service: `notices` could warn when a unit is
+  installed and `service/heartbeat` is older than a few intervals.
+- Reporting an env file that lacks a variable the current client.toml's
+  workers need, beyond the per-job log line.
+- Checking at install that a push works from the service's environment.
+- A unit installed on Linux names the symlink's resolved target when
+  `argv[0]` cannot be matched to `current_exe`'s device and inode: a
+  bare name with no matching `PATH` entry (`PATH` changed between the
+  shell's lookup and install's), or a wrapper that sets `argv[0]` to
+  another name or file (Install, step 3). Reopen if such an install is
+  reported.
+
+#### Tests
+
+In `crates/autobahn-client/tests/supervisor.rs`:
+
+- A job whose supervisor was SIGKILLed is recovered by a service started
+  afterwards with no MCP client and its tokens in an env file, and its
+  attempt is uploaded.
+- A parked experiment task in `[resume.projects]` is dispatched again by the
+  service with no MCP client.
+- The service and an MCP client started on one state directory with a dead
+  supervisor's job: one release after the job's claim, one attempt.
+- A service whose env file lacks the worker's token leaves the job, logs it
+  once, and an MCP client then recovers it in full.
+- A client.toml that does not parse is waited out, and a change to the env
+  file exits 75; a changed binary exits 75, and so does a symlink pointed
+  at another binary; a second service without a token waits on the lock,
+  not the token, and takes the lock when the first stops; `--once` with the
+  lock held exits 0; the service exits 2 in a worker's environment.
+- `service --once` with `[resume] interval_minutes = 0` dispatches nothing;
+  without the line, the same run dispatches the parked task.
+
+In `crates/autobahn-client/tests/service_install.rs`: `--print` writes
+nothing and redacts the profile's token, a worker's `token_env`, a worker's
+`env` value and an `--env` value; install writes the env file mode 0600 and a
+unit naming it, for both kinds; `--token-stdin`; refusing a unit for
+another state directory without `--force`; refusing without a token.
+
+Not tested: loading either unit into launchd or systemd, a worker's limits
+under launchd, and linger.
+
 ## Maintainer
 
 The lead triages and dispatches, and workers build. The maintainer watches a
@@ -6156,10 +7761,11 @@ for a machine where no client stays connected. `--worker`, `--repo`,
 `--systemslab` and `--systemslab-url` default to the project's
 `[resume.projects]` table; it needs `AUTOBAHN_TOKEN` or `--token`.
 
-The client loop runs only while some session's MCP client is connected.
-An experiment that finishes with no session open is dispatched at the next
-client start, which is also when a lead is there to review the resumed
-attempt. Two passes at once, from two sessions or a session and a timer, do
+The client loop runs only while some session's MCP client is connected,
+or `autobahn-client service` runs on the state directory (The client
+service, AB-51), which runs the same loop. Without the service, an
+experiment that finishes with no session open is dispatched at the next
+client start. Two passes at once, from two sessions or a session and a timer, do
 not dispatch a task twice: passes on one state directory take the project
 lock and share `resumed.json`; dispatch claims the task before it returns,
 so a later pass sees the lease and skips the task; and dispatch refuses a
@@ -6699,6 +8305,50 @@ Lead usage is not in `/metrics`.
 usage from a UTC day on by kind, by kind, worker and model, and by task, on
 the same days as `usage_by_day`; see "Usage pages and heatmaps" under "Web
 UI".
+
+`model_scorecard(project?, from?)` (MCP, AB-543; `service/scorecard.rs`) is
+the model scorecard: one row per task kind, worker and model, over one project
+or every project the caller can see. The web `/usage` page and `/usage.json`
+show the same figures, under `scorecard`, over the visible (not hidden)
+projects and the page's period. There is no `/api` route.
+
+- Kind: the first, in the order design, experiment, feature, bug, docs, of
+  the kind labels the task has (`kind_source` `label`); else its
+  workstream's slug (`workstream`); else `other` (`none`). Labels and
+  workstream are read when the report is made, not as they were when the
+  attempt ran.
+- An attempt with no review is left out of every rate and time, and counted in
+  `unreviewed`. An attempt's verdict is its latest review's, and of two reviews
+  made at the same time the one with the greater id.
+- Failed attempts are counted and shown in `failed`, reviewed or not. They are
+  not treated as rejections, because many are infrastructure failures: a
+  canceled job, a 503 from an engine host, a reboot. A worker whose jobs often
+  fail can therefore show a higher acceptance rate than its share of jobs that
+  produced accepted work.
+- The unit is one task for one worker and model. `tasks` counts the units
+  with a reviewed attempt and is the denominator of `first_acceptance_rate`
+  (the first reviewed attempt was accepted) and `ever_acceptance_rate` (any
+  was). `mean_attempts_to_accept` is over the accepted units: the reviewed
+  attempts up to and including the first accepted one. Attempts are ordered by
+  the time the server recorded them.
+- `median_ms` and `p90_ms` are nearest-rank percentiles of `duration_ms` over
+  reviewed attempts that have one.
+- Tokens and cost per accepted task sum all attempts by the worker and model
+  on the row's tasks (reviewed, unreviewed and failed, including a task with
+  no reviewed attempt) and divide by the accepted units. They leave out review and lead-session
+  usage, unlike `project_usage`'s cost per accepted task, so that the reviewer's
+  model does not change the worker's figure. `attempts_with_tokens` and
+  `attempts_with_cost` say how many of all attempts had the figure; with
+  none, or no accepted unit, it is absent rather than 0.
+- `from` keeps a unit, with all its attempts, when its first attempt was
+  recorded on or after that day. Filtering single attempts instead would
+  report a retry as a first attempt.
+- A row with fewer than 10 tasks has `small_sample` set, and every rate and
+  mean is shown with its sample size.
+
+The rates confound task difficulty with the model, because dispatch chooses
+the model by the kind of task. Ranking models from paired attempts is a
+follow-up (part 2 of AB-543).
 
 `autobahn-admin training-backfill-usage` recomputes these columns and the
 breakdown for attempts that have a stored trajectory and either no usage or
@@ -8984,7 +10634,7 @@ The app:
 | `/t/{KEY-N}` | Body, acceptance, handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
 | `/d/{KEY}/{path}` | One project doc, rendered. Served by the Svelte app (`web/src/pages/Doc.svelte`) like the about page. |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
-| `/usage?days=N` | Notional spend over the last N UTC days, today included (default 30; 7, 30, 90 and 365 offered; 1 to 365 accepted): by project (attempts, reviews, lead sessions, the unattributed part of lead), per day by kind (chart), by kind, by model and worker, and the top 20 tasks by spend, each linked to `/t/{REF}`. |
+| `/usage?days=N` | Notional spend over the last N UTC days, today included (default 30; 7, 30, 90 and 365 offered; 1 to 365 accepted): by project (attempts, reviews, lead sessions, the unattributed part of lead), per day by kind (chart), by kind, by model and worker, and the top 20 tasks by spend, each linked to `/t/{REF}`; and the model scorecard for the same period (see "Rollups"). |
 
 JSON endpoints, beside the pages and under the same Host check, no token:
 
@@ -9098,7 +10748,8 @@ Limits: a board column shows 20 cards, and a `?state=` board 500; per project th
 
 ### Usage pages and heatmaps
 
-The usage pages are `/usage`, a usage section on `/p/{KEY}`, heatmaps and a
+The usage pages are `/usage` (which also has the model scorecard,
+`Scorecard.svelte`), a usage section on `/p/{KEY}`, heatmaps and a
 spend column on `/`, the JSON endpoints in the table above, and per-attempt
 cost on the task page. The code is `crates/autobahn-server/src/web/usage.rs`
 and the Svelte components `web/src/lib/UsageChart.svelte`, `UsageTables.svelte`

@@ -386,8 +386,9 @@ pub(super) struct DocRow {
 mod tests {
     use super::*;
     use crate::service::accounting::{SpendKind, UsageTotals};
+    use crate::service::scorecard::{KindSource, Scorecard, ScorecardRow};
     use crate::web::usage::{
-        DaySpend, HeatDay, Kinds, ModelRow, Period, ProjectSpend, Report, Spend, TaskRow,
+        DaySpend, HeatDay, Kinds, ModelRow, Period, ProjectSpend, Report, Spend, TaskRow, UsageData,
     };
     use ts_rs::TS;
 
@@ -412,6 +413,10 @@ mod tests {
             TaskRow::decl(&cfg),
             DaySpend::decl(&cfg),
             Report::decl(&cfg),
+            KindSource::decl(&cfg),
+            ScorecardRow::decl(&cfg),
+            Scorecard::decl(&cfg),
+            UsageData::decl(&cfg),
             HeatDay::decl(&cfg),
             Heatmaps::decl(&cfg),
             OverviewData::decl(&cfg),

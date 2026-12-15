@@ -36,6 +36,40 @@ and a `v<digit>` tag builds the server's Debian package.
   `get_task` shows the task's group. No client creates groups yet, so a
   task without one behaves as before.
 
+### Added
+
+- autobahn-client: `autobahn-client service` runs recovery of jobs whose
+  supervisor died, checkpoint records, kept releases and pending attempt
+  uploads every 60 s, and the `[resume.projects]` re-dispatch of parked
+  experiment tasks and the hourly job-directory sweep on their own
+  intervals, with no MCP session open (AB-51).
+  Before, that work ran only while some session's client was connected, so
+  after a reboot it waited for the next session. One service per state
+  directory; MCP clients on the same directory keep doing the same work, and
+  the existing locks keep two processes from completing any of it twice
+  (both may send a pending attempt; the server stores one).
+  `autobahn-client service install` writes the service's environment to
+  `<state_dir>/service/env` (mode 0600) and a launchd agent
+  (`~/Library/LaunchAgents/autobahn.client.<name>.plist`) or systemd user
+  unit (`autobahn-client-<name>.service`), and prints the commands that
+  load it; run it in the shell environment of the profile the service serves.
+  `service install --print` shows what it would write, with the tokens and
+  every value redacted except the standard variables (`PATH`, `HOME`, the
+  locale and `XDG_*` variables, the `AUTOBAHN_*` settings,
+  `CLAUDE_CONFIG_DIR` and `SYSTEMSLAB_URL`).
+  A rotated token needs `service install` again. See docs/design.md, "The
+  client service".
+- autobahn-server: a model scorecard (AB-543), as the `model_scorecard` MCP
+  tool and a section on the web `/usage` page. One row per worker, model and
+  task kind: tasks attempted, first-attempt and ever acceptance, mean attempts
+  until accepted, median and p90 run time, failed attempts, tokens and
+  notional cost per accepted task over all attempts, and first and last date
+  seen. The kind is the task's
+  `design`, `experiment`, `feature`, `bug` or `docs` label, else its
+  workstream, else `other`. Attempts with no review are left out of the rates
+  and times and counted.
+  `/usage.json` has the same figures under `scorecard`.
+
 ### Changed
 
 - autobahn-client: recovery of a job whose supervisor died now finishes the

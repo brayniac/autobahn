@@ -2,11 +2,12 @@
   import Layout from "../lib/Layout.svelte";
   import UsageChart from "../lib/UsageChart.svelte";
   import UsageTables from "../lib/UsageTables.svelte";
+  import Scorecard from "../lib/Scorecard.svelte";
   import { projectHref } from "../lib/data";
   import { usd } from "../lib/format";
-  import type { Report, Spend } from "../lib/types/api";
+  import type { Spend, UsageData } from "../lib/types/api";
 
-  let { data }: { data: Report } = $props();
+  let { data }: { data: UsageData } = $props();
 
   // The periods the page offers; the server clamps any ?days= to 1..=365.
   const OFFERED_DAYS = [7, 30, 90, 365];
@@ -88,6 +89,11 @@
   <section>
     <h2>Breakdown</h2>
     <UsageTables report={data} />
+  </section>
+
+  <section>
+    <h2>Model scorecard</h2>
+    <Scorecard scorecard={data.scorecard} />
   </section>
 
   <p class="muted">

@@ -47,7 +47,7 @@ const MISSING_ENV_FIX: &str = "set them in the environment this command runs in 
 
 /// Environment variables every worker gets, if set in the client process.
 /// Everything else is dropped unless the worker config names it.
-const BASE_ENV: &[&str] = &[
+pub const BASE_ENV: &[&str] = &[
     "PATH",
     "HOME",
     "USER",
@@ -1728,6 +1728,48 @@ impl Dispatcher {
         }
     }
 
+    /// [`Self::recover_dead_jobs`] for the service (docs/design.md, "The
+    /// client service"): a job whose worker's token does not resolve from
+    /// this process's config and environment is not recovered here, since a
+    /// recovery without the token gives up on pushing, releasing and
+    /// uploading for good, and an MCP client that has the token would never
+    /// get the job. Returns the ids of the jobs left for that reason.
+    pub async fn recover_dead_jobs_with_tokens(&self) -> Vec<String> {
+        if !self.may_find() {
+            return Vec::new();
+        }
+        let layout = self.layout();
+        let mut left = Vec::new();
+        for id in layout.job_ids() {
+            let ctl = layout.ctl(&id);
+            // Only a job `observe` would recover: its owner dead (the lock
+            // free), not done, in a phase and schema this client knows.
+            // The lock is dropped before `observe` takes it again.
+            match procs::try_lock_existing(&ctl.join(LOCK_FILE)) {
+                Ok(Some(_free)) => {}
+                _ => continue,
+            }
+            let Ok(st) = jobfiles::read_state(&ctl) else {
+                continue;
+            };
+            if st.phase == Phase::Done
+                || matches!(st.phase, Phase::Unknown(_))
+                || st.schema > jobfiles::SCHEMA
+            {
+                continue;
+            }
+            let token = self
+                .worker_config(&st.job.worker)
+                .and_then(|w| w.resolve_token(&st.job.worker, &self.parent_env).ok());
+            if token.is_none() {
+                left.push(id);
+                continue;
+            }
+            let _ = self.observe(&id, true).await;
+        }
+        left
+    }
+
     /// The checks and choices `dispatch` makes before the worktree exists:
     /// the base, the branches, the prompt, the handoff-path check, hook
     /// isolation, and the command. `project_repo` is the repository URL
@@ -1949,8 +1991,7 @@ impl Dispatcher {
     pub async fn resume_kept_releases_every(&self, every: Duration) {
         // A job's supervisor lock is held while its release is tried, so a
         // down server is tried for a short budget and again on a later pass.
-        let mut policy = self.hooks.supervisor_policy();
-        policy.budget = policy.budget.min(RUNNING_RESUME_BUDGET);
+        let policy = self.running_resume_policy();
         loop {
             tokio::time::sleep(every).await;
             if !self.has_pending_releases() {
@@ -1966,6 +2007,15 @@ impl Dispatcher {
         }
     }
 
+    /// The retry policy of a kept release or a pending attempt tried from
+    /// a pass that repeats: the supervisor's, with its budget cut to
+    /// [`RUNNING_RESUME_BUDGET`].
+    pub fn running_resume_policy(&self) -> RetryPolicy {
+        let mut policy = self.hooks.supervisor_policy();
+        policy.budget = policy.budget.min(RUNNING_RESUME_BUDGET);
+        policy
+    }
+
     /// Complete the releases that finished jobs kept because the server did
     /// not answer them within their budget ([`supervisor::PENDING_RELEASE_FILE`]).
     /// Run at client start, before `resume_pending_attempts`, and from a
@@ -1979,6 +2029,11 @@ impl Dispatcher {
     /// `resume_pending_releases`, with each job's calls retried under
     /// `policy`. The job's supervisor lock is held for as long as its calls
     /// take.
+    pub async fn resume_pending_releases_with(&self, policy: RetryPolicy) -> Vec<String> {
+        self.resume_releases(policy).await
+    }
+
+    /// [`Self::resume_pending_releases_with`]'s body.
     async fn resume_releases(&self, policy: RetryPolicy) -> Vec<String> {
         let layout = self.layout();
         let mut todo: Vec<String> = layout
@@ -2076,6 +2131,14 @@ impl Dispatcher {
     /// `attempt.pending.json` whose lock is held is tried again for up to
     /// [`RESUME_LOCK_WAIT`]; other held directories are skipped.
     pub async fn resume_pending_attempts(&self) -> Vec<String> {
+        self.resume_pending_attempts_with(self.hooks.supervisor_policy())
+            .await
+    }
+
+    /// `resume_pending_attempts`, with each upload retried under `policy`.
+    /// The service passes [`RUNNING_RESUME_BUDGET`] (docs/design.md, "The
+    /// client service").
+    pub async fn resume_pending_attempts_with(&self, policy: RetryPolicy) -> Vec<String> {
         let server_now = self.server();
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(self.state_dir.join("jobs"))
             .map(|rd| rd.flatten().map(|e| e.path()).collect())
@@ -2156,9 +2219,7 @@ impl Dispatcher {
                 .and_then(|w| self.worker_config(w).map(|cfg| (w, cfg)))
                 .map(|(w, cfg)| cfg.resolve_token(w, &self.parent_env));
             let tracker = match token {
-                Some(Ok(t)) => {
-                    Tracker::with_policy(&server_now, &t, self.hooks.supervisor_policy())
-                }
+                Some(Ok(t)) => Tracker::with_policy(&server_now, &t, policy),
                 Some(Err(e)) => {
                     tracing::warn!("{}: no token for the worker: {e:#}", file.display());
                     continue;
