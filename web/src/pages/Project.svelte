@@ -35,9 +35,9 @@
     {/if}
     {#if data.state_filter !== null}
       <p>
-        <a href={data.state_href ?? projectHref(data.key)}
-          >State: {data.state_filter} ✕</a
-        >
+        <a href={data.state_href ?? projectHref(data.key)}>
+          State: {data.state_filter} ✕
+        </a>
       </p>
     {/if}
     {#if data.ws_note !== null}
@@ -48,8 +48,8 @@
     {/if}
     {#if data.board_capped}
       <p class="muted">
-        A column lists at most 500 tasks; this state has more. Use the workstream
-        filter to narrow it further.
+        A column lists at most 500 tasks; this state has more. Use the
+        workstream filter to narrow it further.
       </p>
     {/if}
     <div class="board">
