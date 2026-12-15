@@ -144,6 +144,8 @@ fn new_attempt(task: &str, tokens: i64) -> NewAttempt {
         prompt_template_version: None,
         usage: Some(usage(tokens)),
         idempotency_key: None,
+        default_branch_commit: None,
+        sibling_refs: None,
     }
 }
 

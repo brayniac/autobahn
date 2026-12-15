@@ -487,6 +487,8 @@ async fn attempt(w: &World, t: &str, input: i64) -> String {
         prompt_template: None,
         prompt_template_version: None,
         usage: None,
+        sibling_refs: None,
+        default_branch_commit: None,
         idempotency_key: None,
     };
     w.svc.record_attempt(&w.worker, &a).await.unwrap().id

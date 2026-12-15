@@ -348,6 +348,9 @@ pub struct Secure {
     pub agent: AgentInfo,
     pub ctl: PathBuf,
     pub state: Arc<Mutex<State>>,
+    /// The attempt group and slot the job fills. A re-claim must name them:
+    /// the server refuses a plain claim while the group is open.
+    pub group: Option<(String, i64)>,
     /// Test hook: added to this machine's clock in the skew margin test.
     pub clock_offset_ms: i64,
     /// Test hook: a pause point after the claim (`after_reclaim`).
@@ -392,18 +395,16 @@ impl Secure {
     async fn claim(&self) -> Result<Value, (bool, String)> {
         let mut agent = self.agent.clone();
         agent.session_id = Some(self.who.job_id.clone());
-        match self
-            .tracker
-            .call::<Value>(
-                "claim_task",
-                json!({
-                    "task": self.task,
-                    "lease_minutes": crate::dispatch::LEASE_MINUTES,
-                    "agent": agent,
-                }),
-            )
-            .await
-        {
+        let mut args = json!({
+            "task": self.task,
+            "lease_minutes": crate::dispatch::LEASE_MINUTES,
+            "agent": agent,
+        });
+        if let Some((group, slot)) = &self.group {
+            args["group"] = json!(group);
+            args["slot"] = json!(slot);
+        }
+        match self.tracker.call::<Value>("claim_task", args).await {
             Ok(v) => Ok(v["task"].clone()),
             Err(e) => Err((is_refusal(&e), format!("{e:#}"))),
         }

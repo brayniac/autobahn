@@ -142,6 +142,8 @@ async fn attempt_with(
         prompt_template: None,
         prompt_template_version: None,
         usage: None,
+        sibling_refs: None,
+        default_branch_commit: None,
         idempotency_key: None,
     };
     edit(&mut a);
@@ -448,6 +450,8 @@ async fn attempt_validation() {
         prompt_template: None,
         prompt_template_version: None,
         usage: None,
+        sibling_refs: None,
+        default_branch_commit: None,
         idempotency_key: None,
     };
     assert!(matches!(
@@ -790,6 +794,8 @@ fn new_attempt(task: &str) -> NewAttempt {
         prompt_template: None,
         prompt_template_version: None,
         usage: None,
+        sibling_refs: None,
+        default_branch_commit: None,
         idempotency_key: None,
     }
 }

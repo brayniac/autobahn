@@ -695,6 +695,8 @@ impl Sim {
                     trajectory_format: None,
                     diff: None,
                     usage: None,
+                    sibling_refs: None,
+                    default_branch_commit: None,
                     idempotency_key: key.map(|k| format!("k{k}")),
                 };
                 let r = self.svc.record_attempt(&self.actors[a], &new).await;

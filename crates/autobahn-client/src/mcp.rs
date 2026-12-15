@@ -16,6 +16,7 @@ use autobahn_types::{Detail, TaskState};
 use crate::brief::JobView;
 
 use crate::dispatch::{Dispatcher, Job, JobOptions, WorkerList};
+use crate::groups::{GroupArgs, GroupView, HandoffChoice, JobOrGroup};
 use crate::{
     CheckpointArgs, CheckpointResult, Client, CompleteArgs, CompleteResult, PickupArgs,
     PickupResult,
@@ -33,7 +34,7 @@ Every tool is safe to interrupt: if this client is reconnected or stopped during
 
 The handoff body is markdown with these sections: Goal, Done, Decisions (and why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with none of your context, who may be a different agent on a different machine. Pass your model and session id on both calls; with Codex, the request metadata's values take precedence over the arguments.
 
-To hand a task to a headless worker, call list_workers to see which are configured and allowed to run headless (and what each is good at), then dispatch. It returns a job id once the job is queued or its worker has started; a failure to start before then is returned as an error; the worker runs in its own git worktree on this machine, in a supervisor process that outlives this client. Use wait_job to wait for it (up to 10 minutes per call) or job_status to check. When the job finishes, the task is in review if the worker succeeded (blocked if it was an experiment task whose worker parked it on SystemsLab experiments; this client dispatches it again when they finish if its project is in client.toml's [resume.projects], else dispatch it yourself then); otherwise it is back in the state it was dispatched from (review or blocked), else ready, with a handoff saying what happened; review the work, record the review with this server's review_attempt (the job's attempt id, the verdict, each handoff claim checked, and reviewer_agent_id, the Claude Code subagent that reviewed, so the review gets its usage), then complete the task or send it back. Use the autobahn server's review_attempt only for a reviewer that is not a Claude Code subagent on this machine, passing its usage.
+To hand a task to a headless worker, call list_workers to see which are configured and allowed to run headless (and what each is good at), then dispatch. It returns a job id once the job is queued or its worker has started; a failure to start before then is returned as an error; the worker runs in its own git worktree on this machine, in a supervisor process that outlives this client. Use wait_job to wait for it (up to 10 minutes per call) or job_status to check. When the job finishes, the task is in review if the worker succeeded (blocked if it was an experiment task whose worker parked it on SystemsLab experiments; this client dispatches it again when they finish if its project is in client.toml's [resume.projects], else dispatch it yourself then); otherwise it is back in the state it was dispatched from (review or blocked), else ready, with a handoff saying what happened; review the work, record the review with this server's review_attempt (the job's attempt id, the verdict, each handoff claim checked, and reviewer_agent_id, the Claude Code subagent that reviewed, so the review gets its usage), then complete the task or send it back. To compare workers on one task, dispatch with workers (an attempt group) and pass the group id it returns to wait_job, job_status and cancel_job. Use the autobahn server's review_attempt only for a reviewer that is not a Claude Code subagent on this machine, passing its usage.
 
 If you are a headless worker started by dispatch, the job's supervisor holds the task's lease and records your handoff. Do not call pickup, checkpoint, complete or dispatch, or the server's claim_task, write_handoff, release_task or complete_task.";
 
@@ -89,8 +90,27 @@ impl Mcp {
 pub struct DispatchParams {
     /// Task reference, e.g. "WEB-12". It must be claimable (no live lease).
     pub task: String,
-    /// Worker name from list_workers.
-    pub worker: String,
+    /// Worker name from list_workers, for one job. Exactly one of worker,
+    /// workers and group is required.
+    pub worker: Option<String>,
+    /// Make an attempt group: one job per entry, all from one base commit
+    /// with one prompt, run one after another. Two or more names, or one
+    /// with samples of 2 or more. At most 32 jobs.
+    pub workers: Option<Vec<String>>,
+    /// With workers: run each listed worker this many times. Default 1.
+    pub samples: Option<u32>,
+    /// With workers: the commit id every job starts from. It must be on a
+    /// branch of the task's remote. Default: what a single dispatch would
+    /// start from, resolved once.
+    pub base: Option<String>,
+    /// With workers: `latest` (default) puts the task's latest handoff in
+    /// the prompt, `none` leaves it out. Required to be `none` when base
+    /// differs from the latest handoff's commit.
+    pub handoff: Option<HandoffChoice>,
+    /// Dispatch the next planned slot of this attempt group, and let this
+    /// client go on with the group if it had stopped. For a slot whose
+    /// start failed, or with `[resume] interval_minutes = 0`.
+    pub group: Option<String>,
     /// Repository directory to make the worktree from. Default: the
     /// directory the server started in.
     pub repo_path: Option<PathBuf>,
@@ -126,13 +146,15 @@ pub struct RecordLeadUsageParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct JobParams {
+    /// A job id, or an attempt group's id.
     pub job: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
 pub struct JobStatusParams {
-    /// A job id. Omit to list every job on this machine that has not
-    /// finished, plus jobs that finished in the last 24 hours.
+    /// A job id, or an attempt group's id. Omit to list every job on this
+    /// machine that has not finished, plus jobs that finished in the last 24
+    /// hours.
     pub job: Option<String>,
     /// `brief`: state, phase, end, attempt, code, base_commit, warnings, error,
     /// and for one job the Left to do and Open questions sections of its
@@ -153,14 +175,21 @@ pub struct ExtendParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub struct WaitParams {
+    /// A job id, or an attempt group's id.
     pub job: String,
     /// Seconds to wait, 1-600. Default 300.
     pub timeout_seconds: Option<u64>,
 }
 
+/// What `job_status` returns.
 #[derive(serde::Serialize, JsonSchema)]
-pub struct Items<T> {
-    pub items: Vec<T>,
+pub struct JobStatus {
+    /// The job asked for, or every job. For an attempt group, its jobs in
+    /// this state directory.
+    pub items: Vec<JobView>,
+    /// The attempt group, when its id was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<GroupView>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -400,40 +429,105 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Start a headless worker on a task. The worker claims the task under its own identity and runs in a new git worktree, supervised by a process that outlives this client; returns a job id once the job is queued or its worker has started. If dispatch returns while the job is queued (a worker with max_jobs passes through the queue, and dispatch can return there even with a slot free), a later failure to start it is reported by wait_job and job_status; otherwise a failure to start is a dispatch error. Refused if the worker is interactive-only or would bill per token. A task with no handoff pushes to the remote of repo_path whose fetch URL is the project's repository URL; dispatch refuses it when no remote fetches from that URL, so a remote URL or insteadOf rule an earlier worker left in the repository does not receive the push. For a task whose work is in another repository, pass repo_url with that repository's URL."
+        description = "Start a headless worker on a task. The worker claims the task under its own identity and runs in a new git worktree, supervised by a process that outlives this client; returns a job id once the job is queued or its worker has started. If dispatch returns while the job is queued (a worker with max_jobs passes through the queue, and dispatch can return there even with a slot free), a later failure to start it is reported by wait_job and job_status; otherwise a failure to start is a dispatch error. Refused if the worker is interactive-only or would bill per token. A task with no handoff pushes to the remote of repo_path whose fetch URL is the project's repository URL; dispatch refuses it when no remote fetches from that URL, so a remote URL or insteadOf rule an earlier worker left in the repository does not receive the push. For a task whose work is in another repository, pass repo_url with that repository's URL. With workers instead of worker, makes an attempt group to compare workers on one task: every job starts from the same commit with the same prompt and pushes to a branch of its own, and the jobs run one after another. The first job starts now; this client starts each next one when the last has ended (at its [resume] interval). Returns the group, with its id, jobs and planned slots; pass that id to wait_job, job_status and cancel_job. Review each job's attempt, then choose one with the autobahn server's select_attempt."
     )]
     async fn dispatch(
         &self,
         Parameters(p): Parameters<DispatchParams>,
-    ) -> Result<Json<Job>, String> {
+    ) -> Result<Json<JobOrGroup>, String> {
         self.refuse_in_worker("dispatch")?;
-        let dir = p
-            .repo_path
-            .unwrap_or_else(|| self.client().default_dir.clone());
-        out(self
-            .dispatcher
-            .dispatch_opts(
-                &p.task,
-                &p.worker,
-                &dir,
-                JobOptions {
-                    repo_url: p.repo_url.filter(|u| !u.trim().is_empty()),
+        let client = self.client();
+        let dir = p.repo_path.unwrap_or_else(|| client.default_dir.clone());
+        let repo_url = p.repo_url.filter(|u| !u.trim().is_empty());
+        let group_only = p.samples.is_some() || p.base.is_some() || p.handoff.is_some();
+        match (p.worker, p.workers, p.group) {
+            (Some(worker), None, None) => {
+                if group_only {
+                    return Err(
+                        "samples, base and handoff are for an attempt group; pass them \
+                                with workers, not worker"
+                            .into(),
+                    );
+                }
+                let opts = JobOptions {
+                    repo_url,
                     ..Default::default()
-                },
-            )
-            .await)
+                };
+                out(self
+                    .dispatcher
+                    .dispatch_opts(&p.task, &worker, &dir, opts)
+                    .await
+                    .map(|j| JobOrGroup::Job(Box::new(j))))
+            }
+            (None, Some(workers), None) => {
+                let args = GroupArgs {
+                    workers,
+                    samples: p.samples,
+                    base: p.base,
+                    handoff: p.handoff.unwrap_or_default(),
+                    repo_url,
+                };
+                out(self
+                    .dispatcher
+                    .dispatch_group(&client.tracker, &p.task, &dir, args)
+                    .await
+                    .map(|g| JobOrGroup::Group(Box::new(g))))
+            }
+            (None, None, Some(group)) => {
+                if group_only || repo_url.is_some() {
+                    return Err(
+                        "samples, base, handoff and repo_url are set when a group is \
+                                made; pass group alone"
+                            .into(),
+                    );
+                }
+                out(self
+                    .dispatcher
+                    .dispatch_slot(&client.tracker, &p.task, &group)
+                    .await
+                    .map(|g| JobOrGroup::Group(Box::new(g))))
+            }
+            (None, Some(_), Some(_)) => Err(
+                "adding slots to a group is not supported by this client; pass workers to make \
+                 a group, or group to dispatch its next planned slot"
+                    .into(),
+            ),
+            (None, None, None) => Err(
+                "pass worker for one job, workers for an attempt group, or group for a \
+                     group's next slot"
+                    .into(),
+            ),
+            _ => Err("pass exactly one of worker, workers and group".into()),
+        }
     }
 
     #[tool(
-        description = "A job's state, or every job on this machine (unfinished, or finished in the last 24 hours) if job is omitted. Jobs run in their own supervisor processes, so this sees jobs dispatched by any session and after a restart. phase says where the job is (queued, starting, running, finishing, uploading, done, ...) and end why it ended. A job stays running after the worker exits while its work is pushed and handed off and its attempt is uploaded. The upload alone can take about nine minutes, and while the server does not answer, each server call during that time is retried for up to 15 minutes, and the release and the upload can each make several such calls. The task is released by then, unless the release ran out of retries, in which case the job's error says so and the next client start completes it."
+        description = "A job's state, an attempt group's (pass its id: its state, jobs, planned slots, the newest dispatch error and, in needs_lead, why no next job will start), or every job on this machine (unfinished, or finished in the last 24 hours) if job is omitted. Jobs run in their own supervisor processes, so this sees jobs dispatched by any session and after a restart. phase says where the job is (queued, starting, running, finishing, uploading, done, ...) and end why it ended. A job stays running after the worker exits while its work is pushed and handed off and its attempt is uploaded. The upload alone can take about nine minutes, and while the server does not answer, each server call during that time is retried for up to 15 minutes, and the release and the upload can each make several such calls. The task is released by then, unless the release ran out of retries, in which case the job's error says so and the next client start completes it."
     )]
     async fn job_status(
         &self,
         Parameters(p): Parameters<JobStatusParams>,
-    ) -> Result<Json<Items<JobView>>, String> {
+    ) -> Result<Json<JobStatus>, String> {
         // A dispatched worker's own client reads the state files but starts
         // no recovery.
         let find = self.worker_job.is_none();
+        if let Some(id) = p.job.as_deref().filter(|j| autobahn_types::is_group_id(j)) {
+            let group = self
+                .dispatcher
+                .group_view(&self.client().tracker, id, Vec::new())
+                .await
+                .map_err(|e| format!("{e:#}"))?;
+            let mut jobs = Vec::new();
+            for j in group.jobs.iter().filter(|j| j.phase != "absent") {
+                if let Ok(j) = self.dispatcher.job_with(&j.id, find).await {
+                    jobs.push(j);
+                }
+            }
+            return Ok(Json(JobStatus {
+                items: crate::brief::job_views(jobs, false, p.detail),
+                group: Some(group),
+            }));
+        }
         let single = p.job.is_some();
         let jobs = match p.job {
             Some(id) => vec![
@@ -445,30 +539,53 @@ impl Mcp {
             None => self.dispatcher.jobs_with(find).await,
         };
         let items = crate::brief::job_views(jobs, single, p.detail);
-        Ok(Json(Items { items }))
+        Ok(Json(JobStatus { items, group: None }))
     }
 
     #[tool(
-        description = "Wait for a job on this machine to finish, up to timeout_seconds (max 600), then return its state. Works for a job dispatched by any session. A job stays running after the worker exits while its work is pushed and handed off and its attempt is uploaded. The upload alone can take about nine minutes, and while the server does not answer, each server call during that time is retried for up to 15 minutes, and the release and the upload can each make several such calls. The task is released by then, unless the release ran out of retries, in which case the job's error says so and the next client start completes it."
+        description = "Wait for a job on this machine to finish, up to timeout_seconds (max 600), then return its state. With an attempt group's id, waits until one of its jobs ends, the group is no longer open, or it needs the lead; returned says which. Works for a job dispatched by any session. A job stays running after the worker exits while its work is pushed and handed off and its attempt is uploaded. The upload alone can take about nine minutes, and while the server does not answer, each server call during that time is retried for up to 15 minutes, and the release and the upload can each make several such calls. The task is released by then, unless the release ran out of retries, in which case the job's error says so and the next client start completes it."
     )]
-    async fn wait_job(&self, Parameters(p): Parameters<WaitParams>) -> Result<Json<Job>, String> {
+    async fn wait_job(
+        &self,
+        Parameters(p): Parameters<WaitParams>,
+    ) -> Result<Json<JobOrGroup>, String> {
         let secs = p.timeout_seconds.unwrap_or(300).clamp(1, 600);
+        let timeout = std::time::Duration::from_secs(secs);
+        let find = self.worker_job.is_none();
+        if autobahn_types::is_group_id(&p.job) {
+            return out(self
+                .dispatcher
+                .wait_group(&self.client().tracker, &p.job, timeout, find)
+                .await
+                .map(|g| JobOrGroup::Group(Box::new(g))));
+        }
         out(self
             .dispatcher
-            .wait_with(
-                &p.job,
-                std::time::Duration::from_secs(secs),
-                self.worker_job.is_none(),
-            )
-            .await)
+            .wait_with(&p.job, timeout, find)
+            .await
+            .map(|j| JobOrGroup::Job(Box::new(j))))
     }
 
     #[tool(
-        description = "Stop a job on this machine, whichever session dispatched it. A queued job is removed from its queue and its task released; a running worker and its process group are killed, and what the worker left is still pushed and handed off. It has no effect once the worker has exited. Waits up to 60 s for the job to end."
+        description = "Stop a job on this machine, whichever session dispatched it. A queued job is removed from its queue and its task released; a running worker and its process group are killed, and what the worker left is still pushed and handed off. It has no effect once the worker has exited. Waits up to 60 s for the job to end. With an attempt group's id: abandons the group on the server, so no later slot starts, then stops its running job. To end one job of a group and go on with the next slot, pass the job's id."
     )]
-    async fn cancel_job(&self, Parameters(p): Parameters<JobParams>) -> Result<Json<Job>, String> {
+    async fn cancel_job(
+        &self,
+        Parameters(p): Parameters<JobParams>,
+    ) -> Result<Json<JobOrGroup>, String> {
         self.refuse_in_worker("cancel_job")?;
-        out(self.dispatcher.cancel(&p.job).await)
+        if autobahn_types::is_group_id(&p.job) {
+            return out(self
+                .dispatcher
+                .cancel_group(&self.client().tracker, &p.job)
+                .await
+                .map(|g| JobOrGroup::Group(Box::new(g))));
+        }
+        out(self
+            .dispatcher
+            .cancel(&p.job)
+            .await
+            .map(|j| JobOrGroup::Job(Box::new(j))))
     }
 
     #[tool(
@@ -698,6 +815,7 @@ mod tests {
             trajectory_stdout: false,
             attribution: None,
             model_name: None,
+            autobahn_mcp_servers: None,
         }
     }
 
