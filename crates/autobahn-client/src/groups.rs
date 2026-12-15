@@ -99,6 +99,17 @@ impl GroupArgs {
     }
 }
 
+/// An `add_group_jobs` call that may have reached the server, kept in the
+/// group file so that a repeat sends the same `request` and adds no slot
+/// twice. Cleared once the server answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAdd {
+    pub request: String,
+    pub workers: Vec<String>,
+    #[serde(default)]
+    pub replaces: Option<String>,
+}
+
 /// An error a dispatch of one of the group's slots returned.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct GroupError {
@@ -151,6 +162,9 @@ pub struct GroupFile {
     pub stopped: Option<GroupError>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<GroupError>,
+    /// An `add_group_jobs` call that got no response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_add: Option<PendingAdd>,
     /// Fields a newer client wrote, kept across an update by this one.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -764,6 +778,7 @@ impl Dispatcher {
             created_at_ms: jobfiles::now_ms(),
             stopped: None,
             errors: Vec::new(),
+            pending_add: None,
             extra: Map::new(),
         };
         create(&layout, &file).await?;
@@ -862,6 +877,138 @@ impl Dispatcher {
             })?;
         }
         update(&layout, group, |g| g.stopped = None).await?;
+        self.dispatch_next(lead, group, warnings).await
+    }
+
+    /// `dispatch(task, group, workers, replaces?)`: add one planned slot
+    /// per worker to the group, or re-run the job `replaces` as a new slot
+    /// that replaces it, then dispatch the group's lowest planned slot. The
+    /// server refuses it while the task has a lease, once the group has a
+    /// selection, and for a replaced job that is still running.
+    ///
+    /// The call's `request` id is written to the group file first, so a
+    /// repeat after a call that got no response sends the same id and adds
+    /// no slot twice. A repeat with other arguments is refused until the
+    /// first one is answered by repeating it.
+    pub async fn add_slots(
+        self: &Arc<Self>,
+        lead: &Tracker,
+        task: &str,
+        group: &str,
+        workers: Vec<String>,
+        replaces: Option<String>,
+    ) -> Result<GroupView> {
+        let replaces = replaces
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty());
+        if workers.is_empty() || workers.iter().any(|w| w.trim().is_empty()) {
+            bail!("workers must name at least one worker, none of them empty");
+        }
+        if replaces.is_some() && workers.len() != 1 {
+            bail!("replaces re-runs one job: pass exactly one worker");
+        }
+        if let Some(r) = &replaces
+            && !autobahn_types::is_job_id(r)
+        {
+            bail!("replaces {r:?} is not a job id");
+        }
+        let warnings = self.refresh();
+        let layout = self.layout();
+        let Some(f) = read(&layout, group)? else {
+            bail!(
+                "no group {group} in this state directory ({}); a group's slots are added by \
+                 the clients of the state directory it was made in",
+                layout.groups().display()
+            );
+        };
+        let server = self.server();
+        if !same_server(&f.server, &server) {
+            bail!("{}", wrong_server_error(group, &f.server, &server));
+        }
+        if !f.task.eq_ignore_ascii_case(task) {
+            let now = task_now(lead, task).await?;
+            let of = task_now(lead, &f.task).await?;
+            if now["ref"] != of["ref"] {
+                bail!("group {group} is on {}, not {task}", f.task);
+            }
+        }
+        let cfg = self.current();
+        let mut unique_workers = unique(&workers);
+        unique_workers.sort();
+        for w in &unique_workers {
+            self.check_group_worker(&cfg, &server, w).await?;
+        }
+        if !lead.has_tool("add_group_jobs").await? {
+            bail!(
+                "the autobahn server at {server} has no add_group_jobs; upgrade it before \
+                 adding slots to an attempt group"
+            );
+        }
+        if fetch(lead, group).await?.is_none() {
+            // `create_group` never reached the server.
+            self.create_on_server(lead, &f).await.with_context(|| {
+                format!("repeating create_group for {group} (its file is kept)")
+            })?;
+        }
+        let want = (workers.clone(), replaces.clone());
+        let request = format!("r{}", crate::dispatch::new_job_id());
+        let mut clash: Option<PendingAdd> = None;
+        let held = update(&layout, group, |g| match &g.pending_add {
+            Some(p) if (p.workers.clone(), p.replaces.clone()) != want => clash = Some(p.clone()),
+            Some(_) => {}
+            None => {
+                g.pending_add = Some(PendingAdd {
+                    request: request.clone(),
+                    workers: want.0.clone(),
+                    replaces: want.1.clone(),
+                })
+            }
+        })
+        .await?
+        .with_context(|| format!("the group file of {group} is gone"))?;
+        if let Some(p) = clash {
+            bail!(
+                "an earlier add_group_jobs of group {group} got no response (workers {:?}, \
+                 replaces {:?}); repeat it with those arguments first",
+                p.workers,
+                p.replaces
+            );
+        }
+        let pending = held
+            .pending_add
+            .context("pending add_group_jobs not recorded")?;
+        crate::faults::pause("group_before_add_slots").await;
+        let r: Result<Value> = lead
+            .call(
+                "add_group_jobs",
+                json!({
+                    "group": group,
+                    "request": pending.request,
+                    "workers": pending.workers,
+                    "replaces": pending.replaces,
+                }),
+            )
+            .await;
+        match r {
+            Ok(_) => {}
+            Err(e) if is_answered(&e) => {
+                update(&layout, group, |g| g.pending_add = None).await?;
+                return Err(e);
+            }
+            Err(e) => {
+                return Err(e.context(format!(
+                    "add_group_jobs for group {group} got no response, so the server may have \
+                     added the slots; repeat the dispatch with the same arguments (request {})",
+                    pending.request
+                )));
+            }
+        }
+        update(&layout, group, |g| {
+            g.pending_add = None;
+            g.stopped = None;
+        })
+        .await?;
+        crate::faults::pause("group_after_add_slots").await;
         self.dispatch_next(lead, group, warnings).await
     }
 

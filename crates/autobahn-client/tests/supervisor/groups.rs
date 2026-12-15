@@ -1628,3 +1628,198 @@ async fn dispatch_slot_refuses_while_previous_slot_is_still_uploading() {
         vec![slot("ended", 0), slot("ended", 0)]
     );
 }
+
+/// A worker that fails the first time it runs and does the quick job after.
+fn fails_once(s: &Setup) -> WorkerConfig {
+    let marker = s.tmp.path().join("ran-once");
+    worker(&script(
+        s,
+        "once.sh",
+        &format!(
+            "if [ ! -e {m} ]; then touch {m}; exit 1; fi\n{QUICK}",
+            m = marker.display()
+        ),
+    ))
+}
+
+/// A job that failed for a reason outside the worker is re-run as a new slot
+/// that replaces it: the new slot starts from the group's base with the
+/// group's prompt, the replaced slot is `replaced`, its attempt stays
+/// listed, and it cannot be selected.
+#[tokio::test]
+async fn a_rerun_slot_replaces_a_failed_one() {
+    let s = setup().await;
+    let d = two(fails_once(&s)).build(&s);
+    let lead = other_tracker(&s);
+    let v = start(&d, &s).await;
+    let (g, first) = (v.group.clone(), v.jobs[0].id.clone());
+    let base = v.base.commit.clone();
+    let j = wait_done(&d, &first, 60).await;
+    assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
+    assert_eq!(slots(&s, &g).await[0], slot("ended", 0));
+    // Re-run it. The group's lowest planned slot, 1, is dispatched.
+    let v = d
+        .add_slots(
+            &lead,
+            "WEB-1",
+            &g,
+            vec!["pi-local".into()],
+            Some(first.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v.jobs.len(), 2, "{v:?}");
+    assert_eq!(v.jobs[0].slot_state, "replaced", "{v:?}");
+    assert_eq!(
+        (
+            v.planned.len(),
+            v.planned[0].slot,
+            v.planned[0].worker.as_str()
+        ),
+        (1, 2, "pi-local"),
+        "{v:?}"
+    );
+    assert!(
+        groups::read(&layout(&s), &g)
+            .unwrap()
+            .unwrap()
+            .pending_add
+            .is_none(),
+        "the pending add is cleared by the answer"
+    );
+    wait_done(&d, &v.jobs[1].id, 60).await;
+    let (n, rerun) = dispatched(pass(&d, &s).await);
+    assert_eq!(n, 2);
+    wait_done(&d, &rerun, 60).await;
+    let gr = group(&s, &g).await;
+    assert_eq!(gr["state"], "finished");
+    let slots_now = gr["slots"].as_array().unwrap();
+    assert_eq!(slots_now[0]["state"], "replaced");
+    assert_eq!(slots_now[2]["replaces_job_id"], json!(first), "{gr}");
+    assert_eq!(slots_now[2]["job_id"], json!(rerun));
+    // From the group's base, with the group's prompt.
+    assert_eq!(
+        git(
+            &s.remote,
+            &["merge-base", &format!("task/web-1-{g}-{rerun}"), "main"]
+        ),
+        base
+    );
+    // The replaced attempt is kept and listed, but is not chosen.
+    let replaced = attempt_of_slot(&s, 0).await;
+    assert_eq!(replaced["job_id"], json!(first), "{replaced}");
+    let id = replaced["id"].as_str().unwrap().to_string();
+    for n in [1, 2] {
+        let a = attempt_of_slot(&s, n).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let _: Value = lead
+            .call(
+                "review_attempt",
+                json!({ "task": "WEB-1", "attempt": a, "verdict": "accept",
+                        "agent": { "agent": "claude-code", "model": "opus" } }),
+            )
+            .await
+            .unwrap();
+    }
+    let e = lead
+        .call::<Value>(
+            "select_attempt",
+            json!({ "group": g, "chosen": id, "reason": "x", "agent": "claude-code",
+                    "model": "opus" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("replaced"), "{e:#}");
+}
+
+/// Slots are added to an open group, a repeat after a call with no response
+/// adds none twice, and a group with a selection refuses them.
+#[tokio::test]
+async fn slots_are_added_to_an_open_group() {
+    let s = setup().await;
+    let d = two(quick(&s)).build(&s);
+    let lead = other_tracker(&s);
+    let v = start(&d, &s).await;
+    let g = v.group.clone();
+    wait_done(&d, &v.jobs[0].id, 60).await;
+    // More than one worker with `replaces` is refused before any call.
+    let e = d
+        .add_slots(
+            &lead,
+            "WEB-1",
+            &g,
+            vec!["pi-local".into(), "second".into()],
+            Some(v.jobs[0].id.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("exactly one worker"), "{e:#}");
+    let v = d
+        .add_slots(
+            &lead,
+            "WEB-1",
+            &g,
+            vec!["second".into(), "pi-local".into()],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(slots(&s, &g).await.len(), 4, "{v:?}");
+    // The call dispatched slot 1; the pass runs the rest after it.
+    assert_eq!(v.jobs.len(), 2, "{v:?}");
+    wait_done(&d, &v.jobs[1].id, 60).await;
+    for want in [2, 3] {
+        let (n, j) = dispatched(pass(&d, &s).await);
+        assert_eq!(n, want);
+        wait_done(&d, &j, 60).await;
+    }
+    assert_eq!(group(&s, &g).await["state"], "finished");
+    // A finished group is reopened by more slots.
+    let v = d
+        .add_slots(&lead, "WEB-1", &g, vec!["second".into()], None)
+        .await
+        .unwrap();
+    assert_eq!(slots(&s, &g).await.len(), 5);
+    assert_eq!((v.state.as_str(), v.jobs.len()), ("open", 5), "{v:?}");
+    wait_done(&d, &v.jobs[4].id, 60).await;
+    // A selection ends it.
+    let mut ids = Vec::new();
+    for n in 0..5 {
+        let a = attempt_of_slot(&s, n).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let _: Value = lead
+            .call(
+                "review_attempt",
+                json!({ "task": "WEB-1", "attempt": a, "verdict": "accept",
+                        "agent": { "agent": "claude-code", "model": "opus" } }),
+            )
+            .await
+            .unwrap();
+        ids.push(a);
+    }
+    let a = ids[0].clone();
+    let _: Value = lead
+        .call(
+            "select_attempt",
+            json!({ "group": g, "chosen": a, "ranking": [ids], "reason": "x",
+                    "agent": "claude-code", "model": "opus" }),
+        )
+        .await
+        .unwrap();
+    let e = d
+        .add_slots(&lead, "WEB-1", &g, vec!["second".into()], None)
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("selection"), "{e:#}");
+    assert_eq!(slots(&s, &g).await.len(), 5);
+    assert!(
+        groups::read(&layout(&s), &g)
+            .unwrap()
+            .is_none_or(|f| f.pending_add.is_none()),
+        "a refusal clears the pending add"
+    );
+}

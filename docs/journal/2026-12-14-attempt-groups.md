@@ -352,6 +352,14 @@ refusing stalled ones. Merging `origin/main` (which added migrations
 `0020_doc_sections_fts.sql` and `0021_project_merge.sql`) moved this
 branch's migration to `0022_attempt_default_branch.sql`.
 
+Implementation task 4 (AB-538, branch `task/ab-538`), the client's re-run
+and added slots: `Dispatcher::add_slots` in
+`crates/autobahn-client/src/groups.rs`, reached by `dispatch` with `group`
+and `workers` (and `replaces`). The `add_group_jobs` request id is kept in
+the group file's `pending_add` until the server answers. Tests:
+`a_rerun_slot_replaces_a_failed_one` and `slots_are_added_to_an_open_group`
+in `crates/autobahn-client/tests/supervisor/groups.rs`.
+
 ## Prior work
 
 - `docs/design.md` "Exporting" already says same-prompt pairs cannot come
@@ -482,7 +490,9 @@ owner set the stage 2 limit at 30 minutes (recorded with AB-535).
 
 ## Left to do
 
-- Implementation tasks 4 to 8 (`docs/design.md`, "Attempt groups",
-  "Implementation tasks"). Task 1 is AB-535, task 2 AB-536, task 3 AB-537.
+- Implementation tasks 5 to 8 (`docs/design.md`, "Attempt groups",
+  "Implementation tasks"). Task 1 is AB-535, task 2 AB-536, task 3 AB-537,
+  task 4 AB-538. The export's exclusion of a replaced attempt (section 7) is
+  not built yet and has no test.
 - Compute the first median saving over the twin pairs and compare it with
   the owner's 30-minute limit.

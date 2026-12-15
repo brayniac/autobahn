@@ -9125,9 +9125,9 @@ the sweeper (`tasks.rs`), and group handoffs (`handoffs.rs`). So is task 2
 (AB-536): `select_attempt`, `list_groups`, `get_group` and the `catch_up`
 kinds (`selections.rs`), and task 3 (AB-537): group dispatch, the resume
 pass, the group cancel and `sibling_refs` in the client
-(`crates/autobahn-client/src/groups.rs` and `sibling_refs.rs`). Tasks 4 to 8
-(re-run and added slots, `select_attempt` in the client, the export, the web
-UI and the skills) are not. The text moved here from `docs/attempt-groups.md`
+(`crates/autobahn-client/src/groups.rs` and `sibling_refs.rs`). Task 4
+(AB-538, re-run and added slots in the client) is implemented. Tasks 5 to 8
+(`select_attempt` in the client, the export, the web UI and the skills) are not. The text moved here from `docs/attempt-groups.md`
 (AB-518, PR #152). Bare file names are `dispatch.rs`, `supervisor.rs` and
 `complete.rs` in `crates/autobahn-client/src`, `tasks.rs`, `handoffs.rs`,
 `training.rs`, `attention.rs` and `groups.rs` in
@@ -9309,6 +9309,12 @@ design text below:
   job's `git fetch` brings the tracking ref back, so dispatch deletes the
   group's tracking refs again after its fetch. A fetch by anything else in
   the repository still brings them back.
+- `dispatch(task, group, workers, replaces?)` (AB-538) calls
+  `add_group_jobs` with a `request` id kept in the group file's
+  `pending_add` until the server answers, then dispatches the group's lowest
+  planned slot, which is not necessarily the new one. `replaces` needs
+  exactly one worker. A repeat after a call with no response must carry the
+  same arguments.
 - Dispatch's start-timeout cancel writes `cancel.start-timeout` in the job's
   control directory; `cancel_job` writes `cancel`.
 - `sibling_refs` is null when the job left no trajectory file, as for a
