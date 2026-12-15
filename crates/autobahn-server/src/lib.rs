@@ -7,6 +7,7 @@ pub mod export;
 pub mod mcp;
 pub mod metrics;
 pub mod model;
+pub mod search_eval;
 pub mod service;
 pub mod web;
 pub use autobahn_types::usage;
