@@ -5,7 +5,7 @@ updated: 2026-12-15
 task: AB-583
 branch: task/ab-583
 prs: []
-commits: [e624ee41, 4304747f, e90292ef, 97427b20, 0ebcf517]
+commits: [e624ee41, 4304747f, e90292ef, 97427b20, 0ebcf517, e0e23540]
 ---
 
 # Knowledge search: cover task handoffs and review findings
@@ -20,7 +20,7 @@ Extend `doc_sections_fts` and `search_knowledge` to index each task's latest non
 
 ## What shipped
 
-Landed across `e624ee41`, `4304747f`, `e90292ef`, `97427b20`, and `0ebcf517`:
+Landed across `e624ee41`, `4304747f`, `e90292ef`, `97427b20`, `0ebcf517` and `e0e23540`:
 
 - **Migration `0022_knowledge_handoffs_reviews_fts.sql`** (`crates/autobahn-server/migrations/0022_knowledge_handoffs_reviews_fts.sql`):
   - Rebuilds `doc_sections_fts` with columns `(source UNINDEXED, source_id UNINDEXED, task_id UNINDEXED, position UNINDEXED, title, heading, body)` while copying any `doc` rows already indexed by migration 0020.
