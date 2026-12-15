@@ -2268,7 +2268,8 @@ async fn branch_exists(repo: &Repo, branch: &str) -> bool {
 }
 
 /// Create the job's branch and worktree and set the branch's upstream:
-/// the record, then `git worktree add -b`, then the two config entries.
+/// the record, then `git worktree add -b`, then the stamp and the two config
+/// entries.
 async fn add_job_worktree(
     repo: &Repo,
     branch: &str,
@@ -2299,6 +2300,19 @@ async fn add_job_worktree(
     .await?;
     repo.git(&["worktree", "add", "--quiet", "-b", branch, wt, base_rev])
         .await?;
+    // The stamp says a dispatch is writing these entries now, so a job
+    // running in this repository at the same time does not report this
+    // branch as upstreams someone planted (AB-197). It goes immediately
+    // before the writes, so a snapshot that sees the entries sees the stamp
+    // too, and one that sees the stamp without the entries has a window of
+    // one `git config` to report over.
+    shared_state::mark_job_branch_upstreams_set(
+        repo,
+        branch,
+        remote,
+        &format!("refs/heads/{remote_branch}"),
+    )
+    .await?;
     repo.git(&["config", &format!("branch.{}.remote", branch), remote])
         .await?;
     repo.git(&[
@@ -6163,6 +6177,12 @@ mod tests {
                 .is_err()
         );
         assert!(shared_state::has_job_branch_record(&repo, branch).await);
+        // The add failed before the stamp, so the record claims nothing.
+        assert!(
+            shared_state::job_branch_stamp(&repo, branch)
+                .await
+                .is_none()
+        );
         failed_start_cleanup(&root, &wt, branch).await.unwrap();
         assert!(!shared_state::has_job_branch_record(&repo, branch).await);
         // The successful order: the branch, its record and its upstream.
@@ -6170,6 +6190,14 @@ mod tests {
             .await
             .unwrap();
         assert!(shared_state::has_job_branch_record(&repo, branch).await);
+        // The record carries the stamp that says this dispatch wrote the
+        // upstream entries, which is what keeps another job's report from
+        // naming the branch (AB-197).
+        assert!(
+            shared_state::job_branch_stamp(&repo, branch)
+                .await
+                .is_some()
+        );
         assert_eq!(repo.push_target(branch).await.unwrap().remote, "origin");
         failed_start_cleanup(&root, &wt, branch).await.unwrap();
         assert!(!shared_state::has_job_branch_record(&repo, branch).await);

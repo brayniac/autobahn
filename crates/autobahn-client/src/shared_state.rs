@@ -352,6 +352,14 @@ static JOB_BRANCHES: std::sync::Mutex<BTreeMap<(PathBuf, String), (String, Strin
 /// directories but share the repository. Records of kept jobs, and of failed
 /// spawns whose cleanup left entries behind, stay. A worker can write records,
 /// so a record never makes a change silent: see [`Snapshot::record_only_since`].
+///
+/// A record's third line is the one claim a dispatch makes about its own
+/// write: it stamps the millisecond just before it writes the branch's
+/// upstream entries ([`mark_job_branch_upstreams_set`]). An entry that
+/// appeared during a job beside a record stamped during that job is the other
+/// job's supervisor's own write; a record with no stamp line, written by a
+/// worker or by an autobahn that predates the stamp, keeps the entries it
+/// describes on the informational line.
 const JOB_BRANCH_DIR: &str = "autobahn-job-branches";
 
 /// File name for `branch`: its bytes in hex, since a branch name contains `/`.
@@ -509,13 +517,35 @@ pub async fn register_job_branch(
     remote: &str,
     merge: &str,
 ) -> Result<()> {
-    let common = write_job_record(repo, branch, remote, merge).await?;
+    let common = write_job_record(repo, branch, remote, merge, None).await?;
     if let Ok(mut s) = JOB_BRANCHES.lock() {
         s.insert(
             (common, branch.to_string()),
             (remote.to_string(), merge.to_string()),
         );
     }
+    Ok(())
+}
+
+/// Say that this process is now writing `branch`'s upstream entries, the
+/// `remote` and `merge` its [`register_job_branch`] recorded: it stamps the
+/// record file with the millisecond, overwriting what is there.
+///
+/// Call it after the branch exists and immediately before the two `git
+/// config` writes, so a record that carries a stamp describes entries that
+/// are there or are about to be, and never entries that were removed. Another
+/// job's snapshot reads the stamp as its own job's window opening: a job
+/// running at the same time as this one then does not report this dispatch as
+/// someone rewiring a branch, which is what a record on its own cannot say
+/// (a worker can write one). A record this call never reached keeps the
+/// behaviour of an unstamped one.
+pub async fn mark_job_branch_upstreams_set(
+    repo: &Repo,
+    branch: &str,
+    remote: &str,
+    merge: &str,
+) -> Result<()> {
+    write_job_record(repo, branch, remote, merge, Some(crate::jobfiles::now_ms())).await?;
     Ok(())
 }
 
@@ -532,8 +562,25 @@ pub async fn job_branch_values(repo: &Repo, branch: &str) -> Option<(String, Str
         .cloned()
 }
 
+/// The millisecond a dispatch stamped `branch`'s record with, in `repo`'s
+/// common git directory: `None` when it has no record or no stamp.
+#[cfg(test)]
+pub async fn job_branch_stamp(repo: &Repo, branch: &str) -> Option<u64> {
+    let common = common_dir(repo).await.ok()?;
+    let records = read_job_branches(&common);
+    records.get(branch).and_then(|r| r.set_ms)
+}
+
 /// Write the record file for `branch`; returns the common git directory.
-async fn write_job_record(repo: &Repo, branch: &str, remote: &str, merge: &str) -> Result<PathBuf> {
+/// With `set_ms` the file carries the stamp [`mark_job_branch_upstreams_set`]
+/// writes.
+async fn write_job_record(
+    repo: &Repo,
+    branch: &str,
+    remote: &str,
+    merge: &str,
+    set_ms: Option<u64>,
+) -> Result<PathBuf> {
     use std::io::Write;
     let common = common_dir(repo).await?;
     // The file name is the branch's hex, two characters a byte, and a file
@@ -557,7 +604,7 @@ async fn write_job_record(repo: &Repo, branch: &str, remote: &str, merge: &str) 
     if !f.metadata()?.is_file() {
         bail!("{} is not a regular file", tmp_path().display());
     }
-    f.write_all(format!("{remote}\n{merge}\n").as_bytes())
+    f.write_all(record_body(remote, merge, set_ms).as_bytes())
         .with_context(|| format!("writing {}", tmp_path().display()))?;
     dir.rename(&tmp, &name)
         .with_context(|| format!("renaming to {}", job_branch_file(&common, branch).display()))?;
@@ -567,6 +614,15 @@ async fn write_job_record(repo: &Repo, branch: &str, remote: &str, merge: &str) 
 /// Longest job branch name a record can be kept for. Dispatch checks it
 /// before creating the worktree.
 pub const MAX_JOB_BRANCH_LEN: usize = 120;
+
+/// A record file's text: the two values written for the branch, and the
+/// dispatch's stamp when it has one.
+fn record_body(remote: &str, merge: &str, set_ms: Option<u64>) -> String {
+    match set_ms {
+        Some(ms) => format!("{remote}\n{merge}\nset {ms}\n"),
+        None => format!("{remote}\n{merge}\n"),
+    }
+}
 
 /// Whether [`register_job_branch`] wrote a record for `branch` in
 /// `repo`'s common git directory.
@@ -602,9 +658,8 @@ pub async fn forget_job_branch(repo: &Repo, branch: &str) {
     }
 }
 
-/// The records in `common`: branch name to the `remote` and `merge` values
-/// dispatch wrote.
-fn read_job_branches(common: &Path) -> BTreeMap<String, (String, String)> {
+/// The records in `common`: branch name to what its record file says.
+fn read_job_branches(common: &Path) -> BTreeMap<String, JobRecord> {
     let mut out = BTreeMap::new();
     let Ok(dir) = open_job_branch_dir(common, false) else {
         return out;
@@ -616,12 +671,43 @@ fn read_job_branches(common: &Path) -> BTreeMap<String, (String, String)> {
         let Some(body) = read_record(&dir, &name) else {
             continue;
         };
-        let mut lines = body.lines();
-        if let (Some(remote), Some(merge)) = (lines.next(), lines.next()) {
-            out.insert(branch, (remote.to_string(), merge.to_string()));
+        if let Some(r) = parse_record(&body) {
+            out.insert(branch, r);
         }
     }
     out
+}
+
+/// What one job-branch record file says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JobRecord {
+    /// The value its dispatch set `branch.<name>.remote` to.
+    remote: String,
+    /// The value its dispatch set `branch.<name>.merge` to.
+    merge: String,
+    /// The millisecond its dispatch stamped it with, just before writing
+    /// those two entries. `None` from a record a worker wrote or one an
+    /// autobahn that predates the stamp wrote, so nothing that appears beside
+    /// it is taken for a supervisor's own write.
+    set_ms: Option<u64>,
+}
+
+/// The record `body` holds, or `None` when it does not hold two values.
+fn parse_record(body: &str) -> Option<JobRecord> {
+    let mut lines = body.lines();
+    let remote = lines.next()?.to_string();
+    let merge = lines.next()?.to_string();
+    // A third line that is not a stamp is read as no stamp, so a record
+    // written by hand cannot exempt anything by accident.
+    let set_ms = lines
+        .next()
+        .and_then(|l| l.strip_prefix("set "))
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    Some(JobRecord {
+        remote,
+        merge,
+        set_ms,
+    })
 }
 
 /// Most bytes read from a record file. A record is two short lines.
@@ -818,25 +904,19 @@ fn branch_entry(entry: &str) -> Option<(&str, bool, &str)> {
 fn classify_entry(
     entry: &[u8],
     memory: &BTreeMap<String, (String, String)>,
-    records: &BTreeMap<String, (String, String)>,
+    records: &BTreeMap<String, JobRecord>,
     remotes: &BTreeSet<String>,
 ) -> Exempt {
     let entry = String::from_utf8_lossy(entry);
     let Some((name, is_remote, value)) = branch_entry(&entry) else {
         return Exempt::No;
     };
-    let pick = |(remote, merge): &(String, String)| {
-        if is_remote {
-            remote.clone()
-        } else {
-            merge.clone()
-        }
-    };
+    let pick = |remote: &str, merge: &str| if is_remote { remote } else { merge }.to_string();
     // A branch this process created is judged by its memory alone, and a
     // match is silent whatever the branch looks like: the worker cannot
     // change memory.
     if let Some(v) = memory.get(name) {
-        return if value == pick(v) {
+        return if value == pick(&v.0, &v.1) {
             Exempt::Memory
         } else {
             Exempt::No
@@ -845,11 +925,10 @@ fn classify_entry(
     let Some(known) = records.get(name) else {
         return Exempt::No;
     };
-    let (remote, merge) = known;
-    if !branch_matches_merge(name, merge) || !remotes.contains(remote) {
+    if !branch_matches_merge(name, &known.merge) || !remotes.contains(&known.remote) {
         return Exempt::No;
     }
-    if value == pick(known) {
+    if value == pick(&known.remote, &known.merge) {
         Exempt::Record
     } else {
         Exempt::No
@@ -946,8 +1025,12 @@ fn read_tree(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>, budg
 }
 
 /// The shared state of a repository at one moment.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Snapshot {
+    /// The millisecond [`Snapshot::take`] began: the start of the window a
+    /// job reports over. A record stamped at or after it was written by a
+    /// dispatch that started during this job.
+    taken_ms: u64,
     entries: BTreeMap<String, Vec<u8>>,
     /// The config entries except the job branches' `remote` and `merge` that
     /// are exempt. This process's own branches are matched against the values
@@ -962,8 +1045,15 @@ pub struct Snapshot {
     branch_keys: BTreeMap<String, String>,
     /// The entries of `branch_keys` exempted only by a record file.
     recorded: BTreeSet<String>,
-    /// The branches that have a record file.
+    /// The branches that have a record file, at either read.
     record_files: BTreeSet<String>,
+    /// The branches that have one at the last read. A job branch whose record
+    /// is gone here had it removed, and only a job's own cleanup, `complete`
+    /// or a sweep removes one: they take the branch and its config first and
+    /// the record last.
+    records_at_end: BTreeSet<String>,
+    /// Each record that could be read, by branch name.
+    records: BTreeMap<String, JobRecord>,
     /// The local branches (`refs/heads/`, without the prefix).
     heads: BTreeSet<String>,
     /// Warnings for watched files that could not be read: a FIFO or device,
@@ -979,6 +1069,9 @@ impl Snapshot {
     /// FIFO, a device, or an unreadable file or directory) is reported in
     /// `warnings` and excluded from `entries`.
     pub async fn take(repo: &Repo) -> Result<Self> {
+        // Read before anything else, so a record stamped while this runs is
+        // not taken for one stamped before the job began.
+        let taken_ms = crate::jobfiles::now_ms();
         let common = common_dir(repo).await?;
         let mut entries = BTreeMap::new();
         let mut warnings = Vec::new();
@@ -1004,7 +1097,9 @@ impl Snapshot {
         // stay matched.
         let mut records = read_job_branches(&common);
         let config = config_entries(&common);
-        records.extend(read_job_branches(&common));
+        let end_records = read_job_branches(&common);
+        let records_at_end: BTreeSet<String> = end_records.keys().cloned().collect();
+        records.extend(end_records);
         let memory: BTreeMap<String, (String, String)> = JOB_BRANCHES
             .lock()
             .map(|m| {
@@ -1059,11 +1154,14 @@ impl Snapshot {
             .map(str::to_string)
             .collect();
         Ok(Self {
+            taken_ms,
             entries,
             config,
             branch_keys,
             recorded,
             record_files,
+            records_at_end,
+            records,
             heads,
             warnings,
         })
@@ -1145,13 +1243,18 @@ impl Snapshot {
     /// only a record file, as `<branch> -> <remote> <merge>`. They are not in
     /// [`Snapshot::changes_since`] because a record can be written by a
     /// worker; they are not silent either. A branch that existed in `before`
-    /// with no record is not here: it is a change.
+    /// with no record is not here: it is a change. Nor is one whose record was
+    /// stamped during this job, which is the other job's dispatch writing its
+    /// own branch ([`mark_job_branch_upstreams_set`]).
     pub fn record_only_since(&self, before: &Snapshot) -> Vec<String> {
         let mut by_branch: BTreeMap<&str, (Option<&str>, Option<&str>)> = BTreeMap::new();
         for k in self.new_record_keys(before) {
             let Some(b) = branch_of_key(k).filter(|b| !before.existed_unrecorded(b)) else {
                 continue;
             };
+            if self.written_by_its_dispatch(b, before.taken_ms) {
+                continue;
+            }
             let v = self.branch_keys[k].as_str();
             let slot = by_branch.entry(b).or_default();
             if k.ends_with(".remote") {
@@ -1166,14 +1269,29 @@ impl Snapshot {
             .collect()
     }
 
+    /// Whether a dispatch stamped `branch`'s record at or after `since_ms`,
+    /// which is when it wrote (or was about to write) that branch's upstream
+    /// entries. A record a worker wrote, or one an autobahn that predates the
+    /// stamp wrote, is not claimed.
+    fn written_by_its_dispatch(&self, branch: &str, since_ms: u64) -> bool {
+        self.records
+            .get(branch)
+            .and_then(|r| r.set_ms)
+            .is_some_and(|ms| ms >= since_ms)
+    }
+
     /// Branches whose record-only upstream entries were all removed during
     /// the job together with their local branch, as
-    /// `<branch> (<remote> <merge>)` with the values they had. This is what
-    /// another process's job cleanup does; a worker can forge it, so it is
-    /// shown rather than dropped.
+    /// `<branch> (<remote> <merge>)` with the values they had. A job's own
+    /// cleanup, `complete` and a sweep remove the branch and its config and
+    /// then the record, so a branch whose record is gone too is one of them
+    /// and is not here. The record can still be there because it goes last: a
+    /// snapshot taken between the two, or a worker that deleted the branch and
+    /// left the record, gives the line.
     pub fn removed_since(&self, before: &Snapshot) -> Vec<String> {
         self.removed_branches(before)
             .into_iter()
+            .filter(|b| self.records_at_end.contains(*b))
             .map(|b| {
                 let get = |suffix: &str| {
                     before
@@ -1205,22 +1323,22 @@ fn pair(remote: Option<&str>, merge: Option<&str>) -> String {
 }
 
 /// The note for branch upstreams that appeared during the job and match
-/// another autobahn job's record. A worker can write a record, so these are
-/// shown rather than dropped.
+/// another autobahn job's record, which no dispatch stamped as its own write.
+/// A worker can write a record, so these are shown rather than dropped.
 pub fn report_recorded(branches: &[String]) -> String {
     format!(
-        "Branch upstreams set during the job that match another autobahn job's record (check \
-         if you did not expect another dispatch): {}",
+        "Branch upstreams set during the job that match another autobahn job's record and that \
+         no dispatch set (check if you did not expect this): {}",
         branches.join("; ")
     )
 }
 
 /// The note for branch upstreams removed during the job that matched another
-/// autobahn job's record.
+/// autobahn job's record, whose record no job's cleanup removed.
 pub fn report_removed(branches: &[String]) -> String {
     format!(
-        "Job-branch upstreams removed during the job that matched another autobahn job's \
-         record: {}",
+        "Job-branch upstreams removed during the job that matched another autobahn job's record \
+         and that no job's cleanup removed: {}",
         branches.join("; ")
     )
 }
@@ -1717,6 +1835,32 @@ mod tests {
         git(t, &["config", &format!("branch.{branch}.merge"), merge]);
     }
 
+    /// Write a record with no stamp, as a worker or an autobahn that predates
+    /// the stamp does.
+    async fn write_job_record(
+        r: &Repo,
+        branch: &str,
+        remote: &str,
+        merge: &str,
+    ) -> Result<PathBuf> {
+        super::write_job_record(r, branch, remote, merge, None).await
+    }
+
+    /// Write a record as a dispatch of another process does, stamped at
+    /// `ms`: [super] holds its memory back, so the record is all a snapshot
+    /// here has to judge the branch by.
+    async fn write_stamped_record_at(r: &Repo, branch: &str, remote: &str, merge: &str, ms: u64) {
+        super::write_job_record(r, branch, remote, merge, Some(ms))
+            .await
+            .unwrap();
+    }
+
+    /// The same, stamped now as a dispatch that is writing the entries does.
+    async fn write_stamped_record(r: &Repo, branch: &str, remote: &str, merge: &str) {
+        let ms = crate::jobfiles::now_ms();
+        write_stamped_record_at(r, branch, remote, merge, ms).await;
+    }
+
     /// A worker can write a record, so a record-only match is reported on its
     /// own line and is not a silent change.
     #[tokio::test]
@@ -1741,10 +1885,37 @@ mod tests {
         forget_job_branch(&r, "feature-x").await;
     }
 
-    /// Another process's real dispatch (record written by the dispatch code)
-    /// gives the informational line and no change.
+    /// A record's third line is a stamp only when it says `set` and a number:
+    /// a record written by hand, or one carrying anything else, exempts
+    /// nothing by accident.
+    #[test]
+    fn a_record_line_that_is_not_a_stamp_is_read_as_no_stamp() {
+        let unstamped = parse_record("origin\nrefs/heads/task/a\n").unwrap();
+        assert_eq!(unstamped.set_ms, None);
+        let unstamped = parse_record("origin\nrefs/heads/task/a").unwrap();
+        assert_eq!(unstamped.set_ms, None);
+        assert_eq!(
+            parse_record("origin\nrefs/heads/task/a\nset 17\n")
+                .unwrap()
+                .set_ms,
+            Some(17)
+        );
+        for tail in ["17\n", "set\n", "set soon\n", "set 17 ms\n", "maybe\n"] {
+            let body = format!("origin\nrefs/heads/task/a\n{tail}");
+            assert_eq!(
+                parse_record(&body).unwrap().set_ms,
+                None,
+                "the third line {tail:?} is no stamp"
+            );
+        }
+        assert!(parse_record("origin\n").is_none());
+    }
+
+    /// A record with no stamp, which is what a worker writes or an autobahn
+    /// that predates the stamp leaves, gives the informational line and no
+    /// change even for a branch that looks exactly like another job's.
     #[tokio::test]
-    async fn another_processes_dispatch_is_the_informational_line_only() {
+    async fn an_unstamped_record_is_the_informational_line_only() {
         let (t, r) = repo().await;
         let before = Snapshot::take(&r).await.unwrap();
         write_job_record(&r, "task/ab-33", "origin", "refs/heads/task/ab-33")
@@ -1760,6 +1931,80 @@ mod tests {
         // Unchanged since: no line the second time.
         assert!(after.record_only_since(&after).is_empty());
         forget_job_branch(&r, "task/ab-33").await;
+    }
+
+    /// A dispatch stamps its record just before it writes its own branch's
+    /// upstream entries, so a job running at the same time as that dispatch
+    /// reports neither the entries appearing nor the job's cleanup taking
+    /// them away again (AB-197).
+    #[tokio::test]
+    async fn another_processes_stamped_dispatch_is_silent() {
+        let (t, r) = repo().await;
+        let other = Repo::open(t.path()).await.unwrap();
+        let before = Snapshot::take(&r).await.unwrap();
+        // The record, the branch, the stamp, the entries: the order
+        // `add_job_worktree` uses.
+        write_job_record(&other, "task/ab-140", "origin", "refs/heads/task/ab-140")
+            .await
+            .unwrap();
+        git(t.path(), &["branch", "task/ab-140"]);
+        write_stamped_record(&other, "task/ab-140", "origin", "refs/heads/task/ab-140").await;
+        plant(t.path(), "task/ab-140", "origin", "refs/heads/task/ab-140");
+        let mid = Snapshot::take(&r).await.unwrap();
+        assert!(mid.changes_since(&before).is_empty());
+        assert!(mid.record_only_since(&before).is_empty());
+        // Its own cleanup, in its own order: the branch and its config
+        // section, then the record.
+        git(t.path(), &["branch", "-D", "task/ab-140"]);
+        forget_job_branch(&other, "task/ab-140").await;
+        let after = Snapshot::take(&r).await.unwrap();
+        assert!(after.changes_since(&before).is_empty());
+        assert!(after.changes_since(&mid).is_empty());
+        assert!(after.removed_since(&mid).is_empty());
+    }
+
+    /// A stamp from a dispatch that wrote it before this job began says
+    /// nothing about entries that appear during it: those are a worker's, and
+    /// they keep the informational line.
+    #[tokio::test]
+    async fn a_stamp_from_before_the_job_does_not_excuse_new_entries() {
+        let (t, r) = repo().await;
+        write_stamped_record_at(&r, "task/ab-140", "origin", "refs/heads/task/ab-140", 1).await;
+        let before = Snapshot::take(&r).await.unwrap();
+        plant(t.path(), "task/ab-140", "origin", "refs/heads/task/ab-140");
+        let after = Snapshot::take(&r).await.unwrap();
+        assert!(after.changes_since(&before).is_empty());
+        assert_eq!(
+            after.record_only_since(&before),
+            vec!["task/ab-140 -> origin refs/heads/task/ab-140".to_string()]
+        );
+        forget_job_branch(&r, "task/ab-140").await;
+    }
+
+    /// A stamp covers the values its dispatch wrote, and nothing else: a
+    /// different value for that branch during the job is a change.
+    #[tokio::test]
+    async fn a_stamp_does_not_excuse_a_value_the_dispatch_did_not_write() {
+        let (t, r) = repo().await;
+        write_job_record(&r, "task/ab-140", "origin", "refs/heads/task/ab-140")
+            .await
+            .unwrap();
+        git(t.path(), &["branch", "task/ab-140"]);
+        write_stamped_record(&r, "task/ab-140", "origin", "refs/heads/task/ab-140").await;
+        plant(t.path(), "task/ab-140", "origin", "refs/heads/task/ab-140");
+        let before = Snapshot::take(&r).await.unwrap();
+        git(
+            t.path(),
+            &["remote", "add", "fork", "https://example.invalid/f"],
+        );
+        git(t.path(), &["config", "branch.task/ab-140.remote", "fork"]);
+        let after = Snapshot::take(&r).await.unwrap();
+        assert_eq!(
+            after.changes_since(&before),
+            vec!["config: changed".to_string()]
+        );
+        assert!(after.record_only_since(&before).is_empty());
+        forget_job_branch(&r, "task/ab-140").await;
     }
 
     /// This process's own branches are silent and get no informational line.
@@ -1821,11 +2066,13 @@ mod tests {
         forget_job_branch(&r, "task/web-1").await;
     }
 
-    /// Another job's entries removed completely (both keys and the local
-    /// branch; the record may remain) go on the informational line; a key or
-    /// the branch left is a change.
+    /// Another job's entries and branch removed in the order its own cleanup
+    /// uses, the record last, are silent: removing the record is something
+    /// only autobahn's cleanup, `complete` and a sweep do. A removal caught
+    /// before the record went, where the record is all the snapshot has to go
+    /// by, is the informational line; a key or the branch left is a change.
     #[tokio::test]
-    async fn a_complete_removal_is_informational_and_a_partial_one_is_a_change() {
+    async fn a_cleaned_up_job_is_silent_and_a_half_cleaned_one_is_informational() {
         let (t, r) = repo().await;
         let setup = |name: &str| {
             git(t.path(), &["branch", name]);
@@ -1844,17 +2091,17 @@ mod tests {
             setup(name);
         }
         let before = Snapshot::take(&r).await.unwrap();
-        // a: everything removed.
+        // a: everything removed, the record last as the job's cleanup does.
         remove_config("task/a");
         forget_job_branch(&r, "task/a").await;
         git(t.path(), &["branch", "-D", "task/a"]);
         let after = Snapshot::take(&r).await.unwrap();
         assert!(after.changes_since(&before).is_empty());
-        assert_eq!(
-            after.removed_since(&before),
-            vec!["task/a (origin refs/heads/task/a)".to_string()]
+        assert!(
+            after.removed_since(&before).is_empty(),
+            "a job's own cleanup is not a change to report: {:?}",
+            after.removed_since(&before)
         );
-        assert!(report_removed(&after.removed_since(&before)).contains("task/a"));
         // b: config removed, record and branch kept.
         remove_config("task/b");
         let after = Snapshot::take(&r).await.unwrap();
@@ -1875,8 +2122,9 @@ mod tests {
             .await
             .unwrap();
         plant(t.path(), "task/c", "origin", "refs/heads/task/c");
-        // d: config and branch removed, the record kept: job cleanup's
-        // order (`branch -D`, then the record), so informational.
+        // d: config and branch removed, the record kept: a snapshot taken
+        // between the two, or a worker that deleted the branch and left the
+        // record, so informational.
         remove_config("task/d");
         git(t.path(), &["branch", "-D", "task/d"]);
         let after = Snapshot::take(&r).await.unwrap();
@@ -1887,6 +2135,7 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("task/d"))
         );
+        assert!(report_removed(&after.removed_since(&before)).contains("task/d"));
         // d: one key removed, the other kept, with the record and the branch gone.
         plant(t.path(), "task/d", "origin", "refs/heads/task/d");
         git(t.path(), &["config", "--unset", "branch.task/d.merge"]);
@@ -2076,7 +2325,7 @@ mod tests {
         assert!(!got.contains_key("task/fifo"));
         assert!(!got.contains_key("task/link"));
         // Read up to 1 KiB: the merge line is cut, not the file refused.
-        assert!(got.get("task/big").is_none_or(|(_, m)| m.len() <= 1024));
+        assert!(got.get("task/big").is_none_or(|r| r.merge.len() <= 1024));
         forget_job_branch(&r, "task/ok").await;
     }
 
