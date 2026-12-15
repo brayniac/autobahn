@@ -1567,7 +1567,7 @@ async fn a_tie_in_the_first_tier() {
         .select_attempt(&w.lead, &selection(Some(b), Some(&[&[a, b]])))
         .await
         .unwrap();
-    assert_eq!(ack.ranking, [ids.clone()]);
+    assert_eq!(ack.ranking, std::slice::from_ref(&ids));
     assert_eq!(ack.chosen.as_deref(), Some(b));
 }
 
