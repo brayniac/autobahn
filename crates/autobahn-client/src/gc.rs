@@ -1345,9 +1345,12 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
     let stdout_only = spec
         .as_ref()
         .is_some_and(|s| s.worker_config.trajectory_stdout);
+    let usage_only_trajectory = spec.as_ref().is_some_and(|s| {
+        s.worker_config.trajectory_format.as_deref() == Some(autobahn_types::ANTIGRAVITY_STREAM)
+    });
     let uploaded = pending.is_none()
         && state.as_ref().is_some_and(is_uploaded)
-        && trajectory_uploaded(&job_dir, stdout_only);
+        && trajectory_uploaded(&job_dir, stdout_only, usage_only_trajectory);
     let uploaded_due = uploaded && age >= opts.uploaded_retention;
     // Rule 6's shorter retention for an uploaded job, unless the job
     // directory holds what the server does not have: a worker log.
@@ -1571,15 +1574,19 @@ fn has_worker_log(job_dir: &Path) -> bool {
 
 /// Whether `trajectory/` holds only what an attempt uploads: regular files
 /// at its top level, and with `stdout_only` (a worker with
-/// `trajectory_stdout`) only `stdout.jsonl`. A subdirectory, a symlink or
-/// another file was not uploaded, so the job does not count as uploaded.
-/// A missing `trajectory/` holds nothing to lose.
-fn trajectory_uploaded(job_dir: &Path, stdout_only: bool) -> bool {
+/// `trajectory_stdout`) only `stdout.jsonl`. A subdirectory, a symlink,
+/// another file, or any file of a usage-only format (`usage_only`, whose
+/// transcript is never uploaded) was not uploaded, so the job does not count
+/// as uploaded. A missing `trajectory/` holds nothing to lose.
+fn trajectory_uploaded(job_dir: &Path, stdout_only: bool, usage_only: bool) -> bool {
     let rd = match std::fs::read_dir(job_dir.join(TRAJECTORY_DIR)) {
         Ok(rd) => rd,
         Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
     };
     rd.into_iter().all(|e| {
+        if usage_only {
+            return false;
+        }
         let Ok(e) = e else { return false };
         let file = std::fs::symlink_metadata(e.path()).is_ok_and(|m| m.file_type().is_file());
         file && (!stdout_only || e.file_name() == crate::dispatch::TRAJECTORY_STDOUT_FILE)
@@ -1771,4 +1778,19 @@ pub fn main(args: &[String]) -> i32 {
     let report = rt.block_on(sweep(&Layout::new(&state_dir), &opts));
     print!("{}", report.render());
     if report.busy { 1 } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_only_trajectory_does_not_count_as_uploaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let tdir = dir.path().join(TRAJECTORY_DIR);
+        std::fs::create_dir_all(&tdir).unwrap();
+        std::fs::write(tdir.join(crate::dispatch::TRAJECTORY_STDOUT_FILE), "{}\n").unwrap();
+        assert!(trajectory_uploaded(dir.path(), true, false));
+        assert!(!trajectory_uploaded(dir.path(), true, true));
+    }
 }

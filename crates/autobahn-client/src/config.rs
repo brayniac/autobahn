@@ -542,11 +542,14 @@ pub struct WorkerConfig {
     pub needs_lease: bool,
     /// What this worker is good and bad at, shown to the dispatching session.
     pub notes: Option<String>,
-    /// Format of the session record the agent writes to `{trajectory_dir}`,
-    /// uploaded with each attempt: "pi-session-jsonl" for pi run with
-    /// `--session-dir {trajectory_dir}`, "claude-stream-json" for Claude
-    /// Code run with `--output-format stream-json --verbose` and
-    /// `trajectory_stdout = true`.
+    /// Format of the session record the agent writes to `{trajectory_dir}`:
+    /// `"pi-session-jsonl"` for pi run with `--session-dir {trajectory_dir}`,
+    /// `"claude-stream-json"` for Claude Code run with
+    /// `--output-format stream-json --verbose` and `trajectory_stdout = true`,
+    /// or `"antigravity-stream-json"` for Antigravity (`agy`) run with
+    /// `--output-format stream-json` and `trajectory_stdout = true`
+    /// (usage-only: token and turn counts are extracted and uploaded, while
+    /// the transcript content is kept out of the attempt).
     pub trajectory_format: Option<String>,
     /// Write the worker's stdout to `stdout.jsonl` in `{trajectory_dir}`
     /// instead of the job's log, for an agent that prints its session

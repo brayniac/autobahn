@@ -3096,6 +3096,170 @@ async fn a_hidden_project_is_absent_from_usage_pages_json_totals_and_heatmaps() 
     assert!(h.to_string().contains(SECRET_TOKENS), "{h}");
 }
 
+/// An attempt with token counts and no cost (`cost_usd: None`, as for agy
+/// workers) still shows its tokens across `/usage`, `/p/KEY`, `/heatmaps.json`,
+/// the model scorecard and the task page, without inventing a cost.
+#[tokio::test]
+async fn usage_pages_and_scorecard_show_tokens_for_an_attempt_without_cost() {
+    let w = world(&[]).await;
+    let alice = w.svc.authenticate(&w.token).await.unwrap();
+    let (worker, _) = w
+        .svc
+        .create_token("alice", Some("antigravity"), "")
+        .await
+        .unwrap();
+    let (reviewer, _) = w
+        .svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let t = task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "WEB".into(),
+            title: "Agy task".into(),
+            state: Some(TaskState::Ready),
+            labels: vec!["feature".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    w.svc.claim_task(&worker, &t, None, None).await.unwrap();
+    let attempt_id = w
+        .svc
+        .record_attempt(
+            &worker,
+            &NewAttempt {
+                task: t.clone(),
+                agent: AgentInfo {
+                    agent: "antigravity".into(),
+                    model: Some("gemini-no-cost".into()),
+                    ..Default::default()
+                },
+                worker: Some("agy".into()),
+                outcome: AttemptOutcome::Succeeded,
+                error: None,
+                base_commit: "93d4dfc".into(),
+                code: None,
+                handoff_id: None,
+                duration_ms: Some(15_000),
+                prompt: "p".into(),
+                prompt_sources: vec![],
+                prompt_template: None,
+                prompt_template_version: None,
+                trajectory: None,
+                trajectory_format: None,
+                diff: None,
+                usage: Some(autobahn_server::usage::Usage {
+                    input_tokens: Some(3000),
+                    output_tokens: Some(500),
+                    cache_read_tokens: Some(10_000),
+                    turns: Some(4),
+                    cost_usd: None,
+                    ..Default::default()
+                }),
+                job_id: None,
+                served_models: None,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    w.svc
+        .review_attempt(
+            &reviewer,
+            &t,
+            &attempt_id,
+            &NewReview {
+                verdict: Verdict::Accept,
+                findings: vec![],
+                claims: vec![],
+                corrected_handoff: None,
+                corrected_by: None,
+                agent: Some(AgentInfo {
+                    agent: "claude-code".into(),
+                    model: Some("claude-opus-5-5".into()),
+                    ..Default::default()
+                }),
+                prompt_template: None,
+                prompt_template_version: None,
+                usage: None,
+                usage_window: None,
+                usage_omitted: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // /usage.json: projects, kinds, by_model, top_tasks, daily, scorecard.
+    let u = json(&w, "/usage.json?days=7").await;
+    assert_eq!(u["kinds"]["attempts"]["tokens"], 13_500, "{u}");
+    assert_eq!(u["kinds"]["attempts"]["with_usage"], 1, "{u}");
+    let model_row = u["by_model"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["model"] == "gemini-no-cost")
+        .expect("gemini-no-cost row in by_model");
+    assert_eq!(model_row["tokens"], 13_500, "{model_row}");
+    assert_eq!(model_row["cost_usd"], 0.0, "{model_row}");
+    let task_row = u["top_tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["task"] == t)
+        .expect("task row in top_tasks");
+    assert_eq!(task_row["tokens"], 13_500, "{task_row}");
+    let day_row = u["daily"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["day"] == today(&w))
+        .expect("today in daily");
+    assert_eq!(day_row["tokens"], 13_500, "{day_row}");
+    let card_row = u["scorecard"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["model"] == "gemini-no-cost")
+        .expect("gemini-no-cost in scorecard");
+    assert_eq!(card_row["attempts_with_tokens"], 1, "{card_row}");
+    assert_eq!(card_row["attempts_with_cost"], 0, "{card_row}");
+    assert_eq!(card_row["tokens_per_accepted_task"], 13_500.0, "{card_row}");
+    assert_eq!(
+        card_row["cost_per_accepted_task_usd"],
+        serde_json::Value::Null,
+        "{card_row}"
+    );
+
+    // /p/WEB/usage.json and /heatmaps.json.
+    let p = json(&w, "/p/WEB/usage.json?days=7").await;
+    assert_eq!(p["usage"]["kinds"]["attempts"]["tokens"], 13_500, "{p}");
+    let ph = p["heatmaps"]["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["day"] == today(&w))
+        .unwrap();
+    assert_eq!(ph["tokens"], 13_500, "{ph}");
+    let h = json(&w, "/heatmaps.json").await;
+    let hd = h["days"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["day"] == today(&w))
+        .unwrap();
+    assert_eq!(hd["tokens"], 13_500, "{hd}");
+
+    // Task page /t/REF shows the token count and "unknown" cost (not "no usage").
+    let task_html = page(&w, &format!("/t/{t}")).await;
+    assert!(task_html.contains("13500"), "{task_html}");
+    assert!(task_html.contains("unknown"), "{task_html}");
+    assert!(!task_html.contains("no usage"), "{task_html}");
+}
+
 /// The Heatmaps JSON of a page: the data block holds it as `heatmaps`.
 fn heatmaps_of(path: &str, body: &str) -> serde_json::Value {
     page_data(path, body)["heatmaps"].clone()

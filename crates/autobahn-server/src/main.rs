@@ -304,6 +304,30 @@ enum Cmd {
         #[arg(long, required = true)]
         reason: String,
     },
+    /// Backfill token usage on attempts that currently have none, matching
+    /// each job id to its attempt. Reads either a directory of job
+    /// subdirectories (`--jobs-dir`, parsing `trajectory/stdout.jsonl` or
+    /// `worker.log` as `antigravity-stream-json`) or a JSON-lines file
+    /// (`--jsonl`, or `-` for stdin) of `{job, model, conversation_id,
+    /// duration_seconds, usage}`. Refuses to overwrite any attempt that
+    /// already has usage recorded, is safe to repeat, and records a
+    /// `usage_backfilled` event per filled attempt. Run with `--dry-run`
+    /// first.
+    #[command(group(clap::ArgGroup::new("source").required(true).args(["jobs_dir", "jsonl"])))]
+    AttemptBackfillUsage {
+        /// Directory of `<job-id>/` subdirectories (`worker.log` or
+        /// `trajectory/stdout.jsonl`), parsed as `antigravity-stream-json`.
+        #[arg(long, value_name = "DIR")]
+        jobs_dir: Option<PathBuf>,
+        /// JSON-lines file of `{job, model, conversation_id, duration_seconds, usage}`,
+        /// or `-` for stdin.
+        #[arg(long, value_name = "FILE")]
+        jsonl: Option<PathBuf>,
+        /// Check matches and report what would change without writing to the
+        /// database.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Change a project's key, e.g. AB to AUTOBAHN. Every task ref changes
     /// with it (AB-12 becomes AUTOBAHN-12). The old key stays an alias: OLD
     /// and OLD-N keep resolving in every tool and endpoint, and responses
@@ -645,6 +669,32 @@ async fn main() -> anyhow::Result<()> {
                 .await?;
             println!("attempt {attempt} model: {model}");
         }
+        Cmd::AttemptBackfillUsage {
+            jobs_dir,
+            jsonl,
+            dry_run,
+        } => {
+            let entries = match (jobs_dir, jsonl) {
+                (Some(dir), None) => autobahn_server::service::read_backfill_jobs_dir(&dir)?,
+                (None, Some(path)) => {
+                    if path.as_os_str() == "-" {
+                        let stdin = std::io::stdin();
+                        autobahn_server::service::parse_backfill_jsonl(stdin.lock())?
+                    } else {
+                        let f = std::fs::File::open(&path)
+                            .map_err(|e| anyhow::anyhow!("opening {}: {e}", path.display()))?;
+                        autobahn_server::service::parse_backfill_jsonl(std::io::BufReader::new(f))?
+                    }
+                }
+                _ => unreachable!("clap enforces exactly one source"),
+            };
+            let by = ["AUTOBAHN_ADMIN_BY", "SUDO_USER", "USER"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+                .unwrap_or_else(|| "admin".into());
+            let r = svc.backfill_attempt_usage(&entries, dry_run, &by).await?;
+            print!("{}", format_backfill(&r));
+        }
         Cmd::ProjectRename { old, new, force } => {
             let r = svc.rename_project(&old, &new, force).await?;
             println!("renamed project {} to {}", r.from, r.to);
@@ -745,6 +795,77 @@ async fn sqlx_keys(svc: &Service) -> anyhow::Result<Vec<String>> {
             .fetch_all(svc.pool())
             .await?;
     Ok(rows.into_iter().map(|r| r.0).collect())
+}
+
+/// `attempt-backfill-usage`'s output: per-job status and a summary line.
+fn format_backfill(r: &autobahn_server::service::BackfillReport) -> String {
+    use autobahn_server::service::BackfillStatus;
+    use std::fmt::Write;
+    let mut out = String::new();
+    let verb = if r.dry_run { "would fill" } else { "filled" };
+    if r.dry_run {
+        let _ = writeln!(out, "dry run, nothing written");
+    }
+    for item in &r.items {
+        match &item.status {
+            BackfillStatus::Filled { attempt_id } => {
+                let u = item.usage.as_ref();
+                let mut parts = Vec::new();
+                if let Some(u) = u {
+                    if let Some(n) = u.input_tokens {
+                        parts.push(format!("input={n}"));
+                    }
+                    if let Some(n) = u.output_tokens {
+                        parts.push(format!("output={n}"));
+                    }
+                    if let Some(n) = u.cache_read_tokens {
+                        parts.push(format!("cache_read={n}"));
+                    }
+                    if let Some(n) = u.cache_write_tokens {
+                        parts.push(format!("cache_write={n}"));
+                    }
+                    if let Some(n) = u.turns {
+                        parts.push(format!("turns={n}"));
+                    }
+                    if let Some(c) = u.cost_usd {
+                        parts.push(format!("cost_usd={c:.4}"));
+                    }
+                }
+                let _ = writeln!(
+                    out,
+                    "{verb} {} (attempt {attempt_id}): {}",
+                    item.job_id,
+                    parts.join(" ")
+                );
+            }
+            BackfillStatus::AlreadyHasUsage { attempt_id } => {
+                let _ = writeln!(
+                    out,
+                    "skip {} (attempt {attempt_id}): already has usage (not overwritten)",
+                    item.job_id
+                );
+            }
+            BackfillStatus::NoAttempt => {
+                let _ = writeln!(out, "skip {}: no attempt found", item.job_id);
+            }
+            BackfillStatus::Ambiguous { attempt_ids } => {
+                let _ = writeln!(
+                    out,
+                    "skip {}: ambiguous ({} attempts: {})",
+                    item.job_id,
+                    attempt_ids.len(),
+                    attempt_ids.join(", ")
+                );
+            }
+            BackfillStatus::NoUsage => {}
+        }
+    }
+    let _ = writeln!(
+        out,
+        "summary: {} {}, {} already had usage, {} had no attempt, {} ambiguous, {} without usage",
+        r.filled, verb, r.already_has_usage, r.no_attempt, r.ambiguous, r.no_usage
+    );
+    out
 }
 
 /// project-merge's output: what changed, or with --dry-run what would.

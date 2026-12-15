@@ -2062,3 +2062,284 @@ async fn export_labels_follow_the_configured_mapping() {
         "from-flag"
     );
 }
+
+/// Server-side defense-in-depth: even if a caller submits a trajectory with
+/// `antigravity-stream-json` on a training-opted-in project, usage is
+/// extracted and neither trajectory content nor format is stored or exported.
+#[tokio::test]
+async fn antigravity_trajectory_is_never_stored_or_exported_even_when_sent() {
+    let w = world().await;
+    w.svc.set_training_opt_in("acme", true).await.unwrap();
+    let t = task(&w, "Agy").await;
+    let agy_log = concat!(
+        r#"{"event":"init","conversation_id":"conv-srv-1","init":{"model":"gemini-synth"}}"#,
+        "\n",
+        r#"{"event":"step_update","step_update":{"usage":{"input_tokens":75,"output_tokens":25,"thinking_tokens":8,"cache_read_tokens":300,"total_tokens":100}}}"#,
+        "\n",
+        r#"{"event":"result","result":{"status":"completed","duration_seconds":4.2,"num_turns":1,"usage":{"input_tokens":75,"output_tokens":25,"thinking_tokens":8,"cache_read_tokens":300,"total_tokens":100}}}"#,
+        "\n",
+    );
+    let id = attempt_with(&w, &t, "p", "a", "## Done\n- f", |a| {
+        a.agent.agent = "antigravity".into();
+        a.agent.model = Some("gemini-synth".into());
+        a.trajectory = Some(agy_log.into());
+        a.trajectory_format = Some(autobahn_types::ANTIGRAVITY_STREAM.into());
+    })
+    .await;
+    let au = w.svc.attempt_usage(&w.alice, &id, false).await.unwrap();
+    let u = au.usage.expect("usage extracted");
+    assert_eq!(u.input_tokens, Some(75));
+    assert_eq!(u.output_tokens, Some(25));
+    assert_eq!(u.cache_read_tokens, Some(300));
+    assert_eq!(u.turns, Some(1));
+    assert_eq!(u.cost_usd, None);
+
+    let stored = w.svc.training_attempts().await.unwrap();
+    let row = stored.iter().find(|a| a.id == id).unwrap();
+    assert_eq!(row.trajectory, None);
+    assert_eq!(row.trajectory_format, None);
+
+    w.svc
+        .review_attempt(&w.reviewer, &t, &id, &accept())
+        .await
+        .unwrap();
+    let (_, c) = export(&w, &[]).await;
+    assert_eq!(c.sft, 0);
+    assert_eq!(c.skipped["sft: no trajectory"], 1);
+}
+
+#[tokio::test]
+async fn backfill_attempt_usage_dry_run_no_overwrite_repeat_and_missing() {
+    use autobahn_server::service::{BackfillStatus, parse_backfill_jsonl, read_backfill_jobs_dir};
+
+    let w = world().await;
+    let t = task(&w, "Backfill").await;
+    let job_empty = "6b0dd479-1-0-00000001";
+    let job_already = "6b0dd479-1-0-00000002";
+    let job_from_dir = "6b0dd479-1-0-00000003";
+    let job_missing = "6b0dd479-1-0-00000004";
+
+    let a_empty = attempt_with(&w, &t, "p1", "a", "## Done\n- f", |a| {
+        a.job_id = Some(job_empty.into());
+        a.trajectory = None;
+        a.trajectory_format = None;
+        a.usage = None;
+    })
+    .await;
+    let a_already = attempt_with(&w, &t, "p2", "b", "## Done\n- f", |a| {
+        a.job_id = Some(job_already.into());
+        a.trajectory = None;
+        a.trajectory_format = None;
+        a.usage = Some(autobahn_types::usage::Usage {
+            input_tokens: Some(11),
+            output_tokens: Some(22),
+            ..Default::default()
+        });
+    })
+    .await;
+    let a_from_dir = attempt_with(&w, &t, "p3", "c", "## Done\n- f", |a| {
+        a.job_id = Some(job_from_dir.into());
+        a.trajectory = None;
+        a.trajectory_format = None;
+        a.usage = None;
+    })
+    .await;
+
+    let jsonl = format!(
+        "{}\n{}\n{}\n",
+        serde_json::json!({
+            "job": job_empty,
+            "model": "gemini-synth",
+            "conversation_id": "conv-bf-1",
+            "duration_seconds": 12.5,
+            "usage": {
+                "input_tokens": 1000,
+                "output_tokens": 250,
+                "thinking_tokens": 80,
+                "cache_read_tokens": 4000,
+                "total_tokens": 1250
+            }
+        }),
+        serde_json::json!({
+            "job": job_already,
+            "model": "gemini-synth",
+            "conversation_id": "conv-bf-2",
+            "duration_seconds": 8.0,
+            "usage": {
+                "input_tokens": 9999,
+                "output_tokens": 8888,
+                "cache_read_tokens": 7777,
+                "total_tokens": 18887
+            }
+        }),
+        serde_json::json!({
+            "job": job_missing,
+            "model": "gemini-synth",
+            "conversation_id": "conv-bf-4",
+            "duration_seconds": 3.0,
+            "usage": {
+                "input_tokens": 50,
+                "output_tokens": 10,
+                "total_tokens": 60
+            }
+        }),
+    );
+    let entries = parse_backfill_jsonl(std::io::Cursor::new(jsonl.as_bytes())).unwrap();
+
+    // 1. Dry run reports every case and writes nothing.
+    let dry = w
+        .svc
+        .backfill_attempt_usage(&entries, true, "lead")
+        .await
+        .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.filled, 1);
+    assert_eq!(dry.already_has_usage, 1);
+    assert_eq!(dry.no_attempt, 1);
+    assert_eq!(dry.ambiguous, 0);
+    assert_eq!(
+        dry.items[0].status,
+        BackfillStatus::Filled {
+            attempt_id: a_empty.clone()
+        }
+    );
+    assert_eq!(
+        dry.items[1].status,
+        BackfillStatus::AlreadyHasUsage {
+            attempt_id: a_already.clone()
+        }
+    );
+    assert_eq!(dry.items[2].status, BackfillStatus::NoAttempt);
+    assert_eq!(
+        w.svc
+            .attempt_usage(&w.alice, &a_empty, false)
+            .await
+            .unwrap()
+            .usage,
+        None,
+        "dry run must not write"
+    );
+    let events_after_dry: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE kind = 'usage_backfilled'")
+            .fetch_one(w.svc.pool())
+            .await
+            .unwrap();
+    assert_eq!(events_after_dry, 0);
+
+    // 2. Real run fills empty, refuses to overwrite existing, skips missing.
+    let real = w
+        .svc
+        .backfill_attempt_usage(&entries, false, "lead")
+        .await
+        .unwrap();
+    assert!(!real.dry_run);
+    assert_eq!(real.filled, 1);
+    assert_eq!(real.already_has_usage, 1);
+    assert_eq!(real.no_attempt, 1);
+
+    let filled_u = w
+        .svc
+        .attempt_usage(&w.alice, &a_empty, false)
+        .await
+        .unwrap()
+        .usage
+        .expect("empty attempt filled");
+    assert_eq!(filled_u.input_tokens, Some(1000));
+    assert_eq!(filled_u.output_tokens, Some(250));
+    assert_eq!(filled_u.cache_read_tokens, Some(4000));
+    assert_eq!(filled_u.cache_write_tokens, None);
+    assert_eq!(filled_u.api_ms, None);
+    assert_eq!(filled_u.cost_usd, None);
+
+    // Existing usage must be untouched.
+    let kept_u = w
+        .svc
+        .attempt_usage(&w.alice, &a_already, false)
+        .await
+        .unwrap()
+        .usage
+        .expect("existing usage preserved");
+    assert_eq!(kept_u.input_tokens, Some(11));
+    assert_eq!(kept_u.output_tokens, Some(22));
+    assert_eq!(kept_u.cache_read_tokens, None);
+
+    let events_after_real: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE kind = 'usage_backfilled'")
+            .fetch_one(w.svc.pool())
+            .await
+            .unwrap();
+    assert_eq!(events_after_real, 1);
+
+    // 3. Repeated run is safe and writes nothing more.
+    let repeat = w
+        .svc
+        .backfill_attempt_usage(&entries, false, "lead")
+        .await
+        .unwrap();
+    assert_eq!(repeat.filled, 0);
+    assert_eq!(repeat.already_has_usage, 2);
+    assert_eq!(repeat.no_attempt, 1);
+    let events_after_repeat: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE kind = 'usage_backfilled'")
+            .fetch_one(w.svc.pool())
+            .await
+            .unwrap();
+    assert_eq!(events_after_repeat, 1);
+
+    // 4. Reading from a jobs directory (`worker.log`), ignoring non-agy logs.
+    let jdir = tempfile::tempdir().unwrap();
+    let agy_job_dir = jdir.path().join(job_from_dir);
+    std::fs::create_dir_all(&agy_job_dir).unwrap();
+    std::fs::write(
+        agy_job_dir.join("worker.log"),
+        concat!(
+            "root agent idle; startup\n",
+            r#"{"event":"init","conversation_id":"conv-dir-3","init":{"model":"gemini-synth"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"usage":{"input_tokens":300,"output_tokens":40,"thinking_tokens":10,"cache_read_tokens":900,"total_tokens":340}}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"usage":{"input_tokens":200,"output_tokens":60,"thinking_tokens":15,"cache_read_tokens":1100,"total_tokens":260}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"completed","duration_seconds":7.4,"num_turns":1,"usage":{"input_tokens":500,"output_tokens":100,"thinking_tokens":25,"cache_read_tokens":2000,"total_tokens":600}}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let other_job_dir = jdir.path().join("6b0dd479-1-0-99999999");
+    std::fs::create_dir_all(&other_job_dir).unwrap();
+    std::fs::write(other_job_dir.join("worker.log"), "plain stderr only\n").unwrap();
+
+    let dir_entries = read_backfill_jobs_dir(jdir.path()).unwrap();
+    let dir_rep = w
+        .svc
+        .backfill_attempt_usage(&dir_entries, false, "lead")
+        .await
+        .unwrap();
+    assert_eq!(dir_rep.filled, 1);
+    assert_eq!(dir_rep.no_usage, 1);
+    let u3 = w
+        .svc
+        .attempt_usage(&w.alice, &a_from_dir, false)
+        .await
+        .unwrap()
+        .usage
+        .expect("worker.log attempt filled");
+    assert_eq!(u3.input_tokens, Some(500));
+    assert_eq!(u3.output_tokens, Some(100));
+    assert_eq!(u3.cache_read_tokens, Some(2000));
+    assert_eq!(u3.turns, Some(2));
+    assert_eq!(u3.cost_usd, None);
+
+    // 5. Duplicate job ids in input are refused before writing anything.
+    let dup = format!(
+        "{{\"job\":\"{job_missing}\",\"usage\":{{\"input_tokens\":1}}}}\n\
+         {{\"job\":\"{job_missing}\",\"usage\":{{\"input_tokens\":2}}}}\n"
+    );
+    let dup_entries = parse_backfill_jsonl(std::io::Cursor::new(dup.as_bytes())).unwrap();
+    assert!(
+        w.svc
+            .backfill_attempt_usage(&dup_entries, false, "lead")
+            .await
+            .is_err()
+    );
+}

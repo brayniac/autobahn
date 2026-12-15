@@ -11,6 +11,13 @@
 //!   `parent_tool_use_id` set was made by a subagent; its turn records that
 //!   id in [`Turn::subagent`].
 //! - `pi-session-jsonl`: one assistant `message`.
+//! - `antigravity-stream-json` is not supported here: `step_update` events
+//!   carry per-call usage, but the stream does not expose tool call
+//!   names/ids, tool result byte sizes (needed for `tools` and
+//!   `top_context_adders`), subagent thread ids (needed for `subagent` and
+//!   accurate per-thread `context_growth`), or per-turn costs / model list
+//!   prices (`cost_split`), and autobahn-client uploads usage only for this
+//!   format rather than the transcript.
 //!
 //! A turn's context is `input + cache_read + cache_write`, the size of the
 //! prompt it was sent. [`Turn::context_growth`] is the next turn's context in

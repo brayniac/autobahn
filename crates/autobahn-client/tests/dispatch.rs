@@ -3206,6 +3206,61 @@ printf '## Done\nadded feature.txt\n' > "$AUTOBAHN_HANDOFF_PATH""#;
     assert!(!log.contains("\"result\""), "{log}");
 }
 
+/// A stub agy (`antigravity-stream-json`) worker with `trajectory_stdout`
+/// records usage on its attempt without uploading transcript content, even
+/// when the project is opted in to training.
+#[tokio::test]
+async fn agy_worker_records_usage_without_transcript_content() {
+    let s = setup().await;
+    s.svc.set_training_opt_in("acme", true).await.unwrap();
+    let body = r#"printf '{"event":"init","conversation_id":"conv-sup-1","init":{"model":"gemini-synth"}}\n'
+printf '{"event":"step_update","step_update":{"usage":{"input_tokens":120,"output_tokens":30,"thinking_tokens":10,"cache_read_tokens":500,"total_tokens":150}}}\n'
+printf 'root agent idle; heartbeat\n'
+printf '{"event":"step_update","step_update":{"usage":{"input_tokens":80,"output_tokens":70,"thinking_tokens":20,"cache_read_tokens":700,"total_tokens":150}}}\n'
+printf '{"event":"result","result":{"status":"completed","duration_seconds":11.2,"num_turns":1,"usage":{"input_tokens":200,"output_tokens":100,"thinking_tokens":30,"cache_read_tokens":1200,"total_tokens":300}}}\n'
+echo 'agy stderr note' >&2
+echo feature > feature.txt
+printf '## Done\nadded feature.txt\n' > "$AUTOBAHN_HANDOFF_PATH""#;
+    let sj = script(&s, "agy.sh", body);
+    let mut w = worker(&sj);
+    w.agent = "antigravity".into();
+    w.model = Some("gemini-synth".into());
+    w.trajectory_format = Some(autobahn_types::ANTIGRAVITY_STREAM.into());
+    w.trajectory_stdout = true;
+    let d = dispatcher(&s, vec![("agy", w)]);
+    let job = d.dispatch("WEB-1", "agy", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert!(job.warnings.is_empty(), "{:?}", job.warnings);
+    let attempt_id = job.attempt.as_deref().expect("attempt recorded");
+
+    // Usage is stored on the attempt, with no invented cost.
+    let au = s
+        .svc
+        .attempt_usage(&s.admin, attempt_id, false)
+        .await
+        .unwrap();
+    let u = au.usage.expect("usage recorded");
+    assert_eq!(u.input_tokens, Some(200));
+    assert_eq!(u.output_tokens, Some(100));
+    assert_eq!(u.cache_read_tokens, Some(1200));
+    assert_eq!(u.cache_write_tokens, None);
+    assert_eq!(u.turns, Some(2));
+    assert_eq!(u.api_ms, None);
+    assert_eq!(u.cost_usd, None);
+
+    // No transcript content is stored, even though the project is opted in.
+    let stored = s.svc.training_attempts().await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].id, attempt_id);
+    assert_eq!(stored[0].trajectory, None);
+    assert_eq!(stored[0].trajectory_format, None);
+
+    let log = std::fs::read_to_string(&job.log).unwrap();
+    assert!(log.contains("agy stderr note"), "{log}");
+    assert!(!log.contains("\"step_update\""), "{log}");
+}
+
 /// A `trajectory_stdout` worker that writes no handoff is handed off with
 /// the stream's final result and its stderr.
 #[tokio::test]

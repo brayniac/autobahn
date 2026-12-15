@@ -13,6 +13,19 @@
 //!   and cost from the last line.
 //! - `pi-session-jsonl`: each assistant message carries `usage`; the
 //!   attempt's usage is the sum over them.
+//! - `antigravity-stream-json`: `agy --output-format stream-json` events.
+//!   Some `step_update` events carry `step_update.usage`, and the final
+//!   `result` event carries `result.usage` (including on a quota error).
+//!   Token counts (`input_tokens`, `output_tokens`, `cache_read_tokens`)
+//!   come from the final `result` event's `usage`, or from the sum of the
+//!   `step_update` events if the process was killed before `result`; steps
+//!   and `result` are never summed together. `thinking_tokens` is left out
+//!   (`total_tokens` is `input_tokens + output_tokens`, so thinking is
+//!   inferred to be part of `output_tokens` and cache reads separate from
+//!   `input_tokens`). `turns` is the count of `step_update` events carrying
+//!   usage (`result.num_turns` is 1 for a whole run). Non-JSON lines (such
+//!   as `"root agent idle; ..."`) are skipped; `cache_write_tokens`,
+//!   `api_ms` and `cost_usd` are `None`.
 //!
 //! A field the trajectory does not report is `None`. A trajectory with no
 //! usage at all gives `None` from [`extract`], never an error.
@@ -21,7 +34,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{CLAUDE_STREAM, PI_SESSION};
+use crate::{ANTIGRAVITY_STREAM, CLAUDE_STREAM, PI_SESSION};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Usage {
@@ -85,15 +98,19 @@ pub struct LineExtractor {
     segments: Option<Usage>,
     /// Claude: the last `result` line's `modelUsage` token sums.
     model_usage: Option<Usage>,
-    /// Pi: the running sum.
+    /// Pi / Antigravity: the running sum over step/message events.
     sum: Usage,
     total_cost: Option<f64>,
+    /// Antigravity: the last `result` event's usage. Replaces `sum`'s token
+    /// counts at `finish`, keeping `sum.turns`.
+    agy_result: Option<Usage>,
 }
 
 #[derive(Clone, Copy)]
 enum Kind {
     Claude,
     Pi,
+    Antigravity,
 }
 
 impl LineExtractor {
@@ -102,6 +119,7 @@ impl LineExtractor {
         let kind = match format {
             CLAUDE_STREAM => Kind::Claude,
             PI_SESSION => Kind::Pi,
+            ANTIGRAVITY_STREAM => Kind::Antigravity,
             _ => return None,
         };
         Some(Self {
@@ -110,6 +128,7 @@ impl LineExtractor {
             model_usage: None,
             sum: Usage::default(),
             total_cost: None,
+            agy_result: None,
         })
     }
 
@@ -139,6 +158,16 @@ impl LineExtractor {
                     pi_line(&mut self.sum, &mut self.total_cost, &e);
                 }
             }
+            Kind::Antigravity => {
+                // Cheap pre-check: non-JSON lines and events without usage
+                // never contribute counts.
+                if !line.contains("\"usage\"") {
+                    return;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(line) {
+                    agy_line(&mut self.sum, &mut self.agy_result, &v);
+                }
+            }
         }
     }
 
@@ -158,6 +187,13 @@ impl LineExtractor {
                 self.sum.cost_usd = self.total_cost;
                 self.sum
             }
+            Kind::Antigravity => match self.agy_result {
+                Some(mut res) => {
+                    res.turns = self.sum.turns;
+                    res
+                }
+                None => self.sum,
+            },
         };
         (!u.is_empty()).then_some(u)
     }
@@ -254,6 +290,43 @@ fn pi_line(out: &mut Usage, total_cost: &mut Option<f64>, e: &Value) {
     }
 }
 
+fn agy_usage(u: &Value) -> Option<Usage> {
+    if !u.is_object() {
+        return None;
+    }
+    let out = Usage {
+        input_tokens: count(&u["input_tokens"]),
+        output_tokens: count(&u["output_tokens"]),
+        cache_read_tokens: count(&u["cache_read_tokens"]),
+        ..Default::default()
+    };
+    (!out.is_empty()).then_some(out)
+}
+
+fn agy_line(step_sum: &mut Usage, result_usage: &mut Option<Usage>, v: &Value) {
+    fn add(acc: &mut Option<i64>, v: Option<i64>) {
+        if let Some(v) = v {
+            *acc = Some(acc.unwrap_or(0).saturating_add(v).min(MAX_COUNT));
+        }
+    }
+    match v["event"].as_str() {
+        Some("step_update") => {
+            if let Some(u) = agy_usage(&v["step_update"]["usage"]) {
+                add(&mut step_sum.input_tokens, u.input_tokens);
+                add(&mut step_sum.output_tokens, u.output_tokens);
+                add(&mut step_sum.cache_read_tokens, u.cache_read_tokens);
+                add(&mut step_sum.turns, Some(1));
+            }
+        }
+        Some("result") => {
+            if let Some(u) = agy_usage(&v["result"]["usage"]) {
+                *result_usage = Some(u);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +353,13 @@ mod tests {
             None
         );
         assert_eq!(extract(Some(PI_SESSION), "garbage"), None);
+        assert_eq!(
+            extract(
+                Some(ANTIGRAVITY_STREAM),
+                "root agent idle; waiting\n{\"event\":\"init\",\"conversation_id\":\"c1\",\"init\":{\"model\":\"m\"}}\n"
+            ),
+            None
+        );
         assert_eq!(extract(Some("other"), "{}"), None);
         assert_eq!(extract(None, "{}"), None);
     }
@@ -350,10 +430,17 @@ mod tests {
             result_line(",\"num_turns\":1,\"usage\":{\"output_tokens\":5}"),
             result_line(",\"num_turns\":9,\"usage\":{\"output_tokens\":50}")
         );
+        let agy = concat!(
+            "{\"event\":\"init\",\"conversation_id\":\"conv-1\",\"init\":{\"model\":\"gemini-test\"}}\n",
+            "{\"event\":\"step_update\",\"step_update\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":4,\"thinking_tokens\":2,\"cache_read_tokens\":50,\"total_tokens\":14}}}\n",
+            "root agent idle; heartbeat\n",
+            "{\"event\":\"result\",\"result\":{\"status\":\"completed\",\"duration_seconds\":3.2,\"num_turns\":1,\"usage\":{\"input_tokens\":10,\"output_tokens\":4,\"thinking_tokens\":2,\"cache_read_tokens\":50,\"total_tokens\":14}}}\n",
+        );
         for (f, t) in [
             (PI_SESSION, pi.repeat(3)),
             (CLAUDE_STREAM, claude),
             (CLAUDE_STREAM, "garbage\n".to_string()),
+            (ANTIGRAVITY_STREAM, agy.to_string()),
         ] {
             let mut e = LineExtractor::new(f).unwrap();
             t.lines().for_each(|l| e.feed(l));
@@ -369,6 +456,110 @@ mod tests {
         assert_eq!(u.output_tokens, Some(MAX_COUNT));
         assert_eq!(u.cost_usd, Some(MAX_COST_USD));
         assert_eq!(u.turns, Some(3));
+    }
+
+    #[test]
+    fn agy_finished_run_uses_result_without_double_counting_steps() {
+        // Invented agy stream-json log: two step_updates with usage, one
+        // step_update without usage, and a final result event. `num_turns`
+        // is 1 for the whole run, so `turns` counts the two usage steps.
+        // Result tokens are deliberately slightly different from the step
+        // sum to verify result replaces steps rather than adding to them.
+        let t = concat!(
+            r#"{"event":"init","conversation_id":"conv-fin-1","init":{"model":"gemini-synth"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"status":"running"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"usage":{"input_tokens":120,"output_tokens":45,"thinking_tokens":20,"cache_read_tokens":500,"total_tokens":165}}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"usage":{"input_tokens":80,"output_tokens":55,"thinking_tokens":15,"cache_read_tokens":900,"total_tokens":135}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"completed","duration_seconds":18.4,"num_turns":1,"usage":{"input_tokens":205,"output_tokens":100,"thinking_tokens":35,"cache_read_tokens":1400,"total_tokens":305}}}"#,
+            "\n",
+        );
+        let u = extract(Some(ANTIGRAVITY_STREAM), t).unwrap();
+        assert_eq!(u.input_tokens, Some(205));
+        assert_eq!(u.output_tokens, Some(100));
+        assert_eq!(u.cache_read_tokens, Some(1400));
+        assert_eq!(u.cache_write_tokens, None);
+        assert_eq!(u.turns, Some(2));
+        assert_eq!(u.api_ms, None);
+        assert_eq!(u.cost_usd, None);
+    }
+
+    #[test]
+    fn agy_quota_error_result_keeps_usage_without_double_counting() {
+        let t = concat!(
+            r#"{"event":"init","conversation_id":"conv-quota-1","init":{"model":"gemini-synth"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"usage":{"input_tokens":300,"output_tokens":60,"thinking_tokens":10,"cache_read_tokens":1000,"total_tokens":360}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"error","error":"quota exceeded","finished_reason":"quota","duration_seconds":9.1,"num_turns":1,"usage":{"input_tokens":300,"output_tokens":60,"thinking_tokens":10,"cache_read_tokens":1000,"total_tokens":360}}}"#,
+            "\n",
+        );
+        let u = extract(Some(ANTIGRAVITY_STREAM), t).unwrap();
+        assert_eq!(u.input_tokens, Some(300));
+        assert_eq!(u.output_tokens, Some(60));
+        assert_eq!(u.cache_read_tokens, Some(1000));
+        assert_eq!(u.cache_write_tokens, None);
+        assert_eq!(u.turns, Some(1));
+        assert_eq!(u.api_ms, None);
+        assert_eq!(u.cost_usd, None);
+    }
+
+    #[test]
+    fn agy_killed_before_result_sums_steps() {
+        let t = concat!(
+            r#"{"event":"init","conversation_id":"conv-kill-1","init":{"model":"gemini-synth"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"usage":{"input_tokens":100,"output_tokens":30,"thinking_tokens":12,"cache_read_tokens":400,"total_tokens":130}}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"status":"tool_running"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"usage":{"input_tokens":50,"output_tokens":70,"thinking_tokens":25,"cache_read_tokens":600,"total_tokens":120}}}"#,
+            "\n",
+        );
+        let u = extract(Some(ANTIGRAVITY_STREAM), t).unwrap();
+        assert_eq!(u.input_tokens, Some(150));
+        assert_eq!(u.output_tokens, Some(100));
+        assert_eq!(u.cache_read_tokens, Some(1000));
+        assert_eq!(u.cache_write_tokens, None);
+        assert_eq!(u.turns, Some(2));
+        assert_eq!(u.api_ms, None);
+        assert_eq!(u.cost_usd, None);
+    }
+
+    #[test]
+    fn agy_ignores_non_json_lines() {
+        let t = concat!(
+            "starting worker\n",
+            r#"{"event":"init","conversation_id":"conv-noisy-1","init":{"model":"gemini-synth"}}"#,
+            "\n",
+            "root agent idle; waiting for step\n",
+            "{not valid json \"usage\"\n",
+            r#"{"event":"step_update","step_update":{"usage":{"input_tokens":40,"output_tokens":15,"thinking_tokens":5,"cache_read_tokens":200,"total_tokens":55}}}"#,
+            "\n",
+            "root agent idle; still running\n",
+            r#"{"event":"result","result":{"status":"completed","duration_seconds":4.0,"num_turns":1,"usage":{"input_tokens":40,"output_tokens":15,"thinking_tokens":5,"cache_read_tokens":200,"total_tokens":55}}}"#,
+            "\n",
+            "trailing stderr text\n",
+        );
+        let u = extract(Some(ANTIGRAVITY_STREAM), t).unwrap();
+        assert_eq!(u.input_tokens, Some(40));
+        assert_eq!(u.output_tokens, Some(15));
+        assert_eq!(u.cache_read_tokens, Some(200));
+        assert_eq!(u.turns, Some(1));
+        assert_eq!(u.cost_usd, None);
+    }
+
+    #[test]
+    fn agy_sums_are_capped_and_invalid_values_dropped() {
+        let step = r#"{"event":"step_update","step_update":{"usage":{"input_tokens":900000000000,"output_tokens":-5,"cache_read_tokens":1.5}}}"#;
+        let u = extract(Some(ANTIGRAVITY_STREAM), &format!("{step}\n{step}\n")).unwrap();
+        assert_eq!(u.input_tokens, Some(MAX_COUNT));
+        assert_eq!(u.output_tokens, None);
+        assert_eq!(u.cache_read_tokens, None);
+        assert_eq!(u.turns, Some(2));
     }
 }
 

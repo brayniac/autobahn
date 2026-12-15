@@ -3145,6 +3145,14 @@ pub(crate) fn attach_trajectory(
     // model than the one asked for.
     attempt.served_models =
         served_models_of_files(&dir, only, attempt.trajectory_format.as_deref());
+    // Antigravity streams are usage-only: record counts without uploading
+    // transcript content (AB-592).
+    if attempt.trajectory_format.as_deref() == Some(autobahn_types::ANTIGRAVITY_STREAM) {
+        attempt.usage = usage_of_files(&dir, only, attempt.trajectory_format.as_deref());
+        attempt.trajectory = None;
+        attempt.trajectory_format = None;
+        return notes;
+    }
     match read_trajectory(
         &dir,
         only,
@@ -4331,6 +4339,47 @@ mod tests {
         assert!(attempt.trajectory.is_none());
         let u = attempt.usage.unwrap();
         assert_eq!((u.output_tokens, u.turns), (Some(77), Some(4)));
+    }
+
+    /// Antigravity streams upload usage only: transcript content is never
+    /// attached, and no `TRAJECTORY_LEFT_OUT` warning is emitted.
+    #[test]
+    fn antigravity_stream_attaches_usage_only_without_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let tdir = dir.path().join(TRAJECTORY_DIR);
+        std::fs::create_dir_all(&tdir).unwrap();
+        let text = concat!(
+            r#"{"event":"init","conversation_id":"conv-1","init":{"model":"gemini-synth"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"usage":{"input_tokens":100,"output_tokens":20,"thinking_tokens":5,"cache_read_tokens":400,"total_tokens":120}}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"usage":{"input_tokens":50,"output_tokens":30,"thinking_tokens":10,"cache_read_tokens":600,"total_tokens":80}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"completed","duration_seconds":5.5,"num_turns":1,"usage":{"input_tokens":150,"output_tokens":50,"thinking_tokens":15,"cache_read_tokens":1000,"total_tokens":200}}}"#,
+            "\n",
+        );
+        std::fs::write(tdir.join(TRAJECTORY_STDOUT_FILE), text).unwrap();
+        let mut attempt: NewAttempt = serde_json::from_value(serde_json::json!({
+            "task": "AB-1",
+            "agent": {"agent": "antigravity"},
+            "outcome": "succeeded",
+            "base_commit": "93d4dfc",
+            "prompt": "p",
+            "trajectory_format": autobahn_types::ANTIGRAVITY_STREAM,
+        }))
+        .unwrap();
+        let notes = attach_trajectory(&mut attempt, dir.path(), dir.path(), true);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(attempt.trajectory.is_none());
+        assert!(attempt.trajectory_format.is_none());
+        let u = attempt.usage.unwrap();
+        assert_eq!(u.input_tokens, Some(150));
+        assert_eq!(u.output_tokens, Some(50));
+        assert_eq!(u.cache_read_tokens, Some(1000));
+        assert_eq!(u.cache_write_tokens, None);
+        assert_eq!(u.turns, Some(2));
+        assert_eq!(u.api_ms, None);
+        assert_eq!(u.cost_usd, None);
     }
 
     #[test]
