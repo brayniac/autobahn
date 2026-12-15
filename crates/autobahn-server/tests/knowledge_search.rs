@@ -142,6 +142,8 @@ fn sample_attempt(
         usage: None,
         job_id,
         served_models: None,
+        default_branch_commit: None,
+        sibling_refs: None,
     }
 }
 
@@ -1726,7 +1728,7 @@ async fn upgrade_from_migration_0021_with_filled_docs_backfills_handoffs_and_rev
         pool.close().await;
     }
 
-    // First start migrates 0021 -> 0022, preserves the 1 doc row, backfills handoffs & reviews.
+    // First start migrates 0021 -> 0023, preserves the 1 doc row, backfills handoffs & reviews.
     let rows_after_first: i64 = {
         let svc = Service::open(&url).await.unwrap();
         let alice = svc.actor_by_id("a1").await.unwrap();

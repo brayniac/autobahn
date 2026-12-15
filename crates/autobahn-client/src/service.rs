@@ -113,9 +113,10 @@ pub async fn pass(
 }
 
 /// Bound the job directories' disk use, now and every
-/// [`crate::gc::SWEEP_EVERY`] (docs/design.md, "Job directories"). Never
-/// returns.
-pub async fn sweep_every(d: Arc<Dispatcher>) {
+/// [`crate::gc::SWEEP_EVERY`] (docs/design.md, "Job directories"), and
+/// remove the attempt-group files of closed tasks, which `token` (the
+/// client's own) is used to look up. Never returns.
+pub async fn sweep_every(d: Arc<Dispatcher>, token: String) {
     loop {
         if let Some(r) = d.sweep_job_dirs().await {
             let removed = r.removed().count();
@@ -125,6 +126,10 @@ pub async fn sweep_every(d: Arc<Dispatcher>) {
                     crate::gc::human(r.freed())
                 );
             }
+        }
+        let groups = crate::groups::sweep(&d, &token).await;
+        if !groups.is_empty() {
+            tracing::info!("gc: removed the files of group(s) {}", groups.join(", "));
         }
         tokio::time::sleep(crate::gc::SWEEP_EVERY).await;
     }
@@ -637,8 +642,10 @@ async fn run(a: RunArgs, watch: Watch) -> Result<i32> {
             for (project, r) in crate::experiment::resume_configured(&d, &token, &state_dir).await {
                 log_resume(&project, r);
             }
+            crate::groups::resume_and_log(&d, &token).await;
         }
         let _ = d.sweep_job_dirs().await;
+        let _ = crate::groups::sweep(&d, &token).await;
         return Ok(0);
     }
     spawn_loops(&d, &token, &state_dir);
@@ -683,7 +690,7 @@ pub fn spawn_loops(d: &Arc<Dispatcher>, token: &str, state_dir: &Path) {
         state_dir.to_path_buf(),
         test_ms("AUTOBAHN_TEST_RESUME_EVERY_MS"),
     ));
-    tokio::spawn(sweep_every(d.clone()));
+    tokio::spawn(sweep_every(d.clone(), token.to_string()));
 }
 
 fn default_state_dir() -> Result<PathBuf> {

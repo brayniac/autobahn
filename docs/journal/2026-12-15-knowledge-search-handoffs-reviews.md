@@ -22,7 +22,7 @@ Extend `doc_sections_fts` and `search_knowledge` to index each task's latest non
 
 Landed across `e624ee41`, `4304747f`, `e90292ef`, `97427b20`, `0ebcf517` and `e0e23540`:
 
-- **Migration `0022_knowledge_handoffs_reviews_fts.sql`** (`crates/autobahn-server/migrations/0022_knowledge_handoffs_reviews_fts.sql`):
+- **Migration `0023_knowledge_handoffs_reviews_fts.sql`** (`crates/autobahn-server/migrations/0023_knowledge_handoffs_reviews_fts.sql`):
   - Rebuilds `doc_sections_fts` with columns `(source UNINDEXED, source_id UNINDEXED, task_id UNINDEXED, position UNINDEXED, title, heading, body)` while copying any `doc` rows already indexed by migration 0020.
   - Adds `knowledge_backfill (source PRIMARY KEY, done_at)` and marks `'doc'` done when migrated doc rows exist.
   - Adds `knowledge_fts_rowids (source, item_key, fts_rowid) WITHOUT ROWID` and populates it for migrated doc rows so replacing a doc or a task's handoff deletes prior FTS rows by `rowid` instead of scanning UNINDEXED columns.
@@ -136,7 +136,7 @@ Verified on 2026-12-15:
 
 - `cargo fmt --all -- --check`: passed.
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: passed (0 warnings).
-- `cargo test --locked -p autobahn-server`: passed (469 passed, 0 failed, 5 ignored across all 23 test targets, including 19 passed / 1 ignored in `tests/knowledge_search.rs`, 8 passed in `tests/mcp.rs`, 8 passed in `tests/search_eval.rs`, 19 passed in `tests/merge.rs`, and 55 passed / 1 ignored in `tests/service.rs`).
+- `cargo test --locked -p autobahn-server`: passed (472 passed, 0 failed, 5 ignored across all test targets, after merging main at `54a0adc6`, including 19 passed / 1 ignored in `tests/knowledge_search.rs`, 8 passed in `tests/mcp.rs`, 8 passed in `tests/search_eval.rs`, 19 passed in `tests/merge.rs`, and 55 passed / 1 ignored in `tests/service.rs`).
 
 ## Left to do
 

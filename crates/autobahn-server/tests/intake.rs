@@ -1071,6 +1071,8 @@ async fn recording_an_attempt_turns_off_can_accept() {
                 prompt_template: None,
                 prompt_template_version: None,
                 usage: None,
+                sibling_refs: None,
+                default_branch_commit: None,
                 idempotency_key: None,
             },
         )

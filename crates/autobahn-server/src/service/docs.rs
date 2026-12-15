@@ -700,7 +700,7 @@ pub(crate) async fn latest_corrected_handoff(
 impl Service {
     /// Populate `doc_sections_fts` for any source (`doc`, `handoff`, `review`)
     /// that has existing rows not yet indexed (for example after upgrading to
-    /// migration 0020 or 0022). Uses a read-only fast path so subsequent starts
+    /// migration 0020 or 0023). Uses a read-only fast path so subsequent starts
     /// take no write lock and do nothing, even when a source has nothing to
     /// index.
     pub(crate) async fn ensure_doc_sections_indexed(&self) -> Result<()> {

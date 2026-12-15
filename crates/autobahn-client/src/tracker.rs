@@ -80,6 +80,19 @@ pub fn is_refusal(e: &anyhow::Error) -> bool {
     e.downcast_ref::<ToolError>().is_some()
 }
 
+/// Whether the server answered the call with an error of any kind: a
+/// [`ToolError`], or a JSON-RPC or HTTP error such as an older server's
+/// "tool not found". The call then changed nothing.
+pub fn is_answered(e: &anyhow::Error) -> bool {
+    classify(e) == Failure::Refused
+}
+
+/// Whether the server answered that what the call named does not exist.
+pub fn is_not_found(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<ToolError>()
+        .is_some_and(|t| t.0.contains(": not found: "))
+}
+
 /// How long a call that gets no response is retried, and how far apart.
 /// The wait before try `n + 1` is `first_delay * 2^(n-1)`, capped at
 /// `max_delay`, with jitter: a random point in its upper half. Tries stop
@@ -213,14 +226,15 @@ enum Repeat {
 /// the expiry to `MAX(lease_expires_at, now + 30 min)`, never earlier than
 /// the first call left it. `write_handoff` stores a second handoff
 /// with the same body and code, so the latest handoff a reader takes is the
-/// same. Everything else, `release_task` and `claim_task` among them, is
+/// same. `create_group` and `abandon_group` answer a repeat without writing
+/// anything. Everything else, `release_task` and `claim_task` among them, is
 /// repeated only when its request was never sent.
 fn repeat_for_tool(tool: &str) -> Repeat {
     match tool {
         "whoami" | "get_task" | "list_handoffs" | "list_attempts" | "search_tasks"
         | "project_brief" | "list_projects" | "list_workstreams" | "list_docs" | "read_doc"
         | "search_knowledge" | "attention" | "catch_up" | "list_groups" | "get_group"
-        | "log_progress" | "write_handoff" => Repeat::Safe,
+        | "log_progress" | "write_handoff" | "create_group" | "abandon_group" => Repeat::Safe,
         _ => Repeat::UnsentOnly,
     }
 }
@@ -618,6 +632,43 @@ impl Tracker {
             })
             .await?;
         serde_json::from_str(&text).with_context(|| format!("unexpected POST {path} result shape"))
+    }
+
+    /// Whether the server's tool list has `tool`.
+    pub async fn has_tool(&self, tool: &str) -> Result<bool> {
+        self.retrying(
+            "autobahn tools/list",
+            Repeat::Safe,
+            self.policy.budget,
+            |timeout| async move {
+                if self.hook_unreachable() {
+                    return Err((
+                        anyhow!("connection refused (test hook: server unreachable)"),
+                        Failure::NotSent,
+                    ));
+                }
+                let listed = async {
+                    let mut guard = self.peer.lock().await;
+                    if guard.as_ref().is_none_or(|p| p.is_closed()) {
+                        *guard = Some(self.connect().await?);
+                    }
+                    let peer = guard.as_ref().expect("connected above");
+                    peer.list_all_tools().await.map_err(anyhow::Error::from)
+                };
+                match tokio::time::timeout(timeout, listed).await {
+                    Ok(Ok(tools)) => Ok(tools.iter().any(|t| t.name == tool)),
+                    Ok(Err(e)) => {
+                        let f = classify(&e);
+                        Err((e, f))
+                    }
+                    Err(_) => Err((
+                        anyhow!("no response after {}", seconds(timeout)),
+                        Failure::Unknown,
+                    )),
+                }
+            },
+        )
+        .await
     }
 
     /// Call a server tool and deserialize its structured result, retrying

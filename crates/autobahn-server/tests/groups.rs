@@ -6,7 +6,7 @@ use autobahn_server::clock::Clock;
 use autobahn_server::error::Error;
 use autobahn_server::model::{
     Actor, AgentInfo, AttemptOutcome, CodeRef, Group, GroupState, JobOutcome, NewAttempt,
-    NewHandoff, NewReview, SlotState, TaskState, Verdict,
+    NewHandoff, NewReview, SiblingRef, SlotState, TaskState, Verdict,
 };
 use autobahn_server::service::{
     CatchUpQuery, GroupClaim, NewGroup, NewSelection, NewTask, Service, TaskPatch,
@@ -234,6 +234,8 @@ fn attempt(reference: &str, job: Option<&str>, outcome: AttemptOutcome) -> NewAt
         usage: None,
         job_id: job.map(String::from),
         served_models: None,
+        sibling_refs: None,
+        default_branch_commit: None,
         idempotency_key: None,
     }
 }
@@ -668,6 +670,104 @@ async fn a_release_handoff_without_a_job_id_is_a_group_handoff() {
         .await
         .unwrap();
     assert!(latest.is_none(), "{latest:?}");
+}
+
+/// A `write_handoff` by the slot's holder whose session id is missing or
+/// fills no slot: stored as the job's group handoff, with the slot left as
+/// it is, both while the lease is held and after it lapsed.
+#[tokio::test]
+async fn a_written_handoff_without_a_job_id_is_a_group_handoff() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "pi"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    let with = |session: Option<&str>| {
+        let mut h = handoff(&job(1), "slot 0's work");
+        h.agent.as_mut().unwrap().session_id = session.map(String::from);
+        h
+    };
+    let mut no_agent = with(None);
+    no_agent.agent = None;
+    for h in [with(None), with(Some("a-session")), no_agent] {
+        let h = w.svc.write_handoff(&w.pi, &t, &h).await.unwrap();
+        assert_eq!(h.group.as_deref(), Some(gid(1).as_str()));
+    }
+    // A stray checkpoint does not end a running job's slot.
+    assert_eq!(group_of(&w, &t).await.slots[0].state, SlotState::Claimed);
+    // The lease lapsed: the last holder's handoff is stored, and tagged.
+    sweep_after_expiry(&w).await;
+    let h = w.svc.write_handoff(&w.pi, &t, &with(None)).await.unwrap();
+    assert_eq!(h.group.as_deref(), Some(gid(1).as_str()));
+    let (_, latest) = w
+        .svc
+        .claim_task_with_handoff_in(
+            &w.pi,
+            &t,
+            None,
+            Some(&agent(&job(1))),
+            Some(&GroupClaim {
+                group: gid(1),
+                slot: 0,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(latest.is_none(), "{latest:?}");
+
+    // A task with no group: an ordinary handoff.
+    let t2 = task(&w).await;
+    w.svc.claim_task(&w.pi, &t2, None, None).await.unwrap();
+    let h = w.svc.write_handoff(&w.pi, &t2, &with(None)).await.unwrap();
+    assert_eq!(h.group, None);
+}
+
+/// A release whose handoff names a session that fills no slot belongs to the
+/// job of the holder's newest claim.
+#[tokio::test]
+async fn a_release_handoff_with_a_foreign_session_is_a_group_handoff() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "pi"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    let mut h = handoff(&job(1), "slot 0's work");
+    h.agent.as_mut().unwrap().session_id = Some("a-session".into());
+    w.svc
+        .release_task(&w.pi, &t, Some(TaskState::Review), None, Some(&h), false)
+        .await
+        .unwrap();
+    assert_eq!(group_of(&w, &t).await.slots[0].state, SlotState::Ended);
+    let hs = w.svc.list_handoffs(&w.alice, &t, 10).await.unwrap();
+    assert_eq!(hs[0].group.as_deref(), Some(gid(1).as_str()));
+}
+
+/// What an attempt says of its group job's start and its siblings is kept
+/// for an attempt in a group only, and a malformed part is left out.
+#[tokio::test]
+async fn an_attempt_keeps_its_sibling_refs_and_default_branch_commit() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "pi"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    let refs = |job: &str, sources: &[&str]| SiblingRef {
+        job: job.into(),
+        sources: sources.iter().map(|s| s.to_string()).collect(),
+    };
+    let mut a = attempt(&t, Some(&job(1)), AttemptOutcome::Succeeded);
+    a.sibling_refs = Some(vec![
+        refs(&job(9), &["server", "input", "x"]),
+        refs("not-a-job", &["other"]),
+    ]);
+    a.default_branch_commit = Some("ABCDEF1".into());
+    w.svc.record_attempt(&w.pi, &a).await.unwrap();
+    let d = w.svc.get_group(&w.alice, &gid(1)).await.unwrap();
+    assert_eq!(
+        d.attempts[0].sibling_refs,
+        Some(vec![refs(&job(9), &["input", "server"])])
+    );
+    assert_eq!(
+        d.attempts[0].default_branch_commit.as_deref(),
+        Some("abcdef1")
+    );
 }
 
 #[tokio::test]
