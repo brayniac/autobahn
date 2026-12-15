@@ -289,10 +289,13 @@ Implementation task 2 (AB-536, branch `task/ab-536`) is done on its branch:
 `crates/autobahn-server/src/service/selections.rs`, the three tools in
 `mcp.rs`, the `catch_up` kinds in `attention.rs`, and tests in
 `crates/autobahn-server/tests/groups.rs`. What the implementation settled is
-in `docs/design.md`, "As built: choosing and the reads". One gap in the
-design is recorded there and not closed: a selection of none after a
-selection of an attempt writes no handoff, so the earlier selection's commit
-stays the task's current handoff.
+in `docs/design.md`, "As built: choosing and the reads". A review of
+3bcf087 found that a selection of none after a selection of an attempt left
+that attempt's commit as the task's current handoff. The lead decided that
+none means no attempt goes forward, so it now writes a handoff at the group's
+base when the earlier selection's handoff is still current; a newer handoff
+is left alone. The same review added the refusal of a selection while the
+task has another open or abandoning group.
 
 ## Prior work
 
@@ -397,8 +400,6 @@ owner set the stage 2 limit at 30 minutes (recorded with AB-535).
 
 - Implementation tasks 3 to 8 (`docs/design.md`, "Attempt groups",
   "Implementation tasks"). Task 1 is AB-535, task 2 AB-536.
-- Decide what a selection of none does to the handoff of an earlier
-  selection.
 - `record_attempt` accepting `sibling_refs`: the column exists; the field
   comes with the client's search in task 3.
 - Compute the first median saving over the twin pairs and compare it with

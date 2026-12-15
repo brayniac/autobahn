@@ -8834,8 +8834,12 @@ Where `selections.rs` adds to or settles "Choosing":
   has no session id, which keeps it out of the group. The reason is joined
   to one line in its first line.
 - A selection changes `tasks.updated_at` only when it changes the state.
-  With `chosen` null it writes no handoff, so after an earlier selection
-  with a chosen attempt that selection's handoff is still the current one.
+- With `chosen` null a handoff is written only when the task's current
+  handoff is the one this group's previous selection wrote. Its code is the
+  group's repository, the base handoff's branch and the base commit; its
+  body is a first line with the reason, then the base handoff's body. A
+  newer handoff stays current.
+- Refused while the task has another `open` or `abandoning` group.
 - `select_attempt` returns an acknowledgement without the reason.
   `list_groups` returns the newest 100 groups with their slots; `get_group`
   returns `{group, attempts, selection}`.
@@ -9875,6 +9879,7 @@ Rules, checked by the server:
 
 - The group is `finished`, or `abandoned` with at least one attempt.
 - The task's `lease_actor_id` is null (section 1).
+- The task has no other `open` or `abandoning` group.
 - Every attempt of the group that succeeded and is not replaced has a
   review. Failed attempts need none.
 - `chosen`, when set, is an attempt of the group whose newest review is
@@ -9911,7 +9916,9 @@ Effects, in one database transaction:
   with a line saying so. It is not a group handoff, so it is the task's
   current handoff, and `pickup` and a later `dispatch` start from the
   chosen commit with no change to either.
-- With `chosen` null, the task goes to `ready`.
+- With `chosen` null, the task goes to `ready`. If the task's current
+  handoff is the one this group's previous selection wrote, a handoff at the
+  group's base replaces it, so the next job starts from the base.
 - An `attempt_selected` event with the group, chosen, ranking and reason.
 
 #### Reviewing the attempts

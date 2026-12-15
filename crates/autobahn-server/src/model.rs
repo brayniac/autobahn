@@ -496,7 +496,9 @@ pub struct SelectionAck {
     pub task: String,
     pub chosen: Option<String>,
     pub ranking: Vec<Vec<String>>,
-    /// The task's new current handoff, for a chosen attempt.
+    /// The task's new current handoff: from the chosen attempt, or, with
+    /// none, at the group's base when this group's previous selection wrote
+    /// the current one.
     pub handoff_id: Option<String>,
     /// The task's state after the selection.
     pub task_state: String,

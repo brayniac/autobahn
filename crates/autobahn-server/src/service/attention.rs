@@ -28,10 +28,11 @@ const MAX_DETAIL_CHARS: usize = 2000;
 
 /// Event kinds `catch_up` reports. `progress`, `lease_renewed`,
 /// `customer_created`, `training_opt_in_changed`, `training_changed`,
-/// `model_changed` and `group_jobs_added` are left out. Progress notes and renewals are frequent and
-/// say little about what changed. The other four record account,
-/// data-retention and attempt-label changes that no task or doc depends on;
-/// `get_project` reports a project's effective training setting.
+/// `model_changed` and `group_jobs_added` are left out. Progress notes and
+/// renewals are frequent and say little about what changed.
+/// `group_jobs_added` repeats what `get_group` shows. The other four record
+/// account, data-retention and attempt-label changes that no task or doc
+/// depends on; `get_project` reports a project's effective training setting.
 const CATCH_UP_KINDS: [&str; 19] = [
     "project_created",
     "project_updated",

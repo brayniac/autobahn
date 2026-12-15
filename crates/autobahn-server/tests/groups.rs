@@ -1949,3 +1949,217 @@ async fn an_actor_that_only_claimed_a_slot_cannot_select() {
         other => panic!("selected by the job's actor: {other:?}"),
     }
 }
+
+/// The code of the task's current handoff.
+async fn current(w: &World, t: &str) -> (String, CodeRef) {
+    let h = w
+        .svc
+        .get_task(&w.alice, t)
+        .await
+        .unwrap()
+        .latest_handoff
+        .unwrap();
+    (h.body, h.code.unwrap())
+}
+
+#[tokio::test]
+async fn a_selection_of_none_takes_back_an_earlier_selection() {
+    let w = world().await;
+    let t = task(&w).await;
+    // The group's base handoff is the task's handoff at creation.
+    w.svc.claim_task(&w.lead, &t, None, None).await.unwrap();
+    let mut h = handoff(&job(9), "## Done\nwork before the group");
+    h.agent = None;
+    h.code.as_mut().unwrap().branch = Some("task/web-1".into());
+    let base = w.svc.write_handoff(&w.lead, &t, &h).await.unwrap().id;
+    w.svc
+        .release_task(&w.lead, &t, Some(TaskState::Ready), None, None, false)
+        .await
+        .unwrap();
+    let mut g = new_group(&t, &gid(1), &["pi"]);
+    g.handoff_id = Some(base);
+    w.svc.create_group(&w.lead, &g).await.unwrap();
+    let a = run_slot(&w, &t, 0, Some(Verdict::Accept)).await;
+    w.clock.advance(MINUTE);
+    w.svc
+        .select_attempt(&w.lead, &selection(Some(&a), None))
+        .await
+        .unwrap();
+    assert_eq!(current(&w, &t).await.1.commit, commit(0));
+
+    // Twice: the second finds the first none's handoff current.
+    for _ in 0..2 {
+        w.clock.advance(MINUTE);
+        let ack = w
+            .svc
+            .select_attempt(&w.lead, &selection(None, None))
+            .await
+            .unwrap();
+        let latest = w.svc.get_task(&w.alice, &t).await.unwrap().latest_handoff;
+        assert_eq!(ack.handoff_id, Some(latest.unwrap().id));
+        let (body, code) = current(&w, &t).await;
+        assert_eq!(
+            code,
+            CodeRef {
+                repo: REPO.into(),
+                branch: Some("task/web-1".into()),
+                commit: BASE.into(),
+            }
+        );
+        assert_eq!(
+            body,
+            format!(
+                "Attempt group {}: no attempt was selected. Reason: smaller diff\n\n\
+                 ## Done\nwork before the group",
+                gid(1)
+            )
+        );
+        let d = w.svc.get_group(&w.alice, &gid(1)).await.unwrap();
+        assert_eq!(d.selection.unwrap().handoff_id, ack.handoff_id);
+    }
+}
+
+#[tokio::test]
+async fn a_selection_of_none_without_a_base_handoff_points_at_the_base_commit() {
+    let w = world().await;
+    let (t, ids) = finished_group(&w, &[Verdict::Accept]).await;
+    w.svc
+        .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
+        .await
+        .unwrap();
+    w.clock.advance(MINUTE);
+    w.svc
+        .select_attempt(&w.lead, &selection(None, None))
+        .await
+        .unwrap();
+    let (body, code) = current(&w, &t).await;
+    assert_eq!((code.branch, code.commit), (None, BASE.to_string()));
+    assert!(body.ends_with("The group has no base handoff.\n"), "{body}");
+}
+
+#[tokio::test]
+async fn a_selection_of_none_keeps_newer_work_current() {
+    let w = world().await;
+    let (t, ids) = finished_group(&w, &[Verdict::Accept]).await;
+    w.svc
+        .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
+        .await
+        .unwrap();
+    w.clock.advance(MINUTE);
+    w.svc.claim_task(&w.alice, &t, None, None).await.unwrap();
+    let mut h = handoff(&job(9), "## Done\nnewer work");
+    h.agent = None;
+    h.code.as_mut().unwrap().commit = commit(9);
+    w.svc
+        .release_task(&w.alice, &t, Some(TaskState::Review), None, Some(&h), false)
+        .await
+        .unwrap();
+    w.clock.advance(MINUTE);
+    let ack = w
+        .svc
+        .select_attempt(&w.lead, &selection(None, None))
+        .await
+        .unwrap();
+    assert_eq!(ack.handoff_id, None);
+    assert_eq!(current(&w, &t).await.1.commit, commit(9));
+}
+
+#[tokio::test]
+async fn a_selection_beside_another_open_group_is_refused() {
+    let w = world().await;
+    let (t, ids) = finished_group(&w, &[Verdict::Accept]).await;
+    create(&w, &t, &gid(2), &["pi"]).await;
+    for chosen in [Some(ids[0].as_str()), None] {
+        conflict(
+            w.svc
+                .select_attempt(&w.lead, &selection(chosen, None))
+                .await,
+            &gid(2),
+        );
+    }
+    w.svc.abandon_group(&w.lead, &gid(2), "x").await.unwrap();
+    w.svc
+        .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
+        .await
+        .unwrap();
+}
+
+/// One slot run as job 0 that leaves two group handoffs, then an attempt that
+/// names the older one. `session` is the older handoff's session id.
+async fn selected_body_naming_the_older_handoff(session: Option<String>) -> String {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(0)).await.unwrap();
+    let older = handoff(&job(0), "## Done\nnamed by the attempt");
+    let mut newer = handoff(&job(0), "## Done\nnewer");
+    let older = match session {
+        Some(_) => {
+            let id = w.svc.write_handoff(&w.pi, &t, &older).await.unwrap().id;
+            w.clock.advance(MINUTE);
+            w.svc
+                .release_task_job(
+                    &w.pi,
+                    &t,
+                    Some(TaskState::Review),
+                    None,
+                    Some(&newer),
+                    false,
+                    Some(&job(0)),
+                    None,
+                )
+                .await
+                .unwrap();
+            id
+        }
+        // Only a release can put a handoff with no session id in the group.
+        None => {
+            let mut older = older;
+            older.agent.as_mut().unwrap().session_id = None;
+            w.svc
+                .release_task_job(
+                    &w.pi,
+                    &t,
+                    Some(TaskState::Review),
+                    None,
+                    Some(&older),
+                    false,
+                    Some(&job(0)),
+                    None,
+                )
+                .await
+                .unwrap();
+            let id = w.svc.list_handoffs(&w.alice, &t, 1).await.unwrap()[0]
+                .id
+                .clone();
+            w.clock.advance(MINUTE);
+            newer.body = "## Done\nnewer".into();
+            w.svc.write_handoff(&w.pi, &t, &newer).await.unwrap();
+            id
+        }
+    };
+    let mut a = attempt(&t, Some(&job(0)), AttemptOutcome::Succeeded);
+    a.code = newer.code.clone();
+    a.handoff_id = Some(older);
+    let id = w.svc.record_attempt(&w.pi, &a).await.unwrap().id;
+    w.svc
+        .review_attempt(&w.lead, &t, &id, &review(Verdict::Accept))
+        .await
+        .unwrap();
+    w.svc
+        .select_attempt(&w.lead, &selection(Some(&id), None))
+        .await
+        .unwrap();
+    current(&w, &t).await.0
+}
+
+#[tokio::test]
+async fn the_selection_carries_the_handoff_the_attempt_names() {
+    for session in [Some(job(0)), None] {
+        let body = selected_body_naming_the_older_handoff(session.clone()).await;
+        assert!(
+            body.ends_with("## Done\nnamed by the attempt"),
+            "{session:?}: {body}"
+        );
+    }
+}

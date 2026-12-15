@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
-use super::groups::{GroupRow, fetch_group, group_row, visible_group};
+use super::groups::{GroupRow, fetch_group, group_row, live_group, visible_group};
 use super::handoffs::{MAX_HANDOFF_BYTES, check_len, insert_handoff};
 use super::tasks::{fetch_task, scope};
 use super::{Service, new_id, push_visible};
@@ -191,22 +191,51 @@ fn ranked(
     Ok(given.to_vec())
 }
 
-/// The body of a selection handoff: a first line naming the group, the chosen
-/// attempt and the reason, then the attempt's handoff, cut to fit
-/// [`MAX_HANDOFF_BYTES`].
+/// The body of a selection handoff for a chosen attempt: a first line naming
+/// the group, the attempt and the reason, then the attempt's handoff.
 fn selection_body(group: &str, attempt: &str, reason: &str, handoff: Option<&str>) -> String {
-    let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
-    let first =
-        format!("Attempt group {group}: attempt {attempt} was selected. Reason: {reason}\n\n");
-    let Some(handoff) = handoff else {
-        return format!("{first}The attempt has no handoff.\n");
+    let first = format!(
+        "Attempt group {group}: attempt {attempt} was selected. Reason: {}\n\n",
+        one_line(reason)
+    );
+    with_first_line(
+        first,
+        handoff,
+        "The attempt has no handoff.\n",
+        "\n\n[The attempt's handoff is cut here to fit the handoff size limit.]\n",
+    )
+}
+
+/// The body of a selection handoff that takes an earlier selection back: a
+/// first line, then the group's base handoff.
+fn none_body(group: &str, reason: &str, base: Option<&str>) -> String {
+    let first = format!(
+        "Attempt group {group}: no attempt was selected. Reason: {}\n\n",
+        one_line(reason)
+    );
+    with_first_line(
+        first,
+        base,
+        "The group has no base handoff.\n",
+        "\n\n[The base handoff is cut here to fit the handoff size limit.]\n",
+    )
+}
+
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `first` followed by `rest`, or by `absent`, cut with the line `cut` to fit
+/// [`MAX_HANDOFF_BYTES`].
+fn with_first_line(first: String, rest: Option<&str>, absent: &str, cut: &str) -> String {
+    let Some(rest) = rest else {
+        return first + absent;
     };
-    if first.len() + handoff.len() <= MAX_HANDOFF_BYTES {
-        return first + handoff;
+    if first.len() + rest.len() <= MAX_HANDOFF_BYTES {
+        return first + rest;
     }
-    const CUT: &str = "\n\n[The attempt's handoff is cut here to fit the handoff size limit.]\n";
-    let end = handoff.floor_char_boundary(MAX_HANDOFF_BYTES - first.len() - CUT.len());
-    format!("{first}{}{CUT}", &handoff[..end])
+    let end = rest.floor_char_boundary(MAX_HANDOFF_BYTES - first.len() - cut.len());
+    format!("{first}{}{cut}", &rest[..end])
 }
 
 /// The chosen attempt's handoff: the one it names, else the newest one its
@@ -265,6 +294,46 @@ async fn newest_selection(
     }))
 }
 
+/// The handoff a selection of none writes. There is one only when the task's
+/// current handoff is the one the group's previous selection wrote, which
+/// would otherwise keep an attempt nobody chose as the task's next base. A
+/// newer handoff stays current.
+async fn base_handoff(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    g: &GroupRow,
+    reason: &str,
+) -> Result<Option<(CodeRef, String)>> {
+    let Some(previous) = newest_selection(conn, &g.id)
+        .await?
+        .and_then(|s| s.handoff_id)
+    else {
+        return Ok(None);
+    };
+    let current: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM handoffs WHERE task_id = ? AND group_id IS NULL \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(task_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if current != Some(previous) {
+        return Ok(None);
+    }
+    let base: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT body, branch FROM handoffs WHERE id = ?")
+            .bind(&g.handoff_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let (body, branch) = base.map_or((None, None), |(body, branch)| (Some(body), branch));
+    let code = CodeRef {
+        repo: g.repo.clone(),
+        branch,
+        commit: g.base_commit.clone(),
+    };
+    Ok(Some((code, none_body(&g.id, reason, body.as_deref()))))
+}
+
 /// Refuse a selection the group's or the task's state does not allow.
 async fn check_selectable(
     conn: &mut SqliteConnection,
@@ -308,6 +377,14 @@ async fn check_selectable(
             )));
         }
     }
+    if let Some(live) = live_group(conn, &task.id).await?
+        && live.id != g.id
+    {
+        return Err(Error::Conflict(format!(
+            "{} has attempt group {} ({}); select once it is finished or abandoned",
+            task.reference, live.id, live.state
+        )));
+    }
     if ran_a_job(conn, &task.id, &g.id, &actor.id).await? {
         return Err(Error::Forbidden(format!(
             "{} ran a job of group {}; another actor selects",
@@ -331,8 +408,9 @@ async fn check_selectable(
 impl Service {
     /// Record which of a group's attempts goes forward. With one chosen, it
     /// writes the task's current handoff from it; with none, the task goes to
-    /// ready. A later call records another selection, which then counts.
-    /// Nothing is deleted.
+    /// ready, and if an earlier selection's handoff is still current it writes
+    /// one at the group's base. A later call records another selection, which
+    /// then counts. Nothing is deleted.
     pub async fn select_attempt(&self, actor: &Actor, new: &NewSelection) -> Result<SelectionAck> {
         let group = new.group.trim();
         check_len("group", group)?;
@@ -393,7 +471,7 @@ impl Service {
         let ranking = ranked(new.ranking.as_deref(), &accepted, chosen_id)?;
 
         let mut state = task.state.clone();
-        let handoff_id = match chosen {
+        let written = match chosen {
             Some(a) => {
                 let code = a.code().ok_or_else(|| {
                     Error::Conflict(format!(
@@ -402,8 +480,17 @@ impl Service {
                     ))
                 })?;
                 let body = attempt_handoff(&mut tx, group, a).await?;
+                Some((code, selection_body(group, &a.id, reason, body.as_deref())))
+            }
+            None => {
+                state = "ready".into();
+                base_handoff(&mut tx, &task.id, &g, reason).await?
+            }
+        };
+        let handoff_id = match written {
+            Some((code, body)) => {
                 let handoff = NewHandoff {
-                    body: selection_body(group, &a.id, reason, body.as_deref()),
+                    body,
                     code: Some(code),
                     agent: Some(AgentInfo {
                         agent: agent.into(),
@@ -416,10 +503,7 @@ impl Service {
                 let h = insert_handoff(self, &mut tx, actor, &task, &handoff, None).await?;
                 Some(h.id)
             }
-            None => {
-                state = "ready".into();
-                None
-            }
+            None => None,
         };
         let now = self.clock.now();
         // A handoff alone leaves `updated_at`, which dates the task's review
