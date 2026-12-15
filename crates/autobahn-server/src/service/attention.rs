@@ -342,8 +342,9 @@ impl Service {
     /// - `proposed`: open tasks created by a held actor and not yet accepted;
     ///   since is the task's creation, and `why` names the creator. A
     ///   declined (canceled) proposed task is not listed, nor is a research
-    ///   flag (`OPEN_FLAG`: labelled `research-flag` by an actor with
-    ///   `files_flags` on).
+    ///   flag (`OPEN_FLAG`: labelled `research-flag`, created by an actor
+    ///   with `files_flags` on, and with a title, body, acceptance and labels
+    ///   that no other actor has changed).
     pub async fn attention(
         &self,
         actor: &Actor,

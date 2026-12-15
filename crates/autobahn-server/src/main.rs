@@ -162,8 +162,9 @@ enum Cmd {
         claim: Claim,
     },
     /// Set whether an actor files research flags: on, and a proposed task it
-    /// created that carries the research-flag label is a flag, left out of
-    /// attention and the "Needs you" badge and counted in the brief's inbox
+    /// created that carries the research-flag label, and whose title, body,
+    /// acceptance and labels no other actor has changed, is a flag, left out
+    /// of attention and the "Needs you" badge and counted in the brief's inbox
     /// and the overview's research flags column. Off by default. Takes
     /// effect on the next request; turning it off returns the actor's open
     /// flags to attention as ordinary proposed tasks.

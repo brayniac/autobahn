@@ -55,7 +55,8 @@ and a `v<digit>` tag builds the server's Debian package.
 - autobahn-server: research flags (AB-545). A research flag is an open
   proposed task labelled `research-flag` whose creator has the new
   per-actor `files_flags` setting on (`actor-flags HANDLE [--agent NAME]
-  on|off`). `attention` leaves flags out, so they do not set the overview's
+  on|off`), and whose title, body, acceptance and labels no other actor has
+  changed. `attention` leaves flags out, so they do not set the overview's
   "Needs you" badge; other proposed tasks still do. `search_tasks` and
   `GET /api/tasks` take `proposed` (true: only proposed tasks, open or
   declined; false: none; omitted: both). `project_brief` (full and brief)

@@ -405,7 +405,8 @@ impl Service {
 
     /// Set whether `handle`'s human actor, or its agent actor `agent`, files
     /// research flags: whether a proposed task it created that carries the
-    /// `research-flag` label counts as a flag, left out of `attention` and
+    /// `research-flag` label, and whose title, body, acceptance and labels no
+    /// other actor has changed, counts as a flag, left out of `attention` and
     /// counted in the brief's inbox. Bootstrap operation; no actor check.
     /// Returns the actor and the setting as stored.
     pub async fn set_actor_files_flags(

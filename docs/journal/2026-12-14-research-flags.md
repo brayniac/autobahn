@@ -412,6 +412,22 @@ filter, 29-31 ms without (now in `docs/design.md`). Answered after it:
 - `docs/design.md`: the intake gate no longer calls the paper finder held,
   and the activity filter's cost is the measurement above (e65b55b).
 
+Review of 64e083e (a fresh `/cs:review`): no code defect found; attempt
+01a27764 was recorded as rejected for doc and test gaps. Answered in the
+commit that adds this paragraph:
+
+- Eight definitions of a flag (README, CHANGELOG, `actor-flags --help`,
+  the `attention` tool description, `Inbox.flags`, two service doc
+  comments, the test file header) left out the edit rule. All state it now.
+- Nothing tested that accept and decline are not text edits. Added
+  `an_accepted_flag_its_creator_edits_is_still_a_flag` and
+  `a_declined_and_reopened_flag_its_creator_edits_is_still_a_flag`. Counting
+  `task_accepted` events in `OPEN_FLAG` fails both; counting state changes
+  fails the second (one run each).
+- A work column's "+N more" link keeping `?proposed=false` was untested.
+  `the_board_shows_the_inbox_apart` asserts it, and fails when the link is
+  built without the filter (one run).
+
 ## Left to do
 
 - Implementation tasks 2 to 9 in the design's order: `propose-tasks`, the

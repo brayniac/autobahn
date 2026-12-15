@@ -220,8 +220,9 @@ pub struct Inbox {
     #[serde(serialize_with = "ts::ser_opt")]
     #[schemars(with = "Option<String>")]
     pub oldest_task: Option<i64>,
-    /// How many of them are research flags: labelled `research-flag` and
-    /// created by an actor that files flags.
+    /// How many of them are research flags: labelled `research-flag`,
+    /// created by an actor that files flags, and with a title, body,
+    /// acceptance and labels that no other actor has changed.
     pub flags: i64,
     /// When the oldest flag was created (RFC 3339); null if none.
     #[serde(serialize_with = "ts::ser_opt")]

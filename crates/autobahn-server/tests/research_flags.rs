@@ -1,7 +1,8 @@
 //! Research flags (AB-545; docs/design.md, "Research flags"): open proposed
 //! tasks are the inbox, out of the brief's lists, counts and activity, the
 //! board's backlog and the overview's backlog; flags (proposed, labelled
-//! `research-flag`, created by an actor with `files_flags` on) also leave
+//! `research-flag`, created by an actor with `files_flags` on, and with a
+//! title, body, acceptance and labels no other actor has changed) also leave
 //! `attention` and the "Needs you" badge. `search_tasks` gains `proposed`.
 
 use std::borrow::Cow;
@@ -451,6 +452,56 @@ async fn a_flag_edited_by_another_actor_returns_to_attention() {
     assert_eq!(b.inbox.flags, 0);
 }
 
+/// Accepting a flag is not a text edit: one the lead accepts and the creator
+/// then edits, which re-proposes it, is still a flag.
+#[tokio::test]
+async fn an_accepted_flag_its_creator_edits_is_still_a_flag() {
+    let w = world().await;
+    let task = flag(&w, "RES", "2412.00013").await;
+    accept(&w, &task).await;
+    creator_edits_and_it_is_a_flag(&w, &task).await;
+}
+
+/// Declining by state alone is not a text edit either: a declined flag the
+/// lead reopens with `accept_task` and the creator then edits is still a flag.
+#[tokio::test]
+async fn a_declined_and_reopened_flag_its_creator_edits_is_still_a_flag() {
+    let w = world().await;
+    let task = flag(&w, "RES", "2412.00014").await;
+    w.svc
+        .update_task(
+            &w.lead,
+            &task,
+            TaskPatch {
+                state: Some(TaskState::Canceled),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    accept(&w, &task).await;
+    creator_edits_and_it_is_a_flag(&w, &task).await;
+}
+
+async fn creator_edits_and_it_is_a_flag(w: &World, task: &str) {
+    w.svc
+        .update_task(
+            &w.papers,
+            task,
+            TaskPatch {
+                body: Some("the creator's later edit".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(w.svc.resolve_task(&w.lead, task).await.unwrap().proposed);
+    let items = w.svc.attention(&w.lead, Some("RES")).await.unwrap();
+    assert!(proposed_items(&items).is_empty(), "{items:?}");
+    let b = w.svc.project_brief(&w.lead, "RES").await.unwrap();
+    assert_eq!(b.inbox.flags, 1);
+}
+
 /// `search_tasks` and `GET /api/tasks` take `proposed`: true for proposed
 /// tasks (open or declined), false for the rest, omitted for both.
 #[tokio::test]
@@ -896,6 +947,15 @@ async fn the_board_shows_the_inbox_apart() {
         assert_eq!(back["count"], 1, "{q}: {back}");
         assert_eq!(card_refs(back), std::slice::from_ref(&backlog), "{q}");
     }
+
+    // A work column's "+N more" link keeps ?proposed=false.
+    for i in 0..21 {
+        task_by(&w, &w.lead, "RES", &format!("Ready {i}"), TaskState::Ready).await;
+    }
+    let data = page_data(&w, "/p/RES?proposed=false").await;
+    let ready = column(&data, "Ready").unwrap();
+    assert_eq!(ready["more"]["count"], 1, "{ready}");
+    assert_eq!(ready["more"]["href"], "/p/RES?state=ready&proposed=false");
 }
 
 /// Past 500 open proposed tasks, `?proposed=true` says it shows the first
