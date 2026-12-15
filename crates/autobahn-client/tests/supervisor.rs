@@ -2688,7 +2688,7 @@ fn the_job_end_sweep_waits_for_a_process_it_cannot_signal_to_exit() {
     // A marked sleeper working outside the job: found by its environment,
     // and never signalled, because the sweep signals nothing outside its
     // scope. Its end stands for the pending kill taking effect.
-    let mut sleeper = || {
+    let sleeper = || {
         let argv = sleeper_argv();
         Command::new(&argv[0])
             .args(&argv[1..])
