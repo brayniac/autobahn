@@ -1,0 +1,17 @@
+[Unit]
+Description=Start researcher-post.service every 2 minutes
+Documentation=https://github.com/brayniac/autobahn/tree/main/crates/researcher
+
+[Timer]
+# Every 2 minutes from :00. OnUnitActiveSec= alone would count from the
+# service's last activation, so a timer enabled before the service ever
+# ran would never fire.
+OnCalendar=*:0/2
+# The default accuracy of 1 minute would stretch the 2 minutes.
+AccuracySec=1s
+# No Persistent=: the next start covers one missed while the machine was
+# off.
+
+# Installed disabled: systemctl enable --now researcher-post.timer.
+[Install]
+WantedBy=timers.target

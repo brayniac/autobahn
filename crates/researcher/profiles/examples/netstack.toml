@@ -1,0 +1,116 @@
+# Example research profile for a made-up project: a user-space TCP stack.
+# The project, its measurements and its numbers are invented, to show the
+# shape and length of a profile (docs/profile-brief.md). The tests load it.
+# `researcher profile check` validates it.
+# Top-level keys go above the first [[problems]], and [[implementations]]
+# after the last problem: TOML assigns every key after a [[...]] header to
+# that entry.
+
+name = "netstack"
+autobahn = "NET"
+title = "Netstack: a user-space TCP stack for a request-response server"
+sources = ["netstack"]
+
+summary = """
+Netstack is a user-space TCP/IP stack that a request-response server links
+in place of the kernel's sockets. It polls one NIC queue per core, runs each
+connection to completion on the core that received it, and is measured
+against the kernel stack on the same hardware. Open: loss recovery for short
+responses, how far it scales across cores, and the cost of interrupts when
+load is light.
+"""
+
+# arXiv categories the recall stage scans for this profile.
+categories = ["cs.NI", "cs.OS", "cs.DC", "cs.PF"]
+
+# Topics that match the keywords but would not help.
+exclude = [
+  "Congestion control for long-lived bulk transfers across the wide area",
+  "Network stacks for microcontrollers",
+]
+
+# Rules for this project's verdicts, given to the judge after the general
+# rules.
+criteria = """
+Strong: the paper's mechanism runs in a host network stack and the paper
+measures latency or throughput of short request-response exchanges.
+Weak: the mechanism is in a switch or NIC but its effect on the host stack
+is measured. None: wide-area or bulk-transfer congestion control.
+"""
+
+# arXiv ids of papers already known to be relevant.
+seeds = []
+
+[[problems]]
+name = "Tail loss on short responses"
+detail = """
+A response that fits in one or two segments gets no duplicate ACKs when its
+last segment is lost, so the stack waits for the retransmission timeout. In
+the example measurements, one loss in ten thousand segments moved the 99.9th
+percentile from 80 microseconds to 4 milliseconds. A tail loss probe is not
+built. Useful: tail loss probes and RACK-style recovery in small stacks, and
+how to choose their timers when round trips are a few tens of microseconds.
+"""
+keywords = [
+  "tail loss probe",
+  "RACK-TLP",
+  "retransmission timeout",
+  "datacenter TCP",
+  "tail latency",
+]
+
+[[problems]]
+name = "Scaling across cores with one queue per core"
+detail = """
+Each core owns one NIC queue and the connections hashed to it. Throughput
+grows with cores up to eight and then flattens, and it is not known whether
+the limit is the NIC's flow steering, cache traffic between cores or the
+shared timer wheel. Useful: per-core network stacks, measurements of where
+multi-queue stacks stop scaling, and designs that steer flows to cores
+without a shared structure.
+"""
+keywords = [
+  "per-core network stack",
+  "receive side scaling",
+  "flow steering",
+  "multi-queue NIC",
+  "run-to-completion",
+]
+
+[[problems]]
+name = "Polling cost at light load"
+detail = """
+Every core polls its queue whether or not packets arrive, so an idle server
+uses as many cores as a busy one. Switching to interrupts below a threshold
+was tried and added 30 microseconds to the median at the switch point.
+Useful: hybrid polling and interrupt designs, adaptive polling intervals,
+and energy measurements of polled stacks at low load.
+"""
+keywords = [
+  "busy polling",
+  "interrupt coalescing",
+  "adaptive polling",
+  "energy efficiency",
+  "kernel bypass",
+]
+
+[[implementations]]
+name = "One NIC queue per core, run to completion"
+detail = """
+Each core receives on its own queue, processes the request and sends the
+response before it polls again, with no handoff between cores. It is on by
+default. It removed locks from the data path and halved median latency
+against the kernel stack in the example measurements. A paper that keeps
+this model and scales further would improve on it.
+"""
+keywords = ["run-to-completion", "per-core queues", "kernel bypass"]
+
+[[implementations]]
+name = "A hashed timer wheel shared by all cores"
+detail = """
+Retransmission and delayed-ACK timers live in one hashed timer wheel that
+every core updates under a lock. It is simple and on by default, and it is
+one of the suspects for the scaling limit above eight cores. A per-core or
+lock-free timer design measured in a network stack would improve on it.
+"""
+keywords = ["timer wheel", "TCP timers", "lock contention"]

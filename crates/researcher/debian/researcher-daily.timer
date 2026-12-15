@@ -1,0 +1,13 @@
+[Unit]
+Description=Start researcher-daily.service every day at 14:00 UTC
+Documentation=https://github.com/brayniac/autobahn/tree/main/crates/researcher
+
+[Timer]
+OnCalendar=*-*-* 14:00:00 UTC
+# A start missed while the machine was off runs at the next boot.
+Persistent=true
+
+# The package installs this timer disabled: systemctl enable --now
+# researcher-daily.timer starts the schedule.
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,25 @@
+# received 2026-12-07T20:48:03Z
+# GET https://oaipmh.arxiv.org/oai?verb=ListRecords&resumptionToken=verb=ListRecords&metadataPrefix=arXivRaw&from=2026-12-03&until=2026-12-03&set=cs&skip=1300
+HTTP/2 200 
+x-cloud-trace-context: 72e1aafcc8a173226956898abc8e29e1
+via: 1.1 google, 1.1 varnish, 1.1 varnish, 1.1 varnish
+content-type: text/xml
+server: Google Frontend
+accept-ranges: bytes
+age: 0
+date: Mon, 07 Dec 2026 20:48:03 GMT
+x-served-by: cache-lga-kjfk8660043-LGA, cache-lga-kjfk8660043-LGA, cache-lga-kjfk8660043-LGA, cache-bfi-kbfi7400056-BFI
+x-cache: MISS, MISS, MISS
+x-timer: S1796676483.278458,VS0,VE169
+content-length: 645
+
+<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/" 
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://www.openarchives.org/OAI/2.0/ http://www.openarchives.org/OAI/2.0/OAI-PMH.xsd">
+    <responseDate>2026-12-07T20:48:03Z</responseDate>
+                <request>http://oaipmh.arxiv.org/oai</request>
+
+
+    <error code='badArgument'>The request includes illegal arguments, is missing required arguments, includes a repeated argument, or values for arguments have an illegal syntax. Reason: No other paramters allowed with resumptionToken</error>
+</OAI-PMH>

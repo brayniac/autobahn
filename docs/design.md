@@ -26,6 +26,12 @@ same audit record whichever interface it came through.
   git checkpoint and pickup, and dispatches headless workers under the
   person's billing policy (see "Local client" and "Dispatch" below).
 - `autobahn-types` holds the types both serialize.
+- `researcher` (`crates/researcher`) is a separate program, the research
+  tool: it harvests arXiv metadata, judges new papers against research
+  profiles with a local model, and files the ones it flags as tasks. It
+  talks to the server only through `/mcp`, with its own agent token, and has
+  its own version, `.deb`, database and upgrade steps
+  (`crates/researcher/README.md`). See "Research flags".
 
 ## Data model
 
@@ -211,9 +217,9 @@ owner are at the end of this section.
 
 ### What a flag is
 
-A research tool, kept in a separate private repository, judges arXiv papers
-against a project's profile and files each paper it flags as a task in that
-project with `create_task`:
+The research tool (`crates/researcher`) judges arXiv papers against a
+project's profile and files each paper it flags as a task in that project
+with `create_task`:
 
 - title `research: <paper title>`; the body holds the arXiv link, the
   abstract and the question "Is this paper relevant to KEY";
@@ -616,8 +622,7 @@ answered, or a decline of changed text produces a wrong answer.
 
 ### Research-tool changes
 
-Each is a task in the research tool's own project and repository, except
-the admin step. The research tool runs one token per instance, and each
+Each is a change to `crates/researcher`, except the admin step. The research tool runs one token per instance, and each
 instance posts to its own autobahn server (its `docs/design-feedback.md`),
 so steps 1 and 2 apply on each server it posts to.
 
@@ -951,8 +956,8 @@ returns a bare array with no place for `next_cursor`.
 
 ### Implementation tasks to file
 
-In order. Tasks 1, 2, 6, 7, 8 and 9 are AB; 3 is the research tool's
-project; 4 and 5 are admin steps for the owner.
+In order. Tasks 1, 2, 6, 7, 8 and 9 are AB; 3 is in
+`crates/researcher`; 4 and 5 are admin steps for the owner.
 
 1. AB server and web UI: the `files_flags` actor setting, its migration
    and `actor-flags`; the `proposed` filter on
@@ -1309,7 +1314,7 @@ one project is added.
 - A typed column on `tasks` (`kind`, added with `ALTER TABLE ... ADD COLUMN`
   as `proposed` was in 0014): no rebuild, and `update_task` cannot clear it
   by replacing labels. It still needs a migration, a `create_task` field the
-  research tool must set (a change in its repository, after the server), and
+  research tool must set (a change in `crates/researcher`, released after the server), and
   the same reader changes as option 3. Resistance to removal is not wanted
   here: a lead who removes `research-flag` means the task is now work. The
   intake gate chose a column over a label for the opposite reason
