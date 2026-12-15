@@ -745,7 +745,14 @@ async fn project(
     // leaves the board empty with a note, not an error; the slug is checked
     // against the project's workstreams first so an invalid slug never
     // reaches the service's validation.
-    let ws_sel = selection(q.ws.as_deref());
+    let ws_sel = match selection(q.ws.as_deref()) {
+        Some(s) if s != "-" => Some(
+            svc.resolve_workstream_slug(&p.id, &key, &s)
+                .await?
+                .unwrap_or(s),
+        ),
+        other => other,
+    };
     let ws_known = ws_sel
         .as_deref()
         .is_some_and(|s| s == "-" || workstreams.iter().any(|w| w.slug == s));
@@ -1312,9 +1319,11 @@ async fn doc_data(
     let v = viewer();
     let hidden = Hidden::load(svc, &v, ui).await?;
     let p = hidden.project(svc, &v, project).await?;
+    // Pass the project key as typed so read_doc applies a merged key's
+    // doc_prefix instead of reading the destination's own doc at `path`.
     let scope = DocScope {
         customer: None,
-        project: Some(p.key.clone()),
+        project: Some(project.to_string()),
     };
     let d = svc.read_doc(&v, &scope, path, None).await?;
     Ok(app::DocData {

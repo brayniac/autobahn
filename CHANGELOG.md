@@ -36,11 +36,15 @@ and a `v<digit>` tag builds the server's Debian package.
   actor, so nothing counts as a research flag until an admin runs
   `actor-flags`. Deploy this release before the research tool's actor is
   made held (docs/design.md, "Research flags", upgrade order).
-- autobahn-server: migration 0020 adds the `task_ref_aliases` table and
-  columns on `projects`, `project_key_aliases` and `tasks` for
-  `project-merge`. It changes no existing row. After a merge, a 0.1.26 server
-  would resolve the source's refs to the wrong tasks, so going back to it
-  needs the backup from before the merge.
+- autobahn-server: migration 0020 adds the `task_ref_aliases` and
+  `workstream_slug_aliases` tables and columns on `projects`,
+  `project_key_aliases` and `tasks` for `project-merge`. It changes no
+  existing row. A 0.1.26 server refuses to start on the migrated database
+  because sqlx reports the unknown migration, so going back to it needs the
+  backup from before the migration. Refs can resolve to the wrong task only
+  if a 0.1.26 `serve` process is still running during the merge; upgrade and
+  restart `serve` before running `project-merge` (including `--dry-run`,
+  which applies pending migrations).
 
 ### Added
 

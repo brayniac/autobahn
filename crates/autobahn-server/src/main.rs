@@ -332,8 +332,8 @@ enum Cmd {
         /// exported.
         #[arg(long)]
         force_training: bool,
-        /// Make the same checks and print the same report, and write
-        /// nothing.
+        /// Make the same checks and print the same report; applies pending
+        /// migrations and changes nothing else.
         #[arg(long)]
         dry_run: bool,
     },

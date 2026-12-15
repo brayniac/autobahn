@@ -997,5 +997,398 @@ async fn withheld_tasks_stay_withheld() {
     assert!(exported(&w).await.is_empty());
 }
 
+/// After a chain of merges (`OLD` -> `NEW` -> `TOP`), refusing a write to
+/// `OLD_MERGED` follows `merged_into` to `TOP` instead of naming `NEW_MERGED`.
+#[tokio::test]
+async fn refusal_after_a_second_merge_names_the_final_project() {
+    let w = world().await;
+    w.svc
+        .create_project(&w.alice, "acme", "TOP", "Top", "", None)
+        .await
+        .unwrap();
+    merge(&w, "OLD", "NEW").await;
+    merge(&w, "NEW", "TOP").await;
+
+    for key in ["OLD_MERGED", "NEW_MERGED"] {
+        let e = w
+            .svc
+            .create_task(
+                &w.alice,
+                NewTask {
+                    project: key.into(),
+                    title: "t".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        match e {
+            Error::Conflict(msg) => {
+                assert!(msg.contains("merged into TOP"), "{key}: {msg}");
+                assert!(msg.contains("with project TOP"), "{key}: {msg}");
+                assert!(!msg.contains("into NEW_MERGED"), "{key}: {msg}");
+                assert!(!msg.contains("project NEW_MERGED"), "{key}: {msg}");
+            }
+            other => panic!("{key}: {other:?}"),
+        }
+    }
+}
+
+/// Colliding workstream slugs in `create_task` and `update_task`: a merged key
+/// (or an old task ref) picks the moved workstream, while the destination's
+/// key (or current ref) picks the destination's, and a slug with no alias
+/// falls back to the destination.
+#[tokio::test]
+async fn create_task_and_update_task_resolve_colliding_workstreams_under_old_keys() {
+    use autobahn_server::service::TaskPatch;
+
+    let w = world().await;
+    workstream(&w, "NEW", "core").await;
+    workstream(&w, "NEW", "ops").await;
+    workstream(&w, "OLD", "core").await;
+    task(&w, "OLD", "old none", None).await;
+    merge(&w, "OLD", "NEW").await;
+
+    for (proj, slug, want) in [
+        ("OLD", "core", "old-core"),
+        ("old", "CORE", "old-core"),
+        ("NEW", "core", "core"),
+        ("OLD", "ops", "ops"),
+        ("OLD", "old-core", "old-core"),
+    ] {
+        let created = w
+            .svc
+            .create_task(
+                &w.alice,
+                NewTask {
+                    project: proj.into(),
+                    title: format!("created {proj} {slug}"),
+                    state: Some(TaskState::Ready),
+                    workstream: Some(slug.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            created.workstream.as_deref(),
+            Some(want),
+            "create_task {proj} {slug}"
+        );
+    }
+
+    // update_task uses the key from the task ref: `OLD-1` picks `old-core`,
+    // while `NEW-1` picks `core`.
+    let t = w
+        .svc
+        .update_task(
+            &w.alice,
+            "OLD-1",
+            TaskPatch {
+                workstream: Some("core".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(t.reference, "NEW-1");
+    assert_eq!(t.workstream.as_deref(), Some("old-core"));
+    let t = w
+        .svc
+        .update_task(
+            &w.alice,
+            "NEW-1",
+            TaskPatch {
+                workstream: Some("core".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(t.workstream.as_deref(), Some("core"));
+}
+
+/// `update_workstream` under a merged key acts on the moved workstream on a
+/// colliding slug, leaving the destination's untouched, and falls back to the
+/// destination when there is no alias.
+#[tokio::test]
+async fn update_workstream_resolves_colliding_slug_under_old_key() {
+    let w = world().await;
+    workstream(&w, "NEW", "core").await;
+    workstream(&w, "NEW", "ops").await;
+    workstream(&w, "OLD", "core").await;
+    merge(&w, "OLD", "NEW").await;
+
+    let updated = w
+        .svc
+        .update_workstream(
+            &w.alice,
+            "OLD",
+            "core",
+            WorkstreamPatch {
+                name: Some("Old Core Updated".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.slug, "old-core");
+    assert_eq!(updated.name, "Old Core Updated");
+
+    let list = w.svc.list_workstreams(&w.alice, "NEW", None).await.unwrap();
+    assert_eq!(
+        list.iter().find(|ws| ws.slug == "core").unwrap().name,
+        "NEW core"
+    );
+
+    let updated_ops = w
+        .svc
+        .update_workstream(
+            &w.alice,
+            "OLD",
+            "ops",
+            WorkstreamPatch {
+                name: Some("Ops Updated".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_ops.slug, "ops");
+    assert_eq!(updated_ops.name, "Ops Updated");
+}
+
+/// `search_tasks`, `search_tasks_page` and `workstream_state_counts` under a
+/// merged key filter to the moved workstream on a colliding slug, and fall
+/// back to the destination's slug when there is no alias.
+#[tokio::test]
+async fn search_tasks_and_counts_resolve_colliding_workstream_under_old_key() {
+    let w = world().await;
+    workstream(&w, "NEW", "core").await;
+    workstream(&w, "NEW", "ops").await;
+    workstream(&w, "OLD", "core").await;
+    task(&w, "NEW", "new core 1", Some("core")).await;
+    task(&w, "NEW", "new core 2", Some("core")).await;
+    task(&w, "NEW", "new ops 1", Some("ops")).await;
+    task(&w, "OLD", "old core 1", Some("core")).await;
+    merge(&w, "OLD", "NEW").await;
+
+    let old_core = w
+        .svc
+        .search_tasks(
+            &w.alice,
+            &TaskFilter {
+                project: Some("OLD".into()),
+                workstream: Some("core".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(old_core.len(), 1);
+    assert_eq!(old_core[0].workstream.as_deref(), Some("old-core"));
+
+    let (paged, _) = w
+        .svc
+        .search_tasks_page(
+            &w.alice,
+            &TaskFilter {
+                project: Some("OLD".into()),
+                workstream: Some("core".into()),
+                ..Default::default()
+            },
+            "",
+        )
+        .await
+        .unwrap();
+    assert_eq!(paged.len(), 1);
+    assert_eq!(paged[0].workstream.as_deref(), Some("old-core"));
+
+    let counts = w
+        .svc
+        .workstream_state_counts(&w.alice, "OLD", "core")
+        .await
+        .unwrap();
+    assert_eq!(counts.get("ready").copied(), Some(1));
+
+    let new_core = w
+        .svc
+        .search_tasks(
+            &w.alice,
+            &TaskFilter {
+                project: Some("NEW".into()),
+                workstream: Some("core".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(new_core.len(), 2);
+    assert!(
+        new_core
+            .iter()
+            .all(|t| t.workstream.as_deref() == Some("core"))
+    );
+
+    let fallback = w
+        .svc
+        .search_tasks(
+            &w.alice,
+            &TaskFilter {
+                project: Some("OLD".into()),
+                workstream: Some("ops".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].workstream.as_deref(), Some("ops"));
+}
+
+/// Workstream slug aliases survive a rename before the merge and a second
+/// merge that renames both a previously-colliding slug and a slug that did
+/// not collide in the first merge.
+#[tokio::test]
+async fn workstream_aliases_survive_a_second_merge_that_renames_again() {
+    use autobahn_server::service::TaskPatch;
+
+    let w = world().await;
+    w.svc
+        .create_project(&w.alice, "acme", "TOP", "Top", "", None)
+        .await
+        .unwrap();
+    workstream(&w, "NEW", "core").await;
+    workstream(&w, "OLD", "core").await;
+    workstream(&w, "OLD", "search").await;
+    // Rename OLD -> MID so both keys get alias rows at the first merge.
+    w.svc.rename_project("OLD", "MID", false).await.unwrap();
+    task(&w, "MID", "old core 1", Some("core")).await;
+    task(&w, "MID", "old search 1", Some("search")).await;
+    task(&w, "MID", "old none", None).await;
+    task(&w, "NEW", "new core 1", Some("core")).await;
+    merge(&w, "MID", "NEW").await;
+    // MID's `core` became `mid-core`; `search` was not renamed.
+
+    // TOP has `core`, `mid-core` and `search`, so the second merge renames
+    // all three of NEW's workstreams.
+    workstream(&w, "TOP", "core").await;
+    workstream(&w, "TOP", "mid-core").await;
+    workstream(&w, "TOP", "search").await;
+    task(&w, "TOP", "top core", Some("core")).await;
+    task(&w, "TOP", "top mid-core", Some("mid-core")).await;
+    task(&w, "TOP", "top search", Some("search")).await;
+    merge(&w, "NEW", "TOP").await;
+
+    for (proj, slug, want) in [
+        ("OLD", "core", "new-mid-core"),
+        ("MID", "core", "new-mid-core"),
+        ("OLD", "search", "new-search"),
+        ("NEW", "core", "new-core"),
+        ("NEW", "mid-core", "new-mid-core"),
+        ("NEW", "search", "new-search"),
+        ("TOP", "core", "core"),
+        ("TOP", "mid-core", "mid-core"),
+        ("TOP", "search", "search"),
+    ] {
+        let created = w
+            .svc
+            .create_task(
+                &w.alice,
+                NewTask {
+                    project: proj.into(),
+                    title: format!("after2 {proj} {slug}"),
+                    state: Some(TaskState::Ready),
+                    workstream: Some(slug.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            created.workstream.as_deref(),
+            Some(want),
+            "create_task {proj} {slug}"
+        );
+    }
+
+    let w1 = w
+        .svc
+        .update_workstream(
+            &w.alice,
+            "OLD",
+            "core",
+            WorkstreamPatch {
+                name: Some("Twice Renamed".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(w1.slug, "new-mid-core");
+    let w2 = w
+        .svc
+        .update_workstream(
+            &w.alice,
+            "OLD",
+            "search",
+            WorkstreamPatch {
+                name: Some("Renamed On Second Merge".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(w2.slug, "new-search");
+    let top_ws = w.svc.list_workstreams(&w.alice, "TOP", None).await.unwrap();
+    assert_eq!(
+        top_ws.iter().find(|ws| ws.slug == "search").unwrap().name,
+        "TOP search"
+    );
+    assert_eq!(
+        top_ws.iter().find(|ws| ws.slug == "mid-core").unwrap().name,
+        "TOP mid-core"
+    );
+
+    for (proj, slug, want) in [
+        ("OLD", "core", "new-mid-core"),
+        ("OLD", "search", "new-search"),
+        ("NEW", "core", "new-core"),
+        ("TOP", "search", "search"),
+    ] {
+        let found = w
+            .svc
+            .search_tasks(
+                &w.alice,
+                &TaskFilter {
+                    project: Some(proj.into()),
+                    workstream: Some(slug.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!found.is_empty(), "{proj} {slug}");
+        assert!(
+            found.iter().all(|t| t.workstream.as_deref() == Some(want)),
+            "{proj} {slug}: {found:?}"
+        );
+    }
+
+    let t = w
+        .svc
+        .update_task(
+            &w.alice,
+            "OLD-3",
+            TaskPatch {
+                workstream: Some("search".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(t.workstream.as_deref(), Some("new-search"));
+}
+
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;

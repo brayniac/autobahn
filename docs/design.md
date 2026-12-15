@@ -150,6 +150,7 @@ undo: back up the database first. Below, SOURCE is
 | --- | --- |
 | `tasks` | `project_id`, `number` and, for tasks with no workstream, `workstream_id` under `--workstream`. New column `training_withheld` (see "Training"). Moved tasks take numbers from NEW's `next_number` on, in OLD's number order. Ids, states, dates and proposals are kept. |
 | `task_ref_aliases` (new) | One row per moved task for `OLD` and for each key `OLD` was renamed from: `(key, number) -> task id`. |
+| `workstream_slug_aliases` (new) | One row per moved workstream for `OLD` and for each key `OLD` was renamed from, renamed or not: `(key, slug) -> workstream id`. |
 | `project_key_aliases` | `OLD` and all of OLD's aliases point at NEW. New columns `merged` and `doc_prefix`. |
 | `docs` | `project_id` and `path`: `<prefix>/<path>`. Ids and versions are kept. |
 | `workstreams` | `project_id`; `slug` on a collision. |
@@ -218,8 +219,10 @@ The server can be running during the merge, and a request resolves its
 project before it takes the write lock. `create_task`, `write_doc`,
 `create_workstream`, `update_workstream`, `update_project` and
 `record_lead_usage` therefore check `merged_into` again inside their write
-transaction, and answer a conflict that names NEW. The same check refuses
-writes addressed to `OLD_MERGED`. Writes to a task address it by id and read
+transaction, following `merged_into` to the last project so a chain of merges
+names the live destination rather than an intermediate `_MERGED` row, and
+answer a conflict naming it. The same check refuses writes addressed to
+`OLD_MERGED`. Writes to a task address it by id and read
 its project inside the transaction, so they are applied to the moved task:
 `record_attempt` must not be refused, because the client treats a 4xx as
 permanent and would drop the attempt. A merged row cannot be the source or
@@ -234,9 +237,11 @@ destination of a merge, or be renamed.
   path the operator did not choose.
 
   A path given with the project key `OLD` is a path in OLD. The prefix is
-  stored on the alias, and `read_doc` and `write_doc` through a merged key
-  use `<prefix>/<path>`: `OLD` and `notes` is NEW's `old/notes`. Without
-  this, a writer still using `OLD` would overwrite NEW's `notes`.
+  stored on the alias, and `read_doc`, `write_doc` and the web doc endpoints
+  (`/d/OLD/<path>`, `/d.json/OLD/<path>`) through a merged key use
+  `<prefix>/<path>`: `OLD` and `notes` is NEW's `old/notes`. Without
+  this, a writer still using `OLD` would overwrite NEW's `notes`, and a web
+  link to `/d/OLD/notes` would 404 or show NEW's `notes`.
   `read_doc` falls back to the path as given when there is no doc at the
   prefixed path, because `list_docs` for `OLD` lists NEW's docs. `write_doc`
   takes the path as given only when it already starts with the prefix. After
@@ -246,6 +251,23 @@ destination of a merge, or be renamed.
   either project, or is over 40 characters. `--workstream SLUG` puts moved
   tasks that have no workstream into that one. It is looked up in NEW after
   the move, so it can be a workstream that came from OLD. It must exist.
+
+  To keep callers that still use `OLD` from acting on NEW's colliding slug,
+  the merge writes a row `(key, slug) -> workstream id` in
+  `workstream_slug_aliases` for every moved workstream and each key OLD had
+  (its current key and its `merged = 0` rename aliases; keys merged into OLD
+  earlier already have their rows, which stay valid because they name the
+  workstream's id). Workstreams that were not renamed still get rows, because
+  a later merge of NEW can rename them. Whenever a project key and a
+  workstream slug are given together (`create_task`, `update_workstream`,
+  `search_tasks`, `GET /api/tasks`, `workstream_state_counts` and the web
+  board's `/p/OLD?ws=<slug>`), the slug is looked up in
+  `workstream_slug_aliases` first, and falls back to NEW's slugs when there
+  is no row. `update_task` takes a task ref instead of a project key; it
+  uses the key from the ref the same way, so `update_task OLD-1
+  workstream=core` selects OLD's `core` (`old-core`) while `update_task
+  NEW-5 workstream=core` selects NEW's `core`. Responses and events use the
+  current slug.
 - **Events.** Every event of OLD's tasks, docs and workstreams moves, so a
   task's history, NEW's activity feed and the events heatmap include them
   under their original ids and dates. `project_created`, `project_updated`,
@@ -306,8 +328,11 @@ being exported while NEW is opted out.
 - `--dry-run` runs the same transaction and rolls it back, so it makes the
   same checks, gives the same refusals and prints the same report as the
   merge. Like every admin command it applies pending migrations when it opens
-  the database, and an older server then refuses to start on it. Upgrade the
-  server before a dry run too.
+  the database and changes nothing else; an older server then refuses to
+  start on the database (sqlx reports the unknown migration), and an older
+  `serve` process still running during a merge would resolve the source's
+  refs to the wrong tasks. Upgrade and restart the server before a dry run
+  too.
 - The merge records one `project_merged` event on NEW with `{from, to, keys,
   source_key, refs, tasks, docs, doc_prefix, events, lead_usage, workstreams,
   renamed_workstreams, workstream, training, forced_training, withheld_tasks}`.
@@ -345,10 +370,14 @@ after a rename, would miss a merged task.
 
 ### Rollout
 
-The migration adds one table and four columns, and changes no existing row.
-A server from before it would read `OLD-5` as `NEW-5`, so after a merge do
-not go back to one without restoring the backup. Run the command from the
-same release as the running server; the merge needs no restart.
+The migration adds two tables (`task_ref_aliases` and
+`workstream_slug_aliases`) and four columns, and changes no existing row. An
+older server refuses to start on the migrated database, because sqlx reports
+the unknown migration, so going back to one needs the backup from before the
+migration. Refs can resolve to the wrong task (`OLD-5` as `NEW-5`) only if
+an older `serve` process is still running during the merge. Upgrade and
+restart `serve` first, then run the command from the same release; the merge
+itself needs no restart.
 
 ## Workstreams and labels
 

@@ -218,6 +218,21 @@ impl Service {
             .rows_affected();
         }
 
+        // Former workstream slugs, before any colliding slug is renamed.
+        // Every workstream that moves gets a row, renamed or not, because a
+        // later merge can rename a slug that did not collide here. Keys
+        // merged into the source earlier have their rows already.
+        for key in std::iter::once(&src.key).chain(&renamed_from) {
+            sqlx::query(
+                "INSERT INTO workstream_slug_aliases (key, slug, workstream_id) \
+                 SELECT ?, slug, id FROM workstreams WHERE project_id = ?",
+            )
+            .bind(key)
+            .bind(&src.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
         // Workstreams before tasks: a trigger refuses a task whose
         // workstream is in another project.
         let (workstreams, renamed_workstreams) =

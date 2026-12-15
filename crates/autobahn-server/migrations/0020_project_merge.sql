@@ -11,6 +11,16 @@ CREATE TABLE task_ref_aliases (
     PRIMARY KEY (key, number)
 ) WITHOUT ROWID;
 
+-- Former workstream slugs of merged projects: (OLD, core) -> workstream id.
+-- One row per moved workstream for each key its project had at the merge,
+-- renamed or not (a later merge can rename a slug that did not collide here).
+CREATE TABLE workstream_slug_aliases (
+    key           TEXT NOT NULL,
+    slug          TEXT NOT NULL,
+    workstream_id TEXT NOT NULL REFERENCES workstreams(id),
+    PRIMARY KEY (key, slug)
+) WITHOUT ROWID;
+
 -- merged = 1: the key belonged to a project merged into project_id. The key
 -- resolves to that project, but KEY-N is looked up only in task_ref_aliases,
 -- because the project's own task N is another task. doc_prefix is where the

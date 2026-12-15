@@ -131,7 +131,48 @@ pub(crate) async fn set_labels(
     Ok(())
 }
 
+/// The workstream id that `(key, slug)` names in `project_id` because `key`
+/// was merged into it, if any. `slug` is already normalized.
+pub(crate) async fn workstream_alias(
+    conn: &mut SqliteConnection,
+    project_id: &str,
+    key: &str,
+    slug: &str,
+) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT a.workstream_id FROM workstream_slug_aliases a \
+         JOIN workstreams w ON w.id = a.workstream_id \
+         WHERE a.key = ? AND a.slug = ? AND w.project_id = ?",
+    )
+    .bind(key.to_ascii_uppercase())
+    .bind(slug)
+    .bind(project_id)
+    .fetch_optional(conn)
+    .await?)
+}
+
 impl Service {
+    /// Current slug of the workstream `(key, slug)` names in `project_id`
+    /// through `workstream_slug_aliases`, if any. Used by the web UI's
+    /// `/p/KEY?ws=SLUG` filter so an old key selects the moved workstream.
+    pub async fn resolve_workstream_slug(
+        &self,
+        project_id: &str,
+        key: &str,
+        slug: &str,
+    ) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT w.slug FROM workstream_slug_aliases a \
+             JOIN workstreams w ON w.id = a.workstream_id \
+             WHERE a.key = ? AND a.slug = ? AND w.project_id = ?",
+        )
+        .bind(key.to_ascii_uppercase())
+        .bind(slug)
+        .bind(project_id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     async fn fetch_workstream(&self, conn: &mut SqliteConnection, id: &str) -> Result<Workstream> {
         let mut qb = QueryBuilder::<Sqlite>::new(WORKSTREAM_SELECT);
         qb.push(" AND w.id = ").push_bind(id.to_string());
@@ -139,7 +180,10 @@ impl Service {
     }
 
     /// The id of the workstream `slug` in project `project_id`, for setting
-    /// a task's workstream. A slug that exists only in another project the
+    /// a task's workstream. `typed_key` is the project key as the caller gave
+    /// it (from `NewTask.project` or the task ref in `update_task`): when it
+    /// is a merged key, `workstream_slug_aliases` is checked first, then the
+    /// destination's own slugs. A slug that exists only in another project the
     /// actor can see is refused with a message naming that project.
     pub(crate) async fn workstream_for_task(
         &self,
@@ -147,10 +191,14 @@ impl Service {
         actor: &Actor,
         project_id: &str,
         project_key: &str,
+        typed_key: &str,
         slug: &str,
     ) -> Result<String> {
         let slug = normalize_slug(slug)?;
         let slug = slug.as_str();
+        if let Some(id) = workstream_alias(&mut *conn, project_id, typed_key, slug).await? {
+            return Ok(id);
+        }
         let id: Option<String> =
             sqlx::query_scalar("SELECT id FROM workstreams WHERE project_id = ? AND slug = ?")
                 .bind(project_id)
@@ -248,15 +296,19 @@ impl Service {
         let p = self.resolve_project(actor, project).await?;
         let mut tx = self.write_tx().await?;
         super::projects::refuse_merged(&mut tx, &p.id).await?;
-        let id: String =
-            sqlx::query_scalar("SELECT id FROM workstreams WHERE project_id = ? AND slug = ?")
-                .bind(&p.id)
-                .bind(&slug)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| {
-                    Error::NotFound(format!("workstream {slug:?} in project {}", p.key))
-                })?;
+        let id: String = match workstream_alias(&mut tx, &p.id, project, &slug).await? {
+            Some(id) => id,
+            None => {
+                sqlx::query_scalar("SELECT id FROM workstreams WHERE project_id = ? AND slug = ?")
+                    .bind(&p.id)
+                    .bind(&slug)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| {
+                        Error::NotFound(format!("workstream {slug:?} in project {}", p.key))
+                    })?
+            }
+        };
         let before = self.fetch_workstream(&mut tx, &id).await?;
         let mut qb = QueryBuilder::<Sqlite>::new("UPDATE workstreams SET updated_at = ");
         qb.push_bind(self.clock.now());

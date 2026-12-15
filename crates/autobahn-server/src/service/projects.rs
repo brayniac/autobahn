@@ -37,11 +37,20 @@ pub(crate) fn push_key_match(qb: &mut QueryBuilder<Sqlite>, key: &str) {
 
 /// Refuse a write to a project that was merged into another. Called inside
 /// the write transaction, because a merge can commit between a request's
-/// `resolve_project` and its transaction.
+/// `resolve_project` and its transaction. Follows `merged_into` to the last
+/// project so a chain of merges names the live destination, not an
+/// intermediate `<KEY>_MERGED` row.
 pub(super) async fn refuse_merged(conn: &mut SqliteConnection, project_id: &str) -> Result<()> {
     let into: Option<(String, String)> = sqlx::query_as(
-        "SELECT p.key, d.key FROM projects p JOIN projects d ON d.id = p.merged_into \
-         WHERE p.id = ?",
+        "WITH RECURSIVE chain (id, key, merged_into) AS ( \
+           SELECT d.id, d.key, d.merged_into \
+           FROM projects p JOIN projects d ON d.id = p.merged_into \
+           WHERE p.id = ?1 \
+           UNION \
+           SELECT d.id, d.key, d.merged_into \
+           FROM chain c JOIN projects d ON d.id = c.merged_into) \
+         SELECT (SELECT key FROM projects WHERE id = ?1), key \
+         FROM chain WHERE merged_into IS NULL",
     )
     .bind(project_id)
     .fetch_optional(conn)

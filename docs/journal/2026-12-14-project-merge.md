@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-14
-updated: 2026-12-14
+updated: 2026-12-15
 task: AB-586
 branch: task/ab-586
 prs: []
@@ -23,15 +23,22 @@ projects' task numbers collide. Refs are stored outside the database, so every
 ## What landed
 
 - Design: `docs/design.md`, "Merging a project into another".
-- Migration `0020_project_merge.sql`: table `task_ref_aliases`; columns
-  `project_key_aliases.merged` and `.doc_prefix`, `projects.merged_into` and
-  `tasks.training_withheld`.
+- Migration `0020_project_merge.sql`: tables `task_ref_aliases` and
+  `workstream_slug_aliases`; columns `project_key_aliases.merged` and
+  `.doc_prefix`, `projects.merged_into` and `tasks.training_withheld`.
 - `Service::merge_project` in `crates/autobahn-server/src/service/merge.rs`,
   and the `project-merge` subcommand in `main.rs`.
 - `resolve_task` (`service/tasks.rs`) looks up a ref under a merged key only
-  in `task_ref_aliases`. `read_doc` and `write_doc` (`service/docs.rs`) map a
-  path given with a merged key to the moved doc. `refuse_merged`
-  (`service/projects.rs`) refuses project writes to the emptied project.
+  in `task_ref_aliases`. `read_doc`, `write_doc` (`service/docs.rs`) and the
+  web doc pages (`web/mod.rs` `doc_data`) map a path given with a merged key
+  to the moved doc. `workstream_alias` (`service/workstreams.rs`) and
+  `Service::resolve_workstream_slug` resolve a workstream slug given with a
+  merged key (or old task ref in `update_task`) through
+  `workstream_slug_aliases` first, falling back to the destination's slugs, in
+  `create_task`, `update_task`, `update_workstream`, `search_tasks`,
+  `search_tasks_page`, `workstream_state_counts` and the web board's `?ws=`
+  filter. `refuse_merged` (`service/projects.rs`) follows `merged_into` to the
+  final destination and refuses project writes to any emptied project.
 - `autobahn-client`'s dispatch resolves the ref of an unfinished job whose key
   differs from the task's; it compared numbers before, and a merge changes
   those.
@@ -54,6 +61,12 @@ projects' task numbers collide. Refs are stored outside the database, so every
   operator picks another `--doc-prefix`.
 - No `--force` for live leases, no merge across customers, and no merge while
   an attempt group in the source can still run jobs (its prompt names the ref).
+- Workstream slugs under a merged key resolve through a `workstream_slug_aliases`
+  table (`(key, slug) -> workstream_id`), populated for every moved workstream
+  and each key the source had at the merge, including unrenamed slugs so a
+  second merge can rename them without breaking lookups. `update_task` uses the
+  key from its task ref the same way, so `OLD-1` with `workstream=core` selects
+  OLD's `core` while `NEW-5` selects NEW's `core`.
 
 ## Review findings
 
@@ -66,8 +79,32 @@ can reopen. Documented only: the source's `repo`, the client's
 `[resume.projects]` and `maintain` entries, exclusion lists, and upgrading the
 server before a dry run.
 
+An implementation review of 55643f0 on 2026-12-15 found five issues, all fixed
+on this branch:
+- `web/mod.rs` (`doc_data`) passed the resolved `p.key` to `read_doc`, bypassing
+  a merged key's `doc_prefix` on `/d/OLD/...` and `/d.json/OLD/...`; fixed by
+  passing the typed key.
+- Colliding workstream slugs under a merged key acted on the destination's
+  workstream; fixed with `workstream_slug_aliases` in migration 0020 and lookups
+  in `create_task`, `update_task`, `update_workstream`, `search_tasks`,
+  `search_tasks_page`, `workstream_state_counts` and the web board's `?ws=`.
+- `refuse_merged` (`service/projects.rs`) followed only one `merged_into` hop
+  and named `NEW_MERGED` after `OLD` -> `NEW` -> `TOP`; fixed with a recursive
+  query to the final destination.
+- `CHANGELOG.md` and `docs/design.md` contradicted each other about older
+  servers on the migrated database; all three places now state that an older
+  server refuses to start because sqlx reports the unknown migration, and refs
+  can resolve to the wrong task only if an older `serve` process is still
+  running during the merge.
+- `--help` (`main.rs`) and `README.md` said `--dry-run` writes nothing; both
+  now state that it applies pending migrations and changes nothing else.
+
 ## Ruled out
 
+- Resolving colliding workstream slugs by a naming rule (trying `<old>-<slug>`
+  first) instead of `workstream_slug_aliases`: a slug renamed again in a second
+  merge would resolve wrongly, whereas a row pointing to `workstreams.id` stays
+  valid across later merges. Reopen only if chained merges are prohibited.
 - SQL triggers that refuse rows in a merged project, in place of the check in
   the service: they reach the caller as a database error (500), and do not
   cover `update_project`. Reopen if something other than the service writes to
@@ -98,6 +135,28 @@ timed out waiting for a job and passed when run again. The other,
 `recovery_stops_an_idle_worker`, has a 10 s wall-clock limit: it also failed 3
 of 4 runs with the base commit's `dispatch.rs`, and with a longer wait its job
 finished. A full run at normal load has not been done.
+
+On 2026-12-15, after the review fixes, added
+`web_doc_pages_under_a_merged_key_read_the_moved_doc` and
+`web_board_workstream_filter_under_a_merged_key_selects_the_moved_workstream`
+(`tests/web.rs`) and five tests in `tests/merge.rs`
+(`refusal_after_a_second_merge_names_the_final_project`,
+`create_task_and_update_task_resolve_colliding_workstreams_under_old_keys`,
+`update_workstream_resolves_colliding_slug_under_old_key`,
+`search_tasks_and_counts_resolve_colliding_workstream_under_old_key`,
+`workstream_aliases_survive_a_second_merge_that_renames_again`). Nine
+mutations covering the fixes (passing `p.key` in `doc_data`, skipping
+`resolve_workstream_slug` on `/p/KEY?ws=`, skipping `workstream_alias` in
+`workstream_for_task`, `update_workstream`, `task_query` and
+`workstream_state_counts`, passing `before.project` instead of the ref key in
+`update_task`, omitting unrenamed workstreams from `workstream_slug_aliases`,
+and single-hop `refuse_merged`) each failed its test(s). With `GIT_CONFIG_*`
+unset: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
+-- -D warnings`, `cargo test -p autobahn-server` (all suites green; 18 in
+`merge`, 74 in `web` + 1 ignored screenshot helper) and
+`cargo test -p autobahn-client --test supervisor merged_key` (1 passed) all
+passed. `origin/main` still stops at migration `0019_files_flags.sql`, so
+`0020_project_merge.sql` kept its number.
 
 Not tested: `record_attempt` and `review_attempt` reading the task again under
 the write lock, which matters only when a merge commits between the two reads.
