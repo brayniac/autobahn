@@ -1274,16 +1274,36 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let rows = [
             // 2612.00001/valuecache is answered twice: the later one wins.
-            ("2612.00001", "valuecache", "relevant", "2026-12-15T01:00:00Z"),
-            ("2612.00001", "valuecache", "not-relevant", "2026-12-15T02:00:00Z"),
+            (
+                "2612.00001",
+                "valuecache",
+                "relevant",
+                "2026-12-15T01:00:00Z",
+            ),
+            (
+                "2612.00001",
+                "valuecache",
+                "not-relevant",
+                "2026-12-15T02:00:00Z",
+            ),
             // 2612.00002/valuecache: a later `none` is skipped, so the
             // earlier `relevant` stands.
-            ("2612.00002", "valuecache", "relevant", "2026-12-15T01:00:00Z"),
+            (
+                "2612.00002",
+                "valuecache",
+                "relevant",
+                "2026-12-15T01:00:00Z",
+            ),
             ("2612.00002", "valuecache", "none", "2026-12-15T02:00:00Z"),
             // 2612.00003/valuecache: only a `none`, so no label.
             ("2612.00003", "valuecache", "none", "2026-12-15T01:00:00Z"),
             // A different profile is a different pair.
-            ("2612.00001", "paging", "not-relevant", "2026-12-15T01:00:00Z"),
+            (
+                "2612.00001",
+                "paging",
+                "not-relevant",
+                "2026-12-15T01:00:00Z",
+            ),
         ];
         for (paper, profile, answer, at) in rows {
             db.conn

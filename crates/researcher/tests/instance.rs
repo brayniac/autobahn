@@ -5,6 +5,7 @@ use chrono::{NaiveDate, Utc};
 use researcher::db::Db;
 use researcher::oai::Record;
 use researcher::stream::Server;
+use rusqlite::{Connection, params};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -299,6 +300,94 @@ fn match_judge_and_match_eval_refuse_a_profile_that_fails_profile_check() {
         assert!(err.contains("\"flag\" is reserved"), "{args:?}: {err}");
         assert!(err.contains("fails profile check"), "{args:?}: {err}");
     }
+}
+
+/// `match labels --from-feedback` writes the answered pairs in the `feedback`
+/// table as a labels file that `match eval --labels` reads: one `<paper id>
+/// <profile> <yes|no>` per pair, the pair's latest answer that is not `none`.
+/// A pair answered twice uses the later answer; a `none` answer is skipped.
+#[test]
+fn match_labels_from_feedback_feeds_match_eval() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path();
+    std::fs::create_dir(cwd.join("profiles")).unwrap();
+    std::fs::copy(repo_profile(), cwd.join("profiles/valuecache.toml")).unwrap();
+    let db_path = cwd.join("papers.db");
+    // Create the schema, then seed the feedback table.
+    Db::open(&db_path).unwrap();
+    {
+        let c = Connection::open(&db_path).unwrap();
+        let rows = [
+            // 2612.00001/valuecache is answered twice: the later one wins.
+            (
+                "2612.00001",
+                "valuecache",
+                "relevant",
+                "2026-12-15T01:00:00Z",
+            ),
+            (
+                "2612.00001",
+                "valuecache",
+                "not-relevant",
+                "2026-12-15T02:00:00Z",
+            ),
+            // 2612.00002/valuecache: only a `none`, so no label.
+            ("2612.00002", "valuecache", "none", "2026-12-15T01:00:00Z"),
+            // 2612.00003/valuecache: a later `none` is skipped, so the
+            // earlier `relevant` stands.
+            (
+                "2612.00003",
+                "valuecache",
+                "relevant",
+                "2026-12-15T01:00:00Z",
+            ),
+            ("2612.00003", "valuecache", "none", "2026-12-15T02:00:00Z"),
+        ];
+        for (paper, profile, answer, at) in rows {
+            c.execute(
+                "INSERT INTO feedback
+                     (paper_id, profile, source, answer, reason, task_ref, client, answered_at)
+                 VALUES (?1, ?2, 'task', ?3, NULL, NULL, NULL, ?4)",
+                params![paper, profile, answer, at],
+            )
+            .unwrap();
+        }
+    }
+    let profiles_dir = cwd.join("profiles");
+    let global = [
+        "--db",
+        db_path.to_str().unwrap(),
+        "--profiles",
+        profiles_dir.to_str().unwrap(),
+    ];
+
+    // The labels file, on stdout, in the format `match eval --labels` reads.
+    let mut args = global.to_vec();
+    args.extend(["match", "labels", "--from-feedback"]);
+    let labels = stdout(&run(cwd, &args));
+    assert_eq!(
+        labels,
+        "2612.00001 valuecache no\n2612.00003 valuecache yes"
+    );
+
+    // Without --from-feedback there is no source yet, and the command says so.
+    let mut args = global.to_vec();
+    args.extend(["match", "labels"]);
+    let o = run(cwd, &args);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("--from-feedback"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+
+    // `match eval --labels` reads it: two labels, none judged yet.
+    std::fs::write(cwd.join("labels.txt"), format!("{labels}\n")).unwrap();
+    let mut args = global.to_vec();
+    args.extend(["match", "eval", "--model", "m", "--labels", "labels.txt"]);
+    let out = stdout(&run(cwd, &args));
+    assert!(out.contains("2 labels"), "{out}");
+    assert!(out.contains("2 not judged"), "{out}");
 }
 
 /// The producer database is created again: same URL, a new producer id. The
