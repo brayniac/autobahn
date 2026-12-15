@@ -17,6 +17,9 @@ use autobahn_server::model::{Actor, TaskState};
 use autobahn_server::service::{NewTask, Service};
 use serde_json::{Value, json};
 
+#[path = "supervisor/groups.rs"]
+mod groups;
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = hygiene::git_command(dir, args).output().unwrap();
     assert!(

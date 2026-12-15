@@ -2045,6 +2045,20 @@ impl Dispatcher {
                 .await
         };
         repo.git(&["fetch", "--quiet", "--", &remote]).await?;
+        // The fetch brought back the remote-tracking refs of the group's
+        // earlier jobs, which their ends deleted (`forget_group_branch` in
+        // supervisor.rs).
+        let earlier = crate::groups::job_branch(task, &g.id, "");
+        let refs = repo
+            .git(&[
+                "for-each-ref",
+                "--format=%(refname)",
+                &format!("refs/remotes/{remote}/{earlier}*"),
+            ])
+            .await?;
+        for r in refs.lines() {
+            repo.git(&["update-ref", "-d", r]).await?;
+        }
         present()
             .await
             .with_context(|| format!("the group's base commit {} is gone", g.base_commit))?;
