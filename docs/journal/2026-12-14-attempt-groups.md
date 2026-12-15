@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-14
-updated: 2026-12-14
+updated: 2026-12-15
 task: AB-518
 branch: task/ab-518
 prs: []
@@ -308,6 +308,20 @@ settled is in `docs/design.md`, "As built: the client". The tests are in
 modules. One of them found that the second job's own `git fetch` recreated
 the first job's remote-tracking ref, which the first job's end had deleted;
 dispatch now deletes the group's tracking refs after its fetch.
+A review of `55e1a2da` on 2026-12-15 returned fix first; `c666941` answered
+its findings: the resume pass now retries pending attempt uploads of its
+group's finished jobs (`Dispatcher::resume_pending_attempts_for` under
+`running_resume_policy()`) and `group_view` warns while any finished job
+still has a pending release or attempt upload; `GroupFile` and `<id>.lock`
+record `server` so `sweep` and the resume pass skip another server's files
+and `dispatch` and `cancel_group` refuse them; `dispatch_next` (and the
+first `dispatch(task, workers)`) returns the group view when a concurrent
+resume pass started the slot first; five new tests in
+`crates/autobahn-client/tests/supervisor/groups.rs` cover those fixes plus
+the `start_slot` same-group refusal exemption and a cancel landing at
+`group_pass_before_dispatch` (each seen red under mutation); stale text in
+`docs/design.md` and `README.md` was corrected. `origin/main` was checked
+at migration 0019, so migration 0020 kept its number.
 
 ## Prior work
 
@@ -328,7 +342,11 @@ dispatch now deletes the group's tracking refs after its fetch.
   a refusal repeats until someone changes the configuration, the task or the
   repository. pi's `codemode` result counts as `server` only when every call
   its script made was to a listed server, so a mixed script is over-reported
-  as `other`.
+  as `other`. Following the 2026-12-15 review (lead decision), the resume
+  pass retries pending attempt uploads of its group's finished jobs itself,
+  and `group_view` warns while a finished job is unsettled, so the lead gets
+  a signal while the server is down as well as automatic recovery once it
+  returns.
 
 The owner approved the design on 2026-12-14 and answered its four
 questions with the recommended options (`docs/attempt-groups.md`, "Owner
@@ -414,6 +432,11 @@ owner set the stage 2 limit at 30 minutes (recorded with AB-535).
   and attempts: a Claude Code worker also reads through the profile's actor,
   so it does not close the server route on its own (section 3). Reopen if
   workers lose access to the profile's MCP servers.
+- Relying on a client restart or `autobahn-client service` to retry a group
+  job's failed attempt upload: an MCP client retries pending attempts only at
+  start, so the group's remaining slots would never begin without a service
+  or restart. Reopen if MCP clients run the periodic pending-attempt pass
+  for every job on their own.
 
 ## Left to do
 

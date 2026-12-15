@@ -61,11 +61,16 @@ and a `v<digit>` tag builds the server's Debian package.
   `get_task` shows the task's group. A task without one behaves as before.
 - autobahn-client: `dispatch` runs an attempt group (AB-537). It takes
   `workers` (and `samples`, `base`, `handoff`, `repo_url`) in place of
-  `worker`, starts the first job and returns a group id; a running client
-  starts each later job once the one before it has ended, every
-  `[resume] interval_minutes`. `wait_job`, `job_status` and `cancel_job` take
-  the group id, and `dispatch` with `group` starts the next job by hand after
-  a failed start. Each job pushes to `task/<ref>-<group id>-<job id>`.
+  `worker`, starts (or queues, under `max_jobs`) the first job and returns a
+  group id; a running client starts each later job once the one before it has
+  ended, every `[resume] interval_minutes`, retrying pending attempt uploads
+  of the group's finished jobs and warning in group views while a finished
+  job still has a pending release or attempt upload. `wait_job`, `job_status`
+  and `cancel_job` take the group id, and `dispatch` with `group` starts the
+  next job by hand after a failed start. Group and lock files record their
+  server URL so clients of different servers sharing a state directory skip
+  or refuse each other's groups. Each job pushes to
+  `task/<ref>-<group id>-<job id>`.
 - autobahn-client, autobahn-server: an attempt of a group records
   `default_branch_commit`, the head of the remote's default branch when its
   job started, and `sibling_refs`, the other jobs of the group whose ids

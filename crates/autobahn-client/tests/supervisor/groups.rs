@@ -1268,7 +1268,10 @@ async fn dispatch_returns_the_group_view_when_the_pass_started_the_slot() {
         let r = c2.recv(id).await;
         assert_ne!(r["isError"], true, "{r}");
         let jobs = r["structuredContent"]["jobs"].as_array().unwrap();
-        assert!(jobs.iter().any(|j| j["id"] == job1 && j["slot"] == 1), "{r}");
+        assert!(
+            jobs.iter().any(|j| j["id"] == job1 && j["slot"] == 1),
+            "{r}"
+        );
         assert_eq!(local_job_count(&s), 2);
         let f = groups::read(&layout(&s), &g).unwrap().unwrap();
         assert_eq!(f.stopped, None, "{:?}", f.stopped);

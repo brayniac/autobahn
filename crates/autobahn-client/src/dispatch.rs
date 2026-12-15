@@ -2373,7 +2373,10 @@ impl Dispatcher {
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(self.state_dir.join("jobs"))
             .map(|rd| rd.flatten().map(|e| e.path()).collect())
             .unwrap_or_default();
-        dirs.extend(self.done_pending_attempt_dirs(self.layout().job_ids()).await);
+        dirs.extend(
+            self.done_pending_attempt_dirs(self.layout().job_ids())
+                .await,
+        );
         self.upload_pending_attempt_dirs(dirs, policy).await
     }
 
