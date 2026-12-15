@@ -28,6 +28,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 struct Setup {
+    /// First, so the server stops before `tmp`, which holds its database,
+    /// is removed.
+    _server: ServerThread,
     svc: Service,
     admin: Actor,
     tmp: tempfile::TempDir,
@@ -36,6 +39,95 @@ struct Setup {
     base: String,
     token: String,
     other_token: String,
+}
+
+/// The setup's server, on a thread and runtime of its own.
+///
+/// A job's supervisor or recovery process is not a child of the test, and
+/// it can still be calling the server when the test returns: a test that
+/// waits for the attempt on the server returns before the supervisor reads
+/// the upload's response, and a recovery can still be finishing. A server
+/// on the test's runtime stops when the test returns, and such a process
+/// then retries its calls for `RetryPolicy::SUPERVISOR`'s 15 minutes and is
+/// still running at the binary's hygiene check (AB-554). On its own thread
+/// the server keeps answering while `Setup`'s `Drop` waits for those
+/// processes, which blocks the test's runtime.
+struct ServerThread {
+    base: String,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ServerThread {
+    fn start(app: axum::Router) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                tokio::select! {
+                    r = axum::serve(listener, app) => r.unwrap(),
+                    _ = stopped => {}
+                }
+            });
+        });
+        Self {
+            base,
+            stop: Some(stop),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for ServerThread {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// How long `Setup`'s `Drop` waits for the jobs' supervisors and recovery
+/// processes to exit.
+const OWNERS_EXIT_WAIT: Duration = Duration::from_secs(30);
+
+impl Drop for Setup {
+    /// Wait until no job's `supervisor.lock` is held, that is until every
+    /// supervisor and recovery process of the test's jobs has exited, while
+    /// the server still answers. A process still running after
+    /// [`OWNERS_EXIT_WAIT`] is left to the hygiene check, which reports it.
+    /// Skipped when the test failed, so a failure is not delayed.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let dir = self.tmp.path().join("state/supervisors");
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < OWNERS_EXIT_WAIT {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                return;
+            };
+            // `try_lock_existing` also returns `Ok(None)` for a missing file.
+            let held = rd.flatten().any(|e| {
+                let lock = e.path().join("supervisor.lock");
+                lock.exists()
+                    && matches!(autobahn_client::procs::try_lock_existing(&lock), Ok(None))
+            });
+            if !held {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 async fn setup() -> Setup {
@@ -57,9 +149,8 @@ async fn setup() -> Setup {
             ui_exclude_projects: vec![],
         },
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let server = ServerThread::start(app);
+    let base = server.base.clone();
     let admin = svc.create_user("root", "Root", true).await.unwrap();
     svc.create_user("alice", "Alice", false).await.unwrap();
     svc.create_customer(None, "acme", "Acme").await.unwrap();
@@ -116,6 +207,7 @@ async fn setup() -> Setup {
     );
     git(&repo, &["push", "-q", "-u", "origin", "main"]);
     Setup {
+        _server: server,
         svc,
         admin,
         tmp,
@@ -3772,6 +3864,28 @@ async fn a_slot_is_kept_through_recovery() {
     wait_file(&job_dir(&s, &bj.id).join("started"), 30).await;
     std::fs::write(job_dir(&s, &bj.id).join("go"), "").unwrap();
     wait_done(&db, &bj.id, 60).await;
+}
+
+/// AB-554: a test that returns while its job's supervisor still has the
+/// upload, the job-end cleanup and `done` ahead of it leaves no `run-job`
+/// process for the hygiene check: `Setup`'s server answers after the test
+/// body ends, and its `Drop` waits for the supervisor to exit. With the
+/// server on the test's runtime, the upload found no server and the
+/// supervisor retried until the run ended. This test asserts nothing
+/// itself; the binary's exit check is the assertion.
+#[tokio::test]
+async fn a_test_returning_before_its_upload_leaves_no_supervisor() {
+    let s = setup().await;
+    let p = s.tmp.path().join("pause");
+    let mut b = D::new(quick(&s));
+    b.hooks.pause = Some(("in_uploading".into(), p.clone()));
+    let d = b.build(&s);
+    let dd = d.clone();
+    let repo = s.repo.clone();
+    let h = tokio::spawn(async move { dd.dispatch("WEB-1", "pi-local", &repo).await });
+    wait_file(&s.tmp.path().join("pause.paused"), 30).await;
+    let _ = h.await.unwrap();
+    std::fs::write(&p, "").unwrap();
 }
 
 /// Row 37: SIGTERM while uploading only records the signal.
