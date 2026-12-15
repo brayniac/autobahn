@@ -2789,7 +2789,7 @@ async fn search_knowledge_bench_common_words() {
 
     // 400 docs x 15 sections = 6,000 sections, each ~2,400 chars with two
     // common query words ("throughput" and "latency") in every section.
-    let filler = "The service processes queued packets across worker threads while tracking throughput and latency counters for diagnostics. ";
+    let filler = "The service processes queued packets across worker threads while tracking throughput and latency counters on each node. ";
     // filler is 120 bytes; 20 repetitions = 2,400 chars per section.
     let sec_body = filler.repeat(20);
     assert_eq!(sec_body.chars().count(), 2_400);

@@ -617,21 +617,19 @@ impl Service {
         };
         // BM25 weights match `doc_sections_fts` columns:
         // (doc_id UNINDEXED, position UNINDEXED, title, heading, body).
+        // Keep `heading`, `body` and `snippet()` out of the first scan so a
+        // broad OR query does not load section text or compute snippets for
+        // rows dropped by deduplication or `LIMIT`.
         let mut qb = QueryBuilder::<Sqlite>::new(
             "WITH ranked AS ( \
-                SELECT d.id AS doc_id, c.slug AS customer, p.key AS project, \
-                       d.path, d.title, doc_sections_fts.heading, doc_sections_fts.body, \
-                       COALESCE(NULLIF(snippet(doc_sections_fts, 4, '[', ']', '…', 16), ''), \
-                                snippet(doc_sections_fts, -1, '[', ']', '…', 16)) AS snippet, \
+                SELECT doc_sections_fts.rowid AS rowid, d.id AS doc_id, \
                        bm25(doc_sections_fts, 0.0, 0.0, 5.0, 2.0, 1.0) AS score, \
                        CAST(doc_sections_fts.position AS INTEGER) AS position \
                 FROM doc_sections_fts \
                 JOIN docs d ON d.id = doc_sections_fts.doc_id \
-                JOIN customers c ON c.id = d.customer_id \
-                LEFT JOIN projects p ON p.id = d.project_id \
                 WHERE doc_sections_fts MATCH ",
         );
-        qb.push_bind(q);
+        qb.push_bind(q.clone());
         push_visible(&mut qb, actor, "d.customer_id");
         if let Some(s) = &resolved_project {
             Self::push_scope(&mut qb, s);
@@ -641,17 +639,36 @@ impl Service {
         }
         qb.push(
             "), deduped AS ( \
-                SELECT customer, project, path, title, heading, body, snippet, score, \
+                SELECT rowid, doc_id, score, \
                        ROW_NUMBER() OVER (PARTITION BY doc_id ORDER BY score ASC, position ASC) AS rn \
                 FROM ranked \
-            ) \
-            SELECT customer, project, path, title, heading, body, snippet \
-            FROM deduped \
-            WHERE rn = 1 \
-            ORDER BY score ASC, customer ASC, project ASC, path ASC \
-            LIMIT ",
+            ), chosen AS ( \
+                SELECT dd.rowid AS rowid, c.slug AS customer, p.key AS project, \
+                       d.path, d.title, dd.score \
+                FROM deduped dd \
+                JOIN docs d ON d.id = dd.doc_id \
+                JOIN customers c ON c.id = d.customer_id \
+                LEFT JOIN projects p ON p.id = d.project_id \
+                WHERE dd.rn = 1 \
+                ORDER BY dd.score ASC, c.slug ASC, p.key ASC, d.path ASC \
+                LIMIT ",
         );
         qb.push_bind(limit.clamp(1, 100));
+        qb.push(
+            ") \
+            SELECT ch.customer, ch.project, ch.path, ch.title, \
+                   doc_sections_fts.heading, doc_sections_fts.body, \
+                   COALESCE(NULLIF(snippet(doc_sections_fts, 4, '[', ']', '…', 16), ''), \
+                            snippet(doc_sections_fts, -1, '[', ']', '…', 16)) AS snippet \
+            FROM chosen ch \
+            CROSS JOIN doc_sections_fts \
+            WHERE doc_sections_fts MATCH ",
+        );
+        qb.push_bind(q);
+        qb.push(
+            " AND doc_sections_fts.rowid = ch.rowid \
+            ORDER BY ch.score ASC, ch.customer ASC, ch.project ASC, ch.path ASC",
+        );
         let rows: Vec<DocHitRow> = qb.build_query_as().fetch_all(&self.pool).await?;
         Ok(rows
             .into_iter()
