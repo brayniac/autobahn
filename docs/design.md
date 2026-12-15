@@ -8942,9 +8942,14 @@ Where `selections.rs` adds to or settles "Choosing":
   body is a first line with the reason, then the base handoff's body. A
   newer handoff stays current.
 - Refused while the task has another `open` or `abandoning` group.
-- Refused on a group older than the task's newest group (AB-557). "Older"
-  is by insertion order (`rowid`), not `created_at` or the group id. This
-  holds for an older group reopened by `add_group_jobs` too.
+- Refused on a group older than the task's newest group (AB-557), ignoring
+  a newer group that never ran (`abandoned`, with no attempt, and whose
+  every remaining slot is `canceled`). "Older" is by insertion order
+  (`rowid`), not `created_at` or the group id (`task_group` for `get_task`
+  uses the same order). `add_group_jobs` refuses to reopen a `finished`
+  group under the same rule. The `select_attempt` error names the newer
+  group and what to do next (`select on <id>`, or `select on <id> once it
+  ends` for an `open` or `abandoning` group).
 - `select_attempt` returns an acknowledgement without the reason.
   `list_groups` returns the newest 100 groups with their slots; `get_group`
   returns `{group, attempts, selection}`.
@@ -9333,7 +9338,7 @@ handoffs. `list_handoffs` returns group handoffs with their group id.
 |---|---|---|
 | `create_group(task, group, repo, base_commit, handoff_id, prompt_sha256, task_text_sha256, workers)` | a trusted actor with `can_claim` | Refused for a proposed, done or canceled task, an experiment task, a task whose `lease_actor_id` is set (live or lapsed and not yet swept), or a task with another `open` or `abandoning` group. Creates the group and one `planned` slot per worker. Idempotent on `group`: a known group id is answered before any other check, and a repeat with the same arguments returns the group and records no event. The first call records `group_created`. |
 | `abandon_group(group, reason)` | the creator or a trusted actor | On a `finished` group with no selection: with `lease_actor_id` null, `finished` to `abandoned` and `group_abandoned` recorded; with it set, refused: the lease may be a `pickup` or a single dispatch (allowed once the group is `finished`), or a group job whose slot ended by its attempt upload while its release has not reached the server, and the event would end that holder's lease check. Refused on a group with a selection. With the task's `lease_actor_id` null: `open` to `abandoned`, `planned` slots dropped, `group_abandoned` recorded. With it set (a live lease, or a lapsed one not yet swept): `open` to `abandoning` with the reason stored on the group row and no task event; the server then refuses every first slot claim and `add_group_jobs`, and applies the abandon (state, dropped slots, `group_abandoned`) in every transaction that clears the task's lease (below). A repeat on an `abandoning` group whose task's `lease_actor_id` is null applies it; otherwise idempotent on an `abandoning` or `abandoned` group. |
-| `add_group_jobs(group, request, workers, replaces?)` | the creator or a trusted actor | Adds `planned` slots (section 4). Refused while the task's `lease_actor_id` is set, once the group has a selection, on an `abandoning` or `abandoned` group, and on a `finished` group while the task has another `open` or `abandoning` group. `request` is an id the client writes to the group file before the call. A known `request` is answered before any other check: a repeat with the same arguments returns the slots it added and records no event, so a call that got no response can be sent again without adding slots twice; a repeat with other arguments is refused. |
+| `add_group_jobs(group, request, workers, replaces?)` | the creator or a trusted actor | Adds `planned` slots (section 4). Refused while the task's `lease_actor_id` is set, once the group has a selection, on an `abandoning` or `abandoned` group, and on a `finished` group while the task has another `open` or `abandoning` group or a newer group (ignoring a newer group that never ran: `abandoned`, with no attempt, and every remaining slot `canceled`). `request` is an id the client writes to the group file before the call. A known `request` is answered before any other check: a repeat with the same arguments returns the slots it added and records no event, so a call that got no response can be sent again without adding slots twice; a repeat with other arguments is refused. |
 
 At most one group per task is `open` or `abandoning` at a time.
 
@@ -9441,8 +9446,11 @@ more slots, so the client removes its file once the server reports the
 selection; after a selection that chose no attempt, a new
 `dispatch(task, workers)` makes a new group. A `finished` group with no
 selection keeps its file for `add_group_jobs`. The server allows a new
-group while the finished one has no selection; `add_group_jobs` on the
-finished group is then refused, so at most one group is `open`. If the
+group while the finished one has no selection; `add_group_jobs` and
+`select_attempt` on the earlier finished group are then refused unless the
+newer group is `abandoned` before any job runs (no attempt and every
+remaining slot `canceled`), so at most one group is `open` and no reopened
+group can run attempts that cannot be selected. If the
 retry's arguments equal the file's, it repeats
 `create_group` with the same id (idempotent) and goes on from the lowest
 `planned` slot. If they differ, the dispatch is refused with the file's
@@ -9632,7 +9640,10 @@ null the group becomes `abandoned` and every client removes its group
 file. With it set the refusal is returned and the file is kept; the lead
 repeats the cancel after the lease ends. A lead uses this to close a
 group it will not select from: the group then takes no `add_group_jobs`,
-and `select_attempt` is still allowed on it (section 5). On a group with a
+and `select_attempt` is still allowed on it while it has an attempt and no
+newer group counts against it (section 5); if it was abandoned before any
+job ran (no attempt and every remaining slot `canceled`), earlier groups'
+`select_attempt` and `add_group_jobs` checks ignore it. On a group with a
 selection, `cancel_job` is refused; there is nothing left to cancel.
 
 A running job on another machine's state directory is not canceled; the
@@ -9659,7 +9670,7 @@ Group state transitions for a cancel, and for a `finished` group:
 | `abandoning` | re-claim by the `claimed` slot's own job | accepted |
 | `finished`, no selection, `lease_actor_id` null | `abandon_group` | `abandoned`; `group_abandoned` (no slot is `planned`, so none is dropped) |
 | `finished`, no selection, `lease_actor_id` set | `abandon_group` | refused; the lease may be a `pickup` or a single dispatch (allowed once the group is `finished`), or a group job whose slot ended by its attempt upload while its release has not reached the server, and the event would end that holder's lease check |
-| `finished`, no selection, `lease_actor_id` null, no other `open` or `abandoning` group | `add_group_jobs` | `open` (section 4) |
+| `finished`, no selection, `lease_actor_id` null, no other `open` or `abandoning` group and no newer group (ignoring one `abandoned` with no attempt and every slot `canceled`) | `add_group_jobs` | `open` (section 4) |
 | `finished` or `abandoned`, with a selection | `abandon_group`, `add_group_jobs` | refused |
 | `abandoned` | `add_group_jobs` | refused |
 
@@ -9897,8 +9908,10 @@ today:
 - The chosen attempt's remote branch, when its work is in the default
   branch by the three tests `complete` uses for `task/<ref>`.
 
-`select_attempt` deletes nothing, so a later selection can still name any
-attempt and `pickup` can fetch its branch. A task whose selection chose no
+`select_attempt` deletes nothing, so a later selection on the task's
+newest group (ignoring a newer group `abandoned` with no attempt and every
+remaining slot `canceled`) can still name any attempt of that group and
+`pickup` can fetch its branch. A task whose selection chose no
 attempt goes back to `ready` with its group branches in place; a later
 group adds more, and `complete` deletes all of them. A project that is not
 opted in to training stores no diff, so after `complete` a not-chosen
@@ -9985,12 +9998,16 @@ Rules, checked by the server:
 - The group is `finished`, or `abandoned` with at least one attempt.
 - The task's `lease_actor_id` is null (section 1).
 - The task has no other `open` or `abandoning` group.
-- The task has no group created after this one, whatever that group's
-  state. The error names the newest one. A newer group may build on an
-  earlier selection of this one, so a later selection here would leave that
-  work out of account: none would write a handoff at this group's base, and
-  choosing the newer group's attempt afterwards would bring the earlier one
-  back.
+- The task has no group created after this one, ignoring a newer group
+  that never ran (`abandoned`, with no attempt, and whose every remaining
+  slot is `canceled`; "no attempt" alone is not enough because an attempt
+  upload can arrive after the group is abandoned). The error names the
+  newest such group and what to do next (`select on <id>`, or `select on
+  <id> once it ends` for an `open` or `abandoning` group). A newer group
+  may build on an earlier selection of this one, so a later selection here
+  would leave that work out of account: none would write a handoff at this
+  group's base, and choosing the newer group's attempt afterwards would
+  bring the earlier one back.
 - Every attempt of the group that succeeded and is not replaced has a
   review. Failed attempts need none.
 - `chosen`, when set, is an attempt of the group whose newest review is
@@ -10017,7 +10034,9 @@ Effects, in one database transaction:
 
 - A row in `group_selections`. A later `select_attempt` on the same group
   records a new row and the newest one counts, as for reviews, until the
-  task is `done` or `canceled`.
+  task is `done` or `canceled` or the task gets a newer group that counts
+  against it (any newer group except one `abandoned` with no attempt and
+  every remaining slot `canceled`).
 - With a chosen attempt, a task handoff inserted directly (not through
   `write_handoff`, whose lease rules do not fit a task nobody holds),
   authored by the selecting actor: its code is the chosen attempt's
