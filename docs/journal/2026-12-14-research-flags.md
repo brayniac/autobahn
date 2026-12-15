@@ -340,8 +340,6 @@ Round 15 on e8c04df (the same agent): all six fixes hold; verdict ready for
 the owner. One nit, answered in c02a36a: the `proposed: true` check
 was only in the upgrade order, not in the lead step or task 6.
 
-## Left to do
-
 Implementation task 8 (paging `search_tasks` and `maintain`'s all-tasks
 read) is done in AB-549: `Service::search_tasks_page` in
 `crates/autobahn-server/src/service/tasks.rs` and `Live::tasks` in
@@ -351,6 +349,8 @@ move tasks between pages; `docs/design.md` "Paging `search_tasks`" states
 what a paged read guarantees. `GET /api/tasks` got no cursor: it returns a
 bare array. Reopen if a REST caller needs more than 500 tasks. The other
 tasks are not implemented.
+
+## Left to do
 
 - File the implementation tasks listed in the design, in its order; the
   research tool's task goes in its own project.

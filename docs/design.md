@@ -889,8 +889,8 @@ The MCP tool `search_tasks` takes an optional `cursor`. `""` asks for the
 first page, and each result's `next_cursor` asks for the one after it; a
 `next_cursor` of `""` means there is none. `limit` is the page size (default
 50, at most 500), and the other arguments must be the same on every call:
-the cursor records only a position. A string that is neither `""` nor a task
-id is refused.
+the cursor records only a position. A string that is neither `""` nor a cursor
+in the form `next_cursor` returns is refused.
 
 Without `cursor` the tool returns what it returned before: the first `limit`
 matches in state, priority and newest-change order, with no `next_cursor`

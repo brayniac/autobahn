@@ -955,9 +955,13 @@ impl Service {
         f: &TaskFilter,
         cursor: &str,
     ) -> Result<(Vec<Task>, String)> {
-        // Refused, because any other string compares as some position in the
-        // id order and would return part of the result without an error.
-        if !cursor.is_empty() && uuid::Uuid::try_parse(cursor).is_err() {
+        // The comparison with ids is on text, so only the form ids are stored
+        // in is accepted. Any other string, another spelling of a UUID
+        // included, compares as some other position and would repeat or skip
+        // tasks without an error.
+        let canonical =
+            uuid::Uuid::try_parse(cursor).is_ok_and(|u| u.hyphenated().to_string() == cursor);
+        if !cursor.is_empty() && !canonical {
             return Err(Error::Invalid(format!(
                 "unknown cursor {cursor:?}: pass \"\" for the first page, then each result's next_cursor"
             )));

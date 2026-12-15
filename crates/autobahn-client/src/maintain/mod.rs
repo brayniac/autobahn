@@ -53,6 +53,8 @@ pub const SKILL: &str =
 /// Tasks per `search_tasks` call when reading a project's tasks for linking;
 /// 500 is the most the server returns.
 const TASK_PAGE: i64 = 500;
+/// The most pages one all-tasks read takes before it gives up.
+const MAX_TASK_PAGES: usize = 10_000;
 
 /// [`GitHub`] through `gh api`, with the token `gh` is logged in with.
 /// Every request is a GET.
@@ -793,7 +795,7 @@ impl Backend for Live {
     async fn tasks(&self, key: &str) -> Result<Vec<TaskInfo>> {
         let mut tasks = Vec::new();
         let mut cursor = String::new();
-        loop {
+        for _ in 0..MAX_TASK_PAGES {
             let r: Value = self
                 .tracker
                 .call(
@@ -815,10 +817,21 @@ impl Backend for Live {
             // A server without paging ignores `cursor` and sends no
             // `next_cursor`; its one response is all there is to read.
             match r["next_cursor"].as_str() {
-                Some(next) if !next.is_empty() => cursor = next.to_string(),
+                Some(next) if !next.is_empty() => {
+                    // Cursors are lowercase hyphenated UUIDv7, so they sort
+                    // as strings. One that does not advance is a server bug
+                    // that would repeat pages without end.
+                    if next <= cursor.as_str() {
+                        bail!("search_tasks cursor did not advance: {next:?} after {cursor:?}");
+                    }
+                    cursor = next.to_string();
+                }
                 _ => return Ok(tasks),
             }
         }
+        bail!(
+            "search_tasks still has a next page after {MAX_TASK_PAGES} pages, at cursor {cursor:?}"
+        )
     }
 
     async fn create_sweep(&self, key: &str, title: &str, body: &str) -> Result<String> {

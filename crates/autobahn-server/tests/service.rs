@@ -2015,6 +2015,17 @@ async fn a_cursor_applies_the_filter_and_visibility_to_every_page() {
     assert_eq!((second.len(), end.as_str()), (2, ""));
     assert_eq!(read_pages(&w, &f, async |_| {}).await, open);
 
-    let e = w.svc.search_tasks_page(&w.alice, &f, "WEB-2").await;
-    assert!(matches!(e, Err(Error::Invalid(_))), "{e:?}");
+    // Nor is another spelling of a task id: ids compare as text, so it would
+    // be a different position. `next` has a hex letter or not by chance, so
+    // the uppercase case uses an id that always has one.
+    for cursor in [
+        "WEB-2".to_string(),
+        "0199ABCD-0000-7000-8000-000000000000".to_string(),
+        next.replace('-', ""),
+        format!("{{{next}}}"),
+        format!("urn:uuid:{next}"),
+    ] {
+        let e = w.svc.search_tasks_page(&w.alice, &f, &cursor).await;
+        assert!(matches!(e, Err(Error::Invalid(_))), "{cursor}: {e:?}");
+    }
 }
