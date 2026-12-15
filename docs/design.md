@@ -1803,7 +1803,7 @@ it.
   summary first to every lead and worker and `repos` decides what
   `maintain` sweeps. `create_customer` is admin-only and also refuses a held
   actor, so a held agent of an admin user cannot create one;
-  `project-rename` and the training settings are CLI-only. With
+  `project-rename`, `project-merge` and the training settings are CLI-only. With
   `can_claim` off (the paper finder) an actor does no task work: it cannot
   take a lease, so it cannot write handoffs or complete tasks.
   `actor-claim HANDLE [--agent NAME] allow|deny` changes an existing
@@ -11040,7 +11040,8 @@ Access:
   the activity feed, the usage pages, every usage total, chart and heatmap, and
   the JSON endpoints, and their project, task, doc, about and `usage.json` pages
   answer 404, the same as a key that names nothing. A key matches a current or
-  former key, so a hidden project stays hidden after `project-rename`. When
+  former key, so a hidden project stays hidden after `project-rename`,
+  and a project merged into a hidden one is hidden with it. When
   neither is given, the list is the `/metrics` exclusion list. An empty
   `AUTOBAHN_UI_EXCLUDE_PROJECTS` hides nothing; `serve` logs a warning when it
   does so while the metrics list excludes projects.

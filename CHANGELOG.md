@@ -36,9 +36,25 @@ and a `v<digit>` tag builds the server's Debian package.
   actor, so nothing counts as a research flag until an admin runs
   `actor-flags`. Deploy this release before the research tool's actor is
   made held (docs/design.md, "Research flags", upgrade order).
+- autobahn-server: migration 0020 adds the `task_ref_aliases` table and
+  columns on `projects`, `project_key_aliases` and `tasks` for
+  `project-merge`. It changes no existing row. After a merge, a 0.1.26 server
+  would resolve the source's refs to the wrong tasks, so going back to it
+  needs the backup from before the merge.
 
 ### Added
 
+- autobahn-server: `project-merge SOURCE DEST [--workstream SLUG]
+  [--doc-prefix PREFIX] [--force-training] [--dry-run]` moves a project's
+  tasks, docs, workstreams, events and usage into another project, and leaves
+  the source empty and `done` under the key `SOURCE_MERGED` (AB-586). Moved
+  tasks get new numbers from the destination. `SOURCE-N` keeps resolving in
+  every tool and endpoint, to the task's new ref, and `SOURCE` to the
+  destination. Refused while a task in the source holds a live lease, across
+  customers, and when the effective training settings differ unless
+  `--force-training`; tasks from an opted-out source never have content stored
+  or exported for training. There is no undo. See "Merging a project into
+  another" in `docs/design.md`.
 - autobahn-server: attempt groups, the server part of stage 1 (AB-535;
   `docs/design.md`, "Attempt groups"). A group is several dispatched jobs
   of one task from one base commit and one prompt, run one after another.
