@@ -8238,7 +8238,14 @@ The content:
   `--output-format stream-json --verbose`; a worker with
   `trajectory_stdout = true` has its stdout written to `stdout.jsonl` in
   `{trajectory_dir}`, only its stderr goes to the job's log, and only
-  that file is uploaded. That stream starts with a `system` `init` line
+  that file is uploaded. Antigravity (`agy`) run with `--output-format
+  stream-json` uses `trajectory_format = "antigravity-stream-json"` with
+  `trajectory_stdout = true`, but is usage-only: the client extracts token
+  and turn counts from `stdout.jsonl` and leaves `trajectory` and
+  `trajectory_format` unset on the attempt (and the server drops any
+  trajectory sent with that format), so transcript content is neither stored
+  nor exported, and `gc` keeps `trajectory/stdout.jsonl` to
+  `job_dir_retention_days` rather than `uploaded_retention_days`. That stream starts with a `system` `init` line
   listing the installed plugins and the auto-memory directory, with their
   paths, and does not repeat the prompt. In a job's worktree the
   auto-memory directory is the main checkout's, the one interactive
@@ -8449,7 +8456,9 @@ the `modelUsage` of 675 recorded result lines) and scales them to
 split is an approximation when a run mixes models, since one set of ratios is
 applied to every model's tokens. For pi,
 it sums each message's `usage.cost` parts. An attempt sent without a
-trajectory has no breakdown.
+trajectory has no breakdown (including `antigravity-stream-json`, whose
+`step_update` events also lack tool call/result sizes, subagent thread ids
+and per-turn cost).
 
 #### Review usage
 

@@ -24,6 +24,16 @@
 //! trajectory_format = "claude-stream-json"
 //! trajectory_stdout = true
 //! token_env = "AUTOBAHN_TOKEN_CLAUDE_WORKER"
+//!
+//! [workers.agy]
+//! agent = "antigravity"
+//! model = "gemini-example"
+//! billing = "subscription"
+//! headless = true
+//! command = ["agy", "--output-format", "stream-json", "--model", "{model}", "{prompt}"]
+//! trajectory_format = "antigravity-stream-json"
+//! trajectory_stdout = true
+//! token_env = "AUTOBAHN_TOKEN_AGY_WORKER"
 //! ```
 
 use std::collections::BTreeMap;

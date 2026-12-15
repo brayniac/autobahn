@@ -7,6 +7,27 @@ package when that version is new.
 
 ## Unreleased
 
+### Added
+
+- `autobahn-types`, `autobahn-client`, `autobahn-server`: support
+  `trajectory_format = "antigravity-stream-json"` for Antigravity (`agy`)
+  workers run with `--output-format stream-json` and
+  `trajectory_stdout = true` (AB-592). Extracts `input_tokens`,
+  `output_tokens` and `cache_read_tokens` from the final `result` event
+  (falling back to the sum of `step_update` usage when killed before
+  `result`, never counting both) and `turns` from the count of `step_update`
+  events carrying usage, leaving `cost_usd` empty. Usage-only:
+  `autobahn-client` uploads counts without transcript content,
+  `autobahn-server` drops any trajectory sent with that format even on
+  training-opted-in projects, and `autobahn-client gc` keeps
+  `trajectory/stdout.jsonl` to `job_dir_retention_days` rather than
+  `uploaded_retention_days`.
+- `autobahn-server`: `attempt-backfill-usage --jobs-dir DIR | --jsonl FILE
+  [--dry-run]` admin command (run via `sudo autobahn-admin`) to backfill
+  token usage on past attempts that have none, matching each job id to its
+  attempt, refusing to overwrite existing usage, safe to repeat, and
+  recording a `usage_backfilled` audit event per filled attempt.
+
 ## 0.1.27 - 2026-12-15
 
 ### Upgrading from 0.1.26

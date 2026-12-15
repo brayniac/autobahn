@@ -1447,7 +1447,7 @@ impl Service {
                 continue;
             };
             let matches = match &mut tx {
-                Some(t) => find_attempts_for_job(&mut **t, &entry.job_id).await?,
+                Some(t) => find_attempts_for_job(t, &entry.job_id).await?,
                 None => {
                     let mut conn = self.pool.acquire().await?;
                     find_attempts_for_job(&mut conn, &entry.job_id).await?
