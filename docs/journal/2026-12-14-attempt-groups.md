@@ -297,6 +297,14 @@ base when the earlier selection's handoff is still current; a newer handoff
 is left alone. The same review added the refusal of a selection while the
 task has another open or abandoning group.
 
+Follow-up AB-557 (branch `task/ab-557`): `select_attempt` now refuses a
+group older than the task's newest group (`selections.rs`, `newer_group`).
+AB-536's review showed that a selection of none on an earlier group wrote a
+handoff at that group's base although a later group's attempts built on its
+chosen commit. The same change adds a test for the `group_id IS NULL` clause
+of `base_handoff`'s current-handoff query, which the review's mutation
+removed with no test failing.
+
 ## Prior work
 
 - `docs/design.md` "Exporting" already says same-prompt pairs cannot come

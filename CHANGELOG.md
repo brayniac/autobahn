@@ -72,8 +72,9 @@ and a `v<digit>` tag builds the server's Debian package.
   the accepted ones; a full ranking is required with three or more. With a
   chosen attempt, its commit and handoff become the task's current handoff;
   with none, the task goes to ready, and a handoff at the group's base
-  replaces one an earlier selection wrote. `catch_up` reports `group_created`,
-  `group_abandoned` and `attempt_selected`.
+  replaces one an earlier selection wrote when that handoff is still current.
+  A group older than the task's newest group takes no selection. `catch_up`
+  reports `group_created`, `group_abandoned` and `attempt_selected`.
 - autobahn-client: `autobahn-client service` runs recovery of jobs whose
   supervisor died, checkpoint records, kept releases and pending attempt
   uploads every 60 s, and the `[resume.projects]` re-dispatch of parked

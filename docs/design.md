@@ -8942,6 +8942,9 @@ Where `selections.rs` adds to or settles "Choosing":
   body is a first line with the reason, then the base handoff's body. A
   newer handoff stays current.
 - Refused while the task has another `open` or `abandoning` group.
+- Refused on a group older than the task's newest group (AB-557). "Older"
+  is by insertion order (`rowid`), not `created_at` or the group id. This
+  holds for an older group reopened by `add_group_jobs` too.
 - `select_attempt` returns an acknowledgement without the reason.
   `list_groups` returns the newest 100 groups with their slots; `get_group`
   returns `{group, attempts, selection}`.
@@ -9982,6 +9985,12 @@ Rules, checked by the server:
 - The group is `finished`, or `abandoned` with at least one attempt.
 - The task's `lease_actor_id` is null (section 1).
 - The task has no other `open` or `abandoning` group.
+- The task has no group created after this one, whatever that group's
+  state. The error names the newest one. A newer group may build on an
+  earlier selection of this one, so a later selection here would leave that
+  work out of account: none would write a handoff at this group's base, and
+  choosing the newer group's attempt afterwards would bring the earlier one
+  back.
 - Every attempt of the group that succeeded and is not replaced has a
   review. Failed attempts need none.
 - `chosen`, when set, is an attempt of the group whose newest review is

@@ -334,6 +334,25 @@ async fn base_handoff(
     Ok(Some((code, none_body(&g.id, reason, body.as_deref()))))
 }
 
+/// The task's newest group created after `group_id`, if any, in any state.
+/// The row id orders them: group ids are the caller's, and the clock can
+/// step back.
+async fn newer_group(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    group_id: &str,
+) -> Result<Option<(String, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT id, state FROM attempt_groups WHERE task_id = ?1 \
+         AND rowid > (SELECT rowid FROM attempt_groups WHERE id = ?2) \
+         ORDER BY rowid DESC LIMIT 1",
+    )
+    .bind(task_id)
+    .bind(group_id)
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
 /// Refuse a selection the group's or the task's state does not allow.
 async fn check_selectable(
     conn: &mut SqliteConnection,
@@ -359,6 +378,15 @@ async fn check_selectable(
             "{} has a lease (held by {}); select once the task has none",
             task.reference,
             task.lease_holder.as_deref().unwrap_or("?")
+        )));
+    }
+    // Its jobs' base predates the newer group, which may build on an earlier
+    // selection, so a selection here would not account for that work.
+    if let Some((id, state)) = newer_group(conn, &task.id, &g.id).await? {
+        return Err(Error::Conflict(format!(
+            "{} has a newer attempt group {id} ({state}); only the task's newest group takes a \
+             selection",
+            task.reference
         )));
     }
     match g.state() {

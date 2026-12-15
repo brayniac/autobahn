@@ -2067,21 +2067,23 @@ async fn a_selection_of_none_keeps_newer_work_current() {
 #[tokio::test]
 async fn a_selection_beside_another_open_group_is_refused() {
     let w = world().await;
-    let (t, ids) = finished_group(&w, &[Verdict::Accept]).await;
+    let (t, _) = finished_group(&w, &[Verdict::Accept]).await;
     create(&w, &t, &gid(2), &["pi"]).await;
-    for chosen in [Some(ids[0].as_str()), None] {
-        conflict(
-            w.svc
-                .select_attempt(&w.lead, &selection(chosen, None))
-                .await,
-            &gid(2),
-        );
-    }
-    w.svc.abandon_group(&w.lead, &gid(2), "x").await.unwrap();
+    claim(&w, &w.pi, &t, &gid(2), 0, &job(1)).await.unwrap();
+    release(&w, &w.pi, &t, &job(1), None, true).await.unwrap();
+    // The older group is reopened while the newest one is finished.
     w.svc
-        .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
+        .add_group_jobs(&w.lead, &gid(1), "r1", &["pi".into()], None)
         .await
         .unwrap();
+    let mut pick = selection(None, None);
+    pick.group = gid(2);
+    conflict(
+        w.svc.select_attempt(&w.lead, &pick).await,
+        &format!("has attempt group {} (open)", gid(1)),
+    );
+    w.svc.abandon_group(&w.lead, &gid(1), "x").await.unwrap();
+    w.svc.select_attempt(&w.lead, &pick).await.unwrap();
 }
 
 /// One slot run as job 0 that leaves two group handoffs, then an attempt that
@@ -2162,4 +2164,85 @@ async fn the_selection_carries_the_handoff_the_attempt_names() {
             "{session:?}: {body}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_group_older_than_the_tasks_newest_takes_no_selection() {
+    let w = world().await;
+    let (t, ids) = finished_group(&w, &[Verdict::Accept]).await;
+    w.svc
+        .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
+        .await
+        .unwrap();
+    // A second group, on the chosen attempt's commit, finishes unselected.
+    w.clock.advance(MINUTE);
+    let mut g2 = new_group(&t, &gid(2), &["pi"]);
+    g2.base_commit = commit(0);
+    w.svc.create_group(&w.lead, &g2).await.unwrap();
+    let none = selection(None, Some(&[&[&ids[0]]]));
+    // Refused while the newer group is open, and after it ends.
+    conflict(w.svc.select_attempt(&w.lead, &none).await, &gid(2));
+    claim(&w, &w.pi, &t, &gid(2), 0, &job(1)).await.unwrap();
+    release(&w, &w.pi, &t, &job(1), None, true).await.unwrap();
+    assert_eq!(group_of(&w, &t).await.state, GroupState::Finished);
+    let before = w.svc.get_task(&w.alice, &t).await.unwrap();
+    conflict(w.svc.select_attempt(&w.lead, &none).await, &gid(2));
+    let after = w.svc.get_task(&w.alice, &t).await.unwrap();
+    assert_eq!(after.task.state, before.task.state);
+    assert_eq!(
+        after.latest_handoff.unwrap().id,
+        before.latest_handoff.unwrap().id
+    );
+    assert_eq!(events(&w, &t, "attempt_selected").await, 1);
+    // An abandoned group with no attempt is newer too.
+    create(&w, &t, &gid(3), &["pi"]).await;
+    w.svc.abandon_group(&w.lead, &gid(3), "x").await.unwrap();
+    conflict(
+        w.svc.select_attempt(&w.lead, &none).await,
+        &format!("{} (abandoned)", gid(3)),
+    );
+}
+
+#[tokio::test]
+async fn a_newer_group_handoff_does_not_keep_the_selection_handoff_from_being_replaced() {
+    let w = world().await;
+    let (t, ids) = finished_group(&w, &[Verdict::Accept]).await;
+    w.svc
+        .select_attempt(&w.lead, &selection(Some(&ids[0]), None))
+        .await
+        .unwrap();
+    // A handoff naming the group's job arrives after the selection. It is a
+    // group handoff, so the selection's handoff is still the current one.
+    w.clock.advance(MINUTE);
+    w.svc
+        .claim_task_with_handoff(&w.alice, &t, None, None)
+        .await
+        .unwrap();
+    let late = w
+        .svc
+        .release_task(
+            &w.alice,
+            &t,
+            Some(TaskState::Review),
+            None,
+            Some(&handoff(&job(0), "## Done\nlate")),
+            false,
+        )
+        .await;
+    late.unwrap();
+    let ack = w
+        .svc
+        .select_attempt(&w.lead, &selection(None, None))
+        .await
+        .unwrap();
+    assert!(ack.handoff_id.is_some());
+    let h = w
+        .svc
+        .get_task(&w.alice, &t)
+        .await
+        .unwrap()
+        .latest_handoff
+        .unwrap();
+    assert_eq!(Some(&h.id), ack.handoff_id.as_ref());
+    assert_eq!(h.code.unwrap().commit, BASE);
 }
