@@ -15,8 +15,9 @@
 # tracked and untracked files that are not ignored are checked; elsewhere,
 # every file under TREE except .git/ and target/. Binary files are skipped.
 # So are the gzipped files (*.gz): the only ones are the OAI-PMH fixtures in
-# tests/fixtures/, which hold verbatim arXiv metadata and no term from this
-# repository's owner. The file names are checked too.
+# tests/fixtures/, which hold verbatim public arXiv metadata, so a term that
+# occurs in a title or abstract there is not reported. The file names are
+# checked too.
 #
 # Prints each match as path:line:text, or path for a matching file name,
 # and a count on stderr. Exits 0 with no matches, 1 with any, 2 on a usage

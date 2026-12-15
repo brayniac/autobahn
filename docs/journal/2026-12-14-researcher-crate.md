@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-14
-updated: 2026-12-14
+updated: 2026-12-15
 task: AB-553
 branch: task/ab-553
 prs: []
@@ -153,6 +153,14 @@ import did not measurably change the test check's memory. That is expected:
 `--exclude` leaves the crate unbuilt. No run was OOM-killed. The check had
 already grown from 3104 MiB (`2026-12-02-ci-link-oom.md`) to about 3500 MiB
 before this change, with 3918 MiB in the guest.
+
+## If a publish fails partway
+
+`publish-apt-internal` copies each package into the pool before it writes the
+index. If it stops in between, apt does not list the new researcher version,
+so the next tag builds that version again and the publisher refuses the
+different bytes. Remove the copied package with the publisher's `--retire`
+before the next tag. This comes from reading the script; it has not happened.
 
 ## Left to do
 
