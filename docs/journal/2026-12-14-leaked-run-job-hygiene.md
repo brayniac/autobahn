@@ -140,7 +140,7 @@ An unloaded full run took 71 s, against 84 s before the change.
 | Whole binary, before the fix, under load | 4 | 0 |
 | The three resume tests, before the fix, under load | 15 | 0 (6/45 supervisors alive at return) |
 | Whole binary, per-test fix (4653914), under load | 20 | 1 (`--recover`, see Fix) |
-| Whole binary, `Setup` fix (96d5ec7), under load | 20 | see the handoff |
+| Whole binary, `Setup` fix (96d5ec7), under load | 20 | 0 on their own; run 5 also failed `recovery_stops_an_engine_the_watched_worker_starts` (see below) |
 
 ## Other failures seen (not fixed here)
 
@@ -150,5 +150,11 @@ An unloaded full run took 71 s, against 84 s before the change.
   processes. This comes from running copies in parallel; CI runs one copy.
 - `recovery_stops_an_idle_worker` failed once under load: `wait_done`'s
   timeout ran out with the phase still `recovering`.
+- `recovery_stops_an_engine_the_watched_worker_starts` failed the same way
+  once in the 96d5ec7 series. After a panic `Setup`'s `Drop` does not wait,
+  so that run's hygiene check also listed the test's recovery, worker and a
+  `sleep 0.05`. The check reported a test that had already failed. Both
+  recovery-watch timeouts happened under 24 busy loops on 16 cores. The
+  first was before any change here.
 - Which test's recovery leaked in run 14 was not identified. The `Setup`
   fix covers any test that uses `setup()`.
