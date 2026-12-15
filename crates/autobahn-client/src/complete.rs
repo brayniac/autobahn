@@ -295,6 +295,9 @@ pub async fn cleanup(
             None => false,
         };
         if on_remote || in_default(repo, tip, &default_ref).await {
+            // Before the deletion, so a job whose last snapshot falls between
+            // the two still finds the marker (AB-556).
+            crate::shared_state::mark_branch_removed(repo, b).await;
             match repo.git(&["branch", "--quiet", "-D", b]).await {
                 Ok(_) => {
                     // A record of a deleted branch would make a later branch
@@ -302,9 +305,13 @@ pub async fn cleanup(
                     crate::shared_state::forget_job_branch(repo, b).await;
                     c.deleted_local_branches.push(b.to_string());
                 }
-                Err(e) => c.warnings.push(format!(
-                    "local branch {b} (tip {tip}) was kept: deleting it failed: {e:#}"
-                )),
+                Err(e) => {
+                    // Nothing was deleted: the marker must not say otherwise.
+                    crate::shared_state::unmark_branch_removed(repo, b).await;
+                    c.warnings.push(format!(
+                        "local branch {b} (tip {tip}) was kept: deleting it failed: {e:#}"
+                    ))
+                }
             }
         } else {
             c.warnings.push(format!(

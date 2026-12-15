@@ -3687,7 +3687,9 @@ pub(crate) async fn worktree_present(repo: &Repo, worktree: &Path) -> bool {
 
 /// Remove a job's worktree and local branch, skipping parts already gone:
 /// `git worktree remove --force` only if the worktree is still registered,
-/// `git branch -D` only if the branch exists.
+/// `git branch -D` only if the branch exists. A removal marker is written
+/// before the `branch -D` and removed if that command fails, so a job running
+/// now reports a deletion autobahn made and not one it did not (AB-556).
 pub(crate) async fn remove_worktree_parts(
     repo: &Repo,
     worktree: &Path,
@@ -3709,7 +3711,20 @@ pub(crate) async fn remove_worktree_parts(
         .await
         .is_ok()
     {
-        repo.git(&["branch", "--quiet", "-D", branch]).await?;
+        // The marker goes before the deletion, not after it: a job comparing
+        // snapshots may take its last one in between, and it must find the
+        // marker (docs/design.md, "Shared state"). It goes only here, where
+        // this cleanup runs the `branch -D` that removes the branch: a
+        // marker written for a branch already gone would silence a removal a
+        // worker made by hand.
+        shared_state::mark_branch_removed(repo, branch).await;
+        let deleted = repo.git(&["branch", "--quiet", "-D", branch]).await;
+        if deleted.is_err() {
+            // Nothing was deleted, so the marker must not say otherwise: a
+            // later removal of this branch would go unreported.
+            shared_state::unmark_branch_removed(repo, branch).await;
+        }
+        deleted?;
     }
     Ok(())
 }
@@ -3720,7 +3735,12 @@ async fn remove_worktree(repo_root: &Path, worktree: &Path, branch: &str) -> Res
     let repo = Repo::open(repo_root).await?;
     let wt = worktree.to_str().context("worktree path is not UTF-8")?;
     repo.git(&["worktree", "remove", "--force", wt]).await?;
-    repo.git(&["branch", "--quiet", "-D", branch]).await?;
+    shared_state::mark_branch_removed(&repo, branch).await;
+    let deleted = repo.git(&["branch", "--quiet", "-D", branch]).await;
+    if deleted.is_err() {
+        shared_state::unmark_branch_removed(&repo, branch).await;
+    }
+    deleted?;
     Ok(())
 }
 
@@ -4155,7 +4175,8 @@ mod tests {
     }
 
     /// A failed spawn whose cleanup left config entries keeps its record, so
-    /// other processes still match the leftover entries.
+    /// other processes still match the leftover entries. Removing the record
+    /// leaves no removal marker: no `branch -D` ran here (AB-556).
     #[tokio::test]
     async fn a_record_stays_while_entries_remain() {
         let t = tempfile::tempdir().unwrap();
@@ -4196,13 +4217,138 @@ mod tests {
             .read_dir()
             .unwrap()
             .count();
-        assert_eq!(gone, 1, "the record is replaced by its removal marker");
+        assert_eq!(gone, 0, "the record is gone and nothing replaces it");
         assert!(!shared_state::has_job_branch_record(&repo, "task/k").await);
         assert!(
             shared_state::job_branch_values(&repo, "task/k")
                 .await
                 .is_none()
         );
+    }
+
+    /// A repository with one commit, an `origin` remote and one job branch of
+    /// another job's: its record file, written as that job's process wrote
+    /// it (this process never registers it, so it is not in memory), and its
+    /// two config entries.
+    async fn repo_with_a_recorded_branch(branch: &str) -> (tempfile::TempDir, Repo) {
+        let t = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                crate::hygiene::git_command(t.path(), args)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {args:?}"
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "i"]);
+        git(&["remote", "add", "origin", "https://example.invalid/x"]);
+        let repo = Repo::open(t.path()).await.unwrap();
+        let dir = t.path().join(".git/autobahn-job-branches");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(hex_branch_name(branch)),
+            format!("origin\nrefs/heads/{branch}\n"),
+        )
+        .unwrap();
+        git(&["config", &format!("branch.{branch}.remote"), "origin"]);
+        git(&["config", &format!("branch.{branch}.merge"), &format!("refs/heads/{branch}")]);
+        git(&["branch", branch]);
+        (t, repo)
+    }
+
+    /// A worker that deleted another job's branch by hand and then a cleanup
+    /// of that same branch runs: the cleanup skips its `git branch -D`, so it
+    /// writes no removal marker and the removal is still reported on the
+    /// informational line (AB-556).
+    #[tokio::test]
+    async fn a_cleanup_that_deletes_no_branch_writes_no_removal_marker() {
+        let (_t, repo) = repo_with_a_recorded_branch("task/other").await;
+        let before = shared_state::Snapshot::take(&repo).await.unwrap();
+        // The worker's own deletion, and then the cleanup, which finds the
+        // branch gone and removes only the worktree parts.
+        assert!(repo
+            .git(&["branch", "-D", "task/other"])
+            .await
+            .is_ok());
+        let nowhere = std::path::Path::new("/nonexistent-worktree-of-this-test");
+        remove_worktree_parts(&repo, nowhere, "task/other").await.unwrap();
+        shared_state::forget_job_branch(&repo, "task/other").await;
+        let after = shared_state::Snapshot::take(&repo).await.unwrap();
+        assert_eq!(
+            after.removed_since(&before),
+            vec!["task/other (origin refs/heads/task/other)".to_string()],
+            "nothing was deleted by this cleanup, so the job must be told"
+        );
+    }
+
+    /// A cleanup whose `git branch -D` fails leaves no removal marker: one
+    /// would silence a later removal of that branch for a job running now.
+    #[tokio::test]
+    async fn a_failed_branch_deletion_leaves_no_removal_marker() {
+        let (t, repo) = repo_with_a_recorded_branch("task/other").await;
+        // A branch a worktree has checked out cannot be deleted: `git branch
+        // -D` refuses it.
+        let wt = t.path().join("linked");
+        assert!(repo
+            .git(&["worktree", "add", "-q", wt.to_str().unwrap(), "task/other"])
+            .await
+            .is_ok());
+        // A path with no worktree of its own, so only the branch deletion
+        // can fail here.
+        let nowhere = std::path::Path::new("/nonexistent-worktree-of-this-test");
+        assert!(
+            remove_worktree_parts(&repo, nowhere, "task/other").await.is_err(),
+            "`git branch -D` on a branch a worktree has checked out fails"
+        );
+        // The marker written before the deletion is taken back: nothing was
+        // deleted, so nothing may be silenced.
+        assert!(
+            removal_markers(t.path()).is_empty(),
+            "no marker for a branch that is still here"
+        );
+        // And a later deletion by hand is reported to a job running now.
+        let before = shared_state::Snapshot::take(&repo).await.unwrap();
+        assert!(repo
+            .git(&["worktree", "remove", "--force", wt.to_str().unwrap()])
+            .await
+            .is_ok());
+        assert!(repo.git(&["branch", "-D", "task/other"]).await.is_ok());
+        shared_state::forget_job_branch(&repo, "task/other").await;
+        let after = shared_state::Snapshot::take(&repo).await.unwrap();
+        assert_eq!(
+            after.removed_since(&before),
+            vec!["task/other (origin refs/heads/task/other)".to_string()]
+        );
+    }
+
+    /// The file name of a job branch's record: the branch name in hex, as
+    /// `shared_state` writes it.
+    fn hex_branch_name(branch: &str) -> String {
+        branch.bytes().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// The removal markers in a repository's job-branch directory, as their
+    /// branch names.
+    fn removal_markers(t: &std::path::Path) -> Vec<String> {
+        let dir = t.join(".git/autobahn-job-branches");
+        let mut names: Vec<String> = dir
+            .read_dir()
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().ends_with(".removed"))
+                    .unwrap_or(false)
+            })
+            .map(|e| e.path().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
     }
 
     /// `new_job_id` has the form `shared_state` matches suffixes against.
