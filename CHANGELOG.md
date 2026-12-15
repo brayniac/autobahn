@@ -38,6 +38,15 @@ package when that version is new.
   actor, so nothing counts as a research flag until an admin runs
   `actor-flags`. Deploy this release before the research tool's actor is
   made held (docs/design.md, "Research flags", upgrade order).
+- autobahn-server: migration 0021 adds the `task_ref_aliases` and
+  `workstream_slug_aliases` tables and columns on `projects`,
+  `project_key_aliases` and `tasks` for `project-merge`. It changes no
+  existing row. A 0.1.26 server refuses to start on the migrated database
+  because sqlx reports the unknown migration, so going back to it needs the
+  backup from before the migration. Refs can resolve to the wrong task only
+  if a 0.1.26 `serve` process is still running during the merge; upgrade and
+  restart `serve` before running `project-merge` (including `--dry-run`,
+  which applies pending migrations).
 - autobahn-server: migration 0020 drops `docs_fts` and adds `doc_sections_fts`,
   indexing each doc's current version by markdown section (AB-582). No manual
   step is needed: on the first start after upgrading, `Service::open` indexes
@@ -58,6 +67,17 @@ package when that version is new.
 
 ### Added
 
+- autobahn-server: `project-merge SOURCE DEST [--workstream SLUG]
+  [--doc-prefix PREFIX] [--force-training] [--dry-run]` moves a project's
+  tasks, docs, workstreams, events and usage into another project, and leaves
+  the source empty and `done` under the key `SOURCE_MERGED` (AB-586). Moved
+  tasks get new numbers from the destination. `SOURCE-N` keeps resolving in
+  every tool and endpoint, to the task's new ref, and `SOURCE` to the
+  destination. Refused while a task in the source holds a live lease, across
+  customers, and when the effective training settings differ unless
+  `--force-training`; tasks from an opted-out source never have content stored
+  or exported for training. There is no undo. See "Merging a project into
+  another" in `docs/design.md`.
 - researcher 0.9.1: the research tool, which judges new arXiv papers against
   research profiles and files the ones it flags as tasks, is now
   `crates/researcher`, with its own version and Debian package (AB-553). See

@@ -222,6 +222,96 @@ pub struct ProjectRename {
     pub forced: bool,
 }
 
+/// A project's effective training setting and where it comes from.
+#[derive(Debug, Clone, Serialize)]
+pub struct EffectiveTraining {
+    pub project: String,
+    pub training: bool,
+    /// `project` (its own setting) or `customer`.
+    pub source: String,
+}
+
+impl std::fmt::Display for EffectiveTraining {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is opted {} (set on the {})",
+            self.project,
+            if self.training { "in" } else { "out" },
+            self.source
+        )
+    }
+}
+
+/// Consecutive task refs that became consecutive refs in a merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefRun {
+    pub from: String,
+    pub to: String,
+    pub count: i64,
+    /// The run's last refs, under the old and the new key.
+    #[serde(skip)]
+    pub from_last: String,
+    #[serde(skip)]
+    pub to_last: String,
+}
+
+impl std::fmt::Display for RefRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.count == 1 {
+            return write!(f, "{} is {}", self.from, self.to);
+        }
+        write!(
+            f,
+            "{}..{} are {}..{}",
+            self.from, self.from_last, self.to, self.to_last
+        )
+    }
+}
+
+/// A workstream slug changed by a merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SlugChange {
+    pub from: String,
+    pub to: String,
+}
+
+/// The result of `Service::merge_project`. Counts are rows changed, or rows
+/// that would change when `dry_run` is set.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectMerge {
+    pub from: String,
+    pub to: String,
+    /// The key the emptied source project has now.
+    pub source_key: String,
+    /// Every key that resolves to the destination because of this merge,
+    /// sorted.
+    pub keys: Vec<String>,
+    /// Old refs and the new ones, in order.
+    pub refs: Vec<RefRun>,
+    pub tasks: u64,
+    /// Former refs stored: tasks times the keys the source had.
+    pub ref_aliases: u64,
+    pub docs: u64,
+    pub doc_prefix: String,
+    pub workstreams: u64,
+    pub renamed_workstreams: Vec<SlugChange>,
+    /// The workstream given to moved tasks that had none.
+    pub workstream: Option<String>,
+    /// How many tasks got it.
+    pub workstream_set: u64,
+    pub events: u64,
+    pub lead_usage: u64,
+    /// Tasks marked so that training never stores or exports their content.
+    pub withheld_tasks: u64,
+    /// The source's and the destination's settings before the merge.
+    pub training: [EffectiveTraining; 2],
+    pub forced_training: bool,
+    /// The source's and the destination's repository URLs.
+    pub repos: [Option<String>; 2],
+    pub dry_run: bool,
+}
+
 /// A project's inbox: its open proposed tasks, which wait for accept_task
 /// or a decline and are left out of the brief's other lists and counts.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, JsonSchema)]

@@ -495,6 +495,79 @@ async fn former_keys_resolve_over_mcp_and_the_api() {
     assert_eq!(r.status(), 200);
 }
 
+/// After `project-merge`, a ref under the old key answers with the task's
+/// new ref over MCP and the JSON API, and not with the destination's own task
+/// of that number.
+#[tokio::test]
+async fn merged_refs_resolve_over_mcp_and_the_api() {
+    let (svc, base) = serve().await;
+    svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    let (actor, tok) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let alice = connect(&base, &tok).await;
+    for (key, titles) in [("NEW", &["n1", "n2"][..]), ("OLD", &["o1", "o2"][..])] {
+        svc.create_project(&actor, "acme", key, key, "", None)
+            .await
+            .unwrap();
+        for t in titles {
+            let args = json!({ "project": key, "title": t, "body": "", "acceptance": "", "state": "ready" });
+            let r = call(&alice, "create_task", args).await;
+            assert_ne!(r.is_error, Some(true), "{}", text(&r));
+        }
+    }
+    svc.merge_project("OLD", "NEW", &Default::default())
+        .await
+        .unwrap();
+
+    for (tool, args) in [
+        ("get_task", json!({ "task": "OLD-2", "detail": "full" })),
+        ("claim_task", json!({ "task": "old-2" })),
+        ("log_progress", json!({ "task": "OLD-2", "note": "n" })),
+        ("update_task", json!({ "task": "OLD-2", "priority": 1 })),
+        (
+            "write_handoff",
+            json!({ "task": "OLD-2", "body": "## Goal\nx" }),
+        ),
+        ("task_usage", json!({ "task": "OLD-2" })),
+        ("search_tasks", json!({ "project": "OLD", "query": "o2" })),
+        (
+            "complete_task",
+            json!({ "task": "OLD-2", "summary": "done" }),
+        ),
+    ] {
+        let r = call(&alice, tool, args).await;
+        let t = text(&r);
+        assert_ne!(r.is_error, Some(true), "{tool}: {t}");
+        assert!(t.contains("NEW-4"), "{tool}: {t}");
+        assert!(!t.contains("OLD-2"), "{tool}: {t}");
+    }
+    let r = call(&alice, "get_task", json!({ "task": "OLD-3" })).await;
+    assert_eq!(r.is_error, Some(true), "{}", text(&r));
+
+    let http = reqwest::Client::new();
+    let get = |path: &str| http.get(format!("{base}{path}")).bearer_auth(&tok).send();
+    for (path, title) in [("/api/tasks/OLD-1", "o1"), ("/api/tasks/old-2", "o2")] {
+        let r = get(path).await.unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["task"]["title"], title, "{path}");
+        let want = if title == "o1" { "NEW-3" } else { "NEW-4" };
+        assert_eq!(v["task"]["ref"], want, "{path}");
+    }
+    let v: serde_json::Value = get("/api/tasks/OLD-2/usage")
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["task"], "NEW-4");
+    assert_eq!(get("/api/tasks/OLD-3").await.unwrap().status(), 404);
+}
+
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
 
