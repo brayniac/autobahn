@@ -141,21 +141,21 @@ Not rewritten:
 workstream and lead-usage window of SOURCE into DEST, with the work recorded
 on them, and leaves SOURCE empty and `done`. It is for a project whose work
 continues in another one. It is CLI only, like `project-rename`, and has no
-undo: back up the database first. Below, SOURCE is `OLD` and DEST is `NEW`.
+undo: back up the database first. Below, SOURCE is
+`OLD` and DEST is `NEW`.
 
 ### What happens to each table
 
 | Table | Change |
 | --- | --- |
-| `tasks` | `project_id` and `number` change. Moved tasks take numbers from NEW's `next_number` on, in OLD's number order. Ids, states, dates and proposals are kept. |
+| `tasks` | `project_id`, `number` and, for tasks with no workstream, `workstream_id` under `--workstream`. New column `training_withheld` (see "Training"). Moved tasks take numbers from NEW's `next_number` on, in OLD's number order. Ids, states, dates and proposals are kept. |
 | `task_ref_aliases` (new) | One row per moved task for `OLD` and for each key `OLD` was renamed from: `(key, number) -> task id`. |
-| `project_key_aliases` | `OLD` and all of OLD's aliases point at NEW. New column `merged`. |
+| `project_key_aliases` | `OLD` and all of OLD's aliases point at NEW. New columns `merged` and `doc_prefix`. |
 | `docs` | `project_id` and `path`: `<prefix>/<path>`. Ids and versions are kept. |
 | `workstreams` | `project_id`; `slug` on a collision. |
 | `events` | `project_id`, except on OLD's own project events (below). Ids, times, actors and `data` are kept. |
 | `lead_usage` | `project_id`. |
 | `projects` | NEW: `next_number`, `updated_at`. OLD: `key`, `status`, `summary`, `updated_at` and the new column `merged_into`. |
-| `attempts` | New column `training_withheld` (see "Training"). |
 
 `attempts`, `attempt_turns`, `reviews`, `handoffs`, `task_labels`,
 `attempt_groups`, `group_jobs`, `group_requests`, `group_selections` and
@@ -163,6 +163,10 @@ undo: back up the database first. Below, SOURCE is `OLD` and DEST is `NEW`.
 `docs_fts` to docs by id. They follow their parent with no write.
 `tasks`, `docs`, `events`, `lead_usage`, `workstreams` and
 `project_key_aliases` are the only tables with a `project_id`.
+
+Workstreams move before tasks, because the trigger
+`tasks_workstream_project_update` refuses a task whose workstream is in
+another project.
 
 ### Refs
 
@@ -204,16 +208,22 @@ is unique and required, and `OLD` now names NEW, so the row gets the key
 `OLD_MERGED`. `_` is not allowed in a project key, so no project can be
 created or renamed with that form. `get_project` and `project_usage` accept
 it and show an empty project. Keeping `OLD` as the row's key was ruled out:
-the overview, the usage page and the scorecard list projects and then read
-each one by key, and would count NEW twice.
+the overview and the usage page list projects and then read each one by key,
+and would count NEW twice.
 
 The status is `done`, and `Merged into NEW on <date>: OLD-1..OLD-26 are
 NEW-588..NEW-613.` is put before the summary. `merged_into` holds NEW's id.
-Triggers refuse a task, doc, workstream or lead window written to a project
-with `merged_into` set. Without them, a request that resolved `OLD` just
-before the merge committed could insert into the empty project just after.
-Such a request gets a conflict error and can be sent again. A merged row
-cannot be the source or destination of a merge, or be renamed.
+
+The server can be running during the merge, and a request resolves its
+project before it takes the write lock. `create_task`, `write_doc`,
+`create_workstream`, `update_workstream`, `update_project` and
+`record_lead_usage` therefore check `merged_into` again inside their write
+transaction, and answer a conflict that names NEW. The same check refuses
+writes addressed to `OLD_MERGED`. Writes to a task address it by id and read
+its project inside the transaction, so they are applied to the moved task:
+`record_attempt` must not be refused, because the client treats a 4xx as
+permanent and would drop the attempt. A merged row cannot be the source or
+destination of a merge, or be renamed.
 
 ### Numbers, docs, workstreams, events, usage
 
@@ -221,9 +231,16 @@ cannot be the source or destination of a merge, or be renamed.
   another, with the rules of a doc path. If a prefixed path exists in NEW, or
   is over the 200-character limit, the merge is refused and the paths are
   listed; run it again with another prefix. Nothing is overwritten or given a
-  path the operator did not choose. Old doc paths get no alias: `read_doc`
-  with project `OLD` and path `notes` reads NEW's `notes`, and the moved doc
-  is `old/notes`.
+  path the operator did not choose.
+
+  A path given with the project key `OLD` is a path in OLD. The prefix is
+  stored on the alias, and `read_doc` and `write_doc` through a merged key
+  use `<prefix>/<path>`: `OLD` and `notes` is NEW's `old/notes`. Without
+  this, a writer still using `OLD` would overwrite NEW's `notes`.
+  `read_doc` falls back to the path as given when there is no doc at the
+  prefixed path, because `list_docs` for `OLD` lists NEW's docs. `write_doc`
+  takes the path as given only when it already starts with the prefix. After
+  a second merge, of NEW into a third project, both prefixes apply.
 - **Workstreams.** A slug that NEW already has becomes `<old>-<slug>`, with
   OLD in lower case. The merge is refused if that slug is taken too, in
   either project, or is over 40 characters. `--workstream SLUG` puts moved
@@ -256,18 +273,20 @@ refused, and the error gives both settings and where each comes from.
 `--force-training` merges anyway. New attempts at moved tasks then follow
 NEW's setting.
 
-Content already stored follows the setting it was under. A project that is
-opted out can still hold content, from a time when it was opted in, and the
-export leaves it out because it reads the project's current setting. Moving
-it into an opted-in project would export it. So when OLD is opted out at the
-merge, its attempts with stored content are marked `training_withheld`, and
-`training-export` skips those whatever NEW's setting is or becomes. This
-happens with equal settings too, since NEW may opt in later. The other
-direction needs no mark: content stored under an opted-in OLD stops being
-exported while NEW is opted out. There is no command to clear the mark.
+Text stored before the merge follows the setting it was stored under. A
+project that is opted out can still hold attempt content, from a time when it
+was opted in; the export leaves it out because it reads the project's current
+setting. It also holds task bodies and handoffs, which go into the prompt of
+the task's next attempt. Under an opted-in NEW, the export would start
+including both. So when OLD is opted out at the merge, its tasks are marked
+`training_withheld`. `record_attempt` stores no content for a marked task,
+which includes a job that ran before the merge and uploads after it, and
+`training-export` skips every attempt at one, whatever NEW's setting is or
+becomes. The mark is set with equal settings too, since NEW may opt in later,
+and a later merge keeps it. There is no command to clear it.
 
-Text stored outside attempts is not marked. A later attempt at a moved task
-stores a prompt with that task's body and handoff in it, under NEW's setting.
+The other direction needs no mark: content stored under an opted-in OLD stops
+being exported while NEW is opted out.
 
 ### Safety
 
@@ -275,8 +294,10 @@ stores a prompt with that task's body and handoff in it, under NEW's setting.
 - Refused while a task in OLD holds a live lease, with the refs listed.
   There is no `--force`, unlike `project-rename`: a lease ends on release or
   expiry, and a merge cannot be undone. Leases in NEW do not matter.
-- Refused while a task in OLD has an open or abandoning attempt group. The
-  group's jobs must all have the same prompt, and the prompt names the ref.
+- Refused while a task in OLD has an attempt group that can still run jobs:
+  one that is open or abandoning, or finished with no selection on a task
+  that is not closed (`add_group_jobs` reopens those). The group's jobs must
+  all have the same prompt, and the prompt names the ref.
 - Refused across customers. The customer is the access boundary, and the
   merge would show OLD's tasks and docs to NEW's members.
 - Refused if SOURCE and DEST are the same project, or if SOURCE is a merged
@@ -285,41 +306,49 @@ stores a prompt with that task's body and handoff in it, under NEW's setting.
 - `--dry-run` runs the same transaction and rolls it back, so it makes the
   same checks, gives the same refusals and prints the same report as the
   merge. Like every admin command it applies pending migrations when it opens
-  the database; it writes nothing else.
+  the database, and an older server then refuses to start on it. Upgrade the
+  server before a dry run too.
 - The merge records one `project_merged` event on NEW with `{from, to, keys,
   source_key, refs, tasks, docs, doc_prefix, events, lead_usage, workstreams,
-  renamed_workstreams, workstream, training, forced_training, withheld}`.
+  renamed_workstreams, workstream, training, forced_training, withheld_tasks}`.
   `refs` is a list of runs `{from, to, count}`; there is one run unless OLD's
   numbers have gaps. `catch_up` reports the event.
 
 The command prints the rows changed per table, the ref range, renamed
-workstreams, and the attempts withheld from export.
+workstreams, the number of tasks withheld from training, and a note when the
+two projects' `repo` differ.
 
 ### What the merge does not rewrite
 
 - Text that mentions `OLD-N` or an old doc path: task bodies, docs,
-  handoffs, notes, event `data`, commit messages. The refs resolve.
+  handoffs, notes, event `data`, commit messages.
 - Git branches. `task/old-5` keeps its name, and a pickup or dispatch
   continues on the branch in the handoff, as after a rename. `complete`
   deletes branches named after the current ref, so old ones are left.
 - NEW's `repo`, `repos` and summary, and OLD's `repo` and `repos`, which stay
-  on its row. Add OLD's repositories to NEW's `repos` for `maintain`.
-- External config: `[resume.projects]` in client.toml, and the server's
-  `--metrics-exclude-project` and `--ui-exclude-project` lists. An exclusion
-  of `OLD` matches NEW after the merge and hides it all, so remove `OLD` from
-  those lists first. The UI hides `OLD_MERGED` whenever it hides NEW.
+  on its row. A moved task with no handoff is dispatched against NEW's
+  `repo`; if its work is in OLD's repository, pass `repo_url` to `dispatch`.
+  Add OLD's repositories to NEW's `repos` for `maintain`.
+- The client's `[resume.projects.OLD]` in client.toml, and `maintain OLD`
+  timers. Their records are in a directory per configured key, and after the
+  merge they act on all of NEW. Remove them before the merge.
+- The server's `--metrics-exclude-project` and `--ui-exclude-project` lists.
+  An exclusion of `OLD` matches NEW after the merge and hides it all, until
+  `OLD` is removed from the list and the server restarted. That also shows
+  OLD's work under NEW: do not merge a project that must stay hidden into one
+  that is shown. The UI hides `OLD_MERGED` whenever it hides NEW.
 
-The client compares refs in one place: `dispatch` looks for an unfinished job
-of the same task recorded under another ref. It asks the server about each
-unfinished job whose key differs from the task's current one. Comparing
-numbers first, which is enough after a rename, would miss a merged task.
+`dispatch` in the client looks for an unfinished job of the same task recorded
+under another ref. It asks the server about each unfinished job whose key
+differs from the task's current one. Comparing numbers first, which is enough
+after a rename, would miss a merged task.
 
 ### Rollout
 
-The migration adds one table, three columns and the triggers, and changes no
-existing row. A server from before it would read `OLD-5` as `NEW-5`, so after
-a merge do not go back to one without restoring the backup. Run the command
-from the same release as the running server; the server needs no restart.
+The migration adds one table and four columns, and changes no existing row.
+A server from before it would read `OLD-5` as `NEW-5`, so after a merge do
+not go back to one without restoring the backup. Run the command from the
+same release as the running server; the merge needs no restart.
 
 ## Workstreams and labels
 
@@ -10753,7 +10782,7 @@ defined for `attention` above), trimmed; if every non-blank line is a
 heading, the text of the first heading that has text, else empty; and
 `handoff.left_to_do`), `attempt_recorded` (outcome in `data`),
 `attempt_reviewed` (verdict in `data`), `lease_expired`, `doc_written`,
-`project_created`, `project_updated`, `project_renamed`,
+`project_created`, `project_updated`, `project_renamed`, `project_merged`,
 `workstream_created`, `workstream_updated`, `group_created`,
 `group_abandoned` and `attempt_selected`. The other
 recorded kinds, `progress`, `lease_renewed`, `customer_created`,
