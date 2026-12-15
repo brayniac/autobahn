@@ -419,3 +419,56 @@ fn a_hook_with_the_dispatchers_socket_is_told_after_its_session_id_changed() {
     let cleared = run_hook_socket(dir, "cleared", Some("/tmp/cc-socks/1.sock"));
     assert!(cleared.contains("AB-1"), "{cleared}");
 }
+
+#[test]
+fn antigravity_hook_cli_skips_workers_with_empty_json_and_reports_to_lead() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    timed_out_job(dir, "j1", "AB-1");
+    let pre = r#"{"hookEventName":"PreInvocation","conversationId":"c1","invocationNum":0}"#;
+    let stop = r#"{"hookEventName":"Stop","conversationId":"c2","continuationActive":false,"terminationReason":"NO_TOOL_CALL"}"#;
+
+    // Inside a dispatched worker: exits 0 with `{}` and consumes no notice.
+    for input in [pre, stop] {
+        let (code, out) = run(dir, &["--hook", "antigravity"], input, Some("job-x"));
+        assert_eq!(code, 0);
+        assert_eq!(out.trim(), "{}", "worker stdout: {out:?}");
+    }
+    // Malformed stdin or unsupported hookEventName: exits 0 with `{}` and consumes nothing.
+    for input in [
+        "not json",
+        r#"{"hookEventName":"PostToolUse","conversationId":"c1"}"#,
+    ] {
+        let (code, out) = run(dir, &["--hook", "antigravity"], input, None);
+        assert_eq!(code, 0);
+        assert_eq!(out.trim(), "{}", "fallback stdout for {input}: {out:?}");
+    }
+    assert!(
+        !dir.join("notices").exists(),
+        "a worker or unsupported call wrote a seen-marker"
+    );
+
+    // Lead PreInvocation at invocationNum 0 gets injectSteps; second call gets `{}`.
+    let (code, out) = run(dir, &["--hook", "antigravity"], pre, None);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert!(
+        v["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("AB-1 job j1"),
+        "{out}"
+    );
+    let (code, out) = run(dir, &["--hook", "antigravity"], pre, None);
+    assert_eq!((code, out.trim()), (0, "{}"));
+
+    // Lead Stop on a fresh conversation continues with the notice.
+    let (code, out) = run(dir, &["--hook", "antigravity"], stop, None);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(v["decision"], "continue", "{out}");
+    assert!(
+        v["reason"].as_str().unwrap().contains("AB-1 job j1"),
+        "{out}"
+    );
+}
