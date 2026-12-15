@@ -9253,9 +9253,10 @@ design text below:
 - `dispatch` (a first call, a repeated call with the same arguments, or
   `dispatch(task, group)`) returns the group's view without error when a
   slot is already claimed and running here, or when a concurrent resume pass
-  started the requested slot first; while an earlier slot has released on the
+  started the requested slot first. While an earlier slot has released on the
   server but is still `uploading`, `dispatch(task, group)` for the next slot
-  returns an error.
+  and a repeated call with the same arguments return an error naming that
+  job. The group is not stopped, so the pass starts the next slot later.
 - Each group file and lock file records `server`, compared as text (ignoring
   a trailing slash, as pending attempts are). `sweep` and the resume pass
   skip files of another server (or with no `server`), the resume pass logging
