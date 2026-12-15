@@ -15,11 +15,11 @@ handoffs and the MCP tool list.
 | `crates/autobahn-client` | Local stdio MCP for one agent on one machine: git checkpoint and pickup coupled with the server, and dispatch of headless workers under a billing policy. Binary `autobahn-client`. |
 | `crates/autobahn-types` | Types both sides serialize. |
 | `crates/researcher` | The research tool, a separate program that files arXiv papers as `research-flag` tasks. Binary `researcher`. See [Research tool](#research-tool). |
-| `plugins/autobahn-skills` | The `autobahn` and `delegate` agent skills, packaged for Claude Code, pi and Codex. |
+| `plugins/autobahn-skills` | The `autobahn` and `delegate` agent skills, packaged for Claude Code, Antigravity, pi and Codex. |
 
 ## Quickstart
 
-To connect Claude Code, Codex or pi to a running server, see
+To connect Claude Code, Antigravity, Codex or pi to a running server, see
 [docs/agents.md](docs/agents.md).
 
 ```sh
@@ -341,6 +341,9 @@ agent (paths are relative to a checkout of this repository):
 # Claude Code
 claude plugin marketplace add ./
 claude plugin install autobahn-skills@autobahn
+
+# Antigravity (or point ~/.gemini/config/plugins.json at ./plugins to load in place)
+agy plugin install ./plugins/autobahn-skills
 
 # pi (the root package.json points pi at the skills directory)
 pi install ./

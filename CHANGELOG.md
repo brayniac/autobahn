@@ -7,6 +7,17 @@ package when that version is new.
 
 ## Unreleased
 
+### Added
+
+- autobahn-client: `autobahn-client notices --hook antigravity` reads
+  Antigravity's hook JSON (`SessionStart`, `PreInvocation` on
+  `invocationNum == 0`, and `Stop` on `NO_TOOL_CALL` when
+  `continuationActive` is not true), keys seen-markers on `conversationId`,
+  and prints `{}` when there is nothing to report. `plugins/autobahn-skills`
+  adds `.antigravity-plugin/plugin.json` and `hooks.json` alongside the Claude
+  Code plugin files, and `scripts/connect-agent agy <label>` installs the
+  plugin and registers both MCP servers for Antigravity.
+
 ## 0.1.27 - 2026-12-15
 
 ### Upgrading from 0.1.26

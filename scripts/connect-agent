@@ -7,6 +7,7 @@
 #   CLAUDE_CONFIG_DIR=~/.claude-work scripts/connect-agent claude <label>
 #   CODEX_HOME=~/.codex-work scripts/connect-agent codex <label>
 #   scripts/connect-agent pi <label>
+#   scripts/connect-agent agy <label>
 #
 # <label> is stored with the token on the server and names the machine and
 # profile that hold it, e.g. laptop-work.
@@ -19,7 +20,7 @@
 # the previous one once the previous registrations are gone: codex counts its
 # removes as done only when neither table remains in config.toml, claude only
 # when neither entry remains in the profile's user scope in .claude.json, and
-# pi mcp add overwrites in place.
+# pi and agy overwrite in place.
 #
 # Environment:
 #   AUTOBAHN_URL          server base URL (default http://autobahn:7400)
@@ -30,7 +31,7 @@
 #   AUTOBAHN_CLIENT       autobahn-client binary (default: from PATH)
 set -euo pipefail
 
-usage() { echo "usage: $0 claude|codex|pi <label>" >&2; exit 2; }
+usage() { echo "usage: $0 claude|codex|pi|agy <label>" >&2; exit 2; }
 [[ $# -eq 2 ]] || usage
 agent=$1
 label=$2
@@ -39,6 +40,7 @@ case "$agent" in
     claude) actor=claude-code ;;
     codex) actor=codex ;;
     pi) actor=pi ;;
+    agy) actor=antigravity ;;
     *) usage ;;
 esac
 
@@ -88,6 +90,16 @@ EOF
         ;;
     pi)
         python3 - "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/mcp.json" <<'EOF' 2>/dev/null || true
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except OSError:
+    sys.exit(0)
+print(d.get("mcpServers", {}).get("autobahn-client", {}).get("env", {}).get("AUTOBAHN_TOKEN", ""))
+EOF
+        ;;
+    agy)
+        python3 - "$HOME/.gemini/config/mcp_config.json" <<'EOF' 2>/dev/null || true
 import json, sys
 try:
     d = json.load(open(sys.argv[1]))
@@ -149,6 +161,12 @@ pi)
     mkdir -p "$dir"
     echo "==> installing the autobahn skills package"
     pi list 2>/dev/null | grep -F "$repo" >/dev/null || pi install "$repo" >/dev/null
+    ;;
+agy)
+    echo "==> installing the autobahn-skills plugin"
+    agy plugin validate "$repo/plugins/autobahn-skills" >/dev/null
+    agy plugin uninstall autobahn-skills >/dev/null 2>&1 || true
+    agy plugin install "$repo/plugins/autobahn-skills" >/dev/null
     ;;
 esac
 
@@ -258,6 +276,15 @@ pi)
     pi mcp add autobahn-client --env "AUTOBAHN_TOKEN=$token" --env "AUTOBAHN_URL=$url" \
         -- "$client" --agent "$actor" >/dev/null
     pi mcp list 2>/dev/null | grep -E 'autobahn' || true
+    ;;
+agy)
+    echo "==> registering MCP servers in $HOME/.gemini/config/mcp_config.json"
+    # agy mcp add overwrites in place and has no stdin form, so the token is in
+    # these two processes' arguments while they run.
+    agy mcp add --header "Authorization: Bearer $token" autobahn "$url/mcp" >/dev/null
+    agy mcp add --env "AUTOBAHN_TOKEN=$token" --env "AUTOBAHN_URL=$url" \
+        autobahn-client -- "$client" --agent "$actor" >/dev/null
+    agy mcp list 2>/dev/null | grep -E 'autobahn' || true
     ;;
 esac
 finished=1

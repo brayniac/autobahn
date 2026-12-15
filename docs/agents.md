@@ -1,6 +1,6 @@
 # Connecting agents
 
-How to connect Claude Code, Codex and pi on a machine to the autobahn
+How to connect Claude Code, Antigravity, Codex and pi on a machine to the autobahn
 server, and how to use autobahn from them once connected. For running the
 server, see the README's "Debian package" section.
 
@@ -15,9 +15,9 @@ Each agent profile needs three things:
 | The `autobahn` and `delegate` skills | The procedures the agent follows: `autobahn` to pick up, checkpoint and hand off; `delegate` to dispatch a task to a headless worker and review the result |
 
 Both MCP servers authenticate with a bearer token. A token belongs to one
-autobahn user acting through one agent (`claude-code`, `codex` or `pi`),
-and its label records which machine and profile holds it. Give each profile
-its own token, so one can be revoked without touching the others.
+autobahn user acting through one agent (`claude-code`, `antigravity`, `codex`
+or `pi`), and its label records which machine and profile holds it. Give each
+profile its own token, so one can be revoked without touching the others.
 
 ## Before you start
 
@@ -39,6 +39,7 @@ is not printed.
 
 ```sh
 scripts/connect-agent claude <label>
+scripts/connect-agent agy <label>
 scripts/connect-agent codex <label>
 scripts/connect-agent pi <label>
 ```
@@ -65,16 +66,16 @@ registration remains: for Codex, no `[mcp_servers.autobahn…]` or
 `[mcp_servers.autobahn-client…]` table header (subtables included) in
 `config.toml` under `CODEX_HOME` (default `~/.codex`); for Claude Code,
 neither entry in the profile's user scope. If a remove failed, the old
-registration still holds the previous token, which stays valid. For pi,
-`pi mcp add` overwrites in place, so a failure leaves the previous token
-valid. `autobahn-admin token-list` shows a profile's tokens, and
-`token-revoke --id` revokes one left behind.
+registration still holds the previous token, which stays valid. For pi and
+Antigravity, `pi mcp add` and `agy mcp add` overwrite in place, so a failure
+leaves the previous token valid. `autobahn-admin token-list` shows a profile's
+tokens, and `token-revoke --id` revokes one left behind.
 
 For Codex the script writes the token with a shell builtin, and for Claude
 Code through stdin, so it is not in any process's arguments. Two cases do
-put it there while the command runs: the `pi mcp add` commands, which cannot
-read it from stdin, and `claude mcp add-json` when the script runs inside a
-Claude Code session, which refuses stdin.
+put it there while the command runs: the `pi mcp add` and `agy mcp add`
+commands, which cannot read it from stdin, and `claude mcp add-json` when the
+script runs inside a Claude Code session, which refuses stdin.
 
 For Codex the script also writes two keys that `codex mcp add` has no option
 for, directly under each server's table header in `config.toml`:
@@ -128,6 +129,23 @@ does not show changes made by a `-p` profile's own file.
 pi keeps MCP servers in `mcp.json` inside `PI_CODING_AGENT_DIR` (default
 `~/.pi/agent`). Run the script once per value.
 
+### Antigravity
+
+Antigravity keeps MCP servers in `~/.gemini/config/mcp_config.json` and
+installed plugins under `~/.gemini/config/plugins/`. `scripts/connect-agent agy`
+installs `plugins/autobahn-skills` via `agy plugin install` (using its
+`.antigravity-plugin/plugin.json` manifest and root `hooks.json`). To load the
+plugin live in place from a checkout instead of an installed snapshot, point
+`~/.gemini/config/plugins.json` at the checkout's `plugins/` directory:
+
+```json
+{
+  "entries": [
+    { "path": "/path/to/autobahn/plugins", "include_only": ["autobahn-skills"] }
+  ]
+}
+```
+
 ## Doing it by hand
 
 The commands the script runs, for connecting without it or finding where
@@ -135,7 +153,7 @@ each piece is stored. `$T` is the token, which `token-create` prints once on
 stdout.
 
 ```sh
-T=$(ssh autobahn sudo autobahn-admin token-create <handle> --agent <claude-code|codex|pi> --label <label>)
+T=$(ssh autobahn sudo autobahn-admin token-create <handle> --agent <claude-code|antigravity|codex|pi> --label <label>)
 ```
 
 Claude Code (user scope; set `CLAUDE_CONFIG_DIR` for a profile that uses
@@ -192,6 +210,15 @@ pi mcp add autobahn-client --env AUTOBAHN_TOKEN="$T" --env AUTOBAHN_URL=http://a
 pi install /path/to/autobahn
 ```
 
+Antigravity:
+
+```sh
+agy mcp add --header "Authorization: Bearer $T" autobahn http://autobahn:7400/mcp
+agy mcp add --env AUTOBAHN_TOKEN="$T" --env AUTOBAHN_URL=http://autobahn:7400 \
+  autobahn-client -- "$(command -v autobahn-client)" --agent antigravity
+agy plugin install /path/to/autobahn/plugins/autobahn-skills
+```
+
 Then `unset T`.
 
 ## Checking a connection
@@ -199,6 +226,7 @@ Then `unset T`.
 | Agent | Command | Expect |
 |---|---|---|
 | Claude Code | `claude mcp list` | `autobahn` and `autobahn-client` both `Connected` |
+| Antigravity | `agy mcp list` and `agy plugin list` | `autobahn` and `autobahn-client` configured; `autobahn-skills` listed |
 | pi | `pi mcp list` | `autobahn: connected, 27 tools` and `autobahn-client: connected, 8 tools` |
 | Codex | `codex mcp list` | Both servers `enabled`, `autobahn` with `Bearer token` auth. This lists the config and does not connect. |
 
@@ -210,6 +238,7 @@ A 401 from `autobahn` means the token is wrong or revoked.
 |---|---|
 | Claude Code marketplace | `autobahn` (this repository's `.claude-plugin/marketplace.json`) |
 | Claude Code plugin | installed as `autobahn-skills@autobahn`; its skills use the prefix `au` |
+| Antigravity plugin | `autobahn-skills` (`plugins/autobahn-skills/.antigravity-plugin/plugin.json` and `plugins/autobahn-skills/hooks.json`) |
 | Skills | `autobahn`, `delegate`, `lead-suspend` and `lead-resume`; in Claude Code, `au:autobahn`, `au:delegate`, `au:lead-suspend` and `au:lead-resume` |
 | Skill source | `plugins/autobahn-skills/skills/<name>/SKILL.md` |
 | pi package | this repository; the root `package.json` points pi at the skills directory and the notices extension |
@@ -231,6 +260,10 @@ After a `git pull` that changes the skills:
   `scripts/connect-agent codex` also links it, but it replaces the
   profile's token.
 - pi records the checkout's path, so a pull is enough.
+- Antigravity keeps a copy when installed with `agy plugin install`; re-run
+  `agy plugin uninstall autobahn-skills && agy plugin install /path/to/autobahn/plugins/autobahn-skills`
+  after a pull, or use `~/.gemini/config/plugins.json` to load from the
+  checkout in place.
 
 ## Using it
 
@@ -433,12 +466,48 @@ With the script's `env_vars`, a `codex exec` started with `AUTOBAHN_WORKER`
 set gets an `autobahn-client` that refuses `pickup` and `checkpoint` (AB-70;
 see the headless-worker guard in docs/design.md).
 
+### Antigravity headless
+
+Antigravity reads MCP servers and plugins from `~/.gemini/config/` for every
+session, so a headless `agy -p` worker started by `dispatch` would otherwise
+share the interactive profile's `autobahn` and `autobahn-client` MCP servers.
+Separate headless workers from the interactive profile in `client.toml` by
+passing `--disable-slash-commands` and a session-only `--settings` deny rule:
+
+```toml
+command = [
+  "agy",
+  "--dangerously-skip-permissions",
+  "--disable-slash-commands",
+  "--settings",
+  '{"permissions":{"deny":["mcp(autobahn/*)","mcp(autobahn-client/*)"]}}',
+  "--output-format",
+  "stream-json",
+  "--model",
+  "{model}",
+  "-p",
+  "{prompt}",
+]
+```
+
+Antigravity evaluates `permissions.deny` ahead of `--dangerously-skip-permissions`,
+so every call to `autobahn` or `autobahn-client` MCP tools is denied by the
+permission engine while leaving other configured MCP servers (such as
+`systemslab`) usable; use `mcp(*)` to deny all MCP tools.
+`--disable-slash-commands` keeps `-p` prompts starting with `/` from expanding
+skills or slash commands. The `autobahn-skills` notices hook still fires on
+worker lifecycle events, and `autobahn-client notices --hook antigravity`
+returns `{}` immediately without reading or consuming notices when
+`AUTOBAHN_WORKER` is set. `settings.json` has no key to disable MCP server
+startup or plugins, so the configured servers still connect and list their tool
+names in the prompt even though calls to them are denied.
+
 ## Notices of failed jobs
 
 Nothing reports a failed or timed-out job, or one whose supervisor died,
 to the lead unless the lead is in `wait_job` or runs
-`autobahn-client notices`. The Claude Code plugin and the pi package run
-`notices` for it.
+`autobahn-client notices`. The Claude Code plugin, the Antigravity plugin and
+the pi package run `notices` for it.
 
 `autobahn-client notices` reads the job records under
 `~/.local/state/autobahn/supervisors/` (or `--state-dir`,
@@ -538,10 +607,11 @@ one (`--state-dir`, for example `~/.local/state/autobahn-work` with
 profile's `settings.json`. client.toml has no state directory key, so
 `notices` cannot read it from there.
 
-`--session` can also be set with `AUTOBAHN_SESSION`. `--hook claude` reads
-a Claude Code hook's JSON from stdin and prints the hook's JSON reply. It
-keys the seen-marker on the hook input's `session_id`, ahead of
-`--session` and `AUTOBAHN_SESSION`.
+`--session` can also be set with `AUTOBAHN_SESSION`. `--hook claude` and
+`--hook antigravity` read a hook's JSON from stdin and print the hook's JSON
+reply. `--hook claude` keys the seen-marker on `session_id` and
+`--hook antigravity` keys it on `conversationId`, both ahead of `--session` and
+`AUTOBAHN_SESSION`.
 
 At most 15 notices are printed per call; the rest are printed by the next
 call. Claude Code replaces hook output over 10,000 characters with a file
@@ -575,6 +645,24 @@ seen by the hooks. After updating the plugin
 An idle Claude Code session, with no prompt and no turn running, gets no
 notice until its next prompt or turn end. These hooks do not start a
 turn.
+
+### Antigravity
+
+The plugin's root `plugins/autobahn-skills/hooks.json` runs
+`autobahn-client notices --hook antigravity` on three events:
+
+| Event | What the lead gets |
+|---|---|
+| `SessionStart` | the notices, injected as a `systemMessage` step |
+| `PreInvocation` | the notices, injected as a `systemMessage` step at the start of each turn (`invocationNum == 0`; follow-up model calls in the same turn are skipped) |
+| `Stop` | `{"decision": "continue", "reason": ...}` on normal completion (`NO_TOOL_CALL`) so the lead handles them before going idle |
+
+A notice shown at one event is not shown again in that `conversationId`. A
+`Stop` with `continuationActive: true` or a non-`NO_TOOL_CALL`
+`terminationReason` (such as `USER_CANCELED` or `ERROR`) returns `{}` and lets
+the turn stop. Like pi, Antigravity's notices count as the profile in
+`CLAUDE_CONFIG_DIR`, else `~/.claude`, matching the `autobahn-client` MCP
+server started in the same environment.
 
 ### pi
 
