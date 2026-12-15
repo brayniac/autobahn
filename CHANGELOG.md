@@ -91,6 +91,21 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Fixed
 
+- autobahn-client: jobs that overlapped in one repository named each other's
+  branch in their warnings, in 0.1.26 and earlier. The lines were `Branch
+  upstreams set during the job that match another autobahn job's record (check
+  if you did not expect another dispatch): ...`, from the other job's
+  dispatch, and `Job-branch upstreams removed during the job that matched
+  another autobahn job's record: ...`, from its cleanup or from `complete`.
+  Neither is reported now for autobahn's own changes. A dispatch stamps its job-branch record with the
+  time it sets the upstream, and removing the record leaves a marker file
+  `<record>.removed`. The two lines remain for entries without such a mark
+  from during the job, and their texts now say so: `... and that no dispatch
+  set` and `... and that no job's cleanup removed`. Dispatches and cleanups by
+  an older client leave no mark, so a newer job still reports them. A worker
+  can write a stamp or a marker, and with it keep an upstream it planted, or a
+  job branch it deleted, out of these two lines. A changed value or a partial
+  removal is still `config: changed` (AB-193).
 - The web UI's project board showed no backlog cards in projects with more
   than about 100 open tasks, in 0.1.26 and earlier. Its cards came from the
   first 100 open tasks, ordered by state, so backlog was cut first (AB-521).
@@ -476,28 +491,6 @@ and a `v<digit>` tag builds the server's Debian package.
 
 ### Fixed
 
-- autobahn-client: two jobs dispatched into one repository at the same time
-  each named the other's branch in its warnings. Job WEB-1, whose worker ran
-  while WEB-2's dispatch was writing, said `Branch upstreams set during the job
-  that match another autobahn job's record: branch.task/web-2.remote (fork)`,
-  and WEB-2, which outlived WEB-1's cleanup, said `Job-branch upstreams removed
-  during the job that matched another autobahn job's record: branch.task/web-2
-  (remote fork, merge refs/heads/task/web-2)`. Both lines were the same two
-  entries: WEB-1's dispatch wrote them into the config WEB-2's supervisor read,
-  and WEB-2's cleanup removed them from the one WEB-1's read. Neither was a
-  change either worker made, in 0.1.25 and earlier. A dispatch now rewrites its
-  branch's record with a line `set <millisecond>`, stamped just before it writes
-  that branch's `branch.<b>.remote` and `branch.<b>.merge`, and another job
-  leaves an entry beside such a stamp unreported: the only writer that stamps a
-  record is the dispatch of the job the branch belongs to. A job branch whose
-  entries are gone along with its record file is reported as nothing at all: a
-  job's own cleanup, `complete` and the sweep take the branch, then the config,
-  then the record, so a record gone with them says that cleanup finished. What
-  still answers as before: an entry beside a record no dispatch stamped, which
-  is what a worker writes, and any value a record does not describe, such as a
-  hand-set upstream pointing another job's branch at another remote. A job whose
-  dispatch predates this stamps nothing, and another job reports its branch on
-  those same lines (AB-197).
 - autobahn-client: a dispatched job pushed wherever `remote.<r>.pushurl` or
   `url.<base>.pushInsteadOf` pointed at the end of the job, including a value
   its worker had set, in 0.1.25 and earlier. Every push URL is now compared with

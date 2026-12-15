@@ -52,6 +52,8 @@ Code: `crates/autobahn-client/src/shared_state.rs` (`classify_entry`,
 
 - A record never makes a change silent, because the worker can write record
   files (pull request body behind 6e358ba, not public). Only the process's own memory silences an entry.
+  Replaced in part by [AB-193](2026-12-13-concurrent-job-branch-notes.md): a record stamp or removal
+  marker now silences the two informational lines, and a worker can write either.
 
 ## Review findings
 

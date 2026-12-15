@@ -2150,23 +2150,31 @@ at once, so one process's job would otherwise report another's entries.
 
 Before writing the config, dispatch writes a record file (remote and merge) for
 the branch in `autobahn-job-branches` in the repository's common git
-directory, and it removes the file after removing the config. After the branch
-exists, immediately before the two config writes, it rewrites the file with a
-third line `set <millis>`: a millisecond it read just then. That stamp is the
-one claim a dispatch makes about its own write, and a record a worker writes
-has none. A job whose
+directory, and it removes the file after removing the config. A job whose
 worktree is kept (the worker failed, or the push or cleanup failed) keeps its
 record. So does a failed spawn whose cleanup left entries behind. The gc
 sweep removes the record with the kept worktree ("Job directories"), and
 `complete` removes the record of each local branch it deletes. A branch deleted
 any other way keeps its record.
 
-A worker can write record files, so a record never makes a change silent; a
-stamp from during the job is what says a dispatch is writing entries now. A
-worker can write a stamp line as well, and so can keep entries it planted
-itself off the informational line: a stamp is not there to catch a worker, it
-is there so that the two writers autobahn knows about, this dispatch and that
-one, do not report each other. Entries are handled by who created the branch:
+Two marks tell a job that autobahn made a change (AB-193):
+
+- A stamp. After `git worktree add -b`, the supervisor rewrites the record with
+  a third line `set <millis>`, the current time, immediately before the two
+  config writes and again immediately after them. The second write covers a
+  job whose first snapshot fell between the first stamp and the config writes.
+- A removal marker. Removing a record, by a job's own cleanup, `complete` or
+  the sweep, first writes `<record file name>.removed` holding
+  `removed <millis>`. Markers older than seven days are deleted the next time a
+  record is removed.
+
+A mark counts for a job when it is no earlier than the millisecond that job's
+first snapshot began. A worker can write records, stamps and markers. With them
+it can keep an upstream it planted for another job's branch, or a job branch it
+deleted, off the two warning lines described below. It cannot keep a changed
+value or a partial removal off "config: changed". The marks are there so that
+autobahn's own writes are not reported; they do not catch a worker that forges
+them. Entries are handled by who created the branch:
 
 - A branch this process created is compared against the values held in this
   process's memory, which a worker cannot change. When they match, the entries
@@ -2175,39 +2183,34 @@ one, do not report each other. Entries are handled by who created the branch:
   informational line.
 - Another process's branch is matched against its record. An entry that appeared
   during the job and matches is not reported as "config: changed". When the
-  record was stamped during the job, the other job's own dispatch wrote that
-  entry, and nothing is reported: two jobs dispatched into one repository at the
-  same time do not report each other's branch. Without a stamp from during the
-  job, from a worker's record or one an autobahn that predates the stamp left,
-  the entry is listed on its own warning line: "Branch upstreams set during the
-  job that match another autobahn job's record and that no dispatch set (check
-  if you did not expect this): `<branch> -> <remote> <merge>`". A branch with
-  only one of the two keys is labelled ("remote <r>, merge not set"). If the
-  local branch already existed before the job with no record file, the entry is
+  record is stamped for this job, nothing is reported. Otherwise (a record from
+  an autobahn that predates the stamp, or one written by hand) the entry is
+  listed on its own warning line: "Branch upstreams set during the job that
+  match another autobahn job's record and that no dispatch set (check if you
+  did not expect this): `<branch> -> <remote> <merge>`". A branch with only one
+  of the two keys is labelled ("remote <r>, merge not set"). If the local
+  branch already existed before the job with no record file, the entry is
   reported as "config: changed" instead, because dispatch writes upstreams only
   for branches it has just created. The supervisor writes the record before `git
-  worktree add -b` creates the branch, and stamps it and sets the upstream after
-  it, so another job's snapshot never sees a job branch without its record, and
-  never sees entries whose stamp it has missed. It writes nothing if a local
-  branch of that name already exists (someone made it after dispatch chose the
-  name), and the start fails. When `worktree add` fails, the failed-start
-  cleanup removes the record only if no local branch of that name exists: a
-  branch that does is not this job's, and its record may be another job's.
+  worktree add -b` creates the branch, so another job's snapshot never sees a
+  job branch without its record. It writes nothing if a local branch of that
+  name already exists (someone made it after dispatch chose the name), and the
+  start fails. When `worktree add` fails, the failed-start cleanup removes the
+  record only if no local branch of that name exists: a branch that does is not
+  this job's, and its record may be another job's.
 - A `branch.<b>.remote` or `.merge` key present both before and after with a
-  different value is reported as "config: changed", whatever the records say,
-  and whatever a stamp says. So is the removal of a key that is not in this
-  process's memory, with one exception: if every entry the branch had before was
-  matched only by a record, and after the job both keys, the local branch and
-  the record file are gone, that is another job's own cleanup: it runs `git
-  branch -D`, which removes the branch and its config section, and removes the
-  record last. Removing the record is nothing but autobahn's cleanup, `complete`
-  and the sweep do, so nothing is reported. While the record remains a snapshot
-  has only the record to go by, and the removal is listed on its own line:
-  "Job-branch upstreams removed during the job that matched another autobahn
-  job's record and that no job's cleanup removed: `<branch> (<remote>
-  <merge>)`". A snapshot taken between the branch and the record, and a worker
-  that deleted the branch, give that line. A key or the local branch left
-  is "config: changed".
+  different value is reported as "config: changed", whatever the records and
+  marks say. So is the removal of a key that is not in this process's memory,
+  with one exception: every entry the branch had before was matched only by a
+  record, and after the job both keys and the local branch are gone. With a
+  removal marker for this job, that is autobahn's cleanup and nothing is
+  reported. Without one, whether or not the record file is still there, the
+  removal is listed on its own line: "Job-branch upstreams removed during the
+  job that matched another autobahn job's record and that no job's cleanup
+  removed: `<branch> (<remote> <merge>)`". A worker that deleted the branch,
+  with or without its record, gives that line. So does a cleanup by an autobahn
+  that predates the marker, or one caught between `git branch -D` and the
+  marker. A key or the local branch left is "config: changed".
   Dispatch never changes an existing value.
 
 A record matches only when the recorded merge is `refs/heads/<branch>` or the
@@ -4831,15 +4834,11 @@ see; and a worker running as the same user can create a control directory
 and hold a `flock` in it, so a live lock does not show that the record is
 genuine. The warning is informational and never blocks a job.
 
-Superseded by AB-197 (journal
-`2026-08-02-concurrent-job-branch-silence.md`): a job that reports another
-job's own branch as a change it did not make is not acceptable noise, and what
-silences it is not a live lock. A dispatch stamps its record with a millisecond
-immediately before it writes its branch's upstream entries, and another job's
-snapshot leaves entries beside a record stamped during that job unreported, as
-"Shared repository state" above describes. The reason recorded above still
-holds for the record itself: it cannot exempt a change on its own, because a
-worker can write one.
+Superseded by AB-193 (journal `2026-12-13-concurrent-job-branch-notes.md`):
+the extra warnings appeared on most overlapping jobs and are no longer
+accepted. They are silenced by the stamp and removal marker in "Shared
+repository state" above, not by a supervisor lock. A record without a stamp
+still exempts nothing from the warning line.
 
 #### Worker deadlines
 
@@ -5471,7 +5470,7 @@ Existing tests whose assertions or helpers change (every other test in
   warning for its sibling ("Shared repository state with one supervisor
   per job"), whose text (`shared_state.rs:857-863`) does not contain
   "config". Its doc comment, "neither reports it", becomes "neither
-  reports a change". I have not run this; it is read from the code. AB-197
+  reports a change". I have not run this; it is read from the code. AB-193
   later showed the filter cannot see this bug at all, since no
   branch-upstream warning contains "config", and added
   `two_jobs_in_one_repository_do_not_report_each_others_branch` beside it.

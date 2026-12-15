@@ -350,19 +350,22 @@ static JOB_BRANCHES: std::sync::Mutex<BTreeMap<(PathBuf, String), (String, Strin
 /// The records live beside the config they describe rather than under the
 /// state directory because processes can be started with different state
 /// directories but share the repository. Records of kept jobs, and of failed
-/// spawns whose cleanup left entries behind, stay. A worker can write records,
-/// so a record never makes a change silent: see [`Snapshot::record_only_since`].
+/// spawns whose cleanup left entries behind, stay.
 ///
-/// A record's third line is the one claim a dispatch makes about its own
-/// write: it stamps the millisecond just before it writes the branch's
-/// upstream entries ([`mark_job_branch_upstreams_set`]). An entry that
-/// appeared during a job beside a record stamped during that job is the other
-/// job's supervisor's own write; a record with no stamp line, written by a
-/// worker or by an autobahn that predates the stamp, keeps the entries it
-/// describes on the informational line.
+/// Two marks keep concurrent jobs from reporting each other. A dispatch adds a
+/// third line to its record with the millisecond it writes the branch's
+/// upstream entries ([`mark_job_branch_upstreams_set`]), and
+/// [`forget_job_branch`] leaves a removal marker beside the record it removes.
+/// Another job reports neither the entries appearing nor their removal when
+/// the mark is from during that job.
+///
+/// A worker can write records, stamps and markers. With them it can keep an
+/// upstream it planted, or a job branch it deleted, off the two informational
+/// lines. A changed value or a partial removal is still "config: changed".
 const JOB_BRANCH_DIR: &str = "autobahn-job-branches";
 
 /// File name for `branch`: its bytes in hex, since a branch name contains `/`.
+#[cfg(test)]
 fn job_branch_file(common: &Path, branch: &str) -> PathBuf {
     common.join(JOB_BRANCH_DIR).join(job_branch_name(branch))
 }
@@ -527,18 +530,15 @@ pub async fn register_job_branch(
     Ok(())
 }
 
-/// Say that this process is now writing `branch`'s upstream entries, the
-/// `remote` and `merge` its [`register_job_branch`] recorded: it stamps the
-/// record file with the millisecond, overwriting what is there.
+/// Stamp `branch`'s record with the current millisecond: this process is
+/// writing the `remote` and `merge` its [`register_job_branch`] recorded.
+/// Another job whose first snapshot is no later than the stamp does not report
+/// those entries.
 ///
-/// Call it after the branch exists and immediately before the two `git
-/// config` writes, so a record that carries a stamp describes entries that
-/// are there or are about to be, and never entries that were removed. Another
-/// job's snapshot reads the stamp as its own job's window opening: a job
-/// running at the same time as this one then does not report this dispatch as
-/// someone rewiring a branch, which is what a record on its own cannot say
-/// (a worker can write one). A record this call never reached keeps the
-/// behaviour of an unstamped one.
+/// Call it after the branch exists, both immediately before and immediately
+/// after the two `git config` writes. The call before covers a snapshot that
+/// sees the entries as soon as they are written. The call after covers a job
+/// whose first snapshot fell between the first stamp and the writes.
 pub async fn mark_job_branch_upstreams_set(
     repo: &Repo,
     branch: &str,
@@ -581,7 +581,6 @@ async fn write_job_record(
     merge: &str,
     set_ms: Option<u64>,
 ) -> Result<PathBuf> {
-    use std::io::Write;
     let common = common_dir(repo).await?;
     // The file name is the branch's hex, two characters a byte, and a file
     // name is limited to 255 bytes, so longer branch names are refused
@@ -596,6 +595,14 @@ async fn write_job_record(
     // swaps the directory for a link cannot redirect the write.
     let dir = open_job_branch_dir(&common, true)?;
     let name = job_branch_name(branch);
+    write_in_dir(&dir, &common, &name, &record_body(remote, merge, set_ms))?;
+    Ok(common)
+}
+
+/// Replace the file `name` in the record directory `dir`, through a temporary
+/// file and a rename.
+fn write_in_dir(dir: &DirFd, common: &Path, name: &str, body: &str) -> Result<()> {
+    use std::io::Write;
     let tmp = format!("{name}.tmp");
     let tmp_path = || common.join(JOB_BRANCH_DIR).join(&tmp);
     let mut f = dir
@@ -604,11 +611,15 @@ async fn write_job_record(
     if !f.metadata()?.is_file() {
         bail!("{} is not a regular file", tmp_path().display());
     }
-    f.write_all(record_body(remote, merge, set_ms).as_bytes())
+    f.write_all(body.as_bytes())
         .with_context(|| format!("writing {}", tmp_path().display()))?;
-    dir.rename(&tmp, &name)
-        .with_context(|| format!("renaming to {}", job_branch_file(&common, branch).display()))?;
-    Ok(common)
+    dir.rename(&tmp, name).with_context(|| {
+        format!(
+            "renaming to {}",
+            common.join(JOB_BRANCH_DIR).join(name).display()
+        )
+    })?;
+    Ok(())
 }
 
 /// Longest job branch name a record can be kept for. Dispatch checks it
@@ -640,14 +651,39 @@ fn record_exists(common: &Path, branch: &str) -> bool {
         .is_ok_and(|dir| read_record(&dir, &job_branch_name(branch)).is_some())
 }
 
+/// Suffix of a removal marker's file name, after the record's name.
+const REMOVED_SUFFIX: &str = ".removed";
+
+/// How long a removal marker is kept. A marker is only read by a job that was
+/// running when it was written; one pruned early puts the removal on that
+/// job's informational line.
+const REMOVED_KEEP_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
 /// Remove the record [`register_job_branch`] wrote for `branch`. Call it
-/// after removing the config dispatch wrote for it.
+/// after removing the config dispatch wrote for it. When there is a record, a
+/// marker `removed <millisecond>` is written first, which tells a job running
+/// now that autobahn removed this branch's entries
+/// ([`Snapshot::removed_since`]).
 pub async fn forget_job_branch(repo: &Repo, branch: &str) {
     if let Ok(common) = common_dir(repo).await {
         // Removed relative to the opened directory, so a link in the
         // directory's place does not remove a file wherever it points.
         if let Ok(dir) = open_job_branch_dir(&common, false) {
-            let _ = dir.unlink(&job_branch_name(branch));
+            let name = job_branch_name(branch);
+            // Before the unlink, so a snapshot that misses the record finds
+            // the marker.
+            if read_record(&dir, &name).is_some() {
+                let now = crate::jobfiles::now_ms();
+                for (old, _) in read_removals_in(&dir)
+                    .into_iter()
+                    .filter(|(_, ms)| now.saturating_sub(*ms) > REMOVED_KEEP_MS)
+                {
+                    let _ = dir.unlink(&format!("{}{REMOVED_SUFFIX}", job_branch_name(&old)));
+                }
+                let marker = format!("{name}{REMOVED_SUFFIX}");
+                let _ = write_in_dir(&dir, &common, &marker, &format!("removed {now}\n"));
+            }
+            let _ = dir.unlink(&name);
         }
         // The directory stays: removing it races with another process's
         // `register_job_branch` between its `mkdirat` and its open of the
@@ -678,6 +714,27 @@ fn read_job_branches(common: &Path) -> BTreeMap<String, JobRecord> {
     out
 }
 
+/// The removal markers in `dir`: branch name to the millisecond its record was
+/// removed.
+fn read_removals_in(dir: &DirFd) -> BTreeMap<String, u64> {
+    dir.names()
+        .into_iter()
+        .filter_map(|name| {
+            let branch = unhex(name.strip_suffix(REMOVED_SUFFIX)?)?;
+            let body = read_record(dir, &name)?;
+            let ms = body.lines().next()?.strip_prefix("removed ")?;
+            Some((branch, ms.parse().ok()?))
+        })
+        .collect()
+}
+
+/// The removal markers in `common`.
+fn read_removals(common: &Path) -> BTreeMap<String, u64> {
+    open_job_branch_dir(common, false)
+        .map(|dir| read_removals_in(&dir))
+        .unwrap_or_default()
+}
+
 /// What one job-branch record file says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct JobRecord {
@@ -685,10 +742,9 @@ struct JobRecord {
     remote: String,
     /// The value its dispatch set `branch.<name>.merge` to.
     merge: String,
-    /// The millisecond its dispatch stamped it with, just before writing
-    /// those two entries. `None` from a record a worker wrote or one an
-    /// autobahn that predates the stamp wrote, so nothing that appears beside
-    /// it is taken for a supervisor's own write.
+    /// The millisecond on its `set` line, which a dispatch writes around
+    /// those two entries. `None` when there is no such line, as in a record
+    /// from an autobahn that predates the stamp.
     set_ms: Option<u64>,
 }
 
@@ -697,8 +753,7 @@ fn parse_record(body: &str) -> Option<JobRecord> {
     let mut lines = body.lines();
     let remote = lines.next()?.to_string();
     let merge = lines.next()?.to_string();
-    // A third line that is not a stamp is read as no stamp, so a record
-    // written by hand cannot exempt anything by accident.
+    // A third line that is not `set <number>` is read as no stamp.
     let set_ms = lines
         .next()
         .and_then(|l| l.strip_prefix("set "))
@@ -1028,8 +1083,8 @@ fn read_tree(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>, budg
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     /// The millisecond [`Snapshot::take`] began: the start of the window a
-    /// job reports over. A record stamped at or after it was written by a
-    /// dispatch that started during this job.
+    /// job reports over. A stamp or removal marker at or after it is from
+    /// during this job.
     taken_ms: u64,
     entries: BTreeMap<String, Vec<u8>>,
     /// The config entries except the job branches' `remote` and `merge` that
@@ -1047,13 +1102,10 @@ pub struct Snapshot {
     recorded: BTreeSet<String>,
     /// The branches that have a record file, at either read.
     record_files: BTreeSet<String>,
-    /// The branches that have one at the last read. A job branch whose record
-    /// is gone here had it removed, and only a job's own cleanup, `complete`
-    /// or a sweep removes one: they take the branch and its config first and
-    /// the record last.
-    records_at_end: BTreeSet<String>,
-    /// Each record that could be read, by branch name.
+    /// Each record that could be read, by branch name; the later read wins.
     records: BTreeMap<String, JobRecord>,
+    /// The removal markers, read last: branch name to millisecond.
+    removals: BTreeMap<String, u64>,
     /// The local branches (`refs/heads/`, without the prefix).
     heads: BTreeSet<String>,
     /// Warnings for watched files that could not be read: a FIFO or device,
@@ -1069,8 +1121,8 @@ impl Snapshot {
     /// FIFO, a device, or an unreadable file or directory) is reported in
     /// `warnings` and excluded from `entries`.
     pub async fn take(repo: &Repo) -> Result<Self> {
-        // Read before anything else, so a record stamped while this runs is
-        // not taken for one stamped before the job began.
+        // Read before anything else, so a stamp or marker written while this
+        // runs is not taken for one from before the job began.
         let taken_ms = crate::jobfiles::now_ms();
         let common = common_dir(repo).await?;
         let mut entries = BTreeMap::new();
@@ -1097,9 +1149,10 @@ impl Snapshot {
         // stay matched.
         let mut records = read_job_branches(&common);
         let config = config_entries(&common);
-        let end_records = read_job_branches(&common);
-        let records_at_end: BTreeSet<String> = end_records.keys().cloned().collect();
-        records.extend(end_records);
+        records.extend(read_job_branches(&common));
+        // After the second read: a cleanup writes its marker before it removes
+        // the record, so a record missing above has its marker by now.
+        let removals = read_removals(&common);
         let memory: BTreeMap<String, (String, String)> = JOB_BRANCHES
             .lock()
             .map(|m| {
@@ -1160,8 +1213,8 @@ impl Snapshot {
             branch_keys,
             recorded,
             record_files,
-            records_at_end,
             records,
+            removals,
             heads,
             warnings,
         })
@@ -1220,7 +1273,8 @@ impl Snapshot {
     /// now: every entry they had before was record-only, no `remote` or
     /// `merge` remains and the local branch is gone. The record file may
     /// remain: job cleanup runs `git branch -D`, which removes the branch and
-    /// its config section, before it removes the record.
+    /// its config section, before it removes the record. Which of these is
+    /// reported is decided by [`Snapshot::removed_since`].
     fn removed_branches<'a>(&self, before: &'a Snapshot) -> BTreeSet<&'a str> {
         let mut out = BTreeSet::new();
         for k in &before.recorded {
@@ -1241,18 +1295,17 @@ impl Snapshot {
 
     /// Branches whose `remote` or `merge` appeared since `before` and match
     /// only a record file, as `<branch> -> <remote> <merge>`. They are not in
-    /// [`Snapshot::changes_since`] because a record can be written by a
-    /// worker; they are not silent either. A branch that existed in `before`
+    /// [`Snapshot::changes_since`], and are listed here unless stamped,
+    /// because a record can be written by a worker. A branch that existed in `before`
     /// with no record is not here: it is a change. Nor is one whose record was
-    /// stamped during this job, which is the other job's dispatch writing its
-    /// own branch ([`mark_job_branch_upstreams_set`]).
+    /// stamped during this job ([`mark_job_branch_upstreams_set`]).
     pub fn record_only_since(&self, before: &Snapshot) -> Vec<String> {
         let mut by_branch: BTreeMap<&str, (Option<&str>, Option<&str>)> = BTreeMap::new();
         for k in self.new_record_keys(before) {
             let Some(b) = branch_of_key(k).filter(|b| !before.existed_unrecorded(b)) else {
                 continue;
             };
-            if self.written_by_its_dispatch(b, before.taken_ms) {
+            if self.stamped_since(b, before.taken_ms) {
                 continue;
             }
             let v = self.branch_keys[k].as_str();
@@ -1269,11 +1322,8 @@ impl Snapshot {
             .collect()
     }
 
-    /// Whether a dispatch stamped `branch`'s record at or after `since_ms`,
-    /// which is when it wrote (or was about to write) that branch's upstream
-    /// entries. A record a worker wrote, or one an autobahn that predates the
-    /// stamp wrote, is not claimed.
-    fn written_by_its_dispatch(&self, branch: &str, since_ms: u64) -> bool {
+    /// Whether `branch`'s record is stamped at or after `since_ms`.
+    fn stamped_since(&self, branch: &str, since_ms: u64) -> bool {
         self.records
             .get(branch)
             .and_then(|r| r.set_ms)
@@ -1282,16 +1332,16 @@ impl Snapshot {
 
     /// Branches whose record-only upstream entries were all removed during
     /// the job together with their local branch, as
-    /// `<branch> (<remote> <merge>)` with the values they had. A job's own
-    /// cleanup, `complete` and a sweep remove the branch and its config and
-    /// then the record, so a branch whose record is gone too is one of them
-    /// and is not here. The record can still be there because it goes last: a
-    /// snapshot taken between the two, or a worker that deleted the branch and
-    /// left the record, gives the line.
+    /// `<branch> (<remote> <merge>)` with the values they had. A branch with a
+    /// removal marker from during the job is not here: a job's own cleanup,
+    /// `complete` or a sweep removed it ([`forget_job_branch`]). A branch with
+    /// no such marker is, whether or not its record is still there. That
+    /// includes a cleanup caught between deleting the branch and writing the
+    /// marker, and a cleanup by an autobahn that predates the marker.
     pub fn removed_since(&self, before: &Snapshot) -> Vec<String> {
         self.removed_branches(before)
             .into_iter()
-            .filter(|b| self.records_at_end.contains(*b))
+            .filter(|b| self.removals.get(*b).is_none_or(|ms| *ms < before.taken_ms))
             .map(|b| {
                 let get = |suffix: &str| {
                     before
@@ -1323,8 +1373,8 @@ fn pair(remote: Option<&str>, merge: Option<&str>) -> String {
 }
 
 /// The note for branch upstreams that appeared during the job and match
-/// another autobahn job's record, which no dispatch stamped as its own write.
-/// A worker can write a record, so these are shown rather than dropped.
+/// another autobahn job's record that was not stamped during the job. A worker
+/// can write a record, so these are shown rather than dropped.
 pub fn report_recorded(branches: &[String]) -> String {
     format!(
         "Branch upstreams set during the job that match another autobahn job's record and that \
@@ -1334,7 +1384,7 @@ pub fn report_recorded(branches: &[String]) -> String {
 }
 
 /// The note for branch upstreams removed during the job that matched another
-/// autobahn job's record, whose record no job's cleanup removed.
+/// autobahn job's record, with no removal marker from during the job.
 pub fn report_removed(branches: &[String]) -> String {
     format!(
         "Job-branch upstreams removed during the job that matched another autobahn job's record \
@@ -1911,8 +1961,8 @@ mod tests {
         assert!(parse_record("origin\n").is_none());
     }
 
-    /// A record with no stamp, which is what a worker writes or an autobahn
-    /// that predates the stamp leaves, gives the informational line and no
+    /// A record with no stamp, which is what an autobahn that predates the
+    /// stamp leaves, gives the informational line and no
     /// change even for a branch that looks exactly like another job's.
     #[tokio::test]
     async fn an_unstamped_record_is_the_informational_line_only() {
@@ -1936,7 +1986,7 @@ mod tests {
     /// A dispatch stamps its record just before it writes its own branch's
     /// upstream entries, so a job running at the same time as that dispatch
     /// reports neither the entries appearing nor the job's cleanup taking
-    /// them away again (AB-197).
+    /// them away again (AB-193).
     #[tokio::test]
     async fn another_processes_stamped_dispatch_is_silent() {
         let (t, r) = repo().await;
@@ -2007,6 +2057,97 @@ mod tests {
         forget_job_branch(&r, "task/ab-140").await;
     }
 
+    /// A stamp or a removal marker from the same millisecond the job's first
+    /// snapshot began counts as from during the job.
+    #[tokio::test]
+    async fn a_mark_from_the_snapshots_own_millisecond_is_silent() {
+        let (t, r) = repo().await;
+        let before = Snapshot::take(&r).await.unwrap();
+        let (branch, merge) = ("task/ab-140", "refs/heads/task/ab-140");
+        write_stamped_record_at(&r, branch, "origin", merge, before.taken_ms).await;
+        git(t.path(), &["branch", branch]);
+        plant(t.path(), branch, "origin", merge);
+        let set = Snapshot::take(&r).await.unwrap();
+        assert!(set.record_only_since(&before).is_empty());
+
+        let mut before_removal = set.clone();
+        git(t.path(), &["branch", "-D", branch]);
+        forget_job_branch(&r, branch).await;
+        let gone = Snapshot::take(&r).await.unwrap();
+        before_removal.taken_ms = gone.removals[branch];
+        assert!(gone.removed_since(&before_removal).is_empty());
+        // A marker from before the job says nothing about it.
+        before_removal.taken_ms += 1;
+        assert_eq!(gone.removed_since(&before_removal).len(), 1);
+    }
+
+    /// The records are read again after the config, and that read wins: a
+    /// stamp written between the two reads is seen.
+    #[tokio::test]
+    async fn a_stamp_written_between_the_two_record_reads_is_seen() {
+        let (t, r) = repo().await;
+        let before = Snapshot::take(&r).await.unwrap();
+        let (branch, merge) = ("task/ab-140", "refs/heads/task/ab-140");
+        write_job_record(&r, branch, "origin", merge).await.unwrap();
+        plant(t.path(), branch, "origin", merge);
+        let record = job_branch_file(&common_dir(&r).await.unwrap(), branch);
+        let stamped = record_body("origin", merge, Some(crate::jobfiles::now_ms()));
+        // The second open of the record directory is the second read.
+        on_next_open(move || on_next_open(move || std::fs::write(record, stamped).unwrap()));
+        let after = Snapshot::take(&r).await.unwrap();
+        assert!(after.record_only_since(&before).is_empty());
+        forget_job_branch(&r, branch).await;
+    }
+
+    /// A worker that deletes another job's branch and also its record file
+    /// leaves no removal marker, so the removal is reported.
+    #[tokio::test]
+    async fn a_branch_and_record_deleted_by_hand_are_reported() {
+        let (t, r) = repo().await;
+        let (branch, merge) = ("task/ab-140", "refs/heads/task/ab-140");
+        git(t.path(), &["branch", branch]);
+        write_job_record(&r, branch, "origin", merge).await.unwrap();
+        plant(t.path(), branch, "origin", merge);
+        let before = Snapshot::take(&r).await.unwrap();
+        git(t.path(), &["branch", "-D", branch]);
+        std::fs::remove_file(job_branch_file(&common_dir(&r).await.unwrap(), branch)).unwrap();
+        let after = Snapshot::take(&r).await.unwrap();
+        assert!(after.changes_since(&before).is_empty());
+        assert_eq!(
+            after.removed_since(&before),
+            vec!["task/ab-140 (origin refs/heads/task/ab-140)".to_string()]
+        );
+    }
+
+    /// Removing a record leaves a marker and prunes markers past their keep
+    /// time. Forgetting a branch with no record writes none.
+    #[tokio::test]
+    async fn removal_markers_are_written_and_pruned() {
+        let (_t, r) = repo().await;
+        let common = common_dir(&r).await.unwrap();
+        let marker = |b: &str| {
+            let name = format!("{}{REMOVED_SUFFIX}", job_branch_name(b));
+            common.join(JOB_BRANCH_DIR).join(name)
+        };
+        for b in ["task/old", "task/recent", "task/x"] {
+            write_job_record(&r, b, "origin", "refs/heads/main")
+                .await
+                .unwrap();
+        }
+        let now = crate::jobfiles::now_ms();
+        std::fs::write(marker("task/old"), "removed 1\n").unwrap();
+        std::fs::write(marker("task/recent"), format!("removed {}\n", now - 1000)).unwrap();
+        forget_job_branch(&r, "task/never").await;
+        assert!(!marker("task/never").exists());
+        assert!(marker("task/old").exists());
+        forget_job_branch(&r, "task/x").await;
+        assert!(marker("task/x").is_file());
+        assert!(marker("task/recent").is_file());
+        assert!(!marker("task/old").exists());
+        // A marker is not read as a record.
+        assert!(!read_job_branches(&common).contains_key("task/x"));
+    }
+
     /// This process's own branches are silent and get no informational line.
     #[tokio::test]
     async fn this_processs_branch_is_silent() {
@@ -2066,11 +2207,9 @@ mod tests {
         forget_job_branch(&r, "task/web-1").await;
     }
 
-    /// Another job's entries and branch removed in the order its own cleanup
-    /// uses, the record last, are silent: removing the record is something
-    /// only autobahn's cleanup, `complete` and a sweep do. A removal caught
-    /// before the record went, where the record is all the snapshot has to go
-    /// by, is the informational line; a key or the branch left is a change.
+    /// Another job's entries, branch and record removed as its own cleanup
+    /// does it, through [`forget_job_branch`], are silent. A removal with no
+    /// marker is the informational line; a key or the branch left is a change.
     #[tokio::test]
     async fn a_cleaned_up_job_is_silent_and_a_half_cleaned_one_is_informational() {
         let (t, r) = repo().await;
@@ -2122,9 +2261,9 @@ mod tests {
             .await
             .unwrap();
         plant(t.path(), "task/c", "origin", "refs/heads/task/c");
-        // d: config and branch removed, the record kept: a snapshot taken
-        // between the two, or a worker that deleted the branch and left the
-        // record, so informational.
+        // d: config and branch removed, the record kept and no marker: a
+        // snapshot taken between the two, or a worker that deleted the branch,
+        // so informational.
         remove_config("task/d");
         git(t.path(), &["branch", "-D", "task/d"]);
         let after = Snapshot::take(&r).await.unwrap();

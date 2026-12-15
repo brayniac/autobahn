@@ -2090,7 +2090,7 @@ fn job_branch_record_name(branch: &str) -> String {
     branch.bytes().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Two jobs dispatched into one repository at the same time (AB-197). Each
+/// Two jobs dispatched into one repository at the same time (AB-193). Each
 /// job's dispatch writes its branch and its branch upstreams into the config
 /// the other job's supervisor is comparing, and neither job's warnings name
 /// the other's branch. The scripts make the overlap certain rather than
@@ -2179,8 +2179,7 @@ fi
 }
 
 /// A worker that rewires another job's branch by hand is still reported
-/// (AB-197): the suppression is for the entries a dispatch stamped as its own
-/// write, and a branch upstream that changes under a job is a change. Job
+/// (AB-193): the suppression is for entries a dispatch stamped, and a branch upstream that changes under a job is a change. Job
 /// WEB-1 finished and left its branch; job WEB-2's worker sends that branch to
 /// another remote.
 #[tokio::test]
@@ -2342,6 +2341,8 @@ fn job_branch_records(s: &Setup) -> Vec<String> {
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())
+                // Removing a record leaves a `<record>.removed` marker.
+                .filter(|n| !n.ends_with(".removed"))
                 .collect()
         })
         .unwrap_or_default()
