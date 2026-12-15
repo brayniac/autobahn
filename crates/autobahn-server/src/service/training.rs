@@ -326,8 +326,9 @@ impl Service {
         // may carry its own usage, which is bounded the same way.
         // The per-turn breakdown comes from the same parse; it is stored for
         // every project, since it holds no trajectory content.
-        let usage_only_format =
-            a.trajectory_format.as_deref() == Some(autobahn_types::ANTIGRAVITY_STREAM);
+        let usage_only_format = a.trajectory_format.as_deref()
+            == Some(autobahn_types::ANTIGRAVITY_STREAM)
+            || a.agent.agent.eq_ignore_ascii_case("antigravity");
         let (usage, breakdown) = match &a.trajectory {
             Some(t) => {
                 let (t, format) = (t.clone(), a.trajectory_format.clone());
@@ -1205,7 +1206,10 @@ pub enum BackfillStatus {
     NoAttempt,
     /// More than one attempt matched this job id; left untouched.
     Ambiguous { attempt_ids: Vec<String> },
-    /// The input carried no valid usage counts to write.
+    /// One or more counts were negative, non-finite or over the limit; the
+    /// whole record was skipped so it can be corrected and run again.
+    InvalidUsage { reasons: Vec<String> },
+    /// The input carried no usage counts to write.
     NoUsage,
 }
 
@@ -1214,6 +1218,9 @@ pub struct BackfillItem {
     pub job_id: String,
     pub status: BackfillStatus,
     pub usage: Option<Usage>,
+    /// Notes for the operator (for example missing `turns` or a model mismatch
+    /// between the backfill record and the matched attempt).
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1224,6 +1231,7 @@ pub struct BackfillReport {
     pub already_has_usage: usize,
     pub no_attempt: usize,
     pub ambiguous: usize,
+    pub invalid_usage: usize,
     pub no_usage: usize,
 }
 
@@ -1274,7 +1282,10 @@ struct JsonlUsage {
 }
 
 /// Parse a JSON-lines stream of `{job, model, conversation_id,
-/// duration_seconds, usage}` records for [`Service::backfill_attempt_usage`].
+/// duration_seconds, turns, usage}` records for
+/// [`Service::backfill_attempt_usage`]. Counts are kept as parsed so
+/// [`Service::backfill_attempt_usage`] can report and skip records with
+/// out-of-range counts rather than writing partial usage.
 pub fn parse_backfill_jsonl(r: impl std::io::BufRead) -> anyhow::Result<Vec<BackfillEntry>> {
     let mut entries = Vec::new();
     for (idx, line) in r.lines().enumerate() {
@@ -1289,18 +1300,24 @@ pub fn parse_backfill_jsonl(r: impl std::io::BufRead) -> anyhow::Result<Vec<Back
         if job_id.is_empty() {
             anyhow::bail!("line {}: job is empty", idx + 1);
         }
-        let usage = rec.usage.and_then(|u| {
-            Usage {
-                input_tokens: u.input_tokens,
-                output_tokens: u.output_tokens,
-                cache_read_tokens: u.cache_read_tokens,
-                cache_write_tokens: u.cache_write_tokens,
-                turns: u.turns.or(rec.turns),
-                api_ms: u.api_ms,
-                cost_usd: u.cost_usd,
+        let usage = match rec.usage {
+            Some(u) => {
+                let u = Usage {
+                    input_tokens: u.input_tokens,
+                    output_tokens: u.output_tokens,
+                    cache_read_tokens: u.cache_read_tokens,
+                    cache_write_tokens: u.cache_write_tokens,
+                    turns: u.turns.or(rec.turns),
+                    api_ms: u.api_ms,
+                    cost_usd: u.cost_usd,
+                };
+                (u != Usage::default()).then_some(u)
             }
-            .bounded()
-        });
+            None => rec.turns.map(|t| Usage {
+                turns: Some(t),
+                ..Default::default()
+            }),
+        };
         entries.push(BackfillEntry {
             job_id,
             usage,
@@ -1310,6 +1327,71 @@ pub fn parse_backfill_jsonl(r: impl std::io::BufRead) -> anyhow::Result<Vec<Back
         });
     }
     Ok(entries)
+}
+
+/// Write extracted backfill entries as JSON lines of `{job, model,
+/// conversation_id, duration_seconds, turns, usage}` (with no transcript
+/// text), skipping entries that carry no usage. Output is accepted directly by
+/// [`parse_backfill_jsonl`] / `attempt-backfill-usage --jsonl -`.
+pub fn write_backfill_jsonl(
+    entries: &[BackfillEntry],
+    mut w: impl std::io::Write,
+) -> anyhow::Result<()> {
+    #[derive(serde::Serialize)]
+    struct PrintableUsage {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        input_tokens: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        output_tokens: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_read_tokens: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_write_tokens: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        api_ms: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
+    }
+    #[derive(serde::Serialize)]
+    struct PrintableRecord<'a> {
+        job: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        duration_seconds: Option<f64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turns: Option<i64>,
+        usage: PrintableUsage,
+    }
+    for entry in entries {
+        let Some(u) = entry.usage.as_ref() else {
+            continue;
+        };
+        if *u == Usage::default() {
+            continue;
+        }
+        let rec = PrintableRecord {
+            job: &entry.job_id,
+            model: entry.model.as_deref(),
+            conversation_id: entry.conversation_id.as_deref(),
+            duration_seconds: entry.duration_seconds,
+            turns: u.turns,
+            usage: PrintableUsage {
+                input_tokens: u.input_tokens,
+                output_tokens: u.output_tokens,
+                cache_read_tokens: u.cache_read_tokens,
+                cache_write_tokens: u.cache_write_tokens,
+                api_ms: u.api_ms,
+                cost_usd: u.cost_usd,
+            },
+        };
+        serde_json::to_writer(&mut w, &rec)?;
+        w.write_all(b"\n")?;
+    }
+    w.flush()?;
+    Ok(())
 }
 
 /// Read `<dir>/<job-id>/trajectory/stdout.jsonl` (if present and yielding
@@ -1344,18 +1426,18 @@ pub fn read_backfill_jobs_dir(dir: &std::path::Path) -> anyhow::Result<Vec<Backf
         let mut parsed = if has_stdout {
             read_agy_log_file(&stdout_path)?
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
         if parsed.0.is_none() && has_log {
             parsed = read_agy_log_file(&log_path)?;
         }
-        let (usage, model, conversation_id) = parsed;
+        let (usage, model, conversation_id, duration_seconds) = parsed;
         out.push(BackfillEntry {
             job_id,
             usage,
             model,
             conversation_id,
-            duration_seconds: None,
+            duration_seconds,
         });
     }
     Ok(out)
@@ -1366,10 +1448,11 @@ fn is_regular_file(path: &std::path::Path) -> bool {
 }
 
 /// Stream-read one agy log file line by line (skipping lines over
-/// `MAX_BACKFILL_LINE` bytes) to extract usage, model and `conversation_id`.
+/// `MAX_BACKFILL_LINE` bytes) to extract usage, model, `conversation_id` and
+/// `duration_seconds`.
 fn read_agy_log_file(
     path: &std::path::Path,
-) -> anyhow::Result<(Option<Usage>, Option<String>, Option<String>)> {
+) -> anyhow::Result<(Option<Usage>, Option<String>, Option<String>, Option<f64>)> {
     use std::io::{BufRead, Read};
     let f = std::fs::File::open(path)
         .map_err(|e| anyhow::anyhow!("opening {}: {e}", path.display()))?;
@@ -1378,6 +1461,7 @@ fn read_agy_log_file(
         .expect("antigravity-stream-json is supported");
     let mut model: Option<String> = None;
     let mut conversation_id: Option<String> = None;
+    let mut duration_seconds: Option<f64> = None;
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -1407,15 +1491,57 @@ fn read_agy_log_file(
             conversation_id = v["conversation_id"].as_str().map(str::to_string);
             model = v["init"]["model"].as_str().map(str::to_string);
         }
+        if line.contains("\"duration_seconds\"")
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
+            && v["event"] == "result"
+            && let Some(d) = v["result"]["duration_seconds"]
+                .as_f64()
+                .filter(|d| d.is_finite() && *d >= 0.0)
+        {
+            duration_seconds = Some(d);
+        }
         ex.feed(line);
     }
-    Ok((ex.finish(), model, conversation_id))
+    Ok((ex.finish(), model, conversation_id, duration_seconds))
+}
+
+/// Reasons a backfill record's usage counts are invalid (negative, non-finite or
+/// over the server's bounds). Empty when every present field is in range.
+fn invalid_usage_reasons(u: &Usage) -> Vec<String> {
+    use autobahn_types::usage::{MAX_COST_USD, MAX_COUNT};
+    let mut reasons = Vec::new();
+    let check_i64 = |reasons: &mut Vec<String>, name: &str, v: Option<i64>| {
+        if let Some(n) = v {
+            if n < 0 {
+                reasons.push(format!("{name}={n} is negative"));
+            } else if n > MAX_COUNT {
+                reasons.push(format!("{name}={n} is over the limit ({MAX_COUNT})"));
+            }
+        }
+    };
+    check_i64(&mut reasons, "input_tokens", u.input_tokens);
+    check_i64(&mut reasons, "output_tokens", u.output_tokens);
+    check_i64(&mut reasons, "cache_read_tokens", u.cache_read_tokens);
+    check_i64(&mut reasons, "cache_write_tokens", u.cache_write_tokens);
+    check_i64(&mut reasons, "turns", u.turns);
+    check_i64(&mut reasons, "api_ms", u.api_ms);
+    if let Some(c) = u.cost_usd {
+        if !c.is_finite() {
+            reasons.push("cost_usd is not finite".into());
+        } else if c < 0.0 {
+            reasons.push(format!("cost_usd={c} is negative"));
+        } else if c > MAX_COST_USD {
+            reasons.push(format!("cost_usd={c} is over the limit ({MAX_COST_USD})"));
+        }
+    }
+    reasons
 }
 
 #[derive(sqlx::FromRow)]
 struct BackfillMatch {
     id: String,
     customer_id: String,
+    model: Option<String>,
     input_tokens: Option<i64>,
     output_tokens: Option<i64>,
     cache_read_tokens: Option<i64>,
@@ -1476,15 +1602,35 @@ impl Service {
             Some(self.write_tx().await?)
         };
         for entry in entries {
-            let Some(u) = entry.usage.clone().and_then(Usage::bounded) else {
+            let Some(raw) = entry.usage.as_ref().filter(|u| **u != Usage::default()) else {
                 report.no_usage += 1;
                 report.items.push(BackfillItem {
                     job_id: entry.job_id.clone(),
                     status: BackfillStatus::NoUsage,
                     usage: None,
+                    warnings: Vec::new(),
                 });
                 continue;
             };
+            let reasons = invalid_usage_reasons(raw);
+            if !reasons.is_empty() {
+                report.invalid_usage += 1;
+                report.items.push(BackfillItem {
+                    job_id: entry.job_id.clone(),
+                    status: BackfillStatus::InvalidUsage { reasons },
+                    usage: None,
+                    warnings: Vec::new(),
+                });
+                continue;
+            }
+            let u = raw.clone();
+            let mut warnings = Vec::new();
+            if u.turns.is_none() {
+                warnings.push(
+                    "record has usage but no turns; once filled, turns cannot be backfilled later"
+                        .to_string(),
+                );
+            }
             let matches = match &mut tx {
                 Some(t) => find_attempts_for_job(t, &entry.job_id).await?,
                 None => {
@@ -1499,6 +1645,7 @@ impl Service {
                         job_id: entry.job_id.clone(),
                         status: BackfillStatus::NoAttempt,
                         usage: Some(u),
+                        warnings,
                     });
                 }
                 [m] if m.has_usage() => {
@@ -1509,9 +1656,22 @@ impl Service {
                             attempt_id: m.id.clone(),
                         },
                         usage: Some(u),
+                        warnings: Vec::new(),
                     });
                 }
                 [m] => {
+                    if let Some(rec_model) = entry
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        && m.model.as_deref() != Some(rec_model)
+                    {
+                        warnings.push(format!(
+                            "record model {rec_model:?} differs from attempt model {:?}",
+                            m.model.as_deref().unwrap_or("(none)")
+                        ));
+                    }
                     if let Some(t) = &mut tx {
                         let res = sqlx::query(
                             "UPDATE attempts \
@@ -1540,6 +1700,7 @@ impl Service {
                                     attempt_id: m.id.clone(),
                                 },
                                 usage: Some(u),
+                                warnings: Vec::new(),
                             });
                             continue;
                         }
@@ -1571,6 +1732,7 @@ impl Service {
                             attempt_id: m.id.clone(),
                         },
                         usage: Some(u),
+                        warnings,
                     });
                 }
                 many => {
@@ -1581,6 +1743,7 @@ impl Service {
                             attempt_ids: many.iter().map(|m| m.id.clone()).collect(),
                         },
                         usage: Some(u),
+                        warnings: Vec::new(),
                     });
                 }
             }
@@ -1599,7 +1762,7 @@ async fn find_attempts_for_job(
     job_id: &str,
 ) -> Result<Vec<BackfillMatch>> {
     let by_job: Vec<BackfillMatch> = sqlx::query_as(
-        "SELECT a.id, c.id AS customer_id, a.input_tokens, a.output_tokens, \
+        "SELECT a.id, c.id AS customer_id, a.model, a.input_tokens, a.output_tokens, \
                 a.cache_read_tokens, a.cache_write_tokens, a.turns, a.api_ms, a.cost_usd \
          FROM attempts a \
          JOIN tasks t ON t.id = a.task_id \
@@ -1615,7 +1778,7 @@ async fn find_attempts_for_job(
         return Ok(by_job);
     }
     Ok(sqlx::query_as(
-        "SELECT a.id, c.id AS customer_id, a.input_tokens, a.output_tokens, \
+        "SELECT a.id, c.id AS customer_id, a.model, a.input_tokens, a.output_tokens, \
                 a.cache_read_tokens, a.cache_write_tokens, a.turns, a.api_ms, a.cost_usd \
          FROM attempts a \
          JOIN handoffs h ON h.id = a.handoff_id \

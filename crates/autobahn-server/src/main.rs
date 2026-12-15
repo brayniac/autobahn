@@ -309,24 +309,33 @@ enum Cmd {
     /// subdirectories (`--jobs-dir`, parsing `trajectory/stdout.jsonl` or
     /// `worker.log` as `antigravity-stream-json`) or a JSON-lines file
     /// (`--jsonl`, or `-` for stdin) of `{job, model, conversation_id,
-    /// duration_seconds, usage}`. Refuses to overwrite any attempt that
-    /// already has usage recorded, is safe to repeat, and records a
-    /// `usage_backfilled` event per filled attempt. Run with `--dry-run`
-    /// first.
+    /// duration_seconds, turns, usage}` (`turns` may also be inside `usage`;
+    /// records without `turns` print a warning because `turns` cannot be
+    /// filled later once usage is set). With `--jobs-dir DIR --print-jsonl`,
+    /// emits that JSONL on stdout (holding only counts and ids, no transcript
+    /// text) without opening the database, for piping to a remote server.
+    /// Refuses to overwrite any attempt that already has usage recorded, skips
+    /// records with invalid counts so they can be corrected and rerun, is safe
+    /// to repeat, and records a `usage_backfilled` event per filled attempt.
+    /// Run with `--dry-run` first.
     #[command(group(clap::ArgGroup::new("source").required(true).args(["jobs_dir", "jsonl"])))]
     AttemptBackfillUsage {
         /// Directory of `<job-id>/` subdirectories (`worker.log` or
         /// `trajectory/stdout.jsonl`), parsed as `antigravity-stream-json`.
         #[arg(long, value_name = "DIR")]
         jobs_dir: Option<PathBuf>,
-        /// JSON-lines file of `{job, model, conversation_id, duration_seconds, usage}`,
-        /// or `-` for stdin.
+        /// JSON-lines file of `{job, model, conversation_id, duration_seconds,
+        /// turns, usage}`, or `-` for stdin.
         #[arg(long, value_name = "FILE")]
         jsonl: Option<PathBuf>,
         /// Check matches and report what would change without writing to the
         /// database.
         #[arg(long)]
         dry_run: bool,
+        /// Extract counts from `--jobs-dir` and print JSON-lines records to
+        /// stdout (no transcript text, opens no database) for `--jsonl -`.
+        #[arg(long, requires = "jobs_dir", conflicts_with_all = ["jsonl", "dry_run"])]
+        print_jsonl: bool,
     },
     /// Change a project's key, e.g. AB to AUTOBAHN. Every task ref changes
     /// with it (AB-12 becomes AUTOBAHN-12). The old key stays an alias: OLD
@@ -427,6 +436,18 @@ async fn main() -> anyhow::Result<()> {
         } else {
             print!("{}", autobahn_server::search_eval::format_text(&report));
         }
+        return Ok(());
+    }
+    if let Cmd::AttemptBackfillUsage {
+        jobs_dir: Some(dir),
+        print_jsonl: true,
+        ..
+    } = &cli.cmd
+    {
+        let entries = autobahn_server::service::read_backfill_jobs_dir(dir)?;
+        let stdout = std::io::stdout();
+        let out = std::io::BufWriter::new(stdout.lock());
+        autobahn_server::service::write_backfill_jsonl(&entries, out)?;
         return Ok(());
     }
     let url = format!("sqlite://{}", cli.db.display());
@@ -673,6 +694,7 @@ async fn main() -> anyhow::Result<()> {
             jobs_dir,
             jsonl,
             dry_run,
+            print_jsonl: _,
         } => {
             let entries = match (jobs_dir, jsonl) {
                 (Some(dir), None) => autobahn_server::service::read_backfill_jobs_dir(&dir)?,
@@ -857,13 +879,24 @@ fn format_backfill(r: &autobahn_server::service::BackfillReport) -> String {
                     attempt_ids.join(", ")
                 );
             }
+            BackfillStatus::InvalidUsage { reasons } => {
+                let _ = writeln!(
+                    out,
+                    "skip {}: invalid usage ({})",
+                    item.job_id,
+                    reasons.join(", ")
+                );
+            }
             BackfillStatus::NoUsage => {}
+        }
+        for w in &item.warnings {
+            let _ = writeln!(out, "  warning {}: {w}", item.job_id);
         }
     }
     let _ = writeln!(
         out,
-        "summary: {} {}, {} already had usage, {} had no attempt, {} ambiguous, {} without usage",
-        r.filled, verb, r.already_has_usage, r.no_attempt, r.ambiguous, r.no_usage
+        "summary: {} {}, {} already had usage, {} had no attempt, {} ambiguous, {} invalid, {} without usage",
+        r.filled, verb, r.already_has_usage, r.no_attempt, r.ambiguous, r.invalid_usage, r.no_usage
     );
     out
 }

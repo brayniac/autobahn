@@ -527,6 +527,8 @@ async fn attempt_backfill_usage_through_the_binary() {
         dry.contains(&format!("skip {job_missing}: no attempt found")),
         "{dry}"
     );
+    // Record without `turns` prints a warning so the operator knows before writing.
+    assert!(dry.contains("warning") && dry.contains("no turns"), "{dry}");
 
     // Real run via `--jsonl -` (stdin).
     let mut child = Command::new(env!("CARGO_BIN_EXE_autobahn-server"))
@@ -567,6 +569,83 @@ async fn attempt_backfill_usage_through_the_binary() {
         rep.contains("summary: 0 filled, 2 already had usage, 1 had no attempt"),
         "{rep}"
     );
+
+    // `--jobs-dir DIR --print-jsonl` opens NO database (works even when --db
+    // points to a path inside a nonexistent directory), emits only job, model,
+    // conversation_id, duration_seconds, turns and usage (zero transcript text),
+    // and its output round-trips into `--jsonl -`.
+    let jobs_dir = dir.path().join("jobs");
+    let job_print = "6b0dd479-2-0-00000004";
+    let agy_dir = jobs_dir.join(job_print);
+    std::fs::create_dir_all(&agy_dir).unwrap();
+    std::fs::write(
+        agy_dir.join("worker.log"),
+        concat!(
+            r#"{"event":"init","conversation_id":"conv-print-1","init":{"model":"gemini-synth"}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"tool_info":{"output":"SECRET_PRINT_MARKER"},"usage":{"input_tokens":120,"output_tokens":30,"cache_read_tokens":500,"total_tokens":150}}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"usage":{"input_tokens":80,"output_tokens":20,"cache_read_tokens":400,"total_tokens":100}}}"#,
+            "\n",
+            r#"{"event":"result","result":{"status":"completed","response":"SECRET_PRINT_RESP","duration_seconds":14.5,"num_turns":1,"usage":{"input_tokens":200,"output_tokens":50,"cache_read_tokens":900,"total_tokens":250}}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let non_agy_dir = jobs_dir.join("6b0dd479-2-0-nonagy00");
+    std::fs::create_dir_all(&non_agy_dir).unwrap();
+    std::fs::write(non_agy_dir.join("worker.log"), "plain stderr log\n").unwrap();
+
+    let missing_db = dir.path().join("no-such-dir").join("never-opened.db");
+    let printed = stdout(&run(
+        &missing_db,
+        &[
+            "attempt-backfill-usage",
+            "--jobs-dir",
+            jobs_dir.to_str().unwrap(),
+            "--print-jsonl",
+        ],
+    ));
+    assert!(
+        !missing_db.exists(),
+        "--print-jsonl must not open or create a database"
+    );
+    assert!(!printed.contains("SECRET_PRINT_MARKER"), "{printed}");
+    assert!(!printed.contains("SECRET_PRINT_RESP"), "{printed}");
+    assert!(!printed.contains("nonagy00"), "{printed}");
+    let lines: Vec<&str> = printed.lines().collect();
+    assert_eq!(lines.len(), 1, "{printed}");
+    let parsed: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(parsed["job"], job_print);
+    assert_eq!(parsed["model"], "gemini-synth");
+    assert_eq!(parsed["conversation_id"], "conv-print-1");
+    assert_eq!(parsed["duration_seconds"], 14.5);
+    assert_eq!(parsed["turns"], 2);
+    assert_eq!(parsed["usage"]["input_tokens"], 200);
+    assert_eq!(parsed["usage"]["output_tokens"], 50);
+    assert_eq!(parsed["usage"]["cache_read_tokens"], 900);
+
+    // Pipe the printed JSONL into `--jsonl - --dry-run` (verifies round-trip).
+    let mut pipe = Command::new(env!("CARGO_BIN_EXE_autobahn-server"))
+        .arg("--db")
+        .arg(&db)
+        .args(["attempt-backfill-usage", "--jsonl", "-", "--dry-run"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pipe.stdin
+        .take()
+        .unwrap()
+        .write_all(printed.as_bytes())
+        .unwrap();
+    let pipe_out = stdout(&pipe.wait_with_output().unwrap());
+    assert!(
+        pipe_out.contains(&format!("skip {job_print}: no attempt found")),
+        "{pipe_out}"
+    );
+    assert!(!pipe_out.contains("no turns"), "{pipe_out}");
 
     // Requires one of --jobs-dir or --jsonl.
     assert!(!run(&db, &["attempt-backfill-usage"]).status.success());
