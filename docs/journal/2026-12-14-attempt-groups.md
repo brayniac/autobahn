@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-14
-updated: 2026-12-14
+updated: 2026-12-15
 task: AB-518
 branch: task/ab-518
 prs: []
@@ -295,7 +295,12 @@ that attempt's commit as the task's current handoff. The lead decided that
 none means no attempt goes forward, so it now writes a handoff at the group's
 base when the earlier selection's handoff is still current; a newer handoff
 is left alone. The same review added the refusal of a selection while the
-task has another open or abandoning group.
+task has another open or abandoning group. A review of AB-536's first
+commit found the same hazard in the other direction: a selection on an older
+group stayed allowed after a newer group existed, so its handoff at the older
+base would have undone what the newer group's jobs built on. Only the task's
+newest group takes a selection now, whatever the newer group's state, and the
+error names the newer group.
 
 ## Prior work
 

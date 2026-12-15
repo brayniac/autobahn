@@ -8940,8 +8940,14 @@ Where `selections.rs` adds to or settles "Choosing":
   handoff is the one this group's previous selection wrote. Its code is the
   group's repository, the base handoff's branch and the base commit; its
   body is a first line with the reason, then the base handoff's body. A
-  newer handoff stays current.
-- Refused while the task has another `open` or `abandoning` group.
+  newer handoff stays current. A handoff is current by the same rule as
+  `latest_handoff`: the task's newest one that is not a group handoff, so a
+  job's late handoff does not keep the selection's handoff from being
+  replaced.
+- Refused while the task has another `open` or `abandoning` group, and while
+  the task has a group created after this one, whatever that group's state:
+  the task's newest group is the one that takes a selection. The error names
+  the newer group.
 - `select_attempt` returns an acknowledgement without the reason.
   `list_groups` returns the newest 100 groups with their slots; `get_group`
   returns `{group, attempts, selection}`.
@@ -9982,6 +9988,12 @@ Rules, checked by the server:
 - The group is `finished`, or `abandoned` with at least one attempt.
 - The task's `lease_actor_id` is null (section 1).
 - The task has no other `open` or `abandoning` group.
+- No group of the task was created after this one, whatever that group's
+  state. The newest group is the one that chooses: a newer group's jobs start
+  from what this group's selection would produce, so a selection on the older
+  group would put the task's handoff back behind that work, and a selection on
+  the newer group could bring it forward again. The error names the newer
+  group.
 - Every attempt of the group that succeeded and is not replaced has a
   review. Failed attempts need none.
 - `chosen`, when set, is an attempt of the group whose newest review is
