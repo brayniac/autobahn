@@ -140,7 +140,8 @@ Summary of the revised design in `docs/memory.md`:
   measurement**: before/after is confounded by model and task-mix changes; 30
   tasks/arm has only 12–14% power for a +10 percentage point acceptance lift
   (80% power needs 294–388 tasks/arm). *Reopen condition*: none for 30/arm on
-  binary acceptance; Stage 2 reaches 80% power only near 300+ tasks/arm.
+  binary acceptance; Stage 2 reaches 80% power only near 356–470
+  tasks/arm at its 97.5% CI.
 - **Repository files (`AGENTS.md`) alone**: cannot hold customer-private facts
   in public repositories, cross-repo `user`/`customer` rules, or per-fact
   staleness/supersession without git churn, and `--no-context-files` workers do
@@ -257,7 +258,7 @@ Round-2 design review of commit `32ab709` (18 items, all addressed):
   until Stage 1 passes (Task 7); verifying Claude Code's disable setting and
   counting past rejected tasks before building the harness, plus noting Stage 1
   does not test selection (Task 8); symmetric `trimmed` exclusion, corrected
-  Stage 2 `n = 100` gain (~12–14 pp single-look 95% CI; ~14–16 pp two-look
+  Stage 2 `n = 100` gain (~12–14 pp single-look 95% CI; ~13–16 pp two-look
   Bonferroni 97.5% CI) and fixed checkpoints `n = 50/100/300` (Task 12); capping
   worker proposals in `attention` (Task 5), deleting cached files on revoked
   customer access (Task 10), and migration rollback procedure (Task 1).
@@ -295,7 +296,7 @@ met):
   seed): under zero placebo effect at `p0 = 0.75, rho = 0`, `P(|C - A2| <= |A2 - A3|)`
   was 57.2% (`n = 15`) and 56.3% (`n = 20`), versus 94.4% / 96.4% for `C - A2 < 0.15`.
   Under a null memory effect (`p0 -> p0`), the full new rule's false-pass rate
-  was 0.000%–0.200% across all `(n, p0, rho)` cells.
+  was below 0.5% across all `(n, p0, rho)` cells.
 
 ## Left to do
 
