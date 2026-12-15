@@ -9,6 +9,32 @@ package when that version is new.
 
 ### Upgrading from 0.1.27
 
+- Back up the server's database first (with the backup snippet under "Upgrading
+  from 0.1.25" below and `v=0.1.27`). This release adds migrations
+  0022 and 0023. On a migrated database a 0.1.27 `autobahn-server` refuses to
+  start, so rolling back requires the backup.
+- Stop the 0.1.27 `serve` process before running any command from the new
+  binary against the database. Migration 0023 rebuilds `doc_sections_fts` with
+  `source`, `source_id` and `task_id` columns (preserving existing `doc` rows
+  from 0020), adds `knowledge_backfill` and `knowledge_fts_rowids` (populated
+  for migrated doc rows), and adds the `group_selections_handoff` index. A
+  0.1.27 `serve` still running against a migrated database fails
+  `search_knowledge` and `write_doc` because the FTS columns changed. Handoffs
+  and reviews it records after the migration are not indexed.
+- No manual backfill step is needed: on the first start after upgrading,
+  `Service::open` indexes each task's latest non-group handoff (using a tied
+  review's `corrected_handoff` when present) and all non-empty review findings
+  in one transaction, and records completion in `knowledge_backfill` so
+  subsequent starts take no write lock and do nothing. The server does not
+  answer until that first fill ends: 20 s for 1,500 handoffs and 1,500 reviews
+  on a loaded test machine.
+- Reconnect MCP clients after upgrading. `path` was a required field of a
+  `search_knowledge` hit and no longer is, so a client that checks results
+  against the old schema could refuse them.
+- `DocHit` adds `source` (`doc`, `handoff` or `review`) and optional `task`,
+  `task_state`, `author` and `created_at` fields (omitted in JSON for `doc`
+  hits). `path` is omitted in JSON for `handoff` and `review` hits. Existing
+  callers reading doc hits keep all previous fields.
 - autobahn-server: migration 0022 adds a nullable
   `attempts.default_branch_commit`. It changes no existing row.
 - autobahn-client: the job of an attempt group has a schema-3 `state.json`
@@ -27,6 +53,16 @@ package when that version is new.
 
 ### Added
 
+- autobahn-server: `search_knowledge` (MCP and `GET /api/search`) now searches
+  each task's latest non-group handoff (by markdown section, indexing a tied
+  review's `corrected_handoff` in place of the original body) and each review's
+  `findings` (excluding `claims` and trajectories) alongside knowledge docs
+  (AB-583). Adds an optional `sources` filter (`doc`, `handoff`, `review`,
+  default all; comma-separated on `GET /api/search`), caps results at one hit
+  per doc and one hit per task, enforces customer visibility and unaccepted
+  proposed-task exclusion (`t.proposed = 0`) at query time before `LIMIT`, and
+  derives task refs and doc paths at query time so `project-rename` and
+  `project-merge` need no reindex. `search-eval` queries `sources = ["doc"]`.
 - autobahn-client: `autobahn-client notices --hook antigravity` reads
   Antigravity's hook JSON (`SessionStart`, `PreInvocation` on
   `invocationNum == 0`, and `Stop` on `NO_TOOL_CALL` when
@@ -91,23 +127,6 @@ package when that version is new.
   cost. The usage tables, overview, heatmaps and `/t/REF` render `-` or
   `unknown` when no record is costed and append `(costed/total)` when only
   some records have a cost.
-
-### Fixed
-
-- autobahn-client: in 0.1.27, the informational warning `Job-branch upstreams
-  removed during the job that matched another autobahn job's record and that no
-  job's cleanup removed:` had two gaps. First, a cleanup whose job branch was
-  already gone still wrote a removal marker when removing the record, so a
-  worker deleting another job's kept branch went unreported if a later cleanup
-  (such as the gc sweep) ran before the worker's job ended. Second, the marker
-  was written after `git branch -D`, so an overlapping job whose last snapshot
-  fell between the delete and the marker reported autobahn's own cleanup. Only
-  a cleanup that runs `git branch -D` itself now writes the marker, before the
-  delete and again after it succeeds (covering both a job whose last snapshot
-  falls right after `branch -D` and one whose first snapshot falls between the
-  first marker and the delete); if `branch -D` fails, the marker is removed
-  only when the branch still exists, leaving another cleanup's marker when the
-  branch is already gone (AB-560).
 
 ### Fixed
 

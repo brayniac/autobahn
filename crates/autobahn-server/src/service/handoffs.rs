@@ -194,6 +194,7 @@ pub(crate) async fn insert_handoff(
     let group = slot_job(conn, &task.id, &[session, job])
         .await?
         .map(|(_, g)| g);
+    let now = svc.clock.now();
     sqlx::query(
         "INSERT INTO handoffs (id, task_id, actor_id, body, repo, branch, commit_sha, agent, model, \
          session_id, machine, created_at, group_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -209,10 +210,15 @@ pub(crate) async fn insert_handoff(
     .bind(agent.and_then(|a| a.model.as_deref()))
     .bind(agent.and_then(|a| a.session_id.as_deref()))
     .bind(agent.and_then(|a| a.machine.as_deref()))
-    .bind(svc.clock.now())
+    .bind(now)
     .bind(&group)
     .execute(&mut *conn)
     .await?;
+    // A group handoff is never a task's current handoff; only non-group
+    // handoffs replace the task's indexed handoff sections.
+    if group.is_none() {
+        super::docs::replace_handoff_sections(conn, &task.id, &id, &h.body, now).await?;
+    }
     let mut data = json!({ "handoff_id": id, "code": code, "agent": agent_json(agent) });
     if let Some(g) = &group {
         data["group"] = json!(g);

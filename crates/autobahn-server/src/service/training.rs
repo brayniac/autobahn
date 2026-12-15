@@ -888,6 +888,7 @@ impl Service {
             (Some(_), Some(c)) => Some(c.clone()),
             (Some(_), None) => r.agent.clone(),
         };
+        let now = self.clock.now();
         sqlx::query(
             "INSERT INTO reviews (id, attempt_id, actor_id, agent, model, verdict, findings, claims, \
              corrected_handoff, corrected_by_agent, corrected_by_model, prompt_template, \
@@ -909,7 +910,7 @@ impl Service {
         .bind(corrected_by.as_ref().and_then(|a| a.model.as_deref()))
         .bind(&r.prompt_template)
         .bind(&r.prompt_template_version)
-        .bind(self.clock.now())
+        .bind(now)
         .bind(usage.input_tokens)
         .bind(usage.output_tokens)
         .bind(usage.cache_read_tokens)
@@ -922,6 +923,15 @@ impl Service {
         .bind(r.usage_window.as_ref().map(|w| w.started_at))
         .bind(r.usage_window.as_ref().map(|w| w.ended_at))
         .execute(&mut *tx)
+        .await?;
+        super::docs::index_review_in_tx(
+            &mut tx,
+            &task.id,
+            &id,
+            &r.findings,
+            r.corrected_handoff.as_deref(),
+            now,
+        )
         .await?;
         let unsupported = r.claims.iter().filter(|c| !c.supported).count();
         self.record(

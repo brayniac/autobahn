@@ -703,3 +703,178 @@ async fn workstream_and_label_arguments_reach_the_service() {
     grouped.sort();
     assert_eq!(grouped, open_sorted, "groups hold refs into open_tasks");
 }
+
+#[tokio::test]
+async fn search_knowledge_sources_work_over_mcp_and_http_api() {
+    let (svc, base) = serve().await;
+    svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_user("bob", "Bob", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.add_member("acme", "bob").await.unwrap();
+    let (alice_actor, tok) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let (bob_actor, _) = svc.create_token("bob", Some("reviewer"), "").await.unwrap();
+    svc.create_project(&alice_actor, "acme", "WEB", "Website", "", None)
+        .await
+        .unwrap();
+
+    let c = connect(&base, &tok).await;
+    // Write a doc, a task handoff, and a review finding all sharing `mcp_source_token`.
+    let r = call(
+        &c,
+        "write_doc",
+        json!({
+            "project": "WEB",
+            "path": "notes/src",
+            "title": "Source Doc",
+            "body": "## Info\nmcp_source_token in doc",
+            "message": ""
+        }),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+
+    let r = call(
+        &c,
+        "create_task",
+        json!({ "project": "WEB", "title": "Handoff Task", "body": "", "acceptance": "", "state": "ready" }),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    let r = call(&c, "claim_task", json!({ "task": "WEB-1" })).await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    let r = call(
+        &c,
+        "write_handoff",
+        json!({ "task": "WEB-1", "body": "## Decisions\nmcp_source_token in handoff" }),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+
+    let r = call(
+        &c,
+        "create_task",
+        json!({ "project": "WEB", "title": "Review Task", "body": "", "acceptance": "", "state": "ready" }),
+    )
+    .await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    let r = call(&c, "claim_task", json!({ "task": "WEB-2" })).await;
+    assert_ne!(r.is_error, Some(true), "{}", text(&r));
+    let attempt = svc
+        .record_attempt(
+            &alice_actor,
+            &autobahn_server::model::NewAttempt {
+                task: "WEB-2".into(),
+                agent: autobahn_server::model::AgentInfo {
+                    agent: "claude-code".into(),
+                    model: Some("m".into()),
+                    session_id: None,
+                    machine: None,
+                },
+                worker: None,
+                outcome: autobahn_server::model::AttemptOutcome::Succeeded,
+                error: None,
+                base_commit: "1111111".into(),
+                code: None,
+                handoff_id: None,
+                duration_ms: None,
+                prompt: "p".into(),
+                prompt_sources: vec![],
+                prompt_template: None,
+                prompt_template_version: None,
+                trajectory: None,
+                trajectory_format: None,
+                diff: None,
+                idempotency_key: None,
+                usage: None,
+                job_id: None,
+                served_models: None,
+                default_branch_commit: None,
+                sibling_refs: None,
+            },
+        )
+        .await
+        .unwrap();
+    svc.review_attempt(
+        &bob_actor,
+        "WEB-2",
+        &attempt.id,
+        &autobahn_server::model::NewReview {
+            agent: Some(autobahn_server::model::AgentInfo {
+                agent: "reviewer".into(),
+                model: Some("m".into()),
+                session_id: None,
+                machine: None,
+            }),
+            verdict: autobahn_server::model::Verdict::Reject,
+            findings: vec!["mcp_source_token in review".into()],
+            claims: vec![],
+            corrected_handoff: None,
+            corrected_by: None,
+            prompt_template: None,
+            prompt_template_version: None,
+            usage: None,
+            usage_window: None,
+            usage_omitted: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // MCP default returns all 3 sources.
+    let all = call(
+        &c,
+        "search_knowledge",
+        json!({ "query": "mcp_source_token", "project": "WEB" }),
+    )
+    .await;
+    assert_ne!(all.is_error, Some(true), "{}", text(&all));
+    let items = all.structured_content.as_ref().unwrap()["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items.len(), 3, "{items:?}");
+
+    // MCP with sources = ["doc"] returns only the doc hit.
+    let docs_only = call(
+        &c,
+        "search_knowledge",
+        json!({ "query": "mcp_source_token", "project": "WEB", "sources": ["doc"] }),
+    )
+    .await;
+    assert_ne!(docs_only.is_error, Some(true), "{}", text(&docs_only));
+    let doc_items = docs_only.structured_content.as_ref().unwrap()["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(doc_items.len(), 1, "{doc_items:?}");
+    assert_eq!(doc_items[0]["source"], "doc");
+    assert_eq!(doc_items[0]["path"], "notes/src");
+
+    // HTTP API `/api/search` supports `sources=handoff,review` and rejects unknown source with 400.
+    let http = reqwest::Client::new();
+    let resp = http
+        .get(format!(
+            "{base}/api/search?q=mcp_source_token&project=WEB&sources=handoff,review"
+        ))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    let arr = body.as_array().unwrap();
+    assert_eq!(arr.len(), 2, "{arr:?}");
+    assert!(arr.iter().all(|h| h["source"] != "doc"));
+
+    let bad = http
+        .get(format!(
+            "{base}/api/search?q=mcp_source_token&sources=bogus"
+        ))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400);
+}

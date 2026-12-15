@@ -34,7 +34,7 @@ Add a shared memory layer to `autobahn-server` and `autobahn-client` covering al
 - **Store shared knowledge in repository files such as `AGENTS.md` (and `docs/journal/`) only**: stable, public repository conventions (build commands, code style, journal format) belong in `AGENTS.md`, not in autobahn memories. Repository files alone fail for four cases: (1) this repository is public (`AGENTS.md` forbids naming clients, employers, or engagements), so customer-specific operational details cannot be committed to it; (2) personal (`user`) and `customer`-wide rules span multiple repositories and would have to be duplicated across every repo; (3) headless workers configured with `--no-context-files` (`pi-local` in `crates/autobahn-client/src/config.rs`) do not auto-load repository instruction files; and (4) operational facts that change frequently would require a git commit and merge on every update and lack per-fact verification timestamps or supersession chains.
 - **A smaller first version (project-only scope, fewer tools, no local cache or import)**: lost because personal workflow rules, offline local reads, and migration from existing local memory files are required alongside project memories, while implementation stays incremental through ordered pull requests (Section 10).
 
-Assumptions: `search_knowledge` matches any significant word, ranks by BM25 and returns the best section of each doc (`docs/design.md`). It is assumed that it will later cover handoffs, reviews, and journals. Embeddings are not decided; every mechanism below works with lexical search only.
+Assumptions: `search_knowledge` matches any significant word, ranks by BM25 and covers knowledge docs, each task's latest handoff, and review findings (`docs/design.md`). It is assumed that it will later cover journals. Embeddings are not decided; every mechanism below works with lexical search only.
 
 ---
 
@@ -824,7 +824,7 @@ Add **three** new MCP tools on `autobahn-server` (`crates/autobahn-server/src/mc
 | `review_memory` | `accept_task` / `update_task` (`mcp.rs`) | Tasks are addressed by `<KEY>-<N>` (`Service::resolve_task` splits on `-`), always belong to a project, and move across 7 task states. Memories are addressed by UUID across 4 scopes (including `user` and `repository`), carry `verify`/`flag_stale`/`retract` transitions, enforce `actors.kind = 'human'` for `owner`/`user`, and manage `supersedes_id` chains. |
 | `get_memory` | `read_doc` (`mcp.rs`) | `read_doc` addresses `(customer\|project, path, version)`. `get_memory` looks up a UUID across all 4 scopes (including `user`) and returns provenance, `updated_at` (required for `review_memory(action: "accept")`), the supersession chain, and `memory_events`. |
 
-Searching and listing memories do **not** get a new tool: they extend `search_knowledge` (matching the assumed expansion of `search_knowledge` to cover handoffs, reviews, and journals).
+Searching and listing memories do **not** get a new tool: they extend `search_knowledge` (matching the expansion of `search_knowledge` to cover handoffs and reviews, and later journals).
 
 #### Tool 1: `write_memory`
 

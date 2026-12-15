@@ -8,7 +8,7 @@ use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
 use super::{EventScope, Service, new_id, push_visible};
 use crate::error::{Error, Result};
-use crate::model::{Actor, Doc, DocHit, DocSummary};
+use crate::model::{Actor, Doc, DocHit, DocSummary, KnowledgeSource, ts};
 
 /// Maximum characters per indexed section before splitting at paragraph
 /// boundaries.
@@ -72,10 +72,15 @@ pub(crate) struct DocSection {
 
 #[derive(sqlx::FromRow)]
 struct DocHitRow {
+    source: String,
     customer: String,
     project: Option<String>,
     path: String,
     title: String,
+    task: Option<String>,
+    task_state: Option<String>,
+    author: Option<String>,
+    created_at: Option<i64>,
     heading: String,
     body: String,
     snippet: String,
@@ -416,6 +421,55 @@ fn cap_section_heading(heading: &str) -> Option<String> {
     }
 }
 
+const BACKFILL_CHECK: &str = "SELECT \
+    (NOT EXISTS (SELECT 1 FROM knowledge_backfill WHERE source = 'doc') \
+     AND EXISTS (SELECT 1 FROM docs) \
+     AND NOT EXISTS (SELECT 1 FROM doc_sections_fts WHERE source = 'doc')), \
+    (NOT EXISTS (SELECT 1 FROM knowledge_backfill WHERE source = 'handoff') \
+     AND EXISTS (SELECT 1 FROM handoffs WHERE group_id IS NULL) \
+     AND NOT EXISTS (SELECT 1 FROM doc_sections_fts WHERE source = 'handoff')), \
+    (NOT EXISTS (SELECT 1 FROM knowledge_backfill WHERE source = 'review') \
+     AND EXISTS (SELECT 1 FROM reviews WHERE findings != '[]') \
+     AND NOT EXISTS (SELECT 1 FROM doc_sections_fts WHERE source = 'review'))";
+
+async fn mark_backfill_done(conn: &mut SqliteConnection, source: &str, now: i64) -> Result<()> {
+    sqlx::query("INSERT OR IGNORE INTO knowledge_backfill (source, done_at) VALUES (?, ?)")
+        .bind(source)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+async fn delete_indexed_sections(
+    conn: &mut SqliteConnection,
+    source: &str,
+    item_key: &str,
+) -> Result<()> {
+    let rowids: Vec<i64> = sqlx::query_scalar(
+        "SELECT fts_rowid FROM knowledge_fts_rowids WHERE source = ? AND item_key = ?",
+    )
+    .bind(source)
+    .bind(item_key)
+    .fetch_all(&mut *conn)
+    .await?;
+    if rowids.is_empty() {
+        return Ok(());
+    }
+    for rowid in rowids {
+        sqlx::query("DELETE FROM doc_sections_fts WHERE rowid = ?")
+            .bind(rowid)
+            .execute(&mut *conn)
+            .await?;
+    }
+    sqlx::query("DELETE FROM knowledge_fts_rowids WHERE source = ? AND item_key = ?")
+        .bind(source)
+        .bind(item_key)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 async fn insert_doc_sections(
     conn: &mut SqliteConnection,
     doc_id: &str,
@@ -423,9 +477,10 @@ async fn insert_doc_sections(
     body: &str,
 ) -> Result<()> {
     for (pos, sec) in split_sections(body).into_iter().enumerate() {
-        sqlx::query(
-            "INSERT INTO doc_sections_fts (doc_id, position, title, heading, body) \
-             VALUES (?, ?, ?, ?, ?)",
+        let res = sqlx::query(
+            "INSERT INTO doc_sections_fts \
+             (source, source_id, task_id, position, title, heading, body) \
+             VALUES ('doc', ?, '', ?, ?, ?, ?)",
         )
         .bind(doc_id)
         .bind(pos as i64)
@@ -434,47 +489,301 @@ async fn insert_doc_sections(
         .bind(&sec.body)
         .execute(&mut *conn)
         .await?;
+        sqlx::query(
+            "INSERT INTO knowledge_fts_rowids (source, item_key, fts_rowid) \
+             VALUES ('doc', ?, ?)",
+        )
+        .bind(doc_id)
+        .bind(res.last_insert_rowid())
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(())
 }
 
-impl Service {
-    /// Populate `doc_sections_fts` from existing docs' current versions if it
-    /// has not been filled yet (for example right after migration 0020). Does
-    /// nothing once any section row exists or when there are no docs.
-    pub(crate) async fn ensure_doc_sections_indexed(&self) -> Result<()> {
-        let needs_fill: bool = sqlx::query_scalar(
-            "SELECT NOT EXISTS (SELECT 1 FROM doc_sections_fts) \
-             AND EXISTS (SELECT 1 FROM docs)",
+async fn insert_handoff_sections(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    handoff_id: &str,
+    body: &str,
+) -> Result<()> {
+    for (pos, sec) in split_sections(body).into_iter().enumerate() {
+        let res = sqlx::query(
+            "INSERT INTO doc_sections_fts \
+             (source, source_id, task_id, position, title, heading, body) \
+             VALUES ('handoff', ?, ?, ?, '', ?, ?)",
         )
-        .fetch_one(&self.pool)
+        .bind(handoff_id)
+        .bind(task_id)
+        .bind(pos as i64)
+        .bind(&sec.heading)
+        .bind(&sec.body)
+        .execute(&mut *conn)
         .await?;
-        if !needs_fill {
+        sqlx::query(
+            "INSERT INTO knowledge_fts_rowids (source, item_key, fts_rowid) \
+             VALUES ('handoff', ?, ?)",
+        )
+        .bind(task_id)
+        .bind(res.last_insert_rowid())
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Replace `task_id`'s indexed handoff sections in `doc_sections_fts`.
+/// Called in the same transaction when a non-group handoff is inserted or when
+/// a review supplies a `corrected_handoff` for the task's latest handoff.
+pub(crate) async fn replace_handoff_sections(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    handoff_id: &str,
+    body: &str,
+    now: i64,
+) -> Result<()> {
+    delete_indexed_sections(conn, "handoff", task_id).await?;
+    insert_handoff_sections(conn, task_id, handoff_id, body).await?;
+    mark_backfill_done(conn, "handoff", now).await?;
+    Ok(())
+}
+
+/// Index a review's non-empty `findings` (each split with [`split_sections`] so
+/// headings and oversized text are handled consistently). Returns the number of
+/// FTS rows inserted.
+async fn insert_review_findings(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    review_id: &str,
+    findings: &[String],
+) -> Result<usize> {
+    let mut pos: i64 = 0;
+    for finding in findings {
+        if finding.trim().is_empty() {
+            continue;
+        }
+        for sec in split_sections(finding) {
+            sqlx::query(
+                "INSERT INTO doc_sections_fts \
+                 (source, source_id, task_id, position, title, heading, body) \
+                 VALUES ('review', ?, ?, ?, '', ?, ?)",
+            )
+            .bind(review_id)
+            .bind(task_id)
+            .bind(pos)
+            .bind(&sec.heading)
+            .bind(&sec.body)
+            .execute(&mut *conn)
+            .await?;
+            pos += 1;
+        }
+    }
+    Ok(pos as usize)
+}
+
+/// Index a newly recorded review's findings and, if it carries a
+/// `corrected_handoff` for an attempt tied to the task's latest non-group
+/// handoff, replace the indexed handoff text with the corrected text.
+///
+/// Attempt-to-handoff tie rule:
+/// 1. If `attempts.handoff_id` is set, the attempt is tied to that handoff.
+/// 2. Otherwise, if `attempts.job_id` is set, the attempt is tied to a handoff
+///    on the same task whose `session_id = attempts.job_id` and
+///    `actor_id = attempts.actor_id`, unless the review is older than the
+///    handoff.
+/// 3. In addition, a selection handoff written by `select_attempt` is tied to
+///    the chosen attempt recorded in `group_selections` (`handoff_id = h.id`
+///    and `chosen_attempt_id = a.id`).
+/// 4. A handoff written by a selection of none copies the group's base
+///    handoff, so the attempts tied to the base handoff are tied to the copy.
+/// 5. Otherwise the attempt cannot be tied to a handoff, and the original
+///    handoff text stays indexed.
+pub(crate) async fn index_review_in_tx(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    review_id: &str,
+    findings: &[String],
+    corrected_handoff: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    let inserted = insert_review_findings(conn, task_id, review_id, findings).await?;
+    if inserted > 0 {
+        mark_backfill_done(conn, "review", now).await?;
+    }
+    if corrected_handoff.is_some() {
+        let latest: Option<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, actor_id, session_id FROM handoffs \
+             WHERE task_id = ? AND group_id IS NULL \
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(task_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some((latest_id, latest_actor_id, latest_session_id)) = latest
+            && let Some(text) = latest_corrected_handoff(
+                conn,
+                task_id,
+                &latest_id,
+                latest_session_id.as_deref(),
+                &latest_actor_id,
+            )
+            .await?
+        {
+            replace_handoff_sections(conn, task_id, &latest_id, &text, now).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The newest non-null `corrected_handoff` from a review of an attempt tied to
+/// `handoff_id` under the attempt-to-handoff tie rule.
+pub(crate) async fn latest_corrected_handoff(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    handoff_id: &str,
+    session_id: Option<&str>,
+    actor_id: &str,
+) -> Result<Option<String>> {
+    let mut source = (
+        handoff_id.to_string(),
+        session_id.map(String::from),
+        actor_id.to_string(),
+    );
+    // A selection of none copies the group's base handoff, so a correction of
+    // the base handoff applies to the copy.
+    while let Some(base) = sqlx::query_as(
+        "SELECT b.id, b.session_id, b.actor_id FROM group_selections gs \
+         JOIN attempt_groups g ON g.id = gs.group_id \
+         JOIN handoffs b ON b.id = g.handoff_id \
+         WHERE gs.handoff_id = ? AND gs.chosen_attempt_id IS NULL",
+    )
+    .bind(&source.0)
+    .fetch_optional(&mut *conn)
+    .await?
+    {
+        source = base;
+    }
+    let (handoff_id, session_id, actor_id) = source;
+    Ok(sqlx::query_scalar(
+        "SELECT r.corrected_handoff \
+         FROM reviews r \
+         JOIN attempts a ON a.id = r.attempt_id \
+         WHERE a.task_id = ?1 \
+           AND r.corrected_handoff IS NOT NULL \
+           AND ( \
+               a.handoff_id = ?2 \
+               OR ( \
+                   a.handoff_id IS NULL \
+                   AND a.job_id IS NOT NULL \
+                   AND ?3 IS NOT NULL \
+                   AND a.job_id = ?3 \
+                   AND a.actor_id = ?4 \
+                   AND r.created_at >= (SELECT created_at FROM handoffs WHERE id = ?2) \
+               ) \
+               OR EXISTS ( \
+                   SELECT 1 FROM group_selections gs \
+                   WHERE gs.handoff_id = ?2 \
+                     AND gs.chosen_attempt_id = a.id \
+               ) \
+           ) \
+         ORDER BY r.created_at DESC, r.rowid DESC \
+         LIMIT 1",
+    )
+    .bind(task_id)
+    .bind(handoff_id)
+    .bind(session_id)
+    .bind(actor_id)
+    .fetch_optional(&mut *conn)
+    .await?)
+}
+
+impl Service {
+    /// Populate `doc_sections_fts` for any source (`doc`, `handoff`, `review`)
+    /// that has existing rows not yet indexed (for example after upgrading to
+    /// migration 0020 or 0023). Uses a read-only fast path so subsequent starts
+    /// take no write lock and do nothing, even when a source has nothing to
+    /// index.
+    pub(crate) async fn ensure_doc_sections_indexed(&self) -> Result<()> {
+        let (need_docs, need_handoffs, need_reviews): (bool, bool, bool) =
+            sqlx::query_as(BACKFILL_CHECK).fetch_one(&self.pool).await?;
+        if !(need_docs || need_handoffs || need_reviews) {
             return Ok(());
         }
         let mut tx = self.write_tx().await?;
-        let still_empty: bool =
-            sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM doc_sections_fts)")
-                .fetch_one(&mut *tx)
-                .await?;
-        if !still_empty {
+        let (need_docs, need_handoffs, need_reviews): (bool, bool, bool) =
+            sqlx::query_as(BACKFILL_CHECK).fetch_one(&mut *tx).await?;
+        if !(need_docs || need_handoffs || need_reviews) {
             tx.commit().await?;
             return Ok(());
         }
-        let docs: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT d.id, v.title, v.body \
-             FROM docs d \
-             JOIN doc_versions v ON v.doc_id = d.id AND v.version = d.current_version",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-        for (doc_id, title, body) in &docs {
-            insert_doc_sections(&mut tx, doc_id, title, body).await?;
+        let now = self.clock.now();
+        let mut docs_count = 0usize;
+        let mut handoffs_count = 0usize;
+        let mut reviews_count = 0usize;
+        if need_docs {
+            let docs: Vec<(String, String, String)> = sqlx::query_as(
+                "SELECT d.id, v.title, v.body \
+                 FROM docs d \
+                 JOIN doc_versions v ON v.doc_id = d.id AND v.version = d.current_version",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            for (doc_id, title, body) in &docs {
+                insert_doc_sections(&mut tx, doc_id, title, body).await?;
+            }
+            mark_backfill_done(&mut tx, "doc", now).await?;
+            docs_count = docs.len();
+        }
+        if need_handoffs {
+            let handoffs: Vec<(String, String, String, Option<String>, String)> = sqlx::query_as(
+                "SELECT h.task_id, h.id, h.actor_id, h.session_id, h.body \
+                 FROM handoffs h \
+                 WHERE h.group_id IS NULL \
+                   AND h.id = ( \
+                       SELECT h2.id FROM handoffs h2 \
+                       WHERE h2.task_id = h.task_id AND h2.group_id IS NULL \
+                       ORDER BY h2.created_at DESC, h2.id DESC LIMIT 1 \
+                   )",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            for (task_id, handoff_id, actor_id, session_id, body) in &handoffs {
+                let corrected = latest_corrected_handoff(
+                    &mut tx,
+                    task_id,
+                    handoff_id,
+                    session_id.as_deref(),
+                    actor_id,
+                )
+                .await?;
+                let effective = corrected.as_deref().unwrap_or(body.as_str());
+                insert_handoff_sections(&mut tx, task_id, handoff_id, effective).await?;
+            }
+            mark_backfill_done(&mut tx, "handoff", now).await?;
+            handoffs_count = handoffs.len();
+        }
+        if need_reviews {
+            let reviews: Vec<(String, String, String)> = sqlx::query_as(
+                "SELECT a.task_id, r.id, r.findings \
+                 FROM reviews r \
+                 JOIN attempts a ON a.id = r.attempt_id \
+                 WHERE r.findings != '[]'",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            for (task_id, review_id, findings_json) in &reviews {
+                let findings: Vec<String> = serde_json::from_str(findings_json).unwrap_or_default();
+                insert_review_findings(&mut tx, task_id, review_id, &findings).await?;
+            }
+            mark_backfill_done(&mut tx, "review", now).await?;
+            reviews_count = reviews.len();
         }
         tx.commit().await?;
         tracing::info!(
-            docs = docs.len(),
-            "indexed existing docs into doc_sections_fts"
+            docs = docs_count,
+            handoffs = handoffs_count,
+            reviews = reviews_count,
+            "indexed existing knowledge into doc_sections_fts"
         );
         Ok(())
     }
@@ -680,11 +989,9 @@ impl Service {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM doc_sections_fts WHERE doc_id = ?")
-            .bind(&doc_id)
-            .execute(&mut *tx)
-            .await?;
+        delete_indexed_sections(&mut tx, "doc", &doc_id).await?;
         insert_doc_sections(&mut tx, &doc_id, title, body).await?;
+        mark_backfill_done(&mut tx, "doc", now).await?;
         let scope = EventScope {
             customer_id: &s.customer_id,
             project_id: s.project_id.as_deref(),
@@ -706,14 +1013,29 @@ impl Service {
         Ok(summary)
     }
 
-    /// Full-text search over docs visible to `actor`, matching any significant
-    /// query word, ranked by weighted BM25 (title > heading > body), returning
-    /// at most one hit per doc (its best-matching section). `limit` counts docs.
+    /// Full-text search over docs, task handoffs and review findings visible to
+    /// `actor`, matching any significant query word, ranked by weighted BM25
+    /// (title > heading > body), returning at most one hit per doc and one per
+    /// task. `limit` counts returned hits.
     pub async fn search_knowledge(
         &self,
         actor: &Actor,
         query: &str,
         scope: &DocScope,
+        limit: i64,
+    ) -> Result<Vec<DocHit>> {
+        self.search_knowledge_sources(actor, query, scope, &[], limit)
+            .await
+    }
+
+    /// Like [`Service::search_knowledge`], restricted to `sources` (empty means
+    /// all sources: `doc`, `handoff`, `review`).
+    pub async fn search_knowledge_sources(
+        &self,
+        actor: &Actor,
+        query: &str,
+        scope: &DocScope,
+        sources: &[KnowledgeSource],
         limit: i64,
     ) -> Result<Vec<DocHit>> {
         let resolved_project = if scope.project.is_some() {
@@ -732,52 +1054,125 @@ impl Service {
         let Some(q) = knowledge_fts_query(query) else {
             return Ok(Vec::new());
         };
+        let mut unique_sources: Vec<KnowledgeSource> = Vec::with_capacity(3);
+        for &src in sources {
+            if !unique_sources.contains(&src) {
+                unique_sources.push(src);
+            }
+        }
         // BM25 weights match `doc_sections_fts` columns:
-        // (doc_id UNINDEXED, position UNINDEXED, title, heading, body).
+        // (source UNINDEXED, source_id UNINDEXED, task_id UNINDEXED,
+        //  position UNINDEXED, title, heading, body).
         // Keep `heading`, `body` and `snippet()` out of the first scan so a
         // broad OR query does not load section text or compute snippets for
-        // rows dropped by deduplication or `LIMIT`. In the outer query,
-        // `CROSS JOIN` and the unary `+` make SQLite scan the matches once
-        // instead of running the `MATCH` again for each chosen row.
+        // rows dropped by deduplication or `LIMIT`. Visibility, `t.proposed = 0`,
+        // scope and source filters all run inside `ranked` before dedup and
+        // `LIMIT`. In the outer query, `CROSS JOIN` and the unary `+` make
+        // SQLite scan the matches once instead of running the `MATCH` again for
+        // each chosen row.
         let mut qb = QueryBuilder::<Sqlite>::new(
             "WITH ranked AS ( \
-                SELECT doc_sections_fts.rowid AS rowid, d.id AS doc_id, \
-                       bm25(doc_sections_fts, 0.0, 0.0, 5.0, 2.0, 1.0) AS score, \
+                SELECT doc_sections_fts.rowid AS rowid, \
+                       doc_sections_fts.source AS source, \
+                       doc_sections_fts.source_id AS source_id, \
+                       doc_sections_fts.task_id AS task_id, \
+                       bm25(doc_sections_fts, 0.0, 0.0, 0.0, 0.0, 5.0, 2.0, 1.0) AS score, \
                        CAST(doc_sections_fts.position AS INTEGER) AS position \
                 FROM doc_sections_fts \
-                JOIN docs d ON d.id = doc_sections_fts.doc_id \
+                LEFT JOIN docs d \
+                    ON doc_sections_fts.source = 'doc' AND d.id = doc_sections_fts.source_id \
+                LEFT JOIN tasks t \
+                    ON doc_sections_fts.source IN ('handoff', 'review') \
+                       AND t.id = doc_sections_fts.task_id \
+                LEFT JOIN projects tp \
+                    ON tp.id = t.project_id \
                 WHERE doc_sections_fts MATCH ",
         );
         qb.push_bind(q.clone());
-        push_visible(&mut qb, actor, "d.customer_id");
+        qb.push(
+            " AND ((doc_sections_fts.source = 'doc' AND d.id IS NOT NULL) \
+              OR (doc_sections_fts.source IN ('handoff', 'review') \
+                  AND t.id IS NOT NULL AND t.proposed = 0))",
+        );
+        if !unique_sources.is_empty() && unique_sources.len() < 3 {
+            qb.push(" AND doc_sections_fts.source IN (");
+            let mut sep = qb.separated(", ");
+            for src in &unique_sources {
+                sep.push_bind(src.as_str());
+            }
+            qb.push(")");
+        }
+        push_visible(&mut qb, actor, "COALESCE(d.customer_id, tp.customer_id)");
         if let Some(s) = &resolved_project {
-            Self::push_scope(&mut qb, s);
+            qb.push(" AND COALESCE(d.customer_id, tp.customer_id) = ")
+                .push_bind(s.customer_id.clone());
+            match &s.project_id {
+                Some(p) => qb
+                    .push(" AND COALESCE(d.project_id, t.project_id) = ")
+                    .push_bind(p.clone()),
+                None => qb.push(" AND d.id IS NOT NULL AND d.project_id IS NULL"),
+            };
         } else if let Some(cid) = &resolved_customer {
-            // Customer scope searches the customer's own docs and all its projects' docs.
-            qb.push(" AND d.customer_id = ").push_bind(cid.clone());
+            // Customer scope searches the customer's own docs and all its projects'
+            // docs, handoffs and reviews.
+            qb.push(" AND COALESCE(d.customer_id, tp.customer_id) = ")
+                .push_bind(cid.clone());
         }
         qb.push(
             "), deduped AS ( \
-                SELECT rowid, doc_id, score, \
-                       ROW_NUMBER() OVER (PARTITION BY doc_id ORDER BY score ASC, position ASC) AS rn \
+                SELECT rowid, source, source_id, task_id, score, \
+                       ROW_NUMBER() OVER ( \
+                           PARTITION BY CASE WHEN source = 'doc' \
+                                             THEN 'd:' || source_id \
+                                             ELSE 't:' || task_id END \
+                           ORDER BY score ASC, \
+                                    CASE source WHEN 'doc' THEN 0 WHEN 'handoff' THEN 1 ELSE 2 END ASC, \
+                                    source_id ASC, \
+                                    position ASC \
+                       ) AS rn \
                 FROM ranked \
             ), chosen AS ( \
-                SELECT dd.rowid AS rowid, c.slug AS customer, p.key AS project, \
-                       d.path, d.title, dd.score \
+                SELECT dd.rowid AS rowid, dd.source AS source, \
+                       COALESCE(dc.slug, tc.slug) AS customer, \
+                       CASE WHEN dd.source = 'doc' THEN dp.key ELSE tp.key END AS project, \
+                       COALESCE(d.path, '') AS path, \
+                       COALESCE(d.title, t.title) AS title, \
+                       CASE WHEN dd.source = 'doc' THEN NULL ELSE tp.key || '-' || t.number END AS task, \
+                       CASE WHEN dd.source = 'doc' THEN NULL ELSE t.state END AS task_state, \
+                       CASE dd.source \
+                           WHEN 'handoff' THEN han.display \
+                           WHEN 'review' THEN ran.display \
+                           ELSE NULL \
+                       END AS author, \
+                       CASE dd.source \
+                           WHEN 'handoff' THEN h.created_at \
+                           WHEN 'review' THEN r.created_at \
+                           ELSE NULL \
+                       END AS created_at, \
+                       dd.score AS score, \
+                       dd.source_id AS sort_id \
                 FROM deduped dd \
-                JOIN docs d ON d.id = dd.doc_id \
-                JOIN customers c ON c.id = d.customer_id \
-                LEFT JOIN projects p ON p.id = d.project_id \
+                LEFT JOIN docs d ON dd.source = 'doc' AND d.id = dd.source_id \
+                LEFT JOIN customers dc ON dc.id = d.customer_id \
+                LEFT JOIN projects dp ON dp.id = d.project_id \
+                LEFT JOIN tasks t ON dd.source IN ('handoff', 'review') AND t.id = dd.task_id \
+                LEFT JOIN projects tp ON tp.id = t.project_id \
+                LEFT JOIN customers tc ON tc.id = tp.customer_id \
+                LEFT JOIN handoffs h ON dd.source = 'handoff' AND h.id = dd.source_id \
+                LEFT JOIN actor_names han ON han.id = h.actor_id \
+                LEFT JOIN reviews r ON dd.source = 'review' AND r.id = dd.source_id \
+                LEFT JOIN actor_names ran ON ran.id = r.actor_id \
                 WHERE dd.rn = 1 \
-                ORDER BY dd.score ASC, c.slug ASC, p.key ASC, d.path ASC \
+                ORDER BY dd.score ASC, customer ASC, project ASC, path ASC, task ASC, dd.source ASC, dd.source_id ASC \
                 LIMIT ",
         );
         qb.push_bind(limit.clamp(1, 100));
         qb.push(
             ") \
-            SELECT ch.customer, ch.project, ch.path, ch.title, \
+            SELECT ch.source, ch.customer, ch.project, ch.path, ch.title, \
+                   ch.task, ch.task_state, ch.author, ch.created_at, \
                    doc_sections_fts.heading, doc_sections_fts.body, \
-                   COALESCE(NULLIF(snippet(doc_sections_fts, 4, '[', ']', '…', 16), ''), \
+                   COALESCE(NULLIF(snippet(doc_sections_fts, 6, '[', ']', '…', 16), ''), \
                             snippet(doc_sections_fts, -1, '[', ']', '…', 16)) AS snippet \
             FROM doc_sections_fts \
             CROSS JOIN chosen ch \
@@ -786,18 +1181,24 @@ impl Service {
         qb.push_bind(q);
         qb.push(
             " AND ch.rowid = +doc_sections_fts.rowid \
-            ORDER BY ch.score ASC, ch.customer ASC, ch.project ASC, ch.path ASC",
+            ORDER BY ch.score ASC, ch.customer ASC, ch.project ASC, ch.path ASC, ch.task ASC, ch.source ASC, ch.sort_id ASC",
         );
         let rows: Vec<DocHitRow> = qb.build_query_as().fetch_all(&self.pool).await?;
         Ok(rows
             .into_iter()
             .map(|r| {
                 let (section_text, section_truncated) = cap_section_text(&r.body);
+                let source = KnowledgeSource::parse(&r.source).unwrap_or(KnowledgeSource::Doc);
                 DocHit {
+                    source,
                     customer: r.customer,
                     project: r.project,
                     path: r.path,
                     title: r.title,
+                    task: r.task,
+                    task_state: r.task_state,
+                    author: r.author,
+                    created_at: r.created_at.map(ts::fmt),
                     snippet: r.snippet,
                     section_heading: cap_section_heading(&r.heading),
                     section_text,

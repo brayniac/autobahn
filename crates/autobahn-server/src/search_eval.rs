@@ -13,7 +13,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::model::DocHit;
+use crate::model::{DocHit, KnowledgeSource};
 use crate::service::{DocScope, Service};
 
 /// Maximum `k` accepted by [`evaluate`], matching `Service::search_knowledge`'s
@@ -461,7 +461,7 @@ pub async fn evaluate(
             project: q.project.clone(),
         };
         let hits = svc
-            .search_knowledge(&actor, &q.query, &scope, k as i64)
+            .search_knowledge_sources(&actor, &q.query, &scope, &[KnowledgeSource::Doc], k as i64)
             .await
             .with_context(|| format!("searching for question {:?}", q.id))?;
         let hit_keys = hits.iter().map(DocKey::from_hit).collect();
