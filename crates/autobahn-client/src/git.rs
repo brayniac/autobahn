@@ -215,6 +215,30 @@ impl Repo {
         self.git(args).await.is_ok()
     }
 
+    /// Whether `reference` (a full ref name such as `refs/heads/main`) exists.
+    /// `git show-ref --verify --quiet` exits 0 when the ref is present and 1
+    /// when it is missing; any other exit status (such as a corrupt config, a
+    /// missing repository, or a timeout) is returned as an error rather than
+    /// `false`.
+    pub(crate) async fn ref_exists(&self, reference: &str) -> Result<bool> {
+        let args = ["show-ref", "--verify", "--quiet", reference];
+        let out = run_output(
+            &self.root,
+            &args,
+            self.batch_ssh,
+            self.strip_billing_env,
+            self.index_file.as_deref(),
+            self.hooks_path.as_deref(),
+            None,
+        )
+        .await?;
+        match out.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(git_failed(&args, &out)),
+        }
+    }
+
     async fn config(&self, key: &str) -> Option<String> {
         self.git(&["config", "--get", key])
             .await
@@ -952,7 +976,7 @@ fn summarize(paths: &[String]) -> String {
     }
 }
 
-async fn run(
+async fn run_output(
     dir: &Path,
     args: &[&str],
     batch_ssh: bool,
@@ -960,7 +984,7 @@ async fn run(
     index_file: Option<&Path>,
     hooks_path: Option<&Path>,
     input: Option<&str>,
-) -> Result<String> {
+) -> Result<std::process::Output> {
     let mut cmd = Command::new("git");
     if let Some(h) = hooks_path {
         let mut kv = std::ffi::OsString::from("core.hooksPath=");
@@ -1019,8 +1043,8 @@ async fn run(
         }
         child.wait_with_output().await
     };
-    let out = match tokio::time::timeout(GIT_TIMEOUT, exec).await {
-        Ok(out) => out.context("could not run git")?,
+    match tokio::time::timeout(GIT_TIMEOUT, exec).await {
+        Ok(out) => out.context("could not run git"),
         Err(_) => {
             if let Some(pg) = pgid {
                 // SAFETY: killpg has no memory-safety preconditions.
@@ -1030,14 +1054,43 @@ async fn run(
             }
             bail!("git {} timed out after {GIT_TIMEOUT:?}", args.join(" "));
         }
-    };
+    }
+}
+
+fn git_failed(args: &[&str], out: &std::process::Output) -> anyhow::Error {
+    // Some commands (commit) explain themselves on stdout.
+    let mut msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if msg.is_empty() {
+        msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    }
+    if msg.is_empty() {
+        anyhow::anyhow!("git {} failed: {}", args.join(" "), out.status)
+    } else {
+        anyhow::anyhow!("git {} failed: {msg}", args.join(" "))
+    }
+}
+
+async fn run(
+    dir: &Path,
+    args: &[&str],
+    batch_ssh: bool,
+    strip_billing_env: bool,
+    index_file: Option<&Path>,
+    hooks_path: Option<&Path>,
+    input: Option<&str>,
+) -> Result<String> {
+    let out = run_output(
+        dir,
+        args,
+        batch_ssh,
+        strip_billing_env,
+        index_file,
+        hooks_path,
+        input,
+    )
+    .await?;
     if !out.status.success() {
-        // Some commands (commit) explain themselves on stdout.
-        let mut msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        if msg.is_empty() {
-            msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        }
-        bail!("git {} failed: {msg}", args.join(" "));
+        return Err(git_failed(args, &out));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }

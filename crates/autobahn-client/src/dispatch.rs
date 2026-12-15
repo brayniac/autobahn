@@ -3689,7 +3689,7 @@ pub(crate) async fn worktree_present(repo: &Repo, worktree: &Path) -> bool {
 /// Remove a job's worktree and local branch, skipping parts already gone:
 /// `git worktree remove --force` only if the worktree is still registered,
 /// and `git branch -D` only if the branch exists, with the removal marker
-/// written before it ([`shared_state::delete_job_branch`]).
+/// written before and after it ([`shared_state::delete_job_branch`]).
 pub(crate) async fn remove_worktree_parts(
     repo: &Repo,
     worktree: &Path,

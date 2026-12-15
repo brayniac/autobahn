@@ -7,6 +7,23 @@ package when that version is new.
 
 ## Unreleased
 
+### Fixed
+
+- autobahn-client: in 0.1.27, the informational warning `Job-branch upstreams
+  removed during the job that matched another autobahn job's record and that no
+  job's cleanup removed:` had two gaps. First, a cleanup whose job branch was
+  already gone still wrote a removal marker when removing the record, so a
+  worker deleting another job's kept branch went unreported if a later cleanup
+  (such as the gc sweep) ran before the worker's job ended. Second, the marker
+  was written after `git branch -D`, so an overlapping job whose last snapshot
+  fell between the delete and the marker reported autobahn's own cleanup. Only
+  a cleanup that runs `git branch -D` itself now writes the marker, before the
+  delete and again after it succeeds (covering both a job whose last snapshot
+  falls right after `branch -D` and one whose first snapshot falls between the
+  first marker and the delete); if `branch -D` fails, the marker is removed
+  only when the branch still exists, leaving another cleanup's marker when the
+  branch is already gone (AB-560).
+
 ## 0.1.27 - 2026-12-15
 
 ### Upgrading from 0.1.26
@@ -252,27 +269,15 @@ package when that version is new.
   if you did not expect another dispatch): ...`, from the other job's
   dispatch, and `Job-branch upstreams removed during the job that matched
   another autobahn job's record: ...`, from its cleanup or from `complete`.
-  Neither is reported now for autobahn's own changes. A dispatch stamps its
-  job-branch record with the time it sets the upstream, and deleting the job
-  branch writes a marker file `<record>.removed` first. The two lines remain
-  for entries without such a mark from during the job, and their texts now say
-  so: `... and that no dispatch
+  Neither is reported now for autobahn's own changes. A dispatch stamps its job-branch record with the
+  time it sets the upstream, and removing the record leaves a marker file
+  `<record>.removed`. The two lines remain for entries without such a mark
+  from during the job, and their texts now say so: `... and that no dispatch
   set` and `... and that no job's cleanup removed`. Dispatches and cleanups by
   an older client leave no mark, so a newer job still reports them. A worker
   can write a stamp or a marker, and with it keep an upstream it planted, or a
   job branch it deleted, out of these two lines. A changed value or a partial
   removal is still `config: changed` (AB-193).
-- autobahn-client: the line `Job-branch upstreams removed during the job that
-  matched another autobahn job's record and that no job's cleanup removed:`
-  named a branch no autobahn removed, and kept the removal that did happen off
-  it. A job's cleanup wrote the removal marker `<record>.removed` whenever the
-  record was there, whether or not the branch was: a worker that deleted
-  another job's branch, or the sweep that removed a kept worktree whose branch
-  a worker had deleted, wrote one for a delete that removed nothing, and that
-  is the marker the running job read (AB-556). Only a cleanup that deletes the
-  branch writes the marker now, and it writes it before `git branch -D` and not
-  after, so a job whose first snapshot fell between the two no longer reads the
-  branch's entries as gone with no marker to explain them (AB-560).
 - The web UI's project board showed no backlog cards in projects with more
   than about 100 open tasks, in 0.1.26 and earlier. Its cards came from the
   first 100 open tasks, ordered by state, so backlog was cut first (AB-521).

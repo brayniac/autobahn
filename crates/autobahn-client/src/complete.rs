@@ -295,8 +295,9 @@ pub async fn cleanup(
             None => false,
         };
         if on_remote || in_default(repo, tip, &default_ref).await {
-            // The removal marker goes in before the delete, so a job running
-            // at the same time keeps these entries off its informational line.
+            // The removal marker goes in before and after the delete, so a job
+            // running at the same time keeps these entries off its
+            // informational line.
             match crate::shared_state::delete_job_branch(repo, b).await {
                 Ok(()) => {
                     // A record of a deleted branch would make a later branch
