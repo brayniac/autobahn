@@ -3926,6 +3926,7 @@ fn agy_stream_result(p: &Path) -> Option<(Option<String>, Option<String>)> {
 /// - For [`FallbackKind::Antigravity`]: never tails `stdout` or `log`; builds
 ///   the text only from the last `result` event's `status` and
 ///   `finished_reason`, `exit_code`, and the local path(s) of the log.
+///
 /// Capped at the server's limit.
 pub(crate) fn handoff_body(
     written: Option<&str>,

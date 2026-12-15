@@ -1426,18 +1426,17 @@ pub fn read_backfill_jobs_dir(dir: &std::path::Path) -> anyhow::Result<Vec<Backf
         let mut parsed = if has_stdout {
             read_agy_log_file(&stdout_path)?
         } else {
-            (None, None, None, None)
+            ParsedAgyLog::default()
         };
-        if parsed.0.is_none() && has_log {
+        if parsed.usage.is_none() && has_log {
             parsed = read_agy_log_file(&log_path)?;
         }
-        let (usage, model, conversation_id, duration_seconds) = parsed;
         out.push(BackfillEntry {
             job_id,
-            usage,
-            model,
-            conversation_id,
-            duration_seconds,
+            usage: parsed.usage,
+            model: parsed.model,
+            conversation_id: parsed.conversation_id,
+            duration_seconds: parsed.duration_seconds,
         });
     }
     Ok(out)
@@ -1447,12 +1446,18 @@ fn is_regular_file(path: &std::path::Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
 }
 
+#[derive(Default)]
+struct ParsedAgyLog {
+    usage: Option<Usage>,
+    model: Option<String>,
+    conversation_id: Option<String>,
+    duration_seconds: Option<f64>,
+}
+
 /// Stream-read one agy log file line by line (skipping lines over
 /// `MAX_BACKFILL_LINE` bytes) to extract usage, model, `conversation_id` and
 /// `duration_seconds`.
-fn read_agy_log_file(
-    path: &std::path::Path,
-) -> anyhow::Result<(Option<Usage>, Option<String>, Option<String>, Option<f64>)> {
+fn read_agy_log_file(path: &std::path::Path) -> anyhow::Result<ParsedAgyLog> {
     use std::io::{BufRead, Read};
     let f = std::fs::File::open(path)
         .map_err(|e| anyhow::anyhow!("opening {}: {e}", path.display()))?;
@@ -1502,7 +1507,12 @@ fn read_agy_log_file(
         }
         ex.feed(line);
     }
-    Ok((ex.finish(), model, conversation_id, duration_seconds))
+    Ok(ParsedAgyLog {
+        usage: ex.finish(),
+        model,
+        conversation_id,
+        duration_seconds,
+    })
 }
 
 /// Reasons a backfill record's usage counts are invalid (negative, non-finite or
