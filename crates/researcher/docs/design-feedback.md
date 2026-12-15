@@ -100,7 +100,7 @@ proposed task as open.
 Task shape:
 
 - Title: `research: <paper title>` (truncated to fit).
-- State `ready`; priority 2 for a strong flag and 3 for a weak one, so a
+- State `backlog`; priority 2 for a strong flag and 3 for a weak one, so a
   task's priority is the same whether it was strong when posted or raised
   later (below).
 - Labels `research-flag` and `research-<profile>`.

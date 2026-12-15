@@ -449,7 +449,7 @@ sudo -u researcher sqlite3 /var/lib/researcher/researcher.db \
   "CREATE INDEX IF NOT EXISTS judgements_flags ON judgements (model, profile, prompt, paper_id, verdict) WHERE verdict IN ('strong', 'weak')"
 ```
 
-The task is `ready`, in the profile's project,
+The task is `backlog`, in the profile's project,
 titled `research: <paper title>`, labelled `research-flag` and
 `research-<profile>`, priority 2 for a strong flag and 3 for a weak one. Its
 body is the arXiv link, the title, the abstract, the question and how to

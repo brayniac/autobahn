@@ -233,11 +233,12 @@ fn a_flag_becomes_a_task() {
             .contains("https://arxiv.org/abs/2612.00001\n")
     );
     assert_eq!(weak["acceptance"], post::ACCEPTANCE);
-    assert_eq!(weak["state"], "ready");
+    assert_eq!(weak["state"], "backlog");
     assert_eq!(weak["priority"], 3);
     assert_eq!(weak["labels"], json!(["research-flag", "research-paging"]));
     assert_eq!(weak["proposed"], false);
     let strong = server.task(&finder.task_ref("2612.00002").unwrap());
+    assert_eq!(strong["state"], "backlog");
     assert_eq!(strong["priority"], 2);
     assert_eq!(finder.post(&server, 1).created, 0);
     assert_eq!(server.count(), 2);
@@ -257,6 +258,7 @@ fn a_lost_task_is_found_again() {
         finder.task_ref("2612.000011").unwrap(),
     );
     server.answer(&a, "relevant", "Bears on paging.");
+    assert_eq!(server.task(&b)["state"], "backlog");
     finder.set_task_ref("2612.00001", None);
     finder.set_task_ref("2612.000011", None);
     let r = finder.post(&server, 1);
@@ -302,6 +304,7 @@ fn answers_are_read_back() {
     server.answer(&refs[0], "relevant", "Bears on paging.");
     server.answer(&refs[1], "not-relevant", "Acts at the scheduler.");
     server.lead("update_task", json!({"task": refs[2], "state": "canceled"}));
+    assert_eq!(server.task(&refs[3])["state"], "backlog");
     let f = finder.feedback(&server);
     assert_eq!(
         (f.read, f.relevant, f.not_relevant, f.none, f.open, f.failed),
@@ -324,6 +327,30 @@ fn answers_are_read_back() {
     );
     assert_eq!(finder.answer(&refs[2]), row("none", None));
     assert_eq!(finder.answer(&refs[3]), None);
+}
+
+/// `match feedback` treats a backlog flag as open and reads it again until it
+/// is done or canceled.
+#[test]
+fn a_backlog_flag_is_counted_as_open() {
+    let (server, finder) = (Server::start(), Finder::new());
+    finder.flag("2612.00001", "weak");
+    assert_eq!(finder.post(&server, 0).created, 1);
+    let task_ref = finder.task_ref("2612.00001").unwrap();
+    let task = server.task(&task_ref);
+    assert_eq!(
+        (&task["state"], &task["proposed"]),
+        (&json!("backlog"), &json!(false))
+    );
+    let f = finder.feedback(&server);
+    assert_eq!(
+        (f.read, f.relevant, f.not_relevant, f.none, f.open, f.failed),
+        (1, 0, 0, 0, 1, 0)
+    );
+    assert_eq!(finder.answer(&task_ref), None);
+    // Still open on the next run: nothing was recorded in feedback.
+    let f = finder.feedback(&server);
+    assert_eq!((f.read, f.open, f.failed), (1, 1, 0));
 }
 
 /// A held actor's flags are created proposed, in backlog, and can still be
