@@ -878,6 +878,12 @@ async fn the_board_shows_the_inbox_apart() {
         ["Backlog", "Ready", "In progress", "Review", "Blocked"]
     );
 
+    // Clearing ?ws= or ?state= keeps ?proposed=, and the other way round.
+    let data = page_data(&w, "/p/RES?ws=-&state=backlog&proposed=false").await;
+    assert_eq!(data["ws_clear_href"], "/p/RES?state=backlog&proposed=false");
+    assert_eq!(data["state_clear_href"], "/p/RES?ws=-&proposed=false");
+    assert_eq!(data["proposed_clear_href"], "/p/RES?ws=-&state=backlog");
+
     let data = page_data(&w, "/p/RES?proposed=maybe").await;
     assert_eq!(data["proposed_note"], "no board filter proposed=\"maybe\"");
     assert!(column(&data, "Inbox").is_none());

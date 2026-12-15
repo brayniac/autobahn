@@ -696,8 +696,9 @@ async fn held_set(svc: &Service) -> Result<HashSet<String>, Error> {
 
 /// `/p/KEY` with the parameters that are set. The callers pass only a known
 /// workstream slug, `-` or a column's state, none of which needs encoding.
-fn board_href(key: &str, ws: Option<&str>, state: Option<&str>) -> String {
-    let params: Vec<String> = [("ws", ws), ("state", state)]
+fn board_href(key: &str, ws: Option<&str>, state: Option<&str>, proposed: Option<bool>) -> String {
+    let proposed = proposed.map(|b| if b { "true" } else { "false" });
+    let params: Vec<String> = [("ws", ws), ("state", state), ("proposed", proposed)]
         .into_iter()
         .filter_map(|(name, value)| value.map(|v| format!("{name}={v}")))
         .collect();
@@ -860,7 +861,7 @@ async fn project(
         let rest = count - tasks.len() as i64;
         let more = (state_known.is_none() && rest > 0).then(|| app::MoreLink {
             count: rest,
-            href: board_href(&p.key, ws_known_sel, Some(state.as_str())),
+            href: board_href(&p.key, ws_known_sel, Some(state.as_str()), proposed_known),
         });
         columns.push(app::BoardColumn {
             title,
@@ -889,7 +890,7 @@ async fn project(
         .as_deref()
         .filter(|_| !ws_known)
         .map(|s| format!("no workstream {s:?} in this project"));
-    // The period links keep a known ?ws= and ?state= so changing the period
+    // The period links keep a known ?ws=, ?state= and ?proposed= so changing the period
     // does not drop the board's filters. A known slug is letters, digits and
     // '-', and a state is letters and '_', so neither needs encoding.
     let state_known_sel = state_known.map(|(s, _)| s.as_str());
@@ -903,10 +904,10 @@ async fn project(
     if let Some(b) = proposed_known {
         filter_params.push_str(&format!("proposed={b}&"));
     }
-    // Removing one filter keeps the other.
-    let ws_clear_href = board_href(&p.key, None, state_known_sel);
-    let state_clear_href = board_href(&p.key, ws_known_sel, None);
-    let proposed_clear_href = board_href(&p.key, ws_known_sel, state_known_sel);
+    // Removing one filter keeps the others.
+    let ws_clear_href = board_href(&p.key, None, state_known_sel, proposed_known);
+    let state_clear_href = board_href(&p.key, ws_known_sel, None, proposed_known);
+    let proposed_clear_href = board_href(&p.key, ws_known_sel, state_known_sel, None);
     let state_filter = state_sel
         .as_ref()
         .map(|s| state_known.map_or_else(|| s.clone(), |(_, title)| title.to_string()));

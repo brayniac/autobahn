@@ -281,14 +281,14 @@ pub(super) struct ProjectData {
     /// The heading above the board when it is filtered: a workstream's name,
     /// "(none)" or an unknown slug. `None` when the board is unfiltered.
     pub ws_filter: Option<String>,
-    /// The board without `?ws=`, keeping a known `?state=`.
+    /// The board without `?ws=`, keeping a known `?state=` and `?proposed=`.
     pub ws_clear_href: String,
     /// Set when `?ws=` names no workstream in the project; the board is empty.
     pub ws_note: Option<String>,
     /// The column `?state=` narrows the board to, by title, or an unknown
     /// value as given. `None` without `?state=`.
     pub state_filter: Option<String>,
-    /// The board without `?state=`, keeping a known `?ws=`.
+    /// The board without `?state=`, keeping a known `?ws=` and `?proposed=`.
     pub state_clear_href: String,
     /// Set when `?state=` names no column (the board is empty), or has more
     /// tasks than the board lists.
@@ -308,7 +308,8 @@ pub(super) struct ProjectData {
     /// The usage section's report over the whole project.
     pub usage: Report,
     pub heatmaps: Heatmaps,
-    /// The offered periods as links that keep a known `?ws=` and `?state=`.
+    /// The offered periods as links that keep a known `?ws=`, `?state=` and
+    /// `?proposed=`.
     pub period_links: Vec<PeriodLink>,
     pub events: Vec<EventRow>,
     pub docs: Vec<DocRow>,

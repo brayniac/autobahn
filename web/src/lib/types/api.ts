@@ -343,7 +343,7 @@ has_summary: boolean,
  */
 ws_filter: string | null, 
 /**
- * The board without `?ws=`, keeping a known `?state=`.
+ * The board without `?ws=`, keeping a known `?state=` and `?proposed=`.
  */
 ws_clear_href: string, 
 /**
@@ -356,7 +356,7 @@ ws_note: string | null,
  */
 state_filter: string | null, 
 /**
- * The board without `?state=`, keeping a known `?ws=`.
+ * The board without `?state=`, keeping a known `?ws=` and `?proposed=`.
  */
 state_clear_href: string, 
 /**
@@ -388,7 +388,8 @@ workstreams: Array<WsRow>,
  */
 usage: Report, heatmaps: Heatmaps, 
 /**
- * The offered periods as links that keep a known `?ws=` and `?state=`.
+ * The offered periods as links that keep a known `?ws=`, `?state=` and
+ * `?proposed=`.
  */
 period_links: Array<PeriodLink>, events: Array<EventRow>, docs: Array<DocRow>, };
 
