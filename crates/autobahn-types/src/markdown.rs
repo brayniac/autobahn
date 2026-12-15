@@ -123,7 +123,7 @@ pub fn atx_heading(line: &str) -> Option<(usize, &str)> {
 /// Returns the character, the run length, and whether nothing follows the run
 /// (only such a line closes a fence). A '`' run followed by text containing
 /// '`' is not a fence.
-fn fence_marker(line: &str) -> Option<(char, usize, bool)> {
+pub fn fence_marker(line: &str) -> Option<(char, usize, bool)> {
     let indent = line.len() - line.trim_start_matches(' ').len();
     if indent > 3 {
         return None;
