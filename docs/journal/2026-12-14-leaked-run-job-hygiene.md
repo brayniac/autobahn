@@ -22,9 +22,14 @@ This happened in rack-ci/test for PR #156 (SystemsLab experiment
 by PID or process group, and decide whether the check should wait longer.
 Related: `2026-12-01-test-hygiene.md`, `2026-12-14-client-service.md`.
 
-Outcome: `service_once_leaves_resume_off_when_its_interval_is_0` leaked it.
-That test and the two other resume tests now wait for each job's owner
-process to exit (commit 4653914). The hygiene check is unchanged.
+Outcome: two tests leaked by the same mechanism: a job's supervisor or
+recovery process was still calling the test's server when the test returned.
+One was `service_once_leaves_resume_off_when_its_interval_is_0`, shown by
+the CI log. The other was an unidentified test whose in-process job's
+recovery leaked once in a loaded local run. The test server now runs on a
+thread of its own, and `Setup`'s `Drop` waits for every job's
+`supervisor.lock` before stopping it (commit 96d5ec7). The hygiene check is
+unchanged.
 
 ## Which test
 
@@ -46,8 +51,9 @@ A job id is `<unix secs hex>-<dispatcher pid>-<counter>-<random>`
 - The run ended at 00:46:22. The supervisor was still running 78 s after the
   test returned.
 
-This identification rests on the CI log and the job id. The hygiene failure
-itself was not reproduced locally (see Runs).
+This identification rests on the CI log and the job id. The failure was
+not reproduced from this test locally. The mechanism was reproduced
+deterministically (see Fix).
 
 ## Mechanism
 
@@ -56,13 +62,13 @@ was on the server, then returned. The supervisor makes the attempt visible on
 the server before it reads the upload's response, and then runs
 `job_end_cleanup` and writes `done` (`finish_job`, `src/supervisor.rs`).
 
-The test's server is a task on the test's own tokio runtime (`setup`), so it
-stops when the test returns. If that happens before the supervisor reads the
-response, every retry fails to connect. The supervisor's retry budget is
-`RetryPolicy::SUPERVISOR`, 15 minutes (`src/tracker.rs`). A job a service
-dispatched has no `owner_pid` hook, because only in-process `Dispatcher`s
-built by the tests set it. So nothing stops the supervisor before the
-binary's exit check.
+The test's server was a task on the test's own tokio runtime (`setup`
+before 96d5ec7), so it stopped when the test returned. If that happens
+before the supervisor reads the response, every retry fails to connect. The
+supervisor's retry budget is `RetryPolicy::SUPERVISOR`, 15 minutes
+(`src/tracker.rs`). The `owner_pid` hook does not stop it in time. A job a
+service dispatched has no hook. On an in-process job the hook names the test
+binary, which is alive until after the exit check.
 
 How often the window is open was measured with a temporary probe at the
 point each test returned. The runs used the three tests, 15 runs, and 24 CPU
@@ -74,18 +80,36 @@ run on a loaded guest, but this was not observed directly.
 
 ## Fix
 
-`wait_jobs_exited` (`tests/supervisor.rs`) waits for every job in the state
-directory to reach `done`, then waits for the pid in its `owner` to be gone.
-That pid is the supervisor or the last recovery process. The helper is
-called at the end of:
+A first fix (commit 4653914) made the three resume tests wait for each
+job's owner to exit. In the 20-run series that followed, run 14 failed
+the hygiene check with a different process:
+`autobahn-client run-job 6b209f7c-51688-49-db1083e6 ... --recover`.
+Dispatcher pid 51688 was the test binary itself. That was a recovery of a
+job a test dispatched in-process, and the fix did not cover it. The same
+`--recover` shape was reported from the AB-543 review. A temporary probe in
+`Setup`'s `Drop` ran over 5 loaded runs. It found tests returning with a
+held `supervisor.lock` in about 40 different tests, all in phase `done`.
+That is the gap between writing `done` and exiting, which the check's 3 s
+wait covers. The rarer case of a recovery still running did not occur in
+those 5 runs. With that many tests returning with a lock held, I made the
+fix in `Setup` rather than per test.
 
-- `service_once_leaves_resume_off_when_its_interval_is_0`
-- `the_service_resumes_a_parked_experiment_task_with_no_mcp_client`
-- `a_running_client_resumes_parked_experiment_tasks_with_the_configured_worker`
+Commit 96d5ec7 (`tests/supervisor.rs`):
 
-The other tests with a child-process dispatcher or recoverer already wait for
-`done` (`wait_recovered`, `wait_job`, `cancel_job`). After `done` the
-supervisor makes no server call, so the check's 3 s wait covers the exit.
+- `ServerThread` runs the setup's axum server on its own thread and
+  current-thread runtime, so it keeps answering after the test body ends.
+- `Setup`'s `Drop` waits up to 30 s (`OWNERS_EXIT_WAIT`) until no job's
+  `supervisor.lock` is held. The lock is held by the supervisor or recovery
+  process while it runs. The server stops after that wait. The wait is
+  skipped when the test panicked.
+- `a_test_returning_before_its_upload_leaves_no_supervisor` holds a
+  supervisor at the `in_uploading` pause point, releases it and returns.
+  With `OWNERS_EXIT_WAIT` set to 0 (the server stops when the test
+  returns), the hygiene check failed in 3 of 3 runs, reporting the
+  supervisor's `run-job`. With 30 s it passed 3 of 3.
+
+The per-test waits of 4653914 are removed; `Drop` covers those tests.
+An unloaded full run took 71 s, against 84 s before the change.
 
 ## Decisions
 
@@ -96,10 +120,15 @@ supervisor makes no server call, so the check's 3 s wait covers the exit.
 - The fix is in the tests and changes no code. In production the server
   does not disappear while the supervisor runs, and a supervisor that retries
   for 15 minutes when the server is unreachable is the intended behaviour.
-- No sync wait in `Setup`'s `Drop`. A `#[tokio::test]` runs on a
-  current-thread runtime that also serves the test's HTTP server. Blocking in
-  `Drop` would starve the server, and the supervisor would wait for its
-  response.
+- The server moved to its own thread so `Setup`'s `Drop` can block. A
+  `#[tokio::test]` runs on a current-thread runtime, so a blocking wait
+  with the server on it would starve the server. The tests' proxies
+  (`behind_proxy`) still run on the test's runtime. A job still calling the
+  server through a proxy at test end makes `Drop` wait the full 30 s, after
+  which the hygiene check reports the job's process.
+- Waiting on `supervisor.lock` covers recovery processes, which take over
+  the lock. The pid in `state.json`'s `owner` names the dead supervisor
+  until the recovery writes its own.
 
 ## Runs
 
@@ -110,7 +139,8 @@ supervisor makes no server call, so the check's 3 s wait covers the exit.
 | Whole binary, before the fix, 4 copies at once | 4 | 0 |
 | Whole binary, before the fix, under load | 4 | 0 |
 | The three resume tests, before the fix, under load | 15 | 0 (6/45 supervisors alive at return) |
-| Whole binary, with the fix, under load | 20 | see below |
+| Whole binary, per-test fix (4653914), under load | 20 | 1 (`--recover`, see Fix) |
+| Whole binary, `Setup` fix (96d5ec7), under load | 20 | see the handoff |
 
 ## Other failures seen (not fixed here)
 
@@ -120,7 +150,5 @@ supervisor makes no server call, so the check's 3 s wait covers the exit.
   processes. This comes from running copies in parallel; CI runs one copy.
 - `recovery_stops_an_idle_worker` failed once under load: `wait_done`'s
   timeout ran out with the phase still `recovering`.
-- The earlier report of a leaked `run-job --recover` (a local
-  full-workspace run during the AB-543 review) was not identified. No log
-  was kept. Open a new entry if it recurs, with its hygiene line and the
-  test log.
+- Which test's recovery leaked in run 14 was not identified. The `Setup`
+  fix covers any test that uses `setup()`.
