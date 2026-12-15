@@ -4,7 +4,7 @@
   import UsageTables from "../lib/UsageTables.svelte";
   import Scorecard from "../lib/Scorecard.svelte";
   import { projectHref } from "../lib/data";
-  import { usd } from "../lib/format";
+  import { costSummary } from "../lib/format";
   import type { Spend, UsageData } from "../lib/types/api";
 
   let { data }: { data: UsageData } = $props();
@@ -12,7 +12,7 @@
   // The periods the page offers; the server clamps any ?days= to 1..=365.
   const OFFERED_DAYS = [7, 30, 90, 365];
 
-  const cost = (s: Spend) => usd(s.cost_usd);
+  const cost = (s: Spend) => costSummary(s.cost_usd, s.with_cost, s.records);
 </script>
 
 <svelte:head>

@@ -615,8 +615,7 @@ async fn overview_data(
         let spend = svc
             .usage_in_period(&v, &p.key, Some(&period.from))
             .await?
-            .total
-            .cost_usd;
+            .total;
         let n = |s: &str| brief.counts.get(s).copied().unwrap_or(0);
         let kinds = attention.get(&p.key).cloned().unwrap_or_default();
         let (attn, proposed) = if let Some(t) = attention_total.get(&p.key) {
@@ -638,7 +637,9 @@ async fn overview_data(
                 None => "never".to_string(),
             },
             last_activity_at: brief.recent_events.first().map(|e| ts::fmt(e.at)),
-            spend_usd: spend,
+            spend_usd: spend.cost_usd,
+            spend_records: spend.records,
+            spend_with_cost: spend.with_cost,
             key: p.key,
             name: p.name,
             customer: p.customer,
@@ -1192,9 +1193,17 @@ struct UsageRow {
 
 impl UsageRow {
     fn new(label: &'static str, totals: &crate::service::accounting::UsageTotals) -> Self {
+        let cost = match totals.cost_usd {
+            None if totals.records == 0 => "-".to_string(),
+            None => "unknown".to_string(),
+            Some(c) if totals.with_cost < totals.records => {
+                format!("{c:.2} ({}/{})", totals.with_cost, totals.records)
+            }
+            Some(c) => format!("{c:.2}"),
+        };
         Self {
             label,
-            cost: format!("{:.2}", totals.cost_usd),
+            cost,
             totals: totals.clone(),
         }
     }

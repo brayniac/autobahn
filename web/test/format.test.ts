@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { num, usd } from "../src/lib/format";
+import { costSummary, num, usd } from "../src/lib/format";
 
 describe("usd", () => {
   it.each([
@@ -10,6 +10,16 @@ describe("usd", () => {
     [777.77, "777.77"],
     [0, "0.00"],
   ])("%s -> %s", (v, s) => expect(usd(v)).toBe(s));
+});
+
+describe("costSummary", () => {
+  it("shows - when no record is costed, fraction when some are, and plain USD when all are", () => {
+    expect(costSummary(null, 0, 0)).toBe("-");
+    expect(costSummary(null, 0, 2)).toBe("-");
+    expect(costSummary(4.0, 1, 2)).toBe("4.00 (1/2)");
+    expect(costSummary(4.0, 2, 2)).toBe("4.00");
+    expect(costSummary(0.125, 2, 2)).toBe("0.12");
+  });
 });
 
 describe("num", () => {

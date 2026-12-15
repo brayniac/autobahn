@@ -9,6 +9,19 @@ export function usd(v: number): string {
   return v.toFixed(2);
 }
 
+/** Format a notional USD total with its costed-record count when only some
+ * records have a recorded cost, or "-" when none do. */
+export function costSummary(
+  costUsd: number | null,
+  withCost: number,
+  records: number,
+): string {
+  if (costUsd === null) return "-";
+  return withCost < records
+    ? `${usd(costUsd)} (${withCost}/${records})`
+    : usd(costUsd);
+}
+
 /** An integer with thousands separators, as the heatmaps show counts. */
 export function num(v: number): string {
   return v.toLocaleString("en-US");

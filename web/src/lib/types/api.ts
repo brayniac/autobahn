@@ -114,7 +114,12 @@ updated_at: string,
  */
 html: string, };
 
-export type UsageTotals = { records: number, with_usage: number, input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, turns: number, cost_usd: number, };
+export type UsageTotals = { records: number, with_usage: number, 
+/**
+ * Records in the group with a recorded `cost_usd`. When less than
+ * `records`, `cost_usd` omits the uncosted records.
+ */
+with_cost: number, input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, turns: number, cost_usd: number | null, };
 
 export type SpendKind = "attempt" | "review" | "lead";
 
@@ -128,7 +133,12 @@ export type Spend = {
 /**
  * Input, output, cache read and cache write tokens together.
  */
-tokens: number, records: number, with_usage: number, input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, turns: number, cost_usd: number, };
+tokens: number, records: number, with_usage: number, 
+/**
+ * Records in the group with a recorded `cost_usd`. When less than
+ * `records`, `cost_usd` omits the uncosted records.
+ */
+with_cost: number, input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, turns: number, cost_usd: number | null, };
 
 export type Kinds = { attempts: Spend, reviews: Spend, lead: Spend, lead_unattributed: Spend, total: Spend, };
 
@@ -138,15 +148,25 @@ export type ModelRow = { kind: SpendKind, worker: string | null, model: string |
 /**
  * Input, output, cache read and cache write tokens together.
  */
-tokens: number, records: number, with_usage: number, input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, turns: number, cost_usd: number, };
+tokens: number, records: number, with_usage: number, 
+/**
+ * Records in the group with a recorded `cost_usd`. When less than
+ * `records`, `cost_usd` omits the uncosted records.
+ */
+with_cost: number, input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, turns: number, cost_usd: number | null, };
 
 export type TaskRow = { task: string, title: string, project: string, 
 /**
  * Input, output, cache read and cache write tokens together.
  */
-tokens: number, records: number, with_usage: number, input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, turns: number, cost_usd: number, };
+tokens: number, records: number, with_usage: number, 
+/**
+ * Records in the group with a recorded `cost_usd`. When less than
+ * `records`, `cost_usd` omits the uncosted records.
+ */
+with_cost: number, input_tokens: number, output_tokens: number, cache_read_tokens: number, cache_write_tokens: number, turns: number, cost_usd: number | null, };
 
-export type DaySpend = { day: string, attempts_cost_usd: number, reviews_cost_usd: number, lead_cost_usd: number, cost_usd: number, tokens: number, };
+export type DaySpend = { day: string, attempts_cost_usd: number | null, reviews_cost_usd: number | null, lead_cost_usd: number | null, cost_usd: number | null, records: number, with_cost: number, tokens: number, };
 
 export type Report = { 
 /**
@@ -278,7 +298,7 @@ daily: Array<DaySpend>, note: string, not_covered: string, days: number,
  */
 from: string, to: string, };
 
-export type HeatDay = { day: string, events: number, completed: number, cost_usd: number, tokens: number, };
+export type HeatDay = { day: string, events: number, completed: number, cost_usd: number | null, records: number, with_cost: number, tokens: number, };
 
 export type Heatmaps = { from: string, to: string, days: Array<HeatDay>, note: string, not_covered: string, };
 
@@ -322,9 +342,14 @@ last_activity: string,
  */
 last_activity_at: string | null, 
 /**
- * Notional cost over the period.
+ * Notional cost over the period; `None` when no record in the period had
+ * a recorded cost.
  */
-spend_usd: number, };
+spend_usd: number | null, 
+/**
+ * Usage records in the period and how many of them had a recorded cost.
+ */
+spend_records: number, spend_with_cost: number, };
 
 export type PeriodLink = { days: number, href: string, current: boolean, };
 

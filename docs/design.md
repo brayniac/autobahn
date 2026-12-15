@@ -2836,7 +2836,8 @@ it at its deadline (Worker deadlines) or kills it when any client on the
 machine calls `cancel_job`.
 When the worker exits, the supervisor commits what it left, pushes, and
 releases the task with the worker's handoff: to `review` if it exited 0, else `ready`. If the worker
-wrote no handoff, the client writes one from the tail of its log. The
+wrote no handoff, the client writes one from the tail of its log (an
+Antigravity worker's is built without log text; see `trajectory_format`). The
 client reads `$AUTOBAHN_HANDOFF_PATH` only if it is a regular file, then
 tries to remove whatever is at that path, a directory with its contents; if a
 directory cannot be removed, the job fails. A process that left the worker's
@@ -8255,7 +8256,23 @@ The content:
   paths, and does not repeat the prompt. In a job's worktree the
   auto-memory directory is the main checkout's, the one interactive
   sessions in that repository use. The worker writes
-  these files, so they are the agent's own account.
+  these files, so they are the agent's own account. Antigravity (`agy`) run
+  with `--output-format stream-json` uses
+  `trajectory_format = "antigravity-stream-json"` and requires
+  `trajectory_stdout = true`. For Antigravity workers (`trajectory_format =
+  "antigravity-stream-json"` or `agent = "antigravity"`), no transcript text
+  is sent to the server: the client extracts only aggregate token and turn
+  counts (`input_tokens`, `output_tokens`, `cache_read_tokens`, `turns`)
+  from `stdout.jsonl` (only when `trajectory_format` is set), leaves
+  `trajectory`, `trajectory_format`,
+  `cache_write_tokens`, `api_ms` and `cost_usd` unset on the attempt (and the
+  server drops any trajectory sent with that format or agent), and builds any
+  fallback handoff (when the worker wrote no `.autobahn-handoff.md`) solely
+  from the last `result` event's `status` and `finished_reason` (leaving out
+  `response` and `error`), the exit status and the local log path(s), never
+  tailing `stdout.jsonl` or `worker.log`. `gc` keeps
+  `trajectory/stdout.jsonl` to `job_dir_retention_days` rather than
+  `uploaded_retention_days`.
 - `git diff` from the start commit to the worktree's files, untracked
   ones included, taken before the worktree is removed and cut to 2 MiB.
   Prefixes, colour, rename detection, algorithm, context, file order, path
@@ -8461,7 +8478,8 @@ the `modelUsage` of 675 recorded result lines) and scales them to
 split is an approximation when a run mixes models, since one set of ratios is
 applied to every model's tokens. For pi,
 it sums each message's `usage.cost` parts. An attempt sent without a
-trajectory has no breakdown.
+trajectory has no breakdown (including `antigravity-stream-json`, for which
+no transcript reaches the server and no list price is recorded).
 
 #### Review usage
 

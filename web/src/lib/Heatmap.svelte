@@ -5,10 +5,16 @@
 
   let { data }: { data: Heatmaps } = $props();
 
+  const dayByKey = $derived(new Map(data.days.map((d) => [d.day, d])));
+  const costRecords = $derived(data.days.reduce((a, d) => a + d.records, 0));
+  const costWithCost = $derived(data.days.reduce((a, d) => a + d.with_cost, 0));
+
   interface View {
     title: string;
     metric: (d: HeatDay) => number;
     fmt: (v: number) => string;
+    cellFmt?: (d: HeatDay | undefined, v: number) => string;
+    costCoverage?: boolean;
   }
   const events: View = {
     title: "Events",
@@ -25,8 +31,19 @@
       label: "Notional cost",
       view: {
         title: "Notional cost",
-        metric: (d) => d.cost_usd,
+        metric: (d) => d.cost_usd ?? 0,
         fmt: (v) => "$" + usd(v),
+        cellFmt: (d, v) => {
+          if (!d || d.records === 0) return "$" + usd(v);
+          if (d.cost_usd === null) {
+            return `unknown (0/${d.records} records costed)`;
+          }
+          if (d.with_cost < d.records) {
+            return `$${usd(v)} (${d.with_cost}/${d.records} records costed)`;
+          }
+          return "$" + usd(v);
+        },
+        costCoverage: true,
       } as View,
     },
     tokens: {
@@ -40,11 +57,23 @@
   };
   type SpendKind = keyof typeof spend;
   let shown = $state<SpendKind>("cost");
+
+  const summaryOf = (view: View, total: number) => {
+    if (view.costCoverage && costRecords > 0 && costWithCost === 0) {
+      return `${view.title}: unknown (0/${costRecords} records costed)`;
+    }
+    if (view.costCoverage && costWithCost < costRecords) {
+      return `${view.title}: ${view.fmt(total)} (${costWithCost}/${costRecords} records costed)`;
+    }
+    return `${view.title}: ${view.fmt(total)}`;
+  };
 </script>
 
 {#snippet calendar(view: View)}
   {@const g = grid(data.from, data.to, data.days, view.metric)}
-  {@const summary = `${view.title}: ${view.fmt(g.total)}`}
+  {@const summary = summaryOf(view, g.total)}
+  {@const uncostedOnly =
+    view.costCoverage && costRecords > 0 && costWithCost === 0}
   <div>
     <svg width={g.width} height={g.height} role="img">
       <title>{summary} over {g.active} active days</title>
@@ -63,7 +92,11 @@
           rx="2"
           class="l{c.level}"
         >
-          <title>{c.day}: {view.fmt(c.value)}</title>
+          <title>
+            {c.day}: {view.cellFmt
+              ? view.cellFmt(dayByKey.get(c.day), c.value)
+              : view.fmt(c.value)}
+          </title>
         </rect>
       {/each}
       <text x={g.legend.lessX} y={g.legend.y + SIZE - 1}>Less</text>
@@ -80,9 +113,13 @@
       <text x={g.legend.moreX} y={g.legend.y + SIZE - 1}>More</text>
     </svg>
     <div class="muted">
-      {summary} in total, {g.active} active days{g.max > 0
-        ? `, busiest day ${view.fmt(g.max)}`
-        : ""}
+      {#if uncostedOnly}
+        {summary}
+      {:else}
+        {summary} in total, {g.active} active days{g.max > 0
+          ? `, busiest day ${view.fmt(g.max)}`
+          : ""}
+      {/if}
     </div>
   </div>
 {/snippet}
