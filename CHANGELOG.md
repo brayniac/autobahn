@@ -66,6 +66,14 @@ and a `v<digit>` tag builds the server's Debian package.
   hides the column); the overview has a research flags column, and a
   project whose only open tasks are flags reads Quiet, "no open tasks, N
   research flags"; the Inbox page lists open flags per project.
+- autobahn-server: choosing among an attempt group's attempts (AB-536). New
+  MCP tools `select_attempt`, `list_groups` and `get_group`.
+  `select_attempt` records a chosen attempt (or none) and ranked tiers of
+  the accepted ones; a full ranking is required with three or more. With a
+  chosen attempt, its commit and handoff become the task's current handoff;
+  with none, the task goes to ready, and a handoff at the group's base
+  replaces one an earlier selection wrote. `catch_up` reports `group_created`,
+  `group_abandoned` and `attempt_selected`.
 - autobahn-client: `autobahn-client service` runs recovery of jobs whose
   supervisor died, checkpoint records, kept releases and pending attempt
   uploads every 60 s, and the `[resume.projects]` re-dispatch of parked
