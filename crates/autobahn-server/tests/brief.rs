@@ -586,3 +586,53 @@ async fn measure_result_sizes() {
         println!("{name:<20}{before:>10}{after:>10}");
     }
 }
+
+#[tokio::test]
+async fn search_tasks_pages_with_a_cursor_and_is_unchanged_without_one() {
+    let w = world().await;
+    for (title, priority) in [("low", 3), ("high", 1), ("mid", 2)] {
+        run(
+            &w.worker,
+            "create_task",
+            json!({ "project": "WEB", "title": title, "priority": priority }),
+        )
+        .await;
+    }
+    let titles = |v: &Value| -> Vec<String> {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["title"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // Without a cursor: priority order, cut at the limit, and no new field.
+    let (v, _) = run(
+        &w.worker,
+        "search_tasks",
+        json!({ "project": "WEB", "limit": 2 }),
+    )
+    .await;
+    assert_eq!(titles(&v), ["high", "mid"]);
+    assert_eq!(v.as_object().unwrap().keys().collect::<Vec<_>>(), ["items"]);
+
+    // With one: creation order, to an empty next_cursor.
+    let (v, _) = run(
+        &w.worker,
+        "search_tasks",
+        json!({ "project": "WEB", "limit": 2, "cursor": "" }),
+    )
+    .await;
+    assert_eq!(titles(&v), ["low", "high"]);
+    let next = v["next_cursor"].as_str().unwrap();
+    assert!(!next.is_empty());
+    let (v, _) = run(
+        &w.worker,
+        "search_tasks",
+        json!({ "project": "WEB", "limit": 2, "cursor": next }),
+    )
+    .await;
+    assert_eq!(titles(&v), ["mid"]);
+    assert_eq!(v["next_cursor"], "");
+}

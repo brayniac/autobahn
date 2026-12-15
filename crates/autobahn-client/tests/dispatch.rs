@@ -6441,3 +6441,121 @@ async fn park_lines_park_only_an_experiment_job_outside_a_fence() {
         assert_eq!(t.state, "review", "{task}");
     }
 }
+
+/// The maintainer's linking read takes every task of a project with more
+/// than one `search_tasks` page (500), done ones included.
+#[tokio::test]
+async fn the_maintain_live_backend_reads_every_page_of_tasks() {
+    use autobahn_client::maintain::{Backend, Live};
+    let s = setup().await;
+    // setup() made WEB-1 and WEB-2.
+    for n in 3..=1001 {
+        s.svc
+            .create_task(
+                &s.admin,
+                NewTask {
+                    project: "WEB".into(),
+                    title: format!("task {n}"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    // Done tasks sort last in search_tasks' order.
+    s.svc
+        .claim_task(&s.admin, "WEB-1", None, None)
+        .await
+        .unwrap();
+    s.svc
+        .complete_task(&s.admin, "WEB-1", "done", None, None)
+        .await
+        .unwrap();
+    let live = Live {
+        tracker: autobahn_client::tracker::Tracker::new(&s.base, &s.token),
+        dispatcher: dispatcher(&s, vec![]),
+        worker: "pi-local".into(),
+        repo_dir: s.repo.clone(),
+    };
+    let tasks = live.tasks("WEB").await.unwrap();
+    let refs: std::collections::BTreeSet<String> =
+        tasks.iter().map(|t| t.reference.clone()).collect();
+    assert_eq!((tasks.len(), refs.len()), (1001, 1001));
+    assert!((1..=1001).all(|n| refs.contains(&format!("WEB-{n}"))));
+}
+
+type CursorOfPage = fn(usize) -> String;
+
+/// A server whose `search_tasks` returns no tasks and, for its `n`th page,
+/// the cursor `cursor(n)`.
+async fn paging_stub(cursor: CursorOfPage) -> String {
+    use axum::{Json, http::StatusCode, response::IntoResponse};
+    use serde_json::{Value, json};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let pages = Arc::new(AtomicUsize::new(0));
+    let handler = move |Json(req): Json<Value>| {
+        let pages = pages.clone();
+        async move {
+            let Some(id) = req.get("id") else {
+                return StatusCode::ACCEPTED.into_response();
+            };
+            let result = match req["method"].as_str() {
+                Some("initialize") => json!({
+                    "protocolVersion": req["params"]["protocolVersion"],
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "stub", "version": "0" },
+                }),
+                Some("tools/call") => {
+                    let n = pages.fetch_add(1, Ordering::SeqCst) + 1;
+                    json!({
+                        "content": [],
+                        "structuredContent": { "items": [], "next_cursor": cursor(n) },
+                    })
+                }
+                _ => {
+                    let error = json!({ "code": -32601, "message": "method not found" });
+                    return Json(json!({ "jsonrpc": "2.0", "id": id, "error": error }))
+                        .into_response();
+                }
+            };
+            Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
+        }
+    };
+    let app = axum::Router::new().route("/mcp", axum::routing::post(handler));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    base
+}
+
+/// The all-tasks read gives up on a server whose cursor does not advance, and
+/// on one that never stops returning a next page.
+#[tokio::test]
+async fn the_maintain_live_backend_bounds_its_read_of_tasks() {
+    use autobahn_client::maintain::Live;
+    let s = setup().await;
+    let cases: [(CursorOfPage, &str); 2] = [
+        (
+            |_| "0001".into(),
+            r#"cursor did not advance: "0001" after "0001""#,
+        ),
+        (
+            |n| format!("{n:08}"),
+            r#"after 3 pages, at cursor "00000003""#,
+        ),
+    ];
+    for (cursor, want) in cases {
+        let live = Live {
+            tracker: autobahn_client::tracker::Tracker::new(&paging_stub(cursor).await, &s.token),
+            dispatcher: dispatcher(&s, vec![]),
+            worker: "pi-local".into(),
+            repo_dir: s.repo.clone(),
+        };
+        // The timeout only ends a run in which the read has no page limit.
+        let err = tokio::time::timeout(Duration::from_secs(120), live.read_tasks("WEB", 3))
+            .await
+            .expect("the read ends")
+            .unwrap_err();
+        assert!(format!("{err:#}").contains(want), "{err:#}");
+    }
+}

@@ -31,8 +31,7 @@ f65ef68 and round 15 on e8c04df are ready for the owner, their nits
 answered in c1cbeaf and c02a36a. The lead's review of 7da71d4 found
 nothing blocking (one journal nit, fixed in 6b3c35b). The owner answered the
 three remaining questions on 2026-12-14 with the recommended options
-("Decisions"). Outcome open: the implementation tasks are to be filed. No
-code changed.
+("Decisions"). Outcome open: the implementation tasks are to be filed.
 
 The first draft, reviewed in eight rounds, weighed seven options and
 recommended option 3, a label-based exclusion from the brief, the board and
@@ -89,10 +88,11 @@ figures are not in the tree:
   tasks were new flags (AB-524 to AB-532).
 - `attention` over every project returned no item of kind `proposed`
   (revision, 2026-12-14), so no proposed task is waiting today.
-- `autobahn-client maintain` reads every task with `limit: 500`
-  (`TASK_LIMIT` in `crates/autobahn-client/src/maintain/mod.rs`), so 23 of
-  AB's done or canceled tasks are not read. The owner's choice does not
-  change that; paging stays a separate task.
+- `autobahn-client maintain` read every task in one call with `limit: 500`
+  (`TASK_LIMIT` in `crates/autobahn-client/src/maintain/mod.rs` then), so 23
+  of AB's done or canceled tasks were not read. The owner's choice did not
+  change that; AB-549 has since paged the read (end of
+  this section).
 
 Read from code, not observed: a held actor's priority change does not
 re-propose a task (only title, body, acceptance and labels do, `update_task`
@@ -100,6 +100,12 @@ in `crates/autobahn-server/src/service/tasks.rs`), so the research tool's
 priority raise keeps working once its actor is held; a declined task keeps
 `proposed = 1` in `canceled`; `complete_task`, `claim_task` and
 `release_task` refuse a proposed task.
+
+Implementation task 8 (paging `search_tasks` and `maintain`'s all-tasks
+read) is done in AB-549: `Service::search_tasks_page` in
+`crates/autobahn-server/src/service/tasks.rs` and `Live::read_tasks` in
+`crates/autobahn-client/src/maintain/mod.rs`. The other tasks are not
+implemented.
 
 ## Decisions
 
@@ -152,6 +158,11 @@ Decided in the design, with reopen conditions there:
 - `counts` and the open-task counts leave out open proposed tasks (the
   earlier draft kept flags in `counts`; that decision is withdrawn with
   option 3).
+- The paging cursor (AB-549) is a task id, not a position in `search_tasks`'
+  order, because state, priority and `updated_at` move tasks between pages;
+  `docs/design.md` "Paging `search_tasks`" states what a paged read
+  guarantees. `GET /api/tasks` got no cursor: it returns a bare array. Reopen
+  if a REST caller needs more than 500 tasks.
 
 ## Ruled out
 
