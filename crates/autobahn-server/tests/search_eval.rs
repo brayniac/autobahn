@@ -843,3 +843,143 @@ expect = [{ project = "CORE", path = "runbooks/deploy" }]
         String::from_utf8_lossy(&bad_k.stderr)
     );
 }
+
+#[tokio::test]
+async fn search_eval_restricts_to_doc_source_so_handoffs_and_reviews_do_not_displace_docs() {
+    use autobahn_server::model::{
+        AgentInfo, AttemptOutcome, NewAttempt, NewHandoff, NewReview, TaskState, Verdict,
+    };
+    use autobahn_server::service::NewTask;
+
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let (admin, _alice) = seed_fixture(&svc).await;
+    let (worker, _) = svc
+        .create_token("alice", Some("eval-worker"), "eval")
+        .await
+        .unwrap();
+
+    // Add tasks with handoffs and review findings heavily repeating "canary" and the control
+    // query's words so they would outrank docs or trigger controls if search-eval did not pass
+    // `sources = ["doc"]`.
+    for i in 0..3 {
+        let t = svc
+            .create_task(
+                &admin,
+                NewTask {
+                    project: "CORE".into(),
+                    title: format!("Eval Noise {i}"),
+                    state: Some(TaskState::Ready),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        svc.claim_task(&worker, &t.reference, None, None)
+            .await
+            .unwrap();
+        let h = svc
+            .write_handoff(
+                &worker,
+                &t.reference,
+                &NewHandoff {
+                    body: "## canary\ncanary canary canary iOS push notification certificate".into(),
+                    code: None,
+                    agent: None,
+                },
+            )
+            .await
+            .unwrap();
+        svc.release_task(
+            &worker,
+            &t.reference,
+            Some(TaskState::Review),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let a = svc
+            .record_attempt(
+                &worker,
+                &NewAttempt {
+                    task: t.reference.clone(),
+                    agent: AgentInfo {
+                        agent: "eval-worker".into(),
+                        model: Some("m".into()),
+                        session_id: None,
+                        machine: None,
+                    },
+                    worker: None,
+                    outcome: AttemptOutcome::Succeeded,
+                    error: None,
+                    base_commit: "1111111".into(),
+                    code: None,
+                    handoff_id: Some(h.id),
+                    duration_ms: None,
+                    prompt: "p".into(),
+                    prompt_sources: vec![],
+                    prompt_template: None,
+                    prompt_template_version: None,
+                    trajectory: None,
+                    trajectory_format: None,
+                    diff: None,
+                    idempotency_key: None,
+                    usage: None,
+                    job_id: None,
+                    served_models: None,
+                },
+            )
+            .await
+            .unwrap();
+        svc.review_attempt(
+            &admin,
+            &t.reference,
+            &a.id,
+            &NewReview {
+                agent: Some(AgentInfo {
+                    agent: "rev".into(),
+                    model: Some("m".into()),
+                    session_id: None,
+                    machine: None,
+                }),
+                verdict: Verdict::Reject,
+                findings: vec!["canary canary canary iOS push notification certificate".into()],
+                claims: vec![],
+                corrected_handoff: None,
+                corrected_by: None,
+                prompt_template: None,
+                prompt_template_version: None,
+                usage: None,
+                usage_window: None,
+                usage_omitted: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let qs = search_eval::parse_questions(
+        r#"
+[[question]]
+id = "canary-doc"
+query = "canary"
+project = "CORE"
+expect = [{ project = "CORE", path = "runbooks/deploy" }]
+
+[[question]]
+id = "control-ios"
+query = "iOS push notification"
+project = "CORE"
+expect = []
+"#,
+    )
+    .unwrap();
+    let report = search_eval::evaluate(&svc, "alice", &qs, 1).await.unwrap();
+    assert_eq!(report.questions[0].rank, Some(1), "{report:?}");
+    assert_eq!(report.questions[0].hits, 1, "{report:?}");
+    assert_eq!(
+        report.questions[1].hits, 0,
+        "handoff/review hits must not leak into doc-only search-eval: {report:?}"
+    );
+}

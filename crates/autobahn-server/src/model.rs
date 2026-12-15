@@ -223,7 +223,7 @@ pub struct DocHit {
     pub project: Option<String>,
     /// Doc path for `doc` hits; empty (omitted in JSON) for `handoff` and
     /// `review` hits.
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
     /// Doc title for `doc` hits; task title for `handoff` and `review` hits.
     pub title: String,
