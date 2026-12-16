@@ -29,6 +29,40 @@
 <div class="md">{{ acceptance_html|safe }}</div>
 </section>
 
+{% if let Some(g) = group %}
+<section id="group">
+<h2>Attempt group</h2>
+<div class="scroll-x">
+<table>
+<tr><th>Group</th><td><code>{{ g.id }}</code></td></tr>
+<tr><th>State</th><td>{{ g.state }}{% if let Some(r) = g.abandon_reason %}: {{ r }}{% endif %}</td></tr>
+<tr><th>Base</th><td>{{ g.repo }} @ <code>{{ g.base_commit }}</code></td></tr>
+</table>
+</div>
+<div class="scroll-x">
+<table>
+<tr><th>Slot</th><th>Worker</th><th>Model</th><th>State</th><th>Attempt</th><th>Outcome</th><th>Verdict</th><th>Branch</th></tr>
+{% for s in g.slots %}
+<tr><td>{{ s.slot }}</td><td>{{ s.worker }}</td><td>{% if let Some(m) = s.model %}{{ m }}{% endif %}</td><td>{{ s.state }}{% if let Some(r) = s.replaces %}<div class="muted">re-runs {{ r }}</div>{% endif %}</td>
+<td>{% if let Some(a) = s.attempt %}<code>{{ a }}</code>{% endif %}</td>
+<td>{% if let Some(o) = s.outcome %}{{ o }}{% endif %}</td>
+<td>{% if let Some(v) = s.verdict %}{{ v }}{% else if s.attempt.is_some() %}<span class="muted">unreviewed</span>{% endif %}</td>
+<td>{% if let Some(b) = s.branch %}{{ b }}{% endif %}</td></tr>
+{% endfor %}
+</table>
+</div>
+{% if let Some(sel) = g.selection %}
+<h3>Selection</h3>
+<p class="muted">{{ sel.created_at }} · {{ sel.selected_by }}</p>
+<p>Chosen: {% if let Some(c) = sel.chosen %}<code>{{ c }}</code>{% else %}none{% endif %}</p>
+{% if !sel.tiers.is_empty() %}<ul>
+{% for t in sel.tiers %}<li>Tier {{ t.rank }}: {% for a in t.attempts %}{% if !loop.first %}, {% endif %}<code>{{ a }}</code>{% endfor %}</li>
+{% endfor %}</ul>{% endif %}
+<p>{{ sel.reason }}</p>
+{% else %}<p class="muted">No selection yet.</p>{% endif %}
+</section>
+{% endif %}
+
 <section>
 <h2>Handoffs</h2>
 {% if handoffs.is_empty() %}<p class="muted">None.</p>{% endif %}

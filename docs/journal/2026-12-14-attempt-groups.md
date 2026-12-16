@@ -511,3 +511,24 @@ deleting `&& !replaced`, the `training_groups` opt-in clause, the
 `prompt_withheld` blanking, the `sibling_refs` export and the plain-pass
 `group.is_none()` filter each fail a test. Not tested: `training_withheld`
 (no public setter outside a project merge).
+
+## Task 7 (AB-541): the task page
+
+The task page (`/t/KEY-N`, server-rendered from
+`crates/autobahn-server/templates/web/task.html`, view types in
+`crates/autobahn-server/src/web/mod.rs`) has an "Attempt group" section for a
+task with a group: base and state (with the abandon reason), each slot with
+worker, model, attempt, outcome, verdict and branch, and the selection with
+its tiers once made. A task without a group renders as before. The Handoffs
+list still does not mark group handoffs; that was left out.
+
+Tests are in `crates/autobahn-server/tests/web.rs`: they assert against the
+`<section id="group">` slice only, because the same attempt ids, models and
+branches also appear in the Handoffs, Attempts and History sections.
+Mutation checks: replacing `verdict`, `model` or `branch` in
+`GroupView::new` with `None` each fails
+`task_page_shows_the_attempt_group_and_its_selection`. Also covered: two
+tiers, a tie, no choice (`Chosen: none`), an unreviewed attempt, a re-run
+slot (`re-runs <job>`) and an HTML-escaped abandon reason. After abandon the
+re-run slot is not listed (only the replaced slot shows), so the re-run row
+is asserted before the abandon.
