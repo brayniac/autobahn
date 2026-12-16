@@ -211,7 +211,10 @@ async fn world(ui_exclude: &[&str]) -> World {
                 model: Some("m2".into()),
                 ..Default::default()
             }),
-            ..serde_json::from_value(serde_json::json!({"verdict": "reject"})).unwrap()
+            ..serde_json::from_value(
+                serde_json::json!({"verdict": "reject", "findings": ["wrong"]}),
+            )
+            .unwrap()
         },
     )
     .await
@@ -4052,6 +4055,14 @@ async fn serve_for_screenshots() {
 
 // ---- Attempt group on the task page (AB-541) ------------------------------
 
+/// The `<section id="group">` block of a task page, so assertions cannot be
+/// satisfied by the same strings in the handoffs, attempts or history.
+fn group_section(html: &str) -> String {
+    let start = html.find("<section id=\"group\">").expect("group section");
+    let end = html[start..].find("</section>").expect("section end") + start;
+    html[start..end].to_string()
+}
+
 #[tokio::test]
 async fn task_page_shows_the_attempt_group_and_its_selection() {
     use autobahn_server::model::{CodeRef, GroupState};
@@ -4102,7 +4113,7 @@ async fn task_page_shows_the_attempt_group_and_its_selection() {
     )
     .await
     .unwrap();
-    let planned = page(&w, &format!("/t/{t}")).await;
+    let planned = group_section(&page(&w, &format!("/t/{t}")).await);
     for want in [gid, base, "planned", "pi-local", "No selection yet"] {
         assert!(planned.contains(want), "{want} missing: {planned}");
     }
@@ -4193,8 +4204,11 @@ async fn task_page_shows_the_attempt_group_and_its_selection() {
     )
     .await
     .unwrap();
-    let ran = page(&w, &format!("/t/{t}")).await;
+    let ran = group_section(&page(&w, &format!("/t/{t}")).await);
     for want in [
+        gid,
+        base,
+        "pi-local",
         "qwen-27b",
         "ended",
         "succeeded",
@@ -4223,7 +4237,7 @@ async fn task_page_shows_the_attempt_group_and_its_selection() {
         svc.get_group(&lead, gid).await.unwrap().group.state,
         GroupState::Finished
     );
-    let chosen = page(&w, &format!("/t/{t}")).await;
+    let chosen = group_section(&page(&w, &format!("/t/{t}")).await);
     for want in [
         "Selection",
         "Chosen: <code>",
@@ -4234,4 +4248,361 @@ async fn task_page_shows_the_attempt_group_and_its_selection() {
     }
     assert!(!chosen.contains("No selection yet"), "{chosen}");
     assert!(!chosen.contains("<b>one"), "{chosen}");
+}
+
+/// Runs slot `slot` of group `gid` as `pi` and records a succeeded attempt
+/// on `branch`; reviews it when `verdict` is given. Returns the attempt id.
+#[allow(clippy::too_many_arguments)]
+async fn run_group_slot(
+    svc: &Service,
+    lead: &autobahn_server::model::Actor,
+    pi: &autobahn_server::model::Actor,
+    t: &str,
+    gid: &str,
+    slot: u32,
+    job: &str,
+    branch: &str,
+    verdict: Option<Verdict>,
+    outcome: AttemptOutcome,
+) -> String {
+    use autobahn_server::model::CodeRef;
+    use autobahn_server::service::GroupClaim;
+    let agent = AgentInfo {
+        agent: "pi".into(),
+        model: Some("qwen-27b".into()),
+        session_id: Some(job.into()),
+        machine: None,
+    };
+    // A later slot runs once the task is back in ready.
+    let _ = svc
+        .update_task(
+            lead,
+            t,
+            autobahn_server::service::TaskPatch {
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await;
+    svc.claim_task_in(
+        pi,
+        t,
+        None,
+        Some(&agent),
+        Some(&GroupClaim {
+            group: gid.into(),
+            slot: slot.into(),
+        }),
+    )
+    .await
+    .unwrap();
+    let code = CodeRef {
+        repo: "https://example.com/acme/web.git".into(),
+        branch: Some(branch.into()),
+        commit: "abcdef1".into(),
+    };
+    let handoff = NewHandoff {
+        body: "done".into(),
+        code: Some(code.clone()),
+        agent: Some(agent.clone()),
+    };
+    svc.release_task_job(
+        pi,
+        t,
+        Some(TaskState::Review),
+        None,
+        Some(&handoff),
+        false,
+        Some(job),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut new = failed_attempt(t);
+    new.agent = agent;
+    new.error = (outcome == AttemptOutcome::Failed).then(|| "broke".to_string());
+    new.outcome = outcome;
+    new.code = Some(code);
+    new.job_id = Some(job.into());
+    new.prompt = "prompt".into();
+    new.base_commit = "93d4dfc0123456789abcdef0123456789abcdef0".into();
+    let attempt = svc.record_attempt(pi, &new).await.unwrap();
+    if let Some(verdict) = verdict {
+        svc.review_attempt(
+            lead,
+            t,
+            &attempt.id,
+            &NewReview {
+                verdict,
+                agent: Some(AgentInfo {
+                    agent: "claude-code".into(),
+                    model: Some("opus".into()),
+                    ..Default::default()
+                }),
+                ..serde_json::from_value(serde_json::json!({
+                    "verdict": "accept",
+                    "findings": if verdict == Verdict::Accept { vec![] } else { vec!["wrong"] },
+                }))
+                .unwrap()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    attempt.id
+}
+
+async fn new_group(
+    svc: &Service,
+    lead: &autobahn_server::model::Actor,
+    t: &str,
+    gid: &str,
+    workers: &[&str],
+) {
+    use autobahn_server::service::NewGroup;
+    svc.create_group(
+        lead,
+        &NewGroup {
+            task: t.into(),
+            group: gid.into(),
+            repo: "https://example.com/acme/web.git".into(),
+            base_commit: "93d4dfc0123456789abcdef0123456789abcdef0".into(),
+            handoff_id: None,
+            prompt_sha256: "a".repeat(64),
+            task_text_sha256: "b".repeat(64),
+            workers: workers.iter().map(|w| w.to_string()).collect(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn task_page_group_shows_tiers_ties_unreviewed_and_no_choice() {
+    use autobahn_server::service::NewSelection;
+
+    let w = world(&["SECRET"]).await;
+    let svc = &w.svc;
+    let alice = svc.authenticate(&w.token).await.unwrap();
+    let (lead, _) = svc
+        .create_token("alice", Some("claude-code"), "laptop")
+        .await
+        .unwrap();
+    let (pi, _) = svc
+        .create_token("alice", Some("pi-local"), "worker")
+        .await
+        .unwrap();
+    let mk = |title: &str| NewTask {
+        project: "WEB".into(),
+        title: title.into(),
+        state: Some(TaskState::Ready),
+        ..Default::default()
+    };
+    let sel = |gid: &str, chosen: Option<String>, ranking: Option<Vec<Vec<String>>>| NewSelection {
+        group: gid.into(),
+        chosen,
+        ranking,
+        reason: "r".into(),
+        agent: "claude-code".into(),
+        model: "opus".into(),
+    };
+
+    // Two tiers, and a third slot whose attempt has no review.
+    let t = task(svc, &alice, mk("Tiers")).await;
+    let gid = "g19a2b3c4-200-1-0a1b2c3d";
+    new_group(svc, &lead, &t, gid, &["pi-local", "pi-local", "pi-local"]).await;
+    let a0 = run_group_slot(
+        svc,
+        &lead,
+        &pi,
+        &t,
+        gid,
+        0,
+        "19a2b3c4-200-1-aaaaaaa0",
+        "task/tier-a",
+        Some(Verdict::Accept),
+        AttemptOutcome::Succeeded,
+    )
+    .await;
+    let a1 = run_group_slot(
+        svc,
+        &lead,
+        &pi,
+        &t,
+        gid,
+        1,
+        "19a2b3c4-200-1-aaaaaaa1",
+        "task/tier-b",
+        Some(Verdict::Accept),
+        AttemptOutcome::Succeeded,
+    )
+    .await;
+    let a2 = run_group_slot(
+        svc,
+        &lead,
+        &pi,
+        &t,
+        gid,
+        2,
+        "19a2b3c4-200-1-aaaaaaa2",
+        "task/tier-c",
+        None,
+        AttemptOutcome::Succeeded,
+    )
+    .await;
+    let open = group_section(&page(&w, &format!("/t/{t}")).await);
+    assert!(open.contains("unreviewed"), "{open}");
+    // A selection needs every succeeded attempt reviewed.
+    svc.review_attempt(
+        &lead,
+        &t,
+        &a2,
+        &NewReview {
+            agent: Some(AgentInfo {
+                agent: "claude-code".into(),
+                model: Some("opus".into()),
+                ..Default::default()
+            }),
+            ..serde_json::from_value(
+                serde_json::json!({"verdict": "reject", "findings": ["wrong"]}),
+            )
+            .unwrap()
+        },
+    )
+    .await
+    .unwrap();
+    svc.select_attempt(&lead, &sel(gid, Some(a0.clone()), None))
+        .await
+        .unwrap();
+    let got = group_section(&page(&w, &format!("/t/{t}")).await);
+    assert!(got.contains("Tier 1: "), "{got}");
+    assert!(got.contains("Tier 2: "), "{got}");
+    assert!(!got.contains("<ol>"), "{got}");
+    assert!(
+        got.contains(&a1) && got.contains(&a2) || got.contains(&a1),
+        "{got}"
+    );
+
+    // A tie: both attempts in tier 1, joined by a comma.
+    let t = task(svc, &alice, mk("Tie")).await;
+    let gid = "g19a2b3c4-201-1-0a1b2c3d";
+    new_group(svc, &lead, &t, gid, &["pi-local", "pi-local"]).await;
+    let b0 = run_group_slot(
+        svc,
+        &lead,
+        &pi,
+        &t,
+        gid,
+        0,
+        "19a2b3c4-201-1-bbbbbbb0",
+        "task/tie-a",
+        Some(Verdict::Accept),
+        AttemptOutcome::Succeeded,
+    )
+    .await;
+    let b1 = run_group_slot(
+        svc,
+        &lead,
+        &pi,
+        &t,
+        gid,
+        1,
+        "19a2b3c4-201-1-bbbbbbb1",
+        "task/tie-b",
+        Some(Verdict::Accept),
+        AttemptOutcome::Succeeded,
+    )
+    .await;
+    svc.select_attempt(
+        &lead,
+        &sel(
+            gid,
+            Some(b0.clone()),
+            Some(vec![vec![b0.clone(), b1.clone()]]),
+        ),
+    )
+    .await
+    .unwrap();
+    let got = group_section(&page(&w, &format!("/t/{t}")).await);
+    assert!(got.contains("Tier 1: "), "{got}");
+    assert!(!got.contains("Tier 2"), "{got}");
+    assert!(got.contains("</code>, <code>"), "{got}");
+
+    // No choice: nothing accepted, so the selection names none.
+    let t = task(svc, &alice, mk("None")).await;
+    let gid = "g19a2b3c4-202-1-0a1b2c3d";
+    new_group(svc, &lead, &t, gid, &["pi-local"]).await;
+    run_group_slot(
+        svc,
+        &lead,
+        &pi,
+        &t,
+        gid,
+        0,
+        "19a2b3c4-202-1-ccccccc0",
+        "task/none-a",
+        Some(Verdict::Reject),
+        AttemptOutcome::Succeeded,
+    )
+    .await;
+    svc.select_attempt(&lead, &sel(gid, None, None))
+        .await
+        .unwrap();
+    let got = group_section(&page(&w, &format!("/t/{t}")).await);
+    assert!(got.contains("Chosen: none"), "{got}");
+    assert!(!got.contains("Tier 1"), "{got}");
+}
+
+#[tokio::test]
+async fn task_page_group_shows_replaced_slot_and_escaped_abandon_reason() {
+    let w = world(&["SECRET"]).await;
+    let svc = &w.svc;
+    let alice = svc.authenticate(&w.token).await.unwrap();
+    let (lead, _) = svc
+        .create_token("alice", Some("claude-code"), "laptop")
+        .await
+        .unwrap();
+    let t = task(
+        svc,
+        &alice,
+        NewTask {
+            project: "WEB".into(),
+            title: "Abandon".into(),
+            state: Some(TaskState::Ready),
+            ..Default::default()
+        },
+    )
+    .await;
+    let gid = "g19a2b3c4-203-1-0a1b2c3d";
+    new_group(svc, &lead, &t, gid, &["pi-local"]).await;
+    let (pi, _) = svc
+        .create_token("alice", Some("pi-local"), "worker")
+        .await
+        .unwrap();
+    let job = "19a2b3c4-203-1-ddddddd0";
+    run_group_slot(
+        svc,
+        &lead,
+        &pi,
+        &t,
+        gid,
+        0,
+        job,
+        "task/old",
+        None,
+        AttemptOutcome::Failed,
+    )
+    .await;
+    svc.add_group_jobs(&lead, gid, "req-1", &["pi-local".to_string()], Some(job))
+        .await
+        .unwrap();
+    let before = group_section(&page(&w, &format!("/t/{t}")).await);
+    assert!(before.contains(&format!("re-runs {job}")), "{before}");
+    svc.abandon_group(&lead, gid, "no <i>good</i>")
+        .await
+        .unwrap();
+    let got = group_section(&page(&w, &format!("/t/{t}")).await);
+    assert!(got.contains("abandoned"), "{got}");
+    assert!(got.contains("no &#60;i&#62;good&#60;/i&#62;"), "{got}");
+    assert!(!got.contains("<i>good"), "{got}");
 }

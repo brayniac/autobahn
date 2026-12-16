@@ -55,9 +55,9 @@
 <h3>Selection</h3>
 <p class="muted">{{ sel.created_at }} · {{ sel.selected_by }}</p>
 <p>Chosen: {% if let Some(c) = sel.chosen %}<code>{{ c }}</code>{% else %}none{% endif %}</p>
-{% if !sel.tiers.is_empty() %}<ol>
+{% if !sel.tiers.is_empty() %}<ul>
 {% for t in sel.tiers %}<li>Tier {{ t.rank }}: {% for a in t.attempts %}{% if !loop.first %}, {% endif %}<code>{{ a }}</code>{% endfor %}</li>
-{% endfor %}</ol>{% endif %}
+{% endfor %}</ul>{% endif %}
 <p>{{ sel.reason }}</p>
 {% else %}<p class="muted">No selection yet.</p>{% endif %}
 </section>
