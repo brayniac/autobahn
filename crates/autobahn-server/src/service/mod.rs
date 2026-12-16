@@ -13,6 +13,7 @@ mod journal;
 mod memories;
 mod memory_conflicts;
 mod memory_lint;
+mod memory_search;
 mod memory_similarity;
 mod merge;
 mod projects;
@@ -26,9 +27,10 @@ pub use attention::{
     ATTENTION_KINDS, AttentionItem, CatchUp, CatchUpEvent, CatchUpQuery, HandoffSummary, Holding,
 };
 pub use auth::{ActorSettings, LAST_USED_INTERVAL_MS, TokenInfo};
-pub use docs::DocScope;
+pub use docs::{DocScope, KnowledgeQuery};
 pub use groups::{GroupJobsAdded, MAX_GROUP_SLOTS, NewGroup};
 pub use memories::{MemoryReview, MemoryReviewAction, MemoryRoute, NewMemory};
+pub use memory_search::MemoryFilter;
 pub use merge::MergeOptions;
 pub use projects::validate_key as validate_project_key;
 pub use selections::{MAX_LISTED_GROUPS, NewSelection};

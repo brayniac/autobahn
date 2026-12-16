@@ -257,10 +257,11 @@ impl Candidate {
     }
 }
 
-/// Which memories a new one is compared with: those of the same user at
+/// Which memories a new one is compared with, and which a search in a
+/// project or customer covers: those of the same user at
 /// `user` scope, otherwise those of the same customer whose scope overlaps
 /// the target's.
-struct Domain<'a> {
+pub(super) struct Domain<'a> {
     target: &'a Target,
     /// The project and those repositories listed on it, or the repository
     /// and the projects that list it.
@@ -269,7 +270,7 @@ struct Domain<'a> {
 }
 
 impl<'a> Domain<'a> {
-    async fn of(conn: &mut SqliteConnection, target: &'a Target) -> Result<Self> {
+    pub(super) async fn of(conn: &mut SqliteConnection, target: &'a Target) -> Result<Self> {
         let mut domain = Self {
             target,
             projects: target.project_id.iter().cloned().collect(),
@@ -300,7 +301,7 @@ impl<'a> Domain<'a> {
         Ok(domain)
     }
 
-    fn push(&self, qb: &mut QueryBuilder<Sqlite>) {
+    pub(super) fn push(&self, qb: &mut QueryBuilder<Sqlite>) {
         if self.target.scope == MemoryScope::User {
             qb.push(" AND m.scope = 'user' AND m.user_id = ")
                 .push_bind(self.target.user_id.clone());
@@ -319,7 +320,7 @@ impl<'a> Domain<'a> {
     }
 }
 
-fn push_list(qb: &mut QueryBuilder<Sqlite>, items: &[String]) {
+pub(super) fn push_list(qb: &mut QueryBuilder<Sqlite>, items: &[String]) {
     qb.push("(");
     let mut list = qb.separated(", ");
     for item in items {

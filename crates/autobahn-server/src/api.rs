@@ -442,7 +442,8 @@ struct SearchQ {
     q: String,
     customer: Option<String>,
     project: Option<String>,
-    /// Comma-separated sources (`doc`, `handoff`, `review`, `journal`). Default all.
+    /// Comma-separated sources (`doc`, `handoff`, `review`, `journal`,
+    /// `memory`). Default all.
     sources: Option<String>,
     limit: Option<i64>,
 }
