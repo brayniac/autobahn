@@ -9117,7 +9117,7 @@ next job's prompt, so no two jobs share a prompt and `dpo_attempts.jsonl`
 is empty for attempts the client records.
 
 Attempt groups ("Attempt groups"; the server and client parts are
-implemented, the export is not) let one dispatch start several jobs from one
+implemented, including the `groups.jsonl` export) let one dispatch start several jobs from one
 base with one prompt.
 
 ## Attempt groups

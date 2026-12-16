@@ -648,13 +648,15 @@ async fn main() -> anyhow::Result<()> {
             };
             let c = autobahn_server::dataset::export(&svc, &dir, &opts).await?;
             println!(
-                "{} attempts: {} sft, {} model mismatch, {} dpo_attempts, {} dpo_handoff, {} claims written to {}",
+                "{} attempts: {} sft, {} model mismatch, {} dpo_attempts, {} dpo_handoff, {} claims, {} groups ({} group pairs) written to {}",
                 c.attempts,
                 c.sft,
                 c.model_mismatch,
                 c.dpo_attempts,
                 c.dpo_handoff,
                 c.claims,
+                c.groups,
+                c.dpo_group_pairs,
                 dir.display()
             );
             for (why, n) in &c.skipped {
