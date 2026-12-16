@@ -356,9 +356,12 @@ Implementation task 4 (AB-538, branch `task/ab-538`), the client's re-run
 and added slots: `Dispatcher::add_slots` in
 `crates/autobahn-client/src/groups.rs`, reached by `dispatch` with `group`
 and `workers` (and `replaces`). The `add_group_jobs` request id is kept in
-the group file's `pending_add` until the server answers. Tests:
-`a_rerun_slot_replaces_a_failed_one` and `slots_are_added_to_an_open_group`
-in `crates/autobahn-client/tests/supervisor/groups.rs`.
+the group file's `pending_add` until the server answers. Tests in
+`crates/autobahn-client/tests/supervisor/groups.rs`:
+`a_rerun_slot_replaces_a_failed_one`, `slots_are_added_to_an_open_group`,
+`adding_a_slot_checks_the_prompt_length_first`,
+`a_lost_add_group_jobs_is_repeated_with_the_same_arguments`, and
+`dispatch_refuses_invalid_group_argument_combinations`.
 
 ## Prior work
 

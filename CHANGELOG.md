@@ -136,7 +136,6 @@ package when that version is new.
   order: upgrade `researcher` before leads decline flags, and hold the
   researcher actor (`AB-551`) when deploying the updated flag body so newly
   posted flags arrive as proposed tasks.
->>>>>>> origin/main
 
 ## 0.1.28 - 2026-12-15
 
