@@ -878,3 +878,278 @@ async fn search_knowledge_sources_work_over_mcp_and_http_api() {
         .unwrap();
     assert_eq!(bad.status(), 400);
 }
+
+/// The result of a call that must succeed.
+async fn ok(
+    c: &RunningService<rmcp::RoleClient, ClientConfig>,
+    tool: &'static str,
+    args: Value,
+) -> Value {
+    let r = call(c, tool, args).await;
+    assert_ne!(r.is_error, Some(true), "{tool}: {}", text(&r));
+    r.structured_content.unwrap()
+}
+
+/// alice's own login, her interactive agent and her worker, in the project
+/// NW of the invented customer northwind.
+async fn memory_clients(
+    svc: &Service,
+    base: &str,
+) -> [RunningService<rmcp::RoleClient, ClientConfig>; 3] {
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "northwind", "Northwind")
+        .await
+        .unwrap();
+    svc.add_member("northwind", "alice").await.unwrap();
+    svc.create_project(&alice, "northwind", "NW", "NW", "", None)
+        .await
+        .unwrap();
+    let worker = autobahn_server::service::ActorSettings {
+        can_accept: false,
+        ..Default::default()
+    };
+    let (_, person) = svc.create_token("alice", None, "").await.unwrap();
+    let (_, lead) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let (_, worker) = svc
+        .create_token_with("alice", Some("pi"), "", worker)
+        .await
+        .unwrap();
+    [
+        connect(base, &person).await,
+        connect(base, &lead).await,
+        connect(base, &worker).await,
+    ]
+}
+
+#[tokio::test]
+async fn no_memory_write_tool_returns_the_body() {
+    let (svc, base) = serve().await;
+    let [person, lead, worker] = memory_clients(&svc, &base).await;
+
+    // By type: no field of either result is called body.
+    for schema in [
+        schemars::schema_for!(autobahn_server::model::MemoryAck),
+        schemars::schema_for!(autobahn_server::model::MemoryReviewAck),
+    ] {
+        let schema = schema.as_value().to_string();
+        assert!(schema.contains("\"updated_at\""), "{schema}");
+        assert!(!schema.contains("\"body\""), "{schema}");
+    }
+
+    // By text, for every action and both outcomes of a write.
+    let write = |description: &str, body: &str| {
+        json!({
+            "scope": "project", "project": "NW", "mem_type": "project",
+            "description": description, "body": body,
+            "source_kind": "conversation", "source_ref": "session:1",
+        })
+    };
+    let quiet = |tool: &str, v: &Value| {
+        let t = v.to_string();
+        assert!(v.get("body").is_none(), "{tool}: {t}");
+        assert!(!t.contains("bodytext"), "{tool}: {t}");
+    };
+    let active = ok(
+        &lead,
+        "write_memory",
+        write("Staging runs on quokka", "bodytext one"),
+    )
+    .await;
+    quiet("write_memory", &active);
+    assert_eq!(active["status"], "active");
+    assert_eq!(active["authority"], "agent");
+    assert_eq!(active["description"], "Staging runs on quokka");
+    let overlapping = ok(
+        &lead,
+        "write_memory",
+        write(
+            "Staging runs on quokka since the numbat migration",
+            "bodytext of the second memory",
+        ),
+    )
+    .await;
+    quiet("write_memory", &overlapping);
+    assert_eq!(
+        overlapping["possible_conflicts"][0]["id"], active["id"],
+        "{overlapping}"
+    );
+    let proposed = ok(
+        &worker,
+        "write_memory",
+        write("Wombat needs a warm cache", "bodytext three"),
+    )
+    .await;
+    quiet("write_memory", &proposed);
+    assert_eq!(proposed["status"], "proposed");
+
+    let id = &proposed["id"];
+    let accept = json!({
+        "id": id, "action": "accept", "updated_at": proposed["updated_at"],
+        "body": "bodytext four",
+    });
+    let accepted = ok(&lead, "review_memory", accept).await;
+    quiet("accept", &accepted);
+    assert_eq!(accepted["status"], "active");
+    for (action, reason, status) in [
+        ("flag_stale", Some("The cache moved"), "active"),
+        ("verify", None, "active"),
+        ("retract", Some("No longer true"), "retracted"),
+    ] {
+        let args = json!({ "id": id, "action": action, "reason": reason });
+        let r = ok(&lead, "review_memory", args).await;
+        quiet(action, &r);
+        assert_eq!(r["status"], status, "{action}");
+        assert_eq!(r["needs_verification"], action == "flag_stale");
+    }
+
+    // An owner rule from the agent waits for the person.
+    let mut rule = write("Deploys happen on Tuesdays", "bodytext five");
+    rule["authority"] = json!("owner");
+    let rule = ok(&lead, "write_memory", rule).await;
+    assert_eq!(rule["status"], "proposed");
+    let accept = json!({
+        "id": rule["id"], "action": "accept", "updated_at": rule["updated_at"],
+    });
+    let refused = call(&lead, "review_memory", accept.clone()).await;
+    assert_eq!(refused.is_error, Some(true), "{}", text(&refused));
+    assert!(text(&refused).contains("human actor"), "{}", text(&refused));
+    let accepted = ok(&person, "review_memory", accept).await;
+    quiet("accept", &accepted);
+    assert_eq!(accepted["status"], "active");
+
+    // The text is there for get_memory.
+    let m = ok(&lead, "get_memory", json!({ "id": id })).await;
+    assert_eq!(m["body"], "bodytext four");
+}
+
+#[tokio::test]
+async fn get_memory_over_mcp_takes_detail_and_include_chain() {
+    let (svc, base) = serve().await;
+    let [_, lead, _] = memory_clients(&svc, &base).await;
+    let write = |description: &str, replaces: Option<&Value>| {
+        json!({
+            "scope": "customer", "customer": "northwind", "mem_type": "reference",
+            "description": description, "body": "A body.",
+            "source_kind": "conversation", "source_ref": "session:1",
+            "supersedes_id": replaces,
+        })
+    };
+    let old = ok(&lead, "write_memory", write("Old dashboard", None)).await;
+    let new = ok(
+        &lead,
+        "write_memory",
+        write("New dashboard", Some(&old["id"])),
+    )
+    .await;
+    assert_eq!(new["supersedes_id"], old["id"]);
+
+    let m = ok(&lead, "get_memory", json!({ "id": old["id"] })).await;
+    assert_eq!(m["status"], "superseded");
+    assert_eq!(m["current_id"], new["id"]);
+    assert_eq!(m["replacement"]["description"], "New dashboard");
+    assert_eq!(m["supersedes"], Value::Null);
+    assert!(m.get("events_total").is_none(), "{m}");
+    assert_eq!(m["source"]["kind"], "conversation");
+
+    let args = json!({ "id": new["id"], "include_chain": false });
+    let m = ok(&lead, "get_memory", args).await;
+    for field in ["current_id", "supersedes", "replacement"] {
+        assert!(m.get(field).is_none(), "{field}: {m}");
+    }
+    assert_eq!(
+        m["supersedes_id"], old["id"],
+        "the memory's own field stays"
+    );
+
+    // 2 events from the write, then 12.
+    for _ in 0..12 {
+        let args = json!({ "id": new["id"], "action": "verify" });
+        ok(&lead, "review_memory", args).await;
+    }
+    let count = |m: &Value| m["events"].as_array().unwrap().len();
+    let m = ok(&lead, "get_memory", json!({ "id": new["id"] })).await;
+    assert_eq!(count(&m), 14);
+    let last = m["events"][13]["id"].clone();
+    let args = json!({ "id": new["id"], "detail": "brief" });
+    let m = ok(&lead, "get_memory", args).await;
+    assert_eq!((count(&m), &m["events_total"]), (10, &json!(14)));
+    assert_eq!(m["events"][9]["id"], last, "the newest are kept");
+    assert_eq!(m["body"], "A body.");
+}
+
+/// The new arguments reach the search, and a call without them gets the
+/// fields it got before on every other source.
+#[tokio::test]
+async fn search_knowledge_takes_the_memory_arguments_over_mcp() {
+    let (svc, base) = serve().await;
+    let [_, lead, worker] = memory_clients(&svc, &base).await;
+    let doc = json!({
+        "project": "NW", "path": "notes", "title": "Notes", "body": "## A\nquokka",
+    });
+    ok(&lead, "write_doc", doc).await;
+    for (client, description) in [(&lead, "Quokka is active"), (&worker, "A quokka waits")] {
+        let args = json!({
+            "scope": "project", "project": "NW", "mem_type": "project",
+            "description": description, "body": "A body.",
+            "source_kind": "conversation", "source_ref": "session:1",
+            "allow_similar": true,
+        });
+        ok(client, "write_memory", args).await;
+    }
+    let search = async |args: Value| -> Vec<Value> {
+        let v = ok(&lead, "search_knowledge", args).await;
+        v["items"].as_array().unwrap().clone()
+    };
+    let titles = |items: &[Value]| -> Vec<String> {
+        items
+            .iter()
+            .map(|h| h["title"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let items = search(json!({ "query": "quokka", "project": "NW" })).await;
+    assert_eq!(titles(&items), ["Notes", "Quokka is active"]);
+    let mut fields: Vec<&String> = items[0].as_object().unwrap().keys().collect();
+    fields.sort();
+    assert_eq!(
+        fields,
+        [
+            "customer",
+            "path",
+            "project",
+            "section_heading",
+            "section_text",
+            "section_truncated",
+            "snippet",
+            "source",
+            "title"
+        ]
+    );
+
+    let args = json!({
+        "sources": ["memory"], "project": "NW", "status": ["active", "proposed"],
+        "author": "alice/pi", "tainted": false, "scope": "project",
+        "mem_type": "project", "detail": "full", "limit": 5,
+    });
+    let items = search(args).await;
+    assert_eq!(titles(&items), ["A quokka waits"]);
+    assert_eq!(items[0]["memory"]["status"], "proposed");
+    assert_eq!(items[0]["memory"]["body"], "A body.");
+    let items = search(json!({ "sources": ["memory"] })).await;
+    assert_eq!(titles(&items), ["Quokka is active"]);
+    assert!(items[0]["memory"].get("body").is_none(), "{items:?}");
+    assert!(search(json!({ "stale_only": true })).await.is_empty());
+    let items = search(json!({ "sources": ["memory"], "repo": "o/r" })).await;
+    assert!(items.is_empty());
+
+    for args in [
+        json!({ "project": "NW" }),
+        json!({ "query": "quokka", "sources": ["doc"], "tainted": true }),
+    ] {
+        let r = call(&lead, "search_knowledge", args).await;
+        assert_eq!(r.is_error, Some(true), "{}", text(&r));
+    }
+}

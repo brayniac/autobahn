@@ -5,6 +5,8 @@
 //! the actor's kind and intake settings there, so a worker whose
 //! `can_accept` was cleared after it authenticated is refused.
 
+use schemars::JsonSchema;
+use serde::Deserialize;
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
@@ -38,7 +40,7 @@ const FRESH_DAYS: [(MemoryType, i64); 4] = [
 ];
 
 /// Follows `SELECT` and the expression of [`push_stale`].
-const MEMORY_SELECT: &str = " AS stale, m.id, m.scope, m.user_id, m.customer_id, m.project_id, \
+pub(super) const MEMORY_SELECT: &str = " AS stale, m.id, m.scope, m.user_id, m.customer_id, m.project_id, \
     c.slug AS customer, p.key AS project, m.repo_norm AS repo, m.mem_type, m.authority, m.status, \
     m.description, m.body, m.source_kind, m.source_ref, m.source_task_id, \
     m.expires_with_source_task, m.tainted, an.display AS author, m.author_model, m.created_at, \
@@ -55,7 +57,7 @@ const MEMORY_SELECT: &str = " AS stale, m.id, m.scope, m.user_id, m.customer_id,
 
 /// Whether the memory `m` is stale at `now`: it is active, and was flagged or
 /// was last verified too long ago.
-fn push_stale(qb: &mut QueryBuilder<Sqlite>, now: i64) {
+pub(super) fn push_stale(qb: &mut QueryBuilder<Sqlite>, now: i64) {
     qb.push("(m.status = 'active' AND (m.needs_verification = 1 OR ")
         .push_bind(now)
         .push(" - m.last_verified_at > 86400000 * COALESCE(m.reverify_after_days, CASE m.mem_type");
@@ -125,7 +127,8 @@ pub struct NewMemory {
     pub route: MemoryRoute,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
 pub enum MemoryReviewAction {
     /// Activate a proposed memory.
     Accept,
@@ -394,7 +397,7 @@ fn stored<T>(parse: fn(&str) -> Option<T>, text: &str) -> Result<T> {
     parse(text).ok_or_else(|| Error::Other(anyhow::anyhow!("unknown stored value {text:?}")))
 }
 
-fn normalize_repo(raw: &str) -> Result<String> {
+pub(super) fn normalize_repo(raw: &str) -> Result<String> {
     let repo = autobahn_types::repo::normalize_project_repo(raw);
     check_text("repo", &repo, MAX_REPO, false)?;
     if !repo.contains('/') || repo.chars().any(char::is_whitespace) {

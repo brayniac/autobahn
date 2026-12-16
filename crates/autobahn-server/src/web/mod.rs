@@ -1558,3 +1558,81 @@ mod rel_age_tests {
         assert_eq!(rel_age(NOW - HOUR, NOW), "just now");
     }
 }
+
+#[cfg(test)]
+mod viewer_tests {
+    use super::viewer;
+    use crate::error::Error;
+    use crate::model::{
+        Detail, KnowledgeSource, MemoryScope, MemorySourceKind, MemoryStatus, MemoryType,
+    };
+    use crate::service::{DocScope, KnowledgeQuery, MemoryFilter, MemoryRoute, NewMemory, Service};
+
+    /// The UI has no login, so no service method may give its actor, an
+    /// admin, the text of a person's own memory.
+    #[tokio::test]
+    async fn the_viewer_reads_no_user_scoped_memory() {
+        let svc = Service::open("sqlite::memory:").await.unwrap();
+        let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+        svc.create_customer(None, "northwind", "Northwind")
+            .await
+            .unwrap();
+        svc.add_member("northwind", "alice").await.unwrap();
+        let write = async |scope: MemoryScope, customer: Option<&str>, description: &str| {
+            let new = NewMemory {
+                scope,
+                customer: customer.map(String::from),
+                project: None,
+                repo: None,
+                mem_type: MemoryType::Feedback,
+                authority: None,
+                description: description.into(),
+                body: "quokka body".into(),
+                source_kind: MemorySourceKind::Conversation,
+                source_ref: "session:1".into(),
+                task: None,
+                expires_with_source_task: false,
+                model: None,
+                reverify_after_days: None,
+                supersedes_id: None,
+                confirm_supersede_owner: false,
+                allow_similar: true,
+                distinct_reason: None,
+                route: MemoryRoute::Api,
+            };
+            svc.write_memory(&alice, new).await.unwrap().id
+        };
+        let own = write(MemoryScope::User, None, "private quokka").await;
+        let shared = write(MemoryScope::Customer, Some("northwind"), "shared quokka").await;
+
+        let search = async |actor, query: Option<&str>| -> Vec<String> {
+            let q = KnowledgeQuery {
+                query: query.map(String::from),
+                scope: DocScope::default(),
+                sources: vec![KnowledgeSource::Memory],
+                memory: MemoryFilter {
+                    status: vec![
+                        MemoryStatus::Proposed,
+                        MemoryStatus::Active,
+                        MemoryStatus::Superseded,
+                        MemoryStatus::Retracted,
+                    ],
+                    ..Default::default()
+                },
+                detail: Detail::Full,
+                limit: 100,
+            };
+            let hits = svc.search(actor, &q).await.unwrap();
+            hits.into_iter().map(|h| h.memory.unwrap().id).collect()
+        };
+        let v = viewer();
+        for query in [None, Some("quokka")] {
+            // It is an admin: it reads the customer's memory.
+            assert_eq!(search(&v, query).await, std::slice::from_ref(&shared));
+            assert_eq!(search(&alice, query).await.len(), 2);
+        }
+        assert!(svc.get_memory(&v, &shared).await.is_ok());
+        let e = svc.get_memory(&v, &own).await.unwrap_err();
+        assert!(matches!(e, Error::NotFound(_)), "{e}");
+    }
+}

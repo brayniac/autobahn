@@ -78,8 +78,8 @@ same audit record whichever interface it came through.
   current. See "Handoffs" below.
 - **doc**: markdown scoped to a customer or a project, addressed by a path such
   as `architecture/overview`. Every write creates a `doc_version`. Atomic
-  cross-agent memories are designed separately in
-  [docs/memory.md](memory.md) (AB-585, design only).
+  cross-agent memories are separate; see "Shared memory" below and
+  [docs/memory.md](memory.md).
 - **event**: append-only log of every mutation, with actor, scope and a JSON
   payload. Activity feeds, project briefs and task history are read from it.
 
@@ -11048,8 +11048,8 @@ target project.
 
 `Service::write_memory`, `Service::review_memory` (`accept`, `retract`,
 `verify` and `flag_stale`) and `Service::get_memory` (`service/memories.rs`)
-implement the rules of `docs/memory.md` Sections 2 to 5. No MCP tool, HTTP
-route or command calls them yet.
+implement the rules of `docs/memory.md` Sections 2 to 5. The MCP tools of the
+same names call them; no HTTP route or command does.
 
 - **One transaction.** Each method resolves its customer, project and task,
   makes its checks and writes in one transaction. `find_customer`,
@@ -11101,6 +11101,34 @@ route or command calls them yet.
   Activating such a memory after its task closed flags it at once.
 
 `tests/memories.rs` has a test for each attempt of the walkthrough in Section 2.
+
+### Memories in `search_knowledge`
+
+`Service::search` (`service/docs.rs`) takes a `KnowledgeQuery` and is what the
+`search_knowledge` tool calls; `search_knowledge_sources` is the same without
+memory filters. Memories are the source `memory`
+(`service/memory_search.rs`). `docs/memory.md` Section 7 has the arguments and
+the fields of a hit.
+
+- **Order.** Memories are ranked with `bm25(memories_fts, 0.0, 2.0, 1.0)` and
+  alternate with the hits of `doc_sections_fts`, whose best hit is first. BM25
+  depends on the row count, word frequencies and text lengths of its table, so
+  a score from one table says nothing about one from the other. With `limit`
+  10, at most 5 hits are memories when the other sources have 5 or more.
+- **Text is read for returned hits only.** In one read transaction, the ids of
+  up to `limit` memories are selected, then the other sources are searched
+  with the limit that alternating leaves them, then the text and snippets of
+  the memories that fit are read.
+- **Default.** Only `active` memories, in the default results of every search.
+- **Scope.** `project` covers what applies in the project (its memories, its
+  repositories', its customer's and the caller's own `user`-scoped ones), as
+  Section 6 of `docs/memory.md` delivers. Docs differ: a project search finds
+  no customer-level doc.
+- **Filters** apply to memories only. Set with `sources` omitted, they leave
+  the other sources out; set with another source, the call is refused.
+- **Web UI.** `viewer()` is an admin whose user id belongs to no user, so
+  `push_memory_visible` gives it no `user`-scoped memory. A test in
+  `web/mod.rs` reads as that actor, and one in `tests/web.rs` checks the pages.
 
 ## Knowledge search
 
@@ -11180,6 +11208,9 @@ reviews so a task title does not make unrelated findings match), `heading` and
   searchable words (such as `-`) returns an empty list after validating any
   explicit scope. `search_tasks` keeps its separate `fts_query` with AND
   semantics.
+- **Memories** are a fifth source with a table of their own, `memories_fts`;
+  see "Memories in `search_knowledge`" above. The rest of this section is about
+  the four sources in `doc_sections_fts`.
 - **Ranking, visibility and results**: `search_knowledge` (and
   `search_knowledge_sources`, exposed via the MCP `sources` array and
   `GET /api/search?sources=`) ranks matching rows in a CTE with
@@ -11191,7 +11222,7 @@ reviews so a task title does not make unrelated findings match), `heading` and
   proposed-task exclusion (`t.proposed = 0`, checked at
   query time so accepting a task makes its handoff and reviews findable without
   reindexing), `sources` filtering (`doc`, `handoff`, `review`, `journal`; empty
-  means all), and project or customer scope filters apply inside the CTE before
+  means all, and memories), and project or customer scope filters apply inside the CTE before
   deduplication and `LIMIT`. `ROW_NUMBER() OVER (PARTITION BY CASE source
   WHEN 'doc' THEN 'd:' || source_id WHEN 'journal' THEN 'j:' || source_id ELSE
   't:' || task_id END ORDER BY score ASC, ...)` keeps at most one hit per doc,
@@ -11306,7 +11337,7 @@ repository, the commits and the counts, and no paths or text.
 match the current version, the write fails with a conflict and the caller
 must re-read. Agents are told to always pass it. The design for shared
 agent memories on top of the same SQLite store is in
-[docs/memory.md](memory.md) (AB-585, not yet implemented).
+[docs/memory.md](memory.md), whose status line says which parts are built.
 
 The server opens a pool of connections (8) over one SQLite file in WAL
 mode. Readers do not block the writer, but only one connection writes at
@@ -11416,7 +11447,8 @@ a copy of a live database rather than the live file.
 | `write_handoff`, `list_handoffs` | Checkpoint a task you hold, and read a task's handoffs. |
 | `list_attempts`, `review_attempt` | A task's worker runs, and a structured review of one. |
 | `select_attempt`, `list_groups`, `get_group` | Choose among an attempt group's attempts, and read groups, their attempts and the selection. See "Attempt groups". |
-| `search_knowledge` | Full-text search over knowledge docs, each task's latest handoff, review findings and synced journal entries (OR with stopwords, weighted BM25, optional `sources` filter, at most one hit per doc, one per journal entry and one per task). See "Knowledge search". |
+| `search_knowledge` | Full-text search over knowledge docs, each task's latest handoff, review findings, synced journal entries and shared memories (OR with stopwords, weighted BM25, optional `sources` filter, at most one hit per doc, one per journal entry and one per task). Has filters for memories, and lists them without a query. `detail` brief (default) or full, for memory hits. See "Knowledge search". |
+| `write_memory`, `review_memory`, `get_memory` | Shared memories: write or propose one; accept, retract, verify or flag one; read one with its history. See "Shared memory: service". |
 | `list_docs`, `read_doc`, `write_doc` | Knowledge base docs. |
 | `attention` | Everything waiting on a person across visible projects. See "Attention and catch-up". |
 | `catch_up` | Structured events since a time, an event id or your last catch-up, plus who holds what. See "Attention and catch-up". |
@@ -11438,6 +11470,8 @@ Write tools return an acknowledgement and never the text the caller sent:
 | `select_attempt` | `id`, `group`, `task`, `chosen`, `ranking`, `handoff_id`, `task_state`, `created_at`. No reason. |
 | `review_attempt` | `id`, `attempt`, `reviewer`, `verdict`, `findings` and `claims` as counts, `created_at`. No findings, claims or corrected handoff. |
 | `write_doc` | The doc summary (path, title, version). The body is not in the result. |
+| `write_memory` | `id`, `scope` and its target, `mem_type`, `authority`, `status`, `description`, `tainted`, `supersedes_id`, `updated_at`, `possible_conflicts`. No `body`. A refusal as a conflict is an error that quotes the existing memory, body included, because the caller has to compare the two. |
+| `review_memory` | `id`, `status`, `scope` and its target, `authority`, `last_verified_at`, `needs_verification`, `superseded_id`, `previously_superseded_id`, `updated_at`. No `body`. |
 | `claim_task`, `release_task`, `log_progress` | The whole task (`claim_task` also the latest handoff). The client reads the lease from them. |
 
 The client's `checkpoint` returns `committed`, `code`, `handoff` as
@@ -11450,6 +11484,8 @@ Read tools take `detail`: `brief` or `full`.
 | Tool | Default | Brief | Full |
 |---|---|---|---|
 | `get_task` | full | The task, the latest handoff without its body, the newest 10 history events, `history_total` and `history_counts` per kind. | The task, the latest handoff and the whole history. |
+| `get_memory` | full | The memory with its body, the newest 10 events and `events_total`. | The memory and all its events. |
+| `search_knowledge` | brief | Memory hits without `body`. Other hits are the same for both. | Memory hits with `body`. |
 | `search_tasks` | brief | `ref`, `project`, `title`, `state`, `priority`, `assignee`, `workstream`, `labels`, `lease_holder` and `excerpt` (the first 200 characters of the body). | Whole tasks. |
 | `project_brief` | brief | `open_tasks` as the brief above and the newest 5 events. | Whole tasks and the newest 20 events. |
 | `job_status` (client) | full for one job, brief for the list | Identity, `state`, `phase`, `end`, `attempt`, `code`, `base_commit`, `branch`, `warnings`, `error`, `queue`, `deadline_ms`; for one job `handoff` holds its id and the Left to do and Open questions sections; in a list there is no `handoff`. | The whole job with its handoff body. |
