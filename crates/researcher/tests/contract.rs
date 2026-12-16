@@ -453,6 +453,93 @@ fn a_held_actors_flag_is_proposed() {
     assert_eq!((&t["priority"], &t["proposed"]), (&json!(2), &json!(true)));
 }
 
+/// `get_task` on a held actor's flags: an accept is relevant, a decline is
+/// not relevant, each with the lead's progress note as the reason; an accept
+/// that a label edit by the held actor re-proposed is waiting; a decline
+/// then an accept before the read is relevant; the answer, once read, stays.
+#[test]
+fn accepts_and_declines_are_read_back() {
+    let (server, finder) = (Server::start(), Finder::new());
+    server
+        .rt
+        .block_on(server.svc.set_actor_intake("lead", Some("finder"), "held"))
+        .unwrap();
+    let ids = [
+        "2612.00001",
+        "2612.00002",
+        "2612.00003",
+        "2612.00004",
+        "2612.00005",
+    ];
+    for id in ids {
+        finder.flag(id, "weak");
+    }
+    assert_eq!(finder.post(&server, 0).created, 5);
+    let refs = ids.map(|id| finder.task_ref(id).unwrap());
+    let accept = |r: &str| {
+        let t = server.task(r);
+        server.lead(
+            "accept_task",
+            json!({"task": r, "updated_at": t["updated_at"]}),
+        );
+    };
+    let decline = |r: &str| server.lead("update_task", json!({"task": r, "state": "canceled"}));
+    let progress =
+        |r: &str, note: &str| server.lead("log_progress", json!({"task": r, "note": note}));
+    // 0: accepted. 1: declined. 2: declined, then accepted. 3: accepted,
+    // then re-proposed by the held actor's label edit. 4: untouched.
+    progress(&refs[0], "Bears on paging.");
+    accept(&refs[0]);
+    progress(&refs[1], "Acts at the scheduler.");
+    decline(&refs[1]);
+    progress(&refs[2], "Changed my mind.");
+    decline(&refs[2]);
+    accept(&refs[2]);
+    accept(&refs[3]);
+    server
+        .finder()
+        .call(
+            "update_task",
+            json!({"task": refs[3], "labels": ["judged-relevant", "research-flag", "research-paging"]}),
+        )
+        .unwrap();
+    assert_eq!(server.task(&refs[3])["proposed"], true);
+    let f = finder.feedback(&server);
+    assert_eq!(
+        (f.read, f.relevant, f.not_relevant, f.none, f.open, f.failed),
+        (5, 2, 1, 0, 2, 0)
+    );
+    let row = |answer: &str, reason: Option<&str>| {
+        Some((
+            "lead/claude-code".to_string(),
+            answer.to_string(),
+            reason.map(str::to_string),
+        ))
+    };
+    assert_eq!(
+        finder.answer(&refs[0]),
+        row("relevant", Some("Bears on paging."))
+    );
+    assert_eq!(
+        finder.answer(&refs[1]),
+        row("not-relevant", Some("Acts at the scheduler."))
+    );
+    assert_eq!(
+        finder.answer(&refs[2]),
+        row("relevant", Some("Changed my mind."))
+    );
+    assert_eq!(finder.answer(&refs[3]), None);
+    assert_eq!(finder.answer(&refs[4]), None);
+    // The lead accepts the re-proposed flag; a decline reversed after the
+    // read does not change a recorded answer.
+    accept(&refs[3]);
+    accept(&refs[1]);
+    let f = finder.feedback(&server);
+    assert_eq!((f.read, f.relevant, f.open), (2, 1, 1));
+    assert_eq!(finder.answer(&refs[3]).unwrap().1, "relevant");
+    assert_eq!(finder.answer(&refs[1]).unwrap().1, "not-relevant");
+}
+
 /// The server's `not found` is recognised: a task missing from a project the
 /// actor can see is recorded as no answer, and one in a project it cannot
 /// see is a failure to try again.

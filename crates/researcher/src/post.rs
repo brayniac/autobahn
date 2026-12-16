@@ -42,7 +42,7 @@ const MAX_TITLE_CHARS: usize = 120;
 
 /// What a task's acceptance criteria say.
 pub const ACCEPTANCE: &str =
-    "Labelled `relevant` or `not-relevant` and moved to done, with a one-sentence summary.";
+    "Accepted if relevant or declined if not, after a one-sentence progress note.";
 
 /// The per-profile label: `research-<profile>`.
 pub fn profile_label(profile: &str) -> String {
@@ -973,11 +973,11 @@ pub fn task_body(paper_id: &str, title: &str, abstract_text: &str, project: &str
          ## Question\n\n\
          Is this paper relevant to {project}, and if so, to which of its problems?\n\n\
          ## How to answer\n\n\
-         1. Add the label `relevant` or `not-relevant`.\n\
-         2. Complete the task with a one-sentence summary: for `relevant`, the problem it \
-         bears on and how; for `not-relevant`, why not (for example, \"acts at the cluster \
-         scheduler, which {project} does not control\").\n\n\
-         A canceled task, or one completed with neither label, is recorded as no answer.\n",
+         - Relevant: add a one-sentence progress note saying which problem the paper bears on \
+         and how, then accept the task.\n\
+         - Not relevant: add a one-sentence progress note saying why not (for example, \"acts \
+         at the cluster scheduler, which {project} does not control\"), then decline the task \
+         (set its state to canceled).\n",
         link = arxiv_link(paper_id),
         title = one_line(title),
         abstract = one_line(abstract_text),
@@ -997,9 +997,17 @@ pub struct Answer {
     pub answered_at: String,
 }
 
-/// The answer in a `get_task` result, or None while the task is open (a
-/// proposed task, in backlog, included).
+/// The answer in a `get_task` result, or None while the task is waiting.
 ///
+/// A task that is open and proposed is waiting, even if it was accepted
+/// before an edit by a held actor made it proposed again. Otherwise, if the
+/// history has a `task_accepted` event or a `task_updated` event with
+/// `declined: true`, the newest of them is the answer: an accept is
+/// `relevant`, a decline `not-relevant` (with or without the label). Its
+/// source and time are that event's actor and time, and its reason is the
+/// newest `progress` note by the same actor at or before it.
+///
+/// A task with neither event is read the old way. An open one has no answer.
 /// A done task is `relevant` or `not-relevant` by its labels; with both or
 /// neither it is `none`. Its reason is the summary of its last
 /// `task_completed` event, and its source that event's actor (else the
@@ -1011,7 +1019,8 @@ pub fn answer(view: &Value) -> Result<Option<Answer>> {
         .get("state")
         .and_then(Value::as_str)
         .context("task has no state")?;
-    if !matches!(state, "done" | "canceled") {
+    let closed = matches!(state, "done" | "canceled");
+    if !closed && task.get("proposed").and_then(Value::as_bool) == Some(true) {
         return Ok(None);
     }
     let history: &[Value] = view
@@ -1020,8 +1029,53 @@ pub fn answer(view: &Value) -> Result<Option<Answer>> {
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let str_at = |e: &Value, k: &str| e.get(k).and_then(Value::as_str).map(str::to_string);
-    // The event that put the task in its state: a completion to it, or an
-    // update whose state changed to it.
+    fn kind(e: &Value) -> Option<&str> {
+        e.get("kind").and_then(Value::as_str)
+    }
+    // History is oldest first.
+    let decided = history
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, e)| match kind(e) {
+            Some("task_accepted") => true,
+            Some("task_updated") => {
+                e.get("data")
+                    .and_then(|d| d.get("declined"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            }
+            _ => false,
+        });
+    if let Some((at, e)) = decided {
+        let actor = str_at(e, "actor");
+        let reason = history[..=at]
+            .iter()
+            .rev()
+            .filter(|n| kind(n) == Some("progress") && str_at(n, "actor") == actor)
+            .find_map(|n| {
+                n.get("data")
+                    .and_then(|d| d.get("note"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            });
+        return Ok(Some(Answer {
+            source: actor.unwrap_or_else(|| "unknown".into()),
+            answer: if kind(e) == Some("task_accepted") {
+                "relevant"
+            } else {
+                "not-relevant"
+            },
+            reason,
+            answered_at: str_at(e, "at")
+                .or_else(|| str_at(task, "updated_at"))
+                .context("event has no time")?,
+        }));
+    }
+    if !closed {
+        return Ok(None);
+    }
     let ended = history.iter().rev().find(|e| {
         let data = e.get("data");
         match e.get("kind").and_then(Value::as_str) {
@@ -1386,6 +1440,182 @@ mod tests {
         assert_eq!(a.reason, None);
         assert_eq!(a.source, "alice/agent");
         assert_eq!(a.answered_at, "2026-12-15T01:05:11Z");
+    }
+
+    /// A task in `state` (proposed or not) with events given as
+    /// (kind, actor, data), at one second apart in order.
+    fn view(state: &str, proposed: bool, events: &[(&str, &str, Value)]) -> Value {
+        let history: Vec<Value> = events
+            .iter()
+            .enumerate()
+            .map(|(i, (kind, actor, data))| {
+                json!({"id": i + 1, "at": format!("2026-12-15T02:00:{i:02}Z"),
+                       "actor": actor, "kind": kind, "data": data})
+            })
+            .collect();
+        json!({"task": {"ref": "NET-1", "state": state, "proposed": proposed,
+                        "labels": ["research-flag"], "updated_at": "2026-12-15T03:00:00Z"},
+               "history": history})
+    }
+
+    fn note(text: &str) -> Value {
+        json!({"note": text})
+    }
+
+    fn accepted() -> Value {
+        json!({"proposed_by": "finder", "state": {"from": "backlog", "to": "backlog"}})
+    }
+
+    fn declined() -> Value {
+        json!({"state": {"from": "backlog", "to": "canceled"}, "declined": true})
+    }
+
+    fn relabelled() -> Value {
+        json!({"labels": {"from": ["research-flag"], "to": ["judged-relevant", "research-flag"]}})
+    }
+
+    #[test]
+    fn an_accept_is_relevant_with_the_note_before_it() {
+        let v = view(
+            "backlog",
+            false,
+            &[
+                ("task_created", "finder", json!({})),
+                ("progress", "lead", note("Bears on paging.")),
+                ("task_accepted", "lead", accepted()),
+            ],
+        );
+        assert_eq!(
+            answer(&v).unwrap(),
+            Some(Answer {
+                source: "lead".into(),
+                answer: "relevant",
+                reason: Some("Bears on paging.".into()),
+                answered_at: "2026-12-15T02:00:02Z".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_decline_is_not_relevant_with_or_without_the_label() {
+        for labels in [
+            json!(["research-flag"]),
+            json!(["not-relevant", "research-flag"]),
+        ] {
+            let mut v = view(
+                "canceled",
+                true,
+                &[
+                    ("progress", "lead", note("Acts at the scheduler.")),
+                    ("task_updated", "lead", declined()),
+                ],
+            );
+            v["task"]["labels"] = labels;
+            let a = answer(&v).unwrap().unwrap();
+            assert_eq!(a.answer, "not-relevant");
+            assert_eq!(a.source, "lead");
+            assert_eq!(a.reason.as_deref(), Some("Acts at the scheduler."));
+            assert_eq!(a.answered_at, "2026-12-15T02:00:01Z");
+        }
+    }
+
+    #[test]
+    fn an_open_proposed_task_waits_even_after_an_accept() {
+        let waiting = view("backlog", true, &[("task_created", "finder", json!({}))]);
+        assert_eq!(answer(&waiting).unwrap(), None);
+        // An accept, then a label edit by the held actor re-proposed it.
+        let v = view(
+            "backlog",
+            true,
+            &[
+                ("task_accepted", "lead", accepted()),
+                ("task_updated", "finder", relabelled()),
+            ],
+        );
+        assert_eq!(answer(&v).unwrap(), None);
+        // The same history, before the edit: an answer.
+        let v = view("backlog", false, &[("task_accepted", "lead", accepted())]);
+        assert_eq!(answer(&v).unwrap().unwrap().answer, "relevant");
+    }
+
+    #[test]
+    fn the_newest_of_a_decline_and_an_accept_is_the_answer() {
+        let decline = ("task_updated", "lead", declined());
+        let accept = ("task_accepted", "lead", accepted());
+        let v = view("backlog", false, &[decline.clone(), accept.clone()]);
+        assert_eq!(answer(&v).unwrap().unwrap().answer, "relevant");
+        let v = view("canceled", true, &[accept, decline]);
+        assert_eq!(answer(&v).unwrap().unwrap().answer, "not-relevant");
+    }
+
+    #[test]
+    fn the_reason_is_the_newest_note_by_the_answerer_at_or_before_the_answer() {
+        let v = view(
+            "backlog",
+            false,
+            &[
+                ("progress", "lead", note("First thought.")),
+                ("progress", "lead", note("Second thought.")),
+                ("progress", "other", note("Someone else.")),
+                ("task_accepted", "lead", accepted()),
+                ("progress", "lead", note("Afterwards.")),
+            ],
+        );
+        assert_eq!(
+            answer(&v).unwrap().unwrap().reason.as_deref(),
+            Some("Second thought.")
+        );
+        // No note by the answerer: no reason.
+        let v = view(
+            "backlog",
+            false,
+            &[
+                ("progress", "other", note("Someone else.")),
+                ("task_accepted", "lead", accepted()),
+                ("progress", "lead", note("Afterwards.")),
+            ],
+        );
+        assert_eq!(answer(&v).unwrap().unwrap().reason, None);
+    }
+
+    #[test]
+    fn an_answer_by_label_and_completion_is_read_as_before_when_there_is_no_accept() {
+        // The captured done and canceled tasks have neither event.
+        let a = answer(&fixture("get_task_done_relevant.sse"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((a.answer, a.source.as_str()), ("relevant", "alice/agent"));
+        let a = answer(&fixture("get_task_canceled.sse")).unwrap().unwrap();
+        assert_eq!(a.answer, "none");
+        // A done task with an unrelated event still goes by its labels.
+        let mut v = view(
+            "done",
+            false,
+            &[
+                ("task_updated", "lead", relabelled()),
+                (
+                    "task_completed",
+                    "lead",
+                    json!({"state": "done", "summary": "Done."}),
+                ),
+            ],
+        );
+        v["task"]["labels"] = json!(["not-relevant", "research-flag"]);
+        let a = answer(&v).unwrap().unwrap();
+        assert_eq!(a.answer, "not-relevant");
+        assert_eq!(a.reason.as_deref(), Some("Done."));
+    }
+
+    #[test]
+    fn the_flag_body_says_to_accept_or_decline() {
+        let b = task_body("2612.00001", "A paper", "An abstract.", "NET");
+        let how = b.split("## How to answer\n\n").nth(1).unwrap();
+        assert_eq!(
+            how,
+            "- Relevant: add a one-sentence progress note saying which problem the paper bears on and how, then accept the task.\n\
+             - Not relevant: add a one-sentence progress note saying why not (for example, \"acts at the cluster scheduler, which NET does not control\"), then decline the task (set its state to canceled).\n"
+        );
+        assert!(!b.contains("label"));
     }
 
     #[test]
