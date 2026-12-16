@@ -1089,7 +1089,8 @@ fn main() -> Result<()> {
             }
             if r.failed > 0 {
                 bail!(
-                    "{} tasks could not be read from {}; run match feedback again. Last error: {}",
+                    "{} tasks could not be read from {} or recorded; run match feedback again. \
+                     Last error: {}",
                     r.failed,
                     ab.url,
                     r.last_error.unwrap_or_default()

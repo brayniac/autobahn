@@ -3677,6 +3677,118 @@ fn feedback_skips_a_project_the_actor_cannot_see() {
     }
 }
 
+/// Make every `INSERT INTO feedback` for a paper in `ids` fail, as a write
+/// to a full disk does. [`let_feedback_insert`] undoes it.
+fn block_feedback_insert(db: &Path, ids: &[&str]) {
+    let list = ids
+        .iter()
+        .map(|id| format!("'{id}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Connection::open(db)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER feedback_insert_blocked BEFORE INSERT ON feedback
+             WHEN NEW.paper_id IN ({list})
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;"
+        ))
+        .unwrap();
+}
+
+fn let_feedback_insert(db: &Path) {
+    Connection::open(db)
+        .unwrap()
+        .execute_batch("DROP TRIGGER feedback_insert_blocked")
+        .unwrap();
+}
+
+/// A `feedback` insert that fails is a failure of that task alone, for an
+/// answered task and for one recorded as `missing`: the tasks after it are
+/// still read and recorded, and a later run records it.
+#[test]
+fn a_failed_feedback_insert_skips_the_task() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    flag_in_order(&s, &FIVE[..3], j());
+    assert_eq!(post_at(&s, &fake, &plan("2026-12-15"), t0()).created, 3);
+    fake.complete("SCHED-1", &["relevant"], "Bears on paging.");
+    fake.state.lock().unwrap().gone.insert("SCHED-2".into());
+    fake.complete("SCHED-3", &["not-relevant"], "Acts at the scheduler.");
+    // The answered task and the missing one come first and cannot be written.
+    block_feedback_insert(&s.path, &[FIVE[0], FIVE[1]]);
+
+    let f = feedback_once(&s, &fake);
+    assert_eq!(
+        (
+            f.read,
+            f.relevant,
+            f.not_relevant,
+            f.missing,
+            f.failed,
+            f.stopped
+        ),
+        (2, 0, 1, 0, 2, false)
+    );
+    assert!(
+        f.last_error.as_deref().is_some_and(
+            |e| e.contains("writing the task's feedback row") && e.contains("the disk is full")
+        ),
+        "{:?}",
+        f.last_error
+    );
+    // The task after them was still read, and is the only row.
+    assert_eq!(fake.calls("get_task").len(), 3);
+    let rows = s.feedback();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, FIVE[2]);
+
+    // Nothing was recorded for the pairs, so the next run reads them again.
+    let_feedback_insert(&s.path);
+    let f = feedback_once(&s, &fake);
+    assert_eq!((f.read, f.relevant, f.missing, f.failed), (1, 1, 1, 0));
+    assert_eq!(s.feedback().len(), 3);
+}
+
+/// The same through the command line: the run prints its summary with the
+/// failed tasks counted, records the tasks after them, and exits 1 with an
+/// error that does not call a failed write a failed read. A later run records
+/// them and exits 0.
+#[test]
+fn the_cli_counts_a_failed_feedback_insert_as_a_failed_task() {
+    let fake = Fake::start();
+    let (_dir, root) = post_instance(&fake.url);
+    let db = root.join("researcher.db");
+    for id in ["2612.00001", "2612.00002", "2612.00003"] {
+        cli_flag(&db, id, "valuecache", "weak", "2026-12-15");
+    }
+    let o = researcher(&root, &["match", "post"]);
+    assert_eq!(exit_code(&o), 0, "{}", text(&o));
+    fake.complete("SCHED-1", &["relevant"], "It applies.");
+    fake.state.lock().unwrap().gone.insert("SCHED-2".into());
+    fake.complete("SCHED-3", &["relevant"], "It applies.");
+    block_feedback_insert(&db, &["2612.00001", "2612.00002"]);
+
+    let o = researcher(&root, &["match", "feedback"]);
+    let out = text(&o);
+    assert_eq!(exit_code(&o), 1, "{out}");
+    assert!(out.contains("read 2 tasks: 1 relevant"), "{out}");
+    assert!(
+        out.contains("0 not found (recorded as no answer); 2 failed"),
+        "{out}"
+    );
+    assert!(
+        out.contains("2 tasks could not be read from ") && out.contains(" or recorded"),
+        "{out}"
+    );
+    assert!(out.contains("writing the task's feedback row"), "{out}");
+    assert_eq!(answers(&root), 1);
+
+    let_feedback_insert(&db);
+    let o = researcher(&root, &["match", "feedback"]);
+    assert_eq!(exit_code(&o), 0, "{}", text(&o));
+    assert_eq!(answers(&root), 3);
+}
+
 /// A write of the ref that finds the database locked past the busy timeout
 /// is tried again until the lock is released.
 #[test]
