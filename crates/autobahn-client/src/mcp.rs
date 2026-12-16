@@ -90,12 +90,13 @@ impl Mcp {
 pub struct DispatchParams {
     /// Task reference, e.g. "WEB-12". It must be claimable (no live lease).
     pub task: String,
-    /// Worker name from list_workers, for one job. Exactly one of worker,
-    /// workers and group is required.
+    /// Worker name from list_workers, for one job. Pass worker alone, workers
+    /// alone, group alone, or group with workers (and optional replaces).
     pub worker: Option<String>,
     /// Make an attempt group: one job per entry, all from one base commit
     /// with one prompt, run one after another. Two or more names, or one
-    /// with samples of 2 or more. At most 32 jobs.
+    /// with samples of 2 or more. At most 32 jobs. With group: add one slot
+    /// per entry to that open group.
     pub workers: Option<Vec<String>>,
     /// With workers: run each listed worker this many times. Default 1.
     pub samples: Option<u32>,
@@ -434,7 +435,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Start a headless worker on a task. The worker claims the task under its own identity and runs in a new git worktree, supervised by a process that outlives this client; returns a job id once the job is queued or its worker has started. If dispatch returns while the job is queued (a worker with max_jobs passes through the queue, and dispatch can return there even with a slot free), a later failure to start it is reported by wait_job and job_status; otherwise a failure to start is a dispatch error. Refused if the worker is interactive-only or would bill per token. A task with no handoff pushes to the remote of repo_path whose fetch URL is the project's repository URL; dispatch refuses it when no remote fetches from that URL, so a remote URL or insteadOf rule an earlier worker left in the repository does not receive the push. For a task whose work is in another repository, pass repo_url with that repository's URL. With workers instead of worker, makes an attempt group to compare workers on one task: every job starts from the same commit with the same prompt and pushes to a branch of its own, and the jobs run one after another. The first job starts now; this client starts each next one when the last has ended (at its [resume] interval). Returns the group, with its id, jobs and planned slots; pass that id to wait_job, job_status and cancel_job. Review each job's attempt, then choose one with the autobahn server's select_attempt."
+        description = "Start a headless worker on a task. The worker claims the task under its own identity and runs in a new git worktree, supervised by a process that outlives this client; returns a job id once the job is queued or its worker has started. If dispatch returns while the job is queued (a worker with max_jobs passes through the queue, and dispatch can return there even with a slot free), a later failure to start it is reported by wait_job and job_status; otherwise a failure to start is a dispatch error. Refused if the worker is interactive-only or would bill per token. A task with no handoff pushes to the remote of repo_path whose fetch URL is the project's repository URL; dispatch refuses it when no remote fetches from that URL, so a remote URL or insteadOf rule an earlier worker left in the repository does not receive the push. For a task whose work is in another repository, pass repo_url with that repository's URL. With workers instead of worker, makes an attempt group to compare workers on one task: every job starts from the same commit with the same prompt and pushes to a branch of its own, and the jobs run one after another. The first job starts now; this client starts each next one when the last has ended (at its [resume] interval). Returns the group, with its id, jobs and planned slots; pass that id to wait_job, job_status and cancel_job. With group and workers, adds a slot per worker to an open group, or with replaces re-runs a failed job as a new slot that replaces it. Review each job's attempt, then choose one with the autobahn server's select_attempt."
     )]
     async fn dispatch(
         &self,
@@ -505,7 +506,7 @@ impl Mcp {
                 if group_only || repo_url.is_some() {
                     return Err(
                         "samples, base, handoff and repo_url are set when a group is \
-                                made; pass group with workers alone"
+                                made; pass group with workers (and optional replaces) alone"
                             .into(),
                     );
                 }
@@ -517,10 +518,14 @@ impl Mcp {
             }
             (None, None, None) => Err(
                 "pass worker for one job, workers for an attempt group, or group for a \
-                     group's next slot"
+                     group's next slot, or group with workers to add slots"
                     .into(),
             ),
-            _ => Err("pass exactly one of worker, workers and group".into()),
+            _ => Err(
+                "worker cannot be combined with workers or group; to add slots or re-run a \
+                 job in a group, pass group with workers"
+                    .into(),
+            ),
         }
     }
 

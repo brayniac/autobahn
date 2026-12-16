@@ -937,6 +937,16 @@ impl Dispatcher {
         unique_workers.sort();
         for w in &unique_workers {
             self.check_group_worker(&cfg, &server, w).await?;
+            let wc = cfg.check_dispatch(w)?;
+            let (_, _, stdin) = render_command(wc, &f.prompt, Path::new(""));
+            if !stdin && f.prompt.len() > MAX_ARG_PROMPT {
+                bail!(
+                    "the group's prompt is {} bytes, too long for a command-line argument; \
+                     configure worker {w} to read it from stdin (leave {{prompt}} out of its \
+                     command)",
+                    f.prompt.len()
+                );
+            }
         }
         if !lead.has_tool("add_group_jobs").await? {
             bail!(
@@ -969,9 +979,10 @@ impl Dispatcher {
         if let Some(p) = clash {
             bail!(
                 "an earlier add_group_jobs of group {group} got no response (workers {:?}, \
-                 replaces {:?}); repeat it with those arguments first",
+                 replaces {:?}, request {}); repeat it with those arguments first",
                 p.workers,
-                p.replaces
+                p.replaces,
+                p.request
             );
         }
         let pending = held
@@ -992,7 +1003,7 @@ impl Dispatcher {
         match r {
             Ok(_) => {}
             Err(e) if is_answered(&e) => {
-                update(&layout, group, |g| g.pending_add = None).await?;
+                update(&layout, group, |g| clear_pending(g, &pending.request)).await?;
                 return Err(e);
             }
             Err(e) => {
@@ -1004,7 +1015,7 @@ impl Dispatcher {
             }
         }
         update(&layout, group, |g| {
-            g.pending_add = None;
+            clear_pending(g, &pending.request);
             g.stopped = None;
         })
         .await?;
@@ -1694,4 +1705,12 @@ pub async fn sweep(dispatcher: &Dispatcher, token: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Drop `g.pending_add` when it is the request `request`, so a newer
+/// pending add made by another client of the state directory is kept.
+fn clear_pending(g: &mut GroupFile, request: &str) {
+    if g.pending_add.as_ref().is_some_and(|p| p.request == request) {
+        g.pending_add = None;
+    }
 }

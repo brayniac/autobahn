@@ -226,15 +226,16 @@ enum Repeat {
 /// the expiry to `MAX(lease_expires_at, now + 30 min)`, never earlier than
 /// the first call left it. `write_handoff` stores a second handoff
 /// with the same body and code, so the latest handoff a reader takes is the
-/// same. `create_group` and `abandon_group` answer a repeat without writing
-/// anything. Everything else, `release_task` and `claim_task` among them, is
+/// same. `create_group`, `abandon_group` and `add_group_jobs` (by its
+/// `request`) answer a repeat without writing anything. Everything else, `release_task` and `claim_task` among them, is
 /// repeated only when its request was never sent.
 fn repeat_for_tool(tool: &str) -> Repeat {
     match tool {
         "whoami" | "get_task" | "list_handoffs" | "list_attempts" | "search_tasks"
         | "project_brief" | "list_projects" | "list_workstreams" | "list_docs" | "read_doc"
         | "search_knowledge" | "attention" | "catch_up" | "list_groups" | "get_group"
-        | "log_progress" | "write_handoff" | "create_group" | "abandon_group" => Repeat::Safe,
+        | "log_progress" | "write_handoff" | "create_group" | "abandon_group"
+        | "add_group_jobs" => Repeat::Safe,
         _ => Repeat::UnsentOnly,
     }
 }

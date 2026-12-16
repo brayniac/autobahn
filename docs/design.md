@@ -9254,7 +9254,7 @@ Where `selections.rs` adds to or settles "Choosing":
   `list_groups` returns the newest 100 groups with their slots; `get_group`
   returns `{group, attempts, selection}`.
 
-### As built: the client (AB-537)
+### As built: the client (AB-537, AB-538)
 
 Where the client, and the server changes made with it, add to or settle the
 design text below:
@@ -9266,9 +9266,9 @@ design text below:
   `agent.session_id` is missing or names no job of the group is stored as a
   handoff of that slot's group, as a release's already was.
 - `dispatch` takes `workers`, `samples`, `base`, `handoff` (`latest` or
-  `none`), `repo_url` and `group`. `samples: n` gives each listed worker `n`
-  slots, in the order a, a, b, b. `group` together with `workers` is refused;
-  that form is `add_group_jobs` (task 4).
+  `none`), `repo_url`, `group` and `replaces`. `samples: n` gives each listed worker `n`
+  slots, in the order a, a, b, b. `group` together with `workers` adds slots
+  with `add_group_jobs`, and with `replaces` re-runs a job (AB-538).
 - `state.json` has `group`, `group_slot` and `default_branch_commit`. The
   last is the head of the remote's default branch when the job was prepared,
   read with `git ls-remote` under a 30 s limit; a failure leaves it null and
