@@ -170,9 +170,10 @@ undo: back up the database first. Below, SOURCE is
 `attempts`, `attempt_turns`, `reviews`, `handoffs`, `task_labels`,
 `attempt_groups`, `group_jobs`, `group_requests`, `group_selections` and
 `tasks_fts` refer to tasks, attempts or groups by id. `doc_versions` refers to
-docs by id, `doc_sections_fts` to docs, tasks, handoffs and reviews by id, and
-`knowledge_fts_rowids` to docs and tasks by id. They follow their parent with
-no write.
+docs by id, `doc_sections_fts` to docs, tasks, handoffs and reviews by id,
+`knowledge_fts_rowids` to docs and tasks by id, and `memory_events`,
+`memories_fts` and `attempt_memories` to memories (and attempts) by id. They
+follow their parent with no write.
 `tasks`, `docs`, `events`, `lead_usage`, `memories`, `workstreams` and
 `project_key_aliases` are the only tables with a `project_id`.
 

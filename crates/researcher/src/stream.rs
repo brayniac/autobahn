@@ -19,6 +19,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
@@ -33,6 +35,31 @@ pub const DEFAULT_LIMIT: u64 = 1000;
 pub const MAX_LIMIT: u64 = 10_000;
 /// Threads answering requests, each with its own read-only connection.
 const SERVE_THREADS: usize = 4;
+
+#[cfg(test)]
+const TEST_PANIC_PATH: &str = "/test-panic";
+
+#[cfg(test)]
+static TEST_PANIC_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Arm the test-only panic route in `respond` until the guard drops.
+#[cfg(test)]
+struct TestPanicGuard;
+
+#[cfg(test)]
+impl TestPanicGuard {
+    fn arm() -> Self {
+        TEST_PANIC_ARMED.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestPanicGuard {
+    fn drop(&mut self) {
+        TEST_PANIC_ARMED.store(false, Ordering::SeqCst);
+    }
+}
 
 /// One `papers` row and its categories. The column list here is the one
 /// both `serve` and `fetch --from` use: `SELECT_PAPERS` reads these
@@ -322,6 +349,10 @@ fn respond(db: &Db, portal: Option<&Portal>, request: tiny_http::Request) {
     let started = Instant::now();
     let url = request.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+    #[cfg(test)]
+    if path == TEST_PANIC_PATH && TEST_PANIC_ARMED.load(Ordering::SeqCst) {
+        panic!("test hook armed: panicking while answering {url}");
+    }
     let text = |code: u16, msg: String| {
         tiny_http::Response::from_string(msg + "\n").with_status_code(code)
     };
@@ -700,5 +731,54 @@ mod tests {
         );
         let cut = body.lines().next().unwrap();
         assert!(decode_page(cut).is_err());
+    }
+
+    /// Without the `catch_unwind`, the first four panics end the four workers,
+    /// and the fifth `/test-panic` request times out.
+    #[test]
+    fn a_panicking_request_leaves_the_workers_answering() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("r.db");
+        drop(Db::open(&db_path).unwrap());
+        let profiles = dir.path().join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/examples/valuecache.toml"),
+            profiles.join("valuecache.toml"),
+        )
+        .unwrap();
+        let portal = Portal {
+            profiles,
+            model: Some("test-model".into()),
+            post_from: None,
+            autobahn_url: None,
+        };
+        let server = Server::start_with(&db_path, "127.0.0.1:0", Some(portal)).unwrap();
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let get = |path: &str| {
+            client
+                .get(format!("http://{}{path}", server.addr()))
+                .send()
+                .unwrap_or_else(|e| panic!("GET {path}: {e}"))
+        };
+        let hook = TestPanicGuard::arm();
+        // serve runs SERVE_THREADS (4) workers; 8 panics is more than enough
+        // to end all of them if a panic is not caught.
+        for _ in 0..8 {
+            let r = get(TEST_PANIC_PATH);
+            assert_eq!(r.status().as_u16(), 500, "the panicking request");
+        }
+        drop(hook);
+        // Nothing is armed now; both pages must still answer.
+        for _ in 0..4 {
+            for path in ["/", "/stream"] {
+                let r = get(path);
+                assert_eq!(r.status().as_u16(), 200, "{path} after the panics");
+            }
+        }
+        server.stop();
     }
 }

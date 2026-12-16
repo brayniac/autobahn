@@ -66,9 +66,15 @@ pub fn normalize_project_repo(raw: &str) -> String {
     if raw.contains("://") || raw.contains(':') || raw.starts_with('/') || raw.starts_with('.') {
         return normalize_url(raw);
     }
-    match raw.split_once('/') {
-        Some((first, rest)) if !first.contains('.') && !rest.contains('/') => {
-            normalize_url(&format!("github.com/{raw}"))
+    let trimmed = raw.trim_end_matches('/');
+    match trimmed.split_once('/') {
+        Some((first, rest))
+            if !first.is_empty()
+                && !rest.is_empty()
+                && !first.contains('.')
+                && !rest.contains('/') =>
+        {
+            normalize_url(&format!("github.com/{trimmed}"))
         }
         _ => normalize_url(raw),
     }
@@ -111,6 +117,8 @@ mod tests {
         let want = "github.com/northwind-corp/billing-api";
         for u in [
             "northwind-corp/billing-api",
+            "northwind-corp/billing-api/",
+            "northwind-corp/billing-api.git/",
             "  Northwind-Corp/Billing-API ",
             "github.com/northwind-corp/billing-api",
             "git@github.com:northwind-corp/billing-api.git",
@@ -137,8 +145,9 @@ mod tests {
             normalize_project_repo("file:///tmp/Remote.git"),
             "/tmp/Remote"
         );
-        // No slash, or more than one with no host: not an owner/name entry.
+        // No slash, empty segment, or more than one with no host: not an owner/name entry.
         assert_eq!(normalize_project_repo("justaname"), "justaname");
+        assert_eq!(normalize_project_repo("owner/"), "owner");
         assert_eq!(normalize_project_repo("a/b/c"), "a/b/c");
         assert_eq!(normalize_project_repo(""), "");
     }

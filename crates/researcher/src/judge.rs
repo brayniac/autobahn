@@ -354,7 +354,6 @@ pub fn load_prompts(dir: &Path, names: &[String]) -> Result<Vec<Prompt>> {
     Ok(prompts)
 }
 
-/// Every *.toml in `dir`, sorted.
 /// The autobahn project key of each profile in `dir` that has one. Fails if
 /// any profile does not pass `profile check`.
 pub fn profile_projects(dir: &Path) -> Result<std::collections::BTreeMap<String, String>> {
@@ -376,6 +375,7 @@ pub fn profile_projects(dir: &Path) -> Result<std::collections::BTreeMap<String,
     Ok(out)
 }
 
+/// Every *.toml in `dir`, sorted.
 pub fn toml_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
         .with_context(|| {
@@ -780,6 +780,22 @@ pub fn parse_labels(text: &str) -> Result<Vec<Label>> {
         });
     }
     Ok(out)
+}
+
+/// The labels as a file [`parse_labels`] reads back: one
+/// `<paper id> <profile> <yes|no>` line each, after a comment line naming the
+/// format. Kept next to the parser so the two cannot drift apart.
+pub fn render_labels(labels: &[Label]) -> String {
+    let mut out = String::from("# <paper id> <profile> <yes|no>\n");
+    for l in labels {
+        out.push_str(&format!(
+            "{} {} {}\n",
+            l.paper_id,
+            l.profile,
+            if l.relevant { "yes" } else { "no" }
+        ));
+    }
+    out
 }
 
 /// Verdicts against hand labels, for one model and the current prompts.
@@ -1239,6 +1255,28 @@ keywords = ["k"]
         );
         let e = parse_labels("2611.00001 caching maybe\n").unwrap_err();
         assert!(e.to_string().contains("line 1"), "{e}");
+    }
+
+    /// What `match labels` writes is what `match eval --labels` reads back.
+    #[test]
+    fn rendered_labels_are_read_back_by_the_parser() {
+        let labels = [
+            Label {
+                paper_id: "2611.00001".into(),
+                profile: "caching".into(),
+                relevant: true,
+            },
+            Label {
+                paper_id: "2611.00002".into(),
+                profile: "netstack".into(),
+                relevant: false,
+            },
+        ];
+        assert_eq!(
+            render_labels(&labels),
+            "# <paper id> <profile> <yes|no>\n2611.00001 caching yes\n2611.00002 netstack no\n"
+        );
+        assert_eq!(parse_labels(&render_labels(&labels)).unwrap(), labels);
     }
 
     #[test]

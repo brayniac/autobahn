@@ -462,6 +462,23 @@ enum MatchCommand {
         #[arg(long)]
         if_free: bool,
     },
+    /// Write answered pairs as a labels file (`<paper id> <profile> <yes|no>`)
+    /// for `match eval --labels` and `match judge --labels`.
+    ///
+    /// Uses each pair's latest answer that is not `none`; pairs with only
+    /// `none` answers are omitted. Answers for profiles without a profile file
+    /// are left out and named on stderr (an empty profiles directory is an
+    /// error). Lines are ordered by profile, then paper id.
+    Labels {
+        /// Read answered pairs from the database's `feedback` table.
+        #[arg(long)]
+        from_feedback: bool,
+        /// Write the labels to this file (creating its directory) and report
+        /// the count on stderr. Refuses an existing file. Without this, lines
+        /// go to stdout.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1025,7 +1042,7 @@ fn main() -> Result<()> {
             );
             if r.failed + r.raise_failed > 0 {
                 bail!(
-                    "{} calls to {} failed; run match post again in 30 minutes or later. \
+                    "{} pairs failed against {}; run match post again in 30 minutes or later. \
                      Last error: {}",
                     r.failed + r.raise_failed,
                     ab.url,
@@ -1051,6 +1068,57 @@ fn main() -> Result<()> {
                     ab.url,
                     r.last_error.unwrap_or_default()
                 );
+            }
+        }
+        Command::Match(MatchCommand::Labels { from_feedback, out }) => {
+            if !from_feedback {
+                bail!(
+                    "no label source: --from-feedback writes the answered pairs in {}'s \
+                     feedback table",
+                    db_path.display()
+                );
+            }
+            // `match eval` refuses the whole file when a label names a profile
+            // it cannot load, so an answer of a profile that no longer has a
+            // profile file is left out and named. A profiles directory with
+            // nothing in it is the wrong directory, and load_prompts says so
+            // before any answer is read.
+            let prompts = judge::load_prompts(&settings.profiles, &[])?;
+            let answered = post::answered_labels(&db)?;
+            let mut labels = Vec::new();
+            let mut left_out: BTreeSet<&str> = BTreeSet::new();
+            let mut omitted = 0;
+            for l in &answered {
+                if prompts.iter().any(|p| p.profile == l.profile) {
+                    labels.push(l.clone());
+                } else {
+                    left_out.insert(l.profile.as_str());
+                    omitted += 1;
+                }
+            }
+            if omitted > 0 {
+                let names: Vec<&str> = left_out.into_iter().collect();
+                eprintln!(
+                    "left out {} answer(s) naming {} profile(s) with no profile file in \
+                     {}: {}",
+                    omitted,
+                    names.len(),
+                    settings.profiles.display(),
+                    names.join(", ")
+                );
+            }
+            let text = judge::render_labels(&labels);
+            match out {
+                Some(path) => {
+                    digest::write_file(&path, &text)?;
+                    eprintln!(
+                        "{} labels in {}; read them with match eval --labels {}",
+                        labels.len(),
+                        path.display(),
+                        path.display()
+                    );
+                }
+                None => print!("{text}"),
             }
         }
         Command::Mirror(MirrorCommand::Index {

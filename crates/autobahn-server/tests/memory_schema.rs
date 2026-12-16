@@ -770,6 +770,24 @@ async fn documented_rollback_leaves_a_database_the_previous_version_accepts() {
         .execute(w.svc.pool())
         .await
         .unwrap();
+        sqlx::query(
+            "INSERT INTO attempts (id, task_id, actor_id, agent, outcome, base_commit, \
+             prompt_sha256, created_at, memory_arm, memory_fetch_status) \
+             VALUES ('att1', ?, ?, 'claude-code', 'succeeded', 'deadbeef', 'sha', 1, \
+             'treatment', 'ok')",
+        )
+        .bind(&w.acme_task)
+        .bind(&w.worker)
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO attempt_memories (attempt_id, memory_id, position, bytes, delivered) \
+             VALUES ('att1', 'm1', 0, 10, 1)",
+        )
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
         sqlx::query("UPDATE tasks SET lease_suppress_memories = 1")
             .execute(w.svc.pool())
             .await
