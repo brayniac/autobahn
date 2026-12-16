@@ -1628,3 +1628,400 @@ async fn dispatch_slot_refuses_while_previous_slot_is_still_uploading() {
         vec![slot("ended", 0), slot("ended", 0)]
     );
 }
+
+/// A worker that fails the first time it runs and does the quick job after.
+fn fails_once(s: &Setup) -> WorkerConfig {
+    let marker = s.tmp.path().join("ran-once");
+    worker(&script(
+        s,
+        "once.sh",
+        &format!(
+            "if [ ! -e {m} ]; then touch {m}; exit 1; fi\n{QUICK}",
+            m = marker.display()
+        ),
+    ))
+}
+
+/// A job that failed for a reason outside the worker is re-run as a new slot
+/// that replaces it: the new slot starts from the group's base with the
+/// group's prompt, the replaced slot is `replaced`, its attempt stays
+/// listed, and it cannot be selected.
+#[tokio::test]
+async fn a_rerun_slot_replaces_a_failed_one() {
+    let s = setup().await;
+    let d = two(fails_once(&s)).build(&s);
+    let lead = other_tracker(&s);
+    let v = start(&d, &s).await;
+    let (g, first) = (v.group.clone(), v.jobs[0].id.clone());
+    let base = v.base.commit.clone();
+    let j = wait_done(&d, &first, 60).await;
+    assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
+    assert_eq!(slots(&s, &g).await[0], slot("ended", 0));
+    // Re-run it. The group's lowest planned slot, 1, is dispatched.
+    let v = d
+        .add_slots(
+            &lead,
+            "WEB-1",
+            &g,
+            vec!["pi-local".into()],
+            Some(first.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(v.jobs.len(), 2, "{v:?}");
+    assert_eq!(v.jobs[0].slot_state, "replaced", "{v:?}");
+    assert_eq!(
+        (
+            v.planned.len(),
+            v.planned[0].slot,
+            v.planned[0].worker.as_str()
+        ),
+        (1, 2, "pi-local"),
+        "{v:?}"
+    );
+    assert!(
+        groups::read(&layout(&s), &g)
+            .unwrap()
+            .unwrap()
+            .pending_add
+            .is_none(),
+        "the pending add is cleared by the answer"
+    );
+    wait_done(&d, &v.jobs[1].id, 60).await;
+    let (n, rerun) = dispatched(pass(&d, &s).await);
+    assert_eq!(n, 2);
+    wait_done(&d, &rerun, 60).await;
+    let gr = group(&s, &g).await;
+    assert_eq!(gr["state"], "finished");
+    let slots_now = gr["slots"].as_array().unwrap();
+    assert_eq!(slots_now[0]["state"], "replaced");
+    assert_eq!(slots_now[2]["replaces_job_id"], json!(first), "{gr}");
+    assert_eq!(slots_now[2]["job_id"], json!(rerun));
+    // From the group's base, with the group's prompt.
+    assert_eq!(
+        git(
+            &s.remote,
+            &["merge-base", &format!("task/web-1-{g}-{rerun}"), "main"]
+        ),
+        base
+    );
+    // The replaced attempt is kept and listed, but is not chosen.
+    let replaced = attempt_of_slot(&s, 0).await;
+    assert_eq!(replaced["job_id"], json!(first), "{replaced}");
+    let id = replaced["id"].as_str().unwrap().to_string();
+    for n in [1, 2] {
+        let a = attempt_of_slot(&s, n).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let _: Value = lead
+            .call(
+                "review_attempt",
+                json!({ "task": "WEB-1", "attempt": a, "verdict": "accept",
+                        "agent": { "agent": "claude-code", "model": "opus" } }),
+            )
+            .await
+            .unwrap();
+    }
+    let e = lead
+        .call::<Value>(
+            "select_attempt",
+            json!({ "group": g, "chosen": id, "reason": "x", "agent": "claude-code",
+                    "model": "opus" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("replaced"), "{e:#}");
+}
+
+/// Slots are added to an open group, a finished group is reopened, and a
+/// group with a selection refuses them. The retry of a lost call is in
+/// `a_lost_add_group_jobs_is_repeated_with_the_same_arguments`.
+#[tokio::test]
+async fn slots_are_added_to_an_open_group() {
+    let s = setup().await;
+    let d = two(quick(&s)).build(&s);
+    let lead = other_tracker(&s);
+    let v = start(&d, &s).await;
+    let g = v.group.clone();
+    wait_done(&d, &v.jobs[0].id, 60).await;
+    // More than one worker with `replaces` is refused before any call.
+    let e = d
+        .add_slots(
+            &lead,
+            "WEB-1",
+            &g,
+            vec!["pi-local".into(), "second".into()],
+            Some(v.jobs[0].id.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("exactly one worker"), "{e:#}");
+    let v = d
+        .add_slots(
+            &lead,
+            "WEB-1",
+            &g,
+            vec!["second".into(), "pi-local".into()],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(slots(&s, &g).await.len(), 4, "{v:?}");
+    // The call dispatched slot 1; the pass runs the rest after it.
+    assert_eq!(v.jobs.len(), 2, "{v:?}");
+    wait_done(&d, &v.jobs[1].id, 60).await;
+    for want in [2, 3] {
+        let (n, j) = dispatched(pass(&d, &s).await);
+        assert_eq!(n, want);
+        wait_done(&d, &j, 60).await;
+    }
+    assert_eq!(group(&s, &g).await["state"], "finished");
+    // A finished group is reopened by more slots.
+    let v = d
+        .add_slots(&lead, "WEB-1", &g, vec!["second".into()], None)
+        .await
+        .unwrap();
+    assert_eq!(slots(&s, &g).await.len(), 5);
+    assert_eq!((v.state.as_str(), v.jobs.len()), ("open", 5), "{v:?}");
+    wait_done(&d, &v.jobs[4].id, 60).await;
+    // A selection ends it.
+    let mut ids = Vec::new();
+    for n in 0..5 {
+        let a = attempt_of_slot(&s, n).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let _: Value = lead
+            .call(
+                "review_attempt",
+                json!({ "task": "WEB-1", "attempt": a, "verdict": "accept",
+                        "agent": { "agent": "claude-code", "model": "opus" } }),
+            )
+            .await
+            .unwrap();
+        ids.push(a);
+    }
+    let a = ids[0].clone();
+    let _: Value = lead
+        .call(
+            "select_attempt",
+            json!({ "group": g, "chosen": a, "ranking": [ids], "reason": "x",
+                    "agent": "claude-code", "model": "opus" }),
+        )
+        .await
+        .unwrap();
+    let e = d
+        .add_slots(&lead, "WEB-1", &g, vec!["second".into()], None)
+        .await
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("selection"), "{e:#}");
+    assert_eq!(slots(&s, &g).await.len(), 5);
+    assert!(
+        groups::read(&layout(&s), &g)
+            .unwrap()
+            .is_none_or(|f| f.pending_add.is_none()),
+        "a refusal clears the pending add"
+    );
+}
+
+/// An argv-mode worker cannot take a prompt over `MAX_ARG_PROMPT`; the add
+/// is refused before `pending_add` is written or the server is called.
+#[tokio::test]
+async fn adding_a_slot_checks_the_prompt_length_first() {
+    let s = setup().await;
+    let d = two(quick(&s)).build(&s);
+    let v = start(&d, &s).await;
+    let g = v.group.clone();
+    wait_done(&d, &v.jobs[0].id, 60).await;
+    groups::update(&layout(&s), &g, |f| f.prompt = "x".repeat(100 * 1024))
+        .await
+        .unwrap();
+    let e = d
+        .add_slots(&other_tracker(&s), "WEB-1", &g, vec!["second".into()], None)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("too long for a command-line argument"),
+        "{e:#}"
+    );
+    assert_eq!(slots(&s, &g).await.len(), 2);
+    assert!(
+        groups::read(&layout(&s), &g)
+            .unwrap()
+            .unwrap()
+            .pending_add
+            .is_none()
+    );
+}
+
+/// An `add_group_jobs` with no response keeps its `request` in the group
+/// file. A repeat with other workers or `replaces` is refused without a
+/// call. A repeat with the same arguments reuses the request, so slots the
+/// server already added are not added again.
+#[tokio::test]
+async fn a_lost_add_group_jobs_is_repeated_with_the_same_arguments() {
+    let mut s = setup().await;
+    let proxy = behind_proxy(&mut s).await;
+    let cfg = client_toml(&s);
+    // No resume pass: it would start slot 1 and hold the task's lease, which
+    // the server refuses to add slots under.
+    let mut toml = std::fs::read_to_string(&cfg).unwrap();
+    toml.push_str("\n[resume]\ninterval_minutes = 0\n");
+    std::fs::write(&cfg, toml).unwrap();
+    let mut c = McpProc::start(&s, &cfg).await;
+    let v = c
+        .call(
+            "dispatch",
+            json!({ "task": "WEB-1", "workers": ["pi-local"], "samples": 2,
+                "repo_url": s.remote, "repo_path": s.repo }),
+        )
+        .await;
+    let g = v["group"].as_str().unwrap().to_string();
+    let job = v["jobs"][0]["id"].as_str().unwrap().to_string();
+    wait_file(&job_dir(&s, &job).join("started"), 30).await;
+    go(&s, &job);
+    c.call("wait_job", json!({ "job": job, "timeout_seconds": 60 }))
+        .await;
+    c.stdin = None;
+    let _ = c.child.wait().await;
+
+    let p = s.tmp.path().join("pause");
+    let mut c = McpProc::start_env_vars(
+        &s,
+        &cfg,
+        &[(
+            "AUTOBAHN_TEST_PAUSE",
+            &format!("group_before_add_slots={}", p.display()),
+        )],
+    )
+    .await;
+    let call = json!({ "task": "WEB-1", "group": g, "workers": ["pi-local"] });
+    let id = c.next;
+    c.next += 1;
+    c.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+        "params":{"name":"dispatch","arguments":call}}))
+        .await;
+    wait_file(&s.tmp.path().join("pause.paused"), 60).await;
+    proxy.stop().await;
+    std::fs::write(&p, "").unwrap();
+    let r = c.recv(id).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains("got no response"), "{r}");
+    proxy.restart().await;
+    let pending = groups::read(&layout(&s), &g)
+        .unwrap()
+        .unwrap()
+        .pending_add
+        .expect("a call with no response keeps pending_add");
+    assert_eq!(slots(&s, &g).await.len(), 2);
+
+    // The server applies the saved request, as if its response was lost.
+    let _: Value = other_tracker(&s)
+        .call(
+            "add_group_jobs",
+            json!({ "group": g, "request": pending.request,
+                    "workers": ["pi-local"], "replaces": null }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(slots(&s, &g).await.len(), 3);
+
+    // Other arguments are refused: no call, no new slot, request kept.
+    let mut other = call.clone();
+    other["workers"] = json!(["pi-local", "pi-local"]);
+    let r = c.call_raw("dispatch", other).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains(&pending.request), "{r}");
+    let mut other = call.clone();
+    other["replaces"] = json!(job);
+    let r = c.call_raw("dispatch", other).await;
+    assert_eq!(r["isError"], true, "{r}");
+    assert!(r.to_string().contains(&pending.request), "{r}");
+    assert_eq!(slots(&s, &g).await.len(), 3);
+    let kept = groups::read(&layout(&s), &g).unwrap().unwrap().pending_add;
+    assert_eq!(kept.map(|k| k.request), Some(pending.request.clone()));
+
+    // The same arguments reuse the request: no duplicate slot, and the
+    // pending add is cleared.
+    let v = c.call("dispatch", call).await;
+    assert_eq!(slots(&s, &g).await.len(), 3, "{v}");
+    assert!(
+        groups::read(&layout(&s), &g)
+            .unwrap()
+            .unwrap()
+            .pending_add
+            .is_none()
+    );
+    // It dispatched the lowest planned slot, which is slot 1.
+    assert_eq!(v["jobs"].as_array().unwrap().len(), 2, "{v}");
+    let job = v["jobs"][1]["id"].as_str().unwrap().to_string();
+    wait_file(&job_dir(&s, &job).join("started"), 30).await;
+    go(&s, &job);
+    c.call("wait_job", json!({ "job": job, "timeout_seconds": 60 }))
+        .await;
+    c.stdin = None;
+    let _ = c.child.wait().await;
+}
+
+/// `dispatch` refuses argument combinations that match no form.
+#[tokio::test]
+async fn dispatch_refuses_invalid_group_argument_combinations() {
+    let s = setup().await;
+    let cfg = client_toml(&s);
+    let mut c = McpProc::start(&s, &cfg).await;
+    let g = "g0123456789abcdef";
+    let j = "0123456789abcdef";
+    let bad = [
+        (
+            json!({ "worker": "pi-local", "replaces": j }),
+            "replaces needs group and workers",
+        ),
+        (
+            json!({ "workers": ["pi-local"], "replaces": j }),
+            "replaces needs group",
+        ),
+        (
+            json!({ "group": g, "replaces": j }),
+            "replaces needs workers",
+        ),
+        (
+            json!({ "group": g, "worker": "pi-local" }),
+            "worker cannot be combined with workers or group",
+        ),
+        (
+            json!({ "group": g, "workers": ["pi-local"], "samples": 2 }),
+            "samples, base, handoff and repo_url are set when a group is made",
+        ),
+        (
+            json!({ "group": g, "workers": ["pi-local"], "base": "abc" }),
+            "samples, base, handoff and repo_url are set when a group is made",
+        ),
+        (
+            json!({ "group": g, "workers": ["pi-local"], "handoff": "none" }),
+            "samples, base, handoff and repo_url are set when a group is made",
+        ),
+        (
+            json!({ "group": g, "workers": ["pi-local"], "repo_url": "u" }),
+            "samples, base, handoff and repo_url are set when a group is made",
+        ),
+        (
+            json!({ "worker": "pi-local", "workers": ["pi-local"] }),
+            "worker cannot be combined with workers or group",
+        ),
+    ];
+    for (mut args, want) in bad {
+        args["task"] = json!("WEB-1");
+        let r = c.call_raw("dispatch", args.clone()).await;
+        assert_eq!(r["isError"], true, "{args}: {r}");
+        let msg = r["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            msg.contains(want),
+            "{args}: expected error containing {want:?}, got {msg:?} (full: {r})"
+        );
+    }
+    assert_eq!(local_job_count(&s), 0);
+    assert!(group_files(&s).is_empty());
+    c.stdin = None;
+    let _ = c.child.wait().await;
+}

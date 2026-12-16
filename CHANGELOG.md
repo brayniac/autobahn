@@ -52,6 +52,16 @@ package when that version is new.
   untitled rows) with each paper's verdicts under the current prompts, arXiv
   links, Previous/Next paging, and search by `title`, `author`, `category`,
   `since` and `until` (`/` links to it; AB-575).
+- autobahn-client: `dispatch` with `group` and `workers` adds slots to an
+  attempt group (AB-538), one per listed worker, and reopens a finished group
+  that has no selection. With `replaces: <job id>` and one worker it re-runs a
+  job that failed for a reason outside the worker, as a new slot that replaces
+  the old one: it starts from the group's base with the group's stored prompt,
+  and the replaced slot's attempt stays listed but cannot be selected. The
+  call writes its `add_group_jobs` request id to the group file first, so a
+  repeat after a call that got no response adds no slot twice; a repeat with
+  other arguments is refused until the first is repeated. It then dispatches
+  the group's lowest planned slot.
 - autobahn-server: MCP tools for shared memories, which are short facts, rules
   and preferences available to agents on every machine. `write_memory` writes
   or proposes one at `user`, `customer`, `project` or `repository` scope;
