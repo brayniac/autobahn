@@ -34,6 +34,19 @@ package when that version is new.
   restore the backup instead if they matter. `tests/memory_schema.rs` runs
   these steps and then the migrations before 0024.
 
+### Changed
+
+- researcher 0.9.4: `match post` and `match feedback` stop and exit 1 after 3
+  consecutive pairs or tasks that fail because autobahn is unreachable (no
+  connection, a timeout, HTTP 5xx, 401, 404 or 429), where they went through
+  every remaining one, each with a 60-second timeout when autobahn hung.
+  Pairs not reached are posted by the next run. A connection closed with no
+  response now counts as unreachable, so for a pair judged more than 7 days
+  ago it makes `match post` exit 1 (AB-571).
+- researcher 0.9.4: `match post` retries recording a created task's ref for 3
+  minutes while the database is locked, where it left the task to be searched
+  for 30 minutes later (AB-571).
+
 ## 0.1.28 - 2026-12-15
 
 ### Upgrading from 0.1.27

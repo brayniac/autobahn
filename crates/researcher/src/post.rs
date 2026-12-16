@@ -8,6 +8,7 @@ use chrono::{DateTime, NaiveDate, SecondsFormat, TimeDelta, Utc};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::{Duration, Instant};
 
 use crate::autobahn::{CallError, Client};
 use crate::db::Db;
@@ -22,6 +23,19 @@ const RETRY_AFTER: TimeDelta = TimeDelta::minutes(30);
 /// A row is old once the judgement it was posted for is more than this old
 /// ([`PostPlan::skip_old`]).
 const OLD_AFTER: TimeDelta = TimeDelta::days(7);
+
+/// A run stops after this many consecutive pairs (or, for `match feedback`,
+/// tasks) that fail with [`CallError::Unreachable`]. See
+/// docs/design-realtime.md, section 2.
+const MAX_CONSECUTIVE_UNREACHABLE: usize = 3;
+
+/// How long [`set_task_ref`] retries a write refused because the database is
+/// locked, counted from its first try. Each try also waits the connection's
+/// busy timeout, so the last one can end that much later.
+const REF_RETRY_FOR: Duration = Duration::from_secs(180);
+
+/// The wait between those tries.
+const REF_RETRY_WAIT: Duration = Duration::from_millis(200);
 
 /// Longest task title, in characters, `…` included.
 const MAX_TITLE_CHARS: usize = 120;
@@ -110,6 +124,9 @@ pub struct PostReport {
     pub would_create: usize,
     pub would_recover: usize,
     pub would_raise: usize,
+    /// The run ended early, after 3 consecutive pairs that each failed with
+    /// autobahn unreachable. The pairs after them were not attempted.
+    pub stopped: bool,
     pub last_error: Option<String>,
 }
 
@@ -421,6 +438,11 @@ fn other_models(
 /// without it, its failures are counted apart ([`PostReport::old_failed`])
 /// unless autobahn was unreachable.
 ///
+/// Three consecutive pairs that each fail with [`CallError::Unreachable`]
+/// end the run ([`PostReport::stopped`]), whatever their age. A pair that
+/// completes resets the count; any other failure, a failed database write
+/// included, leaves it as it is.
+///
 /// `connect` is called before the first pair that needs a call, and not at
 /// all if none does. Its error ends the run with no row written.
 pub fn run_post(
@@ -459,6 +481,7 @@ pub fn run_post(
     let mut projects = Projects::default();
     let mut connect = Some(connect);
     let mut session = None;
+    let mut unreachable = 0;
     for c in candidates(db, plan, today)? {
         let Some(project) = plan.projects.get(&c.profile) else {
             continue;
@@ -531,7 +554,10 @@ pub fn run_post(
                     Raise::Missing => r.missing += 1,
                 }),
         };
-        let Err(e) = outcome else { continue };
+        let Err(e) = outcome else {
+            unreachable = 0;
+            continue;
+        };
         match &c.action {
             Action::Raise(task_ref) => tracing::warn!("raising {task_ref} to priority 2: {e:#}"),
             _ => tracing::warn!("posting {} {}: {e:#}", c.paper_id, c.profile),
@@ -551,6 +577,16 @@ pub fn run_post(
             Action::Create | Action::Recover => r.failed += 1,
         }
         r.last_error = Some(format!("{e:#}"));
+        if matches!(e, CallError::Unreachable(_)) {
+            unreachable += 1;
+            if unreachable >= MAX_CONSECUTIVE_UNREACHABLE {
+                tracing::warn!(
+                    "stopping: autobahn was unreachable for {unreachable} pairs in a row"
+                );
+                r.stopped = true;
+                break;
+            }
+        }
     }
     if r.old > 0 {
         tracing::warn!(
@@ -601,13 +637,38 @@ fn stored_verdict(c: &Candidate) -> &str {
         .unwrap_or("weak")
 }
 
-/// Record the pair's task and the verdict its priority was set for.
+/// Record the pair's task and the verdict its priority was set for. A locked
+/// database is retried for [`REF_RETRY_FOR`]: the task exists by now, and
+/// without its ref a later run has to search for it.
 fn set_task_ref(db: &Db, c: &Candidate, task_ref: &str, verdict: &str) -> Result<()> {
-    db.conn.execute(
-        "UPDATE posted SET task_ref = ?3, verdict = ?4 WHERE paper_id = ?1 AND profile = ?2",
-        params![c.paper_id, c.profile, task_ref, verdict],
-    )?;
+    retry_busy(REF_RETRY_FOR, || {
+        db.conn.execute(
+            "UPDATE posted SET task_ref = ?3, verdict = ?4 WHERE paper_id = ?1 AND profile = ?2",
+            params![c.paper_id, c.profile, task_ref, verdict],
+        )
+    })
+    .with_context(|| format!("recording {task_ref}"))?;
     Ok(())
+}
+
+/// Run `write` until it returns something other than `SQLITE_BUSY`, or
+/// `retry_for` has passed since the first try.
+fn retry_busy<T>(
+    retry_for: Duration,
+    mut write: impl FnMut() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let start = Instant::now();
+    loop {
+        match write() {
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && start.elapsed() < retry_for =>
+            {
+                std::thread::sleep(REF_RETRY_WAIT);
+            }
+            done => return done,
+        }
+    }
 }
 
 /// What [`raise`] did.
@@ -682,7 +743,7 @@ fn project_of(task_ref: &str) -> &str {
 }
 
 /// Which projects the token's actor can see, asked once per project per
-/// run. A task `not found` in a project the actor can see is absent from
+/// run, or again after a call that did not reach autobahn. A task `not found` in a project the actor can see is absent from
 /// it (for example after autobahn's database was restored). A task
 /// `not found` in a project the actor cannot see may exist on another
 /// autobahn instance or for another actor, so it is treated as a failed
@@ -690,9 +751,11 @@ fn project_of(task_ref: &str) -> &str {
 /// a project with the same key is not caught.
 #[derive(Default)]
 struct Projects {
-    /// The error of a failed search: its message, and whether autobahn was
-    /// unreachable.
-    seen: HashMap<String, Result<(), (String, bool)>>,
+    /// Ok, or the message of the search's error. An unreachable autobahn is
+    /// not kept: it says nothing about the project, and repeating it for
+    /// later tasks would count one failed call as several toward
+    /// [`MAX_CONSECUTIVE_UNREACHABLE`].
+    seen: HashMap<String, Result<(), String>>,
 }
 
 impl Projects {
@@ -700,25 +763,24 @@ impl Projects {
     /// error, for the caller to count as a failure.
     fn visible(&mut self, client: &mut Client, task_ref: &str) -> Result<(), CallError> {
         let project = project_of(task_ref);
-        let got = self.seen.entry(project.to_string()).or_insert_with(|| {
-            client
-                .call("search_tasks", json!({"project": project, "limit": 1}))
-                .map(|_| ())
-                .map_err(|e| (format!("{e:#}"), matches!(e, CallError::Unreachable(_))))
-        });
-        match got {
+        let error = |e: &str| {
+            anyhow!(
+                "{task_ref} not found, and its project {project} cannot be read ({e}); \
+                 check [autobahn] url and token_file"
+            )
+        };
+        if !self.seen.contains_key(project) {
+            let got = match client.call("search_tasks", json!({"project": project, "limit": 1})) {
+                Err(e @ CallError::Unreachable(_)) => {
+                    return Err(CallError::Unreachable(error(&format!("{e:#}"))));
+                }
+                got => got.map(|_| ()).map_err(|e| format!("{e:#}")),
+            };
+            self.seen.insert(project.to_string(), got);
+        }
+        match &self.seen[project] {
             Ok(()) => Ok(()),
-            Err((e, unreachable)) => {
-                let error = anyhow!(
-                    "{task_ref} not found, and its project {project} cannot be read ({e}); \
-                     check [autobahn] url and token_file"
-                );
-                Err(if *unreachable {
-                    CallError::Unreachable(error)
-                } else {
-                    CallError::Transport(error)
-                })
-            }
+            Err(e) => Err(CallError::Transport(error(e))),
         }
     }
 }
@@ -1040,6 +1102,9 @@ pub struct FeedbackReport {
     pub missing: usize,
     /// Tasks that could not be read; tried again next run.
     pub failed: usize,
+    /// The run ended early, after 3 consecutive tasks that each failed with
+    /// autobahn unreachable. The tasks after them were not read.
+    pub stopped: bool,
     pub last_error: Option<String>,
 }
 
@@ -1051,6 +1116,11 @@ pub struct FeedbackReport {
 /// was restored) is recorded as no answer with source `missing`, at `now`,
 /// so it is not read again. One whose project cannot be read either is
 /// counted as failed and read again next run.
+///
+/// Three consecutive tasks that each fail with [`CallError::Unreachable`]
+/// end the run ([`FeedbackReport::stopped`]). A task that is read, or
+/// recorded as missing, resets the count; any other failure leaves it as it
+/// is.
 pub fn run_feedback(
     db: &mut Db,
     client: &mut Client,
@@ -1068,45 +1138,53 @@ pub fn run_feedback(
     };
     let mut r = FeedbackReport::default();
     let mut projects = Projects::default();
+    let mut unreachable = 0;
     for (paper_id, profile, task_ref) in pending {
+        // Ok(None): the task is absent from a project the actor can see.
         let got = match client.call("get_task", json!({"task": task_ref})) {
-            Err(e) if is_not_found(&e) => {
-                if let Err(e) = projects.visible(client, &task_ref) {
-                    tracing::warn!("reading {task_ref}: {e:#}");
-                    r.failed += 1;
-                    r.last_error = Some(format!("{e:#}"));
-                    continue;
-                }
-                tracing::warn!(
-                    "{task_ref} not found; recording no answer for {paper_id} {profile}"
-                );
-                record(
-                    db,
-                    &paper_id,
-                    &profile,
-                    &task_ref,
-                    &Answer {
-                        source: MISSING_SOURCE.into(),
-                        answer: "none",
-                        reason: None,
-                        answered_at: rfc3339(now),
-                    },
-                )?;
-                r.missing += 1;
-                continue;
-            }
-            got => got
-                .map_err(anyhow::Error::from)
-                .and_then(|v| answer(&v).with_context(|| format!("get_task {task_ref}"))),
+            Err(e) if is_not_found(&e) => projects.visible(client, &task_ref).map(|()| None),
+            Err(e) => Err(e),
+            Ok(v) => answer(&v)
+                .with_context(|| format!("get_task {task_ref}"))
+                .map(Some)
+                .map_err(CallError::from),
         };
-        let a = match got {
-            Ok(a) => a,
+        let found = match got {
+            Ok(found) => found,
             Err(e) => {
                 tracing::warn!("reading {task_ref}: {e:#}");
                 r.failed += 1;
                 r.last_error = Some(format!("{e:#}"));
+                if matches!(e, CallError::Unreachable(_)) {
+                    unreachable += 1;
+                    if unreachable >= MAX_CONSECUTIVE_UNREACHABLE {
+                        tracing::warn!(
+                            "stopping: autobahn was unreachable for {unreachable} tasks in a row"
+                        );
+                        r.stopped = true;
+                        break;
+                    }
+                }
                 continue;
             }
+        };
+        unreachable = 0;
+        let Some(a) = found else {
+            tracing::warn!("{task_ref} not found; recording no answer for {paper_id} {profile}");
+            record(
+                db,
+                &paper_id,
+                &profile,
+                &task_ref,
+                &Answer {
+                    source: MISSING_SOURCE.into(),
+                    answer: "none",
+                    reason: None,
+                    answered_at: rfc3339(now),
+                },
+            )?;
+            r.missing += 1;
+            continue;
         };
         r.read += 1;
         let Some(a) = a else {
@@ -1212,6 +1290,41 @@ fn rfc3339(t: DateTime<Utc>) -> String {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    /// A write is tried again while the database is locked, until the time
+    /// is up; any other error is returned at once.
+    #[test]
+    fn a_busy_write_is_retried_until_the_time_is_up() {
+        let failure = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        let mut tries = 0;
+        let r = retry_busy(Duration::from_secs(60), || {
+            tries += 1;
+            if tries < 3 {
+                Err(failure(rusqlite::ffi::SQLITE_BUSY))
+            } else {
+                Ok(tries)
+            }
+        });
+        assert_eq!(r.unwrap(), 3);
+
+        let mut tries = 0;
+        let r = retry_busy(REF_RETRY_WAIT / 2, || -> rusqlite::Result<()> {
+            tries += 1;
+            assert!(tries < 100, "still retrying");
+            Err(failure(rusqlite::ffi::SQLITE_BUSY))
+        });
+        r.unwrap_err();
+        assert_eq!(tries, 2);
+
+        let mut tries = 0;
+        let r = retry_busy(Duration::from_secs(60), || -> rusqlite::Result<()> {
+            tries += 1;
+            assert!(tries < 100, "still retrying");
+            Err(failure(rusqlite::ffi::SQLITE_FULL))
+        });
+        r.unwrap_err();
+        assert_eq!(tries, 1);
+    }
 
     /// The tool result in a captured response.
     fn fixture(name: &str) -> Value {

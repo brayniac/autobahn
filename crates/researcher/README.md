@@ -496,7 +496,13 @@ or is gone: for a row with a NULL `task_ref`, the pair's earliest judgement
 under the prompt hash recorded in `posted`; for a raise, its strong
 judgement under the current prompt. A call that fails for
 an old pair does not make the command exit 1, unless autobahn is unreachable
-(no connection, a timeout, HTTP 5xx, 401, 404 or 429). The run prints one
+(no connection, one closed with no response, a timeout, HTTP 5xx, 401, 404
+or 429). Three consecutive pairs that fail because autobahn is unreachable
+end the run, whatever their age, and it exits 1; the pairs it did not reach
+are tried by the next run. A pair that completes resets the count, and any
+other failure, a failed database write included, leaves it as it is.
+`match feedback` stops after three such tasks in the same way. The run
+prints one
 warning with the number of old pairs left to retry or raise. With
 `--skip-old` the run leaves them alone; a pair never attempted before is
 attempted whatever its age.

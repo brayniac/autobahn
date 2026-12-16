@@ -415,7 +415,8 @@ enum MatchCommand {
     /// tried again by a run 30 minutes or more later, not sooner; the
     /// command then exits 1. A pair whose judgement is more than 7 days old
     /// does not make the command exit 1 when its call fails, unless
-    /// autobahn is unreachable. Requires an instance with [autobahn] url,
+    /// autobahn is unreachable. Three consecutive pairs that fail because
+    /// autobahn is unreachable end the run, which exits 1. Requires an instance with [autobahn] url,
     /// token_file and post_from. Takes a lock on <db>.post-lock; if another
     /// run holds it, the command does nothing and exits 1, or 3 with
     /// --if-free. Without the judgements_flags index, which opening the
@@ -452,7 +453,8 @@ enum MatchCommand {
     /// reports `not found` in a project the token can read is recorded as
     /// no answer from `missing`. A task that cannot be read for another
     /// reason, or whose project cannot be read either, is skipped and the
-    /// command exits 1. Requires an instance with [autobahn] url and token_file
+    /// command exits 1. Three consecutive tasks that fail because autobahn
+    /// is unreachable end the run. Requires an instance with [autobahn] url and token_file
     /// (post_from is not needed). Takes a lock on <db>.feedback-lock, so it
     /// can run beside match post; if another run holds it, the command does
     /// nothing and exits 1, or 3 with --if-free.
@@ -1040,6 +1042,16 @@ fn main() -> Result<()> {
                 r.other_model,
                 plan.model
             );
+            if r.stopped {
+                bail!(
+                    "stopped after 3 consecutive pairs could not reach {}; {} pairs failed. A \
+                     later match post tries the pairs not reached at once and the failed ones \
+                     after 30 minutes. Last error: {}",
+                    ab.url,
+                    r.failed + r.raise_failed,
+                    r.last_error.unwrap_or_default()
+                );
+            }
             if r.failed + r.raise_failed > 0 {
                 bail!(
                     "{} pairs failed against {}; run match post again in 30 minutes or later. \
@@ -1061,6 +1073,16 @@ fn main() -> Result<()> {
                  {} not found (recorded as no answer); {} failed",
                 r.read, r.relevant, r.not_relevant, r.none, r.open, r.missing, r.failed
             );
+            if r.stopped {
+                bail!(
+                    "stopped after 3 consecutive tasks could not reach {}; {} tasks could not be \
+                     read, and the ones after them were not tried; run match feedback again. \
+                     Last error: {}",
+                    ab.url,
+                    r.failed,
+                    r.last_error.unwrap_or_default()
+                );
+            }
             if r.failed > 0 {
                 bail!(
                     "{} tasks could not be read from {}; run match feedback again. Last error: {}",
