@@ -712,6 +712,7 @@ async fn a_claim_can_hide_every_memory_from_its_holder() {
     let open = w.svc.memory_context(&w.lead, &q).await.unwrap();
     assert!(!open.suppressed);
     assert_eq!(open.owner_rules[0].bytes, c.owner_rules[0].bytes);
+    assert_ne!(open.etag, c.etag);
 
     // Nobody else is affected, the same person's other agents included.
     assert!(w.finds_memories(&w.lead).await);

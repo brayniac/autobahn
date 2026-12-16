@@ -589,7 +589,10 @@ impl Service {
             .filter(|c| c.tier == 1)
             .map(|c| c.memory.id.clone())
             .collect();
-        let mut version = format!("{omitted_count} {}", omitted_owner_rule_ids.join(" "));
+        let mut version = format!(
+            "{hidden} {omitted_count} {}",
+            omitted_owner_rule_ids.join(" ")
+        );
         let (mut owner_rules, mut agent_memories) = (Vec::new(), Vec::new());
         for (position, c) in chosen.iter().filter(|c| c.fits).enumerate() {
             let mut m = deliver(&c.memory, position, c.tier)?;

@@ -135,8 +135,12 @@ impl Service {
             let Some(since) = over.iter().map(|m| m.created_at).max() else {
                 continue;
             };
-            let mut scopes: Vec<&str> = over.iter().map(|m| m.scope.as_str()).collect();
-            scopes.dedup();
+            let mut scopes: Vec<&str> = Vec::new();
+            for m in &over {
+                if !scopes.contains(&m.scope.as_str()) {
+                    scopes.push(m.scope.as_str());
+                }
+            }
             items.push(AttentionItem {
                 kind: "owner_rules_over_cap".into(),
                 title: format!(

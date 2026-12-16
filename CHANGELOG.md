@@ -57,8 +57,8 @@ package when that version is new.
   `stale_memories` and `stale_owner_memories`. `attention` has three new
   kinds: `proposed_memory`, `owner_rules_over_cap` and `stale_owner_memories`.
   Their items have the ids in `memories`, no `task`, and no `project` for
-  memories of a customer or a person, so a reader of `GET /api/attention` must
-  accept items without these fields (AB-1084).
+  memories of a customer, a repository or a person, so a reader of
+  `GET /api/attention` must accept items without these fields (AB-1084).
 - autobahn-server: `claim_task` takes `suppress_memories`, which hides shared
   memories from the holder until the lease is released or the task closed. It
   is for measuring work done without them (AB-1084).
@@ -68,6 +68,16 @@ package when that version is new.
   excluded model's memory. autobahn-client does not send them yet (AB-1084).
 - autobahn-server: a worker or held actor can have 20 proposed memories
   waiting for review; `write_memory` refuses the next (AB-1084).
+- autobahn-client: `dispatch` with `group` and `workers` adds slots to an
+  attempt group (AB-538), one per listed worker, and reopens a finished group
+  that has no selection. With `replaces: <job id>` and one worker it re-runs a
+  job that failed for a reason outside the worker, as a new slot that replaces
+  the old one: it starts from the group's base with the group's stored prompt,
+  and the replaced slot's attempt stays listed but cannot be selected. The
+  call writes its `add_group_jobs` request id to the group file first, so a
+  repeat after a call that got no response adds no slot twice; a repeat with
+  other arguments is refused until the first is repeated. It then dispatches
+  the group's lowest planned slot.
 - autobahn-server: MCP tools for shared memories, which are short facts, rules
   and preferences available to agents on every machine. `write_memory` writes
   or proposes one at `user`, `customer`, `project` or `repository` scope;
