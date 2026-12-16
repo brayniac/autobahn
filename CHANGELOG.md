@@ -16,10 +16,11 @@ package when that version is new.
 - autobahn-server: migration 0024 adds the empty tables for the shared memory
   in `docs/memory.md` (AB-1080): `memories`, `memories_fts`, `memory_events`
   and `attempt_memories`, nine triggers on `memories`, `attempts.memory_arm`,
-  `attempts.memory_fetch_status` and `tasks.lease_suppress_memories`. No tool
-  or command reads or writes them yet, so behaviour is unchanged. Also in this
-  change: a prompt may carry up to 64 `prompt_sources` (was 16), and
-  `project-merge` moves the source project's project-scoped memories to the
+  `attempts.memory_fetch_status` and `tasks.lease_suppress_memories`. The
+  service methods that write, review and read memories are in the server
+  (AB-1081), but no tool or command calls them yet, so behaviour is unchanged.
+  Also in this change: a prompt may carry up to 64 `prompt_sources` (was 16),
+  and `project-merge` moves the source project's project-scoped memories to the
   target.
 - Rolling back 0024 to 0.1.28 while keeping what was written after the
   migration: stop `autobahn-server`, then in `sqlite3` on the database run
