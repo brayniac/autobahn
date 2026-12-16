@@ -149,7 +149,9 @@ after the last attempt, it was retitled, its link was edited out of its body,
 or it was relabelled with another profile's `research-<profile>` label. A
 failed `create_task` skips that pair and the run continues; the pair is tried
 again by a run 30 minutes or more after that attempt. `posted.posted_at` is
-the time of the last attempt. [design-realtime.md](design-realtime.md),
+the time of the last attempt. Three consecutive pairs (or, in `match
+feedback`, tasks) that fail because autobahn is unreachable end the run.
+[design-realtime.md](design-realtime.md),
 section 2, has this rule and the one for pairs judged more than 7 days ago
 (`match post --skip-old`).
 

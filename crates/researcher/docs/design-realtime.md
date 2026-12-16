@@ -1,7 +1,6 @@
 # Design: post flags as they are judged
 
-Status: approved, 2026-12-13. Task 1 (1a to 1c) is built; the
-rest is not. "Today" below means before task 1. This design changes
+Status: approved, 2026-12-13. Tasks 1 (1a to 1c), 3 and 4 are built. "Today" below means before task 1. This design changes
 how and when `match post` runs, described in
 [design-feedback.md](design-feedback.md), "Posting flags as tasks"; the task
 shape, the `posted` and `feedback` tables and how a lead answers are
@@ -305,9 +304,18 @@ not count toward ending the run (section 2). `match feedback`'s insert still
 ends its run (its error is returned with `?` in `run_feedback`) and changes
 the same way in a follow-up. A failed write of the
 ref after `create_task` leaves a NULL ref, which recovery handles, but
-`set_task_ref` retries on `SQLITE_BUSY` for up to a few minutes first, so
-recovery is not the normal path. A verdict the judge stores after the
+`set_task_ref` retries on `SQLITE_BUSY` for 3 minutes first
+(`REF_RETRY_FOR` in src/post.rs; the last try can add its own 30-second
+wait), so recovery is not the normal path. A verdict the judge stores after the
 poster has read its candidates is posted by the next tick.
+
+A database that stays locked does not end a post run early. Each pair's
+first write waits the 30 seconds and fails, so about 20 pairs fill the post
+unit's `TimeoutStartSec=10min` and systemd stops the run; a ref write that
+was being retried when the lock was taken uses up to 3.5 of those minutes.
+No request is sent for a pair whose first write failed, and a pair never
+attempted is left with no row, so the next tick takes it again. There is no
+stop rule for a locked database.
 
 ### Alternatives ruled out
 
@@ -343,7 +351,8 @@ answers would take hours, and the timer's next starts would do nothing
 while it holds the lock. Change:
 
 - Three consecutive pairs that each fail with autobahn unreachable end the
-  run: a connection error, a timeout, an HTTP 5xx, or a status that
+  run: a connection error, a connection closed with no response, a timeout,
+  an HTTP 5xx, or a status that
   applies to every call (401 for a revoked token, 429, and 404 for an
   expired session, which the client does not re-initialize). Pairs not
   reached are tried on the next tick. Any other failure (a tool error,
@@ -355,12 +364,18 @@ while it holds the lock. Change:
   `CallError::Transport(anyhow::Error)`, with the HTTP status only in the
   message text, and `Client::connect`, which sends `initialize`, returns
   `anyhow::Result` (src/autobahn.rs). `CallError` gains `Unreachable` (a
-  reqwest error with `is_connect()` or `is_timeout()`, a 5xx, or one of the
-  statuses above) and `Http { status }` for any other status, and the
+  reqwest error with `is_connect()` or `is_timeout()`, a send that fails
+  with `is_request()`, a 5xx, or one of the statuses above) and `Http { status }` for any other status, and the
   client returns the status as a value. `connect` returns `CallError` too,
   so a refused connection or an `initialize` timeout is `Unreachable`; a
   failed `connect` ends the run at once, since no pair can be posted
-  without a session. Ending at the first
+  without a session. A connection closed with no response
+  (`is_request()`) counts because it applies to every call while autobahn
+  is down behind something that still accepts connections, such as a port
+  forward, and to a request in flight when the server stops. A stopped
+  server reached directly refuses the next connection, which counts anyway.
+  A response cut off partway through its body is a per-pair failure.
+  Ending at the first
   transport error, or counting failures of any kind, was ruled out:
   failures that belong to one pair or one project come in groups (a paper
   flagged under three profiles whose abstract gets an HTTP 400, a profile
@@ -1199,7 +1214,8 @@ Elsewhere in this doc "task 1" means the three together.
      so the lead collects them and gives them to the worker; the worker
      runs the queries on the copy.
    - After this, flags are posted as they are judged.
-4. Failure handling.
+4. Failure handling. Built, except that a failed `feedback` insert still
+   ends a `match feedback` run (section 1).
    - Three consecutive pairs failing with autobahn unreachable end a run of
      `match post` or `match feedback`; a failed `connect` ends it at once;
      other failures, the `posted` insert included, skip the pair.
@@ -1209,10 +1225,10 @@ Elsewhere in this doc "task 1" means the three together.
    - Tests: the "autobahn unavailable" group, the old-row `Unreachable`
      test (a fake that hangs on tool calls, old rows only, stops after
      three timeouts and exits 1) and the blocked write (section 8).
-   - Until this ships, a hanging autobahn costs each post run its 10-minute
-     `TimeoutStartSec` and each feedback run 30 minutes; the units are
-     killed, and each killed run leaves up to about ten NULL-ref rows,
-     which the 30-minute retry of task 1 posts once autobahn returns.
+   - Before this shipped, a hanging autobahn cost each post run its 10-minute
+     `TimeoutStartSec` and each feedback run 30 minutes; the units were
+     killed, and each killed run left up to about ten NULL-ref rows,
+     which the 30-minute retry of task 1 posted once autobahn returned.
 5. Each digest entry shows its task ref when the pair has one.
 
 ## Open questions
