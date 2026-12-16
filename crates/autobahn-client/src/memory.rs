@@ -991,17 +991,27 @@ mod tests {
             r#"{{"mcpServers":{{"autobahn":{{"type":"http","url":"{SERVER}/mcp","headers":{{"Authorization":"Bearer ${{AUTOBAHN_TOKEN}}"}}}}}}}}"#
         );
 
-        let bad_cases: &[(&str, Vec<&str>)] = &[
+        let bad_cases: &[(&str, &str, Vec<&str>)] = &[
             (
                 "missing --strict-mcp-config",
-                vec!["claude", "-p", "--mcp-config", &cfg, "{prompt}"],
+                "--strict-mcp-config",
+                vec![
+                    "claude",
+                    "-p",
+                    "--mcp-config",
+                    &cfg,
+                    "--verbose",
+                    "{prompt}",
+                ],
             ),
             (
                 "missing --mcp-config",
+                "--mcp-config",
                 vec!["claude", "-p", "--strict-mcp-config", "{prompt}"],
             ),
             (
                 "wrong token",
+                "Authorization header",
                 vec![
                     "claude",
                     "-p",
@@ -1012,6 +1022,7 @@ mod tests {
             ),
             (
                 "unexpanded var token",
+                "Authorization header",
                 vec![
                     "claude",
                     "-p",
@@ -1022,6 +1033,7 @@ mod tests {
             ),
             (
                 "wrong URL",
+                "must be an http server",
                 vec![
                     "claude",
                     "-p",
@@ -1032,6 +1044,7 @@ mod tests {
             ),
             (
                 "two servers",
+                "names 2 servers",
                 vec![
                     "claude",
                     "-p",
@@ -1042,6 +1055,7 @@ mod tests {
             ),
             (
                 "stdio server",
+                "must be an http server",
                 vec![
                     "claude",
                     "-p",
@@ -1052,6 +1066,7 @@ mod tests {
             ),
             (
                 "relative path",
+                "must be absolute",
                 vec![
                     "claude",
                     "-p",
@@ -1062,6 +1077,7 @@ mod tests {
             ),
             (
                 "wrapper script",
+                "not claude",
                 vec![
                     "sh",
                     "-c",
@@ -1073,6 +1089,7 @@ mod tests {
             ),
             (
                 "plugin dir",
+                "--plugin-dir",
                 vec![
                     "claude",
                     "-p",
@@ -1085,6 +1102,7 @@ mod tests {
             ),
             (
                 "flags after --",
+                "--strict-mcp-config",
                 vec![
                     "claude",
                     "-p",
@@ -1095,10 +1113,14 @@ mod tests {
                 ],
             ),
         ];
-        for (label, cmd) in bad_cases {
+        for (label, expect, cmd) in bad_cases {
             let w = worker("claude-code", cmd);
             let err = check_worker_mcp_isolation(&w, SERVER, TOKEN)
                 .expect_err(&format!("{label} should be rejected"));
+            assert!(
+                err.contains(expect),
+                "{label}: expected error containing {expect:?}, got: {err}"
+            );
             assert!(
                 !err.contains(TOKEN),
                 "{label}: error leaked worker token: {err}"

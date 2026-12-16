@@ -11157,9 +11157,11 @@ the fields of a hit.
 `GET /api/memories/context` (`Service::memory_context`,
 `service/memory_context.rs`) returns the memories for one surface: `pickup` or
 `dispatch` with a `task`, or `sync` with a `project` or a `repo`.
-`docs/memory.md` Section 6 has the arguments, the result and the rules. No
-client calls it yet. `project_brief` uses the same order and caps without a
-task: it lists at most 40 memories, and `detail` full adds the bodies that fit.
+`docs/memory.md` Section 6 has the arguments, the result and the rules.
+`autobahn-client` calls it from `pickup` and `dispatch` when `[memory] enabled`
+is true in `client.toml` (off by default; see "Client delivery" below).
+`project_brief` uses the same order and caps without a task: it lists at most
+40 memories, and `detail` full adds the bodies that fit.
 
 - **Place.** A project, its customer and one repository: `repo`, or the
   project's `repo` without it. `sync` with a `repo` that several visible
@@ -11203,6 +11205,58 @@ task: it lists at most 40 memories, and `detail` full adds the bodies that fit.
 - **Limit.** The flag is on the actor. A worker that also has another actor's
   token reads memories through that one, and two jobs of one actor are both
   affected (`docs/memory.md` Section 9).
+
+### Client delivery in `pickup` and `dispatch`
+
+`autobahn-client` (`crates/autobahn-client/src/memory.rs`, `dispatch.rs`,
+`groups.rs`, `lib.rs`, `supervisor.rs`) fetches and delivers shared memories
+behind `[memory] enabled = false` in `client.toml` (`Config.memory`,
+`deny_unknown_fields`; `JobOptions::memory_enabled` overrides it per job for
+the Stage 1 harness). With it off, the client makes no `/api/memories/context`
+request and every prompt and `pickup` result is unchanged.
+
+- **Worker `can_accept` refusal.** Before claiming a task in `dispatch` (and in
+  `check_group_worker` before creating an attempt group), the client checks
+  `whoami`'s `actor.can_accept` and refuses any worker with `can_accept = true`
+  (naming `autobahn-admin actor-accept ... deny` and `token-create --worker`).
+  This check is always active, regardless of `[memory] enabled`.
+- **Worker MCP check.** Before fetching memories for a dispatched worker, the
+  client checks MCP isolation (`memory::check_worker_mcp_isolation`): Claude
+  Code must run `claude` directly with `--strict-mcp-config`, no
+  `--plugin-dir`/`--plugin-url`, and `--mcp-config` (inline JSON or absolute
+  file) naming zero servers or only `<server>/mcp` with `type = "http"` and the
+  worker's own `Authorization: Bearer <token>` header; pi must run `pi` with
+  `--no-mcp`; Codex, Antigravity (`agy` / `antigravity` /
+  `antigravity-stream-json`), and unknown agents receive none. An ineligible
+  worker still runs without memories (zero context requests, a warning in
+  `Job.warnings`, `memory_arm` and `memory_fetch_status` unset).
+- **Timeout and degradation.** `Tracker::get_with_timeout` bounds
+  `GET /api/memories/context` to 5 s total with at most one retry on 5xx or
+  transport errors and no retry on 4xx. HTTP 404 yields
+  `memory_fetch_status = "unsupported"` and a warning; timeout or other errors
+  yield `"error"` and a warning. Neither stops `pickup` or `dispatch`.
+- **Framing, trimming and recording.** `render_prompt_with_memories` inserts
+  separate `<autobahn-owner-rules>` and `<autobahn-agent-memories>` blocks
+  (rendered with `ContextMemory::render`, escaping block tags) and any omitted
+  footer (omitting `; query with search_knowledge` for workers without MCP)
+  between `TPL_HANDOFF` and `TPL_EXPERIMENT`/`TPL_TAIL`;
+  `prompt_template_version_of` includes sentinel dimensions for both blocks and
+  both footer forms. For argv-mode workers (`!stdin_prompt`) exceeding
+  `MAX_ARG_PROMPT` (96 KiB), `prepare_dispatch_memories` drops Tier 2 memories
+  (highest `position`) first, then Tier 1 owner rules by least-specific scope
+  (`user` -> `customer` -> `repository` -> `project`) and reverse creation
+  order (`created_at DESC, id DESC`), never `last_verified_at`. It also caps
+  memory-derived agent `prompt_sources` at `max_prompt_sources`. Any trim sets
+  `memory_fetch_status = "trimmed"` and records warnings in `Job.warnings`.
+  `Spec` and `GroupFile` store `delivered_memories`, `memory_arm`
+  (`always_on`), and `memory_fetch_status`, and `supervisor.rs` sends them on
+  `NewAttempt`. Attempt groups snapshot memories once at `create_group` (only
+  when every worker in the group passes the MCP check) so every slot shares
+  `prompt_sha256`, and `add_slots` refuses adding an ineligible worker to a
+  group whose prompt carries memories. `Client::pickup` returns
+  `PickupResult.memories` (`owner_rules`, `agent_memories`, `rendered`,
+  `omitted_owner_rule_ids`, `omitted_count`, `suppressed`) and
+  `memory_warnings` in both `detail: "brief"` and `"full"`.
 
 ## Knowledge search
 
