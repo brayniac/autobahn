@@ -165,17 +165,18 @@ undo: back up the database first. Below, SOURCE is
 | `events` | `project_id`, except on OLD's own project events (below). Ids, times, actors and `data` are kept. |
 | `lead_usage` | `project_id`. |
 | `memories` | `project_id` of rows with `scope = 'project'`, in the same transaction. Both projects belong to one customer, so the `memories_project_customer_update` trigger accepts it. Other scopes have no `project_id`. |
+| `journal_syncs`, `journal_entries` | `project_id`, if NEW has no synced journal. If it has, OLD's rows and their index rows are deleted: a project has one journal, that of its own `repo`, and the entries are copies of files in git. The report counts both. See "Journal sync". |
 | `projects` | NEW: `next_number`, `updated_at`. OLD: `key`, `status`, `summary`, `updated_at` and the new column `merged_into`. |
 
 `attempts`, `attempt_turns`, `reviews`, `handoffs`, `task_labels`,
 `attempt_groups`, `group_jobs`, `group_requests`, `group_selections` and
 `tasks_fts` refer to tasks, attempts or groups by id. `doc_versions` refers to
-docs by id, `doc_sections_fts` to docs, tasks, handoffs and reviews by id,
-`knowledge_fts_rowids` to docs and tasks by id, and `memory_events`,
+docs by id, `doc_sections_fts` to docs, tasks, handoffs, reviews and journal entries by id,
+`knowledge_fts_rowids` to docs, tasks and journal entries by id, and `memory_events`,
 `memories_fts` and `attempt_memories` to memories (and attempts) by id. They
 follow their parent with no write.
-`tasks`, `docs`, `events`, `lead_usage`, `memories`, `workstreams` and
-`project_key_aliases` are the only tables with a `project_id`.
+`tasks`, `docs`, `events`, `lead_usage`, `memories`, `workstreams`,
+`journal_syncs`, `journal_entries` and `project_key_aliases` are the only tables with a `project_id`.
 
 Workstreams move before tasks, because the trigger
 `tasks_workstream_project_update` refuses a task whose workstream is in
@@ -1842,7 +1843,9 @@ it.
   `create_workstream` and `update_workstream` return a forbidden error
   naming the actor, because `project_brief` shows a project's
   summary first to every lead and worker and `repos` decides what
-  `maintain` sweeps. `create_customer` is admin-only and also refuses a held
+  `maintain` sweeps. It cannot sync a journal either (`POST
+  /api/projects/{KEY}/journal`, "Journal sync"), because one call replaces
+  every entry the project's readers find. `create_customer` is admin-only and also refuses a held
   actor, so a held agent of an admin user cannot create one;
   `project-rename`, `project-merge` and the training settings are CLI-only. With
   `can_claim` off (the paper finder) an actor does no task work: it cannot
@@ -10965,6 +10968,7 @@ defined for `attention` above), trimmed; if every non-blank line is a
 heading, the text of the first heading that has text, else empty; and
 `handoff.left_to_do`), `attempt_recorded` (outcome in `data`),
 `attempt_reviewed` (verdict in `data`), `lease_expired`, `doc_written`,
+`journal_synced` (commit and counts in `data`),
 `project_created`, `project_updated`, `project_renamed`, `project_merged`,
 `workstream_created`, `workstream_updated`, `group_created`,
 `group_abandoned` and `attempt_selected`. The other
@@ -11100,12 +11104,14 @@ route or command calls them yet.
 
 ## Knowledge search
 
-Knowledge docs, each task's latest non-group handoff, and review findings are
-indexed together in `doc_sections_fts` (migration 0023). Each row holds one
-section or finding piece: `source` (UNINDEXED: `'doc'`, `'handoff'` or
-`'review'`), `source_id` (UNINDEXED: `docs.id`, `handoffs.id` or `reviews.id`),
-`task_id` (UNINDEXED: empty for docs, `tasks.id` for handoffs and reviews),
-`position` (UNINDEXED), `title` (doc title for docs; empty for handoffs and
+Knowledge docs, each task's latest non-group handoff, review findings and
+synced journal entries ("Journal sync" below) are indexed together in
+`doc_sections_fts` (migration 0023). Each row holds one section or finding
+piece: `source` (UNINDEXED: `'doc'`, `'handoff'`, `'review'` or `'journal'`),
+`source_id` (UNINDEXED: `docs.id`, `handoffs.id`, `reviews.id` or
+`journal_entries.id`), `task_id` (UNINDEXED: empty for docs and journal
+entries, `tasks.id` for handoffs and reviews), `position` (UNINDEXED), `title`
+(doc title for docs; entry title for journal entries; empty for handoffs and
 reviews so a task title does not make unrelated findings match), `heading` and
 `body`.
 
@@ -11139,7 +11145,8 @@ reviews so a task title does not make unrelated findings match), `heading` and
   handoff, the original handoff body stays indexed.
 - **Indexing, rowid tracking and startup fill**: `knowledge_fts_rowids`
   (`WITHOUT ROWID`, primary key `(source, item_key, fts_rowid)`) maps each
-  replaceable item (`('doc', doc_id)` and `('handoff', task_id)`) to its
+  replaceable item (`('doc', doc_id)`, `('handoff', task_id)` and
+  `('journal', journal_entries.id)`) to its
   `doc_sections_fts` rowids so replacing a doc or a task's handoff deletes old
   sections by `rowid` inside the write transaction without scanning the FTS
   table. `write_doc` replaces the doc's rows; `write_handoff`, `release_task`
@@ -11180,14 +11187,15 @@ reviews so a task title does not make unrelated findings match), `heading` and
   section heading 2.0, body 1.0), selecting only `rowid`, `source`,
   `source_id`, `task_id`, `score` and `position` during the first scan.
   Customer visibility (`push_visible` on `COALESCE(d.customer_id,
-  tp.customer_id)`), proposed-task exclusion (`t.proposed = 0`, checked at
+  tp.customer_id)`, where `tp` is the project of the task or journal entry),
+  proposed-task exclusion (`t.proposed = 0`, checked at
   query time so accepting a task makes its handoff and reviews findable without
-  reindexing), `sources` filtering (`doc`, `handoff`, `review`; empty means
-  all), and project or customer scope filters apply inside the CTE before
-  deduplication and `LIMIT`. `ROW_NUMBER() OVER (PARTITION BY CASE WHEN source
-  = 'doc' THEN 'd:' || source_id ELSE 't:' || task_id END ORDER BY score ASC,
-  ...)` keeps at most one hit per doc and at most one hit per task across its
-  handoff and reviews, and `limit` (clamped to 1..=100; default 10 over MCP,
+  reindexing), `sources` filtering (`doc`, `handoff`, `review`, `journal`; empty
+  means all), and project or customer scope filters apply inside the CTE before
+  deduplication and `LIMIT`. `ROW_NUMBER() OVER (PARTITION BY CASE source
+  WHEN 'doc' THEN 'd:' || source_id WHEN 'journal' THEN 'j:' || source_id ELSE
+  't:' || task_id END ORDER BY score ASC, ...)` keeps at most one hit per doc,
+  one per journal entry and one per task across its handoff and reviews, and `limit` (clamped to 1..=100; default 10 over MCP,
   20 over HTTP API) counts returned hits. After deduplication and `LIMIT`, the
   outer query joins `doc_sections_fts` with `CROSS JOIN` and a unary `+` on
   `rowid` so SQLite scans the matches once to read `heading`, `body` and
@@ -11200,9 +11208,97 @@ reviews so a task title does not make unrelated findings match), `heading` and
   `MAX_SECTION_TEXT_CHARS`) and `section_truncated`. Doc hits carry `path`
   (omitted in JSON for handoff and review hits); handoff and review hits carry
   `task`, `task_state`, `author` and `created_at` (omitted in JSON for doc
-  hits). When `section_text` is cut, the match can lie past the cut so only
+  and journal hits). Journal hits carry `path` (in the project's repository),
+  `commit` and, if the entry has one, `status`. When `section_text` is cut, the match can lie past the cut so only
   `snippet` shows it; a piece of a section split at 4,000 characters is not
   marked as cut unless that piece itself exceeds 1,500 characters.
+
+## Journal sync
+
+Many repositories keep an engineering journal in `docs/journal/`.
+`autobahn-client journal-sync --project KEY [--repo DIR] [--dry-run]
+[--force]` (`crates/autobahn-client/src/journal_sync.rs`) copies a project's
+journal to the server, so `search_knowledge` finds decisions, results and
+recorded dead ends without a checkout (AB-584). The server has no repository
+credentials and reads no repository; the client reads the entries from git and
+sends them. It is run by hand for now, after journal entries merge: nothing
+runs it on a schedule, so a hit can be older than the repository, and its
+`commit` says how old.
+
+What the client does, in order:
+
+1. Reads `GET /api/projects/{KEY}/journal`: the project's `repo`, the repository
+   and commit of the last sync, and the path and sha256 of each stored entry.
+2. Finds the remote of the checkout whose fetch URL is the project's `repo`
+   with `find_remote`, the comparison dispatch makes
+   (docs/journal/2026-12-13-fetch-url-anchor.md). With no such remote, or a
+   project with no `repo`, it refuses.
+3. Asks that remote for its default branch (`git ls-remote --symref`) and
+   fetches it. It does not use `refs/remotes/<remote>/HEAD`, which is local
+   and can name another branch.
+4. Refuses a commit that is not the last synced one or a descendant of it
+   ("Older commits" below).
+5. Reads `docs/journal/*.md` at that commit with `git ls-tree` and `git
+   cat-file`, with `refs/replace` ignored. The working tree, the index and
+   local branches are never read. `README.md`, subdirectories and other file
+   types are left out.
+6. Sends `POST /api/projects/{KEY}/journal`: the repository, the commit, the
+   commit of step 1 and the list of every entry's path and sha256, with the
+   text of the entries whose hash the server does not have. It sends nothing
+   if no entry differs and the commit is the same. If only the commit differs,
+   it sends the list with no text.
+
+The server makes its copy equal to the list in one transaction: it stores the
+entries that came with text, keeps the others, and removes the stored entries
+that are not listed. So the stored journal is always the one at
+`journal_syncs.commit_sha`, and that is the `commit` of every hit, including
+one whose entry did not change in the last sync.
+
+Storage (migration 0025): `journal_syncs` has one row per synced project
+(`repo`, `commit_sha`, `actor_id`, `synced_at`), and `journal_entries` one per
+entry (`path`, `sha256`, `title`, `status`, `opened`, `updated`, `body`). They
+are separate from `docs` so that copies of files in git stay out of
+`list_docs`, `read_doc`, `write_doc`, `project_brief`'s doc index and `export`.
+A sync that changes an entry records one `journal_synced` event with the
+repository, the commits and the counts, and no paths or text.
+
+- **Older commits.** The client refuses when the commit it fetched is an
+  ancestor of the synced one, and when it cannot find the synced commit in
+  the history of the fetched one: the default branch was rewritten, the
+  remote serves an older state, or the clone is shallow. `--force` syncs
+  anyway. If the project's `repo` changed since the last sync, unrelated
+  history is expected, and only a commit known to be older is refused. Two
+  clients can run at once, so the server refuses a sync whose base commit is
+  not the stored one; the late client runs again and compares with the new
+  commit. The server cannot check ancestry itself, so it relies on the client
+  for that. A request repeated after a lost response is accepted, because its
+  commit is then the stored one; `Tracker::post` retries it.
+- **Frontmatter** (`autobahn_types::journal::entry_meta`): `status`, `opened`
+  and `updated` are read from top-level `key: value` lines between two `---`
+  lines, with a trailing ` # comment` removed. `status` is any single word of
+  up to 40 characters, in lower case. An entry with no frontmatter, an
+  unclosed one, or no usable status is stored with no status, and the client
+  prints it as a `problem`. A date that is not `YYYY-MM-DD` is dropped and
+  printed too. The whole file is stored; the text without its frontmatter is
+  indexed by section, titled with the first level-1 heading, else the file
+  name.
+- **Limits** (same module, applied by the client and checked by the server):
+  256 KiB per entry, 1,000 entries and 16 MiB in all. The client leaves out
+  an entry over the first limit, and the entries with the lowest names over
+  the others: names start with a date, so the newest are kept. It also leaves
+  out a file that is not a regular file, is not UTF-8, or has a control
+  character in its name. Each is printed as `skipped` with the reason. If the
+  server holds an earlier copy of a skipped entry, it is removed, because its
+  text is not what the repository has at the synced commit.
+- **Access.** Entries are visible to the members of the project's customer,
+  like its docs. `POST` is refused for a held actor ("Intake gate") and for a
+  project merged into another, and unless the repository it names is the
+  project's `repo`. `GET` needs access to the project only. The check that
+  the entries came from that repository is the client's: a trusted actor can
+  post other text to the API, as it can with `write_doc`.
+
+`--dry-run` makes the same checks and prints the same lines (`added`,
+`changed`, `removed`, `skipped`, `problem`, then a summary) without sending.
 
 ## Docs and concurrency
 
@@ -11320,7 +11416,7 @@ a copy of a live database rather than the live file.
 | `write_handoff`, `list_handoffs` | Checkpoint a task you hold, and read a task's handoffs. |
 | `list_attempts`, `review_attempt` | A task's worker runs, and a structured review of one. |
 | `select_attempt`, `list_groups`, `get_group` | Choose among an attempt group's attempts, and read groups, their attempts and the selection. See "Attempt groups". |
-| `search_knowledge` | Full-text search over knowledge docs, each task's latest handoff, and review findings (OR with stopwords, weighted BM25, optional `sources` filter, at most one hit per doc and one per task). See "Knowledge search". |
+| `search_knowledge` | Full-text search over knowledge docs, each task's latest handoff, review findings and synced journal entries (OR with stopwords, weighted BM25, optional `sources` filter, at most one hit per doc, one per journal entry and one per task). See "Knowledge search". |
 | `list_docs`, `read_doc`, `write_doc` | Knowledge base docs. |
 | `attention` | Everything waiting on a person across visible projects. See "Attention and catch-up". |
 | `catch_up` | Structured events since a time, an event id or your last catch-up, plus who holds what. See "Attention and catch-up". |

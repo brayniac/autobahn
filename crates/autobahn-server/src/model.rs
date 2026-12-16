@@ -359,14 +359,19 @@ pub enum KnowledgeSource {
     Doc,
     Handoff,
     Review,
+    Journal,
 }
 
 impl KnowledgeSource {
+    /// How many sources there are.
+    pub const COUNT: usize = 4;
+
     pub fn as_str(self) -> &'static str {
         match self {
             KnowledgeSource::Doc => "doc",
             KnowledgeSource::Handoff => "handoff",
             KnowledgeSource::Review => "review",
+            KnowledgeSource::Journal => "journal",
         }
     }
 
@@ -375,6 +380,7 @@ impl KnowledgeSource {
             "doc" => KnowledgeSource::Doc,
             "handoff" => KnowledgeSource::Handoff,
             "review" => KnowledgeSource::Review,
+            "journal" => KnowledgeSource::Journal,
             _ => return None,
         })
     }
@@ -382,34 +388,47 @@ impl KnowledgeSource {
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct DocHit {
-    /// Where the hit came from: `doc`, `handoff` or `review`.
+    /// Where the hit came from: `doc`, `handoff`, `review` or `journal` (an
+    /// entry of the project repository's docs/journal).
     pub source: KnowledgeSource,
     pub customer: String,
     pub project: Option<String>,
-    /// Doc path for `doc` hits; empty (omitted in JSON) for `handoff` and
-    /// `review` hits.
+    /// Doc path for `doc` hits; path in the project's repository for
+    /// `journal` hits (not a path for read_doc); empty (omitted in JSON) for
+    /// `handoff` and `review` hits.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
-    /// Doc title for `doc` hits; task title for `handoff` and `review` hits.
+    /// Doc title for `doc` hits; task title for `handoff` and `review` hits;
+    /// the entry's first level-1 heading, else its file name, for `journal`
+    /// hits.
     pub title: String,
     /// Task reference (e.g. "WEB-12") for `handoff` and `review` hits; omitted
-    /// for `doc` hits.
+    /// for `doc` and `journal` hits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
     /// Current state of the task for `handoff` and `review` hits; omitted for
-    /// `doc` hits.
+    /// `doc` and `journal` hits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_state: Option<String>,
     /// Author display name (handoff author or reviewer) for `handoff` and
-    /// `review` hits; omitted for `doc` hits. For a handoff that a review
+    /// `review` hits; omitted for `doc` and `journal` hits. For a handoff that a review
     /// corrected, the hit shows the corrected text, and this and `created_at`
     /// are still the original handoff's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
     /// Creation time (RFC 3339) of the handoff or review; omitted for `doc`
-    /// hits.
+    /// and `journal` hits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    /// For `journal` hits, the commit of the project's repository the text is
+    /// from: `git show <commit>:<path>` prints the whole entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// For `journal` hits, the entry's frontmatter status, such as `open`,
+    /// `shipped`, `no-go` (tried and rejected) or `superseded` (replaced by
+    /// another entry). Omitted when the entry has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
     /// Matching excerpt with hits wrapped in [ ].
     pub snippet: String,
     /// Heading of the best-matching section (capped at 200 characters), or
@@ -520,6 +539,10 @@ pub struct ProjectMerge {
     pub workstream_set: u64,
     pub events: u64,
     pub lead_usage: u64,
+    /// Synced journal entries moved, and entries deleted because the
+    /// destination has a synced journal of its own.
+    pub journal_entries: u64,
+    pub journal_entries_deleted: u64,
     /// Tasks marked so that training never stores or exports their content.
     pub withheld_tasks: u64,
     /// The source's and the destination's settings before the merge.

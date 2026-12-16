@@ -725,7 +725,13 @@ async fn snapshot(pool: &SqlitePool) -> Vec<String> {
     out
 }
 
+/// The steps for 0025, then those for 0024, as CHANGELOG.md gives them.
 const ROLLBACK: &[&str] = &[
+    "DELETE FROM doc_sections_fts WHERE source = 'journal'",
+    "DELETE FROM knowledge_fts_rowids WHERE source = 'journal'",
+    "DROP TABLE journal_entries",
+    "DROP TABLE journal_syncs",
+    "DELETE FROM _sqlx_migrations WHERE version = 25",
     "DROP TABLE attempt_memories",
     "DROP TABLE memory_events",
     "DROP TABLE memories_fts",
@@ -792,6 +798,45 @@ async fn documented_rollback_leaves_a_database_the_previous_version_accepts() {
             .execute(w.svc.pool())
             .await
             .unwrap();
+        // Populated migration 0025 tables and journal FTS rows so the 0025
+        // rollback steps run against real data under PRAGMA foreign_keys = ON.
+        sqlx::query(
+            "INSERT INTO journal_syncs (project_id, repo, commit_sha, actor_id, synced_at) \
+             VALUES (?, 'https://example.com/acme/a1.git', 'deadbeef', ?, 1)",
+        )
+        .bind(&w.a1)
+        .bind(&w.worker)
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO journal_entries \
+             (id, project_id, path, sha256, title, status, body) \
+             VALUES ('je1', ?, 'docs/journal/2026-12-15-a.md', 'sha', 'A', 'shipped', 'body')",
+        )
+        .bind(&w.a1)
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO doc_sections_fts (source, source_id, task_id, title, heading, body) \
+             VALUES ('journal', 'je1', '', 'A', '', 'body')",
+        )
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+        let fts_rowid: i64 = sqlx::query_scalar("SELECT last_insert_rowid()")
+            .fetch_one(w.svc.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO knowledge_fts_rowids (source, item_key, fts_rowid) \
+             VALUES ('journal', 'je1', ?)",
+        )
+        .bind(fts_rowid)
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
         before = snapshot(w.svc.pool()).await;
         w.svc.pool().close().await;
     }

@@ -33,7 +33,7 @@ const MAX_DETAIL_CHARS: usize = 2000;
 /// `group_jobs_added` repeats what `get_group` shows. The other four record
 /// account, data-retention and attempt-label changes that no task or doc
 /// depends on; `get_project` reports a project's effective training setting.
-const CATCH_UP_KINDS: [&str; 20] = [
+const CATCH_UP_KINDS: [&str; 21] = [
     "project_created",
     "project_updated",
     "project_renamed",
@@ -41,6 +41,7 @@ const CATCH_UP_KINDS: [&str; 20] = [
     "workstream_created",
     "workstream_updated",
     "doc_written",
+    "journal_synced",
     "task_created",
     "task_claimed",
     "task_released",

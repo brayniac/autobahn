@@ -81,6 +81,8 @@ struct DocHitRow {
     task_state: Option<String>,
     author: Option<String>,
     created_at: Option<i64>,
+    commit_sha: Option<String>,
+    status: Option<String>,
     heading: String,
     body: String,
     snippet: String,
@@ -447,7 +449,7 @@ async fn mark_backfill_done(conn: &mut SqliteConnection, source: &str, now: i64)
     Ok(())
 }
 
-async fn delete_indexed_sections(
+pub(super) async fn delete_indexed_sections(
     conn: &mut SqliteConnection,
     source: &str,
     item_key: &str,
@@ -476,9 +478,12 @@ async fn delete_indexed_sections(
     Ok(())
 }
 
-async fn insert_doc_sections(
+/// Index a doc (`source` `doc`) or a journal entry (`journal`) by section.
+/// `item_id` is its row id; its old sections must already be deleted.
+pub(super) async fn insert_titled_sections(
     conn: &mut SqliteConnection,
-    doc_id: &str,
+    source: &str,
+    item_id: &str,
     title: &str,
     body: &str,
 ) -> Result<()> {
@@ -486,9 +491,10 @@ async fn insert_doc_sections(
         let res = sqlx::query(
             "INSERT INTO doc_sections_fts \
              (source, source_id, task_id, position, title, heading, body) \
-             VALUES ('doc', ?, '', ?, ?, ?, ?)",
+             VALUES (?, ?, '', ?, ?, ?, ?)",
         )
-        .bind(doc_id)
+        .bind(source)
+        .bind(item_id)
         .bind(pos as i64)
         .bind(title)
         .bind(&sec.heading)
@@ -497,9 +503,10 @@ async fn insert_doc_sections(
         .await?;
         sqlx::query(
             "INSERT INTO knowledge_fts_rowids (source, item_key, fts_rowid) \
-             VALUES ('doc', ?, ?)",
+             VALUES (?, ?, ?)",
         )
-        .bind(doc_id)
+        .bind(source)
+        .bind(item_id)
         .bind(res.last_insert_rowid())
         .execute(&mut *conn)
         .await?;
@@ -735,7 +742,7 @@ impl Service {
             .fetch_all(&mut *tx)
             .await?;
             for (doc_id, title, body) in &docs {
-                insert_doc_sections(&mut tx, doc_id, title, body).await?;
+                insert_titled_sections(&mut tx, "doc", doc_id, title, body).await?;
             }
             mark_backfill_done(&mut tx, "doc", now).await?;
             docs_count = docs.len();
@@ -996,7 +1003,7 @@ impl Service {
         .execute(&mut *tx)
         .await?;
         delete_indexed_sections(&mut tx, "doc", &doc_id).await?;
-        insert_doc_sections(&mut tx, &doc_id, title, body).await?;
+        insert_titled_sections(&mut tx, "doc", &doc_id, title, body).await?;
         mark_backfill_done(&mut tx, "doc", now).await?;
         let scope = EventScope {
             customer_id: &s.customer_id,
@@ -1019,10 +1026,10 @@ impl Service {
         Ok(summary)
     }
 
-    /// Full-text search over docs, task handoffs and review findings visible to
-    /// `actor`, matching any significant query word, ranked by weighted BM25
-    /// (title > heading > body), returning at most one hit per doc and one per
-    /// task. `limit` counts returned hits.
+    /// Full-text search over docs, task handoffs, review findings and synced
+    /// journal entries visible to `actor`, matching any significant query word,
+    /// ranked by weighted BM25 (title > heading > body), returning at most one
+    /// hit per doc, one per journal entry and one per task. `limit` counts returned hits.
     pub async fn search_knowledge(
         &self,
         actor: &Actor,
@@ -1035,7 +1042,7 @@ impl Service {
     }
 
     /// Like [`Service::search_knowledge`], restricted to `sources` (empty means
-    /// all sources: `doc`, `handoff`, `review`).
+    /// all sources: `doc`, `handoff`, `review`, `journal`).
     pub async fn search_knowledge_sources(
         &self,
         actor: &Actor,
@@ -1060,7 +1067,7 @@ impl Service {
         let Some(q) = knowledge_fts_query(query) else {
             return Ok(Vec::new());
         };
-        let mut unique_sources: Vec<KnowledgeSource> = Vec::with_capacity(3);
+        let mut unique_sources: Vec<KnowledgeSource> = Vec::with_capacity(KnowledgeSource::COUNT);
         for &src in sources {
             if !unique_sources.contains(&src) {
                 unique_sources.push(src);
@@ -1090,17 +1097,21 @@ impl Service {
                 LEFT JOIN tasks t \
                     ON doc_sections_fts.source IN ('handoff', 'review') \
                        AND t.id = doc_sections_fts.task_id \
+                LEFT JOIN journal_entries je \
+                    ON doc_sections_fts.source = 'journal' \
+                       AND je.id = doc_sections_fts.source_id \
                 LEFT JOIN projects tp \
-                    ON tp.id = t.project_id \
+                    ON tp.id = COALESCE(t.project_id, je.project_id) \
                 WHERE doc_sections_fts MATCH ",
         );
         qb.push_bind(q.clone());
         qb.push(
             " AND ((doc_sections_fts.source = 'doc' AND d.id IS NOT NULL) \
+              OR (doc_sections_fts.source = 'journal' AND je.id IS NOT NULL) \
               OR (doc_sections_fts.source IN ('handoff', 'review') \
                   AND t.id IS NOT NULL AND t.proposed = 0))",
         );
-        if !unique_sources.is_empty() && unique_sources.len() < 3 {
+        if !unique_sources.is_empty() && unique_sources.len() < KnowledgeSource::COUNT {
             qb.push(" AND doc_sections_fts.source IN (");
             let mut sep = qb.separated(", ");
             for src in &unique_sources {
@@ -1114,13 +1125,13 @@ impl Service {
                 .push_bind(s.customer_id.clone());
             match &s.project_id {
                 Some(p) => qb
-                    .push(" AND COALESCE(d.project_id, t.project_id) = ")
+                    .push(" AND COALESCE(d.project_id, tp.id) = ")
                     .push_bind(p.clone()),
                 None => qb.push(" AND d.id IS NOT NULL AND d.project_id IS NULL"),
             };
         } else if let Some(cid) = &resolved_customer {
             // Customer scope searches the customer's own docs and all its projects'
-            // docs, handoffs and reviews.
+            // docs, handoffs, reviews and journal entries.
             qb.push(" AND COALESCE(d.customer_id, tp.customer_id) = ")
                 .push_bind(cid.clone());
         }
@@ -1128,8 +1139,9 @@ impl Service {
             "), deduped AS ( \
                 SELECT rowid, source, source_id, task_id, score, \
                        ROW_NUMBER() OVER ( \
-                           PARTITION BY CASE WHEN source = 'doc' \
-                                             THEN 'd:' || source_id \
+                           PARTITION BY CASE source \
+                                             WHEN 'doc' THEN 'd:' || source_id \
+                                             WHEN 'journal' THEN 'j:' || source_id \
                                              ELSE 't:' || task_id END \
                            ORDER BY score ASC, \
                                     CASE source WHEN 'doc' THEN 0 WHEN 'handoff' THEN 1 ELSE 2 END ASC, \
@@ -1141,10 +1153,10 @@ impl Service {
                 SELECT dd.rowid AS rowid, dd.source AS source, \
                        COALESCE(dc.slug, tc.slug) AS customer, \
                        CASE WHEN dd.source = 'doc' THEN dp.key ELSE tp.key END AS project, \
-                       COALESCE(d.path, '') AS path, \
-                       COALESCE(d.title, t.title) AS title, \
-                       CASE WHEN dd.source = 'doc' THEN NULL ELSE tp.key || '-' || t.number END AS task, \
-                       CASE WHEN dd.source = 'doc' THEN NULL ELSE t.state END AS task_state, \
+                       COALESCE(d.path, je.path, '') AS path, \
+                       COALESCE(d.title, je.title, t.title) AS title, \
+                       tp.key || '-' || t.number AS task, \
+                       t.state AS task_state, \
                        CASE dd.source \
                            WHEN 'handoff' THEN han.display \
                            WHEN 'review' THEN ran.display \
@@ -1155,6 +1167,8 @@ impl Service {
                            WHEN 'review' THEN r.created_at \
                            ELSE NULL \
                        END AS created_at, \
+                       js.commit_sha AS commit_sha, \
+                       je.status AS status, \
                        dd.score AS score, \
                        dd.source_id AS sort_id \
                 FROM deduped dd \
@@ -1162,7 +1176,9 @@ impl Service {
                 LEFT JOIN customers dc ON dc.id = d.customer_id \
                 LEFT JOIN projects dp ON dp.id = d.project_id \
                 LEFT JOIN tasks t ON dd.source IN ('handoff', 'review') AND t.id = dd.task_id \
-                LEFT JOIN projects tp ON tp.id = t.project_id \
+                LEFT JOIN journal_entries je ON dd.source = 'journal' AND je.id = dd.source_id \
+                LEFT JOIN journal_syncs js ON js.project_id = je.project_id \
+                LEFT JOIN projects tp ON tp.id = COALESCE(t.project_id, je.project_id) \
                 LEFT JOIN customers tc ON tc.id = tp.customer_id \
                 LEFT JOIN handoffs h ON dd.source = 'handoff' AND h.id = dd.source_id \
                 LEFT JOIN actor_names han ON han.id = h.actor_id \
@@ -1176,7 +1192,7 @@ impl Service {
         qb.push(
             ") \
             SELECT ch.source, ch.customer, ch.project, ch.path, ch.title, \
-                   ch.task, ch.task_state, ch.author, ch.created_at, \
+                   ch.task, ch.task_state, ch.author, ch.created_at, ch.commit_sha, ch.status, \
                    doc_sections_fts.heading, doc_sections_fts.body, \
                    COALESCE(NULLIF(snippet(doc_sections_fts, 6, '[', ']', '…', 16), ''), \
                             snippet(doc_sections_fts, -1, '[', ']', '…', 16)) AS snippet \
@@ -1205,6 +1221,8 @@ impl Service {
                     task_state: r.task_state,
                     author: r.author,
                     created_at: r.created_at.map(ts::fmt),
+                    commit: r.commit_sha,
+                    status: r.status,
                     snippet: r.snippet,
                     section_heading: cap_section_heading(&r.heading),
                     section_text,

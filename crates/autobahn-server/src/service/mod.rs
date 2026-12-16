@@ -9,6 +9,7 @@ pub mod daily;
 mod docs;
 mod groups;
 mod handoffs;
+mod journal;
 mod memories;
 mod memory_conflicts;
 mod memory_lint;

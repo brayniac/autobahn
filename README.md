@@ -395,6 +395,23 @@ When serving on a hostname other than localhost, pass it with
 `--allowed-host autobahn.example.internal`; `/mcp` rejects requests whose
 `Host` header is not on the list.
 
+### Journal sync
+
+If a project's repository keeps an engineering journal in `docs/journal/`,
+copy it to the server so `search_knowledge` finds it without a checkout:
+
+```sh
+export AUTOBAHN_TOKEN=...            # a trusted actor's token
+autobahn-client journal-sync --project WEB --repo ~/src/web --dry-run
+autobahn-client journal-sync --project WEB --repo ~/src/web
+```
+
+It fetches and reads the entries from the remote's default branch, never from
+the working tree, and the remote must fetch from the project's `repo`. Hits
+have `source` `journal` and carry the entry's path, commit and status. Run it
+by hand after journal entries merge; nothing runs it on a schedule. See
+"Journal sync" in the design doc.
+
 ### Maintainer sweeps
 
 `autobahn-client maintain <PROJECT>` reads a project's GitHub repositories
@@ -689,7 +706,7 @@ handoff with no park lines.
 | `actor-flags HANDLE [--agent NAME] on\|off` | Whether an actor files research flags (off for every actor). A proposed task created by an actor with it on that carries the label `research-flag`, and whose title, body, acceptance and labels no other actor has changed, is a flag: `attention` and the Inbox page's list leave it out, so it does not set "Needs you", and the brief's `inbox`, the overview's research flags column and the Inbox page's flags table count it. Turn it on for the research tool's actor, together with `actor-intake ... held`. Turning it off with flags open returns each one to `attention`. See "Research flags" in the design doc. |
 | `customer-add`, `member-add` | Customers and who can see them. Non-admin users see only customers they are members of. |
 | `project-rename OLD NEW [--force]` | Change a project's key, e.g. `AB` to `AUTOBAHN`. Task refs change with it (`AB-12` becomes `AUTOBAHN-12`). The old key stays an alias: `AB` and `AB-12` keep resolving everywhere, and responses use the new key. Refused if NEW is in use as a key or former key, or while a task in the project holds a live lease (the error names them) unless `--force`. Text mentioning old refs, git branches (work continues on the handoff's `task/ab-12`), client job records and external config are not rewritten. See "Renaming a project" in the design doc. |
-| `project-merge SOURCE DEST [--workstream SLUG] [--doc-prefix PREFIX] [--force-training] [--dry-run]` | Move SOURCE's tasks, docs, workstreams, events and usage into DEST, and leave SOURCE empty and `done` under the key `SOURCE_MERGED`. Moved tasks get new numbers; `SOURCE-N` keeps resolving everywhere, to the moved task, and `SOURCE` to DEST. Docs move under `--doc-prefix` (default: SOURCE in lower case). `--workstream` is for moved tasks that have none. Refused while a task in SOURCE holds a live lease or has an attempt group that can still run jobs, across customers, on a doc path that is taken, and when the effective training settings differ unless `--force-training`. There is no undo: upgrade the server, back up the database, and run it with `--dry-run` first, which prints the rows changed per table and the new refs, applies pending migrations, fills the doc search index if an upgrade left it empty, and changes nothing else. Before the merge, remove SOURCE from client.toml's `[resume.projects]` and from `maintain` timers. If SOURCE is in an exclusion list (`AUTOBAHN_METRICS_EXCLUDE_PROJECTS`, `AUTOBAHN_UI_EXCLUDE_PROJECTS`), the merge hides DEST too. See "Merging a project into another" in the design doc. |
+| `project-merge SOURCE DEST [--workstream SLUG] [--doc-prefix PREFIX] [--force-training] [--dry-run]` | Move SOURCE's tasks, docs, workstreams, events, usage and synced journal entries into DEST (the entries are deleted instead if DEST has a synced journal), and leave SOURCE empty and `done` under the key `SOURCE_MERGED`. Moved tasks get new numbers; `SOURCE-N` keeps resolving everywhere, to the moved task, and `SOURCE` to DEST. Docs move under `--doc-prefix` (default: SOURCE in lower case). `--workstream` is for moved tasks that have none. Refused while a task in SOURCE holds a live lease or has an attempt group that can still run jobs, across customers, on a doc path that is taken, and when the effective training settings differ unless `--force-training`. There is no undo: upgrade the server, back up the database, and run it with `--dry-run` first, which prints the rows changed per table and the new refs, applies pending migrations, fills the doc search index if an upgrade left it empty, and changes nothing else. Before the merge, remove SOURCE from client.toml's `[resume.projects]` and from `maintain` timers. If SOURCE is in an exclusion list (`AUTOBAHN_METRICS_EXCLUDE_PROJECTS`, `AUTOBAHN_UI_EXCLUDE_PROJECTS`), the merge hides DEST too. See "Merging a project into another" in the design doc. |
 | `export DIR [--commit]` | Write every doc's current version to `DIR` as markdown and optionally commit it. |
 | `training-opt-in CUSTOMER [--off]` | Opt a customer in to (or out of) training, the default for its projects. Attempt prompts, trajectories and diffs are stored only for projects whose effective setting is in (see `project-training`). |
 | `project-training PROJECT in\|out\|inherit` | Set a project's training setting, overriding its customer's in either direction; `inherit` follows the customer. PROJECT may be a former key. Prints the effective value and where it comes from. `get_project` and `list_projects` show the same as `training` and `training_source`. |
@@ -759,10 +776,12 @@ All routes need `Authorization: Bearer <token>`.
 | `GET /api/tasks/{KEY-N}/handoffs?limit=` | Handoffs, newest first |
 | `GET /api/docs?customer=&project=` | Doc index |
 | `GET /api/docs/read?project=&customer=&path=&version=` | One doc |
-| `GET /api/search?q=&customer=&project=&sources=&limit=` | Knowledge search hits across docs, task handoffs and review findings (`sources` comma-separated `doc`, `handoff`, `review`; default all) |
+| `GET /api/search?q=&customer=&project=&sources=&limit=` | Knowledge search hits across docs, task handoffs, review findings and synced journal entries (`sources` comma-separated `doc`, `handoff`, `review`, `journal`; default all) |
 | `GET /api/activity?customer=&project=&limit=` | Events, newest first |
 | `GET /api/attention?project=` | What is waiting on a person, across visible projects |
 | `GET /api/catchup?since=&after_event=&projects=&limit=` | Events in a window (RFC 3339 `since`, an event id `after_event`, comma-separated project keys), oldest first, and current lease holders |
+| `GET /api/projects/{KEY}/journal` | The project's `repo`, the repository and commit of its last journal sync, and each stored entry's path and sha256 |
+| `POST /api/projects/{KEY}/journal` | Replace the project's journal entries (`autobahn-client journal-sync` calls this; refused for a held actor; body up to 48 MiB) |
 | `POST /api/attempts` | Record a worker run (autobahn-client calls this; body up to 48 MiB) |
 
 ## Debian package
