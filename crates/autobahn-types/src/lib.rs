@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod lead;
 pub mod markdown;
+pub mod memory;
 pub mod repo;
 pub mod served;
 pub mod turns;
