@@ -3999,6 +3999,75 @@ async fn every_table_sits_in_a_scroll_box() {
     assert!(tables >= 5, "only {tables} tables found");
 }
 
+/// No page shows the description or the body of a person's own memory, in any
+/// status, nor do the events of writing and reviewing it reach the activity
+/// feed.
+#[tokio::test]
+async fn no_page_shows_a_user_scoped_memory() {
+    use autobahn_server::model::{MemoryScope, MemorySourceKind, MemoryType, ts};
+    use autobahn_server::service::{MemoryReview, MemoryReviewAction, MemoryRoute, NewMemory};
+
+    let w = world(&[]).await;
+    let alice = w.svc.human_actor("alice").await.unwrap();
+    let (agent, _) = w
+        .svc
+        .create_token_with(
+            "alice",
+            Some("claude-code"),
+            "",
+            ActorSettings {
+                can_accept: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let memory = |n: u8| NewMemory {
+        scope: MemoryScope::User,
+        customer: None,
+        project: None,
+        repo: None,
+        mem_type: MemoryType::User,
+        authority: None,
+        description: format!("private-description {n}"),
+        body: format!("private-body {n}"),
+        source_kind: MemorySourceKind::Conversation,
+        source_ref: "private-source".into(),
+        task: None,
+        expires_with_source_task: false,
+        model: None,
+        reverify_after_days: None,
+        supersedes_id: None,
+        confirm_supersede_owner: false,
+        allow_similar: true,
+        distinct_reason: Some("private-reason".into()),
+        route: MemoryRoute::Api,
+    };
+    // Active, proposed, accepted and retracted.
+    w.svc.write_memory(&alice, memory(1)).await.unwrap();
+    w.svc.write_memory(&agent, memory(2)).await.unwrap();
+    let m = w.svc.write_memory(&agent, memory(3)).await.unwrap();
+    assert_eq!(m.status, "proposed");
+    let accept = MemoryReview {
+        updated_at: Some(ts::fmt(m.updated_at)),
+        allow_similar: true,
+        distinct_reason: Some("private-reason".into()),
+        ..MemoryReview::new(&m.id, MemoryReviewAction::Accept)
+    };
+    w.svc.review_memory(&alice, accept).await.unwrap();
+    let m = w.svc.write_memory(&alice, memory(4)).await.unwrap();
+    let retract = MemoryReview {
+        reason: Some("private-reason".into()),
+        ..MemoryReview::new(&m.id, MemoryReviewAction::Retract)
+    };
+    w.svc.review_memory(&alice, retract).await.unwrap();
+
+    for path in PAGES.into_iter().chain(["/usage", "/activity.json"]) {
+        let body = page(&w, path).await;
+        assert!(!body.contains("private-"), "{path}: {body}");
+    }
+}
+
 /// Not a check: serves the test worlds for screenshots of the theme in a
 /// browser (AB-172). Run with
 /// `cargo test -p autobahn-server --test web serve_for_screenshots -- --ignored --nocapture`;

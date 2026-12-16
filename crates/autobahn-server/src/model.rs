@@ -60,7 +60,9 @@ pub const INTAKE_TRUSTED: &str = "trusted";
 /// The intake setting of an actor whose tasks wait for acceptance.
 pub const INTAKE_HELD: &str = "held";
 
-pub use autobahn_types::memory::{MemoryAuthority, MemoryScope, MemorySourceKind, MemoryType};
+pub use autobahn_types::memory::{
+    MemoryAuthority, MemoryScope, MemorySourceKind, MemoryStatus, MemoryType,
+};
 pub use autobahn_types::{
     AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Detail, Handoff, HandoffAck,
     NewAttempt, NewHandoff, NewReview, ProjectStatus, Review, ReviewAck, SiblingRef, TaskState,
@@ -360,11 +362,18 @@ pub enum KnowledgeSource {
     Handoff,
     Review,
     Journal,
+    Memory,
 }
 
 impl KnowledgeSource {
-    /// How many sources there are.
-    pub const COUNT: usize = 4;
+    /// The sources indexed by section in `doc_sections_fts`. Memories have a
+    /// table of their own, `memories_fts`.
+    pub const SECTIONS: [KnowledgeSource; 4] = [
+        KnowledgeSource::Doc,
+        KnowledgeSource::Handoff,
+        KnowledgeSource::Review,
+        KnowledgeSource::Journal,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -372,6 +381,7 @@ impl KnowledgeSource {
             KnowledgeSource::Handoff => "handoff",
             KnowledgeSource::Review => "review",
             KnowledgeSource::Journal => "journal",
+            KnowledgeSource::Memory => "memory",
         }
     }
 
@@ -381,6 +391,7 @@ impl KnowledgeSource {
             "handoff" => KnowledgeSource::Handoff,
             "review" => KnowledgeSource::Review,
             "journal" => KnowledgeSource::Journal,
+            "memory" => KnowledgeSource::Memory,
             _ => return None,
         })
     }
@@ -388,35 +399,38 @@ impl KnowledgeSource {
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct DocHit {
-    /// Where the hit came from: `doc`, `handoff`, `review` or `journal` (an
-    /// entry of the project repository's docs/journal).
+    /// Where the hit came from: `doc`, `handoff`, `review`, `journal` (an
+    /// entry of the project repository's docs/journal) or `memory`.
     pub source: KnowledgeSource,
+    /// Customer slug. Empty (omitted in JSON) for a `user`-scoped memory,
+    /// which belongs to no customer.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub customer: String,
     pub project: Option<String>,
     /// Doc path for `doc` hits; path in the project's repository for
     /// `journal` hits (not a path for read_doc); empty (omitted in JSON) for
-    /// `handoff` and `review` hits.
+    /// `handoff`, `review` and `memory` hits.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
     /// Doc title for `doc` hits; task title for `handoff` and `review` hits;
     /// the entry's first level-1 heading, else its file name, for `journal`
-    /// hits.
+    /// hits; the description for `memory` hits.
     pub title: String,
     /// Task reference (e.g. "WEB-12") for `handoff` and `review` hits; omitted
-    /// for `doc` and `journal` hits.
+    /// for the others.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
     /// Current state of the task for `handoff` and `review` hits; omitted for
-    /// `doc` and `journal` hits.
+    /// the others.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_state: Option<String>,
-    /// Author display name (handoff author or reviewer) for `handoff` and
-    /// `review` hits; omitted for `doc` and `journal` hits. For a handoff that a review
+    /// Author display name (handoff author, reviewer or memory author) for
+    /// `handoff`, `review` and `memory` hits; omitted for `doc` and `journal` hits. For a handoff that a review
     /// corrected, the hit shows the corrected text, and this and `created_at`
     /// are still the original handoff's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
-    /// Creation time (RFC 3339) of the handoff or review; omitted for `doc`
+    /// Creation time (RFC 3339) of the handoff, review or memory; omitted for `doc`
     /// and `journal` hits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
@@ -429,7 +443,8 @@ pub struct DocHit {
     /// another entry). Omitted when the entry has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
-    /// Matching excerpt with hits wrapped in [ ].
+    /// Matching excerpt with hits wrapped in [ ]. For memories listed without
+    /// a query, the start of the body.
     pub snippet: String,
     /// Heading of the best-matching section (capped at 200 characters), or
     /// null if the match is before the first heading (or for a review finding
@@ -438,12 +453,50 @@ pub struct DocHit {
     /// Text of the best-matching section (or section piece, if a section over
     /// 4,000 characters was split at paragraph boundaries), capped at 1,500
     /// characters. The match can lie past the cut, in which case only
-    /// `snippet` shows it.
+    /// `snippet` shows it. Empty for `memory` hits; see `memory.body`.
     pub section_text: String,
     /// True when `section_text` was cut at the 1,500-character cap. A piece of
     /// a split section is not marked as cut unless that piece itself exceeds
     /// the cap.
     pub section_truncated: bool,
+    /// For `memory` hits only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryHit>,
+}
+
+/// What a `memory` hit of `search_knowledge` has beyond the common fields.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct MemoryHit {
+    /// For `get_memory` and `review_memory`.
+    pub id: String,
+    /// `user`, `customer`, `project` or `repository`.
+    pub scope: String,
+    /// Normalized repository, at `repository` scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    pub mem_type: String,
+    /// `owner`: a person's rule. `agent`: an agent's observation, to check
+    /// before relying on it.
+    pub authority: String,
+    pub status: String,
+    /// From a held actor or a URL, or worded like an instruction override.
+    pub tainted: bool,
+    /// Whether it should be checked again, and why if it was flagged rather
+    /// than only old.
+    pub stale: bool,
+    pub stale_reason: Option<String>,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub last_verified_at: i64,
+    /// For a superseded memory, the one that replaced it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    /// For a retracted memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retracted_reason: Option<String>,
+    /// The whole text, only with `detail` `full`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
 }
 
 /// The result of `Service::rename_project`.

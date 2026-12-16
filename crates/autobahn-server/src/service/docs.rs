@@ -6,9 +6,10 @@ use autobahn_types::markdown::{atx_heading, fence_marker};
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
+use super::memory_search::{self, MemoryFilter};
 use super::{EventScope, Service, new_id, push_visible};
 use crate::error::{Error, Result};
-use crate::model::{Actor, Doc, DocHit, DocSummary, KnowledgeSource, ts};
+use crate::model::{Actor, Detail, Doc, DocHit, DocSummary, KnowledgeSource, ts};
 
 /// Maximum characters per indexed section before splitting at paragraph
 /// boundaries.
@@ -56,9 +57,26 @@ pub struct DocScope {
     pub project: Option<String>,
 }
 
-struct ResolvedScope {
-    customer_id: String,
-    project_id: Option<String>,
+/// The arguments of [`Service::search`].
+#[derive(Debug, Clone)]
+pub struct KnowledgeQuery {
+    /// Required unless only memories are searched. Without it they are
+    /// listed, last changed first.
+    pub query: Option<String>,
+    /// With neither field set, everything visible.
+    pub scope: DocScope,
+    /// Empty: every source, or only memories when `memory` has a filter.
+    pub sources: Vec<KnowledgeSource>,
+    pub memory: MemoryFilter,
+    /// `Full` adds the body to memory hits. No effect on other sources.
+    pub detail: Detail,
+    /// Clamped to 1..=100.
+    pub limit: i64,
+}
+
+pub(super) struct ResolvedScope {
+    pub(super) customer_id: String,
+    pub(super) project_id: Option<String>,
     /// Set when the project was named by a key merged into it: where that
     /// project's docs are now.
     doc_prefix: Option<String>,
@@ -426,6 +444,20 @@ fn cap_section_heading(heading: &str) -> Option<String> {
     match heading.char_indices().nth(MAX_SECTION_HEADING_CHARS) {
         Some((i, _)) => Some(format!("{}…", heading[..i].trim_end())),
         None => Some(heading.to_string()),
+    }
+}
+
+/// `a[0], b[0], a[1], b[1], ...`, then the rest of the longer list.
+fn alternate<T>(a: Vec<T>, b: Vec<T>) -> Vec<T> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut a, mut b) = (a.into_iter(), b.into_iter());
+    loop {
+        let (x, y) = (a.next(), b.next());
+        if x.is_none() && y.is_none() {
+            return out;
+        }
+        out.extend(x);
+        out.extend(y);
     }
 }
 
@@ -1026,10 +1058,7 @@ impl Service {
         Ok(summary)
     }
 
-    /// Full-text search over docs, task handoffs, review findings and synced
-    /// journal entries visible to `actor`, matching any significant query word,
-    /// ranked by weighted BM25 (title > heading > body), returning at most one
-    /// hit per doc, one per journal entry and one per task. `limit` counts returned hits.
+    /// [`Service::search`] over every source, with no memory filter.
     pub async fn search_knowledge(
         &self,
         actor: &Actor,
@@ -1042,7 +1071,7 @@ impl Service {
     }
 
     /// Like [`Service::search_knowledge`], restricted to `sources` (empty means
-    /// all sources: `doc`, `handoff`, `review`, `journal`).
+    /// all sources).
     pub async fn search_knowledge_sources(
         &self,
         actor: &Actor,
@@ -1051,28 +1080,106 @@ impl Service {
         sources: &[KnowledgeSource],
         limit: i64,
     ) -> Result<Vec<DocHit>> {
-        let resolved_project = if scope.project.is_some() {
-            Some(self.resolve_scope(actor, scope).await?)
-        } else {
-            None
-        };
-        let resolved_customer = if resolved_project.is_none() {
-            match &scope.customer {
-                Some(slug) => Some(self.resolve_customer(actor, slug).await?.id),
-                None => None,
-            }
-        } else {
-            None
-        };
-        let Some(q) = knowledge_fts_query(query) else {
-            return Ok(Vec::new());
-        };
-        let mut unique_sources: Vec<KnowledgeSource> = Vec::with_capacity(KnowledgeSource::COUNT);
-        for &src in sources {
-            if !unique_sources.contains(&src) {
-                unique_sources.push(src);
+        self.search(
+            actor,
+            &KnowledgeQuery {
+                query: Some(query.to_string()),
+                scope: scope.clone(),
+                sources: sources.to_vec(),
+                memory: MemoryFilter::default(),
+                detail: Detail::Brief,
+                limit,
+            },
+        )
+        .await
+    }
+
+    /// Full-text search over docs, task handoffs, review findings, synced
+    /// journal entries and memories visible to `actor`, matching any
+    /// significant query word. The first four are ranked together by weighted
+    /// BM25 (title > heading > body), with at most one hit per doc, one per
+    /// journal entry and one per task. Memories are ranked by BM25 among
+    /// themselves and alternate with the others, best first: scores from two
+    /// FTS tables are not comparable.
+    pub async fn search(&self, actor: &Actor, q: &KnowledgeQuery) -> Result<Vec<DocHit>> {
+        let filtered = q.memory.is_set();
+        let mut sections: Vec<KnowledgeSource> = Vec::new();
+        for &src in &q.sources {
+            if src != KnowledgeSource::Memory && !sections.contains(&src) {
+                sections.push(src);
             }
         }
+        if filtered && !sections.is_empty() {
+            return Err(Error::Invalid(
+                "scope, repo, mem_type, status, author, tainted and stale_only filter memories \
+                 only; pass sources [\"memory\"], or leave sources out"
+                    .into(),
+            ));
+        }
+        let with_memories = q.sources.is_empty() || q.sources.contains(&KnowledgeSource::Memory);
+        if q.sources.is_empty() && !filtered {
+            sections = KnowledgeSource::SECTIONS.to_vec();
+        }
+        let query = q.query.as_deref().filter(|t| !t.trim().is_empty());
+        if q.query.is_none() && !sections.is_empty() {
+            return Err(Error::Invalid(
+                "query is required, except to list memories (sources [\"memory\"])".into(),
+            ));
+        }
+        let repo = q.memory.check(&q.scope)?;
+
+        let scope = if q.scope.project.is_some() || q.scope.customer.is_some() {
+            Some(self.resolve_scope(actor, &q.scope).await?)
+        } else {
+            None
+        };
+        let fts = query.and_then(knowledge_fts_query);
+        if fts.is_none() && (query.is_some() || !sections.is_empty()) {
+            return Ok(Vec::new());
+        }
+        let limit = q.limit.clamp(1, 100) as usize;
+        // One read transaction, so a memory is returned in the state it was
+        // selected in.
+        let mut tx = self.pool.begin().await?;
+        let now = self.clock.now();
+        let mut memories = Vec::new();
+        if with_memories {
+            memories = memory_search::find(
+                &mut tx,
+                actor,
+                fts.as_deref(),
+                scope.as_ref(),
+                &q.memory,
+                repo.as_deref(),
+                limit,
+                now,
+            )
+            .await?;
+        }
+        let mut others = Vec::new();
+        if let Some(fts) = &fts
+            && !sections.is_empty()
+        {
+            // What alternating with `memories` leaves room for.
+            let room = limit.div_ceil(2).max(limit - memories.len());
+            others =
+                Self::search_sections(&mut tx, actor, fts, scope.as_ref(), &sections, room).await?;
+        }
+        memories.truncate(limit - others.len());
+        let memories =
+            memory_search::load(&mut tx, actor, &memories, fts.as_deref(), q.detail, now).await?;
+        Ok(alternate(others, memories))
+    }
+
+    /// The part of [`Service::search`] over `doc_sections_fts`.
+    async fn search_sections(
+        conn: &mut SqliteConnection,
+        actor: &Actor,
+        q: &str,
+        scope: Option<&ResolvedScope>,
+        sources: &[KnowledgeSource],
+        limit: usize,
+    ) -> Result<Vec<DocHit>> {
         // BM25 weights match `doc_sections_fts` columns:
         // (source UNINDEXED, source_id UNINDEXED, task_id UNINDEXED,
         //  position UNINDEXED, title, heading, body).
@@ -1104,36 +1211,31 @@ impl Service {
                     ON tp.id = COALESCE(t.project_id, je.project_id) \
                 WHERE doc_sections_fts MATCH ",
         );
-        qb.push_bind(q.clone());
+        qb.push_bind(q);
         qb.push(
             " AND ((doc_sections_fts.source = 'doc' AND d.id IS NOT NULL) \
               OR (doc_sections_fts.source = 'journal' AND je.id IS NOT NULL) \
               OR (doc_sections_fts.source IN ('handoff', 'review') \
                   AND t.id IS NOT NULL AND t.proposed = 0))",
         );
-        if !unique_sources.is_empty() && unique_sources.len() < KnowledgeSource::COUNT {
+        if sources.len() < KnowledgeSource::SECTIONS.len() {
             qb.push(" AND doc_sections_fts.source IN (");
             let mut sep = qb.separated(", ");
-            for src in &unique_sources {
+            for src in sources {
                 sep.push_bind(src.as_str());
             }
             qb.push(")");
         }
         push_visible(&mut qb, actor, "COALESCE(d.customer_id, tp.customer_id)");
-        if let Some(s) = &resolved_project {
-            qb.push(" AND COALESCE(d.customer_id, tp.customer_id) = ")
-                .push_bind(s.customer_id.clone());
-            match &s.project_id {
-                Some(p) => qb
-                    .push(" AND COALESCE(d.project_id, tp.id) = ")
-                    .push_bind(p.clone()),
-                None => qb.push(" AND d.id IS NOT NULL AND d.project_id IS NULL"),
-            };
-        } else if let Some(cid) = &resolved_customer {
+        if let Some(s) = scope {
             // Customer scope searches the customer's own docs and all its projects'
             // docs, handoffs, reviews and journal entries.
             qb.push(" AND COALESCE(d.customer_id, tp.customer_id) = ")
-                .push_bind(cid.clone());
+                .push_bind(s.customer_id.clone());
+            if let Some(p) = &s.project_id {
+                qb.push(" AND COALESCE(d.project_id, tp.id) = ")
+                    .push_bind(p.clone());
+            }
         }
         qb.push(
             "), deduped AS ( \
@@ -1188,7 +1290,7 @@ impl Service {
                 ORDER BY dd.score ASC, customer ASC, project ASC, path ASC, task ASC, dd.source ASC, dd.source_id ASC \
                 LIMIT ",
         );
-        qb.push_bind(limit.clamp(1, 100));
+        qb.push_bind(limit as i64);
         qb.push(
             ") \
             SELECT ch.source, ch.customer, ch.project, ch.path, ch.title, \
@@ -1205,7 +1307,7 @@ impl Service {
             " AND ch.rowid = +doc_sections_fts.rowid \
             ORDER BY ch.score ASC, ch.customer ASC, ch.project ASC, ch.path ASC, ch.task ASC, ch.source ASC, ch.sort_id ASC",
         );
-        let rows: Vec<DocHitRow> = qb.build_query_as().fetch_all(&self.pool).await?;
+        let rows: Vec<DocHitRow> = qb.build_query_as().fetch_all(conn).await?;
         Ok(rows
             .into_iter()
             .map(|r| {
@@ -1227,6 +1329,7 @@ impl Service {
                     section_heading: cap_section_heading(&r.heading),
                     section_text,
                     section_truncated,
+                    memory: None,
                 }
             })
             .collect())

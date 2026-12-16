@@ -60,6 +60,18 @@ text_enum! {
 }
 
 text_enum! {
+    MemoryStatus {
+        /// Waits for a reviewer; delivered to nobody.
+        Proposed = "proposed",
+        Active = "active",
+        /// Replaced by another memory.
+        Superseded = "superseded",
+        /// Removed or declined, with a reason.
+        Retracted = "retracted",
+    }
+}
+
+text_enum! {
     MemorySourceKind {
         Task = "task",
         Commit = "commit",

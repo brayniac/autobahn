@@ -19,7 +19,7 @@ package when that version is new.
   `attempts.memory_fetch_status` and `tasks.lease_suppress_memories`. The
   service methods that write, review and read memories, refuse duplicates and
   contradictions, and mark stale memories are in the server (AB-1081,
-  AB-1082), but no tool or command calls them yet, so behaviour is unchanged.
+  AB-1082); the MCP tools under "Added" call them (AB-1083).
   Also in this change: a prompt may carry up to 64 `prompt_sources` (was 16),
   and `project-merge` moves the source project's project-scoped memories to the
   target.
@@ -47,6 +47,26 @@ package when that version is new.
 
 ### Added
 
+- researcher 0.9.4: `researcher serve` adds `GET /papers`, listing stored
+  papers newest submission first (50 per page, excluding deleted and
+  untitled rows) with each paper's verdicts under the current prompts, arXiv
+  links, Previous/Next paging, and search by `title`, `author`, `category`,
+  `since` and `until` (`/` links to it; AB-575).
+- autobahn-server: MCP tools for shared memories, which are short facts, rules
+  and preferences available to agents on every machine. `write_memory` writes
+  or proposes one at `user`, `customer`, `project` or `repository` scope;
+  `review_memory` accepts, retracts, verifies or flags one; `get_memory` reads
+  one with its source and history. Who may do what is in `docs/memory.md`
+  Section 3. Reconnect MCP clients to see the tools (AB-1083).
+- autobahn-server: `search_knowledge` (MCP and `GET /api/search`) has a fifth
+  source, `memory`. Active memories are in the default results and alternate
+  with the other hits, so once there are memories, fewer docs, handoffs,
+  reviews and journal entries fit in `limit`; pass `sources` to leave memories
+  out. Over MCP, `scope`, `repo`, `mem_type`, `status`, `author`, `tainted` and
+  `stale_only` filter memories, `detail` `full` adds their body, and `query`
+  can be omitted to list them. A memory hit has a `memory` object, and a
+  `user`-scoped one has no `customer`. The fields of other hits are unchanged
+  (AB-1083).
 - autobahn-server: the web task page (`/t/KEY-N`) has an "Attempt group"
   section for a task that has a group: the group's id, state, repository and
   base commit, one row per slot with its worker, model, state, attempt,

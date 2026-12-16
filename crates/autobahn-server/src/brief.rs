@@ -8,13 +8,13 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::model::{
-    DocSummary, Event, Group, Handoff, HandoffAck, Inbox, Project, ProjectBrief, Task, TaskDetail,
-    WorkstreamTasks, ts,
+    Detail, DocSummary, Event, Group, Handoff, HandoffAck, Inbox, Memory, MemoryDetail,
+    MemoryEvent, MemoryLink, Project, ProjectBrief, Task, TaskDetail, WorkstreamTasks, ts,
 };
 
 /// Characters of a task body in a brief task.
 pub const EXCERPT_CHARS: usize = 200;
-/// History events a brief `get_task` keeps (the newest).
+/// History events a brief `get_task` or `get_memory` keeps (the newest).
 pub const BRIEF_HISTORY: usize = 10;
 /// Recent events a brief `project_brief` keeps (the newest).
 pub const BRIEF_EVENTS: usize = 5;
@@ -178,6 +178,54 @@ impl TaskView {
             history_total: Some(total),
             history_counts: Some(counts),
             group: d.group,
+        }
+    }
+}
+
+/// `get_memory`'s result.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct MemoryView {
+    #[serde(flatten)]
+    pub memory: Memory,
+    /// Left out with `include_chain` false.
+    #[serde(flatten)]
+    pub chain: Option<MemoryChain>,
+    /// Oldest first; the newest 10 when brief.
+    pub events: Vec<MemoryEvent>,
+    /// Brief only: the number of events in the whole history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events_total: Option<usize>,
+}
+
+/// The neighbours of a memory in its chain of replacements.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct MemoryChain {
+    /// The active memory at the end of the chain of replacements, which is
+    /// this one if it is active. Null when the chain ends in a memory that
+    /// is not active.
+    pub current_id: Option<String>,
+    /// The memory `supersedes_id` names.
+    pub supersedes: Option<MemoryLink>,
+    /// The memory `superseded_by` names.
+    pub replacement: Option<MemoryLink>,
+}
+
+impl MemoryView {
+    pub fn new(d: MemoryDetail, detail: Detail, include_chain: bool) -> Self {
+        let total = d.events.len();
+        let (skip, events_total) = match detail {
+            Detail::Full => (0, None),
+            Detail::Brief => (total.saturating_sub(BRIEF_HISTORY), Some(total)),
+        };
+        MemoryView {
+            memory: d.memory,
+            chain: include_chain.then_some(MemoryChain {
+                current_id: d.current_id,
+                supersedes: d.supersedes,
+                replacement: d.replacement,
+            }),
+            events: d.events.into_iter().skip(skip).collect(),
+            events_total,
         }
     }
 }

@@ -307,3 +307,72 @@ fn bad_parameters_answer_400() {
         assert_eq!(f.get(&format!("/papers?{q}")).0, 400, "{q}");
     }
 }
+
+#[test]
+fn edge_cases_untitled_exact_page_fallback_and_no_model() {
+    let f = setup();
+    // Untitled paper is omitted.
+    f.conn
+        .execute(
+            "INSERT INTO papers (id, datestamp, submitted, primary_category, title, authors,
+                                 abstract, harvested_at)
+             VALUES ('2612.00099', '2026-12-05', '2026-12-05T00:00:00Z', 'cs.OS', NULL, 'Anon',
+                     'Abstract.', '2026-12-05T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    assert!(!f.ids("/papers").contains(&"2612.00099".to_string()));
+
+    // Verdict with NULL mechanism falls back to reason.
+    f.conn
+        .execute(
+            "UPDATE judgements SET mechanism = NULL, reason = 'fallback <reason>'
+             WHERE paper_id = '2612.00002' AND profile = 'valuecache'",
+            [],
+        )
+        .unwrap();
+    let html = f.page("/papers");
+    let e = entry(&html, "2612.00002");
+    assert!(
+        e.contains("<span class=summary>fallback &lt;reason&gt;</span>"),
+        "{e}"
+    );
+
+    // Exact multiple of PAGE_PAPERS has no rel=next link.
+    for i in 0..PAGE_PAPERS {
+        paper(
+            &f.conn,
+            &format!("2510.{i:05}"),
+            "2025-10-01T00:00:00Z",
+            "ExactBoundary",
+            "Author",
+            &["cs.OS"],
+        );
+    }
+    let exact = f.page("/papers?title=exactboundary");
+    assert_eq!(ids(&exact).len(), PAGE_PAPERS);
+    assert!(!exact.contains("rel=next"), "{exact}");
+
+    // Without a model, /papers answers 503.
+    let dir = tempfile::tempdir().unwrap();
+    let profiles = dir.path().join("profiles");
+    std::fs::create_dir(&profiles).unwrap();
+    let path = dir.path().join("r.db");
+    drop(Db::open(&path).unwrap());
+    let server = Server::start_with(
+        &path,
+        "127.0.0.1:0",
+        Some(Portal {
+            profiles,
+            model: None,
+            post_from: None,
+            autobahn_url: None,
+        }),
+    )
+    .unwrap();
+    let status = reqwest::blocking::get(format!("http://{}/papers", server.addr()))
+        .unwrap()
+        .status()
+        .as_u16();
+    assert_eq!(status, 503);
+}

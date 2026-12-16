@@ -1,6 +1,6 @@
 # Shared memory
 
-Status: design (AB-585); Task 1 (schema migration `0024_memories.sql`, shared repository normalization, `MAX_PROMPT_SOURCES = 64`, `project-merge` support) shipped in AB-1080; Task 2 (`Service::write_memory`, `review_memory` with `accept` and `retract`, and `get_memory`, in `crates/autobahn-server/src/service/memories.rs`) shipped in AB-1081; Task 3 (conflict detection, staleness, `verify` and `flag_stale`, in `service/memory_conflicts.rs`, `memory_similarity.rs` and `memories.rs`) shipped in AB-1082. No MCP tool calls them yet; Tasks 4–13 are not yet in the tree.
+Status: design (AB-585); Task 1 (schema migration `0024_memories.sql`, shared repository normalization, `MAX_PROMPT_SOURCES = 64`, `project-merge` support) shipped in AB-1080; Task 2 (`Service::write_memory`, `review_memory` with `accept` and `retract`, and `get_memory`, in `crates/autobahn-server/src/service/memories.rs`) shipped in AB-1081; Task 3 (conflict detection, staleness, `verify` and `flag_stale`, in `service/memory_conflicts.rs`, `memory_similarity.rs` and `memories.rs`) shipped in AB-1082; Task 4 (the MCP tools `write_memory`, `review_memory` and `get_memory`, and memories in `search_knowledge`, in `mcp.rs` and `service/memory_search.rs`) shipped in AB-1083. Tasks 5–13 are not yet in the tree.
 
 ## Problem and proposal
 
@@ -643,7 +643,7 @@ An active memory has wider reach than a task description or `projects.summary`: 
 
 - **Detection**:
   - Every delivered memory is recorded in `attempt_memories` (`delivered = 1`) and listed in `Attempt.delivered_memories` (`list_attempts`). When a review rejects an attempt or finds an unsupported claim or bad behavior, the reviewer inspects which memories were delivered to that attempt.
-  - Operators can query suspicious memories via `search_knowledge(kinds: ["memory"], status: ["active", "proposed"], author: "<handle>/<agent>", tainted: true)` (arguments defined in Section 7).
+  - Operators can query suspicious memories via `search_knowledge(sources: ["memory"], status: ["active", "proposed"], author: "<handle>/<agent>", tainted: true)` (arguments defined in Section 7).
 - **Immediate removal (retraction)**:
   - For an `authority = 'agent'` non-`user` memory, any trusted `can_accept` actor retracts it via `review_memory(id, action: "retract", reason: "...")`. For an `authority = 'owner'` or `scope = 'user'` memory, the owner retracts it via `autobahn-client memory-approve <id> --retract --reason "..."` (or `sudo autobahn-admin memory-retract`). In one transaction it sets `status = 'retracted'`, keeps the row in `memories_fts` (so future writes run the re-introduction check against it and explicit `status: ["retracted"]` searches find it, while `status = 'active'` delivery excludes it immediately), and records `memory_retracted` in `memory_events`.
   - Bulk removal CLI on the server host: `sudo autobahn-admin memory-retract-actor <handle> [--agent <name>] --since <rfc3339> --reason <reason>` retracts every `active` and `proposed` memory authored by that actor since `<since>` in one transaction, reports any `superseded` rows authored by that actor without mutating their `superseded_by` chain links, and pairs with `sudo autobahn-admin token-revoke` (`crates/autobahn-server/src/main.rs`).
@@ -699,8 +699,8 @@ An `active` memory is computed as `stale = true` when either of two conditions h
 
 No row is ever removed with SQL `DELETE` from `memories`, `memories_fts`, `memory_events`, or `attempt_memories`:
 
-- **`superseded` memories** remain permanently queryable via `get_memory` (chain traversal) and explicit `search_knowledge(kinds: ["memory"], status: ["superseded"])` so readers can see what changed and why.
-- **`retracted` memories** remain permanently in `memories` and `memories_fts` with their `retracted_reason`, `retracted_by_actor_id`, and `retracted_at` for audits, `attempt_memories` foreign keys, explicit `search_knowledge(kinds: ["memory"], status: ["retracted"])`, and write-time re-introduction detection (Section 3).
+- **`superseded` memories** remain permanently queryable via `get_memory` (chain traversal) and explicit `search_knowledge(sources: ["memory"], status: ["superseded"])` so readers can see what changed and why.
+- **`retracted` memories** remain permanently in `memories` and `memories_fts` with their `retracted_reason`, `retracted_by_actor_id`, and `retracted_at` for audits, `attempt_memories` foreign keys, explicit `search_knowledge(sources: ["memory"], status: ["retracted"])`, and write-time re-introduction detection (Section 3).
 - **`authority = 'owner'` memories** are never auto-expired, auto-retracted, auto-superseded, or demoted from Tier 1 (delivered first, up to the cap); they remain `active` until the owner explicitly changes them.
 - **`memory_events` and `attempt_memories`** are append-only historical logs.
 
@@ -922,7 +922,9 @@ Example result (acknowledgement only, no `body`; on `retract` of a memory that h
   "id": "019b1c2d-3e4f-7000-8000-000000000099",
   "status": "active",
   "scope": "project",
+  "customer": "northwind",
   "project": "NW",
+  "repo": null,
   "authority": "agent",
   "last_verified_at": "2026-12-14T18:26:03Z",
   "needs_verification": false,
@@ -938,8 +940,8 @@ Reads one memory by ID with its full body, provenance, supersession chain, and e
 
 Arguments:
 - `id`: `string` (required, memory UUID)
-- `include_chain`: `bool?` (default `true`; includes immediate `supersedes` and `superseded_by` summaries and walks forward to the current `active` head, or `current_id: null` if the chain terminates at a `retracted` row)
-- `detail`: `"full" | "brief"` (default `"full"`; `"brief"` keeps the newest 10 `memory_events`, matching `BRIEF_HISTORY = 10` for `get_task` in `crates/autobahn-server/src/brief.rs`)
+- `include_chain`: `bool?` (default `true`; `false` leaves out `current_id`, `supersedes` and `replacement`; includes immediate `supersedes` and `superseded_by` summaries and walks forward to the current `active` head, or `current_id: null` if the chain terminates at a `retracted` row)
+- `detail`: `"full" | "brief"` (default `"full"`; `"brief"` keeps the newest 10 `memory_events` and adds `events_total`, matching `BRIEF_HISTORY = 10` for `get_task` in `crates/autobahn-server/src/brief.rs`)
 
 Example call:
 ```json
@@ -987,22 +989,35 @@ Example result:
 
 #### Extension to `search_knowledge` (existing tool)
 
-`SearchKnowledgeArgs` (`crates/autobahn-server/src/mcp.rs`) gains additive optional fields:
-- `kinds`: `Vec<String>?` (e.g. `["doc", "memory"]`; omitted searches all enabled kinds)
-- `scope`: `"user" | "customer" | "project" | "repository"`?
-- `repo`: `string?` (normalized via `normalize_project_repo`)
-- `mem_type`: `"user" | "feedback" | "project" | "reference"`?
-- `status`: `Vec<String>?` (default `["active"]`; accepts any subset of `"proposed"`, `"active"`, `"superseded"`, `"retracted"`; works with full FTS5 search because `memories_fts` retains all rows)
-- `author`: `string?` (filters by creator display name `actor_names.display`, e.g. `"alice/claude-code"`)
-- `tainted`: `bool?` (when `true`, returns only `tainted = 1` memories; when `false`, only `tainted = 0`; omitted returns both)
-- `stale_only`: `bool?`
-- `detail`: `"brief" | "full"` (default `"brief"` returns `description` + snippet; `"full"` returns full `body` for memory hits)
-- `query`: becomes optional when `kinds` is `["memory"]` (listing matching memories ordered by `updated_at DESC`), eliminating a separate `list_memories` tool.
+`memory` is a value of the tool's `sources` list, beside `doc`, `handoff`, `review` and `journal`. Omitting `sources` searches all of them, memories included. `SearchKnowledgeArgs` (`crates/autobahn-server/src/mcp.rs`) has these further optional fields, which filter memories:
 
-Example call (listing tainted or proposed memories by one actor in project `NW`):
+- `scope`: `"user" | "customer" | "project" | "repository"`
+- `repo`: `string` (normalized via `normalize_project_repo`; selects `repository`-scoped memories, so another `scope` beside it is refused)
+- `mem_type`: `"user" | "feedback" | "project" | "reference"`
+- `status`: `Vec<String>` (default `["active"]`; accepts any subset of `"proposed"`, `"active"`, `"superseded"`, `"retracted"`; works with full FTS5 search because `memories_fts` retains all rows)
+- `author`: `string` (the creator's display name `actor_names.display`, e.g. `"alice/claude-code"`, matched exactly)
+- `tainted`: `bool` (when `true`, returns only `tainted = 1` memories; when `false`, only `tainted = 0`; omitted returns both)
+- `stale_only`: `bool`
+
+A filter with `sources` omitted searches memories only. A filter together with a source other than `memory` is refused with `Error::Invalid`: the other sources have no such fields, and ignoring the filter would return hits the caller asked to leave out.
+
+Two more arguments:
+
+- `detail`: `"brief" | "full"` (default `"brief"` returns the description and a snippet; `"full"` adds the whole `body` of memory hits; no effect on other sources)
+- `query` is optional when only memories are searched. Without it they are listed, ordered by `updated_at DESC`, so there is no separate `list_memories` tool. With any other source it is required.
+
+`project` and `customer` apply to memories too. `project` returns the memories that apply in the project, the set of Section 6: the project's, those of the repositories listed on it, its customer's, and the caller's own `user`-scoped ones. `customer` returns all that belong to the customer, in any of its projects and repositories, and no `user`-scoped ones, which belong to no customer (`scope: "user"` with `customer` is refused).
+
+Memories are ranked by `bm25(memories_fts, 0.0, 2.0, 1.0)` among themselves and alternate with the hits of the other sources, which come first: the best of the others, the best memory, the second of the others, and so on. When one list ends, the other fills the remaining places. BM25 scores from two FTS tables are not comparable, because each depends on its table's row count, word frequencies and text lengths.
+
+A memory hit has the fields common to all hits, with the description as `title`, the memory's `author` and `created_at`, and `memory`: `id`, `scope`, `repo`, `mem_type`, `authority`, `status`, `tainted`, `stale`, `stale_reason`, `last_verified_at`, `superseded_by` and `retracted_reason` when set, and `body` with `detail: "full"`. `customer` is left out for a `user`-scoped memory. `updated_at` is not in a hit: `review_memory(action: "accept")` needs it, and a reviewer should read the whole memory with `get_memory` first.
+
+`GET /api/search` returns memories as well and accepts `sources=memory`; it has none of the filters.
+
+Example call (listing tainted active or proposed memories by one actor in project `NW`):
 ```json
 {
-  "kinds": ["memory"],
+  "sources": ["memory"],
   "project": "NW",
   "status": ["active", "proposed"],
   "author": "alice/claude-code",
@@ -1186,7 +1201,7 @@ Ordered by dependency; each item is scoped for one pull request with its tests. 
    - Implement FTS5+BM25 candidate lookup (keeping all statuses in `memories_fts`), token Jaccard/containment near-duplicate conflict, retracted re-introduction guard, anchor polarity/value contradiction check, `allow_similar`/`distinct_reason` override, per-type staleness calculation, `verify`/`flag_stale` permissions, and the `expires_with_source_task = 1` trigger in `complete_task`/`update_task`/`release_task` and on activation.
    - *Tests*: near-duplicate hard conflict (`J >= 0.70`); moderate overlap returning `possible_conflicts`; retracted re-introduction refusal; polarity and numeric-value contradiction conflict; `expires_with_source_task = 0` stays fresh when `source_task_id` completes while `expires_with_source_task = 1` becomes stale; `verify` and `flag_stale` refused for workers and held actors, and `verify` on `owner` memories refused for agents; a conflict with a memory the caller cannot read is not disclosed.
 4. **Server MCP tools and `search_knowledge` extension** (`crates/autobahn-server`):
-   - Add `write_memory`, `review_memory`, and `get_memory` to `mcp.rs`; extend `search_knowledge` with `kinds`, `scope`, `repo`, `mem_type`, `status`, `author`, `tainted`, `stale_only`, `detail`, and optional `query` for memory listing; verify `web/mod.rs` `viewer()` can read no `user`-scoped memory's description or body.
+   - Add `write_memory`, `review_memory`, and `get_memory` to `mcp.rs`; extend `search_knowledge` with the source `memory` and with `scope`, `repo`, `mem_type`, `status`, `author`, `tainted`, `stale_only`, `detail`, and optional `query` for memory listing; verify `web/mod.rs` `viewer()` can read no `user`-scoped memory's description or body.
    - *Tests*: MCP acknowledgement tests verifying write tools never echo `body`; `search_knowledge` tests filtering by `status` (`active`, `proposed`, `superseded`, `retracted`), `author`, and `tainted`; `web/mod.rs` `viewer()` isolation test.
 5. **Context selection endpoint, `project_brief`, `attention`, and `attempt_memories` recording** (`autobahn-types`, `crates/autobahn-server`):
    - Add `GET /api/memories/context` (Tier 1 ordered by scope specificity then `created_at ASC, id ASC` keeping stale owner rules and reporting `omitted_owner_rule_ids` + Tier 2 BM25/no-task selection, 8 KiB / 20-memory cap, `pickup`/`dispatch`/`sync` surfaces, `409 Conflict` on ambiguous shared-repo `sync`, `max_prompt_sources` in response); extend `project_brief` (`memories`, `memories_total`, `inbox.proposed_memories`, `inbox.stale_memories`, `inbox.stale_owner_memories`) and `attention` (`proposed_memory` aggregated per scope once > 5 pending proposals, plus a per-actor cap of 20 open `proposed` memories for workers/held actors, aggregated `stale_owner_memories`, and `owner_rules_over_cap`); update `Service::record_attempt` to store `attempt_memories` (`delivered`), `memory_arm`, and `memory_fetch_status` for every project; add `suppress_memories` on `claim_task` (`tasks.lease_suppress_memories`, preserved when the same actor re-claims after lease expiry, and omitting candidate bodies/descriptions on `write_memory` conflicts while suppressed).
