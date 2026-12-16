@@ -1,6 +1,6 @@
 # Shared memory
 
-Status: design (AB-585); Task 1 (schema migration `0024_memories.sql`, shared repository normalization, `MAX_PROMPT_SOURCES = 64`, `project-merge` support) shipped in AB-1080; Tasks 2–13 are not yet in the tree.
+Status: design (AB-585); Task 1 (schema migration `0024_memories.sql`, shared repository normalization, `MAX_PROMPT_SOURCES = 64`, `project-merge` support) shipped in AB-1080; Task 2 (`Service::write_memory`, `review_memory` with `accept` and `retract`, and `get_memory`, in `crates/autobahn-server/src/service/memories.rs`) shipped in AB-1081, with no MCP tool yet; Tasks 3–13 are not yet in the tree.
 
 ## Problem and proposal
 
@@ -402,14 +402,17 @@ Five server-side checks address both directions. Note which checks are hard serv
    - For `scope IN ('customer', 'project', 'repository')`, whenever `source_task_id` is non-null (from `source_kind = 'task'` or optional `task`), `source_task_id` **must belong to the target `customer_id`** (enforced by SQL triggers `memories_source_task_customer_*` and service). Citing task `NW-42` (Customer `northwind`) while writing to project `CT` (Customer `contoso`) fails with `Error::Invalid`.
    - *Advisory limitation*: `source_kind` is a label chosen by the caller. A mistaken or manipulated agent can pass `source_kind = 'conversation'` for a fact that came from a task or web page.
 4. **Cross-customer identifier check on EVERY scope (service, advisory)**:
-   - `Service::write_memory` (and `review_memory` on edits/re-scoping) scans `description` and `body` for word-boundary matches against customer identifiers visible to the actor: case-insensitive customer `slug` and `name`, project `key` and former keys in `project_key_aliases` (`0008_project_key_aliases.sql`, matching `<KEY>-<digits>` case-insensitively, or standalone keys of >= 3 chars in upper case only so a key such as `WEB` does not block lowercase `"web"`), and case-insensitive normalized repository paths (`host/owner/name`, `owner/name`, and repository `name` when >= 4 chars) derived from `projects.repo` and `projects.repos` via `normalize_project_repo`.
+   - `Service::write_memory` and every `review_memory` `accept` (changed or not, because a reviewer may see a customer the author could not) scan `description`, `body`, `source_ref` and the `repo` of a `repository`-scoped memory. `retract` scans `reason` outside `user` scope, because the customer's members read it. The scan looks for word-boundary matches against customer identifiers visible to the actor. `_` ends a word in a customer or repository name (`northwind_staging` matches `northwind`) and continues one in a project key (`WEB_PORT` does not match `WEB`). The identifiers are: case-insensitive customer `slug` and `name`, project `key` and former keys in `project_key_aliases` (`0008_project_key_aliases.sql`, matching `<KEY>-<digits>` case-insensitively, or standalone keys of >= 3 chars in upper case only so a key such as `WEB` does not block lowercase `"web"`), and case-insensitive normalized repository paths (`host/owner/name`, `owner/name`, and repository `name` when >= 4 chars) derived from `projects.repo` and `projects.repos` via `normalize_project_repo`.
    - For `scope = 'user'`: scan against **every** customer visible to the actor.
-   - For `scope IN ('customer', 'project', 'repository')` targeting customer `C`: scan against every **other** customer visible to the actor (`customer_id != C`), excluding any normalized repository URL or repo name that also belongs to `C` itself so two customers sharing one upstream repository can still name their own repo.
+   - For `scope IN ('customer', 'project', 'repository')` targeting customer `C`: scan against every **other** customer visible to the actor (`customer_id != C`), excluding any identifier equal to one of `C`'s own (repository, slug, name or key), so two customers sharing one upstream repository or a display name can still name their own.
+   - Keys and repositories of a project merged into another (`project-merge`, AB-586) are included: its former keys are in `project_key_aliases` under the destination project, and its repositories stay on its emptied `<KEY>_MERGED` row. A merge stays within one customer, so both still name the right one.
    - Any match fails with `Error::Invalid` naming the matched customer and instructing the caller to use that customer's scope instead.
    - *Advisory limitation*: lexical identifier scanning misses facts phrased generically with no customer slug, project key, or repository name in the text.
 5. **Owner-only activation for `scope = 'user'` (schema + service, hard)**:
    - Even when the text contains no customer identifier and `source_kind = 'conversation'`, any `scope = 'user'` write from an actor with `kind = 'agent'` is stored with `status = 'proposed'`, never `active`.
    - An actor with `kind = 'agent'` **cannot** call `review_memory(action: "accept")` on a `scope = 'user'` memory (`Error::Forbidden`, also enforced by SQL triggers `memories_active_actor_*`). Only the user running the owner approval command under their own `kind = 'human'` login (Section 3) can activate a `scope = 'user'` memory. During approval, the owner sees a warning listing the customers they belong to and can decline it or re-scope it to `project`, `repository`, or `customer`.
+
+A further hard check applies when a proposal is accepted: a review may change the project, repository or scope, but not move the memory from one customer to another (`Error::Invalid`). Its text and history were written for the first customer's members. The reviewer retracts it and writes a new memory for the other customer.
 
 #### Step-by-step walkthrough of both failure cases
 
@@ -517,7 +520,7 @@ The flow mirrors `accept_task` (`crates/autobahn-server/src/service/tasks.rs`):
 2. An authorized reviewer (`kind = 'human'` for `authority = 'owner'` or `scope = 'user'`; `intake = 'trusted'` and `can_accept = 1` for `authority = 'agent'` at `customer`/`project`/`repository` scope) reads it via `get_memory(id)` (or `autobahn-client memory-pending`) to inspect the full `body`, `source_kind`, `source_ref`, `tainted`, `supersedes_id`, and `updated_at`.
 3. The reviewer calls `review_memory(id, action: "accept", updated_at, ...)` (directly via MCP for non-owner/non-user memories, or via `autobahn-client memory-approve` under the `kind = 'human'` token for `owner`/`user` memories). Inside a `BEGIN IMMEDIATE` transaction (`Service::write_tx` in `service/mod.rs`), the server verifies `before.updated_at.div_euclid(1000) == read.div_euclid(1000)` (the same second-granularity TOCTOU guard as `Service::accept_task` in `service/tasks.rs`). If `updated_at` differs, it returns `Error::Conflict`.
 4. The reviewer may adjust `scope`, `mem_type`, `authority`, `description`, or `body` in the same `accept` call (re-running all scope, actor-kind, identifier, hygiene, and conflict checks). If `description` or `body` changes, the server updates the row's entry in `memories_fts`.
-5. If `supersedes_id` is set, the server verifies the target row is still `status = 'active'`, `superseded_by IS NULL`, and belongs to the same `customer_id` (or the same `user_id` when both are at `user` scope); if another write already superseded it, the call returns `Error::Conflict` naming the newer `superseded_by` ID so the reviewer re-reads and re-bases. If the target row has `authority = 'owner'`, the activating actor must have `kind = 'human'` and pass `confirm_supersede_owner: true`. Otherwise, in the same transaction, **first** update the new row to `status = 'active', verified_by_actor_id = actor.id, last_verified_at = now`, **then** update the old row to `status = 'superseded', superseded_by = new_id` (the trigger `memories_superseded_by_update` refuses pointing `superseded_by` at a row that is still `proposed`), and append `memory_accepted` and `memory_activated` (plus `memory_superseded` when a row was replaced) to `memory_events`. A write that is stored as `active` at once appends `memory_created` and `memory_activated`.
+5. If `supersedes_id` is set, the server verifies the target row is still `status = 'active'`, `superseded_by IS NULL`, and belongs to the same `customer_id` (or the same `user_id` when both are at `user` scope); if another write already superseded it, the call returns `Error::Conflict` naming the newer `superseded_by` ID so the reviewer re-reads and re-bases. If the target row has `authority = 'owner'`, the activating actor must have `kind = 'human'` and pass `confirm_supersede_owner: true`. Otherwise, in the same transaction, **first** update the new row to `status = 'active', verified_by_actor_id = actor.id, last_verified_at = now`, **then** update the old row to `status = 'superseded', superseded_by = new_id` (the trigger `memories_superseded_by_update` refuses pointing `superseded_by` at a row that is still `proposed`), and append `memory_accepted` and `memory_activated` (plus `memory_superseded` when a row was replaced) to `memory_events`. A write that is stored as `active` at once appends `memory_created` and `memory_activated`. Event `data` holds ids, flags and the names of changed fields, never their text: an accepted memory can change scope, and its events go with it.
 6. To decline a proposed memory, an authorized reviewer calls `review_memory(id, action: "retract", reason: "...")`. Declining requires `can_accept = 1` and `intake = 'trusted'` (matching the decline rule for proposed tasks in `Service::update_task`, `service/tasks.rs`), and also requires `actors.kind = 'human'` when the proposed memory has `authority = 'owner'` or `scope = 'user'`.
 
 #### Lexical near-duplicate, re-introduction, and contradiction detection at write time
@@ -595,7 +598,7 @@ An active memory has wider reach than a task description or `projects.summary`: 
   - **What limits this remaining risk**: (1) the write is capped at `authority = 'agent'` within one customer (it cannot become an owner rule, cannot reach `user` scope, and cannot name another customer's identifiers); (2) read-time framing places it in `<autobahn-agent-memories>` as reference data to verify against code, separate from `<autobahn-owner-rules>`; (3) `author_actor_id` is server-set and immutable; and (4) `attempt_memories`, `memory-retract-actor`, and `memory-impact` make discovery and removal fast.
 - **Byte, character, and secret hygiene (hard)**:
   - Reject `description > 160` bytes or containing newlines/control chars; reject `body > 4,096` bytes.
-  - Reject invisible or obfuscation characters: ASCII control chars other than `\n` and `\t`, Unicode bidirectional overrides (`U+202A..U+202E`, `U+2066..U+2069`), zero-width/format chars (`U+200B..U+200F`, `U+2060`, `U+FEFF`), and Unicode tag characters (`U+E0000..U+E007F`) that can hide text from human reviewers.
+  - Reject invisible or obfuscation characters: ASCII control chars other than `\n` and `\t`, Unicode bidirectional overrides (`U+202A..U+202E`, `U+2066..U+2069`), zero-width/format chars (`U+00AD`, `U+061C`, `U+180E`, `U+200B..U+200F`, `U+2060..U+2064`, `U+FEFF`), and Unicode tag characters (`U+E0000..U+E007F`) that can hide text from human reviewers.
   - Reject strings matching autobahn bearer tokens (`ab_[0-9a-f]{64}`, format in `Service::create_token_with`, `crates/autobahn-server/src/service/auth.rs`) and common private-key headers (`-----BEGIN ... PRIVATE KEY-----`) so secrets are not stored in shared memory.
 
 #### 2. Read-time defenses
@@ -840,11 +843,11 @@ Arguments:
 - `description`: `string` (required, 1 line, <= 160 bytes)
 - `body`: `string` (required, <= 4,096 bytes)
 - `source_kind`: `"task" | "commit" | "url" | "handoff" | "review" | "doc" | "conversation" | "import"` (required)
-- `source_ref`: `string` (required, <= 256 bytes)
+- `source_ref`: `string` (required, <= 256 bytes; for `source_kind = "task"` a task ref, stored as the task's current ref, so one under a renamed or merged project's key is stored under the present key)
 - `task`: `string?` (optional task ref to populate `source_task_id` when `source_kind != "task"`; must belong to the target customer)
 - `expires_with_source_task`: `bool?` (default `false`; requires `source_task_id`)
 - `model`: `string?` (optional agent model name for `author_model` / `prompt_sources`)
-- `reverify_after_days`: `integer?` (optional override)
+- `reverify_after_days`: `integer?` (optional override, 1 to 3650)
 - `supersedes_id`: `string?` (UUID of the active memory this replaces)
 - `confirm_supersede_owner`: `bool?` (default `false`; required for a `kind = 'human'` actor to supersede an `authority = 'owner'` memory directly)
 - `allow_similar`: `bool?` (default `false`; overrides near-duplicate, retracted re-introduction, or contradiction conflict)
@@ -891,7 +894,7 @@ Applies a lifecycle action to an existing memory: `accept`, `retract` (also decl
 Arguments:
 - `id`: `string` (required, memory UUID)
 - `action`: `"accept" | "retract" | "verify" | "flag_stale"` (required)
-- `updated_at`: `string?` (required for `accept`; RFC 3339 as read from `get_memory`, checked to the second)
+- `updated_at`: `string?` (required for `accept`, checked on `retract` when given; RFC 3339 as read from `get_memory`, checked to the second)
 - `reason`: `string?` (required for `retract` and `flag_stale`, 1–1,024 bytes)
 - Optional overrides on `accept` only: `scope`, `customer`, `project`, `repo`, `mem_type`, `authority`, `description`, `body`, `reverify_after_days`, `expires_with_source_task`, `confirm_supersede_owner`.
 
@@ -963,6 +966,8 @@ Example result:
   "stale_reason": null,
   "supersedes_id": null,
   "superseded_by": null,
+  "supersedes": null,
+  "replacement": null,
   "current_id": "019b1c2d-3e4f-7000-8000-000000000042",
   "events": [
     { "id": 1, "at": "2026-12-14T18:20:00Z", "actor": "alice/claude-code", "kind": "memory_created", "data": {} },
@@ -970,6 +975,8 @@ Example result:
   ]
 }
 ```
+
+`supersedes` and `replacement` are the `id`, `status`, `authority` and `description` of the memories `supersedes_id` and `superseded_by` name. `current_id` is null when the chain ends in a memory that is not `active`, which includes a proposed memory read by its own id. `Service::get_memory` (Task 2) also returns `needs_verification` and `reverify_after_days`; it returns no `stale` until Task 3 computes it, and the write acknowledgement has no `possible_conflicts` until then.
 
 #### Extension to `search_knowledge` (existing tool)
 

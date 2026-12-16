@@ -60,6 +60,7 @@ pub const INTAKE_TRUSTED: &str = "trusted";
 /// The intake setting of an actor whose tasks wait for acceptance.
 pub const INTAKE_HELD: &str = "held";
 
+pub use autobahn_types::memory::{MemoryAuthority, MemoryScope, MemorySourceKind, MemoryType};
 pub use autobahn_types::{
     AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Detail, Handoff, HandoffAck,
     NewAttempt, NewHandoff, NewReview, ProjectStatus, Review, ReviewAck, SiblingRef, TaskState,
@@ -163,6 +164,161 @@ pub struct Event {
     pub doc: Option<String>,
     #[sqlx(json)]
     pub data: serde_json::Value,
+}
+
+/// Where a memory came from.
+#[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
+pub struct MemorySource {
+    #[sqlx(rename = "source_kind")]
+    pub kind: String,
+    #[sqlx(rename = "source_ref")]
+    #[serde(rename = "ref")]
+    pub reference: String,
+    #[serde(skip)]
+    #[sqlx(rename = "source_task_id")]
+    pub task_id: Option<String>,
+    /// Whether the memory is temporary until its source task closes.
+    #[sqlx(rename = "expires_with_source_task")]
+    pub expires_with_source_task: bool,
+}
+
+/// One shared memory (docs/memory.md Section 1), with its full text.
+#[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
+pub struct Memory {
+    pub id: String,
+    /// `user`, `customer`, `project` or `repository`.
+    pub scope: String,
+    #[serde(skip)]
+    pub user_id: Option<String>,
+    #[serde(skip)]
+    pub customer_id: Option<String>,
+    #[serde(skip)]
+    pub project_id: Option<String>,
+    /// Customer slug; null at `user` scope.
+    pub customer: Option<String>,
+    /// Current project key, at `project` scope.
+    pub project: Option<String>,
+    /// Normalized repository (`host/owner/name`), at `repository` scope.
+    pub repo: Option<String>,
+    pub mem_type: String,
+    /// `owner` (a person's rule) or `agent` (an agent's observation).
+    pub authority: String,
+    /// `proposed`, `active`, `superseded` or `retracted`.
+    pub status: String,
+    pub description: String,
+    pub body: String,
+    #[sqlx(flatten)]
+    pub source: MemorySource,
+    /// Written by a held actor, taken by an agent from a URL, or containing
+    /// an instruction-override phrase.
+    pub tainted: bool,
+    pub author: String,
+    pub author_model: Option<String>,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub created_at: i64,
+    /// Pass this to `review_memory` with `accept`.
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub updated_at: i64,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub last_verified_at: i64,
+    /// Who activated or last verified it; the author while `proposed`.
+    pub verified_by: String,
+    pub reverify_after_days: Option<i64>,
+    pub needs_verification: bool,
+    pub stale_reason: Option<String>,
+    /// The memory this one replaces, or proposes to replace.
+    pub supersedes_id: Option<String>,
+    /// The memory that replaced this one.
+    pub superseded_by: Option<String>,
+    pub retracted_reason: Option<String>,
+    pub retracted_by: Option<String>,
+    #[serde(serialize_with = "ts::ser_opt")]
+    #[schemars(with = "Option<String>")]
+    pub retracted_at: Option<i64>,
+}
+
+/// A neighbour of a memory in its supersession chain.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct MemoryLink {
+    pub id: String,
+    pub status: String,
+    pub authority: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
+pub struct MemoryEvent {
+    pub id: i64,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub at: i64,
+    pub actor: Option<String>,
+    pub kind: String,
+    #[sqlx(json)]
+    pub data: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct MemoryDetail {
+    #[serde(flatten)]
+    pub memory: Memory,
+    /// The active memory at the end of the chain of replacements, which is
+    /// this one if it is active. Null when the chain ends in a memory that
+    /// is not active.
+    pub current_id: Option<String>,
+    /// The memory `supersedes_id` names.
+    pub supersedes: Option<MemoryLink>,
+    /// The memory `superseded_by` names.
+    pub replacement: Option<MemoryLink>,
+    /// Oldest first.
+    pub events: Vec<MemoryEvent>,
+}
+
+/// What `write_memory` returns: no body.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct MemoryAck {
+    pub id: String,
+    pub scope: String,
+    pub customer: Option<String>,
+    pub project: Option<String>,
+    pub repo: Option<String>,
+    pub mem_type: String,
+    pub authority: String,
+    /// `active`, or `proposed` when it waits for a reviewer.
+    pub status: String,
+    pub description: String,
+    pub tainted: bool,
+    pub supersedes_id: Option<String>,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub updated_at: i64,
+}
+
+/// What `review_memory` returns: no body.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct MemoryReviewAck {
+    pub id: String,
+    pub status: String,
+    pub scope: String,
+    pub customer: Option<String>,
+    pub project: Option<String>,
+    pub repo: Option<String>,
+    pub authority: String,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub last_verified_at: i64,
+    pub needs_verification: bool,
+    /// On `accept`: the memory this one replaced.
+    pub superseded_id: Option<String>,
+    /// On `retract`: the memory the retracted one had replaced. It stays
+    /// superseded.
+    pub previously_superseded_id: Option<String>,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]

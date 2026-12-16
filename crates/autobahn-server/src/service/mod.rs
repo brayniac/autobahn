@@ -10,6 +10,8 @@ mod docs;
 mod groups;
 mod handoffs;
 mod journal;
+mod memories;
+mod memory_lint;
 mod merge;
 mod projects;
 pub mod scorecard;
@@ -24,6 +26,7 @@ pub use attention::{
 pub use auth::{ActorSettings, LAST_USED_INTERVAL_MS, TokenInfo};
 pub use docs::DocScope;
 pub use groups::{GroupJobsAdded, MAX_GROUP_SLOTS, NewGroup};
+pub use memories::{MemoryReview, MemoryReviewAction, MemoryRoute, NewMemory};
 pub use merge::MergeOptions;
 pub use projects::validate_key as validate_project_key;
 pub use selections::{MAX_LISTED_GROUPS, NewSelection};
