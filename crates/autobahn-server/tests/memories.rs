@@ -1106,7 +1106,7 @@ async fn accept_can_change_the_memory_and_checks_it_again() {
         .bind(q)
         .fetch_all(w.svc.pool())
     };
-    assert_eq!(hits("zebra").await.unwrap(), [p.id.clone()]);
+    assert_eq!(hits("zebra").await.unwrap(), std::slice::from_ref(&p.id));
     assert!(hits("release").await.unwrap().is_empty());
     // Events go with the memory, so they hold field names, not values.
     let events = w.events(&p.id).await;

@@ -11023,8 +11023,8 @@ tools or the JSON API with a token.
 Migration 0024 adds the tables of the shared memory designed in
 `docs/memory.md`: `memories`, `memories_fts`, `memory_events` and
 `attempt_memories`, nine triggers on `memories`, `attempts.memory_arm` and
-`attempts.memory_fetch_status`, and `tasks.lease_suppress_memories`. Nothing
-reads or writes them yet. `docs/memory.md` Section 1 has the SQL and the table
+`attempts.memory_fetch_status`, and `tasks.lease_suppress_memories`.
+`docs/memory.md` Section 1 has the SQL and the table
 of which invariants the schema enforces; `tests/memory_schema.rs` has a
 rejected row for each of them.
 
@@ -11039,6 +11039,42 @@ delivered agent memory adds its author and model.
 
 `project-merge` moves a source project's `scope = 'project'` memories to the
 target project.
+
+## Shared memory: service
+
+`Service::write_memory`, `Service::review_memory` (`accept` and `retract`) and
+`Service::get_memory` (`service/memories.rs`) implement the rules of
+`docs/memory.md` Sections 2 to 4. No MCP tool, HTTP route or command calls them
+yet, and they detect no duplicate or contradiction yet.
+
+- **One transaction.** Each method resolves its customer, project and task,
+  makes its checks and writes in one transaction. `find_customer`,
+  `find_project` and `find_task` are the connection-taking forms of
+  `resolve_customer`, `resolve_project` and `resolve_task`. The actor's `kind`,
+  `intake` and `can_accept` are read in that transaction, so a worker whose
+  `can_accept` was cleared after it authenticated is refused.
+- **Visibility.** `push_memory_visible` is applied to every read of a memory:
+  `push_visible` on the customer, and the actor's own `user_id` at `user` scope
+  with no exception for an admin. A hidden memory gives the `NotFound` of an id
+  that does not exist, also when it is named in `supersedes_id`.
+- **Who may activate.** A person's write is active at once. A trusted accepting
+  agent's is, unless it has `owner` authority, is at `user` scope, replaces an
+  `owner` memory, cites a URL or has an instruction-override phrase. A worker's
+  or held actor's is always proposed. Accepting or retracting an `owner` or
+  `user`-scoped memory requires a human actor, judged on the memory as stored
+  and as the review would make it.
+- **Other customers' names.** `service/memory_lint.rs` has the text checks and
+  the identifier matching. Project keys include the former keys of renamed and
+  merged projects. The check is advisory: it covers only customers the actor
+  can see, and misses text that names none.
+- **Merged projects.** A key merged into another project resolves to the
+  destination, `OLD-5` resolves through `task_ref_aliases`, and the emptied
+  `OLD_MERGED` row is refused with `refuse_merged`.
+- **Replacing.** The new row is active before the old one is marked
+  `superseded`, because a trigger refuses a proposed replacement. Retracting a
+  replacement leaves the memory it replaced `superseded`.
+
+`tests/memories.rs` has a test for each attempt of the walkthrough in Section 2.
 
 ## Knowledge search
 
