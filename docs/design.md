@@ -78,8 +78,8 @@ same audit record whichever interface it came through.
   current. See "Handoffs" below.
 - **doc**: markdown scoped to a customer or a project, addressed by a path such
   as `architecture/overview`. Every write creates a `doc_version`. Atomic
-  cross-agent memories are designed separately in
-  [docs/memory.md](memory.md) (AB-585, design only).
+  cross-agent memories are separate; see "Shared memory" below and
+  [docs/memory.md](memory.md).
 - **event**: append-only log of every mutation, with actor, scope and a JSON
   payload. Activity feeds, project briefs and task history are read from it.
 
@@ -164,16 +164,19 @@ undo: back up the database first. Below, SOURCE is
 | `workstreams` | `project_id`; `slug` on a collision. |
 | `events` | `project_id`, except on OLD's own project events (below). Ids, times, actors and `data` are kept. |
 | `lead_usage` | `project_id`. |
+| `memories` | `project_id` of rows with `scope = 'project'`, in the same transaction. Both projects belong to one customer, so the `memories_project_customer_update` trigger accepts it. Other scopes have no `project_id`. |
+| `journal_syncs`, `journal_entries` | `project_id`, if NEW has no synced journal. If it has, OLD's rows and their index rows are deleted: a project has one journal, that of its own `repo`, and the entries are copies of files in git. The report counts both. See "Journal sync". |
 | `projects` | NEW: `next_number`, `updated_at`. OLD: `key`, `status`, `summary`, `updated_at` and the new column `merged_into`. |
 
 `attempts`, `attempt_turns`, `reviews`, `handoffs`, `task_labels`,
 `attempt_groups`, `group_jobs`, `group_requests`, `group_selections` and
 `tasks_fts` refer to tasks, attempts or groups by id. `doc_versions` refers to
-docs by id, `doc_sections_fts` to docs, tasks, handoffs and reviews by id, and
-`knowledge_fts_rowids` to docs and tasks by id. They follow their parent with
-no write.
-`tasks`, `docs`, `events`, `lead_usage`, `workstreams` and
-`project_key_aliases` are the only tables with a `project_id`.
+docs by id, `doc_sections_fts` to docs, tasks, handoffs, reviews and journal entries by id,
+`knowledge_fts_rowids` to docs, tasks and journal entries by id, and `memory_events`,
+`memories_fts` and `attempt_memories` to memories (and attempts) by id. They
+follow their parent with no write.
+`tasks`, `docs`, `events`, `lead_usage`, `memories`, `workstreams`,
+`journal_syncs`, `journal_entries` and `project_key_aliases` are the only tables with a `project_id`.
 
 Workstreams move before tasks, because the trigger
 `tasks_workstream_project_update` refuses a task whose workstream is in
@@ -1840,7 +1843,9 @@ it.
   `create_workstream` and `update_workstream` return a forbidden error
   naming the actor, because `project_brief` shows a project's
   summary first to every lead and worker and `repos` decides what
-  `maintain` sweeps. `create_customer` is admin-only and also refuses a held
+  `maintain` sweeps. It cannot sync a journal either (`POST
+  /api/projects/{KEY}/journal`, "Journal sync"), because one call replaces
+  every entry the project's readers find. `create_customer` is admin-only and also refuses a held
   actor, so a held agent of an admin user cannot create one;
   `project-rename`, `project-merge` and the training settings are CLI-only. With
   `can_claim` off (the paper finder) an actor does no task work: it cannot
@@ -9112,7 +9117,7 @@ next job's prompt, so no two jobs share a prompt and `dpo_attempts.jsonl`
 is empty for attempts the client records.
 
 Attempt groups ("Attempt groups"; the server and client parts are
-implemented, the export is not) let one dispatch start several jobs from one
+implemented, including the `groups.jsonl` export) let one dispatch start several jobs from one
 base with one prompt.
 
 ## Attempt groups
@@ -9126,8 +9131,9 @@ the sweeper (`tasks.rs`), and group handoffs (`handoffs.rs`). So is task 2
 kinds (`selections.rs`), and task 3 (AB-537): group dispatch, the resume
 pass, the group cancel and `sibling_refs` in the client
 (`crates/autobahn-client/src/groups.rs` and `sibling_refs.rs`). Task 4
-(AB-538, re-run and added slots in the client) is implemented. Tasks 5 to 8
-(`select_attempt` in the client, the export, the web UI and the skills) are not. The text moved here from `docs/attempt-groups.md`
+(AB-538, re-run and added slots in the client), task 6 (AB-540, export), and
+task 7 (AB-541, web UI) are implemented. Tasks 5 (`select_attempt` in the
+client) and 8 (the skills) are not. The text moved here from `docs/attempt-groups.md`
 (AB-518, PR #152). Bare file names are `dispatch.rs`, `supervisor.rs` and
 `complete.rs` in `crates/autobahn-client/src`, `tasks.rs`, `handoffs.rs`,
 `training.rs`, `attention.rs` and `groups.rs` in
@@ -9208,8 +9214,13 @@ Where the implementation adds to or settles the design text below:
   (forced or not) while the task has an `open` or `abandoning` group.
 - `record_attempt` takes `sibling_refs` and `default_branch_commit` since
   task 3 ("As built: the client").
-- The web UI's task page lists every handoff, group handoffs included;
-  marking them is task 7.
+- The web UI's task page lists every handoff, group handoffs included and
+  not marked as such (the Handoffs list does not say which belong to a
+  group), and has an "Attempt group" section (task 7, AB-541): the group's base and
+  state, each slot with its worker, model, attempt, verdict and branch, and
+  the selection with its tiers. The page is rendered by the server
+  (`templates/web/task.html`), not by the Svelte pages; it shows the group
+  `get_task` returns.
 
 ### As built: choosing and the reads (AB-536)
 
@@ -10969,6 +10980,7 @@ defined for `attention` above), trimmed; if every non-blank line is a
 heading, the text of the first heading that has text, else empty; and
 `handoff.left_to_do`), `attempt_recorded` (outcome in `data`),
 `attempt_reviewed` (verdict in `data`), `lease_expired`, `doc_written`,
+`journal_synced` (commit and counts in `data`),
 `project_created`, `project_updated`, `project_renamed`, `project_merged`,
 `workstream_created`, `workstream_updated`, `group_created`,
 `group_abandoned` and `attempt_selected`. The other
@@ -11022,14 +11034,124 @@ administers the database and has no caller identity (the exception is
 `search-eval --user`, which evaluates search as a named user); use the MCP
 tools or the JSON API with a token.
 
+## Shared memory: schema
+
+Migration 0024 adds the tables of the shared memory designed in
+`docs/memory.md`: `memories`, `memories_fts`, `memory_events` and
+`attempt_memories`, nine triggers on `memories`, `attempts.memory_arm` and
+`attempts.memory_fetch_status`, and `tasks.lease_suppress_memories`.
+`docs/memory.md` Section 1 has the SQL and the table
+of which invariants the schema enforces; `tests/memory_schema.rs` has a
+rejected row for each of them.
+
+`autobahn_types::repo` holds `normalize_url` (moved from
+`autobahn-client`'s `git` module, which re-exports it) and
+`normalize_project_repo`, which also accepts the host-less `owner/name`
+entries of `projects.repos`. `repo_norm` is always produced with
+`normalize_project_repo`.
+
+A prompt may name at most 64 `prompt_sources` (was 16), because each
+delivered agent memory adds its author and model.
+
+`project-merge` moves a source project's `scope = 'project'` memories to the
+target project.
+
+## Shared memory: service
+
+`Service::write_memory`, `Service::review_memory` (`accept`, `retract`,
+`verify` and `flag_stale`) and `Service::get_memory` (`service/memories.rs`)
+implement the rules of `docs/memory.md` Sections 2 to 5. The MCP tools of the
+same names call them; no HTTP route or command does.
+
+- **One transaction.** Each method resolves its customer, project and task,
+  makes its checks and writes in one transaction. `find_customer`,
+  `find_project` and `find_task` are the connection-taking forms of
+  `resolve_customer`, `resolve_project` and `resolve_task`. The actor's `kind`,
+  `intake` and `can_accept` are read in that transaction, so a worker whose
+  `can_accept` was cleared after it authenticated is refused.
+- **Visibility.** `push_memory_visible` is applied to every read of a memory:
+  `push_visible` on the customer, and the actor's own `user_id` at `user` scope
+  with no exception for an admin. A hidden memory gives the `NotFound` of an id
+  that does not exist, also when it is named in `supersedes_id`.
+- **Who may activate.** A person's write is active at once. A trusted accepting
+  agent's is, unless it has `owner` authority, is at `user` scope, replaces an
+  `owner` memory, cites a URL or has an instruction-override phrase. A worker's
+  or held actor's is always proposed. Accepting or retracting an `owner` or
+  `user`-scoped memory requires a human actor, judged on the memory as stored
+  and as the review would make it.
+- **Other customers' names.** `service/memory_lint.rs` has the text checks and
+  the identifier matching. Project keys include the former keys of renamed and
+  merged projects. The check is advisory: it covers only customers the actor
+  can see, and misses text that names none.
+- **Merged projects.** A key merged into another project resolves to the
+  destination, `OLD-5` resolves through `task_ref_aliases`, and the emptied
+  `OLD_MERGED` row is refused with `refuse_merged`.
+- **Replacing.** The new row is active before the old one is marked
+  `superseded`, because a trigger refuses a proposed replacement. Retracting a
+  replacement leaves the memory it replaced `superseded`.
+
+- **Conflicts.** A write and an accept are compared with the active and
+  retracted memories that some reader gets together with the new one
+  (`service/memory_conflicts.rs`): at most 10 active and 5 retracted
+  candidates from `memories_fts`, ranked with BM25. A near-duplicate is refused
+  unless the caller passes `allow_similar`; a likely contradiction, or a repeat
+  of a retracted memory, also needs a `distinct_reason`. The candidate query
+  has the visibility filter, so a conflict with a hidden memory is neither
+  refused nor reported. What was overridden is recorded by id in the memory's
+  events.
+- **Comparing two texts.** `service/memory_similarity.rs` compares word sets,
+  and sentences that share a subject but differ in polarity or in a number. It
+  is lexical: it misses paraphrases, and flags facts of the same form about
+  different things. `tests/fixtures/memory_pairs.tsv` has invented pairs, and a
+  unit test asserts how many of each kind are caught.
+- **Staleness.** `push_stale` is the one definition of `stale`: an active
+  memory that was flagged, or was last verified longer ago than its
+  `reverify_after_days` or the default of its type (30 days for `project`, 60
+  `reference`, 180 `feedback`, 365 `user`). `memories::source_task_closed`
+  flags the memories that expire with a task; `update_task`, `complete_task`
+  and `release_task` call it, and a new method that closes tasks must too.
+  Activating such a memory after its task closed flags it at once.
+
+`tests/memories.rs` has a test for each attempt of the walkthrough in Section 2.
+
+### Memories in `search_knowledge`
+
+`Service::search` (`service/docs.rs`) takes a `KnowledgeQuery` and is what the
+`search_knowledge` tool calls; `search_knowledge_sources` is the same without
+memory filters. Memories are the source `memory`
+(`service/memory_search.rs`). `docs/memory.md` Section 7 has the arguments and
+the fields of a hit.
+
+- **Order.** Memories are ranked with `bm25(memories_fts, 0.0, 2.0, 1.0)` and
+  alternate with the hits of `doc_sections_fts`, whose best hit is first. BM25
+  depends on the row count, word frequencies and text lengths of its table, so
+  a score from one table says nothing about one from the other. With `limit`
+  10, at most 5 hits are memories when the other sources have 5 or more.
+- **Text is read for returned hits only.** In one read transaction, the ids of
+  up to `limit` memories are selected, then the other sources are searched
+  with the limit that alternating leaves them, then the text and snippets of
+  the memories that fit are read.
+- **Default.** Only `active` memories, in the default results of every search.
+- **Scope.** `project` covers what applies in the project (its memories, its
+  repositories', its customer's and the caller's own `user`-scoped ones), as
+  Section 6 of `docs/memory.md` delivers. Docs differ: a project search finds
+  no customer-level doc.
+- **Filters** apply to memories only. Set with `sources` omitted, they leave
+  the other sources out; set with another source, the call is refused.
+- **Web UI.** `viewer()` is an admin whose user id belongs to no user, so
+  `push_memory_visible` gives it no `user`-scoped memory. A test in
+  `web/mod.rs` reads as that actor, and one in `tests/web.rs` checks the pages.
+
 ## Knowledge search
 
-Knowledge docs, each task's latest non-group handoff, and review findings are
-indexed together in `doc_sections_fts` (migration 0023). Each row holds one
-section or finding piece: `source` (UNINDEXED: `'doc'`, `'handoff'` or
-`'review'`), `source_id` (UNINDEXED: `docs.id`, `handoffs.id` or `reviews.id`),
-`task_id` (UNINDEXED: empty for docs, `tasks.id` for handoffs and reviews),
-`position` (UNINDEXED), `title` (doc title for docs; empty for handoffs and
+Knowledge docs, each task's latest non-group handoff, review findings and
+synced journal entries ("Journal sync" below) are indexed together in
+`doc_sections_fts` (migration 0023). Each row holds one section or finding
+piece: `source` (UNINDEXED: `'doc'`, `'handoff'`, `'review'` or `'journal'`),
+`source_id` (UNINDEXED: `docs.id`, `handoffs.id`, `reviews.id` or
+`journal_entries.id`), `task_id` (UNINDEXED: empty for docs and journal
+entries, `tasks.id` for handoffs and reviews), `position` (UNINDEXED), `title`
+(doc title for docs; entry title for journal entries; empty for handoffs and
 reviews so a task title does not make unrelated findings match), `heading` and
 `body`.
 
@@ -11063,7 +11185,8 @@ reviews so a task title does not make unrelated findings match), `heading` and
   handoff, the original handoff body stays indexed.
 - **Indexing, rowid tracking and startup fill**: `knowledge_fts_rowids`
   (`WITHOUT ROWID`, primary key `(source, item_key, fts_rowid)`) maps each
-  replaceable item (`('doc', doc_id)` and `('handoff', task_id)`) to its
+  replaceable item (`('doc', doc_id)`, `('handoff', task_id)` and
+  `('journal', journal_entries.id)`) to its
   `doc_sections_fts` rowids so replacing a doc or a task's handoff deletes old
   sections by `rowid` inside the write transaction without scanning the FTS
   table. `write_doc` replaces the doc's rows; `write_handoff`, `release_task`
@@ -11097,6 +11220,9 @@ reviews so a task title does not make unrelated findings match), `heading` and
   searchable words (such as `-`) returns an empty list after validating any
   explicit scope. `search_tasks` keeps its separate `fts_query` with AND
   semantics.
+- **Memories** are a fifth source with a table of their own, `memories_fts`;
+  see "Memories in `search_knowledge`" above. The rest of this section is about
+  the four sources in `doc_sections_fts`.
 - **Ranking, visibility and results**: `search_knowledge` (and
   `search_knowledge_sources`, exposed via the MCP `sources` array and
   `GET /api/search?sources=`) ranks matching rows in a CTE with
@@ -11104,14 +11230,15 @@ reviews so a task title does not make unrelated findings match), `heading` and
   section heading 2.0, body 1.0), selecting only `rowid`, `source`,
   `source_id`, `task_id`, `score` and `position` during the first scan.
   Customer visibility (`push_visible` on `COALESCE(d.customer_id,
-  tp.customer_id)`), proposed-task exclusion (`t.proposed = 0`, checked at
+  tp.customer_id)`, where `tp` is the project of the task or journal entry),
+  proposed-task exclusion (`t.proposed = 0`, checked at
   query time so accepting a task makes its handoff and reviews findable without
-  reindexing), `sources` filtering (`doc`, `handoff`, `review`; empty means
-  all), and project or customer scope filters apply inside the CTE before
-  deduplication and `LIMIT`. `ROW_NUMBER() OVER (PARTITION BY CASE WHEN source
-  = 'doc' THEN 'd:' || source_id ELSE 't:' || task_id END ORDER BY score ASC,
-  ...)` keeps at most one hit per doc and at most one hit per task across its
-  handoff and reviews, and `limit` (clamped to 1..=100; default 10 over MCP,
+  reindexing), `sources` filtering (`doc`, `handoff`, `review`, `journal`; empty
+  means all, and memories), and project or customer scope filters apply inside the CTE before
+  deduplication and `LIMIT`. `ROW_NUMBER() OVER (PARTITION BY CASE source
+  WHEN 'doc' THEN 'd:' || source_id WHEN 'journal' THEN 'j:' || source_id ELSE
+  't:' || task_id END ORDER BY score ASC, ...)` keeps at most one hit per doc,
+  one per journal entry and one per task across its handoff and reviews, and `limit` (clamped to 1..=100; default 10 over MCP,
   20 over HTTP API) counts returned hits. After deduplication and `LIMIT`, the
   outer query joins `doc_sections_fts` with `CROSS JOIN` and a unary `+` on
   `rowid` so SQLite scans the matches once to read `heading`, `body` and
@@ -11124,9 +11251,97 @@ reviews so a task title does not make unrelated findings match), `heading` and
   `MAX_SECTION_TEXT_CHARS`) and `section_truncated`. Doc hits carry `path`
   (omitted in JSON for handoff and review hits); handoff and review hits carry
   `task`, `task_state`, `author` and `created_at` (omitted in JSON for doc
-  hits). When `section_text` is cut, the match can lie past the cut so only
+  and journal hits). Journal hits carry `path` (in the project's repository),
+  `commit` and, if the entry has one, `status`. When `section_text` is cut, the match can lie past the cut so only
   `snippet` shows it; a piece of a section split at 4,000 characters is not
   marked as cut unless that piece itself exceeds 1,500 characters.
+
+## Journal sync
+
+Many repositories keep an engineering journal in `docs/journal/`.
+`autobahn-client journal-sync --project KEY [--repo DIR] [--dry-run]
+[--force]` (`crates/autobahn-client/src/journal_sync.rs`) copies a project's
+journal to the server, so `search_knowledge` finds decisions, results and
+recorded dead ends without a checkout (AB-584). The server has no repository
+credentials and reads no repository; the client reads the entries from git and
+sends them. It is run by hand for now, after journal entries merge: nothing
+runs it on a schedule, so a hit can be older than the repository, and its
+`commit` says how old.
+
+What the client does, in order:
+
+1. Reads `GET /api/projects/{KEY}/journal`: the project's `repo`, the repository
+   and commit of the last sync, and the path and sha256 of each stored entry.
+2. Finds the remote of the checkout whose fetch URL is the project's `repo`
+   with `find_remote`, the comparison dispatch makes
+   (docs/journal/2026-12-13-fetch-url-anchor.md). With no such remote, or a
+   project with no `repo`, it refuses.
+3. Asks that remote for its default branch (`git ls-remote --symref`) and
+   fetches it. It does not use `refs/remotes/<remote>/HEAD`, which is local
+   and can name another branch.
+4. Refuses a commit that is not the last synced one or a descendant of it
+   ("Older commits" below).
+5. Reads `docs/journal/*.md` at that commit with `git ls-tree` and `git
+   cat-file`, with `refs/replace` ignored. The working tree, the index and
+   local branches are never read. `README.md`, subdirectories and other file
+   types are left out.
+6. Sends `POST /api/projects/{KEY}/journal`: the repository, the commit, the
+   commit of step 1 and the list of every entry's path and sha256, with the
+   text of the entries whose hash the server does not have. It sends nothing
+   if no entry differs and the commit is the same. If only the commit differs,
+   it sends the list with no text.
+
+The server makes its copy equal to the list in one transaction: it stores the
+entries that came with text, keeps the others, and removes the stored entries
+that are not listed. So the stored journal is always the one at
+`journal_syncs.commit_sha`, and that is the `commit` of every hit, including
+one whose entry did not change in the last sync.
+
+Storage (migration 0025): `journal_syncs` has one row per synced project
+(`repo`, `commit_sha`, `actor_id`, `synced_at`), and `journal_entries` one per
+entry (`path`, `sha256`, `title`, `status`, `opened`, `updated`, `body`). They
+are separate from `docs` so that copies of files in git stay out of
+`list_docs`, `read_doc`, `write_doc`, `project_brief`'s doc index and `export`.
+A sync that changes an entry records one `journal_synced` event with the
+repository, the commits and the counts, and no paths or text.
+
+- **Older commits.** The client refuses when the commit it fetched is an
+  ancestor of the synced one, and when it cannot find the synced commit in
+  the history of the fetched one: the default branch was rewritten, the
+  remote serves an older state, or the clone is shallow. `--force` syncs
+  anyway. If the project's `repo` changed since the last sync, unrelated
+  history is expected, and only a commit known to be older is refused. Two
+  clients can run at once, so the server refuses a sync whose base commit is
+  not the stored one; the late client runs again and compares with the new
+  commit. The server cannot check ancestry itself, so it relies on the client
+  for that. A request repeated after a lost response is accepted, because its
+  commit is then the stored one; `Tracker::post` retries it.
+- **Frontmatter** (`autobahn_types::journal::entry_meta`): `status`, `opened`
+  and `updated` are read from top-level `key: value` lines between two `---`
+  lines, with a trailing ` # comment` removed. `status` is any single word of
+  up to 40 characters, in lower case. An entry with no frontmatter, an
+  unclosed one, or no usable status is stored with no status, and the client
+  prints it as a `problem`. A date that is not `YYYY-MM-DD` is dropped and
+  printed too. The whole file is stored; the text without its frontmatter is
+  indexed by section, titled with the first level-1 heading, else the file
+  name.
+- **Limits** (same module, applied by the client and checked by the server):
+  256 KiB per entry, 1,000 entries and 16 MiB in all. The client leaves out
+  an entry over the first limit, and the entries with the lowest names over
+  the others: names start with a date, so the newest are kept. It also leaves
+  out a file that is not a regular file, is not UTF-8, or has a control
+  character in its name. Each is printed as `skipped` with the reason. If the
+  server holds an earlier copy of a skipped entry, it is removed, because its
+  text is not what the repository has at the synced commit.
+- **Access.** Entries are visible to the members of the project's customer,
+  like its docs. `POST` is refused for a held actor ("Intake gate") and for a
+  project merged into another, and unless the repository it names is the
+  project's `repo`. `GET` needs access to the project only. The check that
+  the entries came from that repository is the client's: a trusted actor can
+  post other text to the API, as it can with `write_doc`.
+
+`--dry-run` makes the same checks and prints the same lines (`added`,
+`changed`, `removed`, `skipped`, `problem`, then a summary) without sending.
 
 ## Docs and concurrency
 
@@ -11134,7 +11349,7 @@ reviews so a task title does not make unrelated findings match), `heading` and
 match the current version, the write fails with a conflict and the caller
 must re-read. Agents are told to always pass it. The design for shared
 agent memories on top of the same SQLite store is in
-[docs/memory.md](memory.md) (AB-585, not yet implemented).
+[docs/memory.md](memory.md), whose status line says which parts are built.
 
 The server opens a pool of connections (8) over one SQLite file in WAL
 mode. Readers do not block the writer, but only one connection writes at
@@ -11244,7 +11459,8 @@ a copy of a live database rather than the live file.
 | `write_handoff`, `list_handoffs` | Checkpoint a task you hold, and read a task's handoffs. |
 | `list_attempts`, `review_attempt` | A task's worker runs, and a structured review of one. |
 | `select_attempt`, `list_groups`, `get_group` | Choose among an attempt group's attempts, and read groups, their attempts and the selection. See "Attempt groups". |
-| `search_knowledge` | Full-text search over knowledge docs, each task's latest handoff, and review findings (OR with stopwords, weighted BM25, optional `sources` filter, at most one hit per doc and one per task). See "Knowledge search". |
+| `search_knowledge` | Full-text search over knowledge docs, each task's latest handoff, review findings, synced journal entries and shared memories (OR with stopwords, weighted BM25, optional `sources` filter, at most one hit per doc, one per journal entry and one per task). Has filters for memories, and lists them without a query. `detail` brief (default) or full, for memory hits. See "Knowledge search". |
+| `write_memory`, `review_memory`, `get_memory` | Shared memories: write or propose one; accept, retract, verify or flag one; read one with its history. See "Shared memory: service". |
 | `list_docs`, `read_doc`, `write_doc` | Knowledge base docs. |
 | `attention` | Everything waiting on a person across visible projects. See "Attention and catch-up". |
 | `catch_up` | Structured events since a time, an event id or your last catch-up, plus who holds what. See "Attention and catch-up". |
@@ -11266,6 +11482,8 @@ Write tools return an acknowledgement and never the text the caller sent:
 | `select_attempt` | `id`, `group`, `task`, `chosen`, `ranking`, `handoff_id`, `task_state`, `created_at`. No reason. |
 | `review_attempt` | `id`, `attempt`, `reviewer`, `verdict`, `findings` and `claims` as counts, `created_at`. No findings, claims or corrected handoff. |
 | `write_doc` | The doc summary (path, title, version). The body is not in the result. |
+| `write_memory` | `id`, `scope` and its target, `mem_type`, `authority`, `status`, `description`, `tainted`, `supersedes_id`, `updated_at`, `possible_conflicts`. No `body`. A refusal as a conflict is an error that quotes the existing memory, body included, because the caller has to compare the two. |
+| `review_memory` | `id`, `status`, `scope` and its target, `authority`, `last_verified_at`, `needs_verification`, `superseded_id`, `previously_superseded_id`, `updated_at`. No `body`. |
 | `claim_task`, `release_task`, `log_progress` | The whole task (`claim_task` also the latest handoff). The client reads the lease from them. |
 
 The client's `checkpoint` returns `committed`, `code`, `handoff` as
@@ -11278,6 +11496,8 @@ Read tools take `detail`: `brief` or `full`.
 | Tool | Default | Brief | Full |
 |---|---|---|---|
 | `get_task` | full | The task, the latest handoff without its body, the newest 10 history events, `history_total` and `history_counts` per kind. | The task, the latest handoff and the whole history. |
+| `get_memory` | full | The memory with its body, the newest 10 events and `events_total`. | The memory and all its events. |
+| `search_knowledge` | brief | Memory hits without `body`. Other hits are the same for both. | Memory hits with `body`. |
 | `search_tasks` | brief | `ref`, `project`, `title`, `state`, `priority`, `assignee`, `workstream`, `labels`, `lease_holder` and `excerpt` (the first 200 characters of the body). | Whole tasks. |
 | `project_brief` | brief | `open_tasks` as the brief above and the newest 5 events. | Whole tasks and the newest 20 events. |
 | `job_status` (client) | full for one job, brief for the list | Identity, `state`, `phase`, `end`, `attempt`, `code`, `base_commit`, `branch`, `warnings`, `error`, `queue`, `deadline_ms`; for one job `handoff` holds its id and the Left to do and Open questions sections; in a list there is no `handoff`. | The whole job with its handoff body. |
@@ -11355,7 +11575,7 @@ The app:
 | `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked), after an Inbox column of the open proposed tasks (left out of backlog), with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. The Inbox column shows only with neither `?ws=` nor `?state=`; its "+N more" links to `?proposed=true`, which shows the Inbox column alone with up to 500 cards; `?proposed=false` leaves it out. The links that clear `?ws=` or `?state=`, and a column's "+N more", keep a known `?proposed=`. Recent activity leaves out events of proposed tasks. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. Below the board and the legend, a usage section for the period (`?days=`, default 30; the period links keep a known `?ws=`, `?state=` and `?proposed=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the board's columns and cards with each workstream's palette index, the legend, the usage `Report`, the heatmaps, the period links, the recent events and the docs). `workstream_colors` stays in Rust. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." Served by the Svelte app (`web/src/pages/About.svelte`); the server renders the markdown and the page inserts it with `{@html}`. |
 | `/inbox` | Proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
-| `/t/{KEY-N}` | Body, acceptance, handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
+| `/t/{KEY-N}` | Body, acceptance, handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with an attempt group has an "Attempt group" section: the group's base and state, each slot with its worker, model, attempt, verdict and branch, and the selection with its tiers once made. A task without a group is unchanged. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
 | `/d/{KEY}/{path}` | One project doc, rendered. Served by the Svelte app (`web/src/pages/Doc.svelte`) like the about page. |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most, leaving out events of proposed tasks (open or declined) before that limit. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
 | `/usage?days=N` | Notional spend over the last N UTC days, today included (default 30; 7, 30, 90 and 365 offered; 1 to 365 accepted): by project (attempts, reviews, lead sessions, the unattributed part of lead), per day by kind (chart), by kind, by model and worker, and the top 20 tasks by spend, each linked to `/t/{REF}`; and the model scorecard for the same period (see "Rollups"). |
@@ -11375,8 +11595,8 @@ JSON endpoints, beside the pages and under the same Host check, no token:
 
 Every page reads through the service layer: `list_projects`,
 `project_brief`, `attention`, `resolve_task`, `get_task`, `list_handoffs`,
-`list_attempts`, `task_usage`, `read_doc`, `list_workstreams` and
-`catch_up`. The one addition is `held_actor_names`, for the held-creator tag.
+`list_attempts`, `get_group` (for a task with a group), `task_usage`,
+`read_doc`, `list_workstreams` and `catch_up`. The one addition is `held_actor_names`, for the held-creator tag.
 The usage pages (AB-158) add `usage_in_period` and `activity_by_day`; see
 "Usage pages and heatmaps" below.
 

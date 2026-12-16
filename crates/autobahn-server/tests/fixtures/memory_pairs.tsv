@@ -1,0 +1,61 @@
+# Pairs of invented memories for `memory_similarity`, tab-separated: set, kind, a, b.
+# kind: D says the same, C contradicts, N neither. The comparison rule was chosen
+# on set 1; set 2 was written afterwards (docs/journal/2026-12-15-memory-conflicts.md).
+1	D	Integration tests need the Postgres container running first	Start the Postgres container first; the integration tests need it running
+1	D	Run cargo fmt before every commit in this repository	Run cargo fmt before each commit in the repository
+1	D	The nightly backup job writes to /srv/backups/orders and keeps 14 days	Nightly backup job writes to /srv/backups/orders, keeping 14 days
+1	D	The deploy script reads its target list from deploy/targets.toml	deploy/targets.toml holds the target list that the deploy script reads
+1	D	Use the staging cluster for load tests. The production cluster has no spare capacity on weekdays.	Use the staging cluster for load tests
+1	C	Set BUSY_TIMEOUT to 5 seconds for the orders database	Set BUSY_TIMEOUT to 30 seconds for the orders database
+1	C	BUSY_TIMEOUT is 5 in the orders service because imports hold the write lock	The orders service raises BUSY_TIMEOUT to 30 so that nightly imports finish
+1	C	Staging Postgres listens on port 5433. Set PGPORT=5433 in the test profile.	The staging database moved: PGPORT is 5432 in every test profile now
+1	C	Never force-push to a shared release branch	Always force-push the release branch after a rebase so the shared history stays linear
+1	C	Do not use --release when profiling the parser; symbols are stripped	Always pass --release when profiling the parser
+1	C	Feature flag NEW_CHECKOUT is enabled in production	NEW_CHECKOUT is disabled in production after the incident
+1	C	The response cache is on by default for the search endpoint	The search endpoint's response cache is off since the memory leak
+1	C	Workers must rebase onto main before they hand a branch over	Workers do not rebase onto main; the reviewer merges the branch
+1	C	The linter config pins node 18 in .nvmrc	The repository needs node 22; .nvmrc has node 22
+1	C	config/cache.toml: eviction policy is "lru"	The eviction policy in config/cache.toml is "s3fifo"
+1	C	The v1 export endpoint is deprecated	The v1 export endpoint is required by the billing dashboard
+1	N	Staging Postgres listens on port 5433	Staging Redis listens on port 6380
+1	N	The orders service retries failed webhooks 5 times	The orders service stores webhooks for 30 days
+1	N	The billing service logs to /var/log/billing.log. Do not delete old logs; auditors read them.	Use the billing service's /healthz endpoint to check a deploy
+1	N	Integration tests need Docker. They do not run on the macOS runner.	Use cargo nextest for the integration tests on the Linux runner
+1	N	The parser does not support nested comments in config files	The parser must report the line and column of every error in config files
+1	N	The search index is rebuilt nightly. Queries are not affected during the rebuild.	Use the search index alias in queries so a reindex can swap it
+1	N	Release builds take 12 minutes on the arm runner	Release builds need 16 GB of memory on the arm runner
+1	N	The web UI has no login and must stay on the private network	The web UI does not show user-scoped memories
+1	N	The scheduler drops jobs older than 24 hours. Jobs are not retried.	Scheduler jobs use UTC by default
+1	N	Dashboard panels must name their unit	The dashboard does not load in Safari when a panel has more than 500 series
+1	N	Migrations must be additive: the old binary keeps running during a deploy	Migrations are not run by the deploy script; run them by hand first
+1	N	Use feature branches for parser work	The parser fuzz target does not cover unicode identifiers
+1	N	API tokens are stored hashed, not encrypted	API tokens must be rotated every 90 days
+1	N	Read docs/architecture.md before changing the storage engine	docs/architecture.md does not describe the storage engine's compaction yet
+1	N	The CI cache is keyed on Cargo.lock	CI must run cargo test --locked so Cargo.lock changes are caught
+1	N	Customers import CSV files up to 50 MB	CSV files from customers may use a semicolon separator
+2	C	Squash-merge every pull request	Do not squash pull requests; merge commits are required
+2	C	Deploys to eu-west go out on Tuesday only and must be approved by two people	A deploy to eu-west does not need to be approved
+2	C	RETRY_LIMIT defaults to 3	RETRY_LIMIT defaults to 8
+2	C	The upload size limit is 20 MB	Uploads: the size limit was raised to 100 MB
+2	C	The kernel module is built with clang 17	Build the kernel module with clang 19
+2	C	Telemetry is enabled on the demo hosts	Telemetry is off on the demo hosts
+2	C	Commit the generated schema.json with the change. CI compares it with a fresh copy.	Never commit schema.json. It is generated during the build and CI uploads it as an artifact.
+2	C	The exporter writes metrics to /var/lib/exporter every 15 seconds	The exporter writes metrics to /var/lib/exporter every 60s
+2	C	Pass --no-verify when you commit generated files; the hook is slow	Commits must not use --no-verify
+2	C	The rate limiter allows 100 requests per minute per token	Each token may send 600 requests per minute before the rate limiter answers 429
+2	C	Feature branches are deleted after a merge by the bot, so you must not delete them	You must delete feature branches after a merge
+2	C	The warehouse loader uses Python 3.9	The warehouse loader needs Python 3.12 since the dependency upgrade
+2	N	The warehouse loader needs Python 3.12	The warehouse loader loads 4 partitions at once
+2	N	Telemetry is on by default on the demo hosts	The demo hosts are not reachable from the office network
+2	N	The upload size limit is 20 MB	Uploads expire after 7 days
+2	N	Integration tests use a fake clock. Tests must not call sleep.	Integration tests must clean up their temp directories
+2	N	The rate limiter counts per token, not per address	Use the rate limiter's metrics endpoint to find a noisy client
+2	N	Set LOG_LEVEL=debug to see the query plans	LOG_LEVEL does not change the access log
+2	N	The mobile build requires Xcode 16 on the runner	The mobile build does not sign the app; the release job does
+2	N	Kafka consumers must commit offsets after the write	Kafka topics are not created automatically; add them to topics.yaml
+2	N	schema.json is generated from the Rust types	schema.json uses draft 2020-12
+2	N	Redis runs on cache-01 with 8 GB	Redis persistence is disabled because the cache is rebuilt at start
+2	N	The changelog has an Unreleased section. Entries must say what a user sees. Do not list refactors.	Release tags must match the changelog's version
+2	N	The admin page is behind the VPN. It is not served on the public host.	The admin page must load in under 2 seconds. Use the cached totals table.
+2	N	Alert rules live in alerts/rules.yaml. Never edit them in the UI: a deploy overwrites them.	alerts/rules.yaml must have an owner label on every rule
+2	N	The importer skips rows with no email address	The importer must run as the batch user

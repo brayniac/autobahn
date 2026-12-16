@@ -1414,5 +1414,101 @@ async fn workstream_aliases_survive_a_second_merge_that_renames_again() {
     assert_eq!(t.workstream.as_deref(), Some("new-search"));
 }
 
+/// Project-scoped memories follow their project (docs/memory.md Section 1),
+/// in the same transaction as the rest of the merge; other scopes stay put.
+#[tokio::test]
+async fn a_merge_moves_project_scoped_memories() {
+    let w = world().await;
+    task(&w, "OLD", "cited", None).await;
+    let ids: Vec<(String, String)> =
+        sqlx::query_as("SELECT p.key, p.id FROM projects p WHERE p.key IN ('OLD', 'NEW')")
+            .fetch_all(w.svc.pool())
+            .await
+            .unwrap();
+    let id = |k: &str| ids.iter().find(|(key, _)| key == k).unwrap().1.clone();
+    let customer: String = sqlx::query_scalar("SELECT id FROM customers WHERE slug = 'acme'")
+        .fetch_one(w.svc.pool())
+        .await
+        .unwrap();
+    let task_id: String = sqlx::query_scalar("SELECT id FROM tasks WHERE project_id = ? LIMIT 1")
+        .bind(id("OLD"))
+        .fetch_one(w.svc.pool())
+        .await
+        .unwrap();
+    for (mid, scope, project, repo, source_task) in [
+        (
+            "m-old",
+            "project",
+            Some(id("OLD")),
+            None,
+            Some(task_id.clone()),
+        ),
+        ("m-new", "project", Some(id("NEW")), None, None),
+        ("m-cust", "customer", None, None, None),
+        (
+            "m-repo",
+            "repository",
+            None,
+            Some("github.com/acme/web"),
+            None,
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO memories (id, scope, customer_id, project_id, repo_norm, mem_type, \
+             authority, status, description, body, source_kind, source_ref, source_task_id, \
+             author_actor_id, created_at, updated_at, last_verified_at, verified_by_actor_id) \
+             VALUES (?, ?, ?, ?, ?, 'project', 'agent', 'active', 'd', 'b', 'conversation', \
+             'session:x', ?, ?, 1, 1, 1, ?)",
+        )
+        .bind(mid)
+        .bind(scope)
+        .bind(&customer)
+        .bind(project)
+        .bind(repo)
+        .bind(source_task)
+        .bind(&w.alice.id)
+        .bind(&w.alice.id)
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+    }
+    // A dry run changes nothing.
+    w.svc
+        .merge_project(
+            "OLD",
+            "NEW",
+            &MergeOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let owner = |mid: &'static str| {
+        let pool = w.svc.pool().clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>("SELECT project_id FROM memories WHERE id = ?")
+                .bind(mid)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(owner("m-old").await, Some(id("OLD")));
+    merge(&w, "OLD", "NEW").await;
+    assert_eq!(owner("m-old").await, Some(id("NEW")));
+    assert_eq!(owner("m-new").await, Some(id("NEW")));
+    assert_eq!(owner("m-cust").await, None);
+    assert_eq!(owner("m-repo").await, None);
+    assert_eq!(
+        count(
+            &w,
+            "SELECT count(*) FROM memories WHERE project_id IS NOT NULL"
+        )
+        .await,
+        2
+    );
+}
+
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;

@@ -9,6 +9,12 @@ pub mod daily;
 mod docs;
 mod groups;
 mod handoffs;
+mod journal;
+mod memories;
+mod memory_conflicts;
+mod memory_lint;
+mod memory_search;
+mod memory_similarity;
 mod merge;
 mod projects;
 pub mod scorecard;
@@ -21,16 +27,18 @@ pub use attention::{
     ATTENTION_KINDS, AttentionItem, CatchUp, CatchUpEvent, CatchUpQuery, HandoffSummary, Holding,
 };
 pub use auth::{ActorSettings, LAST_USED_INTERVAL_MS, TokenInfo};
-pub use docs::DocScope;
+pub use docs::{DocScope, KnowledgeQuery};
 pub use groups::{GroupJobsAdded, MAX_GROUP_SLOTS, NewGroup};
+pub use memories::{MemoryReview, MemoryReviewAction, MemoryRoute, NewMemory};
+pub use memory_search::MemoryFilter;
 pub use merge::MergeOptions;
 pub use projects::validate_key as validate_project_key;
 pub use selections::{MAX_LISTED_GROUPS, NewSelection};
 pub use tasks::{GroupClaim, NewTask, TaskFilter, TaskPatch};
 pub use training::{
     BackfillEntry, BackfillItem, BackfillReport, BackfillStatus, MAX_DIFF_BYTES, MAX_PROMPT_BYTES,
-    MAX_TRAJECTORY_BYTES, TrainingAttempt, parse_backfill_jsonl, read_backfill_jobs_dir,
-    unsupported, write_backfill_jsonl,
+    MAX_TRAJECTORY_BYTES, TrainingAttempt, TrainingGroup, TrainingGroupLink, parse_backfill_jsonl,
+    read_backfill_jobs_dir, unsupported, write_backfill_jsonl,
 };
 pub use workstreams::{MAX_LABEL_LEN, MAX_LABELS, NewWorkstream, WorkstreamPatch};
 

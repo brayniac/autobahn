@@ -648,13 +648,15 @@ async fn main() -> anyhow::Result<()> {
             };
             let c = autobahn_server::dataset::export(&svc, &dir, &opts).await?;
             println!(
-                "{} attempts: {} sft, {} model mismatch, {} dpo_attempts, {} dpo_handoff, {} claims written to {}",
+                "{} attempts: {} sft, {} model mismatch, {} dpo_attempts, {} dpo_handoff, {} claims, {} groups ({} group pairs) written to {}",
                 c.attempts,
                 c.sft,
                 c.model_mismatch,
                 c.dpo_attempts,
                 c.dpo_handoff,
                 c.claims,
+                c.groups,
+                c.dpo_group_pairs,
                 dir.display()
             );
             for (why, n) in &c.skipped {
@@ -928,12 +930,20 @@ fn format_merge(m: &ProjectMerge) -> String {
         ("workstreams", m.workstreams),
         ("events", m.events),
         ("lead_usage", m.lead_usage),
+        ("journal_entries", m.journal_entries),
         ("project_key_aliases", m.keys.len() as u64),
     ] {
         let _ = writeln!(out, "  {table}: {n}");
     }
     if m.docs > 0 {
         let _ = writeln!(out, "docs are under {}/", m.doc_prefix);
+    }
+    if m.journal_entries_deleted > 0 {
+        let _ = writeln!(
+            out,
+            "journal entries deleted, because {} has a synced journal of its own: {}",
+            m.to, m.journal_entries_deleted
+        );
     }
     for w in &m.renamed_workstreams {
         let _ = writeln!(out, "workstream {} is now {}", w.from, w.to);

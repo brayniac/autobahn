@@ -262,8 +262,8 @@ CREATE TABLE oai_sets (
 /// may not exist.
 ///
 /// `feedback` has one row per answer: from a task (`task_ref` set, `source`
-/// the actor that completed or canceled it, or `missing` for a task autobahn
-/// reports `not found`, `client` NULL) or from the web
+/// the actor that accepted, declined, completed or canceled it, or `missing`
+/// for a task autobahn reports `not found`, `client` NULL) or from the web
 /// form (`source` = `web`, `task_ref` NULL, `client` the client address).
 /// `answer` is `relevant`, `not-relevant` or `none`. A pair can have several
 /// answers; a task has at most one.
@@ -377,6 +377,12 @@ impl Db {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         Self::init(conn)
+    }
+
+    /// Wait up to `timeout` for a locked database, in place of the 30
+    /// seconds [`Db::open`] sets. Tests of a held lock shorten it.
+    pub fn set_busy_timeout(&self, timeout: std::time::Duration) -> Result<()> {
+        Ok(self.conn.busy_timeout(timeout)?)
     }
 
     /// Wrap a connection opened read-only by `serve`, without the schema

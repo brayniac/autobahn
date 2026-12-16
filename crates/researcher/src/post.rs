@@ -8,6 +8,7 @@ use chrono::{DateTime, NaiveDate, SecondsFormat, TimeDelta, Utc};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::{Duration, Instant};
 
 use crate::autobahn::{CallError, Client};
 use crate::db::Db;
@@ -23,12 +24,25 @@ const RETRY_AFTER: TimeDelta = TimeDelta::minutes(30);
 /// ([`PostPlan::skip_old`]).
 const OLD_AFTER: TimeDelta = TimeDelta::days(7);
 
+/// A run stops after this many consecutive pairs (or, for `match feedback`,
+/// tasks) that fail with [`CallError::Unreachable`]. See
+/// docs/design-realtime.md, section 2.
+const MAX_CONSECUTIVE_UNREACHABLE: usize = 3;
+
+/// How long [`set_task_ref`] retries a write refused because the database is
+/// locked, counted from its first try. Each try also waits the connection's
+/// busy timeout, so the last one can end that much later.
+const REF_RETRY_FOR: Duration = Duration::from_secs(180);
+
+/// The wait between those tries.
+const REF_RETRY_WAIT: Duration = Duration::from_millis(200);
+
 /// Longest task title, in characters, `…` included.
 const MAX_TITLE_CHARS: usize = 120;
 
 /// What a task's acceptance criteria say.
 pub const ACCEPTANCE: &str =
-    "Labelled `relevant` or `not-relevant` and moved to done, with a one-sentence summary.";
+    "Accepted if relevant or declined if not, after a one-sentence progress note.";
 
 /// The per-profile label: `research-<profile>`.
 pub fn profile_label(profile: &str) -> String {
@@ -110,6 +124,9 @@ pub struct PostReport {
     pub would_create: usize,
     pub would_recover: usize,
     pub would_raise: usize,
+    /// The run ended early, after 3 consecutive pairs that each failed with
+    /// autobahn unreachable. The pairs after them were not attempted.
+    pub stopped: bool,
     pub last_error: Option<String>,
 }
 
@@ -421,6 +438,11 @@ fn other_models(
 /// without it, its failures are counted apart ([`PostReport::old_failed`])
 /// unless autobahn was unreachable.
 ///
+/// Three consecutive pairs that each fail with [`CallError::Unreachable`]
+/// end the run ([`PostReport::stopped`]), whatever their age. A pair that
+/// completes resets the count; any other failure, a failed database write
+/// included, leaves it as it is.
+///
 /// `connect` is called before the first pair that needs a call, and not at
 /// all if none does. Its error ends the run with no row written.
 pub fn run_post(
@@ -459,6 +481,7 @@ pub fn run_post(
     let mut projects = Projects::default();
     let mut connect = Some(connect);
     let mut session = None;
+    let mut unreachable = 0;
     for c in candidates(db, plan, today)? {
         let Some(project) = plan.projects.get(&c.profile) else {
             continue;
@@ -531,7 +554,10 @@ pub fn run_post(
                     Raise::Missing => r.missing += 1,
                 }),
         };
-        let Err(e) = outcome else { continue };
+        let Err(e) = outcome else {
+            unreachable = 0;
+            continue;
+        };
         match &c.action {
             Action::Raise(task_ref) => tracing::warn!("raising {task_ref} to priority 2: {e:#}"),
             _ => tracing::warn!("posting {} {}: {e:#}", c.paper_id, c.profile),
@@ -551,6 +577,16 @@ pub fn run_post(
             Action::Create | Action::Recover => r.failed += 1,
         }
         r.last_error = Some(format!("{e:#}"));
+        if matches!(e, CallError::Unreachable(_)) {
+            unreachable += 1;
+            if unreachable >= MAX_CONSECUTIVE_UNREACHABLE {
+                tracing::warn!(
+                    "stopping: autobahn was unreachable for {unreachable} pairs in a row"
+                );
+                r.stopped = true;
+                break;
+            }
+        }
     }
     if r.old > 0 {
         tracing::warn!(
@@ -601,13 +637,38 @@ fn stored_verdict(c: &Candidate) -> &str {
         .unwrap_or("weak")
 }
 
-/// Record the pair's task and the verdict its priority was set for.
+/// Record the pair's task and the verdict its priority was set for. A locked
+/// database is retried for [`REF_RETRY_FOR`]: the task exists by now, and
+/// without its ref a later run has to search for it.
 fn set_task_ref(db: &Db, c: &Candidate, task_ref: &str, verdict: &str) -> Result<()> {
-    db.conn.execute(
-        "UPDATE posted SET task_ref = ?3, verdict = ?4 WHERE paper_id = ?1 AND profile = ?2",
-        params![c.paper_id, c.profile, task_ref, verdict],
-    )?;
+    retry_busy(REF_RETRY_FOR, || {
+        db.conn.execute(
+            "UPDATE posted SET task_ref = ?3, verdict = ?4 WHERE paper_id = ?1 AND profile = ?2",
+            params![c.paper_id, c.profile, task_ref, verdict],
+        )
+    })
+    .with_context(|| format!("recording {task_ref}"))?;
     Ok(())
+}
+
+/// Run `write` until it returns something other than `SQLITE_BUSY`, or
+/// `retry_for` has passed since the first try.
+fn retry_busy<T>(
+    retry_for: Duration,
+    mut write: impl FnMut() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let start = Instant::now();
+    loop {
+        match write() {
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && start.elapsed() < retry_for =>
+            {
+                std::thread::sleep(REF_RETRY_WAIT);
+            }
+            done => return done,
+        }
+    }
 }
 
 /// What [`raise`] did.
@@ -682,7 +743,7 @@ fn project_of(task_ref: &str) -> &str {
 }
 
 /// Which projects the token's actor can see, asked once per project per
-/// run. A task `not found` in a project the actor can see is absent from
+/// run, or again after a call that did not reach autobahn. A task `not found` in a project the actor can see is absent from
 /// it (for example after autobahn's database was restored). A task
 /// `not found` in a project the actor cannot see may exist on another
 /// autobahn instance or for another actor, so it is treated as a failed
@@ -690,9 +751,11 @@ fn project_of(task_ref: &str) -> &str {
 /// a project with the same key is not caught.
 #[derive(Default)]
 struct Projects {
-    /// The error of a failed search: its message, and whether autobahn was
-    /// unreachable.
-    seen: HashMap<String, Result<(), (String, bool)>>,
+    /// Ok, or the message of the search's error. An unreachable autobahn is
+    /// not kept: it says nothing about the project, and repeating it for
+    /// later tasks would count one failed call as several toward
+    /// [`MAX_CONSECUTIVE_UNREACHABLE`].
+    seen: HashMap<String, Result<(), String>>,
 }
 
 impl Projects {
@@ -700,25 +763,24 @@ impl Projects {
     /// error, for the caller to count as a failure.
     fn visible(&mut self, client: &mut Client, task_ref: &str) -> Result<(), CallError> {
         let project = project_of(task_ref);
-        let got = self.seen.entry(project.to_string()).or_insert_with(|| {
-            client
-                .call("search_tasks", json!({"project": project, "limit": 1}))
-                .map(|_| ())
-                .map_err(|e| (format!("{e:#}"), matches!(e, CallError::Unreachable(_))))
-        });
-        match got {
+        let error = |e: &str| {
+            anyhow!(
+                "{task_ref} not found, and its project {project} cannot be read ({e}); \
+                 check [autobahn] url and token_file"
+            )
+        };
+        if !self.seen.contains_key(project) {
+            let got = match client.call("search_tasks", json!({"project": project, "limit": 1})) {
+                Err(e @ CallError::Unreachable(_)) => {
+                    return Err(CallError::Unreachable(error(&format!("{e:#}"))));
+                }
+                got => got.map(|_| ()).map_err(|e| format!("{e:#}")),
+            };
+            self.seen.insert(project.to_string(), got);
+        }
+        match &self.seen[project] {
             Ok(()) => Ok(()),
-            Err((e, unreachable)) => {
-                let error = anyhow!(
-                    "{task_ref} not found, and its project {project} cannot be read ({e}); \
-                     check [autobahn] url and token_file"
-                );
-                Err(if *unreachable {
-                    CallError::Unreachable(error)
-                } else {
-                    CallError::Transport(error)
-                })
-            }
+            Err(e) => Err(CallError::Transport(error(e))),
         }
     }
 }
@@ -911,11 +973,11 @@ pub fn task_body(paper_id: &str, title: &str, abstract_text: &str, project: &str
          ## Question\n\n\
          Is this paper relevant to {project}, and if so, to which of its problems?\n\n\
          ## How to answer\n\n\
-         1. Add the label `relevant` or `not-relevant`.\n\
-         2. Complete the task with a one-sentence summary: for `relevant`, the problem it \
-         bears on and how; for `not-relevant`, why not (for example, \"acts at the cluster \
-         scheduler, which {project} does not control\").\n\n\
-         A canceled task, or one completed with neither label, is recorded as no answer.\n",
+         - Relevant: add a one-sentence progress note saying which problem the paper bears on \
+         and how, then accept the task.\n\
+         - Not relevant: add a one-sentence progress note saying why not (for example, \"acts \
+         at the cluster scheduler, which {project} does not control\"), then decline the task \
+         (set its state to canceled).\n",
         link = arxiv_link(paper_id),
         title = one_line(title),
         abstract = one_line(abstract_text),
@@ -925,19 +987,28 @@ pub fn task_body(paper_id: &str, title: &str, abstract_text: &str, project: &str
 /// A lead's answer read from a task.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answer {
-    /// The actor that completed or canceled the task.
+    /// The actor that accepted, declined, completed or canceled the task.
     pub source: String,
     /// `relevant`, `not-relevant` or `none`.
     pub answer: &'static str,
-    /// The completion summary, as given.
+    /// The newest earlier progress note by `source` for an accept or decline,
+    /// or the completion summary for an old-style completion.
     pub reason: Option<String>,
-    /// When the task was completed or canceled, RFC 3339.
+    /// When the task was accepted, declined, completed or canceled, RFC 3339.
     pub answered_at: String,
 }
 
-/// The answer in a `get_task` result, or None while the task is open (a
-/// proposed task, in backlog, included).
+/// The answer in a `get_task` result, or None while the task is waiting.
 ///
+/// A task that is open and proposed is waiting, even if it was accepted
+/// before an edit by a held actor made it proposed again. Otherwise, if the
+/// history has a `task_accepted` event or a `task_updated` event with
+/// `declined: true`, the newest of them is the answer: an accept is
+/// `relevant`, a decline `not-relevant` (with or without the label). Its
+/// source and time are that event's actor and time, and its reason is the
+/// newest `progress` note by the same actor at or before it.
+///
+/// A task with neither event is read the old way. An open one has no answer.
 /// A done task is `relevant` or `not-relevant` by its labels; with both or
 /// neither it is `none`. Its reason is the summary of its last
 /// `task_completed` event, and its source that event's actor (else the
@@ -949,7 +1020,8 @@ pub fn answer(view: &Value) -> Result<Option<Answer>> {
         .get("state")
         .and_then(Value::as_str)
         .context("task has no state")?;
-    if !matches!(state, "done" | "canceled") {
+    let closed = matches!(state, "done" | "canceled");
+    if !closed && task.get("proposed").and_then(Value::as_bool) == Some(true) {
         return Ok(None);
     }
     let history: &[Value] = view
@@ -958,8 +1030,53 @@ pub fn answer(view: &Value) -> Result<Option<Answer>> {
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     let str_at = |e: &Value, k: &str| e.get(k).and_then(Value::as_str).map(str::to_string);
-    // The event that put the task in its state: a completion to it, or an
-    // update whose state changed to it.
+    fn kind(e: &Value) -> Option<&str> {
+        e.get("kind").and_then(Value::as_str)
+    }
+    // History is oldest first.
+    let decided = history
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, e)| match kind(e) {
+            Some("task_accepted") => true,
+            Some("task_updated") => {
+                e.get("data")
+                    .and_then(|d| d.get("declined"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            }
+            _ => false,
+        });
+    if let Some((at, e)) = decided {
+        let actor = str_at(e, "actor");
+        let reason = history[..=at]
+            .iter()
+            .rev()
+            .filter(|n| kind(n) == Some("progress") && str_at(n, "actor") == actor)
+            .find_map(|n| {
+                n.get("data")
+                    .and_then(|d| d.get("note"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            });
+        return Ok(Some(Answer {
+            source: actor.unwrap_or_else(|| "unknown".into()),
+            answer: if kind(e) == Some("task_accepted") {
+                "relevant"
+            } else {
+                "not-relevant"
+            },
+            reason,
+            answered_at: str_at(e, "at")
+                .or_else(|| str_at(task, "updated_at"))
+                .context("event has no time")?,
+        }));
+    }
+    if !closed {
+        return Ok(None);
+    }
     let ended = history.iter().rev().find(|e| {
         let data = e.get("data");
         match e.get("kind").and_then(Value::as_str) {
@@ -1032,25 +1149,36 @@ pub struct FeedbackReport {
     pub relevant: usize,
     pub not_relevant: usize,
     pub none: usize,
-    /// Tasks still open.
+    /// Tasks still waiting for an answer.
     pub open: usize,
     /// Tasks autobahn reports `not found` in a project the actor can see
     /// ([`Projects`]), recorded as no answer from
     /// `missing` and not read again. Not counted in `read` or `none`.
     pub missing: usize,
-    /// Tasks that could not be read; tried again next run.
+    /// Tasks that could not be read, or whose `feedback` insert failed; tried
+    /// again next run.
     pub failed: usize,
+    /// The run ended early, after 3 consecutive tasks that each failed with
+    /// autobahn unreachable. The tasks after them were not read.
+    pub stopped: bool,
     pub last_error: Option<String>,
 }
 
 /// Read every posted task that has no answer recorded under its ref, and
-/// record the answer of each one that is done or canceled. An answer from
+/// record the answer of each one that has been answered (accepted, declined,
+/// or closed under the old label/completion rules). An answer from
 /// the web form does not stop the task's answer being read: the check is by
 /// task ref, not by pair. A task autobahn reports `not found` in a project
 /// the actor can see (absent from it, for example after autobahn's database
 /// was restored) is recorded as no answer with source `missing`, at `now`,
 /// so it is not read again. One whose project cannot be read either is
 /// counted as failed and read again next run.
+///
+/// Three consecutive tasks that each fail with [`CallError::Unreachable`]
+/// end the run ([`FeedbackReport::stopped`]). A task that is read, or
+/// recorded as missing, resets the count; any other failure leaves it as it
+/// is. A task whose `feedback` insert fails is skipped and counted as failed
+/// ([`FeedbackReport::failed`]), and the run goes on.
 pub fn run_feedback(
     db: &mut Db,
     client: &mut Client,
@@ -1068,52 +1196,64 @@ pub fn run_feedback(
     };
     let mut r = FeedbackReport::default();
     let mut projects = Projects::default();
+    let mut unreachable = 0;
     for (paper_id, profile, task_ref) in pending {
+        // Ok(None): the task is absent from a project the actor can see.
         let got = match client.call("get_task", json!({"task": task_ref})) {
-            Err(e) if is_not_found(&e) => {
-                if let Err(e) = projects.visible(client, &task_ref) {
-                    tracing::warn!("reading {task_ref}: {e:#}");
-                    r.failed += 1;
-                    r.last_error = Some(format!("{e:#}"));
-                    continue;
-                }
-                tracing::warn!(
-                    "{task_ref} not found; recording no answer for {paper_id} {profile}"
-                );
-                record(
-                    db,
-                    &paper_id,
-                    &profile,
-                    &task_ref,
-                    &Answer {
-                        source: MISSING_SOURCE.into(),
-                        answer: "none",
-                        reason: None,
-                        answered_at: rfc3339(now),
-                    },
-                )?;
-                r.missing += 1;
-                continue;
-            }
-            got => got
-                .map_err(anyhow::Error::from)
-                .and_then(|v| answer(&v).with_context(|| format!("get_task {task_ref}"))),
+            Err(e) if is_not_found(&e) => projects.visible(client, &task_ref).map(|()| None),
+            Err(e) => Err(e),
+            Ok(v) => answer(&v)
+                .with_context(|| format!("get_task {task_ref}"))
+                .map(Some)
+                .map_err(CallError::from),
         };
-        let a = match got {
-            Ok(a) => a,
+        let found = match got {
+            Ok(found) => found,
             Err(e) => {
                 tracing::warn!("reading {task_ref}: {e:#}");
                 r.failed += 1;
                 r.last_error = Some(format!("{e:#}"));
+                if matches!(e, CallError::Unreachable(_)) {
+                    unreachable += 1;
+                    if unreachable >= MAX_CONSECUTIVE_UNREACHABLE {
+                        tracing::warn!(
+                            "stopping: autobahn was unreachable for {unreachable} tasks in a row"
+                        );
+                        r.stopped = true;
+                        break;
+                    }
+                }
                 continue;
             }
         };
+        let Some(a) = found else {
+            tracing::warn!("{task_ref} not found; recording no answer for {paper_id} {profile}");
+            let a = Answer {
+                source: MISSING_SOURCE.into(),
+                answer: "none",
+                reason: None,
+                answered_at: rfc3339(now),
+            };
+            match record(db, &paper_id, &profile, &task_ref, &a) {
+                Ok(()) => {
+                    unreachable = 0;
+                    r.missing += 1;
+                }
+                Err(e) => feedback_write_failed(&mut r, &task_ref, &e),
+            }
+            continue;
+        };
         r.read += 1;
         let Some(a) = a else {
+            unreachable = 0;
             r.open += 1;
             continue;
         };
-        record(db, &paper_id, &profile, &task_ref, &a)?;
+        if let Err(e) = record(db, &paper_id, &profile, &task_ref, &a) {
+            feedback_write_failed(&mut r, &task_ref, &e);
+            continue;
+        }
+        unreachable = 0;
         match a.answer {
             "relevant" => r.relevant += 1,
             "not-relevant" => r.not_relevant += 1,
@@ -1121,6 +1261,15 @@ pub fn run_feedback(
         }
     }
     Ok(r)
+}
+
+/// Count a task whose `feedback` insert failed as failed. It has no row, so
+/// the next run reads it again. The failure does not change the count of
+/// consecutive unreachable tasks: autobahn answered.
+fn feedback_write_failed(r: &mut FeedbackReport, task_ref: &str, e: &anyhow::Error) {
+    tracing::warn!("recording the answer of {task_ref}: {e:#}");
+    r.failed += 1;
+    r.last_error = Some(format!("{e:#}"));
 }
 
 /// The `feedback.source` of a task absent from a project the actor can see.
@@ -1131,7 +1280,8 @@ fn record(db: &Db, paper_id: &str, profile: &str, task_ref: &str, a: &Answer) ->
         "INSERT INTO feedback (paper_id, profile, source, answer, reason, task_ref, client, answered_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
         params![paper_id, profile, a.source, a.answer, a.reason, task_ref, a.answered_at],
-    )?;
+    )
+    .context("writing the task's feedback row")?;
     Ok(())
 }
 
@@ -1213,6 +1363,41 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    /// A write is tried again while the database is locked, until the time
+    /// is up; any other error is returned at once.
+    #[test]
+    fn a_busy_write_is_retried_until_the_time_is_up() {
+        let failure = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        let mut tries = 0;
+        let r = retry_busy(Duration::from_secs(60), || {
+            tries += 1;
+            if tries < 3 {
+                Err(failure(rusqlite::ffi::SQLITE_BUSY))
+            } else {
+                Ok(tries)
+            }
+        });
+        assert_eq!(r.unwrap(), 3);
+
+        let mut tries = 0;
+        let r = retry_busy(REF_RETRY_WAIT / 2, || -> rusqlite::Result<()> {
+            tries += 1;
+            assert!(tries < 100, "still retrying");
+            Err(failure(rusqlite::ffi::SQLITE_BUSY))
+        });
+        r.unwrap_err();
+        assert_eq!(tries, 2);
+
+        let mut tries = 0;
+        let r = retry_busy(Duration::from_secs(60), || -> rusqlite::Result<()> {
+            tries += 1;
+            assert!(tries < 100, "still retrying");
+            Err(failure(rusqlite::ffi::SQLITE_FULL))
+        });
+        r.unwrap_err();
+        assert_eq!(tries, 1);
+    }
+
     /// The tool result in a captured response.
     fn fixture(name: &str) -> Value {
         let p = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1273,6 +1458,186 @@ mod tests {
         assert_eq!(a.reason, None);
         assert_eq!(a.source, "alice/agent");
         assert_eq!(a.answered_at, "2026-12-15T01:05:11Z");
+    }
+
+    /// A task in `state` (proposed or not) with events given as
+    /// (kind, actor, data), at one second apart in order.
+    fn view(state: &str, proposed: bool, events: &[(&str, &str, Value)]) -> Value {
+        let history: Vec<Value> = events
+            .iter()
+            .enumerate()
+            .map(|(i, (kind, actor, data))| {
+                json!({"id": i + 1, "at": format!("2026-12-15T02:00:{i:02}Z"),
+                       "actor": actor, "kind": kind, "data": data})
+            })
+            .collect();
+        json!({"task": {"ref": "NET-1", "state": state, "proposed": proposed,
+                        "labels": ["research-flag"], "updated_at": "2026-12-15T03:00:00Z"},
+               "history": history})
+    }
+
+    fn note(text: &str) -> Value {
+        json!({"note": text})
+    }
+
+    fn accepted() -> Value {
+        json!({"proposed_by": "finder", "state": {"from": "backlog", "to": "backlog"}})
+    }
+
+    fn declined() -> Value {
+        json!({"state": {"from": "backlog", "to": "canceled"}, "declined": true})
+    }
+
+    fn relabelled() -> Value {
+        json!({"labels": {"from": ["research-flag"], "to": ["judged-relevant", "research-flag"]}})
+    }
+
+    #[test]
+    fn an_accept_is_relevant_with_the_note_before_it() {
+        let v = view(
+            "backlog",
+            false,
+            &[
+                ("task_created", "finder", json!({})),
+                ("progress", "lead", note("Bears on paging.")),
+                ("task_accepted", "lead", accepted()),
+            ],
+        );
+        assert_eq!(
+            answer(&v).unwrap(),
+            Some(Answer {
+                source: "lead".into(),
+                answer: "relevant",
+                reason: Some("Bears on paging.".into()),
+                answered_at: "2026-12-15T02:00:02Z".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn a_decline_is_not_relevant_with_or_without_the_label() {
+        for labels in [
+            json!(["research-flag"]),
+            json!(["not-relevant", "research-flag"]),
+        ] {
+            let mut v = view(
+                "canceled",
+                true,
+                &[
+                    ("progress", "lead", note("Acts at the scheduler.")),
+                    ("task_updated", "lead", declined()),
+                ],
+            );
+            v["task"]["labels"] = labels;
+            let a = answer(&v).unwrap().unwrap();
+            assert_eq!(a.answer, "not-relevant");
+            assert_eq!(a.source, "lead");
+            assert_eq!(a.reason.as_deref(), Some("Acts at the scheduler."));
+            assert_eq!(a.answered_at, "2026-12-15T02:00:01Z");
+        }
+    }
+
+    #[test]
+    fn an_open_proposed_task_waits_even_after_an_accept() {
+        let waiting = view("backlog", true, &[("task_created", "finder", json!({}))]);
+        assert_eq!(answer(&waiting).unwrap(), None);
+        // An accept, then a label edit by the held actor re-proposed it.
+        let v = view(
+            "backlog",
+            true,
+            &[
+                ("task_accepted", "lead", accepted()),
+                ("task_updated", "finder", relabelled()),
+            ],
+        );
+        assert_eq!(answer(&v).unwrap(), None);
+        // The same history, before the edit: an answer.
+        let v = view("backlog", false, &[("task_accepted", "lead", accepted())]);
+        assert_eq!(answer(&v).unwrap().unwrap().answer, "relevant");
+    }
+
+    #[test]
+    fn the_newest_of_a_decline_and_an_accept_is_the_answer() {
+        let decline = ("task_updated", "lead", declined());
+        let accept = ("task_accepted", "lead", accepted());
+        let v = view("backlog", false, &[decline.clone(), accept.clone()]);
+        assert_eq!(answer(&v).unwrap().unwrap().answer, "relevant");
+        let v = view("canceled", true, &[accept, decline]);
+        assert_eq!(answer(&v).unwrap().unwrap().answer, "not-relevant");
+    }
+
+    #[test]
+    fn the_reason_is_the_newest_note_by_the_answerer_at_or_before_the_answer() {
+        let v = view(
+            "backlog",
+            false,
+            &[
+                ("progress", "lead", note("First thought.")),
+                ("progress", "lead", note("Second thought.")),
+                ("progress", "other", note("Someone else.")),
+                ("task_accepted", "lead", accepted()),
+                ("progress", "lead", note("Afterwards.")),
+            ],
+        );
+        assert_eq!(
+            answer(&v).unwrap().unwrap().reason.as_deref(),
+            Some("Second thought.")
+        );
+        // No note by the answerer: no reason.
+        let v = view(
+            "backlog",
+            false,
+            &[
+                ("progress", "other", note("Someone else.")),
+                ("task_accepted", "lead", accepted()),
+                ("progress", "lead", note("Afterwards.")),
+            ],
+        );
+        assert_eq!(answer(&v).unwrap().unwrap().reason, None);
+    }
+
+    #[test]
+    fn an_answer_by_label_and_completion_is_read_as_before_when_there_is_no_accept() {
+        // The captured done and canceled tasks have neither event.
+        let a = answer(&fixture("get_task_done_relevant.sse"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((a.answer, a.source.as_str()), ("relevant", "alice/agent"));
+        let a = answer(&fixture("get_task_canceled.sse")).unwrap().unwrap();
+        assert_eq!(a.answer, "none");
+        // A done task with an unrelated event still goes by its labels.
+        let mut v = view(
+            "done",
+            false,
+            &[
+                ("task_updated", "lead", relabelled()),
+                (
+                    "task_completed",
+                    "lead",
+                    json!({"state": "done", "summary": "Done."}),
+                ),
+            ],
+        );
+        v["task"]["labels"] = json!(["not-relevant", "research-flag"]);
+        let a = answer(&v).unwrap().unwrap();
+        assert_eq!(a.answer, "not-relevant");
+        assert_eq!(a.reason.as_deref(), Some("Done."));
+    }
+
+    #[test]
+    fn the_flag_body_says_to_accept_or_decline() {
+        let b = task_body("2612.00001", "A paper", "An abstract.", "NET");
+        let how = b.split("## How to answer\n\n").nth(1).unwrap();
+        assert_eq!(
+            how,
+            "- Relevant: add a one-sentence progress note saying which problem the paper bears on and how, then accept the task.\n\
+             - Not relevant: add a one-sentence progress note saying why not (for example, \"acts at the cluster scheduler, which NET does not control\"), then decline the task (set its state to canceled).\n"
+        );
+        assert!(!b.contains("label"));
+        assert_eq!(
+            ACCEPTANCE,
+            "Accepted if relevant or declined if not, after a one-sentence progress note."
+        );
     }
 
     #[test]

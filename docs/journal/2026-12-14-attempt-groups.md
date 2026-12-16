@@ -490,9 +490,54 @@ owner set the stage 2 limit at 30 minutes (recorded with AB-535).
 
 ## Left to do
 
-- Implementation tasks 5 to 8 (`docs/design.md`, "Attempt groups",
-  "Implementation tasks"). Task 1 is AB-535, task 2 AB-536, task 3 AB-537,
-  task 4 AB-538. The export's exclusion of a replaced attempt (section 7) is
-  not built yet and has no test.
+- Implementation tasks 5 and 8 (`docs/design.md`, "Attempt groups",
+  "Implementation tasks"). Implemented: task 1 (AB-535), task 2 (AB-536),
+  task 3 (AB-537), task 4 (AB-538), task 6 (AB-540), task 7 (AB-541).
 - Compute the first median saving over the twin pairs and compare it with
   the owner's 30-minute limit.
+
+## Task 6 (AB-540): export
+
+`training-export` writes `groups.jsonl` and takes group attempts out of the
+plain `dpo_attempts.jsonl` pass (`crates/autobahn-server/src/dataset.rs`,
+`write_group`). Pairs come from the newest selection: a higher tier against a
+lower one, or a ranked attempt against a rejected attempt that succeeded and
+was not replaced; the chosen side must pass `is_good`. Tests are in
+`crates/autobahn-server/tests/groups_export.rs`, plus the pi system prompt
+test in `crates/autobahn-client/src/dispatch.rs`. The plain-pass exclusion was
+checked by removing it: two of the new tests failed.
+
+Not done: `--raw-trajectories` (the design lists it for `groups.jsonl`);
+`groups.jsonl` has no `prompt_template` version beyond the worker template of
+the first attempt, and `attempts[].replaced_by` is the replacing job's id.
+Reopen: when a consumer needs the raw trajectory text.
+
+Review fixes: a member whose prompt holds text by an excluded model blanks
+the group's top-level `prompt`; a group with no stored attempt (run while
+opted out, opted in later) is skipped as `groups: no stored attempts`; pairs
+are made highest tier first before the per-prompt cap. Mutation checks:
+deleting `&& !replaced`, the `training_groups` opt-in clause, the
+`prompt_withheld` blanking, the `sibling_refs` export and the plain-pass
+`group.is_none()` filter each fail a test. Not tested: `training_withheld`
+(no public setter outside a project merge).
+
+## Task 7 (AB-541): the task page
+
+The task page (`/t/KEY-N`, server-rendered from
+`crates/autobahn-server/templates/web/task.html`, view types in
+`crates/autobahn-server/src/web/mod.rs`) has an "Attempt group" section for a
+task with a group: base and state (with the abandon reason), each slot with
+worker, model, attempt, outcome, verdict and branch, and the selection with
+its tiers once made. A task without a group renders as before. The Handoffs
+list still does not mark group handoffs; that was left out.
+
+Tests are in `crates/autobahn-server/tests/web.rs`: they assert against the
+`<section id="group">` slice only, because the same attempt ids, models and
+branches also appear in the Handoffs, Attempts and History sections.
+Mutation checks: replacing `verdict`, `model` or `branch` in
+`GroupView::new` with `None` each fails
+`task_page_shows_the_attempt_group_and_its_selection`. Also covered: two
+tiers, a tie, no choice (`Chosen: none`), an unreviewed attempt, a re-run
+slot (`re-runs <job>`) and an HTML-escaped abandon reason. After abandon the
+re-run slot is not listed (only the replaced slot shows), so the re-run row
+is asserted before the abandon.

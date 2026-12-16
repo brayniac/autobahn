@@ -7,6 +7,46 @@ package when that version is new.
 
 ## Unreleased
 
+### Upgrading from 0.1.28
+
+- Back up the server's database first (with the backup snippet under "Upgrading
+  from 0.1.25" below and `v=0.1.28`). This release adds migrations 0024 and
+  0025. On a migrated database a 0.1.28 `autobahn-server` refuses to start, so
+  rolling back requires the backup, or the steps for 0025 and then 0024 below.
+- autobahn-server: migration 0024 adds the empty tables for the shared memory
+  in `docs/memory.md` (AB-1080): `memories`, `memories_fts`, `memory_events`
+  and `attempt_memories`, nine triggers on `memories`, `attempts.memory_arm`,
+  `attempts.memory_fetch_status` and `tasks.lease_suppress_memories`. The
+  service methods that write, review and read memories, refuse duplicates and
+  contradictions, and mark stale memories are in the server (AB-1081,
+  AB-1082); the MCP tools under "Added" call them (AB-1083).
+  Also in this change: a prompt may carry up to 64 `prompt_sources` (was 16),
+  and `project-merge` moves the source project's project-scoped memories to the
+  target.
+- autobahn-server: migration 0025 adds the empty tables `journal_syncs` and
+  `journal_entries` (AB-584). Upgrade the server before running
+  `autobahn-client journal-sync`, which an older server answers with 404.
+- Rolling back 0025: stop `autobahn-server`, then in `sqlite3` on the database
+  run `DELETE FROM doc_sections_fts WHERE source = 'journal';`, `DELETE FROM
+  knowledge_fts_rowids WHERE source = 'journal';`, `DROP TABLE
+  journal_entries;`, `DROP TABLE journal_syncs;` and `DELETE FROM
+  _sqlx_migrations WHERE version = 25;`. Then do the steps for 0024 before
+  starting 0.1.28. A sync after the next upgrade restores the entries.
+- Rolling back 0024 to 0.1.28 while keeping what was written after the
+  migration: stop `autobahn-server`, then in `sqlite3` on the database run
+  `PRAGMA foreign_keys = ON;` and, in this order, `DROP TABLE
+  attempt_memories;`, `DROP TABLE memory_events;`, `DROP TABLE memories_fts;`,
+  `DROP TABLE memories;`, `ALTER TABLE attempts DROP COLUMN memory_arm;`,
+  `ALTER TABLE attempts DROP COLUMN memory_fetch_status;`, `ALTER TABLE tasks
+  DROP COLUMN lease_suppress_memories;` and `DELETE FROM _sqlx_migrations
+  WHERE version = 24;`, then start 0.1.28. Without the `DELETE` 0.1.28 refuses
+  to start (`VersionMissing`); without the column drops a later upgrade fails
+  on duplicate columns. This drops any memories written since the upgrade;
+  restore the backup instead if they matter. `tests/memory_schema.rs` runs
+  these steps, after those for 0025, and then the migrations before 0024.
+
+### Added
+
 - autobahn-client: `dispatch` with `group` and `workers` adds slots to an
   attempt group (AB-538), one per listed worker, and reopens a finished group
   that has no selection. With `replaces: <job id>` and one worker it re-runs a
@@ -17,6 +57,86 @@ package when that version is new.
   repeat after a call that got no response adds no slot twice; a repeat with
   other arguments is refused until the first is repeated. It then dispatches
   the group's lowest planned slot.
+- autobahn-server: MCP tools for shared memories, which are short facts, rules
+  and preferences available to agents on every machine. `write_memory` writes
+  or proposes one at `user`, `customer`, `project` or `repository` scope;
+  `review_memory` accepts, retracts, verifies or flags one; `get_memory` reads
+  one with its source and history. Who may do what is in `docs/memory.md`
+  Section 3. Reconnect MCP clients to see the tools (AB-1083).
+- autobahn-server: `search_knowledge` (MCP and `GET /api/search`) has a fifth
+  source, `memory`. Active memories are in the default results and alternate
+  with the other hits, so once there are memories, fewer docs, handoffs,
+  reviews and journal entries fit in `limit`; pass `sources` to leave memories
+  out. Over MCP, `scope`, `repo`, `mem_type`, `status`, `author`, `tainted` and
+  `stale_only` filter memories, `detail` `full` adds their body, and `query`
+  can be omitted to list them. A memory hit has a `memory` object, and a
+  `user`-scoped one has no `customer`. The fields of other hits are unchanged
+  (AB-1083).
+- autobahn-server: the web task page (`/t/KEY-N`) has an "Attempt group"
+  section for a task that has a group: the group's id, state, repository and
+  base commit, one row per slot with its worker, model, state, attempt,
+  outcome, newest review verdict and branch, and, once `select_attempt` has
+  been called, the chosen attempt, its tiers and the reason. A task without a
+  group is unchanged (AB-541).
+- autobahn-client: `autobahn-client journal-sync --project KEY --repo DIR`
+  copies the engineering journal (`docs/journal/*.md`) of a project's
+  repository to the server, where `search_knowledge` finds it. It reads the
+  remote's default branch, never the working tree, sends only changed entries,
+  removes those deleted upstream, and refuses a checkout with no remote that
+  fetches from the project's `repo`, a commit older than the synced one, and a
+  held actor. `--dry-run` lists the changes. It is run by hand; nothing
+  schedules it (AB-584; `docs/design.md`, "Journal sync").
+- autobahn-server: `search_knowledge` (MCP and `GET /api/search`) has a fourth
+  source, `journal`, for synced journal entries. Its hits carry `path` (in the
+  project's repository, not a path for `read_doc`), `commit` and the entry's
+  `status`. They are in the default results of a project with a synced
+  journal; pass `sources` to leave them out. Entries are not docs: `list_docs`,
+  `project_brief` and `export` do not show them. New routes `GET` and `POST
+  /api/projects/{KEY}/journal`, and a `journal_synced` event in `catch_up`
+  (AB-584).
+- `training-export` writes `groups.jsonl`: one record per attempt group with
+  a selection, in any state (an `abandoned` group with a selection is
+  written and carries `"state": "abandoned"`). Each record has the group's
+  base, prompt, selection and attempts, and each attempt has `slot`,
+  `started_at`, `sibling_refs`, `default_branch_commit`, `tier`, its
+  conversation and its diff. The manifest counts `groups` and
+  `dpo_group_pairs`, and counts skipped groups under `groups: no selection`
+  and `groups: no stored attempts` (AB-540).
+
+### Changed
+
+- Attempts that belong to a group no longer go through the task, base and
+  prompt pairing in `dpo_attempts.jsonl`, which would have paired replaced
+  and failed attempts. Their pairs come from the group's selection (a higher
+  tier against a lower one, or a ranked attempt against a rejected attempt
+  that succeeded and was not replaced), the chosen side must pass the same
+  `is_good` check as other pairs, and the record has a `group` field (AB-540).
+- researcher 0.9.4: `match post` and `match feedback` stop and exit 1 after 3
+  consecutive pairs or tasks that fail because autobahn is unreachable (no
+  connection, a timeout, HTTP 5xx, 401, 404 or 429), where they went through
+  every remaining one, each with a 60-second timeout when autobahn hung.
+  Pairs not reached are posted by the next run. A connection closed with no
+  response now counts as unreachable, so for a pair judged more than 7 days
+  ago it makes `match post` exit 1 (AB-571).
+- researcher 0.9.4: `match post` retries recording a created task's ref for 3
+  minutes while the database is locked, where it left the task to be searched
+  for 30 minutes later (AB-571).
+- researcher 0.9.4: in 0.9.3, `match feedback` ended the whole run, with no
+  summary, when a `feedback` insert failed (for example `SQLITE_BUSY` past the
+  busy timeout or a full disk). It now skips that task, counts it as failed,
+  and reads and records the tasks after it; the run exits 1 and the next run
+  reads the task again. The exit 1 error now says tasks could not be read or
+  recorded (AB-1168).
+- researcher 0.9.4: `match feedback` reads `task_accepted` as `relevant` and
+  `task_updated` with `declined: true` as `not-relevant` (taking that actor's
+  newest earlier `progress` note as the reason, treating open proposed tasks as
+  waiting, and keeping the old done/canceled fallback when neither event is
+  present); `match post` updates the flag body and acceptance text to instruct
+  leads to leave a progress note and accept or decline (AB-566). Deployment
+  order: upgrade `researcher` before leads decline flags, and hold the
+  researcher actor (`AB-551`) when deploying the updated flag body so newly
+  posted flags arrive as proposed tasks.
+>>>>>>> origin/main
 
 ## 0.1.28 - 2026-12-15
 

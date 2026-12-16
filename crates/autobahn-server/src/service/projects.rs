@@ -219,6 +219,44 @@ pub(super) fn refuse_held_project_write(actor: &Actor, tool: &str) -> Result<()>
     Ok(())
 }
 
+/// [`Service::resolve_customer`] on a connection the caller holds, such as an
+/// open transaction.
+pub(super) async fn find_customer(
+    conn: &mut SqliteConnection,
+    actor: &Actor,
+    slug: &str,
+) -> Result<Customer> {
+    let mut qb = QueryBuilder::<Sqlite>::new(
+        "SELECT c.id, c.slug, c.name, c.created_at FROM customers c WHERE c.slug = ",
+    );
+    qb.push_bind(slug.to_string());
+    push_visible(&mut qb, actor, "c.id");
+    qb.build_query_as()
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(|| Error::NotFound(format!("customer {slug:?}")))
+}
+
+/// [`Service::resolve_project`] on a connection the caller holds.
+pub(super) async fn find_project(
+    conn: &mut SqliteConnection,
+    actor: &Actor,
+    key: &str,
+) -> Result<ProjectRef> {
+    let key = key.to_ascii_uppercase();
+    let mut qb =
+        QueryBuilder::<Sqlite>::new("SELECT p.id, p.customer_id, p.key FROM projects p WHERE ");
+    push_key_match(&mut qb, &key);
+    push_visible(&mut qb, actor, "p.customer_id");
+    let row: Option<(String, String, String)> = qb.build_query_as().fetch_optional(conn).await?;
+    row.map(|(id, customer_id, key)| ProjectRef {
+        id,
+        customer_id,
+        key,
+    })
+    .ok_or_else(|| Error::NotFound(format!("project {key:?}")))
+}
+
 impl Service {
     /// Create a customer. `actor` is `None` for CLI bootstrap; otherwise it
     /// must be an admin.
@@ -269,31 +307,11 @@ impl Service {
     /// Look up a customer by slug. A customer the actor cannot see is reported
     /// as not found, so its existence is not disclosed.
     pub async fn resolve_customer(&self, actor: &Actor, slug: &str) -> Result<Customer> {
-        let mut qb = QueryBuilder::<Sqlite>::new(
-            "SELECT c.id, c.slug, c.name, c.created_at FROM customers c WHERE c.slug = ",
-        );
-        qb.push_bind(slug.to_string());
-        push_visible(&mut qb, actor, "c.id");
-        qb.build_query_as()
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or_else(|| Error::NotFound(format!("customer {slug:?}")))
+        find_customer(&mut *self.pool.acquire().await?, actor, slug).await
     }
 
     pub(crate) async fn resolve_project(&self, actor: &Actor, key: &str) -> Result<ProjectRef> {
-        let key = key.to_ascii_uppercase();
-        let mut qb =
-            QueryBuilder::<Sqlite>::new("SELECT p.id, p.customer_id, p.key FROM projects p WHERE ");
-        push_key_match(&mut qb, &key);
-        push_visible(&mut qb, actor, "p.customer_id");
-        let row: Option<(String, String, String)> =
-            qb.build_query_as().fetch_optional(&self.pool).await?;
-        row.map(|(id, customer_id, key)| ProjectRef {
-            id,
-            customer_id,
-            key,
-        })
-        .ok_or_else(|| Error::NotFound(format!("project {key:?}")))
+        find_project(&mut *self.pool.acquire().await?, actor, key).await
     }
 
     pub async fn get_project(&self, actor: &Actor, key: &str) -> Result<Project> {

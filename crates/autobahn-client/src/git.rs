@@ -211,6 +211,29 @@ impl Repo {
         }
     }
 
+    /// Run git with `input` on its standard input and return its output as it
+    /// is, for file contents.
+    pub(crate) async fn git_bytes(&self, args: &[&str], input: Option<&str>) -> Result<Vec<u8>> {
+        let out = self.output(args, input).await?;
+        if !out.status.success() {
+            return Err(git_failed(args, &out));
+        }
+        Ok(out.stdout)
+    }
+
+    async fn output(&self, args: &[&str], input: Option<&str>) -> Result<std::process::Output> {
+        run_output(
+            &self.root,
+            args,
+            self.batch_ssh,
+            self.strip_billing_env,
+            self.index_file.as_deref(),
+            self.hooks_path.as_deref(),
+            input,
+        )
+        .await
+    }
+
     async fn git_ok(&self, args: &[&str]) -> bool {
         self.git(args).await.is_ok()
     }
@@ -222,21 +245,26 @@ impl Repo {
     /// `false`.
     pub(crate) async fn ref_exists(&self, reference: &str) -> Result<bool> {
         let args = ["show-ref", "--verify", "--quiet", reference];
-        let out = run_output(
-            &self.root,
-            &args,
-            self.batch_ssh,
-            self.strip_billing_env,
-            self.index_file.as_deref(),
-            self.hooks_path.as_deref(),
-            None,
-        )
-        .await?;
+        self.yes_or_no(&args).await
+    }
+
+    /// Run a git command that answers with its exit status: 0 is yes, 1 is
+    /// no, and anything else is an error.
+    async fn yes_or_no(&self, args: &[&str]) -> Result<bool> {
+        let out = self.output(args, None).await?;
         match out.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
-            _ => Err(git_failed(&args, &out)),
+            _ => Err(git_failed(args, &out)),
         }
+    }
+
+    /// Whether commit `a` is `d` or an ancestor of it. An error when either
+    /// commit is not in this repository. Ignores `refs/replace`, which only
+    /// this repository has.
+    pub(crate) async fn commit_precedes(&self, a: &str, d: &str) -> Result<bool> {
+        let args = ["--no-replace-objects", "merge-base", "--is-ancestor", a, d];
+        self.yes_or_no(&args).await
     }
 
     async fn config(&self, key: &str) -> Option<String> {
@@ -743,31 +771,47 @@ impl Repo {
                 .strip_prefix(&format!("{remote}/"))
                 .unwrap_or(&r)
                 .to_string(),
-            _ => {
-                let out = self
-                    .git(&["ls-remote", "--symref", "--", remote, "HEAD"])
-                    .await?;
-                out.lines()
-                    .find_map(|l| l.strip_prefix("ref: refs/heads/"))
-                    .and_then(|l| l.split_whitespace().next())
-                    .map(String::from)
-                    .context("the remote reports no default branch")?
-            }
+            _ => self.ask_default_branch(remote).await?,
         };
-        if !valid_branch_name(&name) {
+        let sha = self.fetch_branch(remote, &name).await?;
+        Ok((name, sha))
+    }
+
+    /// Like [`Repo::remote_default_branch`], but always asks the remote which
+    /// branch is its default. `refs/remotes/<remote>/HEAD` is local: it is set
+    /// at clone time, `git remote set-head` changes it, and it stays as it was
+    /// when the remote's default changes.
+    pub(crate) async fn remote_default_branch_now(&self, remote: &str) -> Result<(String, String)> {
+        let name = self.ask_default_branch(remote).await?;
+        let sha = self.fetch_branch(remote, &name).await?;
+        Ok((name, sha))
+    }
+
+    async fn ask_default_branch(&self, remote: &str) -> Result<String> {
+        let out = self
+            .git(&["ls-remote", "--symref", "--", remote, "HEAD"])
+            .await?;
+        out.lines()
+            .find_map(|l| l.strip_prefix("ref: refs/heads/"))
+            .and_then(|l| l.split_whitespace().next())
+            .map(String::from)
+            .context("the remote reports no default branch")
+    }
+
+    /// Fetch branch `name` of `remote` and return its commit.
+    async fn fetch_branch(&self, remote: &str, name: &str) -> Result<String> {
+        if !valid_branch_name(name) {
             bail!("default branch name {name:?} is not usable");
         }
         let refspec = format!("+refs/heads/{name}:refs/remotes/{remote}/{name}");
         self.git(&["fetch", "--quiet", "--", remote, &refspec])
             .await?;
-        let sha = self
-            .git(&[
-                "rev-parse",
-                "--verify",
-                &format!("refs/remotes/{remote}/{name}"),
-            ])
-            .await?;
-        Ok((name, sha))
+        self.git(&[
+            "rev-parse",
+            "--verify",
+            &format!("refs/remotes/{remote}/{name}"),
+        ])
+        .await
     }
 
     /// The local remote whose URL is `url`, compared after
@@ -1106,59 +1150,10 @@ async fn run(
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
-/// Reduce a repository URL to a comparable form so SSH and HTTPS forms of
-/// the same hosted repository compare equal: `git@github.com:a/b.git`,
-/// `ssh://git@github.com:22/a/b`, and `https://github.com/a/b.git` all
-/// become `github.com/a/b`. Host forms are lowercased (hosts and the common
-/// forges are case-insensitive). Local paths and `file://` URLs become the
-/// path without a trailing slash or `.git`, case preserved. `dispatch::finish`
-/// uses it to decide whether the remote still names the repository read at
-/// spawn, so the job may push; the port, a `<helper>::` prefix and the
-/// difference between `host/a/b` as a relative path and as a hosted URL are
-/// not distinguished.
-pub fn normalize_url(url: &str) -> String {
-    let u = url.trim();
-    let trim = |s: &str| -> String {
-        let s = s.trim_end_matches('/');
-        s.strip_suffix(".git").unwrap_or(s).to_string()
-    };
-    if let Some(path) = u.strip_prefix("file://") {
-        return trim(path);
-    }
-    if u.starts_with('/') || u.starts_with('.') {
-        return trim(u);
-    }
-    let (rest, scp) = match u.split_once("://") {
-        Some((_, rest)) => (rest.to_string(), false),
-        None => (u.to_string(), true),
-    };
-    // Drop userinfo.
-    let rest = match rest.split_once('@') {
-        Some((userinfo, r)) if !userinfo.contains('/') => r.to_string(),
-        _ => rest,
-    };
-    let hostpath = if scp {
-        // host:path. scp syntax has no port, so the path is kept whole.
-        match rest.split_once(':') {
-            Some((host, path)) => format!("{host}/{}", path.trim_start_matches('/')),
-            None => rest,
-        }
-    } else {
-        // host[:port]/path
-        let (authority, path) = match rest.find('/') {
-            Some(i) => rest.split_at(i),
-            None => (rest.as_str(), ""),
-        };
-        let host = authority.split(':').next().unwrap_or(authority);
-        format!("{host}{path}")
-    };
-    trim(&hostpath).to_ascii_lowercase()
-}
+pub use autobahn_types::repo::normalize_url;
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_url;
-
     /// A `git config` write waits out another process's `config.lock`
     /// (AB-186); one that keeps failing for another reason is not retried.
     #[tokio::test]
@@ -1192,33 +1187,5 @@ mod tests {
         let t0 = std::time::Instant::now();
         assert!(repo.git(&["config", "no-section"]).await.is_err());
         assert!(t0.elapsed() < super::CONFIG_LOCK_WAIT);
-    }
-
-    #[test]
-    fn ssh_and_https_forms_compare_equal() {
-        let want = "github.com/acme/web";
-        for u in [
-            "git@github.com:acme/web.git",
-            "git@github.com:Acme/Web",
-            "ssh://git@github.com/acme/web.git",
-            "ssh://git@github.com:22/acme/web.git",
-            "https://github.com/acme/web.git",
-            "https://user:tok@github.com/acme/web/",
-        ] {
-            assert_eq!(normalize_url(u), want, "{u}");
-        }
-        assert_ne!(normalize_url("git@github.com:acme/api.git"), want);
-    }
-
-    #[test]
-    fn local_paths_keep_case_and_match_file_urls() {
-        assert_eq!(normalize_url("/tmp/Remote.git/"), "/tmp/Remote");
-        assert_eq!(normalize_url("file:///tmp/Remote.git"), "/tmp/Remote");
-        assert_ne!(normalize_url("/tmp/Repo"), normalize_url("/tmp/repo"));
-    }
-
-    #[test]
-    fn scp_form_has_no_port() {
-        assert_eq!(normalize_url("host:2222/a/b"), "host/2222/a/b");
     }
 }

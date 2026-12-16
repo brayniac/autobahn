@@ -10,6 +10,7 @@ use super::groups::{
     refuse_done, release_slot,
 };
 use super::handoffs::{agent_json, insert_handoff, newest_claim_session, slot_job, validate_agent};
+use super::memories;
 use super::projects::refuse_merged;
 use super::workstreams::{normalize_labels, normalize_slug, set_labels};
 use super::{EventScope, OPEN_PROPOSED, Service, fts_query, new_id, push_visible};
@@ -155,6 +156,39 @@ pub(crate) fn scope(t: &Task) -> EventScope<'_> {
     }
 }
 
+/// [`Service::resolve_task`] on a connection the caller holds, such as an
+/// open transaction.
+pub(super) async fn find_task(
+    conn: &mut SqliteConnection,
+    actor: &Actor,
+    reference: &str,
+) -> Result<Task> {
+    let not_found = || Error::NotFound(format!("task {reference:?}"));
+    let (key, number) = reference.rsplit_once('-').ok_or_else(not_found)?;
+    let number: i64 = number.parse().map_err(|_| not_found())?;
+    let mut qb = QueryBuilder::<Sqlite>::new(TASK_SELECT);
+    let key = key.to_ascii_uppercase();
+    qb.push(" AND t.id = COALESCE((SELECT task_id FROM task_ref_aliases WHERE key = ")
+        .push_bind(key.clone())
+        .push(" AND number = ")
+        .push_bind(number)
+        .push(
+            "), (SELECT id FROM tasks WHERE project_id = \
+             (SELECT id FROM projects WHERE key = ",
+        )
+        .push_bind(key.clone())
+        .push(" UNION ALL SELECT project_id FROM project_key_aliases WHERE merged = 0 AND key = ")
+        .push_bind(key)
+        .push(") AND number = ")
+        .push_bind(number)
+        .push("))");
+    push_visible(&mut qb, actor, "p.customer_id");
+    qb.build_query_as()
+        .fetch_optional(conn)
+        .await?
+        .ok_or_else(not_found)
+}
+
 impl Service {
     /// Look up a task by reference ("WEB-12"), checking visibility. The key
     /// may be the project's current key or a former one; the returned task's
@@ -162,32 +196,7 @@ impl Service {
     /// merged into another project is looked up in `task_ref_aliases` only:
     /// the number is not the task's number in the project the key names now.
     pub async fn resolve_task(&self, actor: &Actor, reference: &str) -> Result<Task> {
-        let not_found = || Error::NotFound(format!("task {reference:?}"));
-        let (key, number) = reference.rsplit_once('-').ok_or_else(not_found)?;
-        let number: i64 = number.parse().map_err(|_| not_found())?;
-        let mut qb = QueryBuilder::<Sqlite>::new(TASK_SELECT);
-        let key = key.to_ascii_uppercase();
-        qb.push(" AND t.id = COALESCE((SELECT task_id FROM task_ref_aliases WHERE key = ")
-            .push_bind(key.clone())
-            .push(" AND number = ")
-            .push_bind(number)
-            .push(
-                "), (SELECT id FROM tasks WHERE project_id = \
-             (SELECT id FROM projects WHERE key = ",
-            )
-            .push_bind(key.clone())
-            .push(
-                " UNION ALL SELECT project_id FROM project_key_aliases WHERE merged = 0 AND key = ",
-            )
-            .push_bind(key)
-            .push(") AND number = ")
-            .push_bind(number)
-            .push("))");
-        push_visible(&mut qb, actor, "p.customer_id");
-        qb.build_query_as()
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or_else(not_found)
+        find_task(&mut *self.pool.acquire().await?, actor, reference).await
     }
 
     pub async fn get_task(&self, actor: &Actor, reference: &str) -> Result<TaskDetail> {
@@ -525,6 +534,7 @@ impl Service {
             changed.into(),
         )
         .await?;
+        memories::source_task_closed(&mut tx, actor, &before.state, &task, now).await?;
         // A state change or a re-proposal clears the lease.
         if patch.state.is_some() || reproposes {
             let canceled = (patch.state == Some(TaskState::Canceled)).then_some(actor);
@@ -949,6 +959,8 @@ impl Service {
             json!({ "state": state.as_str(), "note": note, "handoff_id": handoff_id, "forced_over": if mine { None } else { before.lease_holder } }),
         )
         .await?;
+        memories::source_task_closed(&mut tx, actor, &before.state, &task, self.clock.now())
+            .await?;
         let canceled = (state == TaskState::Canceled).then_some(actor);
         after_lease_cleared(self, &mut tx, &id, canceled).await?;
         tx.commit().await?;
@@ -1027,6 +1039,7 @@ impl Service {
             json!({ "state": state.as_str(), "summary": summary, "agent": agent_json(agent) }),
         )
         .await?;
+        memories::source_task_closed(&mut tx, actor, &before.state, &task, now).await?;
         after_lease_cleared(self, &mut tx, &id, None).await?;
         tx.commit().await?;
         Ok(task)

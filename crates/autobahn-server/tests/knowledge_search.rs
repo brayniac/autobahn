@@ -1246,8 +1246,9 @@ async fn project_and_customer_scopes_filter_handoffs_reviews_and_docs_and_source
             .into_iter()
             .map(|h| {
                 let id = match h.source {
-                    KnowledgeSource::Doc => h.path,
+                    KnowledgeSource::Doc | KnowledgeSource::Journal => h.path,
                     KnowledgeSource::Handoff | KnowledgeSource::Review => h.task.unwrap(),
+                    KnowledgeSource::Memory => h.memory.unwrap().id,
                 };
                 (h.source, h.customer, h.project, id)
             })

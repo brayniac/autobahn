@@ -1,11 +1,13 @@
 //! HTTP server: bearer-token auth, the MCP endpoint at `/mcp`, a JSON API at
 //! `/api`, and the read-only web UI ([`crate::web`]) at `/`, `/p`, `/t`,
-//! `/d`, `/inbox` and `/activity`. The JSON API is read-only, except
-//! `POST /api/attempts`, which autobahn-client uses to record a worker run
-//! (too large for an MCP call, with its trajectory).
+//! `/d`, `/inbox` and `/activity`. The JSON API is read-only, except two
+//! routes autobahn-client uses: `POST /api/attempts`, to record a worker run
+//! (too large for an MCP call, with its trajectory), and
+//! `POST /api/projects/{key}/journal`, to sync a repository's journal.
 
 use std::sync::Arc;
 
+use autobahn_types::journal::{JournalState, JournalSync, JournalSyncAck};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -27,6 +29,10 @@ use crate::service::{DocScope, Service, TaskFilter};
 /// Request body limit for `POST /api/attempts`: the largest trajectory,
 /// diff and prompt the server keeps, plus room for JSON escaping.
 const ATTEMPT_BODY_LIMIT: usize = 48 * 1024 * 1024;
+
+/// Request body limit for `POST /api/projects/{key}/journal`: the most
+/// markdown one sync can carry, plus room for JSON escaping.
+const JOURNAL_BODY_LIMIT: usize = 3 * autobahn_types::journal::MAX_TOTAL_BYTES;
 
 pub struct Config {
     /// Hostnames accepted in the `Host` header on `/mcp`, `/metrics` and the
@@ -60,6 +66,12 @@ pub fn router(svc: Service, config: Config) -> Router {
         .route("/projects", get(projects))
         .route("/projects/{key}", get(project_brief))
         .route("/projects/{key}/workstreams", get(workstreams))
+        .route(
+            "/projects/{key}/journal",
+            get(journal_state)
+                .post(sync_journal)
+                .layer(DefaultBodyLimit::max(JOURNAL_BODY_LIMIT)),
+        )
         .route("/tasks", get(tasks))
         .route("/tasks/{reference}", get(task))
         .route("/tasks/{reference}/handoffs", get(handoffs))
@@ -229,6 +241,23 @@ async fn workstreams(
     Path(key): Path<String>,
 ) -> Result<Json<Vec<Workstream>>> {
     Ok(Json(svc.list_workstreams(&a, &key, None).await?))
+}
+
+async fn journal_state(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(key): Path<String>,
+) -> Result<Json<JournalState>> {
+    Ok(Json(svc.journal_state(&a, &key).await?))
+}
+
+async fn sync_journal(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(key): Path<String>,
+    Json(body): Json<JournalSync>,
+) -> Result<Json<JournalSyncAck>> {
+    Ok(Json(svc.sync_journal(&a, &key, &body).await?))
 }
 
 #[derive(Deserialize)]
@@ -413,7 +442,8 @@ struct SearchQ {
     q: String,
     customer: Option<String>,
     project: Option<String>,
-    /// Comma-separated sources (`doc`, `handoff`, `review`). Default all.
+    /// Comma-separated sources (`doc`, `handoff`, `review`, `journal`,
+    /// `memory`). Default all.
     sources: Option<String>,
     limit: Option<i64>,
 }

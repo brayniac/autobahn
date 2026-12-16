@@ -18,8 +18,8 @@ use super::tasks::scope;
 use super::{Service, content, new_id};
 use crate::error::{Error, Result, after_commit};
 use crate::model::{
-    Actor, AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Customer, NewAttempt,
-    NewReview, Project, Review, SiblingRef, TextSource, Verdict, ts,
+    Actor, AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Customer, GroupState,
+    NewAttempt, NewReview, Project, Review, Selection, SiblingRef, TextSource, Verdict, ts,
 };
 use crate::usage::Usage;
 
@@ -33,7 +33,7 @@ pub const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
 /// Largest error message, finding, claim or evidence string, in bytes.
 const MAX_TEXT_BYTES: usize = 4 * 1024;
 const MAX_FINDINGS: usize = 100;
-const MAX_PROMPT_SOURCES: usize = 16;
+const MAX_PROMPT_SOURCES: usize = 64;
 /// Attempt ids bound per review query, under SQLite's variable limit.
 const IDS_PER_QUERY: usize = 500;
 const MAX_CLAIMS: usize = 200;
@@ -231,6 +231,41 @@ pub struct TrainingAttempt {
     pub diff: Option<String>,
     pub handoff: Option<String>,
     pub reviews: Vec<Review>,
+    /// Set for an attempt of an attempt group.
+    pub group: Option<TrainingGroupLink>,
+}
+
+/// What an attempt of a group adds to the export: where it ran in the group.
+#[derive(Debug, Clone)]
+pub struct TrainingGroupLink {
+    pub group: String,
+    pub job: Option<String>,
+    pub worker: Option<String>,
+    pub error: Option<String>,
+    pub branch: Option<String>,
+    pub commit: Option<String>,
+    pub slot: Option<i64>,
+    /// The state of its slot; `replaced` when a later slot re-runs the job.
+    pub slot_state: Option<String>,
+    /// The job id of the slot that replaces this one.
+    pub replaced_by: Option<String>,
+    /// When its job claimed the slot (RFC 3339).
+    pub started_at: Option<String>,
+    pub sibling_refs: Option<Vec<SiblingRef>>,
+    pub default_branch_commit: Option<String>,
+}
+
+/// A group of an opted-in task, with its newest selection.
+#[derive(Debug, Clone)]
+pub struct TrainingGroup {
+    pub id: String,
+    pub project: String,
+    pub task: String,
+    pub state: GroupState,
+    pub repo: String,
+    pub base_commit: String,
+    pub prompt_sha256: String,
+    pub selection: Option<Selection>,
 }
 
 /// The entries of `refs` whose job has a job id's form, at most
@@ -1133,14 +1168,31 @@ impl Service {
             prompt_template: Option<String>,
             prompt_template_version: Option<String>,
             served_models: Option<String>,
+            group_id: Option<String>,
+            job_id: Option<String>,
+            worker: Option<String>,
+            error: Option<String>,
+            branch: Option<String>,
+            commit_sha: Option<String>,
+            sibling_refs: Option<String>,
+            default_branch_commit: Option<String>,
+            slot: Option<i64>,
+            slot_state: Option<String>,
+            claimed_at: Option<i64>,
+            replaced_by: Option<String>,
         }
         let rows: Vec<TrainingRow> = sqlx::query_as(
             "SELECT a.id, p.key || '-' || t.number AS task, c.slug AS customer, a.agent, a.model, \
              a.outcome, a.prompt, \
              a.prompt_sha256, a.prompt_sources, a.trajectory, a.trajectory_format, a.diff, h.body AS handoff, \
-             a.base_commit, a.prompt_template, a.prompt_template_version, a.served_models \
+             a.base_commit, a.prompt_template, a.prompt_template_version, a.served_models, \
+             a.group_id, a.job_id, a.worker, a.error, a.branch, a.commit_sha, a.sibling_refs, \
+             a.default_branch_commit, j.slot, j.state AS slot_state, j.claimed_at, \
+             (SELECT r.job_id FROM group_jobs r WHERE r.group_id = a.group_id \
+              AND r.replaces_job_id = a.job_id LIMIT 1) AS replaced_by \
              FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id \
              JOIN customers c ON c.id = p.customer_id LEFT JOIN handoffs h ON h.id = a.handoff_id \
+             LEFT JOIN group_jobs j ON j.group_id = a.group_id AND j.job_id = a.job_id \
              WHERE COALESCE(p.training, c.training_opt_in) != 0 AND t.training_withheld = 0 \
              AND a.prompt IS NOT NULL \
              ORDER BY a.created_at ASC, a.id ASC",
@@ -1174,9 +1226,67 @@ impl Service {
                         .served_models
                         .map(|s| serde_json::from_str(&s).unwrap_or_default()),
                     reviews: mine,
+                    group: r.group_id.map(|group| TrainingGroupLink {
+                        group,
+                        job: r.job_id,
+                        worker: r.worker,
+                        error: r.error,
+                        branch: r.branch,
+                        commit: r.commit_sha,
+                        slot: r.slot,
+                        slot_state: r.slot_state,
+                        replaced_by: r.replaced_by,
+                        started_at: r.claimed_at.map(ts::fmt),
+                        sibling_refs: r
+                            .sibling_refs
+                            .as_deref()
+                            .and_then(|s| serde_json::from_str(s).ok()),
+                        default_branch_commit: r.default_branch_commit,
+                    }),
                 })
             })
             .collect()
+    }
+
+    /// Groups of opted-in tasks, oldest first, each with its newest
+    /// selection (None when it has none).
+    pub async fn training_groups(&self) -> Result<Vec<TrainingGroup>> {
+        #[derive(sqlx::FromRow)]
+        struct Row {
+            id: String,
+            project: String,
+            task: String,
+            state: String,
+            repo: String,
+            base_commit: String,
+            prompt_sha256: String,
+        }
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT g.id, p.key AS project, p.key || '-' || t.number AS task, g.state, g.repo, \
+             g.base_commit, g.prompt_sha256 \
+             FROM attempt_groups g JOIN tasks t ON t.id = g.task_id \
+             JOIN projects p ON p.id = t.project_id JOIN customers c ON c.id = p.customer_id \
+             WHERE COALESCE(p.training, c.training_opt_in) != 0 AND t.training_withheld = 0 \
+             ORDER BY g.created_at ASC, g.id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut conn = self.pool.acquire().await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let selection = super::selections::newest_selection(&mut conn, &r.id).await?;
+            out.push(TrainingGroup {
+                state: GroupState::parse(&r.state).unwrap_or(GroupState::Open),
+                id: r.id,
+                project: r.project,
+                task: r.task,
+                repo: r.repo,
+                base_commit: r.base_commit,
+                prompt_sha256: r.prompt_sha256,
+                selection,
+            });
+        }
+        Ok(out)
     }
 }
 

@@ -60,6 +60,9 @@ pub const INTAKE_TRUSTED: &str = "trusted";
 /// The intake setting of an actor whose tasks wait for acceptance.
 pub const INTAKE_HELD: &str = "held";
 
+pub use autobahn_types::memory::{
+    MemoryAuthority, MemoryScope, MemorySourceKind, MemoryStatus, MemoryType,
+};
 pub use autobahn_types::{
     AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Detail, Handoff, HandoffAck,
     NewAttempt, NewHandoff, NewReview, ProjectStatus, Review, ReviewAck, SiblingRef, TaskState,
@@ -165,6 +168,170 @@ pub struct Event {
     pub data: serde_json::Value,
 }
 
+/// Where a memory came from.
+#[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
+pub struct MemorySource {
+    #[sqlx(rename = "source_kind")]
+    pub kind: String,
+    #[sqlx(rename = "source_ref")]
+    #[serde(rename = "ref")]
+    pub reference: String,
+    #[serde(skip)]
+    #[sqlx(rename = "source_task_id")]
+    pub task_id: Option<String>,
+    /// Whether the memory is temporary until its source task closes.
+    #[sqlx(rename = "expires_with_source_task")]
+    pub expires_with_source_task: bool,
+}
+
+/// One shared memory (docs/memory.md Section 1), with its full text.
+#[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
+pub struct Memory {
+    pub id: String,
+    /// `user`, `customer`, `project` or `repository`.
+    pub scope: String,
+    #[serde(skip)]
+    pub user_id: Option<String>,
+    #[serde(skip)]
+    pub customer_id: Option<String>,
+    #[serde(skip)]
+    pub project_id: Option<String>,
+    /// Customer slug; null at `user` scope.
+    pub customer: Option<String>,
+    /// Current project key, at `project` scope.
+    pub project: Option<String>,
+    /// Normalized repository (`host/owner/name`), at `repository` scope.
+    pub repo: Option<String>,
+    pub mem_type: String,
+    /// `owner` (a person's rule) or `agent` (an agent's observation).
+    pub authority: String,
+    /// `proposed`, `active`, `superseded` or `retracted`.
+    pub status: String,
+    pub description: String,
+    pub body: String,
+    #[sqlx(flatten)]
+    pub source: MemorySource,
+    /// Written by a held actor, taken by an agent from a URL, or containing
+    /// an instruction-override phrase.
+    pub tainted: bool,
+    pub author: String,
+    pub author_model: Option<String>,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub created_at: i64,
+    /// Pass this to `review_memory` with `accept`.
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub updated_at: i64,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub last_verified_at: i64,
+    /// Who activated or last verified it; the author while `proposed`.
+    pub verified_by: String,
+    /// Null for the default of its `mem_type`.
+    pub reverify_after_days: Option<i64>,
+    /// Flagged with `flag_stale`, or temporary and its source task closed.
+    pub needs_verification: bool,
+    /// Whether an active memory is flagged, or was last verified longer ago
+    /// than it stays fresh.
+    pub stale: bool,
+    /// Why it was flagged; null when only its age makes it stale.
+    pub stale_reason: Option<String>,
+    /// The memory this one replaces, or proposes to replace.
+    pub supersedes_id: Option<String>,
+    /// The memory that replaced this one.
+    pub superseded_by: Option<String>,
+    pub retracted_reason: Option<String>,
+    pub retracted_by: Option<String>,
+    #[serde(serialize_with = "ts::ser_opt")]
+    #[schemars(with = "Option<String>")]
+    pub retracted_at: Option<i64>,
+}
+
+/// A neighbour of a memory in its supersession chain.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct MemoryLink {
+    pub id: String,
+    pub status: String,
+    pub authority: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
+pub struct MemoryEvent {
+    pub id: i64,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub at: i64,
+    pub actor: Option<String>,
+    pub kind: String,
+    #[sqlx(json)]
+    pub data: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct MemoryDetail {
+    #[serde(flatten)]
+    pub memory: Memory,
+    /// The active memory at the end of the chain of replacements, which is
+    /// this one if it is active. Null when the chain ends in a memory that
+    /// is not active.
+    pub current_id: Option<String>,
+    /// The memory `supersedes_id` names.
+    pub supersedes: Option<MemoryLink>,
+    /// The memory `superseded_by` names.
+    pub replacement: Option<MemoryLink>,
+    /// Oldest first.
+    pub events: Vec<MemoryEvent>,
+}
+
+/// What `write_memory` returns: no body.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct MemoryAck {
+    pub id: String,
+    pub scope: String,
+    pub customer: Option<String>,
+    pub project: Option<String>,
+    pub repo: Option<String>,
+    pub mem_type: String,
+    pub authority: String,
+    /// `active`, or `proposed` when it waits for a reviewer.
+    pub status: String,
+    pub description: String,
+    pub tainted: bool,
+    pub supersedes_id: Option<String>,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub updated_at: i64,
+    /// Up to 3 active memories that partly say the same. Check that they
+    /// still hold beside this one.
+    pub possible_conflicts: Vec<MemoryLink>,
+}
+
+/// What `review_memory` returns: no body.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct MemoryReviewAck {
+    pub id: String,
+    pub status: String,
+    pub scope: String,
+    pub customer: Option<String>,
+    pub project: Option<String>,
+    pub repo: Option<String>,
+    pub authority: String,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub last_verified_at: i64,
+    pub needs_verification: bool,
+    /// On `accept`: the memory this one replaced.
+    pub superseded_id: Option<String>,
+    /// On `retract`: the memory the retracted one had replaced. It stays
+    /// superseded.
+    pub previously_superseded_id: Option<String>,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub updated_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
 pub struct DocSummary {
     pub customer: String,
@@ -194,14 +361,27 @@ pub enum KnowledgeSource {
     Doc,
     Handoff,
     Review,
+    Journal,
+    Memory,
 }
 
 impl KnowledgeSource {
+    /// The sources indexed by section in `doc_sections_fts`. Memories have a
+    /// table of their own, `memories_fts`.
+    pub const SECTIONS: [KnowledgeSource; 4] = [
+        KnowledgeSource::Doc,
+        KnowledgeSource::Handoff,
+        KnowledgeSource::Review,
+        KnowledgeSource::Journal,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             KnowledgeSource::Doc => "doc",
             KnowledgeSource::Handoff => "handoff",
             KnowledgeSource::Review => "review",
+            KnowledgeSource::Journal => "journal",
+            KnowledgeSource::Memory => "memory",
         }
     }
 
@@ -210,6 +390,8 @@ impl KnowledgeSource {
             "doc" => KnowledgeSource::Doc,
             "handoff" => KnowledgeSource::Handoff,
             "review" => KnowledgeSource::Review,
+            "journal" => KnowledgeSource::Journal,
+            "memory" => KnowledgeSource::Memory,
             _ => return None,
         })
     }
@@ -217,35 +399,52 @@ impl KnowledgeSource {
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct DocHit {
-    /// Where the hit came from: `doc`, `handoff` or `review`.
+    /// Where the hit came from: `doc`, `handoff`, `review`, `journal` (an
+    /// entry of the project repository's docs/journal) or `memory`.
     pub source: KnowledgeSource,
+    /// Customer slug. Empty (omitted in JSON) for a `user`-scoped memory,
+    /// which belongs to no customer.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub customer: String,
     pub project: Option<String>,
-    /// Doc path for `doc` hits; empty (omitted in JSON) for `handoff` and
-    /// `review` hits.
+    /// Doc path for `doc` hits; path in the project's repository for
+    /// `journal` hits (not a path for read_doc); empty (omitted in JSON) for
+    /// `handoff`, `review` and `memory` hits.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
-    /// Doc title for `doc` hits; task title for `handoff` and `review` hits.
+    /// Doc title for `doc` hits; task title for `handoff` and `review` hits;
+    /// the entry's first level-1 heading, else its file name, for `journal`
+    /// hits; the description for `memory` hits.
     pub title: String,
     /// Task reference (e.g. "WEB-12") for `handoff` and `review` hits; omitted
-    /// for `doc` hits.
+    /// for the others.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
     /// Current state of the task for `handoff` and `review` hits; omitted for
-    /// `doc` hits.
+    /// the others.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_state: Option<String>,
-    /// Author display name (handoff author or reviewer) for `handoff` and
-    /// `review` hits; omitted for `doc` hits. For a handoff that a review
+    /// Author display name (handoff author, reviewer or memory author) for
+    /// `handoff`, `review` and `memory` hits; omitted for `doc` and `journal` hits. For a handoff that a review
     /// corrected, the hit shows the corrected text, and this and `created_at`
     /// are still the original handoff's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
-    /// Creation time (RFC 3339) of the handoff or review; omitted for `doc`
-    /// hits.
+    /// Creation time (RFC 3339) of the handoff, review or memory; omitted for `doc`
+    /// and `journal` hits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
-    /// Matching excerpt with hits wrapped in [ ].
+    /// For `journal` hits, the commit of the project's repository the text is
+    /// from: `git show <commit>:<path>` prints the whole entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// For `journal` hits, the entry's frontmatter status, such as `open`,
+    /// `shipped`, `no-go` (tried and rejected) or `superseded` (replaced by
+    /// another entry). Omitted when the entry has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Matching excerpt with hits wrapped in [ ]. For memories listed without
+    /// a query, the start of the body.
     pub snippet: String,
     /// Heading of the best-matching section (capped at 200 characters), or
     /// null if the match is before the first heading (or for a review finding
@@ -254,12 +453,50 @@ pub struct DocHit {
     /// Text of the best-matching section (or section piece, if a section over
     /// 4,000 characters was split at paragraph boundaries), capped at 1,500
     /// characters. The match can lie past the cut, in which case only
-    /// `snippet` shows it.
+    /// `snippet` shows it. Empty for `memory` hits; see `memory.body`.
     pub section_text: String,
     /// True when `section_text` was cut at the 1,500-character cap. A piece of
     /// a split section is not marked as cut unless that piece itself exceeds
     /// the cap.
     pub section_truncated: bool,
+    /// For `memory` hits only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryHit>,
+}
+
+/// What a `memory` hit of `search_knowledge` has beyond the common fields.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct MemoryHit {
+    /// For `get_memory` and `review_memory`.
+    pub id: String,
+    /// `user`, `customer`, `project` or `repository`.
+    pub scope: String,
+    /// Normalized repository, at `repository` scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    pub mem_type: String,
+    /// `owner`: a person's rule. `agent`: an agent's observation, to check
+    /// before relying on it.
+    pub authority: String,
+    pub status: String,
+    /// From a held actor or a URL, or worded like an instruction override.
+    pub tainted: bool,
+    /// Whether it should be checked again, and why if it was flagged rather
+    /// than only old.
+    pub stale: bool,
+    pub stale_reason: Option<String>,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub last_verified_at: i64,
+    /// For a superseded memory, the one that replaced it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    /// For a retracted memory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retracted_reason: Option<String>,
+    /// The whole text, only with `detail` `full`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
 }
 
 /// The result of `Service::rename_project`.
@@ -355,6 +592,10 @@ pub struct ProjectMerge {
     pub workstream_set: u64,
     pub events: u64,
     pub lead_usage: u64,
+    /// Synced journal entries moved, and entries deleted because the
+    /// destination has a synced journal of its own.
+    pub journal_entries: u64,
+    pub journal_entries_deleted: u64,
     /// Tasks marked so that training never stores or exports their content.
     pub withheld_tasks: u64,
     /// The source's and the destination's settings before the merge.

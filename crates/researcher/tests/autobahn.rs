@@ -98,6 +98,17 @@ struct State {
     hold_create: bool,
     /// create_task requests held so far.
     holding: usize,
+    /// What tool calls get in place of an answer; they change nothing.
+    outage: Option<Outage>,
+    /// Papers whose create_task gets HTTP 400.
+    reject_papers: HashSet<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Outage {
+    /// Read the request and never answer.
+    Hang,
+    Status(u16),
 }
 
 struct Fake {
@@ -170,6 +181,34 @@ impl Fake {
                 let mut body = String::new();
                 req.as_reader().read_to_string(&mut body).unwrap();
                 st.lock().unwrap().requests += 1;
+                let msg: Value = serde_json::from_str(&body).unwrap_or_default();
+                if msg["method"] == "tools/call" {
+                    let mut s = st.lock().unwrap();
+                    let args = &msg["params"]["arguments"];
+                    let rejected = msg["params"]["name"] == "create_task"
+                        && s.reject_papers
+                            .iter()
+                            .any(|p| args["body"].as_str().unwrap().contains(p.as_str()));
+                    let outage = if rejected {
+                        Some(Outage::Status(400))
+                    } else {
+                        s.outage
+                    };
+                    if let Some(outage) = outage {
+                        let tool = msg["params"]["name"].as_str().unwrap();
+                        s.calls.push((tool.into(), args.clone()));
+                        drop(s);
+                        match outage {
+                            // Dropping the request would answer it.
+                            Outage::Hang => std::mem::forget(req),
+                            Outage::Status(status) => {
+                                let resp = tiny_http::Response::from_string("no");
+                                let _ = req.respond(resp.with_status_code(status));
+                            }
+                        }
+                        continue;
+                    }
+                }
                 if let Ok(msg) = serde_json::from_str::<Value>(&body)
                     && msg["params"]["name"] == "create_task"
                 {
@@ -1633,6 +1672,12 @@ enum Reply {
     Close,
     /// A tool result that is a `not found` error.
     NotFound,
+    /// A `create_task` result.
+    Created,
+    /// A `search_tasks` result with no tasks.
+    NoTasks,
+    /// A `get_task` result of an open task.
+    OpenTask,
 }
 
 /// A server that gives request n the nth reply, one connection per request.
@@ -1685,6 +1730,15 @@ fn scripted(replies: &[Reply]) -> String {
                            "result": tool_error("not found: task \"SCHED-1\"")})
                     .to_string(),
                 ),
+                Reply::Created | Reply::NoTasks | Reply::OpenTask => {
+                    let result = match reply {
+                        Reply::Created => json!({"ref": "SCHED-1"}),
+                        Reply::NoTasks => json!({"items": []}),
+                        _ => json!({"task": {"state": "ready"}}),
+                    };
+                    let m = json!({"jsonrpc": "2.0", "id": msg["id"], "result": ok(result)});
+                    (200, m.to_string())
+                }
                 Reply::RpcError => (
                     200,
                     json!({"jsonrpc": "2.0", "id": msg["id"],
@@ -1786,11 +1840,18 @@ fn any_other_error_status_is_an_http_error() {
 }
 
 #[test]
-fn a_json_rpc_error_or_a_dropped_connection_is_a_transport_error() {
-    for reply in [Reply::RpcError, Reply::Close] {
-        for e in errors_at_each_request(reply) {
-            assert!(matches!(e, CallError::Transport(_)), "{e:?}");
-        }
+fn a_json_rpc_error_is_a_transport_error() {
+    for e in errors_at_each_request(Reply::RpcError) {
+        assert!(matches!(e, CallError::Transport(_)), "{e:?}");
+    }
+}
+
+/// What a client sees of a server that is stopped with its request in
+/// flight, or of a forwarder whose server is down.
+#[test]
+fn a_connection_closed_with_no_response_is_unreachable() {
+    for e in errors_at_each_request(Reply::Close) {
+        assert!(matches!(e, CallError::Unreachable(_)), "{e:?}");
     }
 }
 
@@ -3266,4 +3327,526 @@ fn the_judge_and_the_poster_run_at_once() {
         .collect();
     posted.sort();
     assert_eq!(posted, flags);
+}
+
+/// Flags `ids` for the scheduler, judged a minute apart from `from` on, so a
+/// run takes them in this order.
+fn flag_in_order(s: &Setup, ids: &[&str], from: DateTime<Utc>) {
+    for (i, id) in ids.iter().enumerate() {
+        s.flag(id, "scheduler", "weak", "2026-12-15");
+        judged(&s.path, id, from + TimeDelta::minutes(i as i64));
+    }
+}
+
+const FIVE: [&str; 5] = [
+    "2612.00001",
+    "2612.00002",
+    "2612.00003",
+    "2612.00004",
+    "2612.00005",
+];
+
+/// `match post` at `now` with a client that waits [`IMPATIENT`] for a reply.
+fn post_impatient(s: &Setup, fake: &Fake, plan: &PostPlan, now: DateTime<Utc>) -> post::PostReport {
+    let connect = || Client::connect_with_timeout(&fake.url, TOKEN, IMPATIENT);
+    post::run_post(&mut s.db(), connect, plan, || now).unwrap()
+}
+
+/// The client timeout of the tests that wait out several.
+const IMPATIENT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A server that answers `initialize` and hangs on tool calls costs three
+/// timeouts. The pairs not reached have no row and are posted by the next
+/// run; the three that timed out are recovered 30 minutes later.
+#[test]
+fn a_hanging_autobahn_ends_the_run_after_three_pairs() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    let p = plan("2026-12-15");
+    flag_in_order(&s, &FIVE, j());
+    fake.state.lock().unwrap().outage = Some(Outage::Hang);
+    let r = post_impatient(&s, &fake, &p, minutes(0));
+    assert!(r.stopped);
+    assert_eq!((r.created, r.failed), (0, 3));
+    assert_eq!(fake.calls("create_task").len(), 3);
+    let rows = FIVE.map(|id| posted_rows(&s.path, id));
+    assert_eq!(rows, [1, 1, 1, 0, 0]);
+
+    fake.state.lock().unwrap().outage = None;
+    let r = post_at(&s, &fake, &p, minutes(2));
+    assert!(!r.stopped);
+    assert_eq!((r.created, r.failed), (2, 0));
+    let r = post_at(&s, &fake, &p, minutes(30));
+    assert_eq!((r.created, r.failed), (3, 0));
+    assert_eq!(fake.calls("search_tasks").len(), 3);
+    assert_eq!(fake.tasks().len(), 5);
+}
+
+/// The same when every pair is old, with and without `skip_old`: an outage
+/// is not hidden by the old-row rule.
+#[test]
+fn a_hanging_autobahn_ends_a_run_of_only_old_pairs() {
+    for skip_old in [false, true] {
+        let s = Setup::new();
+        let fake = Fake::start();
+        flag_in_order(&s, &FIVE, t0() - TimeDelta::days(30));
+        fake.state.lock().unwrap().outage = Some(Outage::Hang);
+        let p = PostPlan {
+            skip_old,
+            ..plan("2026-12-15")
+        };
+        let r = post_impatient(&s, &fake, &p, t0());
+        assert!(r.stopped, "skip_old {skip_old}");
+        assert_eq!((r.failed, r.old_failed, r.old), (3, 0, 3));
+        assert_eq!(fake.calls("create_task").len(), 3);
+    }
+}
+
+/// The exit status and message of a run ended by the stop rule, through the
+/// binary. Its client timeout is 60 s, so the outage is a 503.
+#[test]
+fn the_cli_exits_1_when_the_stop_rule_ends_a_run() {
+    for (args, age) in [
+        (&["match", "post"][..], 0),
+        (&["match", "post"][..], 30),
+        (&["match", "post", "--skip-old"][..], 30),
+    ] {
+        let fake = Fake::start();
+        let (_dir, root) = post_instance(&fake.url);
+        let db = root.join("researcher.db");
+        for id in FIVE {
+            cli_flag(&db, id, "valuecache", "weak", "2026-12-15");
+            judged(&db, id, Utc::now() - TimeDelta::days(age));
+        }
+        fake.state.lock().unwrap().outage = Some(Outage::Status(503));
+        let o = researcher(&root, args);
+        let out = text(&o);
+        assert_eq!(exit_code(&o), 1, "{args:?} {age}: {out}");
+        assert!(out.contains("stopped after 3 consecutive pairs"), "{out}");
+        assert_eq!(fake.calls("create_task").len(), 3);
+    }
+
+    let fake = Fake::start();
+    let (_dir, root) = post_instance(&fake.url);
+    let db = root.join("researcher.db");
+    for id in FIVE {
+        cli_flag(&db, id, "valuecache", "weak", "2026-12-15");
+    }
+    let o = researcher(&root, &["match", "post"]);
+    assert_eq!(exit_code(&o), 0, "{}", text(&o));
+    fake.state.lock().unwrap().outage = Some(Outage::Status(503));
+    let o = researcher(&root, &["match", "feedback"]);
+    let out = text(&o);
+    assert_eq!(exit_code(&o), 1, "{out}");
+    assert!(out.contains("stopped after 3 consecutive tasks"), "{out}");
+    assert_eq!(fake.calls("get_task").len(), 3);
+}
+
+/// A refused connection ends the run at `connect`, with no row written, and
+/// the next run posts every pair.
+#[test]
+fn a_refused_connection_ends_the_run_and_the_next_posts_every_pair() {
+    let s = Setup::new();
+    flag_in_order(&s, &FIVE, j());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let p = plan("2026-12-15");
+    post::run_post(&mut s.db(), || Client::connect(&url, TOKEN), &p, t0).unwrap_err();
+    assert_eq!(FIVE.map(|id| posted_rows(&s.path, id)), [0; 5]);
+    let r = post_at(&s, &Fake::start(), &p, minutes(2));
+    assert_eq!((r.created, r.failed), (5, 0));
+}
+
+/// A server that accepts and never answers costs one request, on
+/// `initialize`, and leaves no row.
+#[test]
+fn a_hanging_initialize_ends_the_run_after_one_timeout() {
+    let s = Setup::new();
+    flag_in_order(&s, &FIVE, j());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let h = held.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            h.lock().unwrap().push(stream);
+        }
+    });
+    let connect = || Client::connect_with_timeout(&url, TOKEN, IMPATIENT);
+    let e = post::run_post(&mut s.db(), connect, &plan("2026-12-15"), t0).unwrap_err();
+    assert!(format!("{e:#}").contains("initializing"), "{e:#}");
+    assert_eq!(held.lock().unwrap().len(), 1);
+    assert_eq!(FIVE.map(|id| posted_rows(&s.path, id)), [0; 5]);
+}
+
+/// Three connections in a row closed with no response end the run, as
+/// timeouts do.
+#[test]
+fn connections_closed_with_no_response_end_the_run() {
+    let s = Setup::new();
+    flag_in_order(&s, &FIVE, j());
+    // The fourth pair would be answered: a run that went on would not stop.
+    let mut replies = vec![Reply::Close; 3];
+    replies.extend([Reply::RpcError; 2]);
+    let r = post_scripted(&s, &plan("2026-12-15"), &replies);
+    assert!(r.stopped);
+    assert_eq!(r.failed, 3);
+    assert_eq!(FIVE.map(|id| posted_rows(&s.path, id)), [1, 1, 1, 0, 0]);
+}
+
+/// Failures that belong to a pair or a project do not end the run: one paper
+/// under three profiles whose create gets HTTP 400, and every pair of a
+/// project the actor cannot see.
+#[test]
+fn failures_of_one_paper_or_project_skip_only_their_pairs() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    let mut p = plan("2026-12-15");
+    p.projects.insert("telemetry".into(), "SCHED".into());
+    for profile in ["gpukern", "scheduler", "telemetry"] {
+        s.flag("2612.00001", profile, "weak", "2026-12-15");
+    }
+    // Three rows of project GPU whose recovery search is refused.
+    let hidden = ["2612.00002", "2612.00003", "2612.00004"];
+    for id in hidden {
+        s.flag(id, "gpukern", "weak", "2026-12-15");
+    }
+    {
+        let mut f = fake.state.lock().unwrap();
+        f.fail_create = true;
+        f.reject_papers.insert("2612.00001".into());
+    }
+    let r = post_at(&s, &fake, &p, minutes(0));
+    assert_eq!((r.stopped, r.failed), (false, 6));
+    {
+        let mut f = fake.state.lock().unwrap();
+        f.fail_create = false;
+        f.hidden_projects.insert("GPU".into());
+    }
+    // Taken after the failing ones, by id.
+    s.flag("2612.00005", "scheduler", "weak", "2026-12-15");
+    let r = post_at(&s, &fake, &p, minutes(30));
+    assert_eq!((r.stopped, r.created, r.failed), (false, 1, 6));
+    s.flag("2612.00006", "scheduler", "weak", "2026-12-15");
+    let r = post_at(&s, &fake, &p, minutes(60));
+    assert_eq!((r.stopped, r.created, r.failed), (false, 1, 6));
+}
+
+/// How the failures of a run are counted: a pair that completes resets the
+/// count, and a failure of the pair alone neither counts nor resets it.
+#[test]
+fn only_a_completed_pair_resets_the_unreachable_count() {
+    use Reply::{RpcError, Status};
+    let down = Status(503);
+    let run = |replies: &[Reply]| {
+        let s = Setup::new();
+        let ids: Vec<String> = (1..=replies.len())
+            .map(|i| format!("2612.{i:05}"))
+            .collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        flag_in_order(&s, &ids, j());
+        let r = post_scripted(&s, &plan("2026-12-15"), replies);
+        (r.stopped, r.created, r.failed)
+    };
+    let created = Reply::Created;
+    assert_eq!(run(&[down, down, created, down, down]), (false, 1, 4));
+    assert_eq!(
+        run(&[down, RpcError, down, RpcError, down, created]),
+        (true, 0, 5)
+    );
+    assert_eq!(run(&[RpcError, RpcError, RpcError, created]), (false, 1, 3));
+}
+
+/// A successful `search_tasks` does not reset the count: a server that
+/// answers searches and fails creates still ends the run.
+#[test]
+fn a_search_that_answers_does_not_reset_the_unreachable_count() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    let p = plan("2026-12-15");
+    flag_in_order(&s, &FIVE, j());
+    fake.state.lock().unwrap().fail_create = true;
+    post_at(&s, &fake, &p, t0() - TimeDelta::hours(1));
+    let found = Reply::NoTasks;
+    let down = Reply::Status(503);
+    let r = post_scripted(
+        &s,
+        &p,
+        &[found, down, found, down, found, down, found, down],
+    );
+    assert_eq!((r.stopped, r.failed), (true, 3));
+}
+
+/// A failed `posted` write is not an unreachable autobahn: three in a row do
+/// not end the run, and one between two outages neither counts nor resets.
+#[test]
+fn failed_posted_writes_do_not_count_toward_the_stop() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    flag_in_order(&s, &FIVE, j());
+    s.conn()
+        .execute_batch(
+            "CREATE TRIGGER posted_insert_blocked BEFORE INSERT ON posted
+             WHEN NEW.paper_id < '2612.00004'
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;",
+        )
+        .unwrap();
+    let r = post_at(&s, &fake, &plan("2026-12-15"), t0());
+    assert_eq!((r.stopped, r.created, r.failed), (false, 2, 3));
+
+    let s = Setup::new();
+    let fake = Fake::start();
+    flag_in_order(&s, &FIVE, j());
+    block_posted_insert(&s.path, "2612.00002");
+    fake.state.lock().unwrap().outage = Some(Outage::Status(503));
+    let r = post_at(&s, &fake, &plan("2026-12-15"), t0());
+    assert_eq!((r.stopped, r.failed), (true, 4));
+    assert_eq!(fake.calls("create_task").len(), 3);
+    assert_eq!(FIVE.map(|id| posted_rows(&s.path, id)), [1, 0, 1, 1, 0]);
+}
+
+/// Five posted tasks, none answered.
+fn five_posted() -> (Setup, Fake) {
+    let s = Setup::new();
+    let fake = Fake::start();
+    flag_in_order(&s, &FIVE, j());
+    assert_eq!(post_at(&s, &fake, &plan("2026-12-15"), t0()).created, 5);
+    (s, fake)
+}
+
+#[test]
+fn a_hanging_autobahn_ends_feedback_after_three_tasks() {
+    let (s, fake) = five_posted();
+    fake.state.lock().unwrap().outage = Some(Outage::Hang);
+    let mut c = Client::connect_with_timeout(&fake.url, TOKEN, IMPATIENT).unwrap();
+    let r = post::run_feedback(&mut s.db(), &mut c, t0()).unwrap();
+    assert_eq!((r.stopped, r.read, r.failed), (true, 0, 3));
+    assert_eq!(fake.calls("get_task").len(), 3);
+
+    fake.state.lock().unwrap().outage = None;
+    let r = feedback_once(&s, &fake);
+    assert_eq!((r.stopped, r.read, r.failed), (false, 5, 0));
+}
+
+/// `match feedback` counts as `match post` does.
+#[test]
+fn only_a_read_task_resets_the_unreachable_count_of_feedback() {
+    let run = |replies: &[Reply]| {
+        let (s, _fake) = five_posted();
+        let mut all = vec![Reply::Ok, Reply::Ok];
+        all.extend_from_slice(replies);
+        let mut c = Client::connect_with_timeout(&scripted(&all), TOKEN, SHORT).unwrap();
+        let r = post::run_feedback(&mut s.db(), &mut c, t0()).unwrap();
+        (r.stopped, r.read, r.failed)
+    };
+    let down = Reply::Status(503);
+    let (open, bad) = (Reply::OpenTask, Reply::RpcError);
+    assert_eq!(run(&[down, down, open, down, down]), (false, 1, 4));
+    assert_eq!(run(&[down, bad, down, down, open]), (true, 0, 4));
+    assert_eq!(run(&[bad, bad, bad, bad, open]), (false, 1, 4));
+    // Tasks not found whose project cannot be searched because of one outage:
+    // the search is sent again, so one failure is not counted three times.
+    let gone = Reply::NotFound;
+    let none = Reply::NoTasks;
+    assert_eq!(
+        run(&[gone, down, gone, none, gone, gone, gone]),
+        (false, 0, 1)
+    );
+}
+
+/// Every task of a project the actor cannot see fails, and the other
+/// project's are read.
+#[test]
+fn feedback_skips_a_project_the_actor_cannot_see() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    for id in &FIVE[..4] {
+        s.flag(id, "gpukern", "weak", "2026-12-15");
+    }
+    s.flag(FIVE[4], "scheduler", "weak", "2026-12-15");
+    assert_eq!(post_at(&s, &fake, &plan("2026-12-15"), t0()).created, 5);
+    {
+        let mut f = fake.state.lock().unwrap();
+        f.hidden_projects.insert("GPU".into());
+        f.gone.extend((1..=4).map(|n| format!("GPU-{n}")));
+    }
+    for _ in 0..2 {
+        let r = feedback_once(&s, &fake);
+        assert_eq!((r.stopped, r.read, r.failed), (false, 1, 4));
+    }
+}
+
+/// Make every `INSERT INTO feedback` for a paper in `ids` fail, as a write
+/// to a full disk does. [`let_feedback_insert`] undoes it.
+fn block_feedback_insert(db: &Path, ids: &[&str]) {
+    let list = ids
+        .iter()
+        .map(|id| format!("'{id}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Connection::open(db)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER feedback_insert_blocked BEFORE INSERT ON feedback
+             WHEN NEW.paper_id IN ({list})
+             BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;"
+        ))
+        .unwrap();
+}
+
+fn let_feedback_insert(db: &Path) {
+    Connection::open(db)
+        .unwrap()
+        .execute_batch("DROP TRIGGER feedback_insert_blocked")
+        .unwrap();
+}
+
+/// A failed `feedback` insert neither resets nor adds to the count of
+/// consecutive unreachable tasks.
+#[test]
+fn a_failed_feedback_insert_leaves_the_unreachable_count_alone() {
+    let run = |blocked: &[&str], replies: &[Reply]| {
+        let (s, _fake) = five_posted();
+        block_feedback_insert(&s.path, blocked);
+        let mut all = vec![Reply::Ok, Reply::Ok];
+        all.extend_from_slice(replies);
+        let mut c = Client::connect_with_timeout(&scripted(&all), TOKEN, SHORT).unwrap();
+        let r = post::run_feedback(&mut s.db(), &mut c, t0()).unwrap();
+        (r.stopped, r.read, r.failed)
+    };
+    let (down, gone, none, open) = (
+        Reply::Status(503),
+        Reply::NotFound,
+        Reply::NoTasks,
+        Reply::OpenTask,
+    );
+    // Two unreachable, a task whose insert fails, one more unreachable: the
+    // failed insert did not reset the count, so the run stops.
+    assert_eq!(
+        run(&[FIVE[2]], &[down, down, gone, none, down]),
+        (true, 0, 4)
+    );
+    // Three failed inserts in a row are not three unreachable tasks.
+    assert_eq!(
+        run(
+            &[FIVE[0], FIVE[1], FIVE[2]],
+            &[gone, none, gone, gone, open, open]
+        ),
+        (false, 2, 3)
+    );
+}
+
+/// A `feedback` insert that fails is a failure of that task alone, for an
+/// answered task and for one recorded as `missing`: the tasks after it are
+/// still read and recorded, and a later run records it.
+#[test]
+fn a_failed_feedback_insert_skips_the_task() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    flag_in_order(&s, &FIVE[..3], j());
+    assert_eq!(post_at(&s, &fake, &plan("2026-12-15"), t0()).created, 3);
+    fake.complete("SCHED-1", &["relevant"], "Bears on paging.");
+    fake.state.lock().unwrap().gone.insert("SCHED-2".into());
+    fake.complete("SCHED-3", &["not-relevant"], "Acts at the scheduler.");
+    // The answered task and the missing one come first and cannot be written.
+    block_feedback_insert(&s.path, &[FIVE[0], FIVE[1]]);
+
+    let f = feedback_once(&s, &fake);
+    assert_eq!(
+        (
+            f.read,
+            f.relevant,
+            f.not_relevant,
+            f.missing,
+            f.failed,
+            f.stopped
+        ),
+        (2, 0, 1, 0, 2, false)
+    );
+    assert!(
+        f.last_error.as_deref().is_some_and(
+            |e| e.contains("writing the task's feedback row") && e.contains("the disk is full")
+        ),
+        "{:?}",
+        f.last_error
+    );
+    // The task after them was still read, and is the only row.
+    assert_eq!(fake.calls("get_task").len(), 3);
+    let rows = s.feedback();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, FIVE[2]);
+
+    // Nothing was recorded for the pairs, so the next run reads them again.
+    let_feedback_insert(&s.path);
+    let f = feedback_once(&s, &fake);
+    assert_eq!((f.read, f.relevant, f.missing, f.failed), (1, 1, 1, 0));
+    assert_eq!(s.feedback().len(), 3);
+}
+
+/// The same through the command line: the run prints its summary with the
+/// failed tasks counted, records the tasks after them, and exits 1 with an
+/// error that does not call a failed write a failed read. A later run records
+/// them and exits 0.
+#[test]
+fn the_cli_counts_a_failed_feedback_insert_as_a_failed_task() {
+    let fake = Fake::start();
+    let (_dir, root) = post_instance(&fake.url);
+    let db = root.join("researcher.db");
+    for id in ["2612.00001", "2612.00002", "2612.00003"] {
+        cli_flag(&db, id, "valuecache", "weak", "2026-12-15");
+    }
+    let o = researcher(&root, &["match", "post"]);
+    assert_eq!(exit_code(&o), 0, "{}", text(&o));
+    fake.complete("SCHED-1", &["relevant"], "It applies.");
+    fake.state.lock().unwrap().gone.insert("SCHED-2".into());
+    fake.complete("SCHED-3", &["relevant"], "It applies.");
+    block_feedback_insert(&db, &["2612.00001", "2612.00002"]);
+
+    let o = researcher(&root, &["match", "feedback"]);
+    let out = text(&o);
+    assert_eq!(exit_code(&o), 1, "{out}");
+    assert!(out.contains("read 2 tasks: 1 relevant"), "{out}");
+    assert!(
+        out.contains("0 not found (recorded as no answer); 2 failed"),
+        "{out}"
+    );
+    assert!(
+        out.contains("2 tasks could not be read from ") && out.contains(" or recorded"),
+        "{out}"
+    );
+    assert!(out.contains("writing the task's feedback row"), "{out}");
+    assert_eq!(answers(&root), 1);
+
+    let_feedback_insert(&db);
+    let o = researcher(&root, &["match", "feedback"]);
+    assert_eq!(exit_code(&o), 0, "{}", text(&o));
+    assert_eq!(answers(&root), 3);
+}
+
+/// A write of the ref that finds the database locked past the busy timeout
+/// is tried again until the lock is released.
+#[test]
+fn a_ref_write_blocked_past_the_busy_timeout_is_retried() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    flag_in_order(&s, &FIVE[..1], j());
+    fake.state.lock().unwrap().hold_create = true;
+    let busy = std::time::Duration::from_millis(50);
+    let mut db = s.db();
+    db.set_busy_timeout(busy).unwrap();
+    let r = std::thread::scope(|scope| {
+        let run =
+            scope.spawn(|| post::run_post(&mut db, || Ok(fake.client()), &plan("2026-12-15"), t0));
+        wait_for_held(&fake, 1);
+        let lock = s.conn();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        fake.state.lock().unwrap().hold_create = false;
+        std::thread::sleep(20 * busy);
+        assert!(!run.is_finished(), "the run did not wait for the lock");
+        lock.execute_batch("ROLLBACK").unwrap();
+        run.join().unwrap().unwrap()
+    });
+    assert_eq!((r.created, r.failed), (1, 0));
+    assert_eq!(s.task_ref(FIVE[0], "scheduler").as_deref(), Some("SCHED-1"));
 }
