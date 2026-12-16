@@ -502,3 +502,12 @@ Not done: `--raw-trajectories` (the design lists it for `groups.jsonl`);
 `groups.jsonl` has no `prompt_template` version beyond the worker template of
 the first attempt, and `attempts[].replaced_by` is the replacing job's id.
 Reopen: when a consumer needs the raw trajectory text.
+
+Review fixes: a member whose prompt holds text by an excluded model blanks
+the group's top-level `prompt`; a group with no stored attempt (run while
+opted out, opted in later) is skipped as `groups: no stored attempts`; pairs
+are made highest tier first before the per-prompt cap. Mutation checks:
+deleting `&& !replaced`, the `training_groups` opt-in clause, the
+`prompt_withheld` blanking, the `sibling_refs` export and the plain-pass
+`group.is_none()` filter each fail a test. Not tested: `training_withheld`
+(no public setter outside a project merge).
