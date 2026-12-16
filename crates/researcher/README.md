@@ -714,7 +714,7 @@ schema version: `serve` does not migrate it, so run another command on it
 mode, so `serve` still creates and writes `<db>-shm` and `<db>-wal` beside
 it and needs write access to that directory. It has no authentication;
 anyone who can reach the address can read the paper metadata and, through
-the progress pages, the verdicts, flags and task refs. It runs until killed
+the progress and papers pages, the verdicts, flags and task refs. It runs until killed
 and logs one line per request.
 
 Every insert or update of a `papers` row gives the row the next value of a
@@ -857,6 +857,52 @@ count runs `match post`'s candidate query once per profile with a project;
 on a copy of the VM's database with 243,000 judgements, that query for 14
 profiles took 4.6 to 7.6 ms with the `judgements_flags` index and 0.62 to
 1.25 s without it, timed in sqlite3.
+
+### Papers page
+
+`/papers` lists the stored papers, newest submission first, 50 to a page. It
+leaves out deleted papers and papers with no title. Each shows its title
+(linked to arXiv; `serve` has no PDFs), authors, id, submission day,
+categories, abstract, and the verdict of every profile: strong and weak ones
+with the judge's mechanism sentence (its reason, for verdicts stored before
+the mechanism was asked for), then the profiles whose verdict is none and
+those not judged. Verdicts count as they do on the progress pages, and the
+page needs a model and the profiles directory as they do. It does not reload
+itself.
+
+The form sets these parameters; an empty one filters nothing, and a paper
+must pass all that are set:
+
+- `?title=` and `?author=`: words that must each appear, in any order, also
+  inside a longer word. At most 200 bytes each. Case is ignored for ASCII
+  letters only. arXiv writes accents in author names as TeX (`F\'eraud`), so
+  search for the part without one.
+- `?category=`: a category the paper is in, primary or not, such as `cs.LG`.
+  Case is ignored; `cs` alone matches nothing.
+- `?since=` and `?until=`: the first and last submission day, both included.
+- `?page=N`. The page does not give the number of matches, since counting
+  them would read every paper.
+
+An unknown parameter or a bad value answers 400.
+
+A title or author search uses `LIKE` and reads papers from the newest until
+it has a page, so it is slowest when few papers match. Measured on
+2026-12-15 over HTTP, release build, on a copy of a database of 1,077,025
+papers and 164,847 judgements, on an Apple M4 Max with a warm page cache;
+medians of 10 requests:
+
+| Request | Median |
+| --- | --- |
+| `/papers` | 0.002 s |
+| `?title=learning` (many matches) | 0.002 s |
+| `?title=` a word in no title | 0.70 s |
+| `?author=` a word in no author list | 0.71 s |
+| `?title=` a word in no title, `&since=2026-11-01` | 0.015 s |
+| `?category=cs.LG` | 0.87 s |
+| `?page=20000` | 0.96 s |
+
+Four no-match title searches at once took 1.38 s each. A cold page cache was
+not measured.
 
 ## Pulling from another instance
 
