@@ -334,7 +334,9 @@ async fn list_memory_ids(
     if let Some(s) = scope {
         args.insert("scope".into(), json!(s.as_str()));
     }
-    let resp: Value = tracker.call("search_knowledge", Value::Object(args)).await?;
+    let resp: Value = tracker
+        .call("search_knowledge", Value::Object(args))
+        .await?;
     let items = resp["items"].as_array().cloned().unwrap_or_default();
     let truncated = items.len() as i64 >= LIST_LIMIT;
     let ids = items
@@ -361,7 +363,11 @@ pub async fn fetch_pending(tracker: &Tracker, opts: &PendingOptions) -> Result<P
     for id in proposed_ids {
         proposed.push(get_memory(tracker, &id).await?);
     }
-    proposed.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    proposed.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
     let mut stale_owner = Vec::new();
     let mut stale_truncated = false;
@@ -428,17 +434,8 @@ pub fn format_memory_entry(m: &MemoryRecord, customers: &[String]) -> String {
     use std::fmt::Write;
     let mut out = String::new();
     let _ = writeln!(out, "id:          {}", m.id);
-    let _ = writeln!(
-        out,
-        "scope:       {} ({})",
-        m.scope,
-        format_scope_target(m)
-    );
-    let _ = writeln!(
-        out,
-        "type/auth:   {} / {}",
-        m.mem_type, m.authority
-    );
+    let _ = writeln!(out, "scope:       {} ({})", m.scope, format_scope_target(m));
+    let _ = writeln!(out, "type/auth:   {} / {}", m.mem_type, m.authority);
     let _ = writeln!(out, "author:      {}", m.author);
     let _ = writeln!(out, "source:      {}:{}", m.source.kind, m.source.reference);
     let _ = writeln!(out, "updated_at:  {}", m.updated_at);
@@ -640,7 +637,8 @@ where
         bail!("invalid batch id {batch_id:?}: must be non-empty and contain no ':'");
     }
     let session = require_human_actor(tracker).await?;
-    let (proposed_ids, truncated) = list_memory_ids(tracker, "proposed", false, None, None, None).await?;
+    let (proposed_ids, truncated) =
+        list_memory_ids(tracker, "proposed", false, None, None, None).await?;
     let mut matching = Vec::new();
     for id in proposed_ids {
         let m = get_memory(tracker, &id).await?;
@@ -873,8 +871,12 @@ pub fn pending_main(args: &[String]) -> i32 {
         let (server, config) = load_server_and_config(a.server, a.config)?;
         let stdin = std::io::stdin();
         let mut reader = stdin.lock();
-        let token =
-            resolve_human_token(a.token_stdin, a.human_token_file.as_deref(), &config, &mut reader)?;
+        let token = resolve_human_token(
+            a.token_stdin,
+            a.human_token_file.as_deref(),
+            &config,
+            &mut reader,
+        )?;
         let tracker = Tracker::new(&server, token.as_str());
         let opts = PendingOptions {
             include_stale: a.include_stale,
@@ -998,8 +1000,12 @@ pub fn approve_main(args: &[String]) -> i32 {
         let (server, config) = load_server_and_config(a.server, a.config)?;
         let stdin = std::io::stdin();
         let mut reader = stdin.lock();
-        let token =
-            resolve_human_token(a.token_stdin, a.human_token_file.as_deref(), &config, &mut reader)?;
+        let token = resolve_human_token(
+            a.token_stdin,
+            a.human_token_file.as_deref(),
+            &config,
+            &mut reader,
+        )?;
         let tracker = Tracker::new(&server, token.as_str());
 
         if let Some(batch_id) = a.batch {
@@ -1148,8 +1154,12 @@ pub fn verify_main(args: &[String]) -> i32 {
         let (server, config) = load_server_and_config(a.server, a.config)?;
         let stdin = std::io::stdin();
         let mut reader = stdin.lock();
-        let token =
-            resolve_human_token(a.token_stdin, a.human_token_file.as_deref(), &config, &mut reader)?;
+        let token = resolve_human_token(
+            a.token_stdin,
+            a.human_token_file.as_deref(),
+            &config,
+            &mut reader,
+        )?;
         let tracker = Tracker::new(&server, token.as_str());
         let mut failed = 0usize;
         for id in &a.ids {

@@ -134,7 +134,7 @@ fn user_mem(description: &str) -> NewMemory {
     }
 }
 
-fn activated<'a>(items: &'a [AttentionItem]) -> Vec<&'a AttentionItem> {
+fn activated(items: &[AttentionItem]) -> Vec<&AttentionItem> {
     items
         .iter()
         .filter(|i| i.kind == "memory_activated")
@@ -143,7 +143,7 @@ fn activated<'a>(items: &'a [AttentionItem]) -> Vec<&'a AttentionItem> {
 
 #[tokio::test]
 async fn activation_notice_covers_write_accept_import_both_routes_for_14_days_and_cannot_be_dismissed()
-{
+ {
     let w = world().await;
 
     // 1. Direct human write via api route.
@@ -304,7 +304,7 @@ async fn user_scoped_activation_in_attention_is_visible_only_to_that_user() {
     let [notice] = activated(&alice_all)[..] else {
         panic!("expected 1 notice for alice: {alice_all:?}");
     };
-    assert_eq!(notice.memories, [m.id.clone()]);
+    assert_eq!(notice.memories, [m.id]);
     assert_eq!(notice.title, "Personal preference secret-desc");
     assert!(notice.project.is_empty());
 
@@ -443,7 +443,10 @@ async fn retract_memories_by_actor_retracts_active_and_proposed_and_preserves_su
         .await
         .unwrap();
     assert_eq!(sup.memory.status, "superseded");
-    assert_eq!(sup.memory.superseded_by.as_deref(), Some(replacement.id.as_str()));
+    assert_eq!(
+        sup.memory.superseded_by.as_deref(),
+        Some(replacement.id.as_str())
+    );
     assert_eq!(sup.current_id.as_deref(), Some(replacement.id.as_str()));
     // Replacement and other actor's proposal stay intact.
     assert_eq!(
@@ -660,7 +663,10 @@ async fn memory_impact_reports_attempts_and_second_order_memories_across_all_sta
         .unwrap();
     let second_by_actor = w
         .svc
-        .write_memory(&w.worker, in_project("NW", "downstream from affected actor"))
+        .write_memory(
+            &w.worker,
+            in_project("NW", "downstream from affected actor"),
+        )
         .await
         .unwrap();
     // Unrelated memory by Alice on t2 -> must NOT appear.
@@ -683,8 +689,14 @@ async fn memory_impact_reports_attempts_and_second_order_memories_across_all_sta
     assert_eq!(active_impact.attempts.len(), 1);
     assert_eq!(active_impact.attempts[0].attempt_id, a1.id);
     assert_eq!(active_impact.attempts[0].task_ref, t1.reference);
-    assert_eq!(active_impact.attempts[0].worker.as_deref(), Some("pi-local"));
-    assert_eq!(active_impact.attempts[0].model.as_deref(), Some("synth-model"));
+    assert_eq!(
+        active_impact.attempts[0].worker.as_deref(),
+        Some("pi-local")
+    );
+    assert_eq!(
+        active_impact.attempts[0].model.as_deref(),
+        Some("synth-model")
+    );
     assert_eq!(active_impact.attempts[0].verdict.as_deref(), Some("reject"));
     assert!(active_impact.attempts[0].training_eligible);
     let sec_ids: Vec<&str> = active_impact
@@ -805,7 +817,10 @@ async fn autobahn_admin_memory_commands_through_the_binary() {
 
     // 2. memory-impact through the binary (text and --json).
     let out = ok_stdout(&run_bin(&db, &["memory-impact", &prop_id]));
-    assert!(out.contains(&prop_id) && out.contains("attempts (0):"), "{out}");
+    assert!(
+        out.contains(&prop_id) && out.contains("attempts (0):"),
+        "{out}"
+    );
     let json_out = ok_stdout(&run_bin(&db, &["memory-impact", &prop_id, "--json"]));
     let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
     assert_eq!(parsed["id"], prop_id);

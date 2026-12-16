@@ -13,9 +13,7 @@ use autobahn_client::memory_cli::{
 use autobahn_client::tracker::Tracker;
 use autobahn_server::api;
 use autobahn_server::clock::Clock;
-use autobahn_server::model::{
-    Actor, MemoryAuthority, MemoryScope, MemorySourceKind, MemoryType,
-};
+use autobahn_server::model::{Actor, MemoryAuthority, MemoryScope, MemorySourceKind, MemoryType};
 use autobahn_server::service::{ActorSettings, MemoryRoute, NewMemory, Service};
 
 #[path = "../../../test-support/hygiene.rs"]
@@ -162,7 +160,11 @@ async fn agent_token_is_refused_by_all_owner_memory_commands() {
             NewMemory {
                 authority: Some(MemoryAuthority::Owner),
                 mem_type: MemoryType::Feedback,
-                ..project_mem("NW", "Owner rule proposal", "Always run clippy before merge.")
+                ..project_mem(
+                    "NW",
+                    "Owner rule proposal",
+                    "Always run clippy before merge.",
+                )
             },
         )
         .await
@@ -263,14 +265,14 @@ async fn agent_token_is_refused_by_all_owner_memory_commands() {
     );
 
     // Nothing was activated by the agent token.
-    for id in [&worker_prop.id, &owner_prop.id, &user_prop.id, &batch_prop.id] {
+    for id in [
+        &worker_prop.id,
+        &owner_prop.id,
+        &user_prop.id,
+        &batch_prop.id,
+    ] {
         assert_eq!(
-            w.svc
-                .get_memory(&w.alice, id)
-                .await
-                .unwrap()
-                .memory
-                .status,
+            w.svc.get_memory(&w.alice, id).await.unwrap().memory.status,
             "proposed"
         );
     }
@@ -413,7 +415,9 @@ async fn human_token_succeeds_on_pending_single_approve_rescope_retract_and_veri
         &w.human,
         &dup_prop.id,
         &AcceptOptions {
-            body: Some("The staging worker queue timeout is configured to 90 seconds in EU.".into()),
+            body: Some(
+                "The staging worker queue timeout is configured to 90 seconds in EU.".into(),
+            ),
             allow_similar: true,
             distinct_reason: Some("EU staging cluster only".into()),
             ..Default::default()
@@ -438,7 +442,7 @@ async fn human_token_succeeds_on_pending_single_approve_rescope_retract_and_veri
 /// - a row refused as a conflict is reported while the rest still approve.
 #[tokio::test]
 async fn batch_approve_prints_every_item_handles_refused_and_never_approves_rows_added_or_edited_after_listing()
-{
+ {
     let w = world().await;
 
     // Pre-existing active memory so one batch item hits a near-duplicate conflict on accept.
@@ -580,7 +584,10 @@ async fn batch_approve_prints_every_item_handles_refused_and_never_approves_rows
         "Alpha body text for batch approval.",
         "updated_at:",
     ] {
-        assert!(printed.contains(needle), "missing {needle:?} in:\n{printed}");
+        assert!(
+            printed.contains(needle),
+            "missing {needle:?} in:\n{printed}"
+        );
     }
     assert!(!printed.contains(&other_batch.id), "{printed}");
     assert_eq!(
@@ -843,7 +850,10 @@ async fn memory_cli_binary_token_handling_and_end_to_end() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains(&format!("approved {}", single.id)), "{stdout}");
+    assert!(
+        stdout.contains(&format!("approved {}", single.id)),
+        "{stdout}"
+    );
     assert!(!stdout.contains(&w.alice_token));
 
     let out = Command::new(bin)
@@ -858,7 +868,10 @@ async fn memory_cli_binary_token_handling_and_end_to_end() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains(&format!("verified {}", single.id)), "{stdout}");
+    assert!(
+        stdout.contains(&format!("verified {}", single.id)),
+        "{stdout}"
+    );
     assert!(!stdout.contains(&w.alice_token));
 
     // 7. `--token-stdin` with `--batch` reads line 1 = token, line 2 = confirmation ("y").
@@ -890,17 +903,33 @@ async fn memory_cli_binary_token_handling_and_end_to_end() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stdout.contains(&b1.id) && stdout.contains(&b2.id), "{stdout}");
-    assert!(stdout.contains("batch cli-b: 2 approved, 0 refused"), "{stdout}");
+    assert!(
+        stdout.contains(&b1.id) && stdout.contains(&b2.id),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("batch cli-b: 2 approved, 0 refused"),
+        "{stdout}"
+    );
     assert!(!stdout.contains(&w.alice_token), "token leaked: {stdout}");
     assert!(!stderr.contains(&w.alice_token), "token leaked: {stderr}");
 
     assert_eq!(
-        w.svc.get_memory(&w.alice, &b1.id).await.unwrap().memory.status,
+        w.svc
+            .get_memory(&w.alice, &b1.id)
+            .await
+            .unwrap()
+            .memory
+            .status,
         "active"
     );
     assert_eq!(
-        w.svc.get_memory(&w.alice, &b2.id).await.unwrap().memory.status,
+        w.svc
+            .get_memory(&w.alice, &b2.id)
+            .await
+            .unwrap()
+            .memory
+            .status,
         "active"
     );
 
@@ -925,7 +954,10 @@ async fn memory_cli_binary_token_handling_and_end_to_end() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains(&format!("retracted {}", single.id)), "{stdout}");
+    assert!(
+        stdout.contains(&format!("retracted {}", single.id)),
+        "{stdout}"
+    );
     assert!(!stdout.contains(&w.alice_token));
     assert_eq!(
         w.svc

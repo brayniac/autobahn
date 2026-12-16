@@ -482,7 +482,10 @@ impl Service {
         }
 
         // Newest first, then memory ids for determinism.
-        out.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.memory_ids.cmp(&b.memory_ids)));
+        out.sort_by(|a, b| {
+            b.at.cmp(&a.at)
+                .then_with(|| a.memory_ids.cmp(&b.memory_ids))
+        });
         Ok(out)
     }
 }
