@@ -1226,7 +1226,6 @@ pub fn run_feedback(
                 continue;
             }
         };
-        unreachable = 0;
         let Some(a) = found else {
             tracing::warn!("{task_ref} not found; recording no answer for {paper_id} {profile}");
             let a = Answer {
@@ -1236,13 +1235,17 @@ pub fn run_feedback(
                 answered_at: rfc3339(now),
             };
             match record(db, &paper_id, &profile, &task_ref, &a) {
-                Ok(()) => r.missing += 1,
+                Ok(()) => {
+                    unreachable = 0;
+                    r.missing += 1;
+                }
                 Err(e) => feedback_write_failed(&mut r, &task_ref, &e),
             }
             continue;
         };
         r.read += 1;
         let Some(a) = a else {
+            unreachable = 0;
             r.open += 1;
             continue;
         };
@@ -1250,6 +1253,7 @@ pub fn run_feedback(
             feedback_write_failed(&mut r, &task_ref, &e);
             continue;
         }
+        unreachable = 0;
         match a.answer {
             "relevant" => r.relevant += 1,
             "not-relevant" => r.not_relevant += 1,

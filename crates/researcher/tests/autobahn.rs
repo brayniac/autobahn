@@ -3702,6 +3702,41 @@ fn let_feedback_insert(db: &Path) {
         .unwrap();
 }
 
+/// A failed `feedback` insert neither resets nor adds to the count of
+/// consecutive unreachable tasks.
+#[test]
+fn a_failed_feedback_insert_leaves_the_unreachable_count_alone() {
+    let run = |blocked: &[&str], replies: &[Reply]| {
+        let (s, _fake) = five_posted();
+        block_feedback_insert(&s.path, blocked);
+        let mut all = vec![Reply::Ok, Reply::Ok];
+        all.extend_from_slice(replies);
+        let mut c = Client::connect_with_timeout(&scripted(&all), TOKEN, SHORT).unwrap();
+        let r = post::run_feedback(&mut s.db(), &mut c, t0()).unwrap();
+        (r.stopped, r.read, r.failed)
+    };
+    let (down, gone, none, open) = (
+        Reply::Status(503),
+        Reply::NotFound,
+        Reply::NoTasks,
+        Reply::OpenTask,
+    );
+    // Two unreachable, a task whose insert fails, one more unreachable: the
+    // failed insert did not reset the count, so the run stops.
+    assert_eq!(
+        run(&[FIVE[2]], &[down, down, gone, none, down]),
+        (true, 0, 4)
+    );
+    // Three failed inserts in a row are not three unreachable tasks.
+    assert_eq!(
+        run(
+            &[FIVE[0], FIVE[1], FIVE[2]],
+            &[gone, none, gone, gone, open, open]
+        ),
+        (false, 2, 3)
+    );
+}
+
 /// A `feedback` insert that fails is a failure of that task alone, for an
 /// answered task and for one recorded as `missing`: the tasks after it are
 /// still read and recorded, and a later run records it.
