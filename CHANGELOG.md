@@ -89,6 +89,15 @@ package when that version is new.
 - researcher 0.9.4: `match post` retries recording a created task's ref for 3
   minutes while the database is locked, where it left the task to be searched
   for 30 minutes later (AB-571).
+- researcher 0.9.4: `match feedback` reads `task_accepted` as `relevant` and
+  `task_updated` with `declined: true` as `not-relevant` (taking that actor's
+  newest earlier `progress` note as the reason, treating open proposed tasks as
+  waiting, and keeping the old done/canceled fallback when neither event is
+  present); `match post` updates the flag body and acceptance text to instruct
+  leads to leave a progress note and accept or decline (AB-566). Deployment
+  order: upgrade `researcher` before leads decline flags, and hold the
+  researcher actor (`AB-551`) when deploying the updated flag body so newly
+  posted flags arrive as proposed tasks.
 
 ## 0.1.28 - 2026-12-15
 

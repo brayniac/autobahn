@@ -507,17 +507,26 @@ warning with the number of old pairs left to retry or raise. With
 `--skip-old` the run leaves them alone; a pair never attempted before is
 attempted whatever its age.
 
-A lead answers by adding the label `relevant` or `not-relevant` and
-completing the task with a one-sentence summary. `match feedback` reads
-every posted task that has no answer recorded under its ref with `get_task`,
-and records each done or canceled one in `feedback`: the label as the
-answer (`none` with neither label or both, or for a canceled task), the
-completion summary as the reason, and the completing actor as the source.
-Open tasks, proposed ones included, are read again next run. The answer is
-read once, at the first `match feedback` run after the task is done or
-canceled: a label added after that run is not read, and a task reopened
-after it is not read again, which is why the task body says to label
-before completing. autobahn answers `not found` for a task the token's
+A lead answers a flag by accepting it (relevant) or declining it (not
+relevant), after a one-sentence progress note. `match feedback` reads every
+posted task that has no answer recorded under its ref with `get_task`. A task
+that is open and proposed is waiting and is read again next run. Otherwise
+the newest `task_accepted` event, or `task_updated` event with `declined:
+true`, is the answer (`relevant` or `not-relevant`, with or without the
+`not-relevant` label), its actor is the source, and the reason is the newest
+`progress` note by that actor at or before the event. A task that is done or
+canceled with neither event is read the old way, so flags answered by label
+keep their answers: the label as the answer (`none` with neither label or
+both, or for a canceled task), the completion summary as the reason, and the
+completing actor as the source. An answer is read once, at the first run
+that sees it, and is final: a decline reversed by `accept_task` afterwards
+stays `not-relevant` in `feedback`. Flags filed before the new body keep the
+old text, which asks for a label and a completion.
+Deploy this reading on every instance before any lead declines a flag
+there: the old reading recorded a canceled task as no answer for good. The
+new body goes out only after that server's actor is held, because
+`accept_task` refuses a flag that is not proposed.
+autobahn answers `not found` for a task the token's
 actor cannot see as well as for one that does not exist, so on `not found`
 the task's project is checked with `search_tasks`. If the project can be
 read, the task is absent from it (for example after autobahn's database was

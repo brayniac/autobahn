@@ -441,23 +441,27 @@ enum MatchCommand {
         if_free: bool,
     },
     /// Read each posted task that has no answer recorded with autobahn's
-    /// get_task, and record the answer of each one that is done or
-    /// canceled.
+    /// get_task, and record the answer of each one that has been answered.
     ///
-    /// A done task labelled `relevant` or `not-relevant` is that answer,
-    /// with its completion summary as the reason; one with neither label
-    /// (or both), and a canceled task, is recorded as no answer (`none`).
-    /// Open tasks, proposed ones included, are read again next run. A task
-    /// is read until its first answer is recorded and not after: a label
-    /// added later, or a reopened task, is not read. A task autobahn
-    /// reports `not found` in a project the token can read is recorded as
-    /// no answer from `missing`. A task that cannot be read for another
-    /// reason, or whose project cannot be read either, is skipped and the
-    /// command exits 1. Three consecutive tasks that fail because autobahn
-    /// is unreachable end the run. Requires an instance with [autobahn] url and token_file
-    /// (post_from is not needed). Takes a lock on <db>.feedback-lock, so it
-    /// can run beside match post; if another run holds it, the command does
-    /// nothing and exits 1, or 3 with --if-free.
+    /// An open proposed task is waiting and read again next run. Otherwise,
+    /// the newest `task_accepted` event is `relevant` and the newest
+    /// `task_updated` event with `declined: true` is `not-relevant` (with or
+    /// without the `not-relevant` label), using that actor's newest `progress`
+    /// note at or before the event as the reason. A done or canceled task with
+    /// neither event falls back to the old label/completion rules: a done task
+    /// labelled `relevant` or `not-relevant` is that answer with its
+    /// completion summary as the reason; one with neither label (or both), and
+    /// a canceled task, is recorded as no answer (`none`). Open non-proposed
+    /// tasks with neither event are read again next run. A task is read until
+    /// its first answer is recorded and not after: a later change or reopen is
+    /// not read. A task autobahn reports `not found` in a project the token
+    /// can read is recorded as no answer from `missing`. A task that cannot be
+    /// read for another reason, or whose project cannot be read either, is
+    /// skipped and the command exits 1. Three consecutive tasks that fail
+    /// because autobahn is unreachable end the run. Requires an instance with
+    /// [autobahn] url and token_file (post_from is not needed). Takes a lock
+    /// on <db>.feedback-lock, so it can run beside match post; if another run
+    /// holds it, the command does nothing and exits 1, or 3 with --if-free.
     Feedback {
         /// Exit 3, not 1, if another match feedback run holds the lock.
         /// For the timer and daily.sh, which treat it as a skipped run.
