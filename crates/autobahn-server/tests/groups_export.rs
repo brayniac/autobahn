@@ -639,6 +639,8 @@ async fn groups_of_an_opted_out_customer_or_project_are_not_written() {
     assert!(lines(dir.path(), "groups.jsonl").is_empty());
     assert!(lines(dir.path(), "dpo_attempts.jsonl").is_empty());
     assert_eq!(counts.groups, 0);
+    // The group is not looked at, so it is not counted as skipped either.
+    assert!(counts.skipped.is_empty(), "{:?}", counts.skipped);
 
     // Back in through the customer, out through the project.
     w.svc.set_training_opt_in("acme", true).await.unwrap();
@@ -649,6 +651,7 @@ async fn groups_of_an_opted_out_customer_or_project_are_not_written() {
     let (dir, counts) = export(&w).await;
     assert!(lines(dir.path(), "groups.jsonl").is_empty());
     assert_eq!(counts.groups, 0);
+    assert!(counts.skipped.is_empty(), "{:?}", counts.skipped);
 
     w.svc.set_project_training("WEB", None).await.unwrap();
     let (dir, _) = export(&w).await;
