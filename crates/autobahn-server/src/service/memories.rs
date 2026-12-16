@@ -1208,7 +1208,9 @@ impl Service {
             m.authority == owner.as_str() || r.authority == Some(owner),
         )?;
         if r.reason.is_some() {
-            return Err(Error::Invalid("reason is for retract only".into()));
+            return Err(Error::Invalid(
+                "reason is for retract or flag_stale only".into(),
+            ));
         }
         if m.status != "proposed" {
             return Err(Error::Conflict(format!(

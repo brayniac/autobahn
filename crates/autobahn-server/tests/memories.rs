@@ -1072,7 +1072,7 @@ async fn accept_can_change_the_memory_and_checks_it_again() {
                 reason: Some("x".into()),
                 ..r.clone()
             },
-            "retract only",
+            "retract or flag_stale only",
         ),
         // alice is in both customers; the memory stays with its own.
         (
