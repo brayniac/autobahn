@@ -136,6 +136,12 @@ pub struct Config {
     /// added.
     #[serde(default)]
     pub review: ReviewConfig,
+    /// Shared memory delivery in `pickup` and `dispatch` (`docs/memory.md`,
+    /// Sections 6 and 10). Off by default until Stage 1 passes and Stage 2 is
+    /// in place. A client.toml with this table is refused by clients from
+    /// before it was added.
+    #[serde(default)]
+    pub memory: MemoryConfig,
     /// The names a worker's agent registers the autobahn MCP servers under.
     /// The results of their tools are the source `server` in an attempt's
     /// `sibling_refs` (docs/design.md, "Attempts are not independent").
@@ -167,6 +173,23 @@ pub struct ReviewConfig {
     pub tiers: bool,
     /// The model of a T1 review. Default: the session's model.
     pub t1_model: Option<String>,
+}
+
+/// The `[memory]` table: whether `pickup` and `dispatch` fetch and deliver
+/// shared memories (`docs/memory.md` Sections 6 and 10).
+///
+/// ```toml
+/// [memory]
+/// enabled = false
+/// ```
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryConfig {
+    /// Fetch and deliver shared memories in `pickup` and `dispatch`. Off
+    /// (the default): the client makes no request for memories and every
+    /// prompt is unchanged.
+    #[serde(default)]
+    pub enabled: bool,
 }
 
 /// `[gateway].lease_wait_s` when unset.
@@ -1285,5 +1308,16 @@ mod tests {
         )
         .unwrap();
         assert!(good.check_dispatch("agy").is_ok());
+    }
+
+    #[test]
+    fn memory_delivery_is_off_by_default() {
+        let c: Config = toml::from_str("").unwrap();
+        assert!(!c.memory.enabled);
+        let c: Config = toml::from_str("[memory]\nenabled = true\n").unwrap();
+        assert!(c.memory.enabled);
+        let c: Config = toml::from_str("[memory]\n").unwrap();
+        assert!(!c.memory.enabled);
+        assert!(toml::from_str::<Config>("[memory]\nunknown = 1\n").is_err());
     }
 }

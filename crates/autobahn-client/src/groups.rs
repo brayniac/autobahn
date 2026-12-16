@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use autobahn_types::memory::{DeliveredMemory, MemoryArm, MemoryFetchStatus, MemorySurface};
 use autobahn_types::{Handoff, TextSource};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -22,7 +23,7 @@ use sha2::{Digest, Sha256};
 use crate::dispatch::{
     Dispatcher, GroupJob, Job, JobOptions, MAX_ARG_PROMPT, PENDING_ATTEMPT_FILE,
     REJECTED_ATTEMPT_FILE, Refusal, prompt_sources_of, prompt_template_name,
-    prompt_template_version_of, render_command, render_prompt,
+    prompt_template_version_of, render_command, render_prompt, render_prompt_with_memories,
 };
 use crate::git::Repo;
 use crate::jobfiles::{self, DispatcherId, Layout, Phase, State};
@@ -150,6 +151,14 @@ pub struct GroupFile {
     pub prompt_template: String,
     pub prompt_template_version: String,
     pub prompt_sources: Vec<TextSource>,
+    /// Shared memories snapshotted when the group was made, reused by every
+    /// slot so all slots share `prompt_sha256` and attempt metadata.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivered_memories: Vec<DeliveredMemory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_arm: Option<MemoryArm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_fetch_status: Option<MemoryFetchStatus>,
     /// The client that made the group. The resume pass of any client with
     /// the same profile and config file dispatches its next slots.
     #[serde(default)]
@@ -735,9 +744,108 @@ impl Dispatcher {
             HandoffChoice::Latest => handoff.as_ref(),
             HandoffChoice::None => None,
         };
-        let prompt = render_prompt(&task, &task_json, carried);
-        for w in unique(&slots) {
-            let wc = cfg.check_dispatch(&w)?;
+        let base_sources = prompt_sources_of(&task_json, carried);
+        let unique_workers = unique(&slots);
+        let any_argv = unique_workers.iter().any(|w| {
+            cfg.check_dispatch(w)
+                .is_ok_and(|wc| !wc.command.iter().any(|a| a.contains("{prompt}")))
+        });
+        let (prompt, prompt_sources, delivered_memories, memory_arm, memory_fetch_status) =
+            if !cfg.memory.enabled {
+                (
+                    render_prompt(&task, &task_json, carried),
+                    base_sources,
+                    Vec::new(),
+                    None,
+                    None,
+                )
+            } else {
+                // Every slot of a group shares one prompt_sha256; deliver
+                // memories only when every worker in the group passes
+                // Section 4's MCP configuration check.
+                let mut ineligible = Vec::new();
+                let mut any_no_mcp = false;
+                let mut first_token = None;
+                for w in &unique_workers {
+                    let wc = cfg.check_dispatch(w)?;
+                    let tok = wc.resolve_token(w, &self.parent_env)?;
+                    if first_token.is_none() {
+                        first_token = Some(tok.clone());
+                    }
+                    match crate::memory::check_worker_mcp_isolation(wc, &server, &tok) {
+                        Ok(mode) => {
+                            if mode == crate::memory::WorkerMcpMode::NoMcp {
+                                any_no_mcp = true;
+                            }
+                        }
+                        Err(reason) => ineligible.push(format!("{w}: {reason}")),
+                    }
+                }
+                if !ineligible.is_empty() {
+                    warnings.push(format!(
+                        "shared memories not delivered to group (every slot shares one prompt): {}",
+                        ineligible.join("; ")
+                    ));
+                    (
+                        render_prompt(&task, &task_json, carried),
+                        base_sources,
+                        Vec::new(),
+                        None,
+                        None,
+                    )
+                } else {
+                    let worker_tracker =
+                        Tracker::new(&server, first_token.as_deref().unwrap_or_default());
+                    match crate::memory::fetch_context(
+                        &worker_tracker,
+                        MemorySurface::Dispatch,
+                        &task,
+                        Some(&url),
+                    )
+                    .await
+                    {
+                        crate::memory::FetchOutcome::Ok(ctx) => {
+                            let prep = crate::memory::prepare_dispatch_memories(
+                                &ctx,
+                                &base_sources,
+                                any_argv,
+                                any_no_mcp,
+                                |pm| render_prompt_with_memories(&task, &task_json, carried, pm),
+                            );
+                            warnings.extend(prep.warnings);
+                            (
+                                prep.prompt,
+                                prep.prompt_sources,
+                                prep.delivered_memories,
+                                Some(prep.memory_arm),
+                                Some(prep.memory_fetch_status),
+                            )
+                        }
+                        crate::memory::FetchOutcome::Unsupported(wmsg) => {
+                            warnings.push(wmsg);
+                            (
+                                render_prompt(&task, &task_json, carried),
+                                base_sources,
+                                Vec::new(),
+                                Some(MemoryArm::AlwaysOn),
+                                Some(MemoryFetchStatus::Unsupported),
+                            )
+                        }
+                        crate::memory::FetchOutcome::Error(wmsg) => {
+                            warnings.push(wmsg);
+                            (
+                                render_prompt(&task, &task_json, carried),
+                                base_sources,
+                                Vec::new(),
+                                Some(MemoryArm::AlwaysOn),
+                                Some(MemoryFetchStatus::Error),
+                            )
+                        }
+                    }
+                }
+            };
+        for w in &unique_workers {
+            let wc = cfg.check_dispatch(w)?;
             let (_, _, stdin) = render_command(wc, &prompt, Path::new(""));
             if !stdin && prompt.len() > MAX_ARG_PROMPT {
                 bail!(
@@ -772,7 +880,10 @@ impl Dispatcher {
             workers: slots,
             prompt_template: template.to_string(),
             prompt_template_version: prompt_template_version_of(template),
-            prompt_sources: prompt_sources_of(&task_json, carried),
+            prompt_sources,
+            delivered_memories,
+            memory_arm,
+            memory_fetch_status,
             prompt,
             dispatcher: self.dispatcher_id(),
             created_at_ms: jobfiles::now_ms(),
@@ -835,10 +946,11 @@ impl Dispatcher {
         if w.gateway {
             cfg.gateway.resolve(worker)?;
         }
-        let _: Value = Tracker::new(server, &token)
+        let who: Value = Tracker::new(server, &token)
             .call("whoami", json!({}))
             .await
             .with_context(|| format!("worker {worker}"))?;
+        crate::memory::check_worker_can_accept(worker, &who)?;
         Ok(())
     }
 
@@ -938,6 +1050,15 @@ impl Dispatcher {
         for w in &unique_workers {
             self.check_group_worker(&cfg, &server, w).await?;
             let wc = cfg.check_dispatch(w)?;
+            if !f.delivered_memories.is_empty() {
+                let tok = wc.resolve_token(w, &self.parent_env)?;
+                if let Err(reason) = crate::memory::check_worker_mcp_isolation(wc, &server, &tok) {
+                    bail!(
+                        "cannot add worker {w} to group {group}: the group's prompt carries \
+                         shared memories, and {reason}"
+                    );
+                }
+            }
             let (_, _, stdin) = render_command(wc, &f.prompt, Path::new(""));
             if !stdin && f.prompt.len() > MAX_ARG_PROMPT {
                 bail!(

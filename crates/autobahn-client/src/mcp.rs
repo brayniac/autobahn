@@ -702,6 +702,7 @@ impl Mcp {
     ) -> Result<Json<PickupResult>, String> {
         self.refuse_in_worker("pickup")?;
         let detail = p.detail.unwrap_or(Detail::Brief);
+        let memory_enabled = self.dispatcher.current_config().memory.enabled;
         out(self
             .client()
             .pickup(PickupArgs {
@@ -710,6 +711,7 @@ impl Mcp {
                 session_id: session_id(p.session_id, &ctx),
                 lease_minutes: p.lease_minutes,
                 repo_path: p.repo_path,
+                memory_enabled,
             })
             .await
             .map(|mut r| {

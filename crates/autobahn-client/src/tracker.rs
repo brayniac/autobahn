@@ -595,6 +595,102 @@ impl Tracker {
             .await
     }
 
+    /// GET `path` with query parameters under a hard wall-clock `total_timeout`,
+    /// retrying transient failures (connection errors, timeouts, 5xx) at most
+    /// `max_retries` times within that budget. A 4xx response (such as 404 on
+    /// an older server) returns a [`PostRejected`] error immediately without
+    /// retrying.
+    pub async fn get_with_timeout<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        total_timeout: Duration,
+        max_retries: u32,
+    ) -> Result<T> {
+        let deadline = Instant::now() + total_timeout;
+        let mut url = format!("{}{path}", self.base);
+        if !query.is_empty() {
+            url.push('?');
+            for (i, (k, v)) in query.iter().enumerate() {
+                if i > 0 {
+                    url.push('&');
+                }
+                push_percent_encoded(&mut url, k);
+                url.push('=');
+                push_percent_encoded(&mut url, v);
+            }
+        }
+        let what = format!("GET {path}");
+        let mut last_err = None;
+        for attempt in 0..=max_retries {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            if self.hook_unreachable() {
+                last_err = Some(anyhow!(
+                    "connection refused (test hook: server unreachable)"
+                ));
+            } else {
+                let client = reqwest::Client::builder()
+                    .connect_timeout(left)
+                    .timeout(left)
+                    .build()
+                    .context("building the HTTP client")?;
+                let req = client.get(&url).bearer_auth(&self.token);
+                let step = async {
+                    let resp = req.send().await.with_context(|| format!("GET {url}"))?;
+                    let status = resp.status();
+                    let retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
+                    let text = resp.text().await.with_context(|| format!("GET {url}"))?;
+                    if !status.is_success() {
+                        let msg = serde_json::from_str::<Value>(&text)
+                            .ok()
+                            .and_then(|v| v["error"].as_str().map(String::from))
+                            .unwrap_or(text);
+                        return Err(anyhow::Error::from(PostRejected {
+                            status,
+                            retry_after,
+                            message: format!("{what}: {status}: {msg}"),
+                        }));
+                    }
+                    serde_json::from_str::<T>(&text)
+                        .with_context(|| format!("unexpected {what} result shape"))
+                };
+                match tokio::time::timeout(left, step).await {
+                    Ok(Ok(v)) => return Ok(v),
+                    Ok(Err(e)) => {
+                        // A 4xx is permanent (404 on an older server, 400/401/403);
+                        // return immediately without retrying.
+                        if e.downcast_ref::<PostRejected>()
+                            .is_some_and(|r| r.status.is_client_error())
+                        {
+                            return Err(e);
+                        }
+                        // Bad JSON from a 200 response will not fix itself on retry.
+                        if e.downcast_ref::<serde_json::Error>().is_some() {
+                            return Err(e);
+                        }
+                        last_err = Some(e);
+                    }
+                    Err(_) => {
+                        last_err =
+                            Some(anyhow!("{what} timed out after {}", seconds(total_timeout)));
+                    }
+                }
+            }
+            if attempt < max_retries {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left <= Duration::from_millis(50) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250).min(left / 2)).await;
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| anyhow!("{what} timed out after {}", seconds(total_timeout))))
+    }
+
     async fn http<T: DeserializeOwned>(
         &self,
         method: reqwest::Method,
@@ -727,5 +823,18 @@ impl Tracker {
             .structured_content
             .ok_or_else(|| anyhow!("autobahn {tool} returned no structured content"))?;
         serde_json::from_value(v).with_context(|| format!("unexpected {tool} result shape"))
+    }
+}
+
+/// Percent-encode a query key or value (RFC 3986 unreserved characters stay
+/// literal; every other byte becomes `%XX`).
+fn push_percent_encoded(out: &mut String, s: &str) {
+    use std::fmt::Write;
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
     }
 }

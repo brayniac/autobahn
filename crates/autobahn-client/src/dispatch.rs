@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use autobahn_types::memory::{DeliveredMemory, MemoryArm, MemoryFetchStatus, MemorySurface};
 use autobahn_types::{
     AgentInfo, Attempt, CodeRef, Handoff, NewAttempt, NewHandoff, TextSource, redact_repo_url,
     served, usage,
@@ -380,6 +381,9 @@ pub struct JobOptions {
     /// prompt and its sources come from the group file
     /// (docs/design.md, "What a group job takes from the group").
     pub group: Option<GroupJob>,
+    /// Override `[memory] enabled` from `client.toml` for this job (used by
+    /// the Stage 1 replay harness and tests without enabling live delivery).
+    pub memory_enabled: Option<bool>,
 }
 
 /// A slot of an attempt group to dispatch, with the group's file.
@@ -538,6 +542,10 @@ struct Prepared {
     remote_branch: String,
     warnings: Vec<String>,
     prompt: String,
+    prompt_sources: Vec<TextSource>,
+    delivered_memories: Vec<DeliveredMemory>,
+    memory_arm: Option<MemoryArm>,
+    memory_fetch_status: Option<MemoryFetchStatus>,
     program: String,
     args: Vec<String>,
     stdin_prompt: bool,
@@ -1018,6 +1026,11 @@ impl Dispatcher {
             .as_str()
             .context("whoami returned no actor display name")?
             .to_string();
+        // Close the first-run window (docs/memory.md Section 3): a headless
+        // worker whose actor still has can_accept = true is refused before
+        // taking a lease.
+        crate::memory::check_worker_can_accept(worker, &who).map_err(Refusal::of)?;
+        let memory_enabled = opts.memory_enabled.unwrap_or(cfg.memory.enabled);
         let layout = self.layout();
         std::fs::create_dir_all(layout.locks())
             .with_context(|| format!("creating {}", layout.locks().display()))?;
@@ -1230,6 +1243,10 @@ impl Dispatcher {
                 project_repo.as_deref(),
                 opts.repo_url.is_some(),
                 opts.group.as_ref().map(|g| g.file.as_ref()),
+                &tracker,
+                server,
+                &token,
+                memory_enabled,
             )
             .await
         };
@@ -1242,19 +1259,14 @@ impl Dispatcher {
             }
         };
         prepared.warnings.extend(missing_env_msg);
-        let (prompt_sources, prompt_template, prompt_template_version) = match &opts.group {
+        let (prompt_template, prompt_template_version) = match &opts.group {
             Some(g) => (
-                g.file.prompt_sources.clone(),
                 g.file.prompt_template.clone(),
                 g.file.prompt_template_version.clone(),
             ),
             None => {
                 let name = prompt_template_name(&claim.task);
-                (
-                    prompt_sources_of(&claim.task, claim.latest_handoff.as_ref()),
-                    name.to_string(),
-                    prompt_template_version_of(name),
-                )
+                (name.to_string(), prompt_template_version_of(name))
             }
         };
         let mcp_servers = cfg.mcp_servers(&w);
@@ -1274,7 +1286,7 @@ impl Dispatcher {
             server: server.to_string(),
             machine: self.machine.clone(),
             prompt: prepared.prompt.clone(),
-            prompt_sources,
+            prompt_sources: prepared.prompt_sources.clone(),
             prompt_template,
             prompt_template_version,
             program: prepared.program.clone(),
@@ -1302,6 +1314,9 @@ impl Dispatcher {
             push: self.current().push.clone(),
             sweep: self.current().sweep.clone(),
             autobahn_mcp_servers: mcp_servers,
+            delivered_memories: prepared.delivered_memories.clone(),
+            memory_arm: prepared.memory_arm,
+            memory_fetch_status: prepared.memory_fetch_status,
         };
         st.job.branch = prepared.branch.clone();
         st.job.base = prepared.base_desc.clone();
@@ -2110,6 +2125,10 @@ impl Dispatcher {
         project_repo: Option<&str>,
         from_dispatch: bool,
         group: Option<&GroupFile>,
+        tracker: &Tracker,
+        server: &str,
+        worker_token: &str,
+        memory_enabled: bool,
     ) -> Result<Prepared> {
         let Base {
             rev: base,
@@ -2118,7 +2137,7 @@ impl Dispatcher {
             remote_branch,
             remote_url,
             code,
-            warnings,
+            mut warnings,
         } = match group {
             Some(g) => self.group_base(repo, task, g, id).await?,
             None => {
@@ -2160,10 +2179,109 @@ impl Dispatcher {
         let wt = worktree.to_str().context("worktree path is not UTF-8")?;
         let _ = wt;
         // The checks that refuse a dispatch run before the worktree exists.
-        let prompt = match group {
-            Some(g) => g.prompt.clone(),
-            None => render_prompt(task, &claim.task, claim.latest_handoff.as_ref()),
-        };
+        let stdin_mode = !w.command.iter().any(|a| a.contains("{prompt}"));
+        let (prompt, prompt_sources, delivered_memories, memory_arm, memory_fetch_status) =
+            match group {
+                Some(g) => (
+                    g.prompt.clone(),
+                    g.prompt_sources.clone(),
+                    g.delivered_memories.clone(),
+                    g.memory_arm,
+                    g.memory_fetch_status,
+                ),
+                None => {
+                    let base_sources =
+                        prompt_sources_of(&claim.task, claim.latest_handoff.as_ref());
+                    if !memory_enabled {
+                        (
+                            render_prompt(task, &claim.task, claim.latest_handoff.as_ref()),
+                            base_sources,
+                            Vec::new(),
+                            None,
+                            None,
+                        )
+                    } else {
+                        match crate::memory::check_worker_mcp_isolation(w, server, worker_token) {
+                            Err(reason) => {
+                                warnings.push(format!(
+                                    "shared memories not delivered to worker {worker}: {reason}"
+                                ));
+                                (
+                                    render_prompt(task, &claim.task, claim.latest_handoff.as_ref()),
+                                    base_sources,
+                                    Vec::new(),
+                                    None,
+                                    None,
+                                )
+                            }
+                            Ok(mcp_mode) => {
+                                let no_mcp = mcp_mode == crate::memory::WorkerMcpMode::NoMcp;
+                                match crate::memory::fetch_context(
+                                    tracker,
+                                    MemorySurface::Dispatch,
+                                    task,
+                                    remote_url.as_deref(),
+                                )
+                                .await
+                                {
+                                    crate::memory::FetchOutcome::Ok(ctx) => {
+                                        let prep = crate::memory::prepare_dispatch_memories(
+                                            &ctx,
+                                            &base_sources,
+                                            !stdin_mode,
+                                            no_mcp,
+                                            |pm| {
+                                                render_prompt_with_memories(
+                                                    task,
+                                                    &claim.task,
+                                                    claim.latest_handoff.as_ref(),
+                                                    pm,
+                                                )
+                                            },
+                                        );
+                                        warnings.extend(prep.warnings);
+                                        (
+                                            prep.prompt,
+                                            prep.prompt_sources,
+                                            prep.delivered_memories,
+                                            Some(prep.memory_arm),
+                                            Some(prep.memory_fetch_status),
+                                        )
+                                    }
+                                    crate::memory::FetchOutcome::Unsupported(wmsg) => {
+                                        warnings.push(wmsg);
+                                        (
+                                            render_prompt(
+                                                task,
+                                                &claim.task,
+                                                claim.latest_handoff.as_ref(),
+                                            ),
+                                            base_sources,
+                                            Vec::new(),
+                                            Some(MemoryArm::AlwaysOn),
+                                            Some(MemoryFetchStatus::Unsupported),
+                                        )
+                                    }
+                                    crate::memory::FetchOutcome::Error(wmsg) => {
+                                        warnings.push(wmsg);
+                                        (
+                                            render_prompt(
+                                                task,
+                                                &claim.task,
+                                                claim.latest_handoff.as_ref(),
+                                            ),
+                                            base_sources,
+                                            Vec::new(),
+                                            Some(MemoryArm::AlwaysOn),
+                                            Some(MemoryFetchStatus::Error),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
         let job_dir = worktree.parent().context("worktree has no parent")?;
         let trajectory_dir = job_dir.join(TRAJECTORY_DIR);
         std::fs::create_dir_all(&trajectory_dir)?;
@@ -2205,6 +2323,10 @@ impl Dispatcher {
             remote_branch,
             warnings,
             prompt,
+            prompt_sources,
+            delivered_memories,
+            memory_arm,
+            memory_fetch_status,
             program,
             args,
             stdin_prompt,
@@ -4274,6 +4396,36 @@ pub fn prompt_template_version_of(name: &str) -> String {
     };
     // An optional field is absent (None), whitespace only, or a padded value.
     let states = |k: &str| [None, Some(" \n\t ".to_string()), Some(pad(k))];
+    // Sentinel dimensions for the optional memory blocks (docs/memory.md
+    // Section 6): owner rules absent/present, agent memories absent/present,
+    // and omitted-count footer with and without MCP hint.
+    let mem_states = [
+        None,
+        Some(crate::memory::PromptMemories {
+            owner_rules_body: format!("{}\n", pad("owner_rules")),
+            agent_memories_body: String::new(),
+            omitted_count: 0,
+            no_mcp: false,
+        }),
+        Some(crate::memory::PromptMemories {
+            owner_rules_body: String::new(),
+            agent_memories_body: format!("{}\n", pad("agent_memories")),
+            omitted_count: 0,
+            no_mcp: false,
+        }),
+        Some(crate::memory::PromptMemories {
+            owner_rules_body: format!("{}\n", pad("owner_rules")),
+            agent_memories_body: format!("{}\n", pad("agent_memories")),
+            omitted_count: 1,
+            no_mcp: false,
+        }),
+        Some(crate::memory::PromptMemories {
+            owner_rules_body: format!("{}\n", pad("owner_rules")),
+            agent_memories_body: format!("{}\n", pad("agent_memories")),
+            omitted_count: 1,
+            no_mcp: true,
+        }),
+    ];
     let mut h = Sha256::new();
     for title in [Some(pad("title")), None] {
         for body in states("body") {
@@ -4292,9 +4444,12 @@ pub fn prompt_template_version_of(name: &str) -> String {
                             task[k] = v.clone().into();
                         }
                     }
-                    let p = render_prompt(&pad("reference"), &task, ho);
-                    h.update((p.len() as u64).to_le_bytes());
-                    h.update(p.as_bytes());
+                    for mem in &mem_states {
+                        let p =
+                            render_prompt_with_memories(&pad("reference"), &task, ho, mem.as_ref());
+                        h.update((p.len() as u64).to_le_bytes());
+                        h.update(p.as_bytes());
+                    }
                 }
             }
         }
@@ -4332,6 +4487,19 @@ fn fill(tpl: &str, vars: &[(&str, &str)]) -> String {
 /// handoff, not on the job (no paths, ids or branch names), so attempts at
 /// the same task state share a prompt and can be compared as alternatives.
 pub fn render_prompt(reference: &str, task: &Value, handoff: Option<&Handoff>) -> String {
+    render_prompt_with_memories(reference, task, handoff, None)
+}
+
+/// [`render_prompt`] with optional framed shared memory blocks inserted
+/// between `TPL_HANDOFF` and `TPL_EXPERIMENT`/`TPL_TAIL` (`docs/memory.md`
+/// Sections 4 and 6). When `memories` is `None` or empty, output is
+/// byte-for-byte identical to [`render_prompt`].
+pub fn render_prompt_with_memories(
+    reference: &str,
+    task: &Value,
+    handoff: Option<&Handoff>,
+    memories: Option<&crate::memory::PromptMemories>,
+) -> String {
     let field = |k: &str| task[k].as_str().unwrap_or("").trim().to_string();
     let mut p = fill(
         TPL_HEAD,
@@ -4350,6 +4518,11 @@ pub fn render_prompt(reference: &str, task: &Value, handoff: Option<&Handoff>) -
             TPL_HANDOFF,
             &[("author", &h.author), ("handoff", &h.body)],
         ));
+    }
+    if let Some(mem) = memories
+        && !mem.is_empty()
+    {
+        p.push_str(&mem.render());
     }
     if prompt_template_name(task) == EXPERIMENT_PROMPT_TEMPLATE_NAME {
         p.push_str(&fill(
@@ -4509,9 +4682,14 @@ mod tests {
     /// `HANDOFF_FILE` changes the hash; update this value on purpose.
     #[test]
     fn template_version_is_pinned() {
+        let v = prompt_template_version();
+        assert_ne!(
+            v, "37c9b29ad4b69674ec38512371b0735babd0d7530855123573f1137f9f095906",
+            "memory blocks must change prompt_template_version"
+        );
         assert_eq!(
-            prompt_template_version(),
-            "37c9b29ad4b69674ec38512371b0735babd0d7530855123573f1137f9f095906"
+            v,
+            "7d032a2fcd83d0c35630b19e41ed5210b97ba7d130498da3ee620d563e082537"
         );
     }
 

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use autobahn_server::api;
 use autobahn_server::model::{Actor, TaskState};
-use autobahn_server::service::{NewTask, Service};
+use autobahn_server::service::{ActorSettings, NewTask, Service};
 use serde_json::{Value, json};
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -75,7 +75,15 @@ async fn setup() -> Setup {
         .unwrap();
     }
     let (_, token) = svc
-        .create_token("alice", Some("pi-local"), "")
+        .create_token_with(
+            "alice",
+            Some("pi-local"),
+            "",
+            ActorSettings {
+                can_accept: false,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     let remote = tmp.path().join("remote.git");

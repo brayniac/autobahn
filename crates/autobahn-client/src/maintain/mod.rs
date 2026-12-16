@@ -875,6 +875,7 @@ impl Backend for Live {
                     no_session: false,
                     repo_url: None,
                     group: None,
+                    memory_enabled: None,
                 },
             )
             .await?;
