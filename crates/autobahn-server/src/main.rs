@@ -4,8 +4,13 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use autobahn_server::api;
-use autobahn_server::model::ProjectMerge;
-use autobahn_server::service::{MergeOptions, Service};
+use autobahn_server::model::{
+    MemoryAuthority, MemoryScope, MemoryType, ProjectMerge, ts,
+};
+use autobahn_server::service::{
+    MemoryImpact, MemoryReview, MemoryReviewAction, MemoryRoute, MergeOptions, RetractActorReport,
+    Service,
+};
 
 #[derive(Parser)]
 #[command(
@@ -71,6 +76,59 @@ fn claim_word(can_claim: bool) -> &'static str {
 enum OnOff {
     On,
     Off,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum MemoryScopeArg {
+    User,
+    Customer,
+    Project,
+    Repository,
+}
+
+impl From<MemoryScopeArg> for MemoryScope {
+    fn from(v: MemoryScopeArg) -> Self {
+        match v {
+            MemoryScopeArg::User => MemoryScope::User,
+            MemoryScopeArg::Customer => MemoryScope::Customer,
+            MemoryScopeArg::Project => MemoryScope::Project,
+            MemoryScopeArg::Repository => MemoryScope::Repository,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum MemoryTypeArg {
+    User,
+    Feedback,
+    Project,
+    Reference,
+}
+
+impl From<MemoryTypeArg> for MemoryType {
+    fn from(v: MemoryTypeArg) -> Self {
+        match v {
+            MemoryTypeArg::User => MemoryType::User,
+            MemoryTypeArg::Feedback => MemoryType::Feedback,
+            MemoryTypeArg::Project => MemoryType::Project,
+            MemoryTypeArg::Reference => MemoryType::Reference,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum MemoryAuthorityArg {
+    Owner,
+    Agent,
+}
+
+impl From<MemoryAuthorityArg> for MemoryAuthority {
+    fn from(v: MemoryAuthorityArg) -> Self {
+        match v {
+            MemoryAuthorityArg::Owner => MemoryAuthority::Owner,
+            MemoryAuthorityArg::Agent => MemoryAuthority::Agent,
+        }
+    }
 }
 
 fn flags_word(files_flags: bool) -> &'static str {
@@ -404,6 +462,95 @@ enum Cmd {
         #[arg(long, default_value_t = 5, value_name = "N", value_parser = parse_k)]
         k: usize,
         /// Print per-question results and totals as one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Approve (activate) one or more proposed memories on the local database
+    /// as a human actor (docs/memory.md Section 3). Calls Service::review_memory
+    /// with route `autobahn-admin`, so each activation is listed in the 14-day
+    /// audit notice.
+    MemoryApprove {
+        /// Memory UUIDs to approve.
+        #[arg(required = true)]
+        ids: Vec<String>,
+        /// Human user handle to approve as. Default: AUTOBAHN_ADMIN_BY,
+        /// SUDO_USER, or USER when it matches a user handle.
+        #[arg(long, value_name = "HANDLE")]
+        user: Option<String>,
+        /// Optional override of scope (user, customer, project, repository).
+        #[arg(long, value_enum)]
+        scope: Option<MemoryScopeArg>,
+        /// Optional override of customer slug (for customer/repository scope).
+        #[arg(long)]
+        customer: Option<String>,
+        /// Optional override of project key (for project scope).
+        #[arg(long)]
+        project: Option<String>,
+        /// Optional override of repository URL or owner/name (for repository scope).
+        #[arg(long)]
+        repo: Option<String>,
+        /// Optional override of memory type (user, feedback, project, reference).
+        #[arg(long = "mem-type", value_enum)]
+        mem_type: Option<MemoryTypeArg>,
+        /// Optional override of authority (owner, agent).
+        #[arg(long, value_enum)]
+        authority: Option<MemoryAuthorityArg>,
+        /// Confirm replacing an active owner memory.
+        #[arg(long)]
+        confirm_supersede_owner: bool,
+        /// Override a near-duplicate or (with --distinct-reason) contradiction
+        /// or retracted re-introduction conflict.
+        #[arg(long)]
+        allow_similar: bool,
+        /// Why both memories hold; requires --allow-similar.
+        #[arg(long)]
+        distinct_reason: Option<String>,
+    },
+    /// Retract one or more active or proposed memories on the local database
+    /// as a human actor (docs/memory.md Section 4). Refuses already-superseded
+    /// memories.
+    MemoryRetract {
+        /// Memory UUIDs to retract.
+        #[arg(required = true)]
+        ids: Vec<String>,
+        /// Why the memory is retracted (1-1024 bytes).
+        #[arg(long, required = true)]
+        reason: String,
+        /// Human user handle to retract as. Default: AUTOBAHN_ADMIN_BY,
+        /// SUDO_USER, or USER when it matches a user handle.
+        #[arg(long, value_name = "HANDLE")]
+        user: Option<String>,
+    },
+    /// Retract every active and proposed memory authored by an actor since
+    /// `--since` in one transaction, and report any superseded rows authored by
+    /// that actor without mutating their `superseded_by` chain links
+    /// (docs/memory.md Section 4).
+    MemoryRetractActor {
+        /// User handle of the actor whose memories are retracted.
+        handle: String,
+        /// Agent name, e.g. claude-code. Omit for the user's human actor.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Retract memories created at or after this RFC 3339 timestamp.
+        #[arg(long, required = true, value_name = "RFC3339")]
+        since: String,
+        /// Why these memories are retracted (1-1024 bytes).
+        #[arg(long, required = true)]
+        reason: String,
+        /// Human user handle recorded as the retracting actor. Default:
+        /// AUTOBAHN_ADMIN_BY, SUDO_USER, or USER when it matches a user handle.
+        #[arg(long, value_name = "HANDLE")]
+        user: Option<String>,
+    },
+    /// Audit the downstream impact of a memory in any status (active,
+    /// proposed, superseded or retracted): every attempt that received it
+    /// (`delivered = 1`) and every second-order memory written at or after the
+    /// first affected attempt's start time from an affected task or actor
+    /// (docs/memory.md Section 4).
+    MemoryImpact {
+        /// Memory UUID to audit.
+        id: String,
+        /// Print the report as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -748,9 +895,213 @@ async fn main() -> anyhow::Result<()> {
             let n = autobahn_server::export::export(&svc, &dir, commit).await?;
             println!("exported {n} docs to {}", dir.display());
         }
+        Cmd::MemoryApprove {
+            ids,
+            user,
+            scope,
+            customer,
+            project,
+            repo,
+            mem_type,
+            authority,
+            confirm_supersede_owner,
+            allow_similar,
+            distinct_reason,
+        } => {
+            let actor = resolve_admin_human(&svc, user.as_deref()).await?;
+            let mut failed = 0usize;
+            for id in ids {
+                let res = async {
+                    let detail = svc.get_memory(&actor, &id).await?;
+                    let review = MemoryReview {
+                        updated_at: Some(ts::fmt(detail.memory.updated_at)),
+                        scope: scope.map(Into::into),
+                        customer: customer.clone(),
+                        project: project.clone(),
+                        repo: repo.clone(),
+                        mem_type: mem_type.map(Into::into),
+                        authority: authority.map(Into::into),
+                        confirm_supersede_owner,
+                        allow_similar,
+                        distinct_reason: distinct_reason.clone(),
+                        route: MemoryRoute::Admin,
+                        ..MemoryReview::new(&id, MemoryReviewAction::Accept)
+                    };
+                    svc.review_memory(&actor, review).await
+                }
+                .await;
+                match res {
+                    Ok(ack) => println!(
+                        "approved {} (status={}, scope={}, authority={})",
+                        ack.id, ack.status, ack.scope, ack.authority
+                    ),
+                    Err(e) => {
+                        eprintln!("memory-approve {id}: {e}");
+                        failed += 1;
+                    }
+                }
+            }
+            if failed > 0 {
+                anyhow::bail!("{failed} memory approval(s) failed");
+            }
+        }
+        Cmd::MemoryRetract { ids, reason, user } => {
+            let actor = resolve_admin_human(&svc, user.as_deref()).await?;
+            let mut failed = 0usize;
+            for id in ids {
+                let review = MemoryReview {
+                    reason: Some(reason.clone()),
+                    route: MemoryRoute::Admin,
+                    ..MemoryReview::new(&id, MemoryReviewAction::Retract)
+                };
+                match svc.review_memory(&actor, review).await {
+                    Ok(ack) => {
+                        if let Some(prev) = ack.previously_superseded_id {
+                            println!(
+                                "retracted {} (previously superseded {prev}, which remains superseded)",
+                                ack.id
+                            );
+                        } else {
+                            println!("retracted {}", ack.id);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("memory-retract {id}: {e}");
+                        failed += 1;
+                    }
+                }
+            }
+            if failed > 0 {
+                anyhow::bail!("{failed} memory retraction(s) failed");
+            }
+        }
+        Cmd::MemoryRetractActor {
+            handle,
+            agent,
+            since,
+            reason,
+            user,
+        } => {
+            let since_ms =
+                autobahn_server::mcp::parse_since(&since).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let actor = resolve_admin_human(&svc, user.as_deref()).await?;
+            let report = svc
+                .retract_memories_by_actor(&actor, &handle, agent.as_deref(), since_ms, &reason)
+                .await?;
+            print!("{}", format_retract_actor(&report));
+        }
+        Cmd::MemoryImpact { id, json } => {
+            let report = svc.memory_impact(&id).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print!("{}", format_memory_impact(&report));
+            }
+        }
         Cmd::SearchEval { .. } => unreachable!("handled above"),
     }
     Ok(())
+}
+
+async fn resolve_admin_human(
+    svc: &Service,
+    user: Option<&str>,
+) -> anyhow::Result<autobahn_server::model::Actor> {
+    if let Some(handle) = user {
+        return Ok(svc.human_actor(handle).await?);
+    }
+    for var in ["AUTOBAHN_ADMIN_BY", "SUDO_USER", "USER"] {
+        if let Ok(candidate) = std::env::var(var)
+            && !candidate.is_empty()
+            && let Ok(actor) = svc.human_actor(&candidate).await
+        {
+            return Ok(actor);
+        }
+    }
+    anyhow::bail!("could not determine which user's human actor to act as; pass --user <HANDLE>")
+}
+
+fn format_retract_actor(r: &RetractActorReport) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for m in &r.retracted {
+        let prev = match &m.previously_superseded_id {
+            Some(id) => format!(", previously_superseded={id}"),
+            None => String::new(),
+        };
+        let _ = writeln!(
+            out,
+            "retracted {} (was {}, scope={}{prev}): {}",
+            m.id, m.from_status, m.scope, m.description
+        );
+    }
+    for m in &r.superseded {
+        let _ = writeln!(
+            out,
+            "superseded (unchanged) {} (scope={}, superseded_by={}): {}",
+            m.id, m.scope, m.superseded_by, m.description
+        );
+    }
+    let _ = writeln!(
+        out,
+        "summary ({}): {} retracted, {} superseded (unchanged)",
+        r.target_actor,
+        r.retracted.len(),
+        r.superseded.len()
+    );
+    out
+}
+
+fn format_memory_impact(r: &MemoryImpact) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "memory {} (status={}, scope={}, authority={}): {}",
+        r.id, r.status, r.scope, r.authority, r.description
+    );
+    if let Some(by) = &r.superseded_by {
+        let _ = writeln!(out, "superseded_by: {by}");
+    }
+    if let Some(why) = &r.retracted_reason {
+        let _ = writeln!(out, "retracted_reason: {why}");
+    }
+    let _ = writeln!(out, "attempts ({}):", r.attempts.len());
+    for a in &r.attempts {
+        let _ = writeln!(
+            out,
+            "  {}\ttask={}\tactor={}\tworker={}\tmodel={}\toutcome={}\tverdict={}\ttraining_eligible={}\tstarted_at={}",
+            a.attempt_id,
+            a.task_ref,
+            a.actor,
+            a.worker.as_deref().unwrap_or("-"),
+            a.model.as_deref().unwrap_or("-"),
+            a.outcome,
+            a.verdict.as_deref().unwrap_or("unreviewed"),
+            a.training_eligible,
+            ts::fmt(a.started_at),
+        );
+    }
+    let _ = writeln!(
+        out,
+        "second_order_memories ({}):",
+        r.second_order_memories.len()
+    );
+    for m in &r.second_order_memories {
+        let _ = writeln!(
+            out,
+            "  {}\tstatus={}\tscope={}\tauthority={}\tauthor={}\tsource_task={}\tcreated_at={}\t{}",
+            m.id,
+            m.status,
+            m.scope,
+            m.authority,
+            m.author,
+            m.source_task_ref.as_deref().unwrap_or("-"),
+            ts::fmt(m.created_at),
+            m.description,
+        );
+    }
+    out
 }
 
 /// The router's configuration from the `serve` arguments. Each exclusion

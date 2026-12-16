@@ -11,6 +11,7 @@ mod groups;
 mod handoffs;
 mod journal;
 mod memories;
+mod memory_admin;
 mod memory_attention;
 mod memory_conflicts;
 mod memory_context;
@@ -32,6 +33,10 @@ pub use auth::{ActorSettings, LAST_USED_INTERVAL_MS, TokenInfo};
 pub use docs::{DocScope, KnowledgeQuery};
 pub use groups::{GroupJobsAdded, MAX_GROUP_SLOTS, NewGroup};
 pub use memories::{MemoryReview, MemoryReviewAction, MemoryRoute, NewMemory};
+pub use memory_admin::{
+    ImpactAttempt, ImpactMemory, MemoryImpact, RetractActorReport, RetractedMemory,
+    SupersededActorMemory,
+};
 pub use memory_attention::{ACTIVATION_NOTICE_DAYS, MemoryActivation};
 pub use memory_context::MemoryContextQuery;
 pub use memory_search::MemoryFilter;

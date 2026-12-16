@@ -2,7 +2,8 @@
 # Run any autobahn-server subcommand except serve (for example user-add,
 # token-create, export, training-export, project-training,
 # training-backfill-usage, attempts-compress, project-rename,
-# attempt-set-model and attempt-backfill-usage) against the service's database,
+# attempt-set-model, attempt-backfill-usage, memory-approve, memory-retract,
+# memory-retract-actor and memory-impact) against the service's database,
 # as the service user.
 #
 #   sudo autobahn-admin user-add brian --name "Brian" --admin

@@ -26,7 +26,7 @@ const MAX_BODY: usize = 4096;
 const MAX_SOURCE_REF: usize = 256;
 const MAX_REPO: usize = 256;
 const MAX_MODEL: usize = 256;
-const MAX_REASON: usize = 1024;
+pub(super) const MAX_REASON: usize = 1024;
 /// How many proposed memories of one worker or held actor may wait for a
 /// reviewer.
 const MAX_OPEN_PROPOSALS: i64 = 20;
@@ -288,7 +288,7 @@ impl MemoryReview {
 
 /// The actor tiers of docs/memory.md Section 3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tier {
+pub(super) enum Tier {
     /// A trusted, accepting person.
     Owner,
     /// A trusted, accepting agent: an interactive session or a lead.
@@ -299,7 +299,7 @@ enum Tier {
 }
 
 impl Tier {
-    async fn read(conn: &mut SqliteConnection, actor: &Actor) -> Result<Self> {
+    pub(super) async fn read(conn: &mut SqliteConnection, actor: &Actor) -> Result<Self> {
         let row: Option<(String, String, bool)> =
             sqlx::query_as("SELECT kind, intake, can_accept FROM actors WHERE id = ?")
                 .bind(&actor.id)
@@ -762,7 +762,7 @@ async fn supersede(
 /// accepted memory can change scope, and its events go with it. The one text
 /// in it is a `distinct_reason`, which the identifier check covers when the
 /// memory is written and again when it is accepted.
-async fn record(
+pub(super) async fn record(
     conn: &mut SqliteConnection,
     actor: &Actor,
     memory_id: &str,
