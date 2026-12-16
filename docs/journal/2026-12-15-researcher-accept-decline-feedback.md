@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-15
 updated: 2026-12-15
 task: AB-566

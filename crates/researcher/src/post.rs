@@ -987,13 +987,14 @@ pub fn task_body(paper_id: &str, title: &str, abstract_text: &str, project: &str
 /// A lead's answer read from a task.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answer {
-    /// The actor that completed or canceled the task.
+    /// The actor that accepted, declined, completed or canceled the task.
     pub source: String,
     /// `relevant`, `not-relevant` or `none`.
     pub answer: &'static str,
-    /// The completion summary, as given.
+    /// The newest earlier progress note by `source` for an accept or decline,
+    /// or the completion summary for an old-style completion.
     pub reason: Option<String>,
-    /// When the task was completed or canceled, RFC 3339.
+    /// When the task was accepted, declined, completed or canceled, RFC 3339.
     pub answered_at: String,
 }
 
@@ -1148,7 +1149,7 @@ pub struct FeedbackReport {
     pub relevant: usize,
     pub not_relevant: usize,
     pub none: usize,
-    /// Tasks still open.
+    /// Tasks still waiting for an answer.
     pub open: usize,
     /// Tasks autobahn reports `not found` in a project the actor can see
     /// ([`Projects`]), recorded as no answer from
@@ -1163,7 +1164,8 @@ pub struct FeedbackReport {
 }
 
 /// Read every posted task that has no answer recorded under its ref, and
-/// record the answer of each one that is done or canceled. An answer from
+/// record the answer of each one that has been answered (accepted, declined,
+/// or closed under the old label/completion rules). An answer from
 /// the web form does not stop the task's answer being read: the check is by
 /// task ref, not by pair. A task autobahn reports `not found` in a project
 /// the actor can see (absent from it, for example after autobahn's database
@@ -1616,6 +1618,10 @@ mod tests {
              - Not relevant: add a one-sentence progress note saying why not (for example, \"acts at the cluster scheduler, which NET does not control\"), then decline the task (set its state to canceled).\n"
         );
         assert!(!b.contains("label"));
+        assert_eq!(
+            ACCEPTANCE,
+            "Accepted if relevant or declined if not, after a one-sentence progress note."
+        );
     }
 
     #[test]
