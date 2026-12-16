@@ -53,6 +53,12 @@ package when that version is new.
 
 ### Added
 
+- researcher 0.9.3: `match labels --from-feedback` writes answered pairs from
+  `feedback` as a labels file (`<paper id> <profile> <yes|no>`) for `match
+  eval`, using each pair's latest answer that is not `none`, ordered by profile
+  then paper id (AB-1077). Answers for profiles with no profile file are left
+  out and named on stderr. `--out FILE` writes atomically, refuses an existing
+  file, and prints the count on stderr; without it the lines go to stdout.
 - autobahn-server: `search_knowledge` (MCP and `GET /api/search`) now searches
   each task's latest non-group handoff (by markdown section, indexing a tied
   review's `corrected_handoff` in place of the original body) and each review's

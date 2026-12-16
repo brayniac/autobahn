@@ -3,7 +3,7 @@
 //! tasks", "How a lead answers" and "Reading answers back", and
 //! docs/design-realtime.md, section 1, for which flags are candidates.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, NaiveDate, SecondsFormat, TimeDelta, Utc};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -1148,6 +1148,57 @@ pub fn posted_task(db: &Db, paper_id: &str, profile: &str) -> Result<Option<Opti
         .optional()?)
 }
 
+/// The pairs the leads answered, as hand labels for `match eval`: one per
+/// `(paper_id, profile)` pair in `feedback`, from that pair's latest answer
+/// that is not `none`.
+///
+/// `none` is what [`run_feedback`] records for a task that answered nothing
+/// (a canceled task, a task with neither label or both, a task autobahn has
+/// lost), so it is not a retraction: it leaves an earlier answer from another
+/// source standing. A pair answered twice is labelled by the later answer; two
+/// answers in the same second are labelled by the later row.
+///
+/// Ordered by profile, then paper id: `match judge --labels` sends the pairs
+/// in the order they appear in the file, and consecutive pairs of one profile
+/// share that profile's cached system prompt.
+pub fn answered_labels(db: &Db) -> Result<Vec<crate::judge::Label>> {
+    let mut stmt = db.conn.prepare(
+        "SELECT paper_id, profile, answer FROM (
+             SELECT paper_id, profile, answer,
+                    row_number() OVER (
+                        PARTITION BY paper_id, profile
+                        ORDER BY answered_at DESC, rowid DESC
+                    ) AS newest
+             FROM feedback
+             WHERE answer <> 'none'
+         )
+         WHERE newest = 1
+         ORDER BY profile, paper_id",
+    )?;
+    let rows: Vec<(String, String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for (paper_id, profile, answer) in rows {
+        // The query excludes `none`; any other value is data this tool never
+        // writes, and guessing would put a wrong label in the file.
+        let relevant = match answer.as_str() {
+            "relevant" => true,
+            "not-relevant" => false,
+            _ => bail!(
+                "the feedback row for {paper_id} {profile} answers {answer:?}, which is not \
+                 an answer"
+            ),
+        };
+        out.push(crate::judge::Label {
+            paper_id,
+            profile,
+            relevant,
+        });
+    }
+    Ok(out)
+}
+
 /// A stored RFC 3339 time; None if the column is NULL or does not parse.
 fn time(s: Option<String>) -> Option<DateTime<Utc>> {
     Some(DateTime::parse_from_rfc3339(&s?).ok()?.to_utc())
@@ -1230,6 +1281,121 @@ mod tests {
         let t = task_title(&"é".repeat(300));
         assert_eq!(t.chars().count(), MAX_TITLE_CHARS);
         assert!(t.ends_with('…'));
+    }
+
+    /// A `feedback` row for one pair, as `match feedback` writes it.
+    fn answered(db: &Db, paper_id: &str, profile: &str, answer: &str, at: &str) {
+        db.conn
+            .execute(
+                "INSERT INTO feedback (paper_id, profile, source, answer, answered_at)
+                 VALUES (?1, ?2, 'lead/agent', ?3, ?4)",
+                params![paper_id, profile, answer, at],
+            )
+            .unwrap();
+    }
+
+    /// A pair's label is its latest answer that is not `none`, and a pair is
+    /// labelled once. Red with `answered_at DESC` changed to `ASC` (00002
+    /// falls back to its first answer), with `WHERE answer <> 'none'` removed
+    /// (00003's later `none`, and 00004's `none`, fail `answered_labels`), and
+    /// with `ORDER BY profile, paper_id` changed to paper first (00000 moves
+    /// ahead of `paging`).
+    #[test]
+    fn the_latest_answer_that_is_not_none_is_the_label() {
+        let db = Db::open_in_memory().unwrap();
+        // One answer, and nothing after it.
+        answered(
+            &db,
+            "2612.00001",
+            "paging",
+            "relevant",
+            "2026-12-08T09:00:00Z",
+        );
+        // The lead changed their mind: the later answer is the label.
+        answered(
+            &db,
+            "2612.00002",
+            "paging",
+            "relevant",
+            "2026-12-08T09:00:00Z",
+        );
+        answered(&db, "2612.00002", "paging", "none", "2026-12-09T09:00:00Z");
+        answered(
+            &db,
+            "2612.00002",
+            "paging",
+            "not-relevant",
+            "2026-12-10T09:00:00Z",
+        );
+        // A task that answered nothing after an answer from another source
+        // leaves the earlier answer standing.
+        answered(
+            &db,
+            "2612.00003",
+            "paging",
+            "relevant",
+            "2026-12-08T09:00:00Z",
+        );
+        answered(&db, "2612.00003", "paging", "none", "2026-12-09T09:00:00Z");
+        // Answered nothing, and nothing else: no lead has answered this pair.
+        answered(&db, "2612.00004", "paging", "none", "2026-12-08T09:00:00Z");
+        answered(&db, "2612.00004", "paging", "none", "2026-12-09T09:00:00Z");
+        // Earlier paper id on a later profile name: expected last so that
+        // ordering by paper first fails the test.
+        answered(
+            &db,
+            "2612.00000",
+            "valuecache",
+            "not-relevant",
+            "2026-12-08T09:00:00Z",
+        );
+        assert_eq!(
+            crate::judge::render_labels(&answered_labels(&db).unwrap()),
+            "# <paper id> <profile> <yes|no>\n\
+             2612.00001 paging yes\n\
+             2612.00002 paging no\n\
+             2612.00003 paging yes\n\
+             2612.00000 valuecache no\n"
+        );
+    }
+
+    /// Two answers in the same second are labelled by the later row, so the
+    /// file does not depend on the order SQLite happened to return them in.
+    /// Red with `rowid DESC` changed to `rowid ASC`.
+    #[test]
+    fn answers_in_the_same_second_are_labelled_by_the_later_row() {
+        let db = Db::open_in_memory().unwrap();
+        answered(
+            &db,
+            "2612.00001",
+            "paging",
+            "relevant",
+            "2026-12-08T09:00:00Z",
+        );
+        answered(
+            &db,
+            "2612.00001",
+            "paging",
+            "not-relevant",
+            "2026-12-08T09:00:00Z",
+        );
+        assert_eq!(
+            crate::judge::render_labels(&answered_labels(&db).unwrap()),
+            "# <paper id> <profile> <yes|no>\n2612.00001 paging no\n"
+        );
+    }
+
+    /// An answer that is none of the three this tool writes fails the command
+    /// rather than being guessed at.
+    #[test]
+    fn an_answer_that_is_none_of_the_three_fails_the_labels() {
+        let db = Db::open_in_memory().unwrap();
+        answered(&db, "2612.00001", "paging", "maybe", "2026-12-08T09:00:00Z");
+        let e = format!("{:#}", answered_labels(&db).unwrap_err());
+        assert!(
+            e.contains("2612.00001 paging") && e.contains("maybe"),
+            "{e}"
+        );
     }
 
     #[test]
