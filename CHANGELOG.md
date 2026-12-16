@@ -7,6 +7,17 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: `dispatch` with `group` and `workers` adds slots to an
+  attempt group (AB-538), one per listed worker, and reopens a finished group
+  that has no selection. With `replaces: <job id>` and one worker it re-runs a
+  job that failed for a reason outside the worker, as a new slot that replaces
+  the old one: it starts from the group's base with the group's stored prompt,
+  and the replaced slot's attempt stays listed but cannot be selected. The
+  call writes its `add_group_jobs` request id to the group file first, so a
+  repeat after a call that got no response adds no slot twice; a repeat with
+  other arguments is refused until the first is repeated. It then dispatches
+  the group's lowest planned slot.
+
 ## 0.1.28 - 2026-12-15
 
 ### Upgrading from 0.1.27
@@ -93,16 +104,6 @@ package when that version is new.
   different servers sharing a state directory skip (logging once per group at
   `warn` in the resume pass) or refuse each other's groups. Each job pushes
   to `task/<ref>-<group id>-<job id>`.
-- autobahn-client: `dispatch` with `group` and `workers` adds slots to an
-  attempt group (AB-538), one per listed worker, and reopens a finished group
-  that has no selection. With `replaces: <job id>` and one worker it re-runs a
-  job that failed for a reason outside the worker, as a new slot that replaces
-  the old one: it starts from the group's base with the group's stored prompt,
-  and the replaced slot's attempt stays listed but cannot be selected. The
-  call writes its `add_group_jobs` request id to the group file first, so a
-  repeat after a call that got no response adds no slot twice; a repeat with
-  other arguments is refused until the first is repeated. It then dispatches
-  the group's lowest planned slot.
 - autobahn-client, autobahn-server: an attempt of a group records
   `default_branch_commit`, the head of the remote's default branch when its
   job started, and `sibling_refs`, the other jobs of the group whose ids

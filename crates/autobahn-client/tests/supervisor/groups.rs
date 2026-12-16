@@ -1973,20 +1973,52 @@ async fn dispatch_refuses_invalid_group_argument_combinations() {
     let g = "g0123456789abcdef";
     let j = "0123456789abcdef";
     let bad = [
-        json!({ "worker": "pi-local", "replaces": j }),
-        json!({ "workers": ["pi-local"], "replaces": j }),
-        json!({ "group": g, "replaces": j }),
-        json!({ "group": g, "worker": "pi-local" }),
-        json!({ "group": g, "workers": ["pi-local"], "samples": 2 }),
-        json!({ "group": g, "workers": ["pi-local"], "base": "abc" }),
-        json!({ "group": g, "workers": ["pi-local"], "handoff": "none" }),
-        json!({ "group": g, "workers": ["pi-local"], "repo_url": "u" }),
-        json!({ "worker": "pi-local", "workers": ["pi-local"] }),
+        (
+            json!({ "worker": "pi-local", "replaces": j }),
+            "replaces needs group and workers",
+        ),
+        (
+            json!({ "workers": ["pi-local"], "replaces": j }),
+            "replaces needs group",
+        ),
+        (
+            json!({ "group": g, "replaces": j }),
+            "replaces needs workers",
+        ),
+        (
+            json!({ "group": g, "worker": "pi-local" }),
+            "worker cannot be combined with workers or group",
+        ),
+        (
+            json!({ "group": g, "workers": ["pi-local"], "samples": 2 }),
+            "samples, base, handoff and repo_url are set when a group is made",
+        ),
+        (
+            json!({ "group": g, "workers": ["pi-local"], "base": "abc" }),
+            "samples, base, handoff and repo_url are set when a group is made",
+        ),
+        (
+            json!({ "group": g, "workers": ["pi-local"], "handoff": "none" }),
+            "samples, base, handoff and repo_url are set when a group is made",
+        ),
+        (
+            json!({ "group": g, "workers": ["pi-local"], "repo_url": "u" }),
+            "samples, base, handoff and repo_url are set when a group is made",
+        ),
+        (
+            json!({ "worker": "pi-local", "workers": ["pi-local"] }),
+            "worker cannot be combined with workers or group",
+        ),
     ];
-    for mut args in bad {
+    for (mut args, want) in bad {
         args["task"] = json!("WEB-1");
         let r = c.call_raw("dispatch", args.clone()).await;
         assert_eq!(r["isError"], true, "{args}: {r}");
+        let msg = r["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            msg.contains(want),
+            "{args}: expected error containing {want:?}, got {msg:?} (full: {r})"
+        );
     }
     assert_eq!(local_job_count(&s), 0);
     assert!(group_files(&s).is_empty());
