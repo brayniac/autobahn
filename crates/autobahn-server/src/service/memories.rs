@@ -622,11 +622,7 @@ async fn record(
     Ok(())
 }
 
-async fn index_text(conn: &mut SqliteConnection, id: &str) -> Result<()> {
-    sqlx::query("DELETE FROM memories_fts WHERE memory_id = ?")
-        .bind(id)
-        .execute(&mut *conn)
-        .await?;
+async fn insert_fts(conn: &mut SqliteConnection, id: &str) -> Result<()> {
     sqlx::query(
         "INSERT INTO memories_fts (memory_id, description, body) \
          SELECT id, description, body FROM memories WHERE id = ?",
@@ -635,6 +631,14 @@ async fn index_text(conn: &mut SqliteConnection, id: &str) -> Result<()> {
     .execute(conn)
     .await?;
     Ok(())
+}
+
+async fn reindex_fts(conn: &mut SqliteConnection, id: &str) -> Result<()> {
+    sqlx::query("DELETE FROM memories_fts WHERE memory_id = ?")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
+    insert_fts(conn, id).await
 }
 
 fn refuse_tier(tier: Tier, n: &NewMemory, authority: MemoryAuthority) -> Result<()> {
@@ -849,7 +853,7 @@ impl Service {
         .bind(&new.supersedes_id)
         .execute(&mut *tx)
         .await?;
-        index_text(&mut tx, &id).await?;
+        insert_fts(&mut tx, &id).await?;
         let mut data = serde_json::Map::new();
         if phrase {
             data.insert("injection_pattern_matched".into(), json!(true));
@@ -1039,13 +1043,15 @@ impl Service {
         .execute(&mut *conn)
         .await?;
         if description != m.description || body != m.body {
-            index_text(conn, &m.id).await?;
+            reindex_fts(conn, &m.id).await?;
         }
         let changed: Vec<&str> = [
             ("scope", target.scope.as_str() != m.scope),
             (
                 "target",
-                target.project_id != m.project_id || target.repo_norm != m.repo,
+                target.customer_id != m.customer_id
+                    || target.project_id != m.project_id
+                    || target.repo_norm != m.repo,
             ),
             ("mem_type", mem_type.as_str() != m.mem_type),
             ("authority", authority.as_str() != m.authority),
