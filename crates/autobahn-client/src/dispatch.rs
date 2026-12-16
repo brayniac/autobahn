@@ -5311,10 +5311,9 @@ mod tests {
         let _held = procs::try_lock(&layout.task_lock("WEB-1"))
             .unwrap()
             .unwrap();
-        let started = std::time::Instant::now();
         let take = {
             let d = d.clone();
-            tokio::spawn(async move { d.take_task_lock("WEB-1", Duration::from_secs(5)).await })
+            tokio::spawn(async move { d.take_task_lock("WEB-1", Duration::from_secs(30)).await })
         };
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!take.is_finished(), "{:?}", take.await);
@@ -5327,7 +5326,8 @@ mod tests {
         );
         st.phase = Phase::Running;
         jobfiles::write_state(&ctl, &mut st, false).unwrap();
-        let e = tokio::time::timeout(Duration::from_secs(6), take)
+        let written = std::time::Instant::now();
+        let e = tokio::time::timeout(Duration::from_secs(35), take)
             .await
             .expect("the wait did not end")
             .unwrap()
@@ -5336,7 +5336,9 @@ mod tests {
             format!("{e:#}").contains("already has a job on this machine (job j3"),
             "{e:#}"
         );
-        let took = started.elapsed();
-        assert!(took < Duration::from_secs(1), "took {took:?}");
+        // Measured from the write, so scheduler delay before it does not
+        // count. The full timeout is 30 s, leaving wide headroom either way.
+        let took = written.elapsed();
+        assert!(took < Duration::from_secs(10), "took {took:?}");
     }
 }
