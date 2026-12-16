@@ -24,9 +24,10 @@ use crate::service::accounting::{
 };
 use crate::service::scorecard::Scorecard;
 use crate::service::{
-    AttentionItem, CatchUp, CatchUpQuery, DocScope, GroupClaim, GroupJobsAdded, KnowledgeQuery,
-    MemoryFilter, MemoryReview, MemoryReviewAction, MemoryRoute, NewGroup, NewMemory, NewSelection,
-    NewTask, NewWorkstream, Service, TaskFilter, TaskPatch, WorkstreamPatch,
+    AttentionItem, CatchUp, CatchUpQuery, ClaimOptions, DocScope, GroupClaim, GroupJobsAdded,
+    KnowledgeQuery, MemoryFilter, MemoryReview, MemoryReviewAction, MemoryRoute, NewGroup,
+    NewMemory, NewSelection, NewTask, NewWorkstream, Service, TaskFilter, TaskPatch,
+    WorkstreamPatch,
 };
 
 const INSTRUCTIONS: &str = "autobahn tracks tasks and project knowledge for a team of people and agents.
@@ -314,6 +315,11 @@ pub struct ClaimArgs {
     pub group: Option<String>,
     /// The group slot the job fills.
     pub slot: Option<i64>,
+    /// Hide shared memories from you until this lease ends, for a dispatched
+    /// job that measures work without them. Claiming the task again does not
+    /// turn it off. Default false.
+    #[serde(default)]
+    pub suppress_memories: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -782,7 +788,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Orientation for a project in one call: summary, task counts by state, open tasks (ordered by state then priority), the same tasks grouped by workstream, recent events, the inbox and the doc index. Open proposed tasks (waiting for accept_task) are left out of open_tasks, by_workstream, counts and every open-task count, and events of proposed tasks (open or declined) are left out of the recent events; inbox gives the number of open proposed tasks and how many of them are research flags, with the created_at of the oldest of each. List the inbox with search_tasks and proposed true. by_workstream lists active workstreams by name (with open and done task counts, even if nothing is open), then done workstreams that still have open tasks, then a group with workstream null for tasks with no workstream; paused_workstreams lists paused ones separately. Each group's tasks are refs into open_tasks. Call this before working on a project. detail brief (default) gives open tasks as ref, title, state, priority, assignee and a 200-character body excerpt and the 5 newest events; full gives whole tasks and the 20 newest events."
+        description = "Orientation for a project in one call: summary, task counts by state, open tasks (ordered by state then priority), the same tasks grouped by workstream, recent events, the inbox and the doc index. Open proposed tasks (waiting for accept_task) are left out of open_tasks, by_workstream, counts and every open-task count, and events of proposed tasks (open or declined) are left out of the recent events; inbox gives the number of open proposed tasks and how many of them are research flags, with the created_at of the oldest of each. List the inbox with search_tasks and proposed true. inbox also counts the memories that wait for review_memory and those to check again. memories lists the active memories that apply in the project, at most 40, with memories_total; owner_rules_over_cap gives the ids of standing owner rules that workers are not given because the rules together are too long. by_workstream lists active workstreams by name (with open and done task counts, even if nothing is open), then done workstreams that still have open tasks, then a group with workstream null for tasks with no workstream; paused_workstreams lists paused ones separately. Each group's tasks are refs into open_tasks. Call this before working on a project. detail brief (default) gives open tasks as ref, title, state, priority, assignee and a 200-character body excerpt and the 5 newest events; full gives whole tasks, the 20 newest events and the bodies of the first memories that fit."
     )]
     async fn project_brief(
         &self,
@@ -1080,9 +1086,12 @@ impl Mcp {
             .claim_task_with_handoff_in(
                 &a,
                 &p.task,
-                p.lease_minutes,
-                p.agent.as_ref(),
-                group.as_ref(),
+                &ClaimOptions {
+                    lease_minutes: p.lease_minutes,
+                    agent: p.agent.as_ref(),
+                    group: group.as_ref(),
+                    suppress_memories: p.suppress_memories,
+                },
             )
             .await
             .map(|(task, latest_handoff)| Claim {
@@ -1413,7 +1422,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Record one durable fact, rule or preference that other agents and machines should have (use write_doc for longer text). Search first, and pass supersedes_id to replace a memory that is out of date. scope says who gets it: user (you, in every customer), customer, project or repository. The result's status is active, or proposed when it waits for a reviewer: always from a worker or held actor, and from any agent for owner authority, user scope, a url source, replacing an owner memory or repeating a retracted one. Refused when it names another customer, and when it nearly repeats or seems to contradict a memory; the refusal quotes that memory and says how to go on. possible_conflicts lists active memories that partly overlap. Returns the memory's id and state, not its body."
+        description = "Record one durable fact, rule or preference that other agents and machines should have (use write_doc for longer text). Search first, and pass supersedes_id to replace a memory that is out of date. scope says who gets it: user (you, in every customer), customer, project or repository. The result's status is active, or proposed when it waits for a reviewer: always from a worker or held actor, and from any agent for owner authority, user scope, a url source, replacing an owner memory or repeating a retracted one. Refused when a worker or held actor has 20 proposals waiting, when it names another customer, and when it nearly repeats or seems to contradict a memory; the refusal quotes that memory and says how to go on. possible_conflicts lists active memories that partly overlap. Returns the memory's id and state, not its body."
     )]
     async fn write_memory(
         &self,
@@ -1505,7 +1514,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the task is open, was not claimed after its latest failed attempt was recorded, and no one holds it), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked; there is no separate blocked-on-a-decision state), proposed (open tasks created by a held actor, waiting for accept_task or a decline; why names the creator; research flags, proposed tasks labelled research-flag by an actor that files flags and whose title, body, acceptance and labels no other actor has changed, are left out and counted in project_brief's inbox); within a kind, oldest first. A task can appear under several kinds."
+        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the task is open, was not claimed after its latest failed attempt was recorded, and no one holds it), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked; there is no separate blocked-on-a-decision state), proposed (open tasks created by a held actor, waiting for accept_task or a decline; why names the creator; research flags, proposed tasks labelled research-flag by an actor that files flags and whose title, body, acceptance and labels no other actor has changed, are left out and counted in project_brief's inbox), proposed_memory (a memory waiting for review_memory; more than 5 in one scope are one item), owner_rules_over_cap (a project's standing owner rules are too long to give a worker all of them), stale_owner_memories (a scope's owner memories that a person should check); within a kind, oldest first. A task can appear under several kinds. The memory kinds have no task, give the memory ids in memories, and have no project when the memories belong to a customer, a repository or a person."
     )]
     async fn attention(
         &self,

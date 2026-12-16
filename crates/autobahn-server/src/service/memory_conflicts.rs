@@ -147,23 +147,31 @@ impl Conflicts {
     /// Refuse unless the caller overrode what was found: `allow_similar` for
     /// a near-duplicate, and a `distinct_reason` as well for a contradiction
     /// or a retracted fact. `accepting` a proposal gives other advice than
-    /// writing one.
+    /// writing one. `hidden` leaves out the memories' text, for an actor they
+    /// are hidden from.
     pub(super) fn check(
         &self,
         allow_similar: bool,
         distinct_reason: Option<&str>,
         accepting: bool,
+        hidden: bool,
     ) -> Result<()> {
         let explained = allow_similar && distinct_reason.is_some();
         let mut problems = Vec::new();
         if !explained {
             for c in &self.retracted {
+                let text = match hidden {
+                    true => String::new(),
+                    false => format!(
+                        ": {:?}, because {:?}",
+                        c.description,
+                        c.retracted_reason.as_deref().unwrap_or_default()
+                    ),
+                };
                 problems.push(format!(
-                    "repeats memory {}, which was retracted: {:?}, because {:?}; if it holds \
-                     again or is a different fact, pass allow_similar and distinct_reason",
-                    c.id,
-                    c.description,
-                    c.retracted_reason.as_deref().unwrap_or_default()
+                    "repeats memory {}, which was retracted{text}; if it holds again or is a \
+                     different fact, pass allow_similar and distinct_reason",
+                    c.id
                 ));
             }
             let advice = if accepting {
@@ -176,7 +184,7 @@ impl Conflicts {
             for (i, c) in self.contradicts.iter().enumerate() {
                 problems.push(format!(
                     "seems to contradict {}; {advice}",
-                    c.quote(i < MAX_QUOTED_BODIES)
+                    c.quote(i < MAX_QUOTED_BODIES, hidden)
                 ));
             }
         }
@@ -190,7 +198,7 @@ impl Conflicts {
             for (i, c) in self.similar.iter().enumerate() {
                 problems.push(format!(
                     "is nearly the same as {}; {advice}",
-                    c.quote(i < MAX_QUOTED_BODIES)
+                    c.quote(i < MAX_QUOTED_BODIES, hidden)
                 ));
             }
         }
@@ -242,14 +250,17 @@ impl Conflicts {
 }
 
 impl Candidate {
-    fn quote(&self, with_body: bool) -> String {
+    fn quote(&self, with_body: bool, hidden: bool) -> String {
         let mut quote = format!(
-            "active {} memory {} (last verified {}): {:?}",
+            "active {} memory {} (last verified {})",
             self.authority,
             self.id,
             ts::fmt(self.last_verified_at),
-            self.description,
         );
+        if hidden {
+            return quote;
+        }
+        quote.push_str(&format!(": {:?}", self.description));
         if with_body {
             quote.push_str(&format!(": {:?}", self.body));
         }

@@ -12,13 +12,16 @@ use crate::model::{Actor, ts};
 use autobahn_types::markdown::{atx_heading, section};
 
 /// The kinds of attention item, in the order `attention` returns them.
-pub const ATTENTION_KINDS: [&str; 6] = [
+pub const ATTENTION_KINDS: [&str; 9] = [
     "review",
     "failed_attempt",
     "open_questions",
     "lease_expired",
     "blocked",
     "proposed",
+    "proposed_memory",
+    "owner_rules_over_cap",
+    "stale_owner_memories",
 ];
 
 /// How far back a catch-up with no start time and no earlier catch-up looks.
@@ -57,16 +60,20 @@ const CATCH_UP_KINDS: [&str; 21] = [
     "attempt_selected",
 ];
 
-#[derive(Debug, Clone, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
 pub struct AttentionItem {
     /// One of review, failed_attempt, open_questions, lease_expired, blocked,
-    /// proposed.
+    /// proposed, proposed_memory, owner_rules_over_cap, stale_owner_memories.
     pub kind: String,
+    /// Empty (omitted in JSON) for memories that belong to no one project.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project: String,
-    /// Task reference such as "WEB-12".
+    /// Task reference such as "WEB-12". Empty (omitted in JSON) for the
+    /// three kinds about memories.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub task: String,
     pub title: String,
-    /// Why the task is waiting on a person.
+    /// Why it is waiting on a person.
     pub why: String,
     /// When it started waiting.
     #[serde(serialize_with = "ts::ser")]
@@ -75,6 +82,9 @@ pub struct AttentionItem {
     /// For open_questions, the text of the "Open questions" section; for
     /// failed_attempt, the error. Truncated to 2000 characters.
     pub detail: Option<String>,
+    /// Ids of the memories the item is about, for `get_memory`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memories: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -485,6 +495,8 @@ impl Service {
             ));
         }
 
+        items.extend(self.memory_attention(actor, projects.as_deref()).await?);
+
         let rank = |k: &str| {
             ATTENTION_KINDS
                 .iter()
@@ -492,7 +504,11 @@ impl Service {
                 .unwrap_or(usize::MAX)
         };
         items.sort_by(|a, b| {
-            (rank(&a.kind), a.since, &a.task).cmp(&(rank(&b.kind), b.since, &b.task))
+            let key = |i: &AttentionItem| (rank(&i.kind), i.since);
+            key(a)
+                .cmp(&key(b))
+                .then_with(|| a.task.cmp(&b.task))
+                .then_with(|| a.memories.cmp(&b.memories))
         });
         Ok(items)
     }
@@ -641,6 +657,7 @@ fn item(kind: &str, r: Row, why: String, detail: Option<String>) -> AttentionIte
         why,
         since: r.since,
         detail,
+        memories: Vec::new(),
     }
 }
 

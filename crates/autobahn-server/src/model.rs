@@ -624,6 +624,34 @@ pub struct Inbox {
     #[serde(serialize_with = "ts::ser_opt")]
     #[schemars(with = "Option<String>")]
     pub oldest_flag: Option<i64>,
+    /// Proposed memories of the project, its repositories and its customer,
+    /// which wait for review_memory.
+    pub proposed_memories: i64,
+    /// Active agent memories of the same scopes that need a check.
+    pub stale_memories: i64,
+    /// Active owner memories of the same scopes that a person should check.
+    /// They are delivered all the same.
+    pub stale_owner_memories: i64,
+}
+
+/// A memory in `project_brief`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct BriefMemory {
+    /// For `get_memory`.
+    pub id: String,
+    /// `user`, `customer`, `project` or `repository`.
+    pub scope: String,
+    pub mem_type: String,
+    /// `owner` (a person's rule) or `agent` (an agent's observation).
+    pub authority: String,
+    pub description: String,
+    pub stale: bool,
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub last_verified_at: i64,
+    /// Only with `detail: "full"`, for the first memories that fit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -646,6 +674,15 @@ pub struct ProjectBrief {
     pub paused_workstreams: Vec<WorkstreamTasks>,
     pub recent_events: Vec<Event>,
     pub docs: Vec<DocSummary>,
+    /// The active memories that apply in the project: standing owner rules
+    /// first, then by scope, at most 40.
+    pub memories: Vec<BriefMemory>,
+    /// How many apply, those not listed included.
+    pub memories_total: usize,
+    /// Standing owner rules a worker on this project is not given, because
+    /// the rules together are too long. Shorten or retract some.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub owner_rules_over_cap: Vec<String>,
 }
 
 /// State of a workstream.

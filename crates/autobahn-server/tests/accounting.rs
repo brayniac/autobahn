@@ -118,6 +118,9 @@ async fn attempt(w: &World, t: &str, trajectory: String, format: &str, model: &s
         usage: None,
         sibling_refs: None,
         default_branch_commit: None,
+        delivered_memories: vec![],
+        memory_arm: None,
+        memory_fetch_status: None,
         idempotency_key: None,
     };
     w.svc.record_attempt(&w.worker, &a).await.unwrap().id
@@ -487,6 +490,9 @@ async fn uncosted_and_partially_costed_groups_never_show_as_free() {
                 usage: Some(usage),
                 sibling_refs: None,
                 default_branch_commit: None,
+                delivered_memories: vec![],
+                memory_arm: None,
+                memory_fetch_status: None,
                 idempotency_key: None,
             };
             svc.record_attempt(&actor, &a).await.unwrap().id

@@ -167,6 +167,9 @@ fn attempt(reference: &str, n: u32, outcome: AttemptOutcome) -> NewAttempt {
         served_models: None,
         sibling_refs: None,
         default_branch_commit: Some(BASE.into()),
+        delivered_memories: vec![],
+        memory_arm: None,
+        memory_fetch_status: None,
         idempotency_key: None,
     }
 }
