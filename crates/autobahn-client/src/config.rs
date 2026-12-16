@@ -136,6 +136,11 @@ pub struct Config {
     /// added.
     #[serde(default)]
     pub review: ReviewConfig,
+    /// Shared memory settings (`memory-pending`, `memory-approve`,
+    /// `memory-verify`; docs/memory.md Section 3). A client.toml with this
+    /// table is refused by clients from before it was added.
+    #[serde(default)]
+    pub memory: MemoryConfig,
     /// The names a worker's agent registers the autobahn MCP servers under.
     /// The results of their tools are the source `server` in an attempt's
     /// `sibling_refs` (docs/design.md, "Attempts are not independent").
@@ -167,6 +172,23 @@ pub struct ReviewConfig {
     pub tiers: bool,
     /// The model of a T1 review. Default: the session's model.
     pub t1_model: Option<String>,
+}
+
+/// The `[memory]` table: settings for shared memory commands
+/// (docs/memory.md Section 3).
+///
+/// ```toml
+/// [memory]
+/// human_token_cmd = ["security", "find-generic-password", "-a", "me", "-s", "autobahn-human", "-w"]
+/// ```
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryConfig {
+    /// Program and arguments run (without a shell) to read the owner's
+    /// `kind = 'human'` bearer token from stdout. Never prints or logs the
+    /// token.
+    #[serde(default)]
+    pub human_token_cmd: Option<Vec<String>>,
 }
 
 /// `[gateway].lease_wait_s` when unset.

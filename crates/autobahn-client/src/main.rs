@@ -35,6 +35,9 @@ use autobahn_client::tracker::Tracker;
 /// `autobahn-client journal-sync --project <KEY> --repo <PATH>` copies the
 /// `docs/journal` entries of a project's repository to the server, where
 /// `search_knowledge` finds them; see `journal-sync --help`.
+/// `autobahn-client memory-pending`, `memory-approve` and `memory-verify`
+/// review, approve, retract and verify shared memories using a human actor's
+/// token; see `<cmd> --help`.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -85,6 +88,16 @@ fn main() -> Result<()> {
         Some("review-tier") => std::process::exit(autobahn_client::review_tier::main(&args[2..])),
         // By hand; see `journal-sync --help`.
         Some("journal-sync") => std::process::exit(autobahn_client::journal_sync::main(&args[2..])),
+        // Owner memory approval commands, requiring a human actor's token.
+        Some("memory-pending") => {
+            std::process::exit(autobahn_client::memory_cli::pending_main(&args[2..]))
+        }
+        Some("memory-approve") => {
+            std::process::exit(autobahn_client::memory_cli::approve_main(&args[2..]))
+        }
+        Some("memory-verify") => {
+            std::process::exit(autobahn_client::memory_cli::verify_main(&args[2..]))
+        }
         _ => {}
     }
     tokio::runtime::Builder::new_multi_thread()
