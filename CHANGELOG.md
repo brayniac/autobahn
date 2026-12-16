@@ -47,6 +47,10 @@ package when that version is new.
 
 ### Added
 
+- autobahn-server: `GET /api/memories/context` returns the shared memories to
+  deliver for a task or a checkout: the owner's standing rules first, then what
+  matches the task, in at most 8 KiB and 20 memories. No client calls it yet
+  (AB-1084).
 - autobahn-server: MCP tools for shared memories, which are short facts, rules
   and preferences available to agents on every machine. `write_memory` writes
   or proposes one at `user`, `customer`, `project` or `repository` scope;

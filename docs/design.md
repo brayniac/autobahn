@@ -11135,6 +11135,34 @@ the fields of a hit.
   `push_memory_visible` gives it no `user`-scoped memory. A test in
   `web/mod.rs` reads as that actor, and one in `tests/web.rs` checks the pages.
 
+### Choosing the memories to deliver
+
+`GET /api/memories/context` (`Service::memory_context`,
+`service/memory_context.rs`) returns the memories for one surface: `pickup` or
+`dispatch` with a `task`, or `sync` with a `project` or a `repo`.
+`docs/memory.md` Section 6 has the arguments, the result and the rules. No
+client calls it yet.
+
+- **Place.** A project, its customer and one repository: `repo`, or the
+  project's `repo` without it. `sync` with a `repo` that several visible
+  projects have is a 409 naming them. A project merged into another is not
+  counted, because its repositories stay on its emptied row.
+- **Order.** Standing owner rules (`owner` authority, type `feedback`) first,
+  by scope and then age, in half of the bytes. Then, with a task, the memories
+  that match it, by weighted BM25; without one, the rest by scope, authority
+  and staleness. A memory that does not fit is skipped whole and counted in
+  `omitted_count`, a rule also named in `omitted_owner_rule_ids`.
+- **Bytes.** `ContextMemory::render` in `autobahn-types` writes a memory as it
+  goes into a prompt, with the block tags in its text escaped, and the cap
+  counts those bytes. A client that delivers memories must use it.
+- **The task's query** is at most 24 words, weighted by the field they are in:
+  title, workstream and labels 4, body and acceptance 2, latest handoff 1,
+  times 1.5 for a word with a digit or `_`. Commit ids are left out. On the
+  invented corpus in `tests/fixtures/memory_selection.tsv` it finds 44 of the
+  47 needed memories, and 40 with a long handoff about something else;
+  without weights for the fields those are 44 and 25
+  (`docs/journal/2026-12-15-memory-context.md`).
+
 ## Knowledge search
 
 Knowledge docs, each task's latest non-group handoff, review findings and

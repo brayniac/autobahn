@@ -33,7 +33,7 @@ pub const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
 /// Largest error message, finding, claim or evidence string, in bytes.
 const MAX_TEXT_BYTES: usize = 4 * 1024;
 const MAX_FINDINGS: usize = 100;
-const MAX_PROMPT_SOURCES: usize = 64;
+pub(super) const MAX_PROMPT_SOURCES: usize = 64;
 /// Attempt ids bound per review query, under SQLite's variable limit.
 const IDS_PER_QUERY: usize = 500;
 const MAX_CLAIMS: usize = 200;
@@ -204,7 +204,7 @@ fn check_size(name: &str, v: &str, max: usize) -> Result<()> {
     Ok(())
 }
 
-fn sha256_hex(s: &str) -> String {
+pub(super) fn sha256_hex(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
 

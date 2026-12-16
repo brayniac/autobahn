@@ -393,7 +393,7 @@ impl Target {
 }
 
 /// Parse a value the schema's `CHECK` constrains.
-fn stored<T>(parse: fn(&str) -> Option<T>, text: &str) -> Result<T> {
+pub(super) fn stored<T>(parse: fn(&str) -> Option<T>, text: &str) -> Result<T> {
     parse(text).ok_or_else(|| Error::Other(anyhow::anyhow!("unknown stored value {text:?}")))
 }
 
