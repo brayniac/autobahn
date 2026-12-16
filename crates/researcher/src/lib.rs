@@ -12,6 +12,7 @@ pub mod instance;
 pub mod judge;
 pub mod mirror;
 pub mod oai;
+pub mod papers;
 pub mod plan;
 pub mod portal;
 pub mod post;
