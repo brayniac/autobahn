@@ -359,7 +359,8 @@ counted). Run
 `match eval` counts only verdicts made with the current profiles, and prints
 the verdicts of the papers labelled relevant and of those labelled not
 relevant, then each relevant paper judged `none` and each irrelevant paper
-judged `strong`.
+judged `strong`. Such a file is written by hand, or by
+`match labels --from-feedback` from the leads' answers.
 
 Measured on 2026-12-08 with Qwen3.6-35B-A3B (Q4_K_M, llama-server on an M4
 Max, one request at a time). A prototype script sending a near-identical
@@ -370,6 +371,15 @@ measured 6.9 to 38.6 s and 723 to 1,887 reply tokens, more than the 512
 `match judge` allows. An earlier build of `match judge`, which judged paper
 by paper, averaged 1.6 s per request over 20 pairs (4 papers by 5 profiles):
 2.7 to 4.3 s for each profile's first request, 0.75 to 1.6 s after.
+
+`match labels --from-feedback` writes answered pairs from `feedback` as a
+labels file for `match eval` and `match judge --labels` (one `<paper id>
+<profile> <yes|no>` line per pair, using each pair's latest answer that is not
+`none`, ordered by profile then paper id). Answers for profiles without a
+profile file are left out and named on stderr; an empty profiles directory is
+an error. With `--out FILE` it creates the directory, refuses an existing file,
+and prints the count on stderr; without it the lines go to stdout. No timer
+runs it.
 
 `match digest --model M --out FILE` writes a markdown digest of the pairs
 the model flagged `strong` or `weak` that no earlier digest reported, then
@@ -1166,7 +1176,9 @@ bash tests/scripts.sh
 `tests/contract.rs` runs `match post` and `match feedback`'s calls against
 this repository's autobahn server, in the same process. `tests/autobahn.rs`
 runs them against a fake server that answers from captured responses and can
-fail in ways the real one does not on request.
+fail in ways the real one does not on request. `tests/labels.rs` runs
+`match labels --from-feedback` through the binary and reads what it writes
+with `match eval`.
 
 `tests/scripts.sh` runs `daily.sh`, `backfill.sh` and `post.sh` against a
 fake `researcher` binary in a scratch directory and checks the arguments each

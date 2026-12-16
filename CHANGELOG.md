@@ -7,6 +7,8 @@ package when that version is new.
 
 ## Unreleased
 
+## 0.1.28 - 2026-12-15
+
 ### Upgrading from 0.1.27
 
 - Back up the server's database first (with the backup snippet under "Upgrading
@@ -53,6 +55,12 @@ package when that version is new.
 
 ### Added
 
+- researcher 0.9.3: `match labels --from-feedback` writes answered pairs from
+  `feedback` as a labels file (`<paper id> <profile> <yes|no>`) for `match
+  eval`, using each pair's latest answer that is not `none`, ordered by profile
+  then paper id (AB-1077). Answers for profiles with no profile file are left
+  out and named on stderr. `--out FILE` writes atomically, refuses an existing
+  file, and prints the count on stderr; without it the lines go to stdout.
 - autobahn-server: `search_knowledge` (MCP and `GET /api/search`) now searches
   each task's latest non-group handoff (by markdown section, indexing a tied
   review's `corrected_handoff` in place of the original body) and each review's
@@ -154,7 +162,7 @@ package when that version is new.
   first marker and the delete); if `branch -D` fails, the marker is removed
   only when the branch still exists, leaving another cleanup's marker when the
   branch is already gone (AB-560).
-- researcher 0.9.2: in 0.9.1, `match post` ended the whole run, with no
+- researcher 0.9.3: in 0.9.1, `match post` ended the whole run, with no
   summary, when the first `posted` insert for a pair failed. It now skips that
   pair, creates no task for it, and posts the rest. The run exits 1, or 0 if
   the only failures are pairs judged more than 7 days ago, which the old-pairs
