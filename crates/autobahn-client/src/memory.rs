@@ -639,6 +639,7 @@ pub(crate) fn prepare_dispatch_memories_with_cap(
     let mut dropped_arg_owner_ids = Vec::new();
     let mut dropped_sources_count = 0usize;
     let mut dropped_sources_bytes = 0usize;
+    let mut dropped_sources_owner_ids = Vec::new();
 
     let render_kept = |items: &[ContextMemory], extra_omitted: usize, include_footer: bool| {
         let owners: Vec<ContextMemory> = items
@@ -673,7 +674,36 @@ pub(crate) fn prepare_dispatch_memories_with_cap(
     loop {
         let mut changed = false;
 
-        // 1. Trim for MAX_ARG_PROMPT in reverse priority order.
+        // 1. Enforce max_prompt_sources first so a lower-priority memory that
+        // reuses an already-counted (author, model) is not dropped for
+        // MAX_ARG_PROMPT to make room for a memory that max_prompt_sources
+        // will drop anyway.
+        let mut sources = base_sources.to_vec();
+        let mut next_kept = Vec::with_capacity(kept.len());
+        for m in kept {
+            if m.author.contains('/') {
+                let src = TextSource {
+                    author: m.author.clone(),
+                    model: m.author_model.clone(),
+                };
+                if !sources.contains(&src) {
+                    if sources.len() >= max_sources {
+                        dropped_sources_count += 1;
+                        dropped_sources_bytes += memory_bytes(&m);
+                        if m.tier == 1 {
+                            dropped_sources_owner_ids.push(m.id);
+                        }
+                        changed = true;
+                        continue;
+                    }
+                    sources.push(src);
+                }
+            }
+            next_kept.push(m);
+        }
+        kept = next_kept;
+
+        // 2. Trim for MAX_ARG_PROMPT in reverse priority order.
         if enforce_arg_limit {
             while !kept.is_empty() {
                 let p = render_kept(&kept, dropped_arg_count + dropped_sources_count, true);
@@ -690,34 +720,6 @@ pub(crate) fn prepare_dispatch_memories_with_cap(
                 changed = true;
             }
         }
-
-        // 2. Enforce max_prompt_sources: keep higher-priority memories'
-        // distinct agent (author, model) pairs first and drop lower-priority
-        // ones that would exceed the server's limit.
-        let mut sources = base_sources.to_vec();
-        let mut next_kept = Vec::with_capacity(kept.len());
-        for m in kept {
-            if m.author.contains('/') {
-                let src = TextSource {
-                    author: m.author.clone(),
-                    model: m.author_model.clone(),
-                };
-                if !sources.contains(&src) {
-                    if sources.len() >= max_sources {
-                        dropped_sources_count += 1;
-                        dropped_sources_bytes += memory_bytes(&m);
-                        if m.tier == 1 {
-                            dropped_arg_owner_ids.push(m.id);
-                        }
-                        changed = true;
-                        continue;
-                    }
-                    sources.push(src);
-                }
-            }
-            next_kept.push(m);
-        }
-        kept = next_kept;
 
         if !changed {
             break;
@@ -763,6 +765,12 @@ pub(crate) fn prepare_dispatch_memories_with_cap(
         warnings.push(format!(
             "memories trimmed for max_prompt_sources ({max_sources}): dropped \
              {dropped_sources_count} of {initial_count} ({dropped_sources_bytes} bytes)"
+        ));
+    }
+    if !dropped_sources_owner_ids.is_empty() {
+        warnings.push(format!(
+            "owner rules dropped for max_prompt_sources: {}",
+            dropped_sources_owner_ids.join(", ")
         ));
     }
 
@@ -1152,13 +1160,16 @@ mod tests {
         let codex = worker("codex", &["codex", "exec", "{prompt}"]);
         assert!(check_worker_mcp_isolation(&codex, SERVER, TOKEN).is_err());
 
-        // Antigravity (`antigravity` agent or `agy` binary) always fails.
+        // Antigravity (`antigravity` agent, `agy` binary, or antigravity-stream-json) always fails.
         let agy1 = worker("antigravity", &["agy", "-p", "{prompt}"]);
         assert!(check_worker_mcp_isolation(&agy1, SERVER, TOKEN).is_err());
         let agy2 = worker("agy", &["agy", "-p", "{prompt}"]);
         assert!(check_worker_mcp_isolation(&agy2, SERVER, TOKEN).is_err());
         let agy3 = worker("pi", &["agy", "--no-mcp", "{prompt}"]);
         assert!(check_worker_mcp_isolation(&agy3, SERVER, TOKEN).is_err());
+        let mut agy4 = worker("pi", &["pi", "--no-mcp", "{prompt}"]);
+        agy4.trajectory_format = Some(autobahn_types::ANTIGRAVITY_STREAM.into());
+        assert!(check_worker_mcp_isolation(&agy4, SERVER, TOKEN).is_err());
     }
 
     #[test]
@@ -1359,6 +1370,34 @@ mod tests {
             "{:?}",
             prep.warnings
         );
+
+        // Also test the opposite last_verified_at direction (older created_at
+        // has NEWER last_verified_at) so neither ordering of last_verified_at
+        // can pass by coincidence: o-proj-new must still drop first.
+        let mut t1_old_recent_verify = t1_proj_old.clone();
+        t1_old_recent_verify.last_verified_at = "2026-12-15T00:00:00Z".into();
+        let mut t1_new_old_verify = t1_proj_new.clone();
+        t1_new_old_verify.last_verified_at = "2026-02-01T00:00:00Z".into();
+        let ctx_rev = MemoryContext {
+            owner_rules: vec![t1_old_recent_verify, t1_new_old_verify],
+            agent_memories: vec![],
+            ..ctx
+        };
+        let one_rule_rev_len = render(Some(&PromptMemories::from_slices(
+            std::slice::from_ref(&t1_proj_old),
+            &[],
+            1,
+            true,
+        )))
+        .len();
+        let prep_rev =
+            prepare_dispatch_memories_with_cap(&ctx_rev, &[], true, one_rule_rev_len, true, render);
+        let ids_rev: Vec<&str> = prep_rev
+            .delivered_memories
+            .iter()
+            .map(|d| d.id.as_str())
+            .collect();
+        assert_eq!(ids_rev, vec!["o-proj-old"]);
     }
 
     #[test]
@@ -1434,6 +1473,45 @@ mod tests {
                 .any(|w| w.contains("max_prompt_sources (2)")),
             "{:?}",
             prep.warnings
+        );
+
+        // An agent-authored Tier 1 rule dropped by max_prompt_sources reports
+        // max_prompt_sources rather than MAX_ARG_PROMPT.
+        let o_drop = make_mem(
+            "o-drop",
+            1,
+            1,
+            MemoryScope::Project,
+            MemoryAuthority::Owner,
+            "2026-12-01T00:00:00Z",
+            "2026-12-01T00:00:00Z",
+            "alice/agent-b",
+            Some("m-b"),
+            "owner rule proposed by agent-b",
+        );
+        let ctx_owner = MemoryContext {
+            owner_rules: vec![o_drop],
+            agent_memories: vec![ctx.agent_memories[0].clone()],
+            ..ctx
+        };
+        let prep_owner = prepare_dispatch_memories(&ctx_owner, &base, false, true, |pm| {
+            pm.map(PromptMemories::render).unwrap_or_default()
+        });
+        assert!(
+            prep_owner
+                .warnings
+                .iter()
+                .any(|w| w.contains("owner rules dropped for max_prompt_sources: o-drop")),
+            "{:?}",
+            prep_owner.warnings
+        );
+        assert!(
+            !prep_owner
+                .warnings
+                .iter()
+                .any(|w| w.contains("MAX_ARG_PROMPT")),
+            "{:?}",
+            prep_owner.warnings
         );
     }
 }

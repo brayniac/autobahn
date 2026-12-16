@@ -1505,3 +1505,201 @@ async fn group_refuses_can_accept_worker_and_skips_memories_when_any_worker_inel
     let _ = d.cancel_group(&lead_tracker, &group.group).await;
     let _ = groups::sweep(&d, &s.lead_token).await;
 }
+
+/// An attempt group with an argv-mode worker (`{prompt}` in command) trims
+/// memories to fit `MAX_ARG_PROMPT`, while a stdin-only group (no `{prompt}`)
+/// delivers all memories without trimming.
+#[tokio::test]
+async fn attempt_group_max_arg_prompt_trims_argv_and_keeps_stdin() {
+    let s = setup().await;
+    let owner_rule = s
+        .svc
+        .write_memory(
+            &s.alice,
+            NewMemory {
+                scope: MemoryScope::Project,
+                customer: None,
+                project: Some("NW".into()),
+                repo: None,
+                mem_type: MemoryType::Feedback,
+                authority: Some(MemoryAuthority::Owner),
+                description: "Group trim test owner rule".into(),
+                body: "Keep this Tier 1 rule in argv groups.".into(),
+                source_kind: MemorySourceKind::Conversation,
+                source_ref: "session:group-trim-owner".into(),
+                task: None,
+                expires_with_source_task: false,
+                model: None,
+                reverify_after_days: None,
+                supersedes_id: None,
+                confirm_supersede_owner: false,
+                allow_similar: true,
+                distinct_reason: Some("group trim test".into()),
+                route: MemoryRoute::Api,
+            },
+        )
+        .await
+        .unwrap();
+    let big_agent = s
+        .svc
+        .write_memory(
+            &s.alice,
+            NewMemory {
+                scope: MemoryScope::Project,
+                customer: None,
+                project: Some("NW".into()),
+                repo: None,
+                mem_type: MemoryType::Project,
+                authority: Some(MemoryAuthority::Agent),
+                description: "Staging Postgres group trim notes".into(),
+                body: format!("Staging Postgres details: {}", "x".repeat(3200)),
+                source_kind: MemorySourceKind::Conversation,
+                source_ref: "session:group-trim-agent".into(),
+                task: None,
+                expires_with_source_task: false,
+                model: Some("claude-sonnet-5-5".into()),
+                reverify_after_days: None,
+                supersedes_id: None,
+                confirm_supersede_owner: false,
+                allow_similar: true,
+                distinct_reason: Some("group trim test".into()),
+                route: MemoryRoute::Api,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Base prompt + owner rule fits in 98,304 B; adding the 3.2 KiB agent
+    // memory pushes it over 98,304 B.
+    let padding = "p".repeat(93_500);
+    let task_argv = s
+        .svc
+        .create_task(
+            &s.alice,
+            NewTask {
+                project: "NW".into(),
+                title: "Staging Postgres large group argv task".into(),
+                body: format!("Staging Postgres work:\n{padding}"),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let task_stdin = s
+        .svc
+        .create_task(
+            &s.alice,
+            NewTask {
+                project: "NW".into(),
+                title: "Staging Postgres large group stdin task".into(),
+                body: format!("Staging Postgres work:\n{padding}"),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let pi_bin = fake_binary(&s, "pi-group-trim", "pi");
+    let pi_argv = base_worker(
+        "pi",
+        vec![
+            pi_bin.display().to_string(),
+            "--no-mcp".into(),
+            "{prompt}".into(),
+        ],
+        "WORKER_TOKEN",
+    );
+    let pi_stdin = base_worker(
+        "pi",
+        vec![pi_bin.display().to_string(), "--no-mcp".into()],
+        "WORKER_TOKEN",
+    );
+    let d = dispatcher(&s, true, vec![("pi-argv", pi_argv), ("pi-stdin", pi_stdin)]);
+    let lead_tracker = Tracker::new(&s.base, &s.lead_token);
+
+    // 1. Argv group trims Tier 2 to fit MAX_ARG_PROMPT and keeps Tier 1.
+    let g_argv = d
+        .dispatch_group(
+            &lead_tracker,
+            &task_argv.reference,
+            &s.repo,
+            GroupArgs {
+                workers: vec!["pi-argv".into()],
+                samples: Some(2),
+                base: None,
+                handoff: HandoffChoice::None,
+                repo_url: None,
+            },
+        )
+        .await
+        .unwrap();
+    let job_argv = wait_job_done(&d, &g_argv.jobs[0].id).await;
+    assert_eq!(job_argv.state, JobState::Succeeded, "{job_argv:?}");
+    let prompt_argv = read_job_prompt(&s, &g_argv.jobs[0].id);
+    assert!(prompt_argv.len() <= 96 * 1024, "len={}", prompt_argv.len());
+    assert!(prompt_argv.contains(&owner_rule.id));
+    assert!(!prompt_argv.contains(&big_agent.id));
+    assert!(
+        g_argv
+            .warnings
+            .iter()
+            .any(|w| w.contains("memories trimmed for MAX_ARG_PROMPT: dropped 1 of 2")),
+        "{:?}",
+        g_argv.warnings
+    );
+    let argv_attempts = s
+        .svc
+        .list_attempts(&s.alice, &task_argv.reference)
+        .await
+        .unwrap();
+    assert_eq!(
+        argv_attempts[0].delivered_memories,
+        vec![owner_rule.id.clone()]
+    );
+    assert_eq!(
+        argv_attempts[0].memory_fetch_status,
+        Some(MemoryFetchStatus::Trimmed)
+    );
+
+    // 2. Stdin-only group does NOT trim for MAX_ARG_PROMPT and keeps both memories.
+    let g_stdin = d
+        .dispatch_group(
+            &lead_tracker,
+            &task_stdin.reference,
+            &s.repo,
+            GroupArgs {
+                workers: vec!["pi-stdin".into()],
+                samples: Some(2),
+                base: None,
+                handoff: HandoffChoice::None,
+                repo_url: None,
+            },
+        )
+        .await
+        .unwrap();
+    let job_stdin = wait_job_done(&d, &g_stdin.jobs[0].id).await;
+    assert_eq!(job_stdin.state, JobState::Succeeded, "{job_stdin:?}");
+    let prompt_stdin = read_job_prompt(&s, &g_stdin.jobs[0].id);
+    assert!(prompt_stdin.len() > 96 * 1024, "len={}", prompt_stdin.len());
+    assert!(prompt_stdin.contains(&owner_rule.id));
+    assert!(prompt_stdin.contains(&big_agent.id));
+    let stdin_attempts = s
+        .svc
+        .list_attempts(&s.alice, &task_stdin.reference)
+        .await
+        .unwrap();
+    assert_eq!(
+        stdin_attempts[0].delivered_memories,
+        vec![owner_rule.id, big_agent.id]
+    );
+    assert_eq!(
+        stdin_attempts[0].memory_fetch_status,
+        Some(MemoryFetchStatus::Ok)
+    );
+
+    let _ = d.cancel_group(&lead_tracker, &g_argv.group).await;
+    let _ = d.cancel_group(&lead_tracker, &g_stdin.group).await;
+    let _ = groups::sweep(&d, &s.lead_token).await;
+}

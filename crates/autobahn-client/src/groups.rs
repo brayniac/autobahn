@@ -748,7 +748,7 @@ impl Dispatcher {
         let unique_workers = unique(&slots);
         let any_argv = unique_workers.iter().any(|w| {
             cfg.check_dispatch(w)
-                .is_ok_and(|wc| !wc.command.iter().any(|a| a.contains("{prompt}")))
+                .is_ok_and(|wc| wc.command.iter().any(|a| a.contains("{prompt}")))
         });
         let (prompt, prompt_sources, delivered_memories, memory_arm, memory_fetch_status) =
             if !cfg.memory.enabled {

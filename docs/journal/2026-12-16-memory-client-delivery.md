@@ -27,7 +27,7 @@ Wire `autobahn-client`'s `pickup`, `dispatch`, and `attempt_groups` to fetch sha
   - `JobOptions::memory_enabled: Option<bool>` override for the Stage 1 replay harness.
   - `Spec` and `GroupFile` store `delivered_memories`, `memory_arm` (`AlwaysOn`), and `memory_fetch_status` (defaulted and `skip_serializing_if` for backwards compatibility); `supervisor.rs` uploads them on `NewAttempt`.
   - `dispatch_group` snapshots memories once at `create_group` when every worker in the group passes the MCP check (skipping memories for all slots if any worker is ineligible so all slots share `prompt_sha256`); `add_slots` refuses adding an ineligible worker when the group's prompt carries memories.
-- `crates/autobahn-client/tests/memory_delivery.rs` (13 integration tests) and `crates/autobahn-client/src/memory.rs` (5 unit tests); updated test worker token setup in `tests/dispatch.rs`, `tests/supervisor.rs`, and `tests/interrupt.rs` to set `can_accept: false`.
+- `crates/autobahn-client/tests/memory_delivery.rs` (14 integration tests) and `crates/autobahn-client/src/memory.rs` (6 unit tests); updated test worker token setup in `tests/dispatch.rs`, `tests/supervisor.rs`, and `tests/interrupt.rs` to set `can_accept: false`.
 - `docs/memory.md`, `docs/design.md`, `CHANGELOG.md`.
 
 ## Decisions
@@ -53,7 +53,7 @@ Wire `autobahn-client`'s `pickup`, `dispatch`, and `attempt_groups` to fetch sha
 
 - `cargo fmt --all -- --check`: pass
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`: pass
-- `ulimit -n 4096 && cargo test --locked -p autobahn-client`: pass (all unit and integration tests, including 13 tests in `tests/memory_delivery.rs` and 5 unit tests in `src/memory.rs`)
+- `ulimit -n 4096 && cargo test --locked -p autobahn-client`: pass (all unit and integration tests, including 14 tests in `tests/memory_delivery.rs` and 6 unit tests in `src/memory.rs`)
 
 ## Left to do
 
