@@ -278,13 +278,14 @@ pub struct Server {
 impl Server {
     /// Listen on `addr` and answer `/stream` from the database at
     /// `db_path`, opened read-only once per worker thread. The progress
-    /// pages answer 404.
+    /// pages and `/papers` answer 404.
     pub fn start(db_path: &Path, addr: &str) -> Result<Self> {
         Self::start_with(db_path, addr, None)
     }
 
     /// As [`Server::start`], and with `portal`, also answer the progress
-    /// pages (`/`, `/days`, `/day/<date>`; see [`crate::portal`]).
+    /// pages (`/`, `/days`, `/day/<date>`; see [`crate::portal`]) and
+    /// `/papers` ([`crate::papers`]).
     pub fn start_with(db_path: &Path, addr: &str, portal: Option<Portal>) -> Result<Self> {
         // Fail at start, not on the first request, if the database is unusable.
         drop(open_read_only(db_path)?);
@@ -375,7 +376,7 @@ fn respond(db: &Db, portal: Option<&Portal>, request: tiny_http::Request) {
         )
     } else if path != "/stream" {
         let msg = if portal.is_some() {
-            "not found; the endpoints are /, /days, /day/<YYYY-MM-DD> and /stream"
+            "not found; the endpoints are /, /days, /day/<YYYY-MM-DD>, /papers and /stream"
         } else {
             "not found; the only endpoint is /stream"
         };

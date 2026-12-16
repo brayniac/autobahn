@@ -5,8 +5,8 @@ exist. Step 1 of the build order exists: the profile `autobahn` key, schema
 v11 (`posted`, `feedback`), `match post`, `match feedback`, and `daily.sh`
 running them when `[autobahn] post_from` is set. So does step 3,
 `match labels --from-feedback`, which writes the answers as a labels file for
-`match eval`. Of the web pages, the progress-by-day page exists ("Web UI"
-below). The rest of the feedback loop and the other pages do not.
+`match eval`. Of the web pages, the progress-by-day page and the papers page exist
+("Web UI" below). The rest of the feedback loop and the other pages do not.
 
 ## Goal
 
@@ -337,7 +337,8 @@ instance's `[judge] model`.
 Pages:
 
 - **Papers:** the metadata, newest first, with search by title, author,
-  category and date, and each paper's verdicts.
+  category and date, and each paper's verdicts. Built as `/papers`; the
+  README's "Papers page" describes it.
 - **Progress (rest):** what the page by day does not show:
   - the current or last judge run: pairs done and total, and server URL;
   - the mirror's PDF count against its target;
@@ -367,9 +368,10 @@ ALTER of an existing table. `posted.verdict` becomes `strong` when a weak
 flag turns strong and its raise is done or not needed (the task was
 already at priority 2 or lower, or is absent from a project the actor can
 see), and is set to the flag's verdict before each `create_task`, so it is
-the verdict the task's priority was last set for. Paper search may need an
-FTS5 table as well; a LIKE search scans all 1.08M rows. The bundled SQLite
-(libsqlite3-sys 0.40.0) is built with FTS5.
+the verdict the task's priority was last set for. Paper search has no FTS5
+table: a LIKE search that matches nothing reads all 1.08M rows in 0.7 s
+(README, "Papers page"). The bundled SQLite (libsqlite3-sys 0.40.0) is built
+with FTS5 if that becomes too slow.
 
 ## Build order
 
@@ -378,7 +380,7 @@ FTS5 table as well; a LIKE search scans all 1.08M rows. The bundled SQLite
    recorded responses.
 2. The progress-by-day page: built, from the schema-11 tables.
 3. `match labels --from-feedback`: built.
-4. The papers list and search page.
+4. The papers list and search page: built, with no schema change.
 5. `runs` and the rest of the progress page.
 6. Digest, paper and feedback pages, with the web feedback form.
 7. The recall sample, once leads are answering flags.

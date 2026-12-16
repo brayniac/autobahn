@@ -1,6 +1,7 @@
 //! The progress pages of `researcher serve`: `/` (also `/days`) and
 //! `/day/<date>`. Server-side HTML from the read-only database, with no
-//! JavaScript.
+//! JavaScript. [`route`] also answers `/papers`, which [`crate::papers`]
+//! renders.
 //!
 //! `/` has the judge's activity, totals of papers and flags for the last 7
 //! and 30 days and all time, two calendar heatmaps (papers per day and flags
@@ -31,6 +32,7 @@ use crate::db::Db;
 use crate::harvest::DEFAULT_REFRESH_DAYS;
 use crate::heatmap::{self, LEVELS, SIZE, STEP};
 use crate::judge::{self, Prompt};
+use crate::papers;
 use crate::plan::{ANNOUNCE_DAYS, DayState, day_state};
 use crate::post::{self, PostPlan};
 
@@ -327,7 +329,7 @@ pub fn parse_days_query(query: &str) -> Result<DaysQuery> {
 
 /// Decode one name or value of a query string as a form sends it: `+` is
 /// a space and `%XX` a byte, and the bytes must be UTF-8.
-fn decode(s: &str) -> Result<String> {
+pub(crate) fn decode(s: &str) -> Result<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -352,7 +354,7 @@ fn decode(s: &str) -> Result<String> {
 
 /// Percent-encode `s` for a query value or a path segment: everything but
 /// ASCII letters, digits and `-._~`.
-fn encode(s: &str) -> String {
+pub(crate) fn encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
@@ -367,7 +369,7 @@ fn encode(s: &str) -> String {
 /// A `YYYY-MM-DD` date in years [`MIN_YEAR`] to [`MAX_YEAR`]. chrono's
 /// `%Y` also takes a sign and more digits, and arithmetic on dates near
 /// its limits panics, so the year is bounded here.
-fn parse_day(s: &str) -> Result<NaiveDate> {
+pub(crate) fn parse_day(s: &str) -> Result<NaiveDate> {
     let d = NaiveDate::parse_from_str(s, "%Y-%m-%d")
         .ok()
         .with_context(|| format!("not a date (YYYY-MM-DD): {s:?}"))?;
@@ -391,6 +393,10 @@ pub fn route(db: &Db, portal: &Portal, path: &str, query: &str) -> Option<Page> 
         parse_days_query(query)
             .map_err(|e| (400, e))
             .and_then(|q| days_page(db, portal, &q, now))
+    } else if path == "/papers" {
+        papers::parse_query(query)
+            .map_err(|e| (400, e))
+            .and_then(|q| papers::page(db, portal, &q).map_err(|e| (500, e)))
     } else {
         let day = path.strip_prefix("/day/")?;
         if !query.is_empty() {
@@ -440,14 +446,14 @@ const MIN_YEAR: i32 = 1000;
 const MAX_YEAR: i32 = 9999;
 
 /// What a page needs from the portal and the profiles directory.
-struct PageContext<'a> {
-    model: &'a str,
-    prompts: Vec<Prompt>,
+pub(crate) struct PageContext<'a> {
+    pub(crate) model: &'a str,
+    pub(crate) prompts: Vec<Prompt>,
     /// The autobahn project of each profile that has one.
     projects: BTreeMap<String, String>,
 }
 
-fn context(portal: &Portal) -> Result<PageContext<'_>> {
+pub(crate) fn context(portal: &Portal) -> Result<PageContext<'_>> {
     let model = portal.model.as_deref().ok_or(NoModel)?;
     let prompts = judge::load_prompts(&portal.profiles, &[])?;
     let projects = judge::profile_projects(&portal.profiles)?;
@@ -510,7 +516,7 @@ fn papers_stored(db: &Db) -> Result<i64> {
 }
 
 /// The current prompt hash of each profile.
-fn current(prompts: &[Prompt]) -> HashMap<&str, &str> {
+pub(crate) fn current(prompts: &[Prompt]) -> HashMap<&str, &str> {
     prompts
         .iter()
         .map(|p| (p.profile.as_str(), p.hash.as_str()))
@@ -1016,7 +1022,7 @@ fn days_page(
     let mut h = head("researcher: progress", refresh);
     let _ = write!(
         h,
-        "<h1>Progress</h1>\n<p class=now>{}</p>\n<p class=meta>Model {}; {} profiles. {}{}</p>\n",
+        "<p><a href=\"/papers\">Papers</a></p>\n<h1>Progress</h1>\n<p class=now>{}</p>\n<p class=meta>Model {}; {} profiles. {}{}</p>\n",
         esc(&now_line(&act, left, now)),
         esc(model),
         prompts.len(),
@@ -1482,10 +1488,12 @@ form.filters{margin:.4rem 0}form.filters label{margin-right:.6rem}\
 table.flags{border-collapse:collapse;width:100%;font-size:.92em}\
 table.flags th,table.flags td{text-align:left;padding:.2rem .4rem;border-bottom:1px solid #e5e5e5;\
 vertical-align:top}table.flags th a{color:inherit}tr.weak td{color:#555}\
-.awaiting{color:#a60}nav.pages{margin:.5rem 0}";
+.awaiting{color:#a60}nav.pages{margin:.5rem 0}\
+ul.papers{list-style:none;padding:0}ul.papers>li{border-top:1px solid #e5e5e5;padding:.4rem 0}\
+ul.verdicts{margin:.2rem 0}ul.verdicts li{margin:.1rem 0}";
 
 /// The head of a page, with a meta refresh when `refresh` is set.
-fn head(title: &str, refresh: bool) -> String {
+pub(crate) fn head(title: &str, refresh: bool) -> String {
     format!(
         "<!doctype html>\n<html lang=en>\n<head>\n<meta charset=utf-8>\n\
          <meta name=viewport content=\"width=device-width, initial-scale=1\">\n\

@@ -168,9 +168,13 @@ enum Command {
     /// filtered by project=, verdict=<strong|weak>,
     /// task=<posted|awaiting|none> and q=<title text>, 200 rows per
     /// page=<n>. GET /day/<YYYY-MM-DD> lists every strong and weak flag of
-    /// that day by profile. The pages reload every 30 s, except a filtered,
-    /// sorted or paged /. They read profiles from the profiles directory on
-    /// every request, and answer 503 when no model is set.
+    /// that day by profile. GET /papers lists stored papers newest
+    /// submission first (50 per page, excluding deleted and untitled rows)
+    /// with their verdicts and arXiv links, filtered by title=, author=,
+    /// category=, since=<YYYY-MM-DD>, until=<YYYY-MM-DD> and page=<n>, with
+    /// no auto-reload. The other pages reload every 30 s, except a filtered,
+    /// sorted or paged /. All pages read profiles from the profiles directory
+    /// on every request, and answer 503 when no model is set.
     ///
     /// The database is opened read-only and must already be at this
     /// binary's schema version. Runs until killed.

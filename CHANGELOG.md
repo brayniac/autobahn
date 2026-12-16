@@ -47,6 +47,11 @@ package when that version is new.
 
 ### Added
 
+- researcher 0.9.4: `researcher serve` adds `GET /papers`, listing stored
+  papers newest submission first (50 per page, excluding deleted and
+  untitled rows) with each paper's verdicts under the current prompts, arXiv
+  links, Previous/Next paging, and search by `title`, `author`, `category`,
+  `since` and `until` (`/` links to it; AB-575).
 - autobahn-server: `GET /api/memories/context` returns the shared memories to
   deliver for a task or a checkout: the owner's standing rules first, then what
   matches the task, in at most 8 KiB and 20 memories. No client calls it yet
