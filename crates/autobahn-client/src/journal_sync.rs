@@ -83,7 +83,7 @@ pub async fn sync(
                 state.project
             )
         })?;
-    let remote_url = redact_repo_url(&repo.git(&["remote", "get-url", &remote]).await?);
+    let remote_url = redact_repo_url(&repo.git(&["remote", "get-url", "--", &remote]).await?);
     let (branch, commit) = repo.remote_default_branch_now(&remote).await?;
     if let Some(synced) = &state.synced
         && !force

@@ -275,3 +275,33 @@ async fn catch_up_reports_a_sync_by_counts() {
     assert_eq!(e.data["commit"], C1);
     assert!(!e.data.to_string().contains("docs/journal"));
 }
+
+#[tokio::test]
+async fn incremental_syncs_cannot_exceed_the_total_byte_limit() {
+    let (svc, a) = world().await;
+    let count = autobahn_types::journal::MAX_TOTAL_BYTES / MAX_ENTRY_BYTES;
+    let chunk = "x".repeat(MAX_ENTRY_BYTES);
+    let first: Vec<_> = (0..count)
+        .map(|i| entry(&format!("e{i:03}"), &chunk))
+        .collect();
+    svc.sync_journal(&a, "WEB", &at(C1, None, first))
+        .await
+        .unwrap();
+
+    // Keeping all existing entries (body: None) and adding one more byte
+    // exceeds MAX_TOTAL_BYTES across stored + incoming entries.
+    let mut second: Vec<_> = (0..count)
+        .map(|i| kept(&format!("e{i:03}"), &chunk))
+        .collect();
+    second.push(entry("extra", "y"));
+    let err = svc
+        .sync_journal(&a, "WEB", &at(C2, Some(C1), second))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)), "{err}");
+    assert!(err.to_string().contains("the limit is"), "{err}");
+
+    let state = svc.journal_state(&a, "WEB").await.unwrap();
+    assert_eq!(state.synced.as_ref().unwrap().commit, C1);
+    assert_eq!(state.entries.len(), count);
+}

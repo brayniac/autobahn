@@ -115,19 +115,30 @@ impl Service {
             )));
         }
 
-        let rows: Vec<(String, String, String)> =
-            sqlx::query_as("SELECT path, id, sha256 FROM journal_entries WHERE project_id = ?")
-                .bind(&p.id)
-                .fetch_all(&mut *tx)
-                .await?;
-        let mut old: HashMap<String, (String, String)> = rows
+        let rows: Vec<(String, String, String, i64)> = sqlx::query_as(
+            "SELECT path, id, sha256, LENGTH(CAST(body AS BLOB)) \
+             FROM journal_entries WHERE project_id = ?",
+        )
+        .bind(&p.id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut old: HashMap<String, (String, String, usize)> = rows
             .into_iter()
-            .map(|(path, id, sha256)| (path, (id, sha256)))
+            .map(|(path, id, sha256, len)| (path, (id, sha256, len.max(0) as usize)))
             .collect();
         let mut ack = JournalSyncAck::default();
+        let mut total_bytes: usize = 0;
         for e in &new.entries {
             let before = old.remove(&e.path);
-            if before.as_ref().is_some_and(|(_, h)| *h == e.sha256) {
+            if let Some((_, h, len)) = &before
+                && *h == e.sha256
+            {
+                total_bytes = total_bytes.saturating_add(*len);
+                if total_bytes > MAX_TOTAL_BYTES {
+                    return Err(Error::Invalid(format!(
+                        "{total_bytes} bytes of journal entries; the limit is {MAX_TOTAL_BYTES}"
+                    )));
+                }
                 ack.unchanged += 1;
                 continue;
             }
@@ -138,10 +149,16 @@ impl Service {
                     e.path
                 )));
             };
+            total_bytes = total_bytes.saturating_add(body.len());
+            if total_bytes > MAX_TOTAL_BYTES {
+                return Err(Error::Invalid(format!(
+                    "{total_bytes} bytes of journal entries; the limit is {MAX_TOTAL_BYTES}"
+                )));
+            }
             let meta = entry_meta(body);
             let title = meta.title.unwrap_or_else(|| file_stem(&e.path).to_string());
             let id = match before {
-                Some((id, _)) => {
+                Some((id, _, _)) => {
                     ack.changed += 1;
                     delete_indexed_sections(&mut tx, "journal", &id).await?;
                     id
@@ -173,7 +190,7 @@ impl Service {
             insert_titled_sections(&mut tx, "journal", &id, &title, entry_text(body)).await?;
         }
         ack.removed = old.len();
-        for (id, _) in old.values() {
+        for (id, _, _) in old.values() {
             delete_journal_entry(&mut tx, id).await?;
         }
 

@@ -61,9 +61,6 @@ package when that version is new.
   `project_brief` and `export` do not show them. New routes `GET` and `POST
   /api/projects/{KEY}/journal`, and a `journal_synced` event in `catch_up`
   (AB-584).
-
-### Added
-
 - `training-export` writes `groups.jsonl`: one record per attempt group with
   a selection, in any state (an `abandoned` group with a selection is
   written and carries `"state": "abandoned"`). Each record has the group's
