@@ -18,7 +18,10 @@ use researcher::db::Db;
 use researcher::post::{self, FeedbackReport, PostPlan, PostReport};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::io::Read;
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 
 /// A server with the project NET, which `lead/claude-code` and
@@ -26,6 +29,9 @@ use std::path::{Path, PathBuf};
 /// HIDDEN of a customer neither belongs to.
 struct Server {
     rt: tokio::runtime::Runtime,
+    /// What serves the connections, apart from `rt`, which runs the
+    /// service's database. None while the server is stopped.
+    serving: RefCell<Option<tokio::runtime::Runtime>>,
     svc: Service,
     url: String,
     lead: String,
@@ -35,19 +41,8 @@ struct Server {
 impl Server {
     fn start() -> Server {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let (svc, url, lead, finder) = rt.block_on(async {
+        let (svc, lead, finder) = rt.block_on(async {
             let svc = Service::open("sqlite::memory:").await.unwrap();
-            let app = api::router(
-                svc.clone(),
-                api::Config {
-                    allowed_hosts: vec![],
-                    metrics_exclude_projects: vec![],
-                    ui_exclude_projects: vec![],
-                },
-            );
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             for (user, customer, project) in
                 [("lead", "example", "NET"), ("other", "elsewhere", "HIDDEN")]
             {
@@ -63,15 +58,31 @@ impl Server {
                 .await
                 .unwrap();
             let (_, finder) = svc.create_token("lead", Some("finder"), "").await.unwrap();
-            (svc, url, lead, finder)
+            (svc, lead, finder)
         });
+        let (serving, url) = serve(&svc, "127.0.0.1:0");
         Server {
             rt,
+            serving: RefCell::new(Some(serving)),
             svc,
             url,
             lead,
             finder,
         }
+    }
+
+    /// Stop serving: the listener and every open connection are closed, as
+    /// when the process is stopped. The database is kept.
+    fn stop(&self) {
+        let serving = self.serving.take().expect("the server is running");
+        serving.shutdown_timeout(std::time::Duration::from_secs(5));
+    }
+
+    /// Serve again at the same address, with no MCP sessions.
+    fn restart(&self) {
+        let (serving, url) = serve(&self.svc, self.url.strip_prefix("http://").unwrap());
+        assert_eq!(url, self.url);
+        assert!(self.serving.replace(Some(serving)).is_none());
     }
 
     fn finder(&self) -> Client {
@@ -114,6 +125,58 @@ impl Server {
             json!({"task": task_ref, "summary": summary}),
         );
     }
+}
+
+/// Serve `svc` at `addr` on a runtime of its own. Returns the runtime and
+/// the url.
+fn serve(svc: &Service, addr: &str) -> (tokio::runtime::Runtime, String) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let url = rt.block_on(async {
+        let app = api::router(
+            svc.clone(),
+            api::Config {
+                allowed_hosts: vec![],
+                metrics_exclude_projects: vec![],
+                ui_exclude_projects: vec![],
+            },
+        );
+        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    });
+    (rt, url)
+}
+
+/// A TCP forwarder to `server`, which accepts a connection whether or not
+/// the server is up. While it is down the connection is closed with no
+/// response once a request arrives. Returns the forwarder's url.
+fn forwarder(server: &Server) -> String {
+    let to = server.url.strip_prefix("http://").unwrap().to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let client = client.unwrap();
+            let to = to.clone();
+            std::thread::spawn(move || {
+                let Ok(upstream) = TcpStream::connect(&to) else {
+                    let _ = (&client).read(&mut [0; 64 * 1024]);
+                    return;
+                };
+                std::thread::scope(|s| {
+                    for (from, to) in [(&client, &upstream), (&upstream, &client)] {
+                        s.spawn(move || {
+                            let _ = std::io::copy(&mut &*from, &mut &*to);
+                            let _ = from.shutdown(Shutdown::Both);
+                            let _ = to.shutdown(Shutdown::Both);
+                        });
+                    }
+                });
+            });
+        }
+    });
+    url
 }
 
 /// A researcher database.
@@ -160,19 +223,31 @@ impl Finder {
     /// `match post`, `hour` hours after the first run: a row attempted less
     /// than 30 minutes before is not tried again.
     fn post(&self, server: &Server, hour: i64) -> PostReport {
-        let plan = PostPlan {
+        let now = t0() + TimeDelta::hours(hour);
+        let mut db = Db::open(&self.path).unwrap();
+        let r = post::run_post(&mut db, || Ok(server.finder()), &self.plan(), || now).unwrap();
+        assert_eq!(r.failed, 0, "a call failed");
+        r
+    }
+
+    fn plan(&self) -> PostPlan {
+        PostPlan {
             post_from: NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
             projects: BTreeMap::from([("paging".to_string(), "NET".to_string())]),
             prompts: BTreeMap::from([("paging".to_string(), "hash1".to_string())]),
             model: "m".to_string(),
             skip_old: false,
             dry_run: false,
-        };
-        let now = t0() + TimeDelta::hours(hour);
-        let mut db = Db::open(&self.path).unwrap();
-        let r = post::run_post(&mut db, || Ok(server.finder()), &plan, || now).unwrap();
-        assert_eq!(r.failed, 0, "a call failed");
-        r
+        }
+    }
+
+    /// `posted` rows, and those with a task ref.
+    fn rows(&self) -> (i64, i64) {
+        self.conn()
+            .query_row("SELECT count(*), count(task_ref) FROM posted", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
     }
 
     fn feedback(&self, server: &Server) -> FeedbackReport {
@@ -396,6 +471,55 @@ fn not_found_is_told_apart_by_the_project() {
         Some((post::MISSING_SOURCE.to_string(), "none".to_string(), None))
     );
     assert_eq!(finder.answer("HIDDEN-1"), None);
+}
+
+/// Stop the server once a `match post` run over 8 pairs, connected through
+/// `url`, has posted 2. The run ends after 3 more pairs. With the server
+/// back, the next run posts the 3 pairs not reached, and one 30 minutes or
+/// more later the 3 that failed, each once.
+fn a_server_stopped_mid_run(server: &Server, url: &str) {
+    let finder = Finder::new();
+    for i in 1..=8 {
+        finder.flag(&format!("2612.{i:05}"), "weak");
+    }
+    let mut db = Db::open(&finder.path).unwrap();
+    let connect = || Client::connect(url, &server.finder);
+    // The clock is read before each pair.
+    let clock = || {
+        if finder.rows().1 == 2 && server.serving.borrow().is_some() {
+            server.stop();
+        }
+        t0()
+    };
+    let r = post::run_post(&mut db, connect, &finder.plan(), clock).unwrap();
+    assert!(r.stopped, "{r:?}");
+    assert_eq!((r.created, r.failed), (2, 3));
+    assert_eq!(finder.rows(), (5, 2));
+
+    server.restart();
+    let soon = || t0() + TimeDelta::minutes(2);
+    let r = post::run_post(&mut db, connect, &finder.plan(), soon).unwrap();
+    assert_eq!((r.stopped, r.created, r.failed), (false, 3, 0));
+    let later = || t0() + TimeDelta::minutes(30);
+    let r = post::run_post(&mut db, connect, &finder.plan(), later).unwrap();
+    assert_eq!((r.stopped, r.created, r.failed), (false, 3, 0));
+    assert_eq!(finder.rows(), (8, 8));
+    assert_eq!(server.count(), 8);
+}
+
+/// autobahn stopped during a run: its port refuses connections.
+#[test]
+fn a_server_stopped_mid_run_ends_the_run() {
+    let server = Server::start();
+    a_server_stopped_mid_run(&server, &server.url);
+}
+
+/// autobahn stopped during a run, behind a forwarder that still accepts:
+/// each call's connection is closed with no response.
+#[test]
+fn a_server_stopped_mid_run_behind_a_forwarder_ends_the_run() {
+    let server = Server::start();
+    a_server_stopped_mid_run(&server, &forwarder(&server));
 }
 
 #[test]

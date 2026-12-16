@@ -379,6 +379,12 @@ impl Db {
         Self::init(conn)
     }
 
+    /// Wait up to `timeout` for a locked database, in place of the 30
+    /// seconds [`Db::open`] sets. Tests of a held lock shorten it.
+    pub fn set_busy_timeout(&self, timeout: std::time::Duration) -> Result<()> {
+        Ok(self.conn.busy_timeout(timeout)?)
+    }
+
     /// Wrap a connection opened read-only by `serve`, without the schema
     /// check and migration of [`Db::open`]; the caller has checked the
     /// version.

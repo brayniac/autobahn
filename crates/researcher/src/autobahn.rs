@@ -32,21 +32,33 @@ pub enum CallError {
     /// The tool ran and returned an error (`isError: true`), e.g.
     /// `not found: task "X-1"`.
     Tool { tool: String, message: String },
-    /// A failure that would apply to every call: the connection failed, the
-    /// request timed out, or the status was 5xx, 401 (a refused token), 404
-    /// (an expired session, or no `/mcp` at the url) or 429.
+    /// A failure that would apply to every call: the connection failed or
+    /// closed before a response, the request timed out, or the status was
+    /// 5xx, 401 (a refused token), 404 (an expired session, or no `/mcp` at
+    /// the url) or 429.
     Unreachable(anyhow::Error),
     /// Any other HTTP status that is not a success.
     Http { status: u16, error: anyhow::Error },
     /// Anything else: a JSON-RPC error, a body that could not be read or
-    /// parsed, another network error (e.g. a connection closed with no
-    /// response), or a local error.
+    /// parsed (e.g. a connection closed partway through it), or a local
+    /// error.
     Transport(anyhow::Error),
 }
 
 impl CallError {
-    /// A failed send or body read.
-    fn request(e: reqwest::Error) -> Self {
+    /// A request that got no response. `is_request` is how reqwest reports a
+    /// connection closed before the response head, as by a server being
+    /// restarted; it is neither `is_connect` nor `is_timeout`.
+    fn send(e: reqwest::Error) -> Self {
+        if e.is_connect() || e.is_timeout() || e.is_request() {
+            CallError::Unreachable(e.into())
+        } else {
+            CallError::Transport(e.into())
+        }
+    }
+
+    /// A failed read of a response body.
+    fn body(e: reqwest::Error) -> Self {
         if e.is_connect() || e.is_timeout() {
             CallError::Unreachable(e.into())
         } else {
@@ -183,7 +195,7 @@ impl Client {
                 .header("Mcp-Session-Id", s)
                 .header("MCP-Protocol-Version", PROTOCOL_VERSION);
         }
-        let resp = req.send().map_err(CallError::request)?;
+        let resp = req.send().map_err(CallError::send)?;
         let status = resp.status();
         let header = |name: &str| {
             resp.headers()
@@ -198,7 +210,7 @@ impl Client {
             let body = resp.text().unwrap_or_default();
             return Err(CallError::status(status, &body));
         }
-        let body = resp.text().map_err(CallError::request)?;
+        let body = resp.text().map_err(CallError::body)?;
         Ok((session, body, content_type))
     }
 
