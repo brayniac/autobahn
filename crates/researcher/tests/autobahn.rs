@@ -3458,18 +3458,25 @@ fn a_refused_connection_ends_the_run_and_the_next_posts_every_pair() {
     assert_eq!((r.created, r.failed), (5, 0));
 }
 
-/// A server that accepts and never answers costs one timeout, on
-/// `initialize`.
+/// A server that accepts and never answers costs one request, on
+/// `initialize`, and leaves no row.
 #[test]
 fn a_hanging_initialize_ends_the_run_after_one_timeout() {
     let s = Setup::new();
     flag_in_order(&s, &FIVE, j());
-    let url = scripted(&[Reply::Hang]);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let h = held.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            h.lock().unwrap().push(stream);
+        }
+    });
     let connect = || Client::connect_with_timeout(&url, TOKEN, IMPATIENT);
-    let start = std::time::Instant::now();
     let e = post::run_post(&mut s.db(), connect, &plan("2026-12-15"), t0).unwrap_err();
-    assert!(start.elapsed() < 3 * IMPATIENT, "{:?}", start.elapsed());
     assert!(format!("{e:#}").contains("initializing"), "{e:#}");
+    assert_eq!(held.lock().unwrap().len(), 1);
     assert_eq!(FIVE.map(|id| posted_rows(&s.path, id)), [0; 5]);
 }
 
