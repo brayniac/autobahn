@@ -209,7 +209,8 @@ pub(super) struct DocData {
 }
 
 /// `/` and `/overview.json`: every project the UI shows, with its status
-/// badge and counts, and the heatmaps over those projects.
+/// badge and counts, recent memory activations (last 14 days), and the
+/// heatmaps over those projects.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct OverviewData {
@@ -218,6 +219,41 @@ pub(super) struct OverviewData {
     /// Active projects first, then paused and done ones, each group by key.
     pub projects: Vec<OverviewRow>,
     pub heatmaps: Heatmaps,
+    /// Recent activations of `owner` and `user`-scoped memories (last 14
+    /// days), newest first. `user`-scoped activations omit their description.
+    pub memory_activations: Vec<MemoryActivationRow>,
+}
+
+/// One recent activation of an `owner` or `user`-scoped memory on `/`, shown
+/// for 14 days (docs/memory.md Section 3). `description` is always `None` for
+/// `user`-scoped activations.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct MemoryActivationRow {
+    /// Activation time, formatted by `ts::fmt` (UTC).
+    pub at: String,
+    /// `rel_age` of `at`.
+    pub age: String,
+    /// `user`, `customer`, `project` or `repository`.
+    pub scope: String,
+    /// Human-readable target (`project NW`, `customer northwind`,
+    /// `repository github.com/... (northwind)`, or `user`).
+    pub target: String,
+    /// Project key when `scope == "project"`, for linking to `/p/KEY`.
+    pub project: Option<String>,
+    /// Approving actor (`actor_names.display`).
+    pub actor: String,
+    /// Approval route (`api` or `autobahn-admin`).
+    pub route: String,
+    /// Activated memory id(s).
+    pub memory_ids: Vec<String>,
+    /// Set when activations came from an import batch.
+    pub batch_id: Option<String>,
+    /// Number of memories in this activation item (1 for single, N for batch).
+    pub count: usize,
+    /// Description of a non-`user` single activation; `None` for
+    /// `user`-scoped activations and import batches.
+    pub description: Option<String>,
 }
 
 /// A project's status badge: the text it shows, its CSS class and the reason
@@ -460,6 +496,7 @@ mod tests {
             HeatDay::decl(&cfg),
             Heatmaps::decl(&cfg),
             OverviewData::decl(&cfg),
+            MemoryActivationRow::decl(&cfg),
             OverviewBadge::decl(&cfg),
             OverviewRow::decl(&cfg),
             PeriodLink::decl(&cfg),

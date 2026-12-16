@@ -4696,3 +4696,163 @@ async fn task_page_group_shows_replaced_slot_and_escaped_abandon_reason() {
     assert!(got.contains("no &#60;i&#62;good&#60;/i&#62;"), "{got}");
     assert!(!got.contains("<i>good"), "{got}");
 }
+
+#[tokio::test]
+async fn overview_shows_memory_activations_without_user_description_and_outside_badges() {
+    use autobahn_server::model::{MemoryAuthority, MemoryScope, MemorySourceKind, MemoryType};
+    use autobahn_server::service::{MemoryRoute, NewMemory};
+
+    const DAY: i64 = 86_400_000;
+    let clock = Clock::manual(1_800_000_000_000);
+    let svc = Service::open_with_clock("sqlite::memory:", clock.clone())
+        .await
+        .unwrap();
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "WEB", "Website", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&alice, "acme", "SECRET", "Secret", "", None)
+        .await
+        .unwrap();
+    let app = api::router(
+        svc.clone(),
+        api::Config {
+            allowed_hosts: vec![],
+            metrics_exclude_projects: vec![],
+            ui_exclude_projects: vec!["SECRET".into()],
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let w = World {
+        base,
+        svc: svc.clone(),
+        token: String::new(),
+    };
+
+    let base_mem = |scope: MemoryScope, desc: &str| NewMemory {
+        scope,
+        customer: None,
+        project: None,
+        repo: None,
+        mem_type: MemoryType::Feedback,
+        authority: Some(MemoryAuthority::Owner),
+        description: desc.into(),
+        body: format!("Body for {desc}"),
+        source_kind: MemorySourceKind::Conversation,
+        source_ref: "session:private-ref".into(),
+        task: None,
+        expires_with_source_task: false,
+        model: None,
+        reverify_after_days: None,
+        supersedes_id: None,
+        confirm_supersede_owner: false,
+        allow_similar: true,
+        distinct_reason: Some("test".into()),
+        route: MemoryRoute::Api,
+    };
+
+    // 1. User-scoped activation via api -> shown WITHOUT description, body, or source_ref!
+    let user_m = svc
+        .write_memory(&alice, base_mem(MemoryScope::User, "secret-personal-desc"))
+        .await
+        .unwrap();
+    // 2. Project-scoped owner activation on visible WEB via autobahn-admin -> shown WITH description.
+    clock.advance(1000);
+    let web_m = svc
+        .write_memory(
+            &alice,
+            NewMemory {
+                project: Some("WEB".into()),
+                route: MemoryRoute::Admin,
+                ..base_mem(MemoryScope::Project, "Visible WEB owner rule")
+            },
+        )
+        .await
+        .unwrap();
+    // 3. Project-scoped owner activation on hidden SECRET -> excluded from web UI.
+    clock.advance(1000);
+    let secret_m = svc
+        .write_memory(
+            &alice,
+            NewMemory {
+                project: Some("SECRET".into()),
+                ..base_mem(MemoryScope::Project, "Hidden SECRET owner rule")
+            },
+        )
+        .await
+        .unwrap();
+    // 4. Import batch of 2 rules on WEB -> grouped as one row with count 2 and batch_id.
+    clock.advance(1000);
+    let mut batch_ids = Vec::new();
+    for file in ["one.md", "two.md"] {
+        let m = svc
+            .write_memory(
+                &alice,
+                NewMemory {
+                    project: Some("WEB".into()),
+                    source_kind: MemorySourceKind::Import,
+                    source_ref: format!("import:imp-7:{file}"),
+                    ..base_mem(MemoryScope::Project, &format!("Batch {file}"))
+                },
+            )
+            .await
+            .unwrap();
+        batch_ids.push(m.id);
+    }
+
+    let ov = json(&w, "/overview.json").await;
+    // WEB has no tasks: memory_activated must stay out of overview badges and attention count.
+    let web_row = ov["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["key"] == "WEB")
+        .unwrap();
+    assert_eq!(web_row["badge"]["label"], "Quiet");
+    assert_eq!(web_row["attention"], 0);
+
+    let acts = ov["memory_activations"].as_array().unwrap();
+    assert_eq!(acts.len(), 3, "{acts:?}");
+
+    let u = acts
+        .iter()
+        .find(|a| a["memory_ids"] == serde_json::json!([user_m.id]))
+        .unwrap();
+    assert_eq!(u["scope"], "user");
+    assert_eq!(u["actor"], "alice");
+    assert_eq!(u["route"], "api");
+    assert!(u["description"].is_null(), "{u:?}");
+
+    let p = acts
+        .iter()
+        .find(|a| a["memory_ids"] == serde_json::json!([web_m.id]))
+        .unwrap();
+    assert_eq!(p["scope"], "project");
+    assert_eq!(p["project"], "WEB");
+    assert_eq!(p["route"], "autobahn-admin");
+    assert_eq!(p["description"], "Visible WEB owner rule");
+
+    let b = acts.iter().find(|a| a["batch_id"] == "imp-7").unwrap();
+    assert_eq!(b["count"], 2);
+    assert_eq!(b["memory_ids"], serde_json::json!(batch_ids));
+
+    // Neither the user-scoped text nor the hidden project's activation reaches `/` or `/overview.json`.
+    let html = page(&w, "/").await;
+    let raw_json = page(&w, "/overview.json").await;
+    for body in [&html, &raw_json] {
+        assert!(body.contains(&user_m.id), "{body}");
+        assert!(!body.contains("secret-personal-desc"), "{body}");
+        assert!(!body.contains("private-ref"), "{body}");
+        assert!(!body.contains(&secret_m.id), "{body}");
+        assert!(!body.contains("Hidden SECRET owner rule"), "{body}");
+    }
+
+    // After 14 days, activations expire from the web UI too.
+    clock.advance(14 * DAY + 10_000);
+    let after = json(&w, "/overview.json").await;
+    assert!(after["memory_activations"].as_array().unwrap().is_empty());
+}

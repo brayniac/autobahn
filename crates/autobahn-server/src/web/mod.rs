@@ -592,7 +592,10 @@ async fn overview_data(
         .map(|i| i.task.clone())
         .collect();
     for item in items {
-        // Items about memories: the UI has no page that shows them.
+        // Items about memories (proposed_memory, owner_rules_over_cap,
+        // stale_owner_memories, memory_activated) stay out of the overview
+        // badge and attention counts; recent activations are listed in their
+        // own section below.
         if item.task.is_empty() {
             continue;
         }
@@ -609,10 +612,27 @@ async fn overview_data(
     }
     let now = svc.clock().now();
     let mut rows = Vec::new();
+    let all_projects = svc.list_projects(&v, None, true).await?;
+    let mut customer_has_project: HashSet<String> = HashSet::new();
+    let mut customer_has_visible: HashSet<String> = HashSet::new();
+    let mut repo_has_project: HashSet<(String, String)> = HashSet::new();
+    let mut repo_has_visible: HashSet<(String, String)> = HashSet::new();
     // Every project, not only the active ones: a paused or done project
     // shows its status as its badge.
-    for p in svc.list_projects(&v, None, true).await? {
-        if hidden.has(&p.key) {
+    for p in all_projects {
+        let is_hidden = hidden.has(&p.key);
+        customer_has_project.insert(p.customer.clone());
+        if !is_hidden {
+            customer_has_visible.insert(p.customer.clone());
+        }
+        for raw in p.repo.iter().chain(&p.repos) {
+            let norm = autobahn_types::repo::normalize_project_repo(raw);
+            repo_has_project.insert((p.customer.clone(), norm.clone()));
+            if !is_hidden {
+                repo_has_visible.insert((p.customer.clone(), norm));
+            }
+        }
+        if is_hidden {
             continue;
         }
         let brief = svc.project_brief(&v, &p.key).await?;
@@ -653,12 +673,55 @@ async fn overview_data(
     }
     // Active projects first, then paused and done ones, each group by key.
     rows.sort_by(|a, b| (a.inactive, &a.key).cmp(&(b.inactive, &b.key)));
+    let memory_activations = svc
+        .recent_memory_activations_for_ui()
+        .await?
+        .into_iter()
+        .filter(|a| match a.scope.as_str() {
+            "project" => !hidden.has_opt(a.project.as_deref()),
+            "customer" => a.customer.as_deref().is_none_or(|c| {
+                !customer_has_project.contains(c) || customer_has_visible.contains(c)
+            }),
+            "repository" => match (a.customer.as_deref(), a.repo.as_deref()) {
+                (Some(c), Some(r)) => {
+                    let key = (c.to_string(), r.to_string());
+                    (!repo_has_project.contains(&key) || repo_has_visible.contains(&key))
+                        && (!customer_has_project.contains(c) || customer_has_visible.contains(c))
+                }
+                _ => true,
+            },
+            _ => true,
+        })
+        .map(|a| {
+            let target = match (a.scope.as_str(), &a.project, &a.repo, &a.customer) {
+                ("project", Some(p), _, _) => format!("project {p}"),
+                ("repository", _, Some(r), Some(c)) => format!("repository {r} ({c})"),
+                ("customer", _, _, Some(c)) => format!("customer {c}"),
+                _ => a.scope.clone(),
+            };
+            let count = a.memory_ids.len();
+            app::MemoryActivationRow {
+                at: ts::fmt(a.at),
+                age: rel_age(now, a.at),
+                scope: a.scope,
+                target,
+                project: a.project,
+                actor: a.actor,
+                route: a.route,
+                memory_ids: a.memory_ids,
+                batch_id: a.batch_id,
+                count,
+                description: a.description,
+            }
+        })
+        .collect();
     let visible = usage::visible_projects(svc, &v, &hidden).await?;
     let heatmaps = usage::heatmaps(svc, &v, &visible, now).await?;
     Ok(app::OverviewData {
         period,
         projects: rows,
         heatmaps,
+        memory_activations,
     })
 }
 

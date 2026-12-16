@@ -32,6 +32,7 @@ pub mod lead_usage;
 pub mod lease;
 pub mod maintain;
 pub mod mcp;
+pub mod memory_cli;
 pub mod notices;
 pub mod procs;
 pub mod progress;

@@ -371,7 +371,7 @@ async fn rules_of_two_repositories_do_not_compete() {
     }
     let b = w.svc.project_brief(&w.alice, "NW").await.unwrap();
     assert!(b.owner_rules_over_cap.is_empty());
-    assert!(w.attention(&w.alice, None).await.is_empty());
+    assert!(of_kind(&w.attention(&w.alice, None).await, "owner_rules_over_cap").is_empty());
     // A third rule in one of them does not fit there.
     let third = sized(rule(in_repo("northwind", "upstream-org/parser", "c")), 1500);
     let third = w.write(&w.alice, third).await;
