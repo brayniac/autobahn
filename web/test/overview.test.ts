@@ -69,6 +69,7 @@ const DATA: OverviewData = {
     note: "Cost is notional.",
     not_covered: "Not counted: x.",
   },
+  memory_activations: [],
 };
 
 describe("Overview", () => {
@@ -207,5 +208,68 @@ describe("Overview", () => {
       screen.getByText("Across every project listed above. Cost is notional."),
     ).toBeTruthy();
     expect(screen.getByText("Not counted: x.")).toBeTruthy();
+  });
+
+  it("shows recent memory activations, hiding descriptions for user scope and grouping batches", () => {
+    const { container } = render(Overview, {
+      data: {
+        ...DATA,
+        memory_activations: [
+          {
+            at: "2026-12-15 10:00",
+            age: "5 min ago",
+            scope: "project",
+            target: "project NEEDY",
+            project: "NEEDY",
+            actor: "alice",
+            route: "api",
+            memory_ids: ["mem-1"],
+            batch_id: null,
+            count: 1,
+            description: "Run <b>cargo test</b>",
+          },
+          {
+            at: "2026-12-15 09:00",
+            age: "1 h ago",
+            scope: "user",
+            target: "user",
+            project: null,
+            actor: "alice",
+            route: "autobahn-admin",
+            memory_ids: ["mem-2"],
+            batch_id: null,
+            count: 1,
+            description: null,
+          },
+          {
+            at: "2026-12-15 08:00",
+            age: "2 h ago",
+            scope: "customer",
+            target: "customer acme",
+            project: null,
+            actor: "alice",
+            route: "api",
+            memory_ids: ["mem-3", "mem-4"],
+            batch_id: "batch-9",
+            count: 2,
+            description: null,
+          },
+        ],
+      },
+    });
+    const section = container.querySelector("section.activations")!;
+    expect(section).not.toBeNull();
+    expect(section.querySelector(".scroll-x > table")).not.toBeNull();
+    const rows = [...section.querySelectorAll("tbody tr")];
+    expect(rows).toHaveLength(3);
+    expect(rows[0].textContent).toContain("mem-1");
+    expect(rows[0].textContent).toContain("api");
+    expect(rows[0].textContent).toContain("Run <b>cargo test</b>");
+    expect(section.querySelector("tbody b")).toBeNull();
+    expect(rows[1].textContent).toContain("mem-2");
+    expect(rows[1].textContent).toContain("autobahn-admin");
+    expect(rows[1].textContent).toContain("(user-scoped; hidden)");
+    expect(rows[2].textContent).toContain("batch-9");
+    expect(rows[2].textContent).toContain("(2)");
   });
 });

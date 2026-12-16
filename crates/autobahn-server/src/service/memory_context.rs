@@ -111,9 +111,24 @@ impl Place {
         if m.scope == MemoryScope::User.as_str() {
             return of_user == OfUser::All || is_rule(m);
         }
-        m.customer_id.as_ref() == Some(&self.customer_id)
-            && m.project_id.as_ref().is_none_or(|p| *p == self.project_id)
-            && m.repo.as_ref().is_none_or(|r| self.repos.contains(r))
+        self.covers_non_user(
+            m.customer_id.as_deref(),
+            m.project_id.as_deref(),
+            m.repo.as_deref(),
+        )
+    }
+
+    /// Whether a non-`user` memory at `(customer_id, project_id, repo)` applies
+    /// at this place.
+    pub(super) fn covers_non_user(
+        &self,
+        customer_id: Option<&str>,
+        project_id: Option<&str>,
+        repo: Option<&str>,
+    ) -> bool {
+        customer_id == Some(self.customer_id.as_str())
+            && project_id.is_none_or(|p| p == self.project_id)
+            && repo.is_none_or(|r| self.repos.iter().any(|known| known == r))
     }
 }
 

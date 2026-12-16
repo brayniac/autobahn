@@ -310,7 +310,60 @@ period: Period,
 /**
  * Active projects first, then paused and done ones, each group by key.
  */
-projects: Array<OverviewRow>, heatmaps: Heatmaps, };
+projects: Array<OverviewRow>, heatmaps: Heatmaps, 
+/**
+ * Recent activations of `owner` and `user`-scoped memories (last 14
+ * days), newest first. `user`-scoped activations omit their description.
+ */
+memory_activations: Array<MemoryActivationRow>, };
+
+export type MemoryActivationRow = { 
+/**
+ * Activation time, formatted by `ts::fmt` (UTC).
+ */
+at: string, 
+/**
+ * `rel_age` of `at`.
+ */
+age: string, 
+/**
+ * `user`, `customer`, `project` or `repository`.
+ */
+scope: string, 
+/**
+ * Human-readable target (`project NW`, `customer northwind`,
+ * `repository github.com/... (northwind)`, or `user`).
+ */
+target: string, 
+/**
+ * Project key when `scope == "project"`, for linking to `/p/KEY`.
+ */
+project: string | null, 
+/**
+ * Approving actor (`actor_names.display`).
+ */
+actor: string, 
+/**
+ * Approval route (`api` or `autobahn-admin`).
+ */
+route: string, 
+/**
+ * Activated memory id(s).
+ */
+memory_ids: Array<string>, 
+/**
+ * Set when activations came from an import batch.
+ */
+batch_id: string | null, 
+/**
+ * Number of memories in this activation item (1 for single, N for batch).
+ */
+count: number, 
+/**
+ * Description of a non-`user` single activation; `None` for
+ * `user`-scoped activations and import batches.
+ */
+description: string | null, };
 
 export type OverviewBadge = { label: string, 
 /**

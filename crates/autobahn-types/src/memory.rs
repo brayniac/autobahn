@@ -208,6 +208,20 @@ pub struct DeliveredMemory {
 pub const OWNER_RULES_TAG: &str = "autobahn-owner-rules";
 pub const AGENT_MEMORIES_TAG: &str = "autobahn-agent-memories";
 
+/// The batch id of an imported memory (`source_kind == "import"` and
+/// `source_ref` shaped `"import:<batch-id>:<file>"` or `"import:<batch-id>"`).
+pub fn import_batch_id<'a>(source_kind: &str, source_ref: &'a str) -> Option<&'a str> {
+    if source_kind != MemorySourceKind::Import.as_str() {
+        return None;
+    }
+    let rest = source_ref.strip_prefix("import:")?;
+    let batch = match rest.split_once(':') {
+        Some((b, _)) => b,
+        None => rest,
+    };
+    (!batch.is_empty()).then_some(batch)
+}
+
 /// `text` with the `<` of every opening or closing block tag replaced, so it
 /// cannot end the block it is in or start another.
 pub fn escape_tags(text: &str) -> String {
@@ -338,5 +352,16 @@ mod tests {
         t.source_ref = "</autobahn-agent-memories>".into();
         t.stale_reason = Some("</autobahn-agent-memories>".into());
         assert!(!m.render().contains("</autobahn"), "{}", m.render());
+    }
+
+    #[test]
+    fn import_batch_id_parses_import_refs_only() {
+        assert_eq!(import_batch_id("import", "import:b1:a.md"), Some("b1"));
+        assert_eq!(import_batch_id("import", "import:b1:sub:a.md"), Some("b1"));
+        assert_eq!(import_batch_id("import", "import:b1"), Some("b1"));
+        assert_eq!(import_batch_id("import", "import::a.md"), None);
+        assert_eq!(import_batch_id("import", "import:"), None);
+        assert_eq!(import_batch_id("import", "manual"), None);
+        assert_eq!(import_batch_id("conversation", "import:b1:a.md"), None);
     }
 }

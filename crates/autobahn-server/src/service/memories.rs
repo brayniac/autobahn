@@ -97,10 +97,18 @@ impl MemoryTarget {
     /// Of a `user`-scoped memory, only its user can see it, so the target
     /// names nobody.
     pub(super) fn of(m: &Memory) -> Self {
+        Self::from_parts(m.project.clone(), m.customer.clone(), m.repo.clone())
+    }
+
+    pub(super) fn from_parts(
+        project: Option<String>,
+        customer: Option<String>,
+        repo: Option<String>,
+    ) -> Self {
         Self {
-            project: m.project.clone(),
-            customer: m.customer.clone(),
-            repo: m.repo.clone(),
+            project,
+            customer,
+            repo,
         }
     }
 }

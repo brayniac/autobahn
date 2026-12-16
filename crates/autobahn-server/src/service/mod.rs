@@ -32,6 +32,7 @@ pub use auth::{ActorSettings, LAST_USED_INTERVAL_MS, TokenInfo};
 pub use docs::{DocScope, KnowledgeQuery};
 pub use groups::{GroupJobsAdded, MAX_GROUP_SLOTS, NewGroup};
 pub use memories::{MemoryReview, MemoryReviewAction, MemoryRoute, NewMemory};
+pub use memory_attention::{ACTIVATION_NOTICE_DAYS, MemoryActivation};
 pub use memory_context::MemoryContextQuery;
 pub use memory_search::MemoryFilter;
 pub use merge::MergeOptions;
