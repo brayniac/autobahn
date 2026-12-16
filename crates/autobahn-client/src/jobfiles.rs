@@ -547,6 +547,19 @@ pub struct Spec {
     /// override first). A spec from before AB-537 gets the default.
     #[serde(default = "crate::config::default_mcp_servers")]
     pub autobahn_mcp_servers: Vec<String>,
+    /// Shared memories selected for the prompt (`docs/memory.md` Section 6).
+    /// Empty when `[memory] enabled = false`, when the worker did not pass
+    /// the MCP check, or on a spec written before AB-1086.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivered_memories: Vec<autobahn_types::memory::DeliveredMemory>,
+    /// Stage 2 measurement arm (`always_on`, `treatment`, `control`), or
+    /// `None` when memory delivery was off or the worker was ineligible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_arm: Option<autobahn_types::memory::MemoryArm>,
+    /// Outcome of fetching `/api/memories/context` (`ok`, `trimmed`,
+    /// `unsupported`, `error`), or `None` when no fetch was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_fetch_status: Option<autobahn_types::memory::MemoryFetchStatus>,
 }
 
 fn is_default_push(p: &PushConfig) -> bool {
@@ -622,6 +635,9 @@ impl Spec {
             sweep: SweepConfig::default(),
             remote_url: None,
             autobahn_mcp_servers: crate::config::default_mcp_servers(),
+            delivered_memories: Vec::new(),
+            memory_arm: None,
+            memory_fetch_status: None,
         }
     }
 

@@ -11,7 +11,7 @@ use autobahn_client::config::{Billing, Config, GatewayConfig, PushConfig, Worker
 use autobahn_client::dispatch::{Dispatcher, HANDOFF_FILE, JobOptions, JobState, Options};
 use autobahn_server::api;
 use autobahn_server::model::{Actor, TaskState};
-use autobahn_server::service::{NewTask, Service};
+use autobahn_server::service::{ActorSettings, NewTask, Service};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = hygiene::git_command(dir, args).output().unwrap();
@@ -109,7 +109,15 @@ async fn setup_inner(record_requests: bool) -> Setup {
         .unwrap();
     }
     let (_, token) = svc
-        .create_token("alice", Some("pi-local"), "")
+        .create_token_with(
+            "alice",
+            Some("pi-local"),
+            "",
+            ActorSettings {
+                can_accept: false,
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
 

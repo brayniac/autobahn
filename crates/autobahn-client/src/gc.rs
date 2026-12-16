@@ -1924,6 +1924,9 @@ mod tests {
                 sweep: Default::default(),
                 remote_url: None,
                 autobahn_mcp_servers: vec![],
+                delivered_memories: vec![],
+                memory_arm: None,
+                memory_fetch_status: None,
             };
             std::fs::write(
                 ctl.join(jobfiles::SPEC_FILE),

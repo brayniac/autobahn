@@ -26,6 +26,17 @@ package when that version is new.
 - autobahn-server: migration 0025 adds the empty tables `journal_syncs` and
   `journal_entries` (AB-584). Upgrade the server before running
   `autobahn-client journal-sync`, which an older server answers with 404.
+- autobahn-client: a `client.toml` with the new `[memory]` table (`enabled`,
+  off by default, and `human_token_cmd`) is refused by `0.1.28` and older
+  clients (`deny_unknown_fields`). Upgrade every `autobahn-client` that reads
+  `client.toml` to `0.1.29` (this release) before adding `[memory]` (AB-1085,
+  AB-1086).
+- autobahn-client: `dispatch` (and attempt groups) now refuses before claiming
+  when the worker's actor has `can_accept = true` (closing the first-run window
+  for worker tokens created without `--worker`, `docs/memory.md` Section 3).
+  If an existing worker actor still has `can_accept = true`, run
+  `sudo autobahn-admin actor-accept <handle> --agent <name> deny` or recreate
+  the token with `--worker` (AB-1086).
 - Rolling back 0025: stop `autobahn-server`, then in `sqlite3` on the database
   run `DELETE FROM doc_sections_fts WHERE source = 'journal';`, `DELETE FROM
   knowledge_fts_rowids WHERE source = 'journal';`, `DROP TABLE
@@ -47,6 +58,27 @@ package when that version is new.
 
 ### Added
 
+- autobahn-client: shared memory delivery in `pickup` and `dispatch`, gated off
+  by default behind `[memory] enabled = false` in `client.toml` (AB-1086;
+  `docs/memory.md` Sections 4, 6 and 10 item 7). With it off, no request is
+  made to `/api/memories/context` and every prompt and `pickup` result is
+  unchanged. When enabled: `pickup` and `dispatch` fetch
+  `GET /api/memories/context` with a 5-second total timeout (at most one retry,
+  no retry on 404) and proceed with a warning on 404 (`unsupported`) or error
+  (`error`); `dispatch` frames owner rules and agent observations in separate
+  `<autobahn-owner-rules>` and `<autobahn-agent-memories>` blocks using
+  `ContextMemory::render` (escaping block tags), trims argv-mode prompts over
+  `MAX_ARG_PROMPT` in reverse priority order (Tier 2 first, then Tier 1 by
+  least-specific scope and reverse creation order) and caps distinct agent
+  `prompt_sources` at `max_prompt_sources`, pins one snapshot across all slots
+  of an attempt group so slots share `prompt_sha256`, and uploads
+  `delivered_memories`, `memory_arm` (`always_on`) and `memory_fetch_status` on
+  `NewAttempt`. Workers receive memories only when they pass Section 4's MCP
+  check (Claude Code with `--strict-mcp-config` and `--mcp-config` naming zero
+  servers or only `<server>/mcp` with the worker's own token; pi with
+  `--no-mcp`); Codex and Antigravity (`agy`) workers receive none until
+  equivalent checks exist. `prompt_template_version` changes to cover the
+  optional memory blocks.
 - autobahn-client: `memory-pending [--include-stale]`, `memory-approve` (single
   or multiple IDs, `--retract --reason`, re-scoping and conflict-override flags,
   or `--batch <batch-id>`) and `memory-verify` review, approve, retract and
@@ -81,8 +113,8 @@ package when that version is new.
   `since` and `until` (`/` links to it; AB-575).
 - autobahn-server: `GET /api/memories/context` returns the shared memories to
   deliver for a task or a checkout: the owner's standing rules first, then what
-  matches the task, in at most 8 KiB and 20 memories. No client calls it yet
-  (AB-1084).
+  matches the task, in at most 8 KiB and 20 memories (AB-1084; called by
+  `autobahn-client` when `[memory] enabled = true`, AB-1086).
 - autobahn-server: `project_brief` lists the shared memories that apply in the
   project (`memories`, at most 40, `memories_total`, `owner_rules_over_cap`),
   with bodies for `detail` `full`, and its `inbox` counts `proposed_memories`,
@@ -97,7 +129,8 @@ package when that version is new.
 - autobahn-server: an attempt records which shared memories its worker was
   given (`delivered_memories`, `memory_arm`, `memory_fetch_status`), and
   `training-export --exclude-model` leaves out attempts whose prompt held an
-  excluded model's memory. autobahn-client does not send them yet (AB-1084).
+  excluded model's memory (AB-1084; sent by `autobahn-client` when `[memory]
+  enabled = true`, AB-1086).
 - autobahn-server: a worker or held actor can have 20 proposed memories
   waiting for review; `write_memory` refuses the next (AB-1084).
 - autobahn-client: `dispatch` with `group` and `workers` adds slots to an

@@ -1517,9 +1517,9 @@ impl Sup {
             served_models: None,
             sibling_refs: self.sibling_refs(),
             default_branch_commit: self.st().default_branch_commit,
-            delivered_memories: vec![],
-            memory_arm: None,
-            memory_fetch_status: None,
+            delivered_memories: self.spec.delivered_memories.clone(),
+            memory_arm: self.spec.memory_arm,
+            memory_fetch_status: self.spec.memory_fetch_status,
             idempotency_key: Some(key),
         };
         let notes = dispatch::attach_trajectory(

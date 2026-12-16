@@ -32,6 +32,7 @@ pub mod lead_usage;
 pub mod lease;
 pub mod maintain;
 pub mod mcp;
+pub mod memory;
 pub mod memory_cli;
 pub mod notices;
 pub mod procs;
@@ -117,6 +118,9 @@ pub struct PickupArgs {
     pub session_id: Option<String>,
     pub lease_minutes: Option<i64>,
     pub repo_path: Option<PathBuf>,
+    /// Fetch shared memories via `GET /api/memories/context` (`[memory]
+    /// enabled` in `client.toml`). Off by default: makes no request.
+    pub memory_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -132,6 +136,15 @@ pub struct PickupResult {
     /// For a task whose latest handoff has no commit, what pickup did to put
     /// the tree on the task branch `task/<ref, lowercase>`.
     pub task_branch: Option<String>,
+    /// Shared memories selected for the task when `[memory] enabled = true`
+    /// (`docs/memory.md` Section 6). Absent when disabled or when fetching
+    /// failed; returned in full for both `detail: "brief"` and `"full"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memories: Option<memory::PickupMemories>,
+    /// Warnings from fetching or selecting shared memories (404 on an older
+    /// server, 5-second timeout or error, or omitted Tier 1 owner rules).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -515,8 +528,15 @@ impl Client {
             checked_out: None,
             checkout_skipped: None,
             task_branch: None,
+            memories: None,
+            memory_warnings: Vec::new(),
         };
-        let Some(code) = result.latest_handoff.as_ref().and_then(|h| h.code.clone()) else {
+        if let Some(code) = result.latest_handoff.as_ref().and_then(|h| h.code.clone()) {
+            match self.checkout(&a.repo_path, &code).await {
+                Ok(()) => result.checked_out = Some(code),
+                Err(e) => result.checkout_skipped = Some(format!("{e:#}")),
+            }
+        } else {
             // No commit to continue from: start the task's own branch, so
             // the agent never has to write to .git itself (a sandboxed
             // agent may not be able to).
@@ -544,11 +564,41 @@ impl Client {
                 }
                 Err(e) => result.checkout_skipped = Some(format!("{e:#}")),
             }
-            return Ok(result);
-        };
-        match self.checkout(&a.repo_path, &code).await {
-            Ok(()) => result.checked_out = Some(code),
-            Err(e) => result.checkout_skipped = Some(format!("{e:#}")),
+        }
+        if a.memory_enabled {
+            let reference = result.task["ref"].as_str().unwrap_or(&a.task).to_string();
+            let repo = result
+                .checked_out
+                .as_ref()
+                .map(|c| c.repo.as_str())
+                .or_else(|| {
+                    result
+                        .latest_handoff
+                        .as_ref()
+                        .and_then(|h| h.code.as_ref())
+                        .map(|c| c.repo.as_str())
+                });
+            match memory::fetch_context(
+                &self.tracker,
+                autobahn_types::memory::MemorySurface::Pickup,
+                &reference,
+                repo,
+            )
+            .await
+            {
+                memory::FetchOutcome::Ok(ctx) => {
+                    if !ctx.omitted_owner_rule_ids.is_empty() {
+                        result.memory_warnings.push(format!(
+                            "owner rules omitted by memory cap: {}",
+                            ctx.omitted_owner_rule_ids.join(", ")
+                        ));
+                    }
+                    result.memories = Some(memory::PickupMemories::from_context(ctx));
+                }
+                memory::FetchOutcome::Unsupported(w) | memory::FetchOutcome::Error(w) => {
+                    result.memory_warnings.push(w);
+                }
+            }
         }
         Ok(result)
     }
