@@ -288,17 +288,26 @@ async fn a_rule_is_kept_by_scope_and_age_even_when_stale() {
         .await;
     let first = w.write(&w.alice, in_project("NW", "first rule")).await;
     let second = w.write(&w.alice, in_project("NW", "second rule")).await;
+    w.write(&w.alice, in_project("NW", "third rule")).await;
     w.clock.advance(200 * DAY);
-    // Verifying the second makes it fresh; the first stays stale.
+    // Verifying the second makes it fresh; the others stay stale. Sorted by
+    // the last verification it would come last, or first.
     let verify = MemoryReview::new(&second, MemoryReviewAction::Verify);
     w.svc.review_memory(&w.alice, verify).await.unwrap();
 
     let task = w.task("NW", "Nothing in common", "").await;
     let q = on_task(MemorySurface::Dispatch, &task);
     let c = w.context(&q).await;
-    let want = ["first rule", "second rule", "customer rule", "user rule"];
+    let want = [
+        "first rule",
+        "second rule",
+        "third rule",
+        "customer rule",
+        "user rule",
+    ];
     assert_eq!(descriptions(&c), want);
-    assert!(c.owner_rules[0].stale && !c.owner_rules[1].stale);
+    let stale: Vec<bool> = c.owner_rules.iter().map(|m| m.stale).collect();
+    assert_eq!(stale, [true, false, true, true, true]);
     assert!(!c.owner_rules[0].render().contains("STALE"));
 
     let one = MemoryContextQuery {
@@ -308,7 +317,7 @@ async fn a_rule_is_kept_by_scope_and_age_even_when_stale() {
     let c = w.context(&one).await;
     assert_eq!(c.owner_rules[0].id, first);
     assert_eq!(c.omitted_owner_rule_ids[0], second);
-    assert_eq!(c.omitted_count, 3);
+    assert_eq!(c.omitted_count, 4);
 }
 
 #[tokio::test]
@@ -333,6 +342,23 @@ async fn rules_get_half_of_the_bytes_and_those_left_out_are_named() {
     assert_eq!(c.omitted_count, 3);
     let tiers: Vec<u8> = selected(&c).iter().map(|m| m.tier).collect();
     assert_eq!(tiers, [1, 1, 1, 2, 2]);
+}
+
+#[tokio::test]
+async fn no_fact_is_tried_with_under_256_bytes_left() {
+    let w = world().await;
+    w.write(&w.lead, fact(in_project("NW", "short"))).await;
+    let with = async |max_bytes| {
+        let q = MemoryContextQuery {
+            max_bytes: Some(max_bytes),
+            ..sync("NW")
+        };
+        w.context(&q).await
+    };
+    let c = with(256).await;
+    assert!(c.agent_memories[0].bytes < 250, "{c:?}");
+    let c = with(255).await;
+    assert_eq!((c.agent_memories.len(), c.omitted_count), (0, 1));
 }
 
 #[tokio::test]
@@ -417,13 +443,19 @@ async fn a_task_gets_what_matches_it_by_weight() {
         .await;
     let project = w.write(&w.lead, quokka(in_project("NW", ""))).await;
     let owner = w.write(&w.alice, quokka(in_project("NW", ""))).await;
+    let flag = MemoryReview {
+        reason: Some("to check".into()),
+        ..MemoryReview::new(&owner, MemoryReviewAction::FlagStale)
+    };
+    w.svc.review_memory(&w.lead, flag).await.unwrap();
     w.write(&w.lead, fact(in_project("NW", "Unrelated numbat")))
         .await;
 
     let task = w.task("NW", "Move the quokka exporter", "").await;
     let c = w.context(&on_task(MemorySurface::Dispatch, &task)).await;
     let ids: Vec<&str> = selected(&c).iter().map(|m| m.id.as_str()).collect();
-    // 1.5 * 1.4, 1.5, 1.3, 1.0, 1.5 * 0.5
+    // 1.5 * 1.4, 1.5, 1.3, 1.0, 1.5 * 0.5: only an agent's memory ranks
+    // lower for being stale.
     assert_eq!(ids, [&owner, &project, &in_repo, &customer, &stale]);
     // An owner's fact is no standing rule, but is the owner's.
     assert_eq!((c.owner_rules.len(), c.owner_rules[0].tier), (1, 2));

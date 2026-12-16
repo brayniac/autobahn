@@ -51,6 +51,23 @@ package when that version is new.
   deliver for a task or a checkout: the owner's standing rules first, then what
   matches the task, in at most 8 KiB and 20 memories. No client calls it yet
   (AB-1084).
+- autobahn-server: `project_brief` lists the shared memories that apply in the
+  project (`memories`, at most 40, `memories_total`, `owner_rules_over_cap`),
+  with bodies for `detail` `full`, and its `inbox` counts `proposed_memories`,
+  `stale_memories` and `stale_owner_memories`. `attention` has three new
+  kinds: `proposed_memory`, `owner_rules_over_cap` and `stale_owner_memories`.
+  Their items have the ids in `memories`, no `task`, and no `project` for
+  memories of a customer or a person, so a reader of `GET /api/attention` must
+  accept items without these fields (AB-1084).
+- autobahn-server: `claim_task` takes `suppress_memories`, which hides shared
+  memories from the holder until the lease is released or the task closed. It
+  is for measuring work done without them (AB-1084).
+- autobahn-server: an attempt records which shared memories its worker was
+  given (`delivered_memories`, `memory_arm`, `memory_fetch_status`), and
+  `training-export --exclude-model` leaves out attempts whose prompt held an
+  excluded model's memory. autobahn-client does not send them yet (AB-1084).
+- autobahn-server: a worker or held actor can have 20 proposed memories
+  waiting for review; `write_memory` refuses the next (AB-1084).
 - autobahn-server: MCP tools for shared memories, which are short facts, rules
   and preferences available to agents on every machine. `write_memory` writes
   or proposes one at `user`, `customer`, `project` or `repository` scope;
