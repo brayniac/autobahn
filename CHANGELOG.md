@@ -89,6 +89,12 @@ package when that version is new.
 - researcher 0.9.4: `match post` retries recording a created task's ref for 3
   minutes while the database is locked, where it left the task to be searched
   for 30 minutes later (AB-571).
+- researcher 0.9.4: in 0.9.3, `match feedback` ended the whole run, with no
+  summary, when a `feedback` insert failed (for example `SQLITE_BUSY` past the
+  busy timeout or a full disk). It now skips that task, counts it as failed,
+  and reads and records the tasks after it; the run exits 1 and the next run
+  reads the task again. The exit 1 error now says tasks could not be read or
+  recorded (AB-1168).
 - researcher 0.9.4: `match feedback` reads `task_accepted` as `relevant` and
   `task_updated` with `declined: true` as `not-relevant` (taking that actor's
   newest earlier `progress` note as the reason, treating open proposed tasks as

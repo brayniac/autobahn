@@ -300,9 +300,8 @@ single-row statements. `match digest` holds a write transaction while it
 writes its files to the NFS share (src/digest.rs, `run`), and a hard mount
 blocks during an NFS outage, so a poster write can wait past the busy
 timeout. A failed `posted` insert in `run_post` skips that pair, which does
-not count toward ending the run (section 2). `match feedback`'s insert still
-ends its run (its error is returned with `?` in `run_feedback`) and changes
-the same way in a follow-up. A failed write of the
+not count toward ending the run (section 2). A failed `feedback` insert in
+`run_feedback` skips that task the same way and counts it in `failed`. A failed write of the
 ref after `create_task` leaves a NULL ref, which recovery handles, but
 `set_task_ref` retries on `SQLITE_BUSY` for 3 minutes first
 (`REF_RETRY_FOR` in src/post.rs; the last try can add its own 30-second
@@ -553,8 +552,8 @@ than that; a lock held longer is `daily.sh`'s post or a hand run.
 `match feedback` gets the same treatment: the consecutive-failure stop,
 `TimeoutStartSec=30min` on its unit, `--if-free`, and its own lock,
 `<db>.feedback-lock`, instead of the post lock. Today it continues after
-every failed call (src/post.rs, `run_feedback`; a failed `feedback` insert
-ends the run), so against an autobahn that
+every failed call and every failed `feedback` insert (src/post.rs,
+`run_feedback`), so against an autobahn that
 never answers an hourly run over 300 open tasks would take about 5 hours,
 and while it held the post lock every post tick would exit 3 with nothing
 posted. The two need no common lock: `feedback` has a unique index on
@@ -1214,11 +1213,10 @@ Elsewhere in this doc "task 1" means the three together.
      so the lead collects them and gives them to the worker; the worker
      runs the queries on the copy.
    - After this, flags are posted as they are judged.
-4. Failure handling. Built, except that a failed `feedback` insert still
-   ends a `match feedback` run (section 1).
+4. Failure handling. Built.
    - Three consecutive pairs failing with autobahn unreachable end a run of
      `match post` or `match feedback`; a failed `connect` ends it at once;
-     other failures, the `posted` insert included, skip the pair.
+     other failures, the `posted` and `feedback` inserts included, skip the pair.
    - `set_task_ref` retries on `SQLITE_BUSY`.
    - A run ended by the stop rule exits 1, with or without `--skip-old`,
      whatever the age of the rows that failed (section 2).

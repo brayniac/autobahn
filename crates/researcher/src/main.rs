@@ -456,8 +456,8 @@ enum MatchCommand {
     /// its first answer is recorded and not after: a later change or reopen is
     /// not read. A task autobahn reports `not found` in a project the token
     /// can read is recorded as no answer from `missing`. A task that cannot be
-    /// read for another reason, or whose project cannot be read either, is
-    /// skipped and the command exits 1. Three consecutive tasks that fail
+    /// read for another reason, or whose project cannot be read either, or
+    /// whose answer cannot be recorded, is skipped and the command exits 1. Three consecutive tasks that fail
     /// because autobahn is unreachable end the run. Requires an instance with
     /// [autobahn] url and token_file (post_from is not needed). Takes a lock
     /// on <db>.feedback-lock, so it can run beside match post; if another run
@@ -1080,7 +1080,7 @@ fn main() -> Result<()> {
             if r.stopped {
                 bail!(
                     "stopped after 3 consecutive tasks could not reach {}; {} tasks could not be \
-                     read, and the ones after them were not tried; run match feedback again. \
+                     read or recorded, and the ones after them were not tried; run match feedback again. \
                      Last error: {}",
                     ab.url,
                     r.failed,
@@ -1089,7 +1089,8 @@ fn main() -> Result<()> {
             }
             if r.failed > 0 {
                 bail!(
-                    "{} tasks could not be read from {}; run match feedback again. Last error: {}",
+                    "{} tasks could not be read from {} or recorded; run match feedback again. \
+                     Last error: {}",
                     r.failed,
                     ab.url,
                     r.last_error.unwrap_or_default()

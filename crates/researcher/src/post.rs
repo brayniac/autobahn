@@ -1155,7 +1155,8 @@ pub struct FeedbackReport {
     /// ([`Projects`]), recorded as no answer from
     /// `missing` and not read again. Not counted in `read` or `none`.
     pub missing: usize,
-    /// Tasks that could not be read; tried again next run.
+    /// Tasks that could not be read, or whose `feedback` insert failed; tried
+    /// again next run.
     pub failed: usize,
     /// The run ended early, after 3 consecutive tasks that each failed with
     /// autobahn unreachable. The tasks after them were not read.
@@ -1176,7 +1177,8 @@ pub struct FeedbackReport {
 /// Three consecutive tasks that each fail with [`CallError::Unreachable`]
 /// end the run ([`FeedbackReport::stopped`]). A task that is read, or
 /// recorded as missing, resets the count; any other failure leaves it as it
-/// is.
+/// is. A task whose `feedback` insert fails is skipped and counted as failed
+/// ([`FeedbackReport::failed`]), and the run goes on.
 pub fn run_feedback(
     db: &mut Db,
     client: &mut Client,
@@ -1224,30 +1226,34 @@ pub fn run_feedback(
                 continue;
             }
         };
-        unreachable = 0;
         let Some(a) = found else {
             tracing::warn!("{task_ref} not found; recording no answer for {paper_id} {profile}");
-            record(
-                db,
-                &paper_id,
-                &profile,
-                &task_ref,
-                &Answer {
-                    source: MISSING_SOURCE.into(),
-                    answer: "none",
-                    reason: None,
-                    answered_at: rfc3339(now),
-                },
-            )?;
-            r.missing += 1;
+            let a = Answer {
+                source: MISSING_SOURCE.into(),
+                answer: "none",
+                reason: None,
+                answered_at: rfc3339(now),
+            };
+            match record(db, &paper_id, &profile, &task_ref, &a) {
+                Ok(()) => {
+                    unreachable = 0;
+                    r.missing += 1;
+                }
+                Err(e) => feedback_write_failed(&mut r, &task_ref, &e),
+            }
             continue;
         };
         r.read += 1;
         let Some(a) = a else {
+            unreachable = 0;
             r.open += 1;
             continue;
         };
-        record(db, &paper_id, &profile, &task_ref, &a)?;
+        if let Err(e) = record(db, &paper_id, &profile, &task_ref, &a) {
+            feedback_write_failed(&mut r, &task_ref, &e);
+            continue;
+        }
+        unreachable = 0;
         match a.answer {
             "relevant" => r.relevant += 1,
             "not-relevant" => r.not_relevant += 1,
@@ -1255,6 +1261,15 @@ pub fn run_feedback(
         }
     }
     Ok(r)
+}
+
+/// Count a task whose `feedback` insert failed as failed. It has no row, so
+/// the next run reads it again. The failure does not change the count of
+/// consecutive unreachable tasks: autobahn answered.
+fn feedback_write_failed(r: &mut FeedbackReport, task_ref: &str, e: &anyhow::Error) {
+    tracing::warn!("recording the answer of {task_ref}: {e:#}");
+    r.failed += 1;
+    r.last_error = Some(format!("{e:#}"));
 }
 
 /// The `feedback.source` of a task absent from a project the actor can see.
@@ -1265,7 +1280,8 @@ fn record(db: &Db, paper_id: &str, profile: &str, task_ref: &str, a: &Answer) ->
         "INSERT INTO feedback (paper_id, profile, source, answer, reason, task_ref, client, answered_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
         params![paper_id, profile, a.source, a.answer, a.reason, task_ref, a.answered_at],
-    )?;
+    )
+    .context("writing the task's feedback row")?;
     Ok(())
 }
 
