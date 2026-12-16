@@ -4806,6 +4806,59 @@ mod tests {
         assert_eq!(u.cost_usd, None);
     }
 
+    /// Two pi jobs of one group run in different job directories, and pi
+    /// writes the worktree path into its system prompt. Once the client has
+    /// replaced the path, the exporter's conversion gives both the same
+    /// system message (docs/design.md, "Attempt groups", section 7).
+    #[test]
+    fn pi_attempts_from_different_job_dirs_convert_to_the_same_system_prompt() {
+        let session = |worktree: &Path, answer: &str| {
+            let w = worktree.display();
+            [
+                r#"{"type":"session","version":3,"id":"s"}"#.to_string(),
+                format!(
+                    r#"{{"type":"message","id":"1","parentId":null,"message":{{"role":"system","content":"You are pi. Current working directory: {w}"}}}}"#
+                ),
+                r#"{"type":"message","id":"2","parentId":"1","message":{"role":"user","content":"Do the task."}}"#.to_string(),
+                format!(
+                    r#"{{"type":"message","id":"3","parentId":"2","message":{{"role":"assistant","content":[{{"type":"text","text":"{answer}"}}]}}}}"#
+                ),
+            ]
+            .join("\n")
+        };
+        let convert = |answer: &str| {
+            let job_dir = tempfile::tempdir().unwrap();
+            let worktree = job_dir.path().join("worktree");
+            std::fs::create_dir_all(&worktree).unwrap();
+            let tdir = job_dir.path().join(TRAJECTORY_DIR);
+            std::fs::create_dir_all(&tdir).unwrap();
+            std::fs::write(tdir.join("session.jsonl"), session(&worktree, answer)).unwrap();
+            let text = read_trajectory(
+                &tdir,
+                None,
+                &[
+                    (Some(worktree.clone()), WORKDIR_PLACEHOLDER),
+                    (worktree.canonicalize().ok(), WORKDIR_PLACEHOLDER),
+                    (Some(job_dir.path().to_path_buf()), JOBDIR_PLACEHOLDER),
+                    (job_dir.path().canonicalize().ok(), JOBDIR_PLACEHOLDER),
+                ],
+            )
+            .unwrap()
+            .unwrap();
+            autobahn_server::dataset::pi_messages(&text)
+                .unwrap()
+                .messages
+        };
+        let (a, b) = (convert("one"), convert("two"));
+        assert_eq!(a[0]["role"], "system");
+        assert_eq!(a[0], b[0]);
+        assert_eq!(
+            a[0]["content"],
+            "You are pi. Current working directory: /workspace"
+        );
+        assert_ne!(a[2], b[2], "the answers differ");
+    }
+
     #[test]
     fn a_one_file_trajectory_of_exactly_the_cap_is_accepted() {
         let dir = tempfile::tempdir().unwrap();

@@ -9,6 +9,14 @@
 //! - `dpo_attempts.jsonl`: an accepted and a rejected attempt with the same
 //!   prompt. `prompt` is the shared messages up to the task, `chosen` and
 //!   `rejected` the rest.
+//! - `groups.jsonl`: one record per attempt group with a selection, in any
+//!   state: the group's prompt, the selection, and every attempt with its
+//!   conversation and diff (docs/design.md, "Attempt groups", section 7).
+//!   Attempts of a group are left out of the pass above, which pairs by
+//!   task, base and prompt and would pair replaced and failed attempts.
+//!   Their pairs come from the selection instead, and are written to
+//!   `dpo_attempts.jsonl` with a `group` field. The chosen side of a pair
+//!   must also pass `is_good`.
 //! - `dpo_handoff.jsonl`: the worker's handoff (rejected) against the
 //!   reviewer's corrected one (chosen). The prompt is the task prompt plus
 //!   the diff, not the worker's full trajectory, so it approximates the
@@ -50,8 +58,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 
-use crate::model::{AttemptOutcome, Review, Verdict, ts};
-use crate::service::{Service, TrainingAttempt, unsupported};
+use crate::model::{AttemptOutcome, Review, Selection, Verdict, ts};
+use crate::service::{Service, TrainingAttempt, TrainingGroup, unsupported};
 
 pub use autobahn_types::{CLAUDE_STREAM, PI_SESSION};
 /// Preference pairs written per prompt, at most.
@@ -75,6 +83,11 @@ pub struct Counts {
     pub attempts: usize,
     pub sft: usize,
     pub dpo_attempts: usize,
+    /// Preference pairs from groups' selections, counted in `dpo_attempts`
+    /// too.
+    pub dpo_group_pairs: usize,
+    /// Records written to `groups.jsonl`.
+    pub groups: usize,
     pub dpo_handoff: usize,
     pub claims: usize,
     /// SFT records whose `model_mismatch` is set: a served model differed
@@ -795,6 +808,212 @@ impl Out {
     }
 }
 
+/// A preference pair record: `g` chosen, `b` rejected, with their
+/// conversations. None when the two do not start with the same system
+/// prompt, user message and tools.
+fn pair_record(
+    opts: &Options,
+    g: &TrainingAttempt,
+    gm: &Conversation,
+    b: &TrainingAttempt,
+    bm: &Conversation,
+    group: Option<&str>,
+) -> Option<Value> {
+    let (prompt, chosen) = split_prompt(gm.messages.clone());
+    let (rejected_prompt, rejected) = split_prompt(bm.messages.clone());
+    if prompt != rejected_prompt || gm.tools != bm.tools {
+        return None;
+    }
+    let mut v = json!({
+        "task": g.task,
+        "customer": g.customer,
+        "chosen_attempt": g.id,
+        "rejected_attempt": b.id,
+        "chosen_model": opts.map_model(g.model.as_deref()),
+        "rejected_model": opts.map_model(b.model.as_deref()),
+        "chosen_served_models": g.served_models,
+        "rejected_served_models": b.served_models,
+        "chosen_model_mismatch": mismatched(g),
+        "rejected_model_mismatch": mismatched(b),
+        "labeled_by": [latest(g).map(labeled_by), latest(b).map(labeled_by)],
+        "chosen_prompt_template": worker_template(g),
+        "rejected_prompt_template": worker_template(b),
+        "labeler_prompt_templates": [
+            latest(g).map(labeler_template),
+            latest(b).map(labeler_template),
+        ],
+        "prompt": prompt,
+        "tools": gm.tools,
+        "chosen": chosen,
+        "rejected": rejected,
+    });
+    if let Some(id) = group {
+        v["group"] = json!(id);
+    }
+    Some(v)
+}
+
+/// The system message of a conversation: its first, if that is one.
+fn system_of(c: &Conversation) -> Value {
+    c.messages
+        .first()
+        .filter(|m| m["role"] == "system")
+        .map_or(Value::Null, |m| m["content"].clone())
+}
+
+/// The attempt's place in a selection's ranking, from 0.
+fn tier_of(ranking: &[Vec<String>], id: &str) -> Option<usize> {
+    ranking.iter().position(|t| t.iter().any(|a| a == id))
+}
+
+/// One `groups.jsonl` record, and the group's preference pairs.
+fn write_group(
+    g: &TrainingGroup,
+    sel: &Selection,
+    members: &[&TrainingAttempt],
+    opts: &Options,
+    groups: &mut Out,
+    dpo_attempts: &mut Out,
+    counts: &mut Counts,
+) -> Result<()> {
+    let convs: Vec<std::result::Result<Conversation, &'static str>> =
+        members.iter().map(|a| messages(a)).collect();
+    // Converted, and nothing by an excluded model in it.
+    let excluded: Vec<bool> = members
+        .iter()
+        .zip(&convs)
+        .map(|(a, c)| {
+            let turn_models: &[String] = c.as_ref().map(|c| c.models.as_slice()).unwrap_or(&[]);
+            opts.worker_excluded(a, turn_models) || opts.prompt_excluded(a)
+        })
+        .collect();
+    let first = members.first();
+    // The group's prompt is every member's prompt; one that holds text by an
+    // excluded model withholds it from the record.
+    let prompt_withheld = members.iter().any(|a| opts.prompt_excluded(a));
+    let attempts: Vec<Value> = members
+        .iter()
+        .zip(&convs)
+        .zip(&excluded)
+        .map(|((a, conv), excluded)| {
+            let link = a.group.as_ref();
+            let r = latest(a);
+            let mut v = json!({
+                "attempt": a.id,
+                "job": link.and_then(|l| l.job.as_ref()),
+                "worker": link.and_then(|l| l.worker.as_ref()),
+                "slot": link.and_then(|l| l.slot),
+                "started_at": link.and_then(|l| l.started_at.as_ref()),
+                "sibling_refs": link.and_then(|l| l.sibling_refs.as_ref()),
+                "default_branch_commit": link.and_then(|l| l.default_branch_commit.as_ref()),
+                "agent": a.agent,
+                "model": opts.map_model(a.model.as_deref()),
+                "served_models": a.served_models,
+                "model_mismatch": mismatched(a),
+                "outcome": a.outcome,
+                "error": link.and_then(|l| l.error.as_ref()),
+                "replaced_by": link.and_then(|l| l.replaced_by.as_ref()),
+                "commit": link.and_then(|l| l.commit.as_ref()),
+                "branch": link.and_then(|l| l.branch.as_ref()),
+                "verdict": r.map(|r| r.verdict),
+                "unsupported_claims": r.map_or(0, |r| unsupported(r).count()),
+                "chosen": sel.chosen.as_deref() == Some(a.id.as_str()),
+                "tier": tier_of(&sel.ranking, &a.id),
+                "excluded": excluded,
+                "trajectory_format": a.trajectory_format,
+                "prompt_template": worker_template(a),
+                "system": Value::Null,
+                "tools": Value::Null,
+                "messages": Value::Null,
+                "conversion_skipped": Value::Null,
+                "diff": Value::Null,
+            });
+            if !excluded {
+                match conv {
+                    Ok(c) => {
+                        v["system"] = system_of(c);
+                        v["tools"] = json!(c.tools);
+                        v["messages"] = json!(c.messages);
+                    }
+                    Err(why) => v["conversion_skipped"] = json!(why),
+                }
+                v["diff"] = json!(a.diff);
+            }
+            v
+        })
+        .collect();
+    groups.write(&json!({
+        "group": g.id,
+        "project": g.project,
+        "task": g.task,
+        "state": g.state.as_str(),
+        "base": { "repo": g.repo, "commit": g.base_commit },
+        "prompt": if prompt_withheld { None } else { first.map(|a| &a.prompt) },
+        "prompt_sha256": g.prompt_sha256,
+        "prompt_template": first.map(|a| worker_template(a)),
+        "selection": {
+            "chosen": sel.chosen,
+            "ranking": sel.ranking,
+            "reason": sel.reason,
+            "selected_by": { "agent": sel.agent, "model": sel.model },
+        },
+        "attempts": attempts,
+    }))?;
+    counts.groups += 1;
+
+    // Pairs: the chosen side is good and ranked; the rejected side is in a
+    // lower tier, or rejected after succeeding without being replaced. Ties,
+    // replaced attempts and failed attempts form none.
+    let usable = |i: usize| !excluded[i] && convs[i].is_ok();
+    let mut pairs = 0;
+    // Highest tier first, so the cap keeps the pairs that matter most;
+    // unranked attempts last, in slot order.
+    let mut order: Vec<usize> = (0..members.len()).collect();
+    order.sort_by_key(|&i| tier_of(&sel.ranking, &members[i].id).unwrap_or(usize::MAX));
+    'outer: for &i in &order {
+        let g_ = members[i];
+        let Some(ti) = tier_of(&sel.ranking, &g_.id) else {
+            continue;
+        };
+        if !is_good(g_) || !usable(i) {
+            continue;
+        }
+        for &j in &order {
+            let b_ = members[j];
+            if i == j || !usable(j) {
+                continue;
+            }
+            let lower = tier_of(&sel.ranking, &b_.id).is_some_and(|tj| tj > ti);
+            let replaced = b_
+                .group
+                .as_ref()
+                .is_some_and(|l| l.slot_state.as_deref() == Some("replaced"));
+            let rejected = tier_of(&sel.ranking, &b_.id).is_none()
+                && is_bad(b_)
+                && b_.outcome == AttemptOutcome::Succeeded
+                && !replaced;
+            if !lower && !rejected {
+                continue;
+            }
+            let (Ok(gc), Ok(bc)) = (&convs[i], &convs[j]) else {
+                continue;
+            };
+            let Some(rec) = pair_record(opts, g_, gc, b_, bc, Some(&g.id)) else {
+                counts.skip("dpo_attempts: same prompt, different system prompt or tools");
+                continue;
+            };
+            dpo_attempts.write(&rec)?;
+            counts.dpo_attempts += 1;
+            counts.dpo_group_pairs += 1;
+            pairs += 1;
+            if pairs >= MAX_PAIRS_PER_PROMPT {
+                break 'outer;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts> {
     std::fs::create_dir_all(dir)?;
     let attempts = svc.training_attempts().await?;
@@ -806,6 +1025,7 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
     let mut dpo_attempts = Out::create(dir, "dpo_attempts.jsonl")?;
     let mut dpo_handoff = Out::create(dir, "dpo_handoff.jsonl")?;
     let mut claims = Out::create(dir, "claims.jsonl")?;
+    let mut groups = Out::create(dir, "groups.jsonl")?;
 
     for a in &attempts {
         let conv = messages(a);
@@ -932,7 +1152,7 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
     // the two conversations also start with the same system prompt, user
     // message and tools, so chosen and rejected answer the same input.
     let mut by_input: BTreeMap<(&str, &str, &str), Vec<&TrainingAttempt>> = BTreeMap::new();
-    for a in &attempts {
+    for a in attempts.iter().filter(|a| a.group.is_none()) {
         by_input
             .entry((&a.task, &a.base_commit, &a.prompt_sha256))
             .or_default()
@@ -957,35 +1177,11 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
         let mut pairs = 0;
         'outer: for (g, gm) in &good {
             for (b, bm) in &bad {
-                let (prompt, chosen) = split_prompt(gm.messages.clone());
-                let (rejected_prompt, rejected) = split_prompt(bm.messages.clone());
-                if prompt != rejected_prompt || gm.tools != bm.tools {
+                let Some(rec) = pair_record(opts, g, gm, b, bm, None) else {
                     counts.skip("dpo_attempts: same prompt, different system prompt or tools");
                     continue;
-                }
-                dpo_attempts.write(&json!({
-                    "task": g.task,
-                    "customer": g.customer,
-                    "chosen_attempt": g.id,
-                    "rejected_attempt": b.id,
-                    "chosen_model": opts.map_model(g.model.as_deref()),
-                    "rejected_model": opts.map_model(b.model.as_deref()),
-                    "chosen_served_models": g.served_models,
-                    "rejected_served_models": b.served_models,
-                    "chosen_model_mismatch": mismatched(g),
-                    "rejected_model_mismatch": mismatched(b),
-                    "labeled_by": [latest(g).map(labeled_by), latest(b).map(labeled_by)],
-                    "chosen_prompt_template": worker_template(g),
-                    "rejected_prompt_template": worker_template(b),
-                    "labeler_prompt_templates": [
-                        latest(g).map(labeler_template),
-                        latest(b).map(labeler_template),
-                    ],
-                    "prompt": prompt,
-                    "tools": gm.tools,
-                    "chosen": chosen,
-                    "rejected": rejected,
-                }))?;
+                };
+                dpo_attempts.write(&rec)?;
                 counts.dpo_attempts += 1;
                 pairs += 1;
                 if pairs >= MAX_PAIRS_PER_PROMPT {
@@ -995,7 +1191,40 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
         }
     }
 
-    for o in [&mut sft, &mut dpo_attempts, &mut dpo_handoff, &mut claims] {
+    // Groups: every group with a selection, whatever its state.
+    for g in svc.training_groups().await? {
+        let Some(sel) = &g.selection else {
+            counts.skip("groups: no selection");
+            continue;
+        };
+        let mut members: Vec<&TrainingAttempt> = attempts
+            .iter()
+            .filter(|a| a.group.as_ref().is_some_and(|l| l.group == g.id))
+            .collect();
+        if members.is_empty() {
+            // Run while the project was opted out: no prompt was stored.
+            counts.skip("groups: no stored attempts");
+            continue;
+        }
+        members.sort_by_key(|a| a.group.as_ref().and_then(|l| l.slot).unwrap_or(i64::MAX));
+        write_group(
+            &g,
+            sel,
+            &members,
+            opts,
+            &mut groups,
+            &mut dpo_attempts,
+            &mut counts,
+        )?;
+    }
+
+    for o in [
+        &mut sft,
+        &mut dpo_attempts,
+        &mut dpo_handoff,
+        &mut claims,
+        &mut groups,
+    ] {
         o.file.flush()?;
     }
     let manifest = json!({
