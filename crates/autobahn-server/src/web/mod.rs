@@ -1163,9 +1163,110 @@ impl From<Attempt> for AttemptView {
     }
 }
 
+struct SlotView {
+    slot: i64,
+    worker: String,
+    state: &'static str,
+    /// The model of the slot's attempt, when it has one.
+    model: Option<String>,
+    attempt: Option<String>,
+    outcome: Option<&'static str>,
+    verdict: Option<&'static str>,
+    branch: Option<String>,
+    replaces: Option<String>,
+}
+
+struct TierView {
+    /// 1 for the best tier.
+    rank: usize,
+    /// `attempt id (worker)`, one per attempt in the tier.
+    attempts: Vec<String>,
+}
+
+struct SelectionView {
+    chosen: Option<String>,
+    tiers: Vec<TierView>,
+    reason: String,
+    selected_by: String,
+    created_at: String,
+}
+
+struct GroupView {
+    id: String,
+    state: &'static str,
+    repo: String,
+    base_commit: String,
+    abandon_reason: Option<String>,
+    slots: Vec<SlotView>,
+    selection: Option<SelectionView>,
+}
+
+impl GroupView {
+    fn new(d: crate::model::GroupDetail, models: &HashMap<String, Option<String>>) -> Self {
+        let g = d.group;
+        let label = |id: &str| {
+            let worker = d
+                .attempts
+                .iter()
+                .find(|a| a.id == id)
+                .and_then(|a| a.worker.as_deref())
+                .unwrap_or("-");
+            format!("{id} ({worker})")
+        };
+        let slots = g
+            .slots
+            .iter()
+            .map(|s| {
+                // The slot's newest attempt; a replaced slot's job may have
+                // none, and a re-run slot has its own job.
+                let a = d.attempts.iter().rev().find(|a| a.slot == Some(s.slot));
+                SlotView {
+                    slot: s.slot,
+                    worker: s.worker.clone(),
+                    state: s.state.as_str(),
+                    model: a.and_then(|a| models.get(&a.id).cloned().flatten()),
+                    attempt: a.map(|a| a.id.clone()),
+                    outcome: a.map(|a| a.outcome.as_str()),
+                    verdict: a.and_then(|a| a.verdict).map(|v| v.as_str()),
+                    branch: a.and_then(|a| a.code.as_ref()).map(|c| match &c.branch {
+                        Some(b) => format!("{b} @ {}", c.commit),
+                        None => format!("@ {}", c.commit),
+                    }),
+                    replaces: s.replaces_job_id.clone(),
+                }
+            })
+            .collect();
+        let selection = d.selection.as_ref().map(|s| SelectionView {
+            chosen: s.chosen.as_deref().map(label),
+            tiers: s
+                .ranking
+                .iter()
+                .enumerate()
+                .map(|(i, t)| TierView {
+                    rank: i + 1,
+                    attempts: t.iter().map(|id| label(id)).collect(),
+                })
+                .collect(),
+            reason: s.reason.clone(),
+            selected_by: s.selected_by.clone(),
+            created_at: s.created_at.clone(),
+        });
+        GroupView {
+            id: g.id,
+            state: g.state.as_str(),
+            repo: g.repo,
+            base_commit: g.base_commit,
+            abandon_reason: g.abandon_reason,
+            slots,
+            selection,
+        }
+    }
+}
+
 #[derive(Template)]
 #[template(path = "web/task.html")]
 struct TaskPage {
+    group: Option<GroupView>,
     title: String,
     task: Task,
     /// The workstream label next to state and priority, when the task has
@@ -1260,9 +1361,18 @@ async fn task(
         })
         .collect();
     let usage = svc.task_usage(&v, &t.reference).await?;
-    let attempts = svc
-        .list_attempts(&v, &t.reference)
-        .await?
+    let all_attempts = svc.list_attempts(&v, &t.reference).await?;
+    let group = match detail.group {
+        None => None,
+        Some(g) => {
+            let models = all_attempts
+                .iter()
+                .map(|a| (a.id.clone(), a.agent.model.clone()))
+                .collect();
+            Some(GroupView::new(svc.get_group(&v, &g.id).await?, &models))
+        }
+    };
+    let attempts = all_attempts
         .into_iter()
         .map(|a| {
             let mut view = AttemptView::from(a);
@@ -1293,6 +1403,7 @@ async fn task(
     let held = held_set(&svc).await?;
     Ok(Html(
         TaskPage {
+            group,
             title: format!("{} · {}", t.reference, t.title),
             ws,
             held_creator: held.contains(&t.created_by),

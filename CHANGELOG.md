@@ -62,6 +62,12 @@ package when that version is new.
   can be omitted to list them. A memory hit has a `memory` object, and a
   `user`-scoped one has no `customer`. The fields of other hits are unchanged
   (AB-1083).
+- autobahn-server: the web task page (`/t/KEY-N`) has an "Attempt group"
+  section for a task that has a group: the group's id, state, repository and
+  base commit, one row per slot with its worker, model, state, attempt,
+  outcome, newest review verdict and branch, and, once `select_attempt` has
+  been called, the chosen attempt, its tiers and the reason. A task without a
+  group is unchanged (AB-541).
 - autobahn-client: `autobahn-client journal-sync --project KEY --repo DIR`
   copies the engineering journal (`docs/journal/*.md`) of a project's
   repository to the server, where `search_knowledge` finds it. It reads the
