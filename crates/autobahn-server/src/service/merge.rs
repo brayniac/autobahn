@@ -312,6 +312,9 @@ impl Service {
             .execute(&mut *tx)
             .await?;
 
+        let (journal_entries, journal_entries_deleted) =
+            super::journal::merge_journal(&mut tx, &src.id, &dst.id).await?;
+
         let mut keys: Vec<String> =
             sqlx::query_scalar("SELECT key FROM project_key_aliases WHERE project_id = ?")
                 .bind(&src.id)
@@ -387,6 +390,8 @@ impl Service {
             workstream_set,
             events,
             lead_usage,
+            journal_entries,
+            journal_entries_deleted,
             withheld_tasks: if src.training { 0 } else { moves.len() as u64 },
             training: [src.training(), dst.training()],
             forced_training: opts.force_training,
@@ -413,6 +418,8 @@ impl Service {
                 "doc_prefix": report.doc_prefix,
                 "events": report.events,
                 "lead_usage": report.lead_usage,
+                "journal_entries": report.journal_entries,
+                "journal_entries_deleted": report.journal_entries_deleted,
                 "workstreams": report.workstreams,
                 "renamed_workstreams": report.renamed_workstreams,
                 "workstream": report.workstream,

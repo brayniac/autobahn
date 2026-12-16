@@ -329,6 +329,22 @@ is not resumed; its lead dispatches a parked task by hand once
 `get_experiment` shows every experiment in its handoff's
 `autobahn-park: systemslab <id>` lines finished.
 
+### Journals
+
+`search_knowledge` also returns entries of a project repository's
+`docs/journal`, with `source` `journal`, once someone has synced them:
+
+```sh
+autobahn-client journal-sync --project WEB --repo ~/src/web
+```
+
+The command takes a trusted actor's token in `AUTOBAHN_TOKEN` and the server
+URL from client.toml or `AUTOBAHN_URL`. It is run by hand for now, so compare
+a hit's `commit` with the repository when the age matters. A hit's `status`
+tells a `no-go` (tried and rejected) or `superseded` entry from a shipped one.
+`read_doc` does not read entries; `git show <commit>:<path>` in a checkout
+prints one. See "Journal sync" in docs/design.md.
+
 ### Preparing a repository for dispatch
 
 Dispatch sets `CARGO_TARGET_DIR=<job dir>/target` for each worker, so a job's

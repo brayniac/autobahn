@@ -211,6 +211,29 @@ impl Repo {
         }
     }
 
+    /// Run git with `input` on its standard input and return its output as it
+    /// is, for file contents.
+    pub(crate) async fn git_bytes(&self, args: &[&str], input: Option<&str>) -> Result<Vec<u8>> {
+        let out = self.output(args, input).await?;
+        if !out.status.success() {
+            return Err(git_failed(args, &out));
+        }
+        Ok(out.stdout)
+    }
+
+    async fn output(&self, args: &[&str], input: Option<&str>) -> Result<std::process::Output> {
+        run_output(
+            &self.root,
+            args,
+            self.batch_ssh,
+            self.strip_billing_env,
+            self.index_file.as_deref(),
+            self.hooks_path.as_deref(),
+            input,
+        )
+        .await
+    }
+
     async fn git_ok(&self, args: &[&str]) -> bool {
         self.git(args).await.is_ok()
     }
@@ -222,21 +245,26 @@ impl Repo {
     /// `false`.
     pub(crate) async fn ref_exists(&self, reference: &str) -> Result<bool> {
         let args = ["show-ref", "--verify", "--quiet", reference];
-        let out = run_output(
-            &self.root,
-            &args,
-            self.batch_ssh,
-            self.strip_billing_env,
-            self.index_file.as_deref(),
-            self.hooks_path.as_deref(),
-            None,
-        )
-        .await?;
+        self.yes_or_no(&args).await
+    }
+
+    /// Run a git command that answers with its exit status: 0 is yes, 1 is
+    /// no, and anything else is an error.
+    async fn yes_or_no(&self, args: &[&str]) -> Result<bool> {
+        let out = self.output(args, None).await?;
         match out.status.code() {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
-            _ => Err(git_failed(&args, &out)),
+            _ => Err(git_failed(args, &out)),
         }
+    }
+
+    /// Whether commit `a` is `d` or an ancestor of it. An error when either
+    /// commit is not in this repository. Ignores `refs/replace`, which only
+    /// this repository has.
+    pub(crate) async fn commit_precedes(&self, a: &str, d: &str) -> Result<bool> {
+        let args = ["--no-replace-objects", "merge-base", "--is-ancestor", a, d];
+        self.yes_or_no(&args).await
     }
 
     async fn config(&self, key: &str) -> Option<String> {
@@ -743,31 +771,47 @@ impl Repo {
                 .strip_prefix(&format!("{remote}/"))
                 .unwrap_or(&r)
                 .to_string(),
-            _ => {
-                let out = self
-                    .git(&["ls-remote", "--symref", "--", remote, "HEAD"])
-                    .await?;
-                out.lines()
-                    .find_map(|l| l.strip_prefix("ref: refs/heads/"))
-                    .and_then(|l| l.split_whitespace().next())
-                    .map(String::from)
-                    .context("the remote reports no default branch")?
-            }
+            _ => self.ask_default_branch(remote).await?,
         };
-        if !valid_branch_name(&name) {
+        let sha = self.fetch_branch(remote, &name).await?;
+        Ok((name, sha))
+    }
+
+    /// Like [`Repo::remote_default_branch`], but always asks the remote which
+    /// branch is its default. `refs/remotes/<remote>/HEAD` is local: it is set
+    /// at clone time, `git remote set-head` changes it, and it stays as it was
+    /// when the remote's default changes.
+    pub(crate) async fn remote_default_branch_now(&self, remote: &str) -> Result<(String, String)> {
+        let name = self.ask_default_branch(remote).await?;
+        let sha = self.fetch_branch(remote, &name).await?;
+        Ok((name, sha))
+    }
+
+    async fn ask_default_branch(&self, remote: &str) -> Result<String> {
+        let out = self
+            .git(&["ls-remote", "--symref", "--", remote, "HEAD"])
+            .await?;
+        out.lines()
+            .find_map(|l| l.strip_prefix("ref: refs/heads/"))
+            .and_then(|l| l.split_whitespace().next())
+            .map(String::from)
+            .context("the remote reports no default branch")
+    }
+
+    /// Fetch branch `name` of `remote` and return its commit.
+    async fn fetch_branch(&self, remote: &str, name: &str) -> Result<String> {
+        if !valid_branch_name(name) {
             bail!("default branch name {name:?} is not usable");
         }
         let refspec = format!("+refs/heads/{name}:refs/remotes/{remote}/{name}");
         self.git(&["fetch", "--quiet", "--", remote, &refspec])
             .await?;
-        let sha = self
-            .git(&[
-                "rev-parse",
-                "--verify",
-                &format!("refs/remotes/{remote}/{name}"),
-            ])
-            .await?;
-        Ok((name, sha))
+        self.git(&[
+            "rev-parse",
+            "--verify",
+            &format!("refs/remotes/{remote}/{name}"),
+        ])
+        .await
     }
 
     /// The local remote whose URL is `url`, compared after

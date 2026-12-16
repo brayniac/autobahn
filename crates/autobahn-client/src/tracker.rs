@@ -30,7 +30,7 @@ const POST_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a connection attempt may take before it counts as not sent.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// A POST the server answered with a non-success status. Kept as a typed
+/// An HTTP API request the server answered with a non-success status. Kept as a typed
 /// error so a caller can tell a refusal that a retry will not change (a
 /// 4xx) from one that it may.
 #[derive(Debug)]
@@ -241,10 +241,12 @@ fn repeat_for_tool(tool: &str) -> Repeat {
 
 /// Which HTTP API paths are safe to send twice. An attempt carries an
 /// idempotency key, and the server returns the stored attempt for a key it
-/// has seen.
+/// has seen. A journal sync names the commit it makes the stored journal equal
+/// to, and changes nothing when that is already the stored one.
 fn repeat_for_path(path: &str) -> Repeat {
     match path {
         "/api/attempts" => Repeat::Safe,
+        p if p.starts_with("/api/projects/") && p.ends_with("/journal") => Repeat::Safe,
         _ => Repeat::UnsentOnly,
     }
 }
@@ -577,16 +579,38 @@ impl Tracker {
     /// `/api/attempts`), for payloads too large for an MCP call. Retried
     /// under the tracker's policy.
     pub async fn post<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
+        self.http(
+            reqwest::Method::POST,
+            path,
+            Some(body),
+            repeat_for_path(path),
+        )
+        .await
+    }
+
+    /// GET `path` from the server's HTTP API, retried like `post`.
+    pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.http(reqwest::Method::GET, path, None::<&()>, Repeat::Safe)
+            .await
+    }
+
+    async fn http<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+        repeat: Repeat,
+    ) -> Result<T> {
         let url = format!("{}{path}", self.base);
         let client = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(POST_TIMEOUT)
             .build()
             .context("building the HTTP client")?;
-        let what = format!("POST {path}");
+        let what = format!("{method} {path}");
         let text = self
-            .retrying(&what, repeat_for_path(path), self.policy.budget, |_| {
-                let (client, url) = (&client, &url);
+            .retrying(&what, repeat, self.policy.budget, |_| {
+                let (client, url, method, what) = (&client, &url, &method, &what);
                 async move {
                     if self.hook_unreachable() {
                         return Err((
@@ -598,20 +622,21 @@ impl Tracker {
                         let f = classify(&e);
                         (e, f)
                     };
-                    let resp = client
-                        .post(url)
-                        .bearer_auth(&self.token)
-                        .json(body)
+                    let mut req = client.request(method.clone(), url).bearer_auth(&self.token);
+                    if let Some(b) = body {
+                        req = req.json(b);
+                    }
+                    let resp = req
                         .send()
                         .await
-                        .with_context(|| format!("POST {url}"))
+                        .with_context(|| format!("{method} {url}"))
                         .map_err(fail)?;
                     let status = resp.status();
                     let retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
                     let text = resp
                         .text()
                         .await
-                        .with_context(|| format!("POST {url}"))
+                        .with_context(|| format!("{method} {url}"))
                         .map_err(fail)?;
                     if !status.is_success() {
                         let msg = serde_json::from_str::<Value>(&text)
@@ -622,7 +647,7 @@ impl Tracker {
                             PostRejected {
                                 status,
                                 retry_after,
-                                message: format!("POST {path}: {status}: {msg}"),
+                                message: format!("{what}: {status}: {msg}"),
                             }
                             .into(),
                         ));
@@ -631,7 +656,7 @@ impl Tracker {
                 }
             })
             .await?;
-        serde_json::from_str(&text).with_context(|| format!("unexpected POST {path} result shape"))
+        serde_json::from_str(&text).with_context(|| format!("unexpected {what} result shape"))
     }
 
     /// Whether the server's tool list has `tool`.
