@@ -12,7 +12,7 @@ use crate::model::{Actor, ts};
 use autobahn_types::markdown::{atx_heading, section};
 
 /// The kinds of attention item, in the order `attention` returns them.
-pub const ATTENTION_KINDS: [&str; 9] = [
+pub const ATTENTION_KINDS: [&str; 10] = [
     "review",
     "failed_attempt",
     "open_questions",
@@ -22,6 +22,7 @@ pub const ATTENTION_KINDS: [&str; 9] = [
     "proposed_memory",
     "owner_rules_over_cap",
     "stale_owner_memories",
+    "memory_activated",
 ];
 
 /// How far back a catch-up with no start time and no earlier catch-up looks.
@@ -63,13 +64,14 @@ const CATCH_UP_KINDS: [&str; 21] = [
 #[derive(Debug, Clone, Default, Serialize, JsonSchema)]
 pub struct AttentionItem {
     /// One of review, failed_attempt, open_questions, lease_expired, blocked,
-    /// proposed, proposed_memory, owner_rules_over_cap, stale_owner_memories.
+    /// proposed, proposed_memory, owner_rules_over_cap, stale_owner_memories,
+    /// memory_activated.
     pub kind: String,
     /// Empty (omitted in JSON) for memories that belong to no one project.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project: String,
     /// Task reference such as "WEB-12". Empty (omitted in JSON) for the
-    /// three kinds about memories.
+    /// kinds about memories.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub task: String,
     pub title: String,

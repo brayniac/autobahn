@@ -86,6 +86,57 @@
     </p>
   {/if}
 
+  {#if data.memory_activations.length > 0}
+    <section class="activations">
+      <h2>Recent memory activations</h2>
+      <p class="muted">
+        Owner and user-scoped memories activated in the last 14 days.
+        User-scoped activations omit their description.
+      </p>
+      <div class="scroll-x">
+        <table>
+          <thead>
+            <tr>
+              <th>When</th><th>Scope</th><th>Approved by</th><th>Route</th><th>
+                Memory
+              </th><th>Description</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each data.memory_activations as a (a.memory_ids.join(",") + ":" + a.at + ":" + a.route)}
+              <tr>
+                <td title={a.at}>{a.age}</td>
+                <td>
+                  {#if a.project !== null}
+                    project <a href={projectHref(a.project)}>{a.project}</a>
+                  {:else}
+                    {a.target}
+                  {/if}
+                </td>
+                <td>{a.actor}</td>
+                <td><code>{a.route}</code></td>
+                <td>
+                  {#if a.batch_id !== null}
+                    batch <code>{a.batch_id}</code> ({a.count})
+                  {:else}
+                    <code>{a.memory_ids[0]}</code>
+                  {/if}
+                </td>
+                <td>
+                  {#if a.description !== null}
+                    {a.description}
+                  {:else if a.scope === "user"}
+                    <span class="muted">(user-scoped; hidden)</span>
+                  {/if}
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  {/if}
+
   <section>
     <h2>Activity, completions and spend</h2>
     <Heatmap data={data.heatmaps} />

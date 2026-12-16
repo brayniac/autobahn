@@ -136,10 +136,11 @@ pub struct Config {
     /// added.
     #[serde(default)]
     pub review: ReviewConfig,
-    /// Shared memory delivery in `pickup` and `dispatch` (`docs/memory.md`,
-    /// Sections 6 and 10). Off by default until Stage 1 passes and Stage 2 is
-    /// in place. A client.toml with this table is refused by clients from
-    /// before it was added.
+    /// Shared memory settings (`memory-pending`, `memory-approve`,
+    /// `memory-verify`, and delivery in `pickup` and `dispatch`;
+    /// `docs/memory.md`, Sections 3, 6 and 10). Delivery is off by default
+    /// until Stage 1 passes and Stage 2 is in place. A client.toml with this
+    /// table is refused by clients from before it was added.
     #[serde(default)]
     pub memory: MemoryConfig,
     /// The names a worker's agent registers the autobahn MCP servers under.
@@ -175,12 +176,13 @@ pub struct ReviewConfig {
     pub t1_model: Option<String>,
 }
 
-/// The `[memory]` table: whether `pickup` and `dispatch` fetch and deliver
-/// shared memories (`docs/memory.md` Sections 6 and 10).
+/// The `[memory]` table: shared memory commands and delivery in `pickup` and
+/// `dispatch` (`docs/memory.md` Sections 3, 6 and 10).
 ///
 /// ```toml
 /// [memory]
 /// enabled = false
+/// human_token_cmd = ["security", "find-generic-password", "-a", "me", "-s", "autobahn-human", "-w"]
 /// ```
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -190,6 +192,11 @@ pub struct MemoryConfig {
     /// prompt is unchanged.
     #[serde(default)]
     pub enabled: bool,
+    /// Program and arguments run (without a shell) to read the owner's
+    /// `kind = 'human'` bearer token from stdout. Never prints or logs the
+    /// token.
+    #[serde(default)]
+    pub human_token_cmd: Option<Vec<String>>,
 }
 
 /// `[gateway].lease_wait_s` when unset.

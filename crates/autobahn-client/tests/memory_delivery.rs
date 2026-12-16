@@ -291,6 +291,7 @@ fn dispatcher(
         server: Some(s.base.clone()),
         memory: MemoryConfig {
             enabled: memory_enabled,
+            ..Default::default()
         },
         workers: map,
         ..Default::default()

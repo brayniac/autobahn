@@ -9,7 +9,7 @@ prs: []
 
 # Memory 7: deliver memories in pickup and dispatch, off by default
 
-Seventh of the 13 tasks of `docs/memory.md` Section 10 (AB-585). Follows [Memory 5](2026-12-15-memory-context.md) (AB-1084, `51342b58`).
+Seventh of the 13 tasks of `docs/memory.md` Section 10 (AB-585). Follows [Memory 5](2026-12-15-memory-context.md) (AB-1084, `51342b58`) and [Memory 6](2026-12-16-memory-approval.md) (AB-1085, `d37e766f`).
 
 ## Goal
 
@@ -57,5 +57,5 @@ Wire `autobahn-client`'s `pickup`, `dispatch`, and `attempt_groups` to fetch sha
 
 ## Left to do
 
-- Tasks 6 and 8–13 of `docs/memory.md` Section 10: owner approval CLI (Task 6), Stage 1 targeted replay experiment (Task 8), `memory-import` (Task 9), `memory-sync` (Task 10), hooks/skills/auto-memory disable (Task 11), Stage 2 holdout and `memory-report` (Task 12), and `export` (Task 13).
+- Tasks 8–13 of `docs/memory.md` Section 10: Stage 1 targeted replay experiment (Task 8), `memory-import` (Task 9), `memory-sync` (Task 10), hooks/skills/auto-memory disable (Task 11), Stage 2 holdout and `memory-report` (Task 12), and `export` (Task 13).
 - Verify equivalent MCP isolation checks for Codex and Antigravity (`agy`) before enabling memory delivery to those workers.
