@@ -2909,6 +2909,9 @@ async fn a_served_model_that_differs_is_recorded_and_flagged() {
                 served_models: Some(vec![]),
                 sibling_refs: None,
                 default_branch_commit: None,
+                delivered_memories: vec![],
+                memory_arm: None,
+                memory_fetch_status: None,
                 idempotency_key: None,
             },
         )

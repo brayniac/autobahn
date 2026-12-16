@@ -9,14 +9,18 @@ use autobahn_types::repo::normalize_project_repo;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
 use super::docs::{knowledge_fts_query, knowledge_words};
-use super::memories::{MEMORY_SELECT, normalize_repo, push_memory_visible, push_stale, stored};
+use super::memories::{
+    MEMORY_SELECT, normalize_repo, push_memory_visible, push_stale, stored, suppressed,
+};
 use super::memory_conflicts::push_list;
 use super::projects::{find_project, refuse_merged};
 use super::tasks::find_task;
 use super::training::{MAX_PROMPT_SOURCES, sha256_hex};
 use super::{Service, push_visible};
 use crate::error::{Error, Result};
-use crate::model::{Actor, Memory, MemoryAuthority, MemoryScope, MemoryType, Task, ts};
+use crate::model::{
+    Actor, BriefMemory, Inbox, Memory, MemoryAuthority, MemoryScope, MemoryType, Task, ts,
+};
 
 const DEFAULT_MAX_BYTES: i64 = 8192;
 const LARGEST_MAX_BYTES: i64 = 16_384;
@@ -24,6 +28,8 @@ const DEFAULT_MAX_ITEMS: i64 = 20;
 const LARGEST_MAX_ITEMS: i64 = 40;
 /// Below this many bytes left, no further memory is tried.
 const MIN_LEFT: usize = 256;
+/// Memories listed in `project_brief`.
+const MAX_BRIEF_MEMORIES: usize = 40;
 /// Terms of the query made from a task.
 const MAX_TASK_TERMS: usize = 24;
 
@@ -98,6 +104,16 @@ impl Place {
             .push(") OR (m.scope = 'repository' AND m.repo_norm IN ");
         push_list(qb, &self.repos);
         qb.push("))))");
+    }
+
+    /// [`Place::push`] for a memory that was read already.
+    pub(super) fn covers(&self, m: &Memory, of_user: OfUser) -> bool {
+        if m.scope == MemoryScope::User.as_str() {
+            return of_user == OfUser::All || is_rule(m);
+        }
+        m.customer_id.as_ref() == Some(&self.customer_id)
+            && m.project_id.as_ref().is_none_or(|p| *p == self.project_id)
+            && m.repo.as_ref().is_none_or(|r| self.repos.contains(r))
     }
 }
 
@@ -227,6 +243,32 @@ pub(super) fn choose(
         }
     }
     Ok(out)
+}
+
+/// The standing rules among `memories` that a task in one of the `repos` of
+/// `place` does not get with the default caps. `memories` holds all that
+/// apply at `place`. Each task works in one repository, so the rules of two
+/// repositories do not compete.
+pub(super) fn rules_over_cap<'a>(memories: &'a [Memory], place: &Place) -> Result<Vec<&'a Memory>> {
+    let rules: Vec<&Memory> = memories.iter().filter(|m| is_rule(m)).collect();
+    let mut repos: Vec<Option<&String>> = place.repos.iter().map(Some).collect();
+    if repos.is_empty() {
+        repos.push(None);
+    }
+    let mut over: Vec<&Memory> = Vec::new();
+    for repo in repos {
+        let here = rules
+            .iter()
+            .filter(|m| m.repo.is_none() || m.repo.as_ref() == repo)
+            .map(|m| (*m).clone())
+            .collect();
+        for c in choose(here, None, Caps::default())? {
+            if !c.fits && !over.iter().any(|m| m.id == c.memory.id) {
+                over.extend(rules.iter().find(|m| m.id == c.memory.id));
+            }
+        }
+    }
+    Ok(over)
 }
 
 /// A memory as the context endpoint returns it.
@@ -368,7 +410,72 @@ pub(super) async fn project_places(
         .collect())
 }
 
+/// What `project_brief` says about memories.
+#[derive(Default)]
+pub(super) struct ProjectMemories {
+    pub(super) listed: Vec<BriefMemory>,
+    pub(super) total: usize,
+    pub(super) over_cap: Vec<String>,
+}
+
 impl Service {
+    /// The memories of the project with id `project_id` for its brief, and
+    /// their counts in `inbox`. Nothing while they are hidden from `actor`.
+    pub(super) async fn project_memories(
+        &self,
+        actor: &Actor,
+        project_id: &str,
+        inbox: &mut Inbox,
+    ) -> Result<ProjectMemories> {
+        let mut tx = self.pool.begin().await?;
+        let now = self.clock.now();
+        if suppressed(&mut tx, actor, now).await? {
+            return Ok(ProjectMemories::default());
+        }
+        let Some(ProjectPlace { place, .. }) = project_places(&mut tx, actor, Some(project_id))
+            .await?
+            .pop()
+        else {
+            return Ok(ProjectMemories::default());
+        };
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT COUNT(*) FROM memories m WHERE m.status = 'proposed' AND m.scope != 'user'",
+        );
+        place.push(&mut qb, OfUser::All);
+        push_memory_visible(&mut qb, actor);
+        inbox.proposed_memories = qb.build_query_scalar().fetch_one(&mut *tx).await?;
+
+        let memories = applicable(&mut tx, actor, &place, OfUser::All, now).await?;
+        for m in memories.iter().filter(|m| m.stale && m.scope != "user") {
+            match is_owner(m) {
+                true => inbox.stale_owner_memories += 1,
+                false => inbox.stale_memories += 1,
+            }
+        }
+        let over_cap = rules_over_cap(&memories, &place)?;
+        let over_cap = over_cap.iter().map(|m| m.id.clone()).collect();
+        let total = memories.len();
+        let listed = choose(memories, None, Caps::default())?
+            .into_iter()
+            .take(MAX_BRIEF_MEMORIES)
+            .map(|c| BriefMemory {
+                id: c.memory.id,
+                scope: c.memory.scope,
+                mem_type: c.memory.mem_type,
+                authority: c.memory.authority,
+                description: c.memory.description,
+                stale: c.memory.stale,
+                last_verified_at: c.memory.last_verified_at,
+                body: c.fits.then_some(c.memory.body),
+            })
+            .collect();
+        Ok(ProjectMemories {
+            listed,
+            total,
+            over_cap,
+        })
+    }
+
     /// The memories to deliver to `actor` on a surface: the standing owner
     /// rules, then what matches the task, or without a task the rest, up to
     /// the caps.
@@ -435,6 +542,9 @@ impl Service {
             MemorySurface::Dispatch => OfUser::OwnerRules,
             MemorySurface::Pickup | MemorySurface::Sync => OfUser::All,
         };
+        // The dispatcher calls this with the worker's token and records what
+        // the worker would have got, so the selection is made all the same.
+        let hidden = suppressed(&mut tx, actor, now).await?;
         let memories = applicable(&mut tx, actor, &place, of_user, now).await?;
         let scores = match &task {
             None => None,
@@ -482,8 +592,11 @@ impl Service {
         let mut version = format!("{omitted_count} {}", omitted_owner_rule_ids.join(" "));
         let (mut owner_rules, mut agent_memories) = (Vec::new(), Vec::new());
         for (position, c) in chosen.iter().filter(|c| c.fits).enumerate() {
-            let m = deliver(&c.memory, position, c.tier)?;
+            let mut m = deliver(&c.memory, position, c.tier)?;
             debug_assert_eq!(m.bytes, c.bytes);
+            if hidden {
+                m.text = None;
+            }
             // `stale` changes with time alone, and a task's order with the
             // task.
             version.push_str(&format!("\n{} {} {}", m.id, c.memory.updated_at, m.stale));
@@ -501,7 +614,7 @@ impl Service {
             agent_memories,
             omitted_owner_rule_ids,
             omitted_count,
-            suppressed: false,
+            suppressed: hidden,
             etag: sha256_hex(&version),
         })
     }

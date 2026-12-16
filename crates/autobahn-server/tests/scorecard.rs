@@ -149,6 +149,9 @@ async fn attempt(w: &World, task: &str, model: &str, r: Run, verdicts: &[Verdict
                 }),
                 sibling_refs: None,
                 default_branch_commit: None,
+                delivered_memories: vec![],
+                memory_arm: None,
+                memory_fetch_status: None,
                 idempotency_key: None,
             },
         )
@@ -539,6 +542,9 @@ async fn tokens_without_cost_are_shown_and_cost_stays_absent() {
                 served_models: None,
                 sibling_refs: None,
                 default_branch_commit: None,
+                delivered_memories: vec![],
+                memory_arm: None,
+                memory_fetch_status: None,
                 idempotency_key: None,
             },
         )

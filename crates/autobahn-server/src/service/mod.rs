@@ -11,6 +11,7 @@ mod groups;
 mod handoffs;
 mod journal;
 mod memories;
+mod memory_attention;
 mod memory_conflicts;
 mod memory_context;
 mod memory_lint;
@@ -36,7 +37,7 @@ pub use memory_search::MemoryFilter;
 pub use merge::MergeOptions;
 pub use projects::validate_key as validate_project_key;
 pub use selections::{MAX_LISTED_GROUPS, NewSelection};
-pub use tasks::{GroupClaim, NewTask, TaskFilter, TaskPatch};
+pub use tasks::{ClaimOptions, GroupClaim, NewTask, TaskFilter, TaskPatch};
 pub use training::{
     BackfillEntry, BackfillItem, BackfillReport, BackfillStatus, MAX_DIFF_BYTES, MAX_PROMPT_BYTES,
     MAX_TRAJECTORY_BYTES, TrainingAttempt, TrainingGroup, TrainingGroupLink, parse_backfill_jsonl,

@@ -9,9 +9,10 @@
 //! every project, so outcomes can be compared across models without holding
 //! anyone's code.
 
+use autobahn_types::memory::{DeliveredMemory, MemoryArm, MemoryFetchStatus};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use sqlx::{QueryBuilder, Sqlite};
+use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
 use super::handoffs::{MAX_HANDOFF_BYTES, check_len, validate_agent, validate_code};
 use super::tasks::scope;
@@ -33,6 +34,8 @@ pub const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
 /// Largest error message, finding, claim or evidence string, in bytes.
 const MAX_TEXT_BYTES: usize = 4 * 1024;
 const MAX_FINDINGS: usize = 100;
+/// Memories recorded for one attempt: the most one selection can hold.
+const MAX_DELIVERED_MEMORIES: usize = 40;
 pub(super) const MAX_PROMPT_SOURCES: usize = 64;
 /// Attempt ids bound per review query, under SQLite's variable limit.
 const IDS_PER_QUERY: usize = 500;
@@ -41,7 +44,10 @@ const MAX_CLAIMS: usize = 200;
 const ATTEMPT_SELECT: &str = "SELECT a.id, p.key || '-' || t.number AS task, an.display AS recorded_by, \
     a.agent, a.model, a.machine, a.worker, a.outcome, a.error, a.base_commit, a.repo, a.branch, \
     a.commit_sha, a.handoff_id, a.duration_ms, a.prompt_template, a.prompt_template_version, (a.prompt IS NOT NULL OR a.trajectory IS NOT NULL OR a.diff IS NOT NULL) AS content_stored, \
-    a.content_notes, a.job_id, a.served_models, a.group_id, a.created_at \
+    a.content_notes, a.job_id, a.served_models, a.group_id, a.created_at, \
+    (SELECT json_group_array(memory_id) FROM (SELECT am.memory_id FROM attempt_memories am \
+     WHERE am.attempt_id = a.id AND am.delivered = 1 ORDER BY am.position, am.memory_id)) \
+    AS delivered_memories, a.memory_arm, a.memory_fetch_status \
     FROM attempts a JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id \
     JOIN actor_names an ON an.id = a.actor_id WHERE 1=1";
 
@@ -76,6 +82,9 @@ struct AttemptRow {
     served_models: Option<String>,
     group_id: Option<String>,
     created_at: i64,
+    delivered_memories: String,
+    memory_arm: Option<String>,
+    memory_fetch_status: Option<String>,
 }
 
 impl AttemptRow {
@@ -114,6 +123,12 @@ impl AttemptRow {
                 .served_models
                 .map(|s| serde_json::from_str(&s).unwrap_or_default()),
             group: self.group_id,
+            delivered_memories: serde_json::from_str(&self.delivered_memories).unwrap_or_default(),
+            memory_arm: self.memory_arm.as_deref().and_then(MemoryArm::parse),
+            memory_fetch_status: self
+                .memory_fetch_status
+                .as_deref()
+                .and_then(MemoryFetchStatus::parse),
             created_at: ts::fmt(self.created_at),
             reviews,
         }
@@ -285,6 +300,47 @@ fn clamp_sibling_refs(refs: Vec<SiblingRef>) -> Vec<SiblingRef> {
         })
         .take(super::groups::MAX_GROUP_SLOTS)
         .collect()
+}
+
+/// Those of `reported` that `actor` can see, once each, with who wrote them.
+/// The rest are named in `notes`: a 4xx would lose the whole attempt.
+async fn known_memories(
+    conn: &mut SqliteConnection,
+    actor: &Actor,
+    reported: &[DeliveredMemory],
+    notes: &mut Vec<String>,
+) -> Result<Vec<(DeliveredMemory, TextSource)>> {
+    let mut known: Vec<(DeliveredMemory, TextSource)> = Vec::new();
+    let mut unknown = Vec::new();
+    for m in reported.iter().take(MAX_DELIVERED_MEMORIES) {
+        if known.iter().any(|(k, _)| k.id == m.id) {
+            continue;
+        }
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT an.display, m.author_model FROM memories m \
+             JOIN actor_names an ON an.id = m.author_actor_id WHERE m.id = ",
+        );
+        qb.push_bind(m.id.clone());
+        super::memories::push_memory_visible(&mut qb, actor);
+        match qb.build_query_as().fetch_optional(&mut *conn).await? {
+            Some((author, model)) => known.push((m.clone(), TextSource { author, model })),
+            None => unknown.push(m.id.chars().take(40).collect::<String>()),
+        }
+    }
+    if !unknown.is_empty() {
+        notes.push(format!(
+            "delivered_memories not recorded, unknown or hidden from {}: {}",
+            actor.display,
+            unknown.join(", ")
+        ));
+    }
+    if reported.len() > MAX_DELIVERED_MEMORIES {
+        notes.push(format!(
+            "delivered_memories: only the first {MAX_DELIVERED_MEMORIES} of {} recorded",
+            reported.len()
+        ));
+    }
+    Ok(known)
 }
 
 impl Service {
@@ -481,6 +537,15 @@ impl Service {
                 sources.push(s);
             }
         }
+        // The memories in the prompt are text by their authors. Read from the
+        // server's records, so a client that names none of them still cannot
+        // get an excluded model's text into an export.
+        let memories = known_memories(&mut tx, actor, &a.delivered_memories, &mut notes).await?;
+        for (m, source) in &memories {
+            if m.delivered && source.author.contains('/') && !sources.contains(source) {
+                sources.push(source.clone());
+            }
+        }
         let opted_in: bool = sqlx::query_scalar(
             "SELECT COALESCE(p.training, c.training_opt_in) != 0 AND t.training_withheld = 0 \
              FROM tasks t JOIN projects p ON p.id = t.project_id \
@@ -535,9 +600,10 @@ impl Service {
              prompt_sha256, prompt_sources, content_notes, trajectory, trajectory_format, diff, \
              created_at, idempotency_key, input_tokens, output_tokens, cache_read_tokens, \
              cache_write_tokens, turns, api_ms, cost_usd, prompt_template, prompt_template_version, \
-             job_id, served_models, group_id, sibling_refs, default_branch_commit) \
+             job_id, served_models, group_id, sibling_refs, default_branch_commit, memory_arm, \
+             memory_fetch_status) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&task.id)
@@ -577,8 +643,24 @@ impl Service {
         .bind(&group_id)
         .bind(sibling_refs)
         .bind(default_branch_commit)
+        .bind(a.memory_arm.map(MemoryArm::as_str))
+        .bind(a.memory_fetch_status.map(MemoryFetchStatus::as_str))
         .execute(&mut *tx)
         .await?;
+        // Ids and sizes, no text: kept for every project, opted in or not.
+        for (m, _) in &memories {
+            sqlx::query(
+                "INSERT INTO attempt_memories (attempt_id, memory_id, position, bytes, delivered) \
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(&id)
+            .bind(&m.id)
+            .bind(m.position)
+            .bind(m.bytes)
+            .bind(m.delivered)
+            .execute(&mut *tx)
+            .await?;
+        }
         // The job's attempt ends its slot when no handoff did.
         if let Some(j) = &a.job_id {
             super::groups::end_job_slot(&mut tx, &task.id, j, self.clock.now()).await?;

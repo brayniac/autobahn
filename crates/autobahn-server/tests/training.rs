@@ -144,6 +144,9 @@ async fn attempt_with(
         usage: None,
         sibling_refs: None,
         default_branch_commit: None,
+        delivered_memories: vec![],
+        memory_arm: None,
+        memory_fetch_status: None,
         idempotency_key: None,
     };
     edit(&mut a);
@@ -462,6 +465,9 @@ async fn prompt_sources_are_limited_to_64() {
         usage: None,
         sibling_refs: None,
         default_branch_commit: None,
+        delivered_memories: vec![],
+        memory_arm: None,
+        memory_fetch_status: None,
         idempotency_key: None,
     };
     let err = w.svc.record_attempt(&w.worker, &a).await.unwrap_err();
@@ -503,6 +509,9 @@ async fn attempt_validation() {
         usage: None,
         sibling_refs: None,
         default_branch_commit: None,
+        delivered_memories: vec![],
+        memory_arm: None,
+        memory_fetch_status: None,
         idempotency_key: None,
     };
     assert!(matches!(
@@ -847,6 +856,9 @@ fn new_attempt(task: &str) -> NewAttempt {
         usage: None,
         sibling_refs: None,
         default_branch_commit: None,
+        delivered_memories: vec![],
+        memory_arm: None,
+        memory_fetch_status: None,
         idempotency_key: None,
     }
 }

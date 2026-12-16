@@ -27,6 +27,9 @@ const MAX_SOURCE_REF: usize = 256;
 const MAX_REPO: usize = 256;
 const MAX_MODEL: usize = 256;
 const MAX_REASON: usize = 1024;
+/// How many proposed memories of one worker or held actor may wait for a
+/// reviewer.
+const MAX_OPEN_PROPOSALS: i64 = 20;
 /// Keeps `reverify_after_days * 86_400_000` far from overflow.
 const MAX_REVERIFY_DAYS: i64 = 3650;
 
@@ -65,6 +68,54 @@ pub(super) fn push_stale(qb: &mut QueryBuilder<Sqlite>, now: i64) {
         qb.push(format!(" WHEN '{}' THEN {days}", mem_type.as_str()));
     }
     qb.push(" END)))");
+}
+
+/// When the stale memory `m` became so: when it was flagged, or when it was
+/// last verified too long ago, whichever is known to be first. `updated_at`
+/// stands for the time of the flag.
+pub(super) fn stale_since(m: &Memory) -> i64 {
+    let days = m.reverify_after_days.unwrap_or_else(|| {
+        let of_type = FRESH_DAYS.iter().find(|(t, _)| t.as_str() == m.mem_type);
+        of_type.map_or(0, |(_, days)| *days)
+    });
+    let aged = m.last_verified_at + days * 86_400_000;
+    match m.needs_verification {
+        true => aged.min(m.updated_at),
+        false => aged,
+    }
+}
+
+/// Where a memory applies, as a reader names it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct MemoryTarget {
+    pub(super) project: Option<String>,
+    customer: Option<String>,
+    repo: Option<String>,
+}
+
+impl MemoryTarget {
+    /// Of a `user`-scoped memory, only its user can see it, so the target
+    /// names nobody.
+    pub(super) fn of(m: &Memory) -> Self {
+        Self {
+            project: m.project.clone(),
+            customer: m.customer.clone(),
+            repo: m.repo.clone(),
+        }
+    }
+}
+
+impl std::fmt::Display for MemoryTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.project, &self.repo, &self.customer) {
+            (Some(project), _, _) => write!(f, "project {project}"),
+            (None, Some(repo), Some(customer)) => {
+                write!(f, "repository {repo} of customer {customer}")
+            }
+            (None, _, Some(customer)) => write!(f, "customer {customer}"),
+            (None, _, None) => write!(f, "you, in every customer"),
+        }
+    }
 }
 
 /// How a request reached the service. Recorded on `memory_activated`, for
@@ -472,6 +523,37 @@ pub(super) fn push_memory_visible(qb: &mut QueryBuilder<Sqlite>, actor: &Actor) 
     qb.push("))");
 }
 
+/// Whether memories are hidden from `actor`: it holds a live lease taken with
+/// `suppress_memories`. Every method that returns a memory's text must check
+/// this.
+pub(super) async fn suppressed(
+    conn: &mut SqliteConnection,
+    actor: &Actor,
+    now: i64,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM tasks WHERE lease_actor_id = ? \
+         AND lease_suppress_memories = 1 AND lease_expires_at > ?)",
+    )
+    .bind(&actor.id)
+    .bind(now)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Answer as if no memory existed while they are hidden from `actor`.
+async fn refuse_suppressed(
+    conn: &mut SqliteConnection,
+    actor: &Actor,
+    id: &str,
+    now: i64,
+) -> Result<()> {
+    match suppressed(conn, actor, now).await? {
+        true => Err(Error::NotFound(format!("memory {id:?}"))),
+        false => Ok(()),
+    }
+}
+
 async fn find_visible(
     conn: &mut SqliteConnection,
     actor: &Actor,
@@ -615,8 +697,9 @@ async fn check_replaced(
     }
 }
 
-/// Who may activate a replacement of `old`.
-fn check_replace_owner(tier: Tier, old: &Memory, confirmed: bool) -> Result<()> {
+/// Who may activate a replacement of `old`, whose text is left out of the
+/// refusal when memories are `hidden`.
+fn check_replace_owner(tier: Tier, old: &Memory, confirmed: bool, hidden: bool) -> Result<()> {
     if old.authority != MemoryAuthority::Owner.as_str() {
         return Ok(());
     }
@@ -626,10 +709,13 @@ fn check_replace_owner(tier: Tier, old: &Memory, confirmed: bool) -> Result<()> 
         ));
     }
     if !confirmed {
+        let text = match hidden {
+            true => String::new(),
+            false => format!(": {:?}: {:?}", old.description, old.body),
+        };
         return Err(Error::Conflict(format!(
-            "memory {} is an owner rule by {}: {:?}: {:?}; pass confirm_supersede_owner to \
-             replace it",
-            old.id, old.author, old.description, old.body
+            "memory {} is an owner rule by {}{text}; pass confirm_supersede_owner to replace it",
+            old.id, old.author
         )));
     }
     Ok(())
@@ -1039,9 +1125,10 @@ impl Service {
             active: new.supersedes_id.iter().cloned().collect(),
             ..Except::default()
         };
+        let hidden = suppressed(&mut tx, actor, now).await?;
         let conflicts =
             Conflicts::find(&mut tx, actor, &target, description, &new.body, &except).await?;
-        conflicts.check(new.allow_similar, distinct, false)?;
+        conflicts.check(new.allow_similar, distinct, false, hidden)?;
 
         let phrase = [description, &new.body, distinct.unwrap_or("")]
             .into_iter()
@@ -1060,7 +1147,22 @@ impl Service {
             Tier::Worker | Tier::Held => false,
         };
         if active && let Some(old) = &replaced {
-            check_replace_owner(tier, old, new.confirm_supersede_owner)?;
+            check_replace_owner(tier, old, new.confirm_supersede_owner, hidden)?;
+        }
+        if !active && matches!(tier, Tier::Worker | Tier::Held) {
+            let open: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM memories WHERE author_actor_id = ? AND status = 'proposed'",
+            )
+            .bind(&actor.id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if open >= MAX_OPEN_PROPOSALS {
+                return Err(Error::Conflict(format!(
+                    "{} has {open} proposed memories waiting for a reviewer, the most it may \
+                     have; a trusted actor accepts or retracts them with review_memory",
+                    actor.display
+                )));
+            }
         }
 
         let id = new_id();
@@ -1135,7 +1237,10 @@ impl Service {
             tainted: m.tainted,
             supersedes_id: m.supersedes_id,
             updated_at: m.updated_at,
-            possible_conflicts: conflicts.possible(),
+            possible_conflicts: match hidden {
+                true => Vec::new(),
+                false => conflicts.possible(),
+            },
         })
     }
 
@@ -1157,6 +1262,7 @@ impl Service {
                 actor.display
             )));
         }
+        refuse_suppressed(&mut tx, actor, &review.id, now).await?;
         let m = fetch_visible(&mut tx, actor, &review.id, now).await?;
         let mut superseded_id = None;
         let mut previously_superseded_id = None;
@@ -1282,7 +1388,7 @@ impl Service {
         let replaced = match &m.supersedes_id {
             Some(id) => {
                 let old = check_replaced(conn, actor, &target, id, now).await?;
-                check_replace_owner(tier, &old, r.confirm_supersede_owner)?;
+                check_replace_owner(tier, &old, r.confirm_supersede_owner, false)?;
                 Some(old.id)
             }
             None => None,
@@ -1298,7 +1404,7 @@ impl Service {
         };
         except.active.extend(m.supersedes_id.clone());
         let conflicts = Conflicts::find(conn, actor, &target, description, body, &except).await?;
-        conflicts.check(r.allow_similar, distinct, true)?;
+        conflicts.check(r.allow_similar, distinct, true, false)?;
 
         let phrase = [description, body, distinct.unwrap_or("")]
             .into_iter()
@@ -1444,6 +1550,7 @@ impl Service {
     pub async fn get_memory(&self, actor: &Actor, id: &str) -> Result<MemoryDetail> {
         let mut tx = self.pool.begin().await?;
         let now = self.clock.now();
+        refuse_suppressed(&mut tx, actor, id, now).await?;
         let memory = fetch_visible(&mut tx, actor, id, now).await?;
         let mut qb = QueryBuilder::<Sqlite>::new(
             "WITH RECURSIVE chain (id, status, superseded_by) AS ( \

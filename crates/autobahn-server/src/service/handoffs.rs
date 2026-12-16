@@ -346,23 +346,24 @@ impl Service {
         lease_minutes: Option<i64>,
         agent: Option<&AgentInfo>,
     ) -> Result<(Task, Option<Handoff>)> {
-        self.claim_task_with_handoff_in(actor, reference, lease_minutes, agent, None)
+        let options = super::tasks::ClaimOptions {
+            lease_minutes,
+            agent,
+            ..Default::default()
+        };
+        self.claim_task_with_handoff_in(actor, reference, &options)
             .await
     }
 
-    /// `claim_task_in`, then the task's newest handoff, which is never a
-    /// group handoff.
+    /// [`Service::claim_task_with`], then the task's newest handoff, which is
+    /// never a group handoff.
     pub async fn claim_task_with_handoff_in(
         &self,
         actor: &Actor,
         reference: &str,
-        lease_minutes: Option<i64>,
-        agent: Option<&AgentInfo>,
-        group: Option<&super::tasks::GroupClaim>,
+        options: &super::tasks::ClaimOptions<'_>,
     ) -> Result<(Task, Option<Handoff>)> {
-        let task = self
-            .claim_task_in(actor, reference, lease_minutes, agent, group)
-            .await?;
+        let task = self.claim_task_with(actor, reference, options).await?;
         // The claim has committed: a BUSY here must not read as "not applied".
         let handoff = after_commit(self.latest_handoff(&task.id).await)?;
         Ok((task, handoff))

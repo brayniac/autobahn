@@ -192,6 +192,9 @@ async fn world(ui_exclude: &[&str]) -> World {
                 usage: None,
                 sibling_refs: None,
                 default_branch_commit: None,
+                delivered_memories: vec![],
+                memory_arm: None,
+                memory_fetch_status: None,
                 idempotency_key: None,
             },
         )
@@ -1458,6 +1461,9 @@ fn failed_attempt(task: &str) -> NewAttempt {
         usage: None,
         sibling_refs: None,
         default_branch_commit: None,
+        delivered_memories: vec![],
+        memory_arm: None,
+        memory_fetch_status: None,
         idempotency_key: None,
     }
 }
@@ -2753,6 +2759,9 @@ async fn usage_attempt(
                 usage: Some(usage),
                 sibling_refs: None,
                 default_branch_commit: None,
+                delivered_memories: vec![],
+                memory_arm: None,
+                memory_fetch_status: None,
                 idempotency_key: None,
             },
         )
@@ -3172,6 +3181,9 @@ async fn usage_pages_and_scorecard_show_tokens_for_an_attempt_without_cost() {
                 served_models: None,
                 sibling_refs: None,
                 default_branch_commit: None,
+                delivered_memories: vec![],
+                memory_arm: None,
+                memory_fetch_status: None,
                 idempotency_key: None,
             },
         )
@@ -3359,6 +3371,9 @@ async fn usage_pages_and_scorecard_show_tokens_for_an_attempt_without_cost() {
                 served_models: None,
                 sibling_refs: None,
                 default_branch_commit: None,
+                delivered_memories: vec![],
+                memory_arm: None,
+                memory_fetch_status: None,
                 idempotency_key: None,
             },
         )
@@ -3400,6 +3415,9 @@ async fn usage_pages_and_scorecard_show_tokens_for_an_attempt_without_cost() {
                 served_models: None,
                 sibling_refs: None,
                 default_branch_commit: None,
+                delivered_memories: vec![],
+                memory_arm: None,
+                memory_fetch_status: None,
                 idempotency_key: None,
             },
         )
@@ -4252,6 +4270,9 @@ async fn task_page_shows_the_attempt_group_and_its_selection() {
                 served_models: None,
                 sibling_refs: None,
                 default_branch_commit: None,
+                delivered_memories: vec![],
+                memory_arm: None,
+                memory_fetch_status: None,
                 idempotency_key: None,
             },
         )

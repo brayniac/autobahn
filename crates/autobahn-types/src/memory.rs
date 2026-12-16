@@ -165,6 +165,45 @@ pub struct ContextText {
     pub stale_reason: Option<String>,
 }
 
+text_enum! {
+    /// Whether an attempt took part in the comparison of work with and
+    /// without memories (docs/memory.md Section 9).
+    MemoryArm {
+        /// Compared, and given memories.
+        Treatment = "treatment",
+        /// Compared, and given none.
+        Control = "control",
+        /// Not compared: given memories.
+        AlwaysOn = "always_on",
+    }
+}
+
+text_enum! {
+    /// What became of the dispatcher's request for memories.
+    MemoryFetchStatus {
+        Ok = "ok",
+        /// It timed out or failed; the worker got none.
+        Error = "error",
+        /// The server has no such route.
+        Unsupported = "unsupported",
+        /// Some were dropped to keep the prompt within its limits.
+        Trimmed = "trimmed",
+    }
+}
+
+/// A memory selected for an attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeliveredMemory {
+    pub id: String,
+    /// Its place in the selection, from 0.
+    pub position: u32,
+    /// Its length in the prompt.
+    pub bytes: u32,
+    /// Whether the prompt held it. False for the control arm, which records
+    /// what it would have been given.
+    pub delivered: bool,
+}
+
 /// The names of the blocks memories are delivered in.
 pub const OWNER_RULES_TAG: &str = "autobahn-owner-rules";
 pub const AGENT_MEMORIES_TAG: &str = "autobahn-agent-memories";

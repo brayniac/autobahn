@@ -8,8 +8,9 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::model::{
-    Detail, DocSummary, Event, Group, Handoff, HandoffAck, Inbox, Memory, MemoryDetail,
-    MemoryEvent, MemoryLink, Project, ProjectBrief, Task, TaskDetail, WorkstreamTasks, ts,
+    BriefMemory, Detail, DocSummary, Event, Group, Handoff, HandoffAck, Inbox, Memory,
+    MemoryDetail, MemoryEvent, MemoryLink, Project, ProjectBrief, Task, TaskDetail,
+    WorkstreamTasks, ts,
 };
 
 /// Characters of a task body in a brief task.
@@ -242,6 +243,15 @@ pub struct ProjectBriefShort {
     pub paused_workstreams: Vec<WorkstreamTasks>,
     pub recent_events: Vec<Event>,
     pub docs: Vec<DocSummary>,
+    /// The active memories that apply in the project, at most 40, without
+    /// their bodies: standing owner rules first, then by scope.
+    pub memories: Vec<BriefMemory>,
+    /// How many apply, those not listed included.
+    pub memories_total: usize,
+    /// Standing owner rules a worker on this project is not given, because
+    /// the rules together are too long.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub owner_rules_over_cap: Vec<String>,
 }
 
 impl ProjectBriefShort {
@@ -256,6 +266,13 @@ impl ProjectBriefShort {
             // `recent_events` is newest first.
             recent_events: b.recent_events.into_iter().take(BRIEF_EVENTS).collect(),
             docs: b.docs,
+            memories: b
+                .memories
+                .into_iter()
+                .map(|m| BriefMemory { body: None, ..m })
+                .collect(),
+            memories_total: b.memories_total,
+            owner_rules_over_cap: b.owner_rules_over_cap,
         }
     }
 }

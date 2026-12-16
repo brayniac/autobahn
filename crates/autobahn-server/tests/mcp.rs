@@ -788,6 +788,9 @@ async fn search_knowledge_sources_work_over_mcp_and_http_api() {
                 trajectory: None,
                 trajectory_format: None,
                 diff: None,
+                delivered_memories: vec![],
+                memory_arm: None,
+                memory_fetch_status: None,
                 idempotency_key: None,
                 usage: None,
                 job_id: None,
@@ -1169,4 +1172,125 @@ async fn search_knowledge_takes_the_memory_arguments_over_mcp() {
     assert_eq!(titles(arr), ["Quokka is active"]);
     assert_eq!(arr[0]["source"], "memory");
     assert_eq!(arr[0]["memory"]["status"], "active");
+}
+
+/// A worker that claimed its task with `suppress_memories` gets no text of
+/// a memory from any tool that can return one.
+#[tokio::test]
+async fn no_tool_returns_a_memory_to_a_worker_that_hides_them() {
+    let (svc, base) = serve().await;
+    let [person, lead, worker] = memory_clients(&svc, &base).await;
+    let write = |description: &str, body: &str| {
+        json!({
+            "scope": "project", "project": "NW", "mem_type": "project",
+            "description": description, "body": body,
+            "source_kind": "conversation", "source_ref": "session:1",
+        })
+    };
+    let mut rule = write(
+        "Quokka deploys need a ticket",
+        "Quokka deploys need a ticket number in the title.",
+    );
+    rule["mem_type"] = json!("feedback");
+    rule["authority"] = json!("owner");
+    let rule = ok(&person, "write_memory", rule).await;
+    assert_eq!(rule["status"], "active");
+    let fact = write(
+        "Quokka exporter port",
+        "The quokka exporter listens on port 9187 of the staging host.",
+    );
+    let active = ok(&lead, "write_memory", fact.clone()).await;
+    let waiting = write("Quokka cache", "The cache on the numbat is cold.");
+    let waiting = ok(&worker, "write_memory", waiting).await;
+    assert_eq!(waiting["status"], "proposed");
+
+    let task = json!({ "project": "NW", "title": "Exporter", "state": "ready" });
+    let task = ok(&lead, "create_task", task).await;
+    let reference = task["ref"].clone();
+    let near = write(
+        "Exporter port of staging",
+        "The exporter listens on port 9187 of the staging host.",
+    );
+    let calls = [
+        ("whoami", json!({})),
+        ("list_projects", json!({})),
+        (
+            "project_brief",
+            json!({ "project": "NW", "detail": "full" }),
+        ),
+        ("project_brief", json!({ "project": "NW" })),
+        ("attention", json!({})),
+        (
+            "catch_up",
+            json!({ "projects": ["NW"], "since": "2020-01-01T00:00:00Z" }),
+        ),
+        ("get_task", json!({ "task": reference, "detail": "full" })),
+        (
+            "search_knowledge",
+            json!({ "query": "quokka", "detail": "full" }),
+        ),
+        (
+            "search_knowledge",
+            json!({ "sources": ["memory"], "status": ["active", "proposed"], "detail": "full" }),
+        ),
+        ("get_memory", json!({ "id": rule["id"] })),
+        ("get_memory", json!({ "id": active["id"] })),
+        ("get_memory", json!({ "id": waiting["id"] })),
+        (
+            "review_memory",
+            json!({ "id": active["id"], "action": "verify" }),
+        ),
+        ("write_memory", near),
+    ];
+    let quokkas = async |client: &RunningService<rmcp::RoleClient, ClientConfig>| {
+        let mut named = vec![];
+        for (tool, args) in &calls {
+            let r = call(client, tool, args.clone()).await;
+            let all = format!("{} {:?}", text(&r), r.structured_content);
+            let refuses = ["get_memory", "review_memory", "write_memory"];
+            assert!(r.is_error != Some(true) || refuses.contains(tool), "{all}");
+            if all.to_lowercase().contains("quokka") {
+                named.push(*tool);
+            }
+        }
+        named
+    };
+
+    let claim = json!({ "task": reference, "suppress_memories": true });
+    ok(&worker, "claim_task", claim).await;
+    assert_eq!(quokkas(&worker).await, Vec::<&str>::new());
+
+    // The same calls do return them to the lead, and to the worker once it
+    // gives the task back, so the list above is able to fail.
+    let seen = [
+        "project_brief",
+        "project_brief",
+        "attention",
+        "search_knowledge",
+        "search_knowledge",
+        "get_memory",
+        "get_memory",
+        "get_memory",
+        "write_memory",
+    ];
+    let of_lead = quokkas(&lead).await;
+    for tool in seen {
+        assert!(of_lead.contains(&tool), "{tool}: {of_lead:?}");
+    }
+    ok(&worker, "release_task", json!({ "task": reference })).await;
+    let after = quokkas(&worker).await;
+    assert!(after.contains(&"search_knowledge"), "{after:?}");
+
+    let brief = ok(&lead, "project_brief", json!({ "project": "NW" })).await;
+    assert_eq!(brief["memories"][0]["id"], rule["id"], "{brief}");
+    assert_eq!(brief["memories"][0]["authority"], "owner");
+    assert!(brief["memories"][0].get("body").is_none(), "{brief}");
+    let args = json!({ "project": "NW", "detail": "full" });
+    let brief = ok(&lead, "project_brief", args).await;
+    assert!(brief["memories"][0]["body"].is_string(), "{brief}");
+    let items = ok(&lead, "attention", json!({ "project": "NW" })).await;
+    let item = &items["items"][0];
+    assert_eq!(item["kind"], "proposed_memory", "{items}");
+    assert_eq!(item["memories"][0], waiting["id"]);
+    assert!(item.get("task").is_none(), "{items}");
 }

@@ -6,6 +6,7 @@ use autobahn_types::markdown::{atx_heading, fence_marker};
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
+use super::memories::suppressed;
 use super::memory_search::{self, MemoryFilter};
 use super::{EventScope, Service, new_id, push_visible};
 use crate::error::{Error, Result};
@@ -1143,7 +1144,7 @@ impl Service {
         let mut tx = self.pool.begin().await?;
         let now = self.clock.now();
         let mut memories = Vec::new();
-        if with_memories {
+        if with_memories && !suppressed(&mut tx, actor, now).await? {
             memories = memory_search::find(
                 &mut tx,
                 actor,

@@ -9,7 +9,7 @@ use autobahn_server::model::{
     NewHandoff, NewReview, SiblingRef, SlotState, TaskState, Verdict,
 };
 use autobahn_server::service::{
-    CatchUpQuery, GroupClaim, NewGroup, NewSelection, NewTask, Service, TaskPatch,
+    CatchUpQuery, ClaimOptions, GroupClaim, NewGroup, NewSelection, NewTask, Service, TaskPatch,
 };
 
 const START: i64 = 1_800_000_000_000;
@@ -236,6 +236,9 @@ fn attempt(reference: &str, job: Option<&str>, outcome: AttemptOutcome) -> NewAt
         served_models: None,
         sibling_refs: None,
         default_branch_commit: None,
+        delivered_memories: vec![],
+        memory_arm: None,
+        memory_fetch_status: None,
         idempotency_key: None,
     }
 }
@@ -660,12 +663,14 @@ async fn a_release_handoff_without_a_job_id_is_a_group_handoff() {
         .claim_task_with_handoff_in(
             &w.pi,
             &t,
-            None,
-            Some(&agent(&job(2))),
-            Some(&GroupClaim {
-                group: gid(1),
-                slot: 1,
-            }),
+            &ClaimOptions {
+                agent: Some(&agent(&job(2))),
+                group: Some(&GroupClaim {
+                    group: gid(1),
+                    slot: 1,
+                }),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -703,12 +708,14 @@ async fn a_written_handoff_without_a_job_id_is_a_group_handoff() {
         .claim_task_with_handoff_in(
             &w.pi,
             &t,
-            None,
-            Some(&agent(&job(1))),
-            Some(&GroupClaim {
-                group: gid(1),
-                slot: 0,
-            }),
+            &ClaimOptions {
+                agent: Some(&agent(&job(1))),
+                group: Some(&GroupClaim {
+                    group: gid(1),
+                    slot: 0,
+                }),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
@@ -955,12 +962,14 @@ async fn newest_handoff_queries_skip_group_handoffs() {
         .claim_task_with_handoff_in(
             &w.claude,
             &t,
-            None,
-            Some(&agent(&job(2))),
-            Some(&GroupClaim {
-                group: gid(1),
-                slot: 1,
-            }),
+            &ClaimOptions {
+                agent: Some(&agent(&job(2))),
+                group: Some(&GroupClaim {
+                    group: gid(1),
+                    slot: 1,
+                }),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
