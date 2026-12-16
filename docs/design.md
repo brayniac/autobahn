@@ -11042,10 +11042,10 @@ target project.
 
 ## Shared memory: service
 
-`Service::write_memory`, `Service::review_memory` (`accept` and `retract`) and
-`Service::get_memory` (`service/memories.rs`) implement the rules of
-`docs/memory.md` Sections 2 to 4. No MCP tool, HTTP route or command calls them
-yet, and they detect no duplicate or contradiction yet.
+`Service::write_memory`, `Service::review_memory` (`accept`, `retract`,
+`verify` and `flag_stale`) and `Service::get_memory` (`service/memories.rs`)
+implement the rules of `docs/memory.md` Sections 2 to 5. No MCP tool, HTTP
+route or command calls them yet.
 
 - **One transaction.** Each method resolves its customer, project and task,
   makes its checks and writes in one transaction. `find_customer`,
@@ -11073,6 +11073,28 @@ yet, and they detect no duplicate or contradiction yet.
 - **Replacing.** The new row is active before the old one is marked
   `superseded`, because a trigger refuses a proposed replacement. Retracting a
   replacement leaves the memory it replaced `superseded`.
+
+- **Conflicts.** A write and an accept are compared with the active and
+  retracted memories that some reader gets together with the new one
+  (`service/memory_conflicts.rs`): at most 10 active and 5 retracted
+  candidates from `memories_fts`, ranked with BM25. A near-duplicate is refused
+  unless the caller passes `allow_similar`; a likely contradiction, or a repeat
+  of a retracted memory, also needs a `distinct_reason`. The candidate query
+  has the visibility filter, so a conflict with a hidden memory is neither
+  refused nor reported. What was overridden is recorded by id in the memory's
+  events.
+- **Comparing two texts.** `service/memory_similarity.rs` compares word sets,
+  and sentences that share a subject but differ in polarity or in a number. It
+  is lexical: it misses paraphrases, and flags facts of the same form about
+  different things. `tests/fixtures/memory_pairs.tsv` has invented pairs, and a
+  unit test asserts how many of each kind are caught.
+- **Staleness.** `push_stale` is the one definition of `stale`: an active
+  memory that was flagged, or was last verified longer ago than its
+  `reverify_after_days` or the default of its type (30 days for `project`, 60
+  `reference`, 180 `feedback`, 365 `user`). `memories::source_task_closed`
+  flags the memories that expire with a task; `update_task`, `complete_task`
+  and `release_task` call it, and a new method that closes tasks must too.
+  Activating such a memory after its task closed flags it at once.
 
 `tests/memories.rs` has a test for each attempt of the walkthrough in Section 2.
 

@@ -17,8 +17,9 @@ package when that version is new.
   in `docs/memory.md` (AB-1080): `memories`, `memories_fts`, `memory_events`
   and `attempt_memories`, nine triggers on `memories`, `attempts.memory_arm`,
   `attempts.memory_fetch_status` and `tasks.lease_suppress_memories`. The
-  service methods that write, review and read memories are in the server
-  (AB-1081), but no tool or command calls them yet, so behaviour is unchanged.
+  service methods that write, review and read memories, refuse duplicates and
+  contradictions, and mark stale memories are in the server (AB-1081,
+  AB-1082), but no tool or command calls them yet, so behaviour is unchanged.
   Also in this change: a prompt may carry up to 64 `prompt_sources` (was 16),
   and `project-merge` moves the source project's project-scoped memories to the
   target.
