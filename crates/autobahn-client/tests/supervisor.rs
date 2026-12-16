@@ -292,9 +292,12 @@ fn sleeper() {
     // A session or a process group of its own (AB-186).
     if std::env::var_os("AUTOBAHN_TEST_SETSID").is_some() {
         // SAFETY: setsid has no memory-safety preconditions.
-        unsafe {
-            libc::setsid();
-        }
+        assert_ne!(
+            unsafe { libc::setsid() },
+            -1,
+            "setsid: {}",
+            std::io::Error::last_os_error()
+        );
     }
     // `sh <script>` in place of this process (AB-186).
     if let Some(script) = std::env::var_os("AUTOBAHN_TEST_EXEC_SH") {
@@ -346,6 +349,11 @@ fn sleeper() {
             });
         }
         let mut child = c.spawn().unwrap();
+        // SAFETY: closes this process's copy of the slave descriptor so only
+        // the pty child holds it.
+        unsafe {
+            libc::close(slave);
+        }
         std::fs::write(pidfile, child.id().to_string()).unwrap();
         // The pty's master stays open while the child runs, so the child
         // gets no hangup.
@@ -2982,14 +2990,22 @@ fn scan_skips_a_shell_under_an_unmarked_process(outer_bash: bool) {
         std::fs::write(&launch, readable).unwrap();
     }
     // `sh launch.sh` exits at once, so the readable process (or the outer
-    // `/bin/bash`) is orphaned.
-    assert!(
-        Command::new("/bin/sh")
-            .arg(&launch)
-            .status()
-            .unwrap()
-            .success()
-    );
+    // `/bin/bash`) is orphaned. Run it in a new session so its children do not
+    // inherit a controlling terminal from the test runner (e.g. under a PTY);
+    // only the ancestor condition should keep `bash` and `sleep` out.
+    let mut launch_cmd = Command::new("/bin/sh");
+    launch_cmd.arg(&launch);
+    // SAFETY: setsid is async-signal-safe.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        launch_cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    assert!(launch_cmd.status().unwrap().success());
     let readable_pid = read_pid(&t.join("readable.pid"));
     let outer_pid = outer_bash.then(|| read_pid(&t.join("outer.pid")));
     let bash = read_pid(&t.join("bash.pid"));
@@ -3073,6 +3089,9 @@ fn the_job_end_scan_skips_a_process_with_a_terminal() {
         .current_dir(&mine)
         .env("AUTOBAHN_WORKER", id)
         .env("AUTOBAHN_TEST_SLEEP", "1")
+        // New session so `parent` and `control.sh` have no controlling
+        // terminal even when the test runner itself runs under a PTY (AB-544).
+        .env("AUTOBAHN_TEST_SETSID", "1")
         .env("AUTOBAHN_TEST_PTY_CHILD", t.join("tty.pid"))
         .env("AUTOBAHN_TEST_CHILD_SH", &control_sh)
         .env("HYGIENE_SKIP", "1")
