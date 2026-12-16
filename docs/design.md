@@ -9213,8 +9213,12 @@ Where the implementation adds to or settles the design text below:
   (forced or not) while the task has an `open` or `abandoning` group.
 - `record_attempt` takes `sibling_refs` and `default_branch_commit` since
   task 3 ("As built: the client").
-- The web UI's task page lists every handoff, group handoffs included;
-  marking them is task 7.
+- The web UI's task page lists every handoff, group handoffs included, and
+  has an "Attempt group" section (task 7, AB-541): the group's base and
+  state, each slot with its worker, model, attempt, verdict and branch, and
+  the selection with its tiers. The page is rendered by the server
+  (`templates/web/task.html`), not by the Svelte pages; it shows the group
+  `get_task` returns.
 
 ### As built: choosing and the reads (AB-536)
 

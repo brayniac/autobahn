@@ -4049,3 +4049,189 @@ async fn serve_for_screenshots() {
         .unwrap_or(600);
     tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
 }
+
+// ---- Attempt group on the task page (AB-541) ------------------------------
+
+#[tokio::test]
+async fn task_page_shows_the_attempt_group_and_its_selection() {
+    use autobahn_server::model::{CodeRef, GroupState};
+    use autobahn_server::service::{GroupClaim, NewGroup, NewSelection};
+
+    let w = world(&["SECRET"]).await;
+    let svc = &w.svc;
+    let alice = svc.authenticate(&w.token).await.unwrap();
+    let (lead, _) = svc
+        .create_token("alice", Some("claude-code"), "laptop")
+        .await
+        .unwrap();
+    let (pi, _) = svc
+        .create_token("alice", Some("pi-local"), "worker")
+        .await
+        .unwrap();
+    let t = task(
+        svc,
+        &alice,
+        NewTask {
+            project: "WEB".into(),
+            title: "Fix the footer".into(),
+            state: Some(TaskState::Ready),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    // A task without a group shows none.
+    let before = page(&w, &format!("/t/{t}")).await;
+    assert!(!before.contains("Attempt group"), "{before}");
+
+    let job = "19a2b3c4-100-1-0a1b2c3d";
+    let gid = "g19a2b3c4-100-1-0a1b2c3d";
+    let base = "93d4dfc0123456789abcdef0123456789abcdef0";
+    svc.create_group(
+        &lead,
+        &NewGroup {
+            task: t.clone(),
+            group: gid.into(),
+            repo: "https://example.com/acme/web.git".into(),
+            base_commit: base.into(),
+            handoff_id: None,
+            prompt_sha256: "a".repeat(64),
+            task_text_sha256: "b".repeat(64),
+            workers: vec!["pi-local".into()],
+        },
+    )
+    .await
+    .unwrap();
+    let planned = page(&w, &format!("/t/{t}")).await;
+    for want in [gid, base, "planned", "pi-local", "No selection yet"] {
+        assert!(planned.contains(want), "{want} missing: {planned}");
+    }
+
+    let agent = AgentInfo {
+        agent: "pi".into(),
+        model: Some("qwen-27b".into()),
+        session_id: Some(job.into()),
+        machine: None,
+    };
+    svc.claim_task_in(
+        &pi,
+        &t,
+        None,
+        Some(&agent),
+        Some(&GroupClaim {
+            group: gid.into(),
+            slot: 0,
+        }),
+    )
+    .await
+    .unwrap();
+    let code = CodeRef {
+        repo: "https://example.com/acme/web.git".into(),
+        branch: Some("task/web-9".into()),
+        commit: "abcdef1".into(),
+    };
+    let handoff = NewHandoff {
+        body: "done".into(),
+        code: Some(code.clone()),
+        agent: Some(agent.clone()),
+    };
+    svc.release_task_job(
+        &pi,
+        &t,
+        Some(TaskState::Review),
+        None,
+        Some(&handoff),
+        false,
+        Some(job),
+        None,
+    )
+    .await
+    .unwrap();
+    let attempt = svc
+        .record_attempt(
+            &pi,
+            &NewAttempt {
+                task: t.clone(),
+                agent,
+                worker: Some("pi-local".into()),
+                outcome: AttemptOutcome::Succeeded,
+                error: None,
+                base_commit: base.into(),
+                code: Some(code),
+                handoff_id: None,
+                duration_ms: Some(1000),
+                prompt: "prompt".into(),
+                prompt_sources: vec![],
+                prompt_template: None,
+                prompt_template_version: None,
+                trajectory: None,
+                trajectory_format: None,
+                diff: None,
+                usage: None,
+                job_id: Some(job.into()),
+                served_models: None,
+                sibling_refs: None,
+                default_branch_commit: None,
+                idempotency_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    svc.review_attempt(
+        &lead,
+        &t,
+        &attempt.id,
+        &NewReview {
+            verdict: Verdict::Accept,
+            agent: Some(AgentInfo {
+                agent: "claude-code".into(),
+                model: Some("opus".into()),
+                ..Default::default()
+            }),
+            ..serde_json::from_value(serde_json::json!({"verdict": "accept"})).unwrap()
+        },
+    )
+    .await
+    .unwrap();
+    let ran = page(&w, &format!("/t/{t}")).await;
+    for want in [
+        "qwen-27b",
+        "ended",
+        "succeeded",
+        "accept",
+        "task/web-9 @ abcdef1",
+        &attempt.id,
+        "No selection yet",
+    ] {
+        assert!(ran.contains(want), "{want} missing: {ran}");
+    }
+
+    svc.select_attempt(
+        &lead,
+        &NewSelection {
+            group: gid.into(),
+            chosen: Some(attempt.id.clone()),
+            ranking: None,
+            reason: "only <b>one</b> accepted".into(),
+            agent: "claude-code".into(),
+            model: "opus".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        svc.get_group(&lead, gid).await.unwrap().group.state,
+        GroupState::Finished
+    );
+    let chosen = page(&w, &format!("/t/{t}")).await;
+    for want in [
+        "Selection",
+        "Chosen: <code>",
+        "Tier 1: ",
+        "only &#60;b&#62;one&#60;/b&#62; accepted",
+    ] {
+        assert!(chosen.contains(want), "{want} missing: {chosen}");
+    }
+    assert!(!chosen.contains("No selection yet"), "{chosen}");
+    assert!(!chosen.contains("<b>one"), "{chosen}");
+}
