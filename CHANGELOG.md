@@ -7,6 +7,33 @@ package when that version is new.
 
 ## Unreleased
 
+### Upgrading from 0.1.28
+
+- Back up the server's database first (with the backup snippet under "Upgrading
+  from 0.1.25" below and `v=0.1.28`). This release adds migration 0024. On a
+  migrated database a 0.1.28 `autobahn-server` refuses to start, so rolling
+  back requires the backup, or the steps for 0024 below.
+- autobahn-server: migration 0024 adds the empty tables for the shared memory
+  in `docs/memory.md` (AB-1080): `memories`, `memories_fts`, `memory_events`
+  and `attempt_memories`, nine triggers on `memories`, `attempts.memory_arm`,
+  `attempts.memory_fetch_status` and `tasks.lease_suppress_memories`. No tool
+  or command reads or writes them yet, so behaviour is unchanged. Also in this
+  change: a prompt may carry up to 64 `prompt_sources` (was 16), and
+  `project-merge` moves the source project's project-scoped memories to the
+  target.
+- Rolling back 0024 to 0.1.28 while keeping what was written after the
+  migration: stop `autobahn-server`, then in `sqlite3` on the database run
+  `PRAGMA foreign_keys = ON;` and, in this order, `DROP TABLE
+  attempt_memories;`, `DROP TABLE memory_events;`, `DROP TABLE memories_fts;`,
+  `DROP TABLE memories;`, `ALTER TABLE attempts DROP COLUMN memory_arm;`,
+  `ALTER TABLE attempts DROP COLUMN memory_fetch_status;`, `ALTER TABLE tasks
+  DROP COLUMN lease_suppress_memories;` and `DELETE FROM _sqlx_migrations
+  WHERE version = 24;`, then start 0.1.28. Without the `DELETE` 0.1.28 refuses
+  to start (`VersionMissing`); without the column drops a later upgrade fails
+  on duplicate columns. This drops any memories written since the upgrade;
+  restore the backup instead if they matter. `tests/memory_schema.rs` runs
+  these steps and then the migrations before 0024.
+
 ### Changed
 
 - researcher 0.9.4: `match post` and `match feedback` stop and exit 1 after 3
