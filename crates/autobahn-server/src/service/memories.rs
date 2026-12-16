@@ -8,14 +8,15 @@
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
+use super::memory_conflicts::{Conflicts, Except, recorded_reason};
 use super::memory_lint::{Identifier, SearchText, check_text, has_injection_phrase};
 use super::projects::{find_customer, find_project, refuse_merged};
-use super::tasks::find_task;
+use super::tasks::{fetch_task, find_task};
 use super::{Service, new_id, push_visible};
 use crate::error::{Error, Result};
 use crate::model::{
     Actor, INTAKE_TRUSTED, Memory, MemoryAck, MemoryAuthority, MemoryDetail, MemoryEvent,
-    MemoryLink, MemoryReviewAck, MemoryScope, MemorySourceKind, MemoryType, ts,
+    MemoryLink, MemoryReviewAck, MemoryScope, MemorySourceKind, MemoryType, Task, ts,
 };
 
 const MAX_DESCRIPTION: usize = 160;
@@ -27,7 +28,17 @@ const MAX_REASON: usize = 1024;
 /// Keeps `reverify_after_days * 86_400_000` far from overflow.
 const MAX_REVERIFY_DAYS: i64 = 3650;
 
-const MEMORY_SELECT: &str = "SELECT m.id, m.scope, m.user_id, m.customer_id, m.project_id, \
+/// For how many days a memory of each type stays fresh without its own
+/// `reverify_after_days`.
+const FRESH_DAYS: [(MemoryType, i64); 4] = [
+    (MemoryType::Project, 30),
+    (MemoryType::Reference, 60),
+    (MemoryType::Feedback, 180),
+    (MemoryType::User, 365),
+];
+
+/// Follows `SELECT` and the expression of [`push_stale`].
+const MEMORY_SELECT: &str = " AS stale, m.id, m.scope, m.user_id, m.customer_id, m.project_id, \
     c.slug AS customer, p.key AS project, m.repo_norm AS repo, m.mem_type, m.authority, m.status, \
     m.description, m.body, m.source_kind, m.source_ref, m.source_task_id, \
     m.expires_with_source_task, m.tainted, an.display AS author, m.author_model, m.created_at, \
@@ -41,6 +52,18 @@ const MEMORY_SELECT: &str = "SELECT m.id, m.scope, m.user_id, m.customer_id, m.p
     JOIN actor_names vn ON vn.id = m.verified_by_actor_id \
     LEFT JOIN actor_names rn ON rn.id = m.retracted_by_actor_id \
     WHERE 1=1";
+
+/// Whether the memory `m` is stale at `now`: it is active, and was flagged or
+/// was last verified too long ago.
+fn push_stale(qb: &mut QueryBuilder<Sqlite>, now: i64) {
+    qb.push("(m.status = 'active' AND (m.needs_verification = 1 OR ")
+        .push_bind(now)
+        .push(" - m.last_verified_at > 86400000 * COALESCE(m.reverify_after_days, CASE m.mem_type");
+    for (mem_type, days) in FRESH_DAYS {
+        qb.push(format!(" WHEN '{}' THEN {days}", mem_type.as_str()));
+    }
+    qb.push(" END)))");
+}
 
 /// How a request reached the service. Recorded on `memory_activated`, for
 /// the audit notice of docs/memory.md Section 3.
@@ -92,6 +115,13 @@ pub struct NewMemory {
     pub supersedes_id: Option<String>,
     /// Required to replace an `owner` memory.
     pub confirm_supersede_owner: bool,
+    /// Write it although it is nearly the same as an active memory. With
+    /// `distinct_reason`, also although it seems to contradict one or repeats
+    /// a retracted one.
+    pub allow_similar: bool,
+    /// Why both memories hold, such as "staging, not production". Needs
+    /// `allow_similar`.
+    pub distinct_reason: Option<String>,
     pub route: MemoryRoute,
 }
 
@@ -101,6 +131,21 @@ pub enum MemoryReviewAction {
     Accept,
     /// Remove an active memory, or decline a proposed one.
     Retract,
+    /// Confirm that an active memory still holds.
+    Verify,
+    /// Mark an active memory as possibly outdated. It stays active.
+    FlagStale,
+}
+
+impl MemoryReviewAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            MemoryReviewAction::Accept => "accept",
+            MemoryReviewAction::Retract => "retract",
+            MemoryReviewAction::Verify => "verify",
+            MemoryReviewAction::FlagStale => "flag_stale",
+        }
+    }
 }
 
 /// The arguments of [`Service::review_memory`].
@@ -109,12 +154,11 @@ pub struct MemoryReview {
     pub id: String,
     pub action: MemoryReviewAction,
     /// `updated_at` as `get_memory` returned it (RFC 3339), checked to the
-    /// second. Required for `accept`; checked on `retract` when given.
+    /// second. Required for `accept`; checked on the others when given.
     pub updated_at: Option<String>,
-    /// Required for `retract`, refused for `accept`.
+    /// Required for `retract` and `flag_stale`, refused for the others.
     pub reason: Option<String>,
-    // The rest change the memory as it is accepted, and are refused on
-    // `retract`.
+    // The rest are for `accept`: most change the memory as it is accepted.
     pub scope: Option<MemoryScope>,
     pub customer: Option<String>,
     pub project: Option<String>,
@@ -127,6 +171,10 @@ pub struct MemoryReview {
     pub expires_with_source_task: Option<bool>,
     /// Required to accept a memory that replaces an `owner` memory.
     pub confirm_supersede_owner: bool,
+    /// As in [`NewMemory`], for a conflict the author did not override or
+    /// that a change made here creates.
+    pub allow_similar: bool,
+    pub distinct_reason: Option<String>,
     pub route: MemoryRoute,
 }
 
@@ -149,6 +197,8 @@ impl MemoryReview {
             reverify_after_days: None,
             expires_with_source_task: None,
             confirm_supersede_owner: false,
+            allow_similar: false,
+            distinct_reason: None,
             route: MemoryRoute::default(),
         }
     }
@@ -162,6 +212,8 @@ impl MemoryReview {
             || self.reverify_after_days.is_some()
             || self.expires_with_source_task.is_some()
             || self.confirm_supersede_owner
+            || self.allow_similar
+            || self.distinct_reason.is_some()
     }
 
     fn retargets(&self) -> bool {
@@ -210,12 +262,12 @@ impl Tier {
 }
 
 /// Where a memory applies, as stored.
-struct Target {
-    scope: MemoryScope,
-    user_id: Option<String>,
-    customer_id: Option<String>,
-    project_id: Option<String>,
-    repo_norm: Option<String>,
+pub(super) struct Target {
+    pub(super) scope: MemoryScope,
+    pub(super) user_id: Option<String>,
+    pub(super) customer_id: Option<String>,
+    pub(super) project_id: Option<String>,
+    pub(super) repo_norm: Option<String>,
 }
 
 impl Target {
@@ -409,7 +461,7 @@ impl Content<'_> {
 
 /// Restrict a query over memories `m` to those `actor` can see. A
 /// user-scoped memory is seen by its own user only: an admin is not exempt.
-fn push_memory_visible(qb: &mut QueryBuilder<Sqlite>, actor: &Actor) {
+pub(super) fn push_memory_visible(qb: &mut QueryBuilder<Sqlite>, actor: &Actor) {
     qb.push(" AND ((m.scope = 'user' AND m.user_id = ")
         .push_bind(actor.user_id.clone())
         .push(") OR (m.scope != 'user'");
@@ -421,17 +473,26 @@ async fn find_visible(
     conn: &mut SqliteConnection,
     actor: &Actor,
     id: &str,
+    now: i64,
 ) -> Result<Option<Memory>> {
-    let mut qb = QueryBuilder::<Sqlite>::new(MEMORY_SELECT);
-    qb.push(" AND m.id = ").push_bind(id.to_string());
+    let mut qb = QueryBuilder::<Sqlite>::new("SELECT ");
+    push_stale(&mut qb, now);
+    qb.push(MEMORY_SELECT)
+        .push(" AND m.id = ")
+        .push_bind(id.to_string());
     push_memory_visible(&mut qb, actor);
     Ok(qb.build_query_as().fetch_optional(conn).await?)
 }
 
 /// The memory, or the same `NotFound` for one that is hidden from `actor` as
 /// for one that does not exist.
-async fn fetch_visible(conn: &mut SqliteConnection, actor: &Actor, id: &str) -> Result<Memory> {
-    find_visible(conn, actor, id)
+async fn fetch_visible(
+    conn: &mut SqliteConnection,
+    actor: &Actor,
+    id: &str,
+    now: i64,
+) -> Result<Memory> {
+    find_visible(conn, actor, id, now)
         .await?
         .ok_or_else(|| Error::NotFound(format!("memory {id:?}")))
 }
@@ -531,8 +592,9 @@ async fn check_replaced(
     actor: &Actor,
     target: &Target,
     old_id: &str,
+    now: i64,
 ) -> Result<Memory> {
-    let old = fetch_visible(conn, actor, old_id).await?;
+    let old = fetch_visible(conn, actor, old_id, now).await?;
     if !target.same_owner(&old) {
         return Err(Error::Invalid(format!(
             "memory {old_id} belongs to another customer, or to a user rather than a customer; a \
@@ -599,8 +661,10 @@ async fn supersede(
     .await
 }
 
-/// Append to `memory_events`. `data` holds ids, flags and field names only:
-/// an accepted memory can change scope, and its events go with it.
+/// Append to `memory_events`. `data` holds ids, flags and field names: an
+/// accepted memory can change scope, and its events go with it. The one text
+/// in it is a `distinct_reason`, which the identifier check covers when the
+/// memory is written and again when it is accepted.
 async fn record(
     conn: &mut SqliteConnection,
     actor: &Actor,
@@ -698,11 +762,176 @@ fn check_unchanged(m: &Memory, updated_at: &str) -> Result<()> {
     Ok(())
 }
 
+/// The override arguments: a reason, trimmed and checked, only together with
+/// `allow_similar`.
+fn check_distinct_reason(allow_similar: bool, reason: Option<&str>) -> Result<Option<&str>> {
+    let Some(reason) = reason.map(str::trim) else {
+        return Ok(None);
+    };
+    if !allow_similar {
+        return Err(Error::Invalid(
+            "distinct_reason requires allow_similar".into(),
+        ));
+    }
+    check_text("distinct_reason", reason, MAX_REASON, true)?;
+    Ok(Some(reason))
+}
+
+fn is_closed(task: &Task) -> bool {
+    matches!(task.state.as_str(), "done" | "canceled")
+}
+
+/// Mark the active memories that expire with `task` as stale, if it was moved
+/// from the state `before` to a closed one. Call this from every method that
+/// can move a task to `done` or `canceled`.
+pub(super) async fn source_task_closed(
+    conn: &mut SqliteConnection,
+    actor: &Actor,
+    before: &str,
+    task: &Task,
+    now: i64,
+) -> Result<()> {
+    if !is_closed(task) || before == task.state {
+        return Ok(());
+    }
+    // One that is flagged already keeps its reason.
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM memories WHERE source_task_id = ? AND expires_with_source_task = 1 \
+         AND status = 'active' AND needs_verification = 0 ORDER BY id",
+    )
+    .bind(&task.id)
+    .fetch_all(&mut *conn)
+    .await?;
+    for id in ids {
+        expire(conn, actor, &id, task, now).await?;
+    }
+    Ok(())
+}
+
+/// Mark `id` as stale because its source task `task` is closed.
+async fn expire(
+    conn: &mut SqliteConnection,
+    actor: &Actor,
+    id: &str,
+    task: &Task,
+    now: i64,
+) -> Result<()> {
+    let reason = format!("source task {} moved to {}", task.reference, task.state);
+    flag(conn, id, &reason, now).await?;
+    let data = json!({ "source_task_state": task.state });
+    record(conn, actor, id, "memory_flagged_stale", data, now).await
+}
+
+async fn flag(conn: &mut SqliteConnection, id: &str, reason: &str, now: i64) -> Result<()> {
+    sqlx::query(
+        "UPDATE memories SET needs_verification = 1, stale_reason = ?, \
+         updated_at = MAX(updated_at, ?) WHERE id = ?",
+    )
+    .bind(reason)
+    .bind(now)
+    .bind(id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Refuse `action`, which is for active memories only.
+fn refuse_inactive(m: &Memory, action: MemoryReviewAction) -> Result<()> {
+    let hint = match (m.status.as_str(), &m.superseded_by) {
+        ("active", _) => return Ok(()),
+        ("proposed", _) => "; accept or retract it".into(),
+        (_, Some(by)) => format!(" by {by}"),
+        _ => String::new(),
+    };
+    Err(Error::Conflict(format!(
+        "memory {} is {}{hint}; {} is for an active memory",
+        m.id,
+        m.status,
+        action.as_str()
+    )))
+}
+
+async fn verify_memory(
+    conn: &mut SqliteConnection,
+    actor: &Actor,
+    tier: Tier,
+    m: &Memory,
+    r: &MemoryReview,
+    now: i64,
+) -> Result<()> {
+    refuse_agent(
+        tier,
+        "verifying",
+        m.scope == MemoryScope::User.as_str(),
+        m.authority == MemoryAuthority::Owner.as_str(),
+    )?;
+    if r.reason.is_some() || r.has_changes() {
+        return Err(Error::Invalid(
+            "verify takes no reason and no changes; to change an active memory, write a \
+             replacement with supersedes_id"
+                .into(),
+        ));
+    }
+    refuse_inactive(m, r.action)?;
+    if let Some(updated_at) = &r.updated_at {
+        check_unchanged(m, updated_at)?;
+    }
+    sqlx::query(
+        "UPDATE memories SET last_verified_at = ?, verified_by_actor_id = ?, \
+         needs_verification = 0, stale_reason = NULL, updated_at = MAX(updated_at, ?) \
+         WHERE id = ?",
+    )
+    .bind(now)
+    .bind(&actor.id)
+    .bind(now)
+    .bind(&m.id)
+    .execute(&mut *conn)
+    .await?;
+    let data = json!({ "was_stale": m.stale });
+    record(conn, actor, &m.id, "memory_verified", data, now).await
+}
+
+/// Open to an agent for an `owner` or `user`-scoped memory too: it only asks
+/// for a check.
+async fn flag_stale_memory(
+    conn: &mut SqliteConnection,
+    actor: &Actor,
+    m: &Memory,
+    r: &MemoryReview,
+    now: i64,
+) -> Result<()> {
+    if r.has_changes() {
+        return Err(Error::Invalid(
+            "flag_stale takes a reason only; the other fields are for accept".into(),
+        ));
+    }
+    refuse_inactive(m, r.action)?;
+    if let Some(updated_at) = &r.updated_at {
+        check_unchanged(m, updated_at)?;
+    }
+    let reason = r.reason.as_deref().unwrap_or("").trim();
+    check_text("reason", reason, MAX_REASON, true)?;
+    // The reason is delivered with the memory: at `user` scope in every
+    // customer, and nobody reviews it first.
+    if has_injection_phrase(reason) {
+        return Err(Error::Invalid(
+            "reason has a phrase that reads as an instruction override; describe what changed \
+             without it"
+                .into(),
+        ));
+    }
+    check_identifiers(conn, actor, &Target::of(m)?, &[("reason", reason)]).await?;
+    flag(conn, &m.id, reason, now).await?;
+    record(conn, actor, &m.id, "memory_flagged_stale", json!({}), now).await
+}
+
 impl Service {
     /// Create a memory. It is `active` at once when a person writes it, or a
     /// trusted accepting agent writes an untainted `agent` memory outside
     /// `user` scope that does not replace an `owner` one. Otherwise it is
-    /// `proposed` until [`Service::review_memory`] accepts it.
+    /// `proposed` until [`Service::review_memory`] accepts it. Refused when it
+    /// is nearly the same as another memory, seems to contradict one or
+    /// repeats a retracted one, unless the caller overrides that.
     pub async fn write_memory(&self, actor: &Actor, new: NewMemory) -> Result<MemoryAck> {
         let description = new.description.trim();
         Content {
@@ -720,6 +949,7 @@ impl Service {
         if let Some(model) = &new.model {
             check_text("model", model, MAX_MODEL, false)?;
         }
+        let distinct = check_distinct_reason(new.allow_similar, new.distinct_reason.as_deref())?;
         let repo = new.repo.as_deref().map(normalize_repo).transpose()?;
         let is_agent = actor.kind != "human";
         let authority = new.authority.unwrap_or(if is_agent {
@@ -784,12 +1014,13 @@ impl Service {
                 ("body", &new.body),
                 ("source_ref", &source_ref),
                 ("repo", target.repo_norm.as_deref().unwrap_or("")),
+                ("distinct_reason", distinct.unwrap_or("")),
             ],
         )
         .await?;
 
         let replaced = match &new.supersedes_id {
-            Some(id) => Some(check_replaced(&mut tx, actor, &target, id).await?),
+            Some(id) => Some(check_replaced(&mut tx, actor, &target, id, now).await?),
             None => None,
         };
         let replaces_owner = replaced
@@ -801,7 +1032,17 @@ impl Service {
             ));
         }
 
-        let phrase = has_injection_phrase(description) || has_injection_phrase(&new.body);
+        let except = Except {
+            active: new.supersedes_id.iter().cloned().collect(),
+            ..Except::default()
+        };
+        let conflicts =
+            Conflicts::find(&mut tx, actor, &target, description, &new.body, &except).await?;
+        conflicts.check(new.allow_similar, distinct, false)?;
+
+        let phrase = [description, &new.body, distinct.unwrap_or("")]
+            .into_iter()
+            .any(has_injection_phrase);
         let tainted =
             tier == Tier::Held || phrase || (is_agent && new.source_kind == MemorySourceKind::Url);
         let active = match tier {
@@ -811,6 +1052,7 @@ impl Service {
                     && new.scope != MemoryScope::User
                     && !tainted
                     && !replaces_owner
+                    && !conflicts.matches_retracted()
             }
             Tier::Worker | Tier::Held => false,
         };
@@ -861,6 +1103,7 @@ impl Service {
         if replaces_owner {
             data.insert("supersedes_owner".into(), json!(true));
         }
+        conflicts.record(distinct, &mut data);
         record(&mut tx, actor, &id, "memory_created", data.into(), now).await?;
         if active {
             let data = json!({ "route": new.route.as_str() });
@@ -868,8 +1111,13 @@ impl Service {
             if let Some(old) = &replaced {
                 supersede(&mut tx, actor, &old.id, &id, now).await?;
             }
+            if new.expires_with_source_task
+                && let Some(task) = source_task_id.as_ref().filter(|t| is_closed(t))
+            {
+                expire(&mut tx, actor, &id, task, now).await?;
+            }
         }
-        let m = fetch_visible(&mut tx, actor, &id).await?;
+        let m = fetch_visible(&mut tx, actor, &id, now).await?;
         tx.commit().await?;
         Ok(MemoryAck {
             id: m.id,
@@ -884,18 +1132,21 @@ impl Service {
             tainted: m.tainted,
             supersedes_id: m.supersedes_id,
             updated_at: m.updated_at,
+            possible_conflicts: conflicts.possible(),
         })
     }
 
-    /// Accept a proposed memory, optionally changing it, or retract a
-    /// proposed or active one. Needs a trusted accepting actor, and a person
-    /// when the memory is, or would become, an `owner` or `user`-scoped one.
+    /// Accept a proposed memory, optionally changing it, retract a proposed
+    /// or active one, or verify or flag an active one. Needs a trusted
+    /// accepting actor, and a person, except to flag, when the memory is, or
+    /// would become, an `owner` or `user`-scoped one.
     pub async fn review_memory(
         &self,
         actor: &Actor,
         review: MemoryReview,
     ) -> Result<MemoryReviewAck> {
         let mut tx = self.write_tx().await?;
+        let now = self.clock.now();
         let tier = Tier::read(&mut tx, actor).await?;
         if matches!(tier, Tier::Worker | Tier::Held) {
             return Err(Error::Forbidden(format!(
@@ -903,20 +1154,25 @@ impl Service {
                 actor.display
             )));
         }
-        let m = fetch_visible(&mut tx, actor, &review.id).await?;
-        let (superseded_id, previously_superseded_id) = match review.action {
-            MemoryReviewAction::Accept => (
-                self.accept_memory(&mut tx, actor, tier, &m, &review)
-                    .await?,
-                None,
-            ),
-            MemoryReviewAction::Retract => (
-                None,
-                self.retract_memory(&mut tx, actor, tier, &m, &review)
-                    .await?,
-            ),
-        };
-        let m = fetch_visible(&mut tx, actor, &review.id).await?;
+        let m = fetch_visible(&mut tx, actor, &review.id, now).await?;
+        let mut superseded_id = None;
+        let mut previously_superseded_id = None;
+        match review.action {
+            MemoryReviewAction::Accept => {
+                superseded_id = Self::accept_memory(&mut tx, actor, tier, &m, &review, now).await?;
+            }
+            MemoryReviewAction::Retract => {
+                previously_superseded_id =
+                    Self::retract_memory(&mut tx, actor, tier, &m, &review, now).await?;
+            }
+            MemoryReviewAction::Verify => {
+                verify_memory(&mut tx, actor, tier, &m, &review, now).await?;
+            }
+            MemoryReviewAction::FlagStale => {
+                flag_stale_memory(&mut tx, actor, &m, &review, now).await?;
+            }
+        }
+        let m = fetch_visible(&mut tx, actor, &review.id, now).await?;
         tx.commit().await?;
         Ok(MemoryReviewAck {
             id: m.id,
@@ -936,12 +1192,12 @@ impl Service {
 
     /// Returns the id of the memory `m` replaced, if it names one.
     async fn accept_memory(
-        &self,
         conn: &mut SqliteConnection,
         actor: &Actor,
         tier: Tier,
         m: &Memory,
         r: &MemoryReview,
+        now: i64,
     ) -> Result<Option<String>> {
         let user = MemoryScope::User;
         let owner = MemoryAuthority::Owner;
@@ -952,7 +1208,9 @@ impl Service {
             m.authority == owner.as_str() || r.authority == Some(owner),
         )?;
         if r.reason.is_some() {
-            return Err(Error::Invalid("reason is for retract only".into()));
+            return Err(Error::Invalid(
+                "reason is for retract or flag_stale only".into(),
+            ));
         }
         if m.status != "proposed" {
             return Err(Error::Conflict(format!(
@@ -964,6 +1222,8 @@ impl Service {
             Error::Invalid("accept requires updated_at, as get_memory returned it".into())
         })?;
         check_unchanged(m, updated_at)?;
+
+        let distinct = check_distinct_reason(r.allow_similar, r.distinct_reason.as_deref())?;
 
         let target = Target::of_review(conn, actor, m, r).await?;
         let mem_type = match r.mem_type {
@@ -991,6 +1251,12 @@ impl Service {
             body,
         }
         .check()?;
+        let created: sqlx::types::Json<serde_json::Value> = sqlx::query_scalar(
+            "SELECT data FROM memory_events WHERE memory_id = ? AND kind = 'memory_created'",
+        )
+        .bind(&m.id)
+        .fetch_one(&mut *conn)
+        .await?;
         // Also for an unchanged memory: the reviewer may see a customer its
         // author could not.
         check_identifiers(
@@ -1002,20 +1268,38 @@ impl Service {
                 ("body", body),
                 ("source_ref", &m.source.reference),
                 ("repo", target.repo_norm.as_deref().unwrap_or("")),
+                ("distinct_reason", distinct.unwrap_or("")),
+                (
+                    "the distinct_reason it was written with",
+                    recorded_reason(&created).unwrap_or(""),
+                ),
             ],
         )
         .await?;
         let replaced = match &m.supersedes_id {
             Some(id) => {
-                let old = check_replaced(conn, actor, &target, id).await?;
+                let old = check_replaced(conn, actor, &target, id, now).await?;
                 check_replace_owner(tier, &old, r.confirm_supersede_owner)?;
                 Some(old.id)
             }
             None => None,
         };
 
-        let now = self.clock.now();
-        let phrase = has_injection_phrase(description) || has_injection_phrase(body);
+        // Also for an unchanged memory: proposals are not compared with each
+        // other, so one accepted since may say the same. What the author
+        // declared different counts only for the text they wrote.
+        let mut except = if description == m.description && body == m.body {
+            Except::overridden(&created)
+        } else {
+            Except::default()
+        };
+        except.active.extend(m.supersedes_id.clone());
+        let conflicts = Conflicts::find(conn, actor, &target, description, body, &except).await?;
+        conflicts.check(r.allow_similar, distinct, true)?;
+
+        let phrase = [description, body, distinct.unwrap_or("")]
+            .into_iter()
+            .any(has_injection_phrase);
         sqlx::query(
             "UPDATE memories SET status = 'active', scope = ?, user_id = ?, customer_id = ?, \
              project_id = ?, repo_norm = ?, mem_type = ?, authority = ?, description = ?, \
@@ -1066,12 +1350,21 @@ impl Service {
         .into_iter()
         .filter_map(|(field, differs)| differs.then_some(field))
         .collect();
-        let data = json!({ "changed": changed });
-        record(conn, actor, &m.id, "memory_accepted", data, now).await?;
+        let mut data = serde_json::Map::new();
+        data.insert("changed".into(), json!(changed));
+        conflicts.record(distinct, &mut data);
+        record(conn, actor, &m.id, "memory_accepted", data.into(), now).await?;
         let data = json!({ "route": r.route.as_str() });
         record(conn, actor, &m.id, "memory_activated", data, now).await?;
         if let Some(old) = &replaced {
             supersede(conn, actor, old, &m.id, now).await?;
+        }
+        // The task usually closes before its worker's proposals are reviewed.
+        if expires && let Some(task) = &m.source.task_id {
+            let task = fetch_task(conn, task).await?;
+            if is_closed(&task) {
+                expire(conn, actor, &m.id, &task, now).await?;
+            }
         }
         Ok(replaced)
     }
@@ -1079,12 +1372,12 @@ impl Service {
     /// Returns the id of the memory `m` had replaced, if any. That one stays
     /// superseded: it may have been replaced because it was wrong too.
     async fn retract_memory(
-        &self,
         conn: &mut SqliteConnection,
         actor: &Actor,
         tier: Tier,
         m: &Memory,
         r: &MemoryReview,
+        now: i64,
     ) -> Result<Option<String>> {
         refuse_agent(
             tier,
@@ -1126,7 +1419,6 @@ impl Service {
                 .bind(&m.id)
                 .fetch_optional(&mut *conn)
                 .await?;
-        let now = self.clock.now();
         sqlx::query(
             "UPDATE memories SET status = 'retracted', retracted_reason = ?, \
              retracted_by_actor_id = ?, retracted_at = ?, updated_at = MAX(updated_at, ?) \
@@ -1148,7 +1440,8 @@ impl Service {
     /// history.
     pub async fn get_memory(&self, actor: &Actor, id: &str) -> Result<MemoryDetail> {
         let mut tx = self.pool.begin().await?;
-        let memory = fetch_visible(&mut tx, actor, id).await?;
+        let now = self.clock.now();
+        let memory = fetch_visible(&mut tx, actor, id, now).await?;
         let mut qb = QueryBuilder::<Sqlite>::new(
             "WITH RECURSIVE chain (id, status, superseded_by) AS ( \
              SELECT id, status, superseded_by FROM memories WHERE id = ",
@@ -1166,12 +1459,14 @@ impl Service {
             .zip([&memory.supersedes_id, &memory.superseded_by])
         {
             if let Some(id) = id {
-                *link = find_visible(&mut tx, actor, id).await?.map(|m| MemoryLink {
-                    id: m.id,
-                    status: m.status,
-                    authority: m.authority,
-                    description: m.description,
-                });
+                *link = find_visible(&mut tx, actor, id, now)
+                    .await?
+                    .map(|m| MemoryLink {
+                        id: m.id,
+                        status: m.status,
+                        authority: m.authority,
+                        description: m.description,
+                    });
             }
         }
         let [supersedes, replacement] = links;

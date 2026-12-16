@@ -10,6 +10,7 @@ use super::groups::{
     refuse_done, release_slot,
 };
 use super::handoffs::{agent_json, insert_handoff, newest_claim_session, slot_job, validate_agent};
+use super::memories;
 use super::projects::refuse_merged;
 use super::workstreams::{normalize_labels, normalize_slug, set_labels};
 use super::{EventScope, OPEN_PROPOSED, Service, fts_query, new_id, push_visible};
@@ -533,6 +534,7 @@ impl Service {
             changed.into(),
         )
         .await?;
+        memories::source_task_closed(&mut tx, actor, &before.state, &task, now).await?;
         // A state change or a re-proposal clears the lease.
         if patch.state.is_some() || reproposes {
             let canceled = (patch.state == Some(TaskState::Canceled)).then_some(actor);
@@ -957,6 +959,8 @@ impl Service {
             json!({ "state": state.as_str(), "note": note, "handoff_id": handoff_id, "forced_over": if mine { None } else { before.lease_holder } }),
         )
         .await?;
+        memories::source_task_closed(&mut tx, actor, &before.state, &task, self.clock.now())
+            .await?;
         let canceled = (state == TaskState::Canceled).then_some(actor);
         after_lease_cleared(self, &mut tx, &id, canceled).await?;
         tx.commit().await?;
@@ -1035,6 +1039,7 @@ impl Service {
             json!({ "state": state.as_str(), "summary": summary, "agent": agent_json(agent) }),
         )
         .await?;
+        memories::source_task_closed(&mut tx, actor, &before.state, &task, now).await?;
         after_lease_cleared(self, &mut tx, &id, None).await?;
         tx.commit().await?;
         Ok(task)

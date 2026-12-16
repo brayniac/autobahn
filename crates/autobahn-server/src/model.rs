@@ -226,8 +226,14 @@ pub struct Memory {
     pub last_verified_at: i64,
     /// Who activated or last verified it; the author while `proposed`.
     pub verified_by: String,
+    /// Null for the default of its `mem_type`.
     pub reverify_after_days: Option<i64>,
+    /// Flagged with `flag_stale`, or temporary and its source task closed.
     pub needs_verification: bool,
+    /// Whether an active memory is flagged, or was last verified longer ago
+    /// than it stays fresh.
+    pub stale: bool,
+    /// Why it was flagged; null when only its age makes it stale.
     pub stale_reason: Option<String>,
     /// The memory this one replaces, or proposes to replace.
     pub supersedes_id: Option<String>,
@@ -295,6 +301,9 @@ pub struct MemoryAck {
     #[serde(serialize_with = "ts::ser")]
     #[schemars(with = "String")]
     pub updated_at: i64,
+    /// Up to 3 active memories that partly say the same. Check that they
+    /// still hold beside this one.
+    pub possible_conflicts: Vec<MemoryLink>,
 }
 
 /// What `review_memory` returns: no body.

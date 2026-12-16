@@ -134,18 +134,10 @@ fn is_stopword_nt_base(base: &str) -> bool {
     STOPWORD_NT_BASES.binary_search(&lower.as_str()).is_ok()
 }
 
-/// Turn free text into an FTS5 OR query for `search_knowledge`.
-///
-/// Splits on characters other than alphanumerics, `_` and apostrophes, drops
-/// English contraction remainders (`'s`, `'t`, `'d`, `'m`, `'ll`, `'re`,
-/// `'ve`), drops English stopwords (unless every word is a stopword, in which
-/// case all extracted words are kept), deduplicates case-insensitively, caps at
-/// [`MAX_QUERY_TERMS`] distinct terms, quotes every term so user input cannot
-/// produce an FTS5 syntax error, and appends `*` for prefix matching only on
-/// terms of at least [`MIN_PREFIX_CHARS`] characters.
-pub(crate) fn knowledge_fts_query(text: &str) -> Option<String> {
+/// The words of `text` in order, each with whether it is a stopword or the
+/// stem of a negative contraction. Splits as [`knowledge_fts_query`] says.
+pub(crate) fn knowledge_words(text: &str) -> Vec<(&str, bool)> {
     let is_apostrophe = |c: char| c == '\'' || c == '\u{2019}';
-    // `(token, is_stop)` pairs where `token` contains only alphanumerics and `_`.
     let mut tokens: Vec<(&str, bool)> = Vec::new();
     for piece in text.split(|c: char| !c.is_alphanumeric() && c != '_' && !is_apostrophe(c)) {
         let trimmed = piece.trim_matches(is_apostrophe);
@@ -167,6 +159,20 @@ pub(crate) fn knowledge_fts_query(text: &str) -> Option<String> {
             }
         }
     }
+    tokens
+}
+
+/// Turn free text into an FTS5 OR query for `search_knowledge`.
+///
+/// Splits on characters other than alphanumerics, `_` and apostrophes, drops
+/// English contraction remainders (`'s`, `'t`, `'d`, `'m`, `'ll`, `'re`,
+/// `'ve`), drops English stopwords (unless every word is a stopword, in which
+/// case all extracted words are kept), deduplicates case-insensitively, caps at
+/// [`MAX_QUERY_TERMS`] distinct terms, quotes every term so user input cannot
+/// produce an FTS5 syntax error, and appends `*` for prefix matching only on
+/// terms of at least [`MIN_PREFIX_CHARS`] characters.
+pub(crate) fn knowledge_fts_query(text: &str) -> Option<String> {
+    let tokens = knowledge_words(text);
     if tokens.is_empty() {
         return None;
     }
