@@ -33,7 +33,7 @@ pub const MAX_DIFF_BYTES: usize = 2 * 1024 * 1024;
 /// Largest error message, finding, claim or evidence string, in bytes.
 const MAX_TEXT_BYTES: usize = 4 * 1024;
 const MAX_FINDINGS: usize = 100;
-const MAX_PROMPT_SOURCES: usize = 16;
+const MAX_PROMPT_SOURCES: usize = 64;
 /// Attempt ids bound per review query, under SQLite's variable limit.
 const IDS_PER_QUERY: usize = 500;
 const MAX_CLAIMS: usize = 200;

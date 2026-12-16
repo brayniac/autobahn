@@ -422,6 +422,57 @@ async fn export_builds_pairs_and_honours_exclusions() {
     assert_eq!(manifest["exclude_models"][0], "Qwen3.5-9*");
 }
 
+/// Memory delivery (docs/memory.md Section 6) records one prompt source per
+/// distinct author and model, so the limit is 64 (AB-1080), not 16.
+#[tokio::test]
+async fn prompt_sources_are_limited_to_64() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    w.svc.claim_task(&w.worker, &t, None, None).await.unwrap();
+    let sources = |n: usize| -> Vec<TextSource> {
+        (0..n)
+            .map(|i| TextSource {
+                author: format!("alice/agent{i}"),
+                model: Some(format!("m{i}")),
+            })
+            .collect()
+    };
+    let mut a = NewAttempt {
+        job_id: None,
+        served_models: None,
+        task: t.clone(),
+        agent: AgentInfo {
+            agent: "pi".into(),
+            ..Default::default()
+        },
+        worker: None,
+        outcome: AttemptOutcome::Failed,
+        error: Some("timed out".into()),
+        base_commit: "93d4dfc".into(),
+        code: None,
+        handoff_id: None,
+        duration_ms: None,
+        prompt: "p".into(),
+        prompt_sources: sources(65),
+        trajectory: None,
+        trajectory_format: None,
+        diff: None,
+        prompt_template: None,
+        prompt_template_version: None,
+        usage: None,
+        sibling_refs: None,
+        default_branch_commit: None,
+        idempotency_key: None,
+    };
+    let err = w.svc.record_attempt(&w.worker, &a).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Invalid(m) if m.contains("at most 64 prompt_sources")),
+        "{err:?}"
+    );
+    a.prompt_sources = sources(64);
+    w.svc.record_attempt(&w.worker, &a).await.unwrap();
+}
+
 #[tokio::test]
 async fn attempt_validation() {
     let w = world().await;
