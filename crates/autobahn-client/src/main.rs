@@ -32,6 +32,9 @@ use autobahn_client::tracker::Tracker;
 /// `autobahn-client service` runs recovery, pending uploads and resume on
 /// an interval with no MCP session, and `service install` installs it as a
 /// launchd agent or systemd user unit; see `service --help`.
+/// `autobahn-client journal-sync --project <KEY> --repo <PATH>` copies the
+/// `docs/journal` entries of a project's repository to the server, where
+/// `search_knowledge` finds them; see `journal-sync --help`.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -80,6 +83,8 @@ fn main() -> Result<()> {
         Some("service") => std::process::exit(autobahn_client::service::main(&args[2..])),
         // Offline: classifies a diff without the tracker.
         Some("review-tier") => std::process::exit(autobahn_client::review_tier::main(&args[2..])),
+        // By hand; see `journal-sync --help`.
+        Some("journal-sync") => std::process::exit(autobahn_client::journal_sync::main(&args[2..])),
         _ => {}
     }
     tokio::runtime::Builder::new_multi_thread()

@@ -9,6 +9,7 @@ pub mod daily;
 mod docs;
 mod groups;
 mod handoffs;
+mod journal;
 mod merge;
 mod projects;
 pub mod scorecard;
