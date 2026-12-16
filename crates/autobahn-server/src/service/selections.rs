@@ -270,7 +270,7 @@ struct SelectionRow {
 }
 
 /// The group's newest selection, which is the one that counts.
-async fn newest_selection(
+pub(super) async fn newest_selection(
     conn: &mut SqliteConnection,
     group_id: &str,
 ) -> Result<Option<Selection>> {

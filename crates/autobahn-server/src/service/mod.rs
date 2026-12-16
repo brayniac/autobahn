@@ -29,8 +29,8 @@ pub use selections::{MAX_LISTED_GROUPS, NewSelection};
 pub use tasks::{GroupClaim, NewTask, TaskFilter, TaskPatch};
 pub use training::{
     BackfillEntry, BackfillItem, BackfillReport, BackfillStatus, MAX_DIFF_BYTES, MAX_PROMPT_BYTES,
-    MAX_TRAJECTORY_BYTES, TrainingAttempt, parse_backfill_jsonl, read_backfill_jobs_dir,
-    unsupported, write_backfill_jsonl,
+    MAX_TRAJECTORY_BYTES, TrainingAttempt, TrainingGroup, TrainingGroupLink, parse_backfill_jsonl,
+    read_backfill_jobs_dir, unsupported, write_backfill_jsonl,
 };
 pub use workstreams::{MAX_LABEL_LEN, MAX_LABELS, NewWorkstream, WorkstreamPatch};
 

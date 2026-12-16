@@ -486,3 +486,19 @@ owner set the stage 2 limit at 30 minutes (recorded with AB-535).
   "Implementation tasks"). Task 1 is AB-535, task 2 AB-536, task 3 AB-537.
 - Compute the first median saving over the twin pairs and compare it with
   the owner's 30-minute limit.
+
+## Task 6 (AB-540): export
+
+`training-export` writes `groups.jsonl` and takes group attempts out of the
+plain `dpo_attempts.jsonl` pass (`crates/autobahn-server/src/dataset.rs`,
+`write_group`). Pairs come from the newest selection: a higher tier against a
+lower one, or a ranked attempt against a rejected attempt that succeeded and
+was not replaced; the chosen side must pass `is_good`. Tests are in
+`crates/autobahn-server/tests/groups_export.rs`, plus the pi system prompt
+test in `crates/autobahn-client/src/dispatch.rs`. The plain-pass exclusion was
+checked by removing it: two of the new tests failed.
+
+Not done: `--raw-trajectories` (the design lists it for `groups.jsonl`);
+`groups.jsonl` has no `prompt_template` version beyond the worker template of
+the first attempt, and `attempts[].replaced_by` is the replacing job's id.
+Reopen: when a consumer needs the raw trajectory text.

@@ -7,6 +7,26 @@ package when that version is new.
 
 ## Unreleased
 
+### Added
+
+- `training-export` writes `groups.jsonl`: one record per attempt group with
+  a selection, in any state (an `abandoned` group with a selection is
+  written and carries `"state": "abandoned"`). Each record has the group's
+  base, prompt, selection and attempts, and each attempt has `slot`,
+  `started_at`, `sibling_refs`, `default_branch_commit`, `tier`, its
+  conversation and its diff. The manifest counts `groups` and
+  `dpo_group_pairs`, and counts groups without a selection under the skip
+  reason `groups: no selection`.
+
+### Changed
+
+- Attempts that belong to a group no longer go through the task, base and
+  prompt pairing in `dpo_attempts.jsonl`, which would have paired replaced
+  and failed attempts. Their pairs come from the group's selection (a higher
+  tier against a lower one, or a ranked attempt against a rejected attempt
+  that succeeded and was not replaced), the chosen side must pass the same
+  `is_good` check as other pairs, and the record has a `group` field.
+
 ## 0.1.28 - 2026-12-15
 
 ### Upgrading from 0.1.27
