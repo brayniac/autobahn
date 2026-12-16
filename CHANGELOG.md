@@ -47,6 +47,33 @@ package when that version is new.
 
 ### Added
 
+- autobahn-client: `memory-pending [--include-stale]`, `memory-approve` (single
+  or multiple IDs, `--retract --reason`, re-scoping and conflict-override flags,
+  or `--batch <batch-id>`) and `memory-verify` review, approve, retract and
+  verify shared memories using only a human actor's token (verified via
+  `whoami`, read from `--token-stdin`, `--human-token-file`,
+  `[memory] human_token_cmd` in `client.toml`, or
+  `~/.config/autobahn/human-token` mode `0600`; never read from `AUTOBAHN_TOKEN`,
+  never passed on the command line, and never printed or logged). `--batch`
+  prints every matching item, asks for confirmation, and approves only the
+  exact `(id, updated_at)` pairs it printed. Upgrade every client that reads
+  `client.toml` before adding `[memory]`, as older clients refuse unknown
+  tables (AB-1085).
+- autobahn-server: `autobahn-admin` (`autobahn-server`) commands
+  `memory-approve`, `memory-retract`, `memory-retract-actor` and
+  `memory-impact` administer memories directly on the local database;
+  `memory-approve` records route `autobahn-admin`, `memory-retract-actor`
+  retracts `active` and `proposed` rows in one transaction while reporting
+  `superseded` rows without mutating chain links, and `memory-impact` audits
+  first-order `delivered = 1` attempts and second-order memories across all
+  statuses (AB-1085).
+- autobahn-server: `attention` adds kind `memory_activated`, and `/` and
+  `/overview.json` add `memory_activations`, reporting every activation of an
+  `owner` or `user`-scoped memory (by either route, with import batches grouped)
+  for 14 days with no early dismissal. `attention` lists `user`-scoped
+  activations only to that user; the web UI omits their description, excludes
+  `--ui-exclude-project` projects, and leaves `memory_activated` out of
+  overview badges (AB-1085).
 - researcher 0.9.4: `researcher serve` adds `GET /papers`, listing stored
   papers newest submission first (50 per page, excluding deleted and
   untitled rows) with each paper's verdicts under the current prompts, arXiv

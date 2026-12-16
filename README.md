@@ -412,6 +412,45 @@ have `source` `journal` and carry the entry's path, commit and status. Run it
 by hand after journal entries merge; nothing runs it on a schedule. See
 "Journal sync" in the design doc.
 
+### Owner memory approval commands
+
+Shared memories that carry `authority = 'owner'` or `scope = 'user'` can only
+be activated, verified or retracted by a `kind = 'human'` actor (`docs/memory.md`
+Section 3). Create a human token once with
+`sudo autobahn-admin token-create <handle> --label <label>` (without `--agent`),
+and never place it in `AUTOBAHN_TOKEN`, an agent's MCP config, or a worker's
+`client.toml` entry.
+
+`autobahn-client` provides three subcommands that accept only a human actor's
+token (verified with `whoami` before any read or write; they never take `--token`
+or read `AUTOBAHN_TOKEN`, and never print or log the token):
+
+```sh
+autobahn-client memory-pending [--include-stale] [--project KEY] [--customer SLUG] [--scope SCOPE]
+autobahn-client memory-approve <id> [<id> ...] [--scope ...] [--project ...] [--allow-similar --distinct-reason ...]
+autobahn-client memory-approve <id> [<id> ...] --retract --reason "..."
+autobahn-client memory-approve --batch <batch-id> [--allow-similar --distinct-reason ...]
+autobahn-client memory-verify <id> [<id> ...]
+```
+
+Each command reads the human token from, in order: `--token-stdin` (first line
+of stdin; with `--batch`, confirmation is read from the next line),
+`--human-token-file <path>` (mode `0600`), `[memory] human_token_cmd` in
+`client.toml`, or `$XDG_CONFIG_HOME/autobahn/human-token` /
+`~/.config/autobahn/human-token` (mode `0600`). `memory-approve --batch` prints
+every matching proposed memory, asks for confirmation, and sends
+`review_memory(action: "accept")` only for the exact `(id, updated_at)` pairs
+it printed, reporting any refused item and continuing with the rest.
+
+```toml
+[memory]
+# Program and arguments (no shell) that print the human token on stdout.
+human_token_cmd = ["security", "find-generic-password", "-a", "me", "-s", "autobahn-human", "-w"]
+```
+
+Clients from before `[memory]` was added refuse a `client.toml` that has this
+table, so upgrade every client that reads the file before adding it.
+
 ### Maintainer sweeps
 
 `autobahn-client maintain <PROJECT>` reads a project's GitHub repositories
@@ -713,6 +752,10 @@ handoff with no park lines.
 | `training-export DIR [--exclude-model GLOB]... [--label-map-file FILE] [--map-label OLD=NEW]...` | Write reviewed attempts from opted-in projects to `DIR` as JSONL for SFT and DPO. Flags records whose served model differs from the requested one, and renames model labels from `/etc/autobahn/label-map` or FILE. See the design doc. |
 | `training-backfill-usage` | Fill token, turn and timing columns of attempts that have a stored trajectory and no usage yet. `GET /metrics` (no token; see the design doc) serves them as Prometheus text. |
 | `attempt-backfill-usage --jobs-dir DIR \| --jsonl FILE [--dry-run] [--print-jsonl]` | Fill token and turn usage on attempts that currently have none, matching each job id to its attempt (`attempts.job_id`, falling back to `handoffs.session_id` when `job_id` is NULL). Reads either saved `<DIR>/<job-id>/worker.log` (or `trajectory/stdout.jsonl`) files as `antigravity-stream-json`, or a JSON-lines file (`-` for stdin, e.g. piped over SSH) of `{job, model, conversation_id, duration_seconds, turns, usage}` (`turns` may also be inside `usage`; records without `turns` print a warning because `turns` cannot be refilled later). With `--jobs-dir DIR --print-jsonl`, prints those JSON-lines records (counts and ids only, no transcript text) to stdout without opening the database, for piping to `--jsonl -` on the server. Refuses to overwrite attempts that already have usage recorded, skips any record with negative or over-limit counts (so it can be corrected and rerun), warns when the record's model differs from the attempt's, is safe to repeat, and records a `usage_backfilled` event per filled attempt. Run with `--dry-run` first. |
+| `memory-approve ID... [--user HANDLE] [--scope ...] [--project ...] [--allow-similar --distinct-reason ...]` | Approve (activate) one or more proposed memories on the local database as a human actor (`--user` defaults to `AUTOBAHN_ADMIN_BY`, `SUDO_USER` or `USER` when it matches a user handle). Records `memory_activated` with route `autobahn-admin`, so each activation appears in the 14-day audit notice. |
+| `memory-retract ID... --reason TEXT [--user HANDLE]` | Retract one or more active or proposed memories on the local database as a human actor. Refuses already-superseded memories. |
+| `memory-retract-actor HANDLE [--agent NAME] --since RFC3339 --reason TEXT [--user HANDLE]` | Retract every `active` and `proposed` memory authored by the named actor at or after `--since` in one transaction, and list any `superseded` memories authored by that actor without mutating their `superseded_by` chain links. |
+| `memory-impact ID [--json]` | Audit the downstream impact of a memory in any status (`active`, `proposed`, `superseded` or `retracted`): every attempt that received it (`delivered = 1`, with task ref, worker, model, latest review verdict and training eligibility) and every second-order memory created at or after the first affected attempt's start time from an affected task or actor. |
 
 ## Web UI
 
@@ -727,7 +770,7 @@ as Host). Limit access with the listen address or a firewall.
 
 | Page | Shows |
 |---|---|
-| `/` | Every project: a status badge naming the reason (needs you, with lead, moving, waiting, ready, quiet, or the project's own status), open tasks by state (open proposed tasks left out), proposed tasks, open research flags, attention items, last activity as a relative time, notional spend over the period (`?days=N`, default 30); heatmaps of events, completed tasks and spend per day across the listed projects |
+| `/` | Every project: a status badge naming the reason (needs you, with lead, moving, waiting, ready, quiet, or the project's own status), open tasks by state (open proposed tasks left out), proposed tasks, open research flags, attention items, last activity as a relative time, notional spend over the period (`?days=N`, default 30); a "Recent memory activations" table (last 14 days, omitting descriptions for `user`-scoped activations) when any `owner` or `user` memory became active; heatmaps of events, completed tasks and spend per day across the listed projects |
 | `/p/KEY` | The project's board (an Inbox column of open proposed tasks first, all of them under `?proposed=true`), workstreams, usage over the period (`?days=N`: spend by kind and by model and worker, top tasks, and the three heatmaps), recent activity and docs |
 | `/p/KEY/about` | The project summary, rendered as markdown; linked from `/p/KEY` when there is one |
 | `/inbox` | Proposed tasks waiting for `accept_task`, newest first, research flags left out; then open research flags as a count per project |

@@ -10920,12 +10920,16 @@ kind, so under several kinds at once (for example `review` and
 | `proposed_memory` | a memory waits for `review_memory`; more than 5 in one scope are one item | the oldest proposal's creation |
 | `owner_rules_over_cap` | the standing owner rules of a project are too long for a worker to get them all; one item per project | the creation of the newest rule left out |
 | `stale_owner_memories` | `owner` memories of a scope are due for a check; one item per scope | when the first became stale |
+| `memory_activated` | an `owner` or `user`-scoped memory became active within the last 14 days, by either route (`api` or `autobahn-admin`); import batches are grouped; nothing removes it early | the activation time (oldest in a batch) |
 
-The last three kinds (`service/memory_attention.rs`) are about memories. They
+The last four kinds (`service/memory_attention.rs`) are about memories. They
 have the ids in `memories` and no `task`, and no `project` when the memories
 belong to a customer, a repository or a person. Absent fields are left out of
 the JSON. With `project`, the caller's own `user`-scoped memories are left out.
-The web overview skips items without a task: no page shows memories yet.
+The web overview skips items without a task for project badges and attention
+counts, and renders recent activations in its own section (reading `user`-scoped
+activations through a separate query that never selects `description` or
+`body`).
 
 Limits of what the server knows:
 
@@ -11070,7 +11074,7 @@ target project.
 `Service::write_memory`, `Service::review_memory` (`accept`, `retract`,
 `verify` and `flag_stale`) and `Service::get_memory` (`service/memories.rs`)
 implement the rules of `docs/memory.md` Sections 2 to 5. The MCP tools of the
-same names call them; no HTTP route or command does.
+same names and `autobahn-admin`'s memory commands call them.
 
 - **One transaction.** Each method resolves its customer, project and task,
   makes its checks and writes in one transaction. `find_customer`,
@@ -11203,6 +11207,42 @@ task: it lists at most 40 memories, and `detail` full adds the bodies that fit.
 - **Limit.** The flag is on the actor. A worker that also has another actor's
   token reads memories through that one, and two jobs of one actor are both
   affected (`docs/memory.md` Section 9).
+
+### Owner approval commands and activation notice
+
+- **Workstation CLI (`crates/autobahn-client/src/memory_cli.rs`).**
+  `autobahn-client memory-pending [--include-stale]`, `memory-approve <id>...`
+  (with `--retract --reason`, re-scoping flags, and `--allow-similar` /
+  `--distinct-reason`), `memory-approve --batch <batch-id>`, and
+  `memory-verify <id>...` authenticate only with a `kind = 'human'` bearer
+  token (verified via `whoami` before any operation). Tokens are read from
+  `--token-stdin`, `--human-token-file` (mode `0600`), `[memory] human_token_cmd`
+  in `client.toml` (argv array, no shell), or `$XDG_CONFIG_HOME/autobahn/human-token`
+  / `~/.config/autobahn/human-token` (mode `0600`); they are never read from
+  `AUTOBAHN_TOKEN`, never accepted on the command line, and never printed or
+  logged. `--batch` lists every matching proposed row, snapshots `(id, updated_at)`,
+  asks for confirmation (reading line 2 of stdin when `--token-stdin` is used),
+  and sends `review_memory(action: "accept")` only for those exact pairs without
+  re-querying, reporting refused items and continuing with the rest.
+- **Server-host admin CLI (`service/memory_admin.rs`, `main.rs`).**
+  `autobahn-admin memory-approve` and `memory-retract` call `Service::review_memory`
+  with `MemoryRoute::Admin` (`"autobahn-admin"`). `memory-retract-actor`
+  retracts every `active` and `proposed` memory authored by an actor since
+  `--since` in one transaction and lists any `superseded` rows without mutating
+  their `superseded_by` links. `memory-impact` works on any status (`active`,
+  `proposed`, `superseded`, `retracted`), reporting first-order `delivered = 1`
+  attempts and second-order memories created at or after the first affected
+  attempt's start time from an affected task or actor.
+- **14-day activation notice (`service/memory_attention.rs`, `web/mod.rs`, `Overview.svelte`).**
+  Every activation of an `authority = 'owner'` or `scope = 'user'` memory is
+  derived from `memory_events` (`kind = 'memory_activated'`, last 14 days) and
+  reported in `attention` (`kind: "memory_activated"`) and on `/` and
+  `/overview.json` (`memory_activations`), grouping import batches by batch id.
+  `attention` lists a `user`-scoped activation only to that user; the web UI
+  reads `user`-scoped activations via a separate query that never selects
+  `description` or `body`, leaves `memory_activated` out of overview badges,
+  and excludes activations belonging to `--ui-exclude-project` hidden projects.
+  No tool or command removes the notice earlier.
 
 ## Knowledge search
 
@@ -11633,7 +11673,7 @@ The app:
 
 | Route | Page |
 |---|---|
-| `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked (open proposed tasks left out), proposed tasks that are not research flags, open research flags, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). Below the table, the three heatmaps across every visible project. Served by the Svelte app (`web/src/pages/Overview.svelte`, heatmaps in `web/src/lib/Heatmap.svelte`); the badge, its reason and the relative last-activity time are decided in Rust (`status_badge`, `rel_age`) and reach the page as data. |
+| `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked (open proposed tasks left out), proposed tasks that are not research flags, open research flags, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). When any `owner` or `user`-scoped memory was activated in the last 14 days, a "Recent memory activations" table below the projects (omitting descriptions for `user`-scoped activations and leaving `memory_activated` out of badges). Below that, the three heatmaps across every visible project. Served by the Svelte app (`web/src/pages/Overview.svelte`, heatmaps in `web/src/lib/Heatmap.svelte`); the badge, its reason and the relative last-activity time are decided in Rust (`status_badge`, `rel_age`) and reach the page as data. |
 | `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked), after an Inbox column of the open proposed tasks (left out of backlog), with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. The Inbox column shows only with neither `?ws=` nor `?state=`; its "+N more" links to `?proposed=true`, which shows the Inbox column alone with up to 500 cards; `?proposed=false` leaves it out. The links that clear `?ws=` or `?state=`, and a column's "+N more", keep a known `?proposed=`. Recent activity leaves out events of proposed tasks. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. Below the board and the legend, a usage section for the period (`?days=`, default 30; the period links keep a known `?ws=`, `?state=` and `?proposed=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the board's columns and cards with each workstream's palette index, the legend, the usage `Report`, the heatmaps, the period links, the recent events and the docs). `workstream_colors` stays in Rust. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." Served by the Svelte app (`web/src/pages/About.svelte`); the server renders the markdown and the page inserts it with `{@html}`. |
 | `/inbox` | Proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
