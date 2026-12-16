@@ -478,7 +478,10 @@ impl Service {
         .bind(&project.id)
         .fetch_all(&self.pool)
         .await?;
-        let inbox = self.inbox_of(&project.id).await?;
+        let mut inbox = self.inbox_of(&project.id).await?;
+        let memories = self
+            .project_memories(actor, &project.id, &mut inbox)
+            .await?;
         let open_tasks = self
             .search_tasks(
                 actor,
@@ -514,11 +517,14 @@ impl Service {
             paused_workstreams,
             recent_events,
             docs,
+            memories: memories.listed,
+            memories_total: memories.total,
+            owner_rules_over_cap: memories.over_cap,
         })
     }
 
     /// The open proposed tasks of the project with id `project_id`, and
-    /// how many of them are research flags.
+    /// how many of them are research flags. The memory counts are left 0.
     async fn inbox_of(&self, project_id: &str) -> Result<Inbox> {
         let (tasks, oldest_task, flags, oldest_flag): (i64, Option<i64>, i64, Option<i64>) =
             sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -535,6 +541,7 @@ impl Service {
             oldest_task,
             flags,
             oldest_flag,
+            ..Default::default()
         })
     }
 

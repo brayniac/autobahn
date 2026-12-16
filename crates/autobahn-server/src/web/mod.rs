@@ -592,6 +592,10 @@ async fn overview_data(
         .map(|i| i.task.clone())
         .collect();
     for item in items {
+        // Items about memories: the UI has no page that shows them.
+        if item.task.is_empty() {
+            continue;
+        }
         // A labelled task's question is counted as its owner decision.
         if item.kind == "open_questions"
             && (labelled.contains(item.task.as_str()) || blocked.contains(&item.task))

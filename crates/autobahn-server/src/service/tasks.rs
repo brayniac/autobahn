@@ -34,6 +34,10 @@ pub const DEFAULT_LEASE_MINUTES: i64 = 30;
 const MAX_LEASE_MINUTES: i64 = 8 * 60;
 pub(crate) const MINUTE_MS: i64 = 60_000;
 
+/// Assignments that end a lease, after another one in an `UPDATE tasks`.
+const LEASE_CLEARED: &str =
+    ", lease_actor_id = NULL, lease_expires_at = NULL, lease_suppress_memories = 0";
+
 #[derive(Debug, Default, Clone)]
 pub struct NewTask {
     pub project: String,
@@ -62,6 +66,20 @@ pub struct TaskPatch {
     pub labels: Option<Vec<String>>,
     /// Override a lease held by another actor.
     pub force: bool,
+}
+
+/// The optional arguments of a claim.
+#[derive(Debug, Default, Clone)]
+pub struct ClaimOptions<'a> {
+    /// Default [`DEFAULT_LEASE_MINUTES`].
+    pub lease_minutes: Option<i64>,
+    /// Which agent and model does the work.
+    pub agent: Option<&'a AgentInfo>,
+    pub group: Option<&'a GroupClaim>,
+    /// Hide shared memories from the caller while it holds this lease
+    /// (docs/memory.md Section 9). It stays on until the lease is released:
+    /// a later claim by the same actor cannot turn it off.
+    pub suppress_memories: bool,
 }
 
 /// The group slot a dispatched job claims (docs/design.md, "Attempt
@@ -119,6 +137,25 @@ fn foreign_lease(task: &Task, actor: &Actor, now: i64) -> Option<String> {
         )),
         _ => None,
     }
+}
+
+/// Whether a claim by `actor` continues a lease of theirs that hides memories.
+/// The sweeper clears an expired lease's holder and keeps its flag, so then
+/// the holder is the actor of the newest claim.
+async fn memories_stay_suppressed(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    actor: &Actor,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT t.lease_suppress_memories = 1 AND ?2 IS COALESCE(t.lease_actor_id, \
+         (SELECT e.actor_id FROM events e WHERE e.task_id = t.id AND e.kind = 'task_claimed' \
+          ORDER BY e.id DESC LIMIT 1)) FROM tasks t WHERE t.id = ?1",
+    )
+    .bind(task_id)
+    .bind(&actor.id)
+    .fetch_one(conn)
+    .await?)
 }
 
 /// The error for a lease or completion on a proposed task.
@@ -474,16 +511,15 @@ impl Service {
             // Leaving in_progress (or any explicit state change) ends the lease.
             qb.push(", state = ")
                 .push_bind(s.as_str())
-                .push(", lease_actor_id = NULL, lease_expires_at = NULL");
+                .push(LEASE_CLEARED);
             changed.insert(
                 "state".into(),
                 json!({ "from": before.state, "to": s.as_str() }),
             );
         }
         if reproposes {
-            qb.push(
-                ", proposed = 1, state = 'backlog', lease_actor_id = NULL, lease_expires_at = NULL",
-            );
+            qb.push(", proposed = 1, state = 'backlog'")
+                .push(LEASE_CLEARED);
             changed.insert("reproposed".into(), json!(true));
             if before.state != TaskState::Backlog.as_str() {
                 changed.insert(
@@ -682,6 +718,28 @@ impl Service {
         agent: Option<&AgentInfo>,
         group: Option<&GroupClaim>,
     ) -> Result<Task> {
+        let options = ClaimOptions {
+            lease_minutes,
+            agent,
+            group,
+            suppress_memories: false,
+        };
+        self.claim_task_with(actor, reference, &options).await
+    }
+
+    /// [`Service::claim_task`] with every option.
+    pub async fn claim_task_with(
+        &self,
+        actor: &Actor,
+        reference: &str,
+        options: &ClaimOptions<'_>,
+    ) -> Result<Task> {
+        let ClaimOptions {
+            lease_minutes,
+            agent,
+            group,
+            suppress_memories,
+        } = *options;
         let session = match group {
             None => None,
             Some(_) => {
@@ -731,11 +789,12 @@ impl Service {
             }
         };
         let now = self.clock.now();
+        let suppress = suppress_memories || memories_stay_suppressed(&mut tx, &id, actor).await?;
         let n = sqlx::query(
             "UPDATE tasks SET lease_actor_id = ?1, lease_expires_at = ?2, assignee_actor_id = ?1, \
              in_progress_from = CASE WHEN state IN ('backlog', 'ready', 'review') THEN state ELSE in_progress_from END, \
              state = CASE WHEN state IN ('backlog', 'ready', 'review') THEN 'in_progress' ELSE state END, \
-             updated_at = MAX(updated_at, ?3) \
+             updated_at = MAX(updated_at, ?3), lease_suppress_memories = ?5 \
              WHERE id = ?4 AND state NOT IN ('done', 'canceled') \
              AND (lease_actor_id IS NULL OR lease_expires_at <= ?3 OR lease_actor_id = ?1)",
         )
@@ -743,6 +802,7 @@ impl Service {
         .bind(now + minutes * MINUTE_MS)
         .bind(now)
         .bind(&id)
+        .bind(suppress)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -941,7 +1001,8 @@ impl Service {
             .await?;
         }
         sqlx::query(
-            "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, state = ?1, \
+            "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, \
+             lease_suppress_memories = 0, state = ?1, \
              assignee_actor_id = CASE WHEN ?1 IN ('ready', 'backlog') THEN NULL ELSE assignee_actor_id END, \
              updated_at = MAX(updated_at, ?2) WHERE id = ?3",
         )
@@ -1020,7 +1081,8 @@ impl Service {
             refuse_done(&mut tx, &before).await?;
         }
         sqlx::query(
-            "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, state = ?, \
+            "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, \
+             lease_suppress_memories = 0, state = ?, \
              assignee_actor_id = COALESCE(assignee_actor_id, ?), updated_at = MAX(updated_at, ?) \
              WHERE id = ?",
         )
@@ -1074,6 +1136,8 @@ impl Service {
             .bind(&before.lease_actor_id)
             .fetch_one(&mut *tx)
             .await?;
+            // `lease_suppress_memories` is kept for the holder's re-claim; see
+            // `memories_stay_suppressed`.
             sqlx::query(
                 "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, \
                  assignee_actor_id = CASE WHEN state = 'in_progress' AND in_progress_from IS NOT 'review' \

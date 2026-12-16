@@ -324,6 +324,16 @@ pub struct NewAttempt {
     /// can put an earlier slot's merged work in a later slot's reach.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_branch_commit: Option<String>,
+    /// The shared memories selected for the prompt. One whose id is unknown
+    /// to the server, or hidden from the actor, is left out and noted in
+    /// `content_notes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivered_memories: Vec<memory::DeliveredMemory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_arm: Option<memory::MemoryArm>,
+    /// None when the client did not ask for memories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_fetch_status: Option<memory::MemoryFetchStatus>,
     /// Chosen by the client once per attempt and sent unchanged on every
     /// retry. A second request from the same actor with the same key returns
     /// the attempt already stored instead of recording another.
@@ -391,6 +401,13 @@ pub struct Attempt {
     /// Content the server dropped and why, e.g. a trajectory over the size
     /// limit.
     pub content_notes: Vec<String>,
+    /// Ids of the shared memories its prompt held, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivered_memories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_arm: Option<memory::MemoryArm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_fetch_status: Option<memory::MemoryFetchStatus>,
     pub created_at: String,
     /// Reviews of this attempt, oldest first.
     pub reviews: Vec<Review>,

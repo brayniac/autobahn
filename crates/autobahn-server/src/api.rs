@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use autobahn_types::journal::{JournalState, JournalSync, JournalSyncAck};
+use autobahn_types::memory::{MemoryContext, MemorySurface};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -24,7 +25,7 @@ use crate::model::{
     ProjectBrief, Task, TaskDetail, TaskState, Workstream,
 };
 use crate::service::accounting::{AttemptUsage, ProjectUsage, TaskUsage, UsageByDay};
-use crate::service::{DocScope, Service, TaskFilter};
+use crate::service::{DocScope, MemoryContextQuery, Service, TaskFilter};
 
 /// Request body limit for `POST /api/attempts`: the largest trajectory,
 /// diff and prompt the server keeps, plus room for JSON escaping.
@@ -86,6 +87,7 @@ pub fn router(svc: Service, config: Config) -> Router {
         .route("/docs", get(docs))
         .route("/docs/read", get(read_doc))
         .route("/search", get(search))
+        .route("/memories/context", get(memory_context))
         .route("/activity", get(activity))
         .route("/attention", get(attention))
         .route("/catchup", get(catch_up));
@@ -473,6 +475,33 @@ async fn search(
         svc.search_knowledge_sources(&a, &q.q, &scope, &sources, q.limit.unwrap_or(20))
             .await?,
     ))
+}
+
+#[derive(Deserialize)]
+struct MemoryContextQ {
+    surface: MemorySurface,
+    task: Option<String>,
+    project: Option<String>,
+    repo: Option<String>,
+    max_bytes: Option<i64>,
+    max_items: Option<i64>,
+}
+
+/// The memories to deliver on a surface (docs/memory.md Section 6).
+async fn memory_context(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Query(q): Query<MemoryContextQ>,
+) -> Result<Json<MemoryContext>> {
+    let q = MemoryContextQuery {
+        surface: q.surface,
+        task: q.task,
+        project: q.project,
+        repo: q.repo,
+        max_bytes: q.max_bytes,
+        max_items: q.max_items,
+    };
+    Ok(Json(svc.memory_context(&a, &q).await?))
 }
 
 #[derive(Deserialize)]

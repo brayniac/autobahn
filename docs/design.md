@@ -10917,6 +10917,15 @@ kind, so under several kinds at once (for example `review` and
 | `lease_expired` | the task is `in_progress` with a lease past its expiry (not yet swept), or the newest `lease_expired` event for the task recorded `in_progress` and sent the task to `ready` (events from before `to` was recorded count as sent to `ready`), the task is `ready` and no claim followed | the lease expiry, or the event time |
 | `blocked` | the task is in state `blocked` | the task's last update |
 | `proposed` | the task is open and proposed (created by a held actor, not yet accepted); `why` names the creator | the task's creation |
+| `proposed_memory` | a memory waits for `review_memory`; more than 5 in one scope are one item | the oldest proposal's creation |
+| `owner_rules_over_cap` | the standing owner rules of a project are too long for a worker to get them all; one item per project | the creation of the newest rule left out |
+| `stale_owner_memories` | `owner` memories of a scope are due for a check; one item per scope | when the first became stale |
+
+The last three kinds (`service/memory_attention.rs`) are about memories. They
+have the ids in `memories` and no `task`, and no `project` when the memories
+belong to a customer, a repository or a person. Absent fields are left out of
+the JSON. With `project`, the caller's own `user`-scoped memories are left out.
+The web overview skips items without a task: no page shows memories yet.
 
 Limits of what the server knows:
 
@@ -11076,7 +11085,8 @@ same names call them; no HTTP route or command does.
 - **Who may activate.** A person's write is active at once. A trusted accepting
   agent's is, unless it has `owner` authority, is at `user` scope, replaces an
   `owner` memory, cites a URL or has an instruction-override phrase. A worker's
-  or held actor's is always proposed. Accepting or retracting an `owner` or
+  or held actor's is always proposed, and refused while 20 of its proposals
+  wait. Accepting or retracting an `owner` or
   `user`-scoped memory requires a human actor, judged on the memory as stored
   and as the review would make it.
 - **Other customers' names.** `service/memory_lint.rs` has the text checks and
@@ -11141,6 +11151,58 @@ the fields of a hit.
 - **Web UI.** `viewer()` is an admin whose user id belongs to no user, so
   `push_memory_visible` gives it no `user`-scoped memory. A test in
   `web/mod.rs` reads as that actor, and one in `tests/web.rs` checks the pages.
+
+### Choosing the memories to deliver
+
+`GET /api/memories/context` (`Service::memory_context`,
+`service/memory_context.rs`) returns the memories for one surface: `pickup` or
+`dispatch` with a `task`, or `sync` with a `project` or a `repo`.
+`docs/memory.md` Section 6 has the arguments, the result and the rules. No
+client calls it yet. `project_brief` uses the same order and caps without a
+task: it lists at most 40 memories, and `detail` full adds the bodies that fit.
+
+- **Place.** A project, its customer and one repository: `repo`, or the
+  project's `repo` without it. `sync` with a `repo` that several visible
+  projects have is a 409 naming them. A project merged into another is not
+  counted, because its repositories stay on its emptied row.
+- **Order.** Standing owner rules (`owner` authority, type `feedback`) first,
+  by scope and then age, in half of the bytes. Then, with a task, the memories
+  that match it, by weighted BM25; without one, the rest by scope, authority
+  and staleness. A memory that does not fit is skipped whole and counted in
+  `omitted_count`, a rule also named in `omitted_owner_rule_ids`.
+- **Bytes.** `ContextMemory::render` in `autobahn-types` writes a memory as it
+  goes into a prompt, with the block tags in its text escaped, and the cap
+  counts those bytes. A client that delivers memories must use it.
+- **The task's query** is at most 24 words, weighted by the field they are in:
+  title, workstream and labels 4, body and acceptance 2, latest handoff 1,
+  times 1.5 for a word with a digit or `_`. Commit ids are left out. On the
+  invented corpus in `tests/fixtures/memory_selection.tsv` it finds 44 of the
+  47 needed memories, and 40 with a long handoff about something else;
+  without weights for the fields those are 44 and 25
+  (`docs/journal/2026-12-15-memory-context.md`).
+
+### Memories given to a worker
+
+- **On the attempt.** `NewAttempt.delivered_memories` (`id`, `position`,
+  `bytes`, `delivered`), `memory_arm` and `memory_fetch_status` are stored for
+  every project, opted in to training or not, because they hold no text. An id
+  that the recording actor cannot see goes to `content_notes`, and the attempt
+  is kept. `Attempt.delivered_memories` has the ids with `delivered` true.
+- **In exports.** `record_attempt` adds the author and model of each delivered
+  agent memory to `prompt_sources`, so `training-export --exclude-model` drops
+  a prompt that held an excluded model's memory.
+- **Hiding them.** `claim_task` with `suppress_memories` sets
+  `tasks.lease_suppress_memories`. While the holder's lease is live,
+  `memories::suppressed` is true and no method returns a memory's text to that
+  actor: `project_brief` and `attention` have none, `search_knowledge` finds
+  none, `get_memory` and `review_memory` answer `NotFound`, the conflicts of
+  `write_memory` give ids only, and `GET /api/memories/context` leaves out
+  `text`. A new method that returns a memory's text must call `suppressed`.
+  Releasing, completing or changing the task's state clears the flag. The
+  sweeper of expired leases does not, so a claim by the same actor keeps it.
+- **Limit.** The flag is on the actor. A worker that also has another actor's
+  token reads memories through that one, and two jobs of one actor are both
+  affected (`docs/memory.md` Section 9).
 
 ## Knowledge search
 
@@ -11447,14 +11509,14 @@ a copy of a live database rather than the live file.
 |---|---|
 | `whoami` | The calling actor and the customers it can see. |
 | `list_projects` | Projects visible to the caller, with open task counts. |
-| `project_brief` | One call for orientation: summary, open tasks, their refs grouped by workstream (paused workstreams separately), recent events, doc index. `detail` brief (default) or full. |
+| `project_brief` | One call for orientation: summary, open tasks, their refs grouped by workstream (paused workstreams separately), recent events, doc index, the shared memories that apply. `detail` brief (default) or full. |
 | `create_customer`, `create_project`, `update_project` | Setup. `create_customer` is admin-only. `update_project` sets `repos`, the GitHub repositories the maintainer sweeps. Writes are refused for held actors; see "Intake gate". |
 | `search_tasks` | Filter by text, project, state, `mine`, workstream, label. `detail` brief (default) or full. |
 | `get_task` | Task detail and its event history. `detail` full (default) or brief. |
 | `create_task`, `update_task` | Task edits, including workstream and labels. Return an acknowledgement. A held actor's tasks and text edits are proposed; see "Intake gate". |
 | `accept_task` | Accept a proposed task at the `updated_at` the caller read, to `backlog` or `ready`. Refused for held actors and actors that cannot accept. See "Intake gate". |
 | `create_workstream`, `update_workstream`, `list_workstreams` | A project's goals. See "Workstreams and labels". Writes are refused for held actors; see "Intake gate". |
-| `claim_task`, `log_progress`, `release_task`, `complete_task` | Work on a task under a lease. `claim_task` returns the latest handoff; `release_task` accepts one. A dispatched job of an attempt group claims with `group` and `slot`, and releases with `job` (and `job_outcome` when its worker never ran); see "Attempt groups". |
+| `claim_task`, `log_progress`, `release_task`, `complete_task` | Work on a task under a lease. `claim_task` returns the latest handoff, and `suppress_memories` hides shared memories from the holder; `release_task` accepts one. A dispatched job of an attempt group claims with `group` and `slot`, and releases with `job` (and `job_outcome` when its worker never ran); see "Attempt groups". |
 | `create_group`, `add_group_jobs`, `abandon_group` | An attempt group's record and slots, called by autobahn-client's dispatch. See "Attempt groups". |
 | `write_handoff`, `list_handoffs` | Checkpoint a task you hold, and read a task's handoffs. |
 | `list_attempts`, `review_attempt` | A task's worker runs, and a structured review of one. |
@@ -11482,7 +11544,7 @@ Write tools return an acknowledgement and never the text the caller sent:
 | `select_attempt` | `id`, `group`, `task`, `chosen`, `ranking`, `handoff_id`, `task_state`, `created_at`. No reason. |
 | `review_attempt` | `id`, `attempt`, `reviewer`, `verdict`, `findings` and `claims` as counts, `created_at`. No findings, claims or corrected handoff. |
 | `write_doc` | The doc summary (path, title, version). The body is not in the result. |
-| `write_memory` | `id`, `scope` and its target, `mem_type`, `authority`, `status`, `description`, `tainted`, `supersedes_id`, `updated_at`, `possible_conflicts`. No `body`. A refusal as a conflict is an error that quotes the existing memory, body included, because the caller has to compare the two. |
+| `write_memory` | `id`, `scope` and its target, `mem_type`, `authority`, `status`, `description`, `tainted`, `supersedes_id`, `updated_at`, `possible_conflicts`. No `body`. A refusal as a conflict is an error that quotes the existing memory, body included, because the caller has to compare the two (ids only while memories are hidden from the caller). |
 | `review_memory` | `id`, `status`, `scope` and its target, `authority`, `last_verified_at`, `needs_verification`, `superseded_id`, `previously_superseded_id`, `updated_at`. No `body`. |
 | `claim_task`, `release_task`, `log_progress` | The whole task (`claim_task` also the latest handoff). The client reads the lease from them. |
 
@@ -11499,7 +11561,7 @@ Read tools take `detail`: `brief` or `full`.
 | `get_memory` | full | The memory with its body, the newest 10 events and `events_total`. | The memory and all its events. |
 | `search_knowledge` | brief | Memory hits without `body`. Other hits are the same for both. | Memory hits with `body`. |
 | `search_tasks` | brief | `ref`, `project`, `title`, `state`, `priority`, `assignee`, `workstream`, `labels`, `lease_holder` and `excerpt` (the first 200 characters of the body). | Whole tasks. |
-| `project_brief` | brief | `open_tasks` as the brief above and the newest 5 events. | Whole tasks and the newest 20 events. |
+| `project_brief` | brief | `open_tasks` as the brief above, the newest 5 events and `memories` without `body`. | Whole tasks, the newest 20 events and the bodies of the first memories that fit in 8 KiB. |
 | `job_status` (client) | full for one job, brief for the list | Identity, `state`, `phase`, `end`, `attempt`, `code`, `base_commit`, `branch`, `warnings`, `error`, `queue`, `deadline_ms`; for one job `handoff` holds its id and the Left to do and Open questions sections; in a list there is no `handoff`. | The whole job with its handoff body. |
 | `pickup` (client) | brief | The full latest handoff; the claim's task without `created_by`, `created_at` and `updated_at`. | The claim's task unchanged. |
 

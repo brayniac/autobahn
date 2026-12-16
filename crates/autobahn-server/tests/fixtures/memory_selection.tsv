@@ -1,0 +1,94 @@
+# Selection corpus for tests/memory_context.rs: an invented shop's memories, and
+# tasks with the memories a worker on them needs. Tab-separated.
+# memory: M, name, mem_type, description, body
+# task: T, title, body, labels, names of the needed memories
+M	pg-port	project	Staging Postgres listens on port 5433	The staging cluster uses 5433 because 5432 is taken by the legacy reporting database. Set PGPORT before you run the integration suite.
+M	migrate-lock	project	Schema migrations take an exclusive lock on invoices	Run them between 02:00 and 04:00 UTC. A migration during business hours blocked checkout for eleven minutes in October.
+M	migrate-down	project	Every migration needs a tested down script	The release tool refuses a migration without a matching file in migrations/down.
+M	stripe-sandbox	reference	Card processor sandbox keys are in the vault under payments/sandbox	The keys rotate on the first of each month; a 401 from the processor usually means an old key.
+M	stripe-retry	project	Payment webhooks arrive more than once	The processor resends a webhook until it gets a 200 within ten seconds. Handlers must be idempotent on event_id.
+M	invoice-round	project	Invoice totals are rounded half to even	Finance reconciles against the ledger, which uses banker's rounding. Rounding half up gives one-cent differences.
+M	currency	project	Amounts are stored as integer minor units	The column amount_minor holds cents or yen. Never read it as a decimal.
+M	tax-vendor	reference	Tax rates come from the RateTable service	Documentation is on the wiki page Tax rates; the owner is the finance platform team.
+M	pdf-fonts	project	Invoice PDFs need the Noto fonts in the image	Without them Japanese customer names render as empty boxes. The Dockerfile installs fonts-noto-cjk.
+M	email-provider	project	Outgoing mail goes through the relay, not the provider API	Direct calls to the provider skip the suppression list and have sent mail to unsubscribed customers.
+M	email-preview	reference	Rendered mail templates can be previewed at mail-preview.northwind.invalid	It shows the last hundred messages of staging.
+M	redis-evict	project	The session cache evicts with allkeys-lru	A key can disappear before its TTL. Code must treat a missing session as logged out and never as an error.
+M	redis-cluster	project	The production cache is a cluster with six shards	Multi-key commands need a hash tag in braces, otherwise they fail with CROSSSLOT.
+M	session-ttl	project	Login sessions last 14 days	Security asked for this limit. SESSION_TTL_DAYS is read once at startup.
+M	oauth-clock	project	Token validation allows 60 seconds of clock skew	Two warehouse scanners have drifting clocks and were rejected with a zero tolerance.
+M	sso-test	reference	The test identity provider is at sso-test.northwind.invalid	Any user name works with the password from the vault entry sso/test.
+M	rate-limit	project	The public API allows 100 requests per minute per key	The gateway enforces it and answers 429 with Retry-After. The application must not add its own limit.
+M	api-version	project	Public API fields are never removed within a version	Partners parse strictly. Add a field, or start v3.
+M	pagination	project	List endpoints page with an opaque cursor	Offset paging skipped orders that were created while a partner was reading.
+M	openapi	project	The OpenAPI file is generated	Change the route annotations and run just openapi. CI fails when openapi.json differs.
+M	ci-arm	project	The ARM runner has no Docker	Jobs that build images must use the label linux-x86.
+M	ci-flaky	project	test_stock_sync is flaky on slow runners	It waits 200 ms for a background thread. A failure there alone is not caused by your change.
+M	ci-cache	project	The CI cache key contains Cargo.lock only	After a toolchain change, bump CACHE_EPOCH in the workflow or the build links old objects.
+M	ci-timeouts	project	CI jobs are killed after 20 minutes	Split a longer suite with the shard argument.
+M	deploy-freeze	project	No deployments from Friday noon to Monday morning	The on-call rotation has no backend engineer at weekends.
+M	deploy-canary	project	A rollout stays at five percent for thirty minutes	The canary controller compares error rates and rolls back on its own. Do not promote by hand.
+M	deploy-flags	project	Feature flags live in flags.yaml in the config repository	A flag that is missing there reads as off in production and on in development.
+M	rollback	project	Rolling back past release 4.12 needs the old queue name	Release 4.12 renamed the queue orders to orders_v2. Older workers read the old one.
+M	k8s-memory	project	The worker pods are limited to 512 MiB	Loading a whole export into memory gets the pod killed with exit code 137.
+M	export-csv	project	Exports are streamed as CSV with a byte order mark	The accounting department opens them in Excel, which needs the mark to detect UTF-8.
+M	export-s3	project	Finished exports go to the bucket nw-exports and expire after 7 days	Links in notification mails stop working after that, which customers were told.
+M	queue-order	project	The order queue does not preserve ordering	Two updates of one order can be processed in reverse. Compare the version column before writing.
+M	queue-dead	project	Failed messages go to the dead letter queue after five attempts	Replay them with the tool queue-replay; it keeps the original message id.
+M	stock-negative	project	Stock can be negative for backorders	Reports that clamp at zero hid a shortage last spring.
+M	stock-source	project	The warehouse system is the source of truth for stock	The shop keeps a copy that is at most five minutes old. Do not write to it from checkout.
+M	scanner-api	project	Handheld scanners run firmware that speaks HTTP/1.0	They do not send a Host header and cannot read chunked responses.
+M	barcode	project	Barcodes keep leading zeros	They are text. A numeric column lost the zeros of 3,000 products.
+M	timezone	project	Delivery dates are in the warehouse's local time zone	Everything else is UTC. Mixing them moved shipments by a day.
+M	carrier-api	reference	The carrier's status page is status.parcelco.invalid	Label printing fails without an error message when their API is degraded.
+M	carrier-label	project	Shipping labels must be 4 by 6 inches at 203 dpi	The thermal printers scale anything else and the barcode becomes unreadable.
+M	address	project	Addresses are validated by the carrier, not by us	A local postcode check rejected valid addresses in Ireland.
+M	search-index	project	The product search index is rebuilt at night	A product added during the day is found after the incremental job, which runs every ten minutes.
+M	search-synonyms	reference	Search synonyms are edited in the merchandising console	Engineers do not change synonyms.txt by hand; the console overwrites it.
+M	images	project	Product images are resized on first request	The resizer caches by URL, so a replaced image needs a new file name.
+M	i18n	project	Translations are pulled from the translation tool at build time	Strings edited in locales/ are overwritten. Add the key in the tool.
+M	a11y	project	The shop must meet WCAG AA contrast	The legal department checks every release of the theme.
+M	frontend-node	project	The shop frontend builds with Node 20 only	Node 22 breaks the image plugin with an OpenSSL error.
+M	e2e	project	Browser tests run against a seeded shop	just seed-shop creates the users and products. The tests fail with missing user otherwise.
+M	logging-pii	project	Logs must not contain mail addresses or names	Use customer_id. The log store is readable by contractors.
+M	metrics-names	project	Metric names start with nw_ and end with the unit	Dashboards select on the prefix, such as nw_checkout_seconds.
+M	alerts	reference	Alert rules are in the repository observability under alerts/	The runbook link in each alert is required.
+M	tracing	project	Traces are sampled at one percent	Set the header X-Debug-Trace to keep a single request.
+M	load-test	project	Load tests run against the perf environment only	A test against staging filled its disk and stopped everybody for a day.
+M	backup	project	Database backups are restored every Sunday to verify them	The restored copy restore-check is overwritten weekly.
+M	gdpr-delete	project	A deletion request must finish within 30 days	The job erases customer rows and leaves invoices, which law requires for ten years.
+M	audit-log	project	Changes to prices are written to the audit table	The trigger prices_audit does it. Bulk updates that disable triggers break the yearly audit.
+M	price-cache	project	Prices are cached for 60 seconds at the edge	A price change is visible to everybody after a minute.
+M	discounts	project	Only one discount applies per order	Marketing decided this; stacking is not a bug to fix.
+M	legacy-cron	project	The old cron host still runs the nightly ledger import	It is the machine nw-cron1. Nothing in the repository mentions it.
+M	license	project	GPL code cannot be added to the shop	The theme is distributed to resellers.
+T	Make the integration suite pick up the database address from the environment	The tests hard-code the Postgres host and port. Read them from the environment with a sensible default for staging.	testing	pg-port
+T	Add a due_date column to invoices	Finance needs a due date on each invoice. Add the column, backfill it with issue date plus 30 days, and expose it in the API.	database	migrate-lock,migrate-down,api-version
+T	Orders are sometimes charged twice	Support reports duplicate charges. The webhook handler seems to create a second payment when the processor calls it again.	bug,payments	stripe-retry
+T	Fix one-cent differences between invoices and the ledger	The monthly reconciliation lists 41 invoices whose total is off by 0.01.	bug,finance	invoice-round,currency
+T	Japanese names are missing on printed invoices	The PDF shows squares where the customer name should be.	bug	pdf-fonts
+T	Send a reminder mail three days before a trial ends	Add a scheduled job that mails customers whose trial ends soon.	feature	email-provider,email-preview
+T	Users are logged out at random	Some customers must log in again after a few minutes. The session lookup returns nothing and the handler raises.	bug,auth	redis-evict,session-ttl
+T	Read several cart entries from the cache in one call	The cart page makes 30 round trips to Redis. Use a multi-key read.	performance	redis-cluster
+T	Support single sign-on for resellers	Let reseller staff sign in with their company identity provider.	feature,auth	sso-test,oauth-clock
+T	Partner API: return the shipment weight	Partners asked for the weight in the orders response. Update the schema file too.	api	api-version,openapi
+T	Partner API: list returns	Add GET /v2/returns with filtering by state and paging.	api	pagination,openapi,rate-limit
+T	Move the image build to the new runners	The ARM machines are idle. Build the release container there.	ci	ci-arm
+T	CI fails after the compiler upgrade	Since the Rust toolchain update the build job ends with undefined symbols at link time.	ci,bug	ci-cache
+T	The test job is cancelled before it finishes	The full suite now takes 25 minutes and the runner stops it.	ci	ci-timeouts
+T	Release the new checkout	Roll the new checkout page out to all customers behind a flag.	release	deploy-canary,deploy-flags,deploy-freeze
+T	Yearly order export crashes	Exporting a full year kills the worker. The pod restarts and the customer gets nothing.	bug,exports	k8s-memory,export-csv
+T	Order status goes back from shipped to packed	The consumer overwrites a newer status with an older one.	bug	queue-order
+T	Reprocess the orders that failed during the outage	About 600 order messages were not handled on Tuesday. Process them again without creating duplicates.	operations	queue-dead
+T	Show missing stock on the purchasing report	Buyers need to see how many units are owed to customers for each product.	reports	stock-negative,stock-source
+T	Scanner endpoint for returns	Warehouse staff scan returned parcels with the handheld devices. Add an endpoint that accepts the barcode and answers with the order.	warehouse	scanner-api,barcode
+T	Delivery date is one day off on the tracking page	For parcels from the Osaka warehouse the page shows the previous day.	bug	timezone
+T	Print labels for the new carrier	Generate shipping labels as PDF for the thermal printers.	shipping	carrier-label,carrier-api
+T	New products do not show up in search	A merchant added a product at noon and could not find it at 12:05.	bug,search	search-index
+T	Correct the German text of the checkout button	It says Kasse and should say Zur Kasse. The string is in locales/de.json.	shop	i18n
+T	Replace the header colours of the shop theme	Use the new brand palette for the header and its links.	shop,design	a11y
+T	Log failed logins	Write a log line for each failed login so support can help customers.	observability	logging-pii
+T	Measure how long checkout takes	Add a histogram for checkout duration and a dashboard panel and an alert when it is slow.	observability	metrics-names,alerts
+T	Find out how many orders per second the new service handles	Run a benchmark with increasing load and report where latency rises.	performance	load-test
+T	Erase a customer's data on request	Build the job behind the new privacy page: remove personal data of one customer.	feature,privacy	gdpr-delete
+T	Import the new price list	Update 12,000 prices from the spreadsheet in one go, quickly.	prices	audit-log,price-cache

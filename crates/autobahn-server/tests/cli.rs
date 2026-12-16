@@ -469,6 +469,9 @@ async fn attempt_backfill_usage_through_the_binary() {
             served_models: None,
             sibling_refs: None,
             default_branch_commit: None,
+            delivered_memories: vec![],
+            memory_arm: None,
+            memory_fetch_status: None,
             idempotency_key: None,
         };
         let a1 = svc
