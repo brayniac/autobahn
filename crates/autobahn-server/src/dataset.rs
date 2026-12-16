@@ -888,6 +888,9 @@ fn write_group(
         })
         .collect();
     let first = members.first();
+    // The group's prompt is every member's prompt; one that holds text by an
+    // excluded model withholds it from the record.
+    let prompt_withheld = members.iter().any(|a| opts.prompt_excluded(a));
     let attempts: Vec<Value> = members
         .iter()
         .zip(&convs)
@@ -945,7 +948,7 @@ fn write_group(
         "task": g.task,
         "state": g.state.as_str(),
         "base": { "repo": g.repo, "commit": g.base_commit },
-        "prompt": first.map(|a| &a.prompt),
+        "prompt": if prompt_withheld { None } else { first.map(|a| &a.prompt) },
         "prompt_sha256": g.prompt_sha256,
         "prompt_template": first.map(|a| worker_template(a)),
         "selection": {
@@ -963,14 +966,20 @@ fn write_group(
     // replaced attempts and failed attempts form none.
     let usable = |i: usize| !excluded[i] && convs[i].is_ok();
     let mut pairs = 0;
-    'outer: for (i, g_) in members.iter().enumerate() {
+    // Highest tier first, so the cap keeps the pairs that matter most;
+    // unranked attempts last, in slot order.
+    let mut order: Vec<usize> = (0..members.len()).collect();
+    order.sort_by_key(|&i| tier_of(&sel.ranking, &members[i].id).unwrap_or(usize::MAX));
+    'outer: for &i in &order {
+        let g_ = members[i];
         let Some(ti) = tier_of(&sel.ranking, &g_.id) else {
             continue;
         };
         if !is_good(g_) || !usable(i) {
             continue;
         }
-        for (j, b_) in members.iter().enumerate() {
+        for &j in &order {
+            let b_ = members[j];
             if i == j || !usable(j) {
                 continue;
             }
@@ -1192,6 +1201,11 @@ pub async fn export(svc: &Service, dir: &Path, opts: &Options) -> Result<Counts>
             .iter()
             .filter(|a| a.group.as_ref().is_some_and(|l| l.group == g.id))
             .collect();
+        if members.is_empty() {
+            // Run while the project was opted out: no prompt was stored.
+            counts.skip("groups: no stored attempts");
+            continue;
+        }
         members.sort_by_key(|a| a.group.as_ref().and_then(|l| l.slot).unwrap_or(i64::MAX));
         write_group(
             &g,
