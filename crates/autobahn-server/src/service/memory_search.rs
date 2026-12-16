@@ -186,6 +186,7 @@ pub(super) async fn load(
             let m = rows.remove(id)?;
             let snippet = snippets
                 .remove(id)
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| excerpt(&m.body, EXCERPT_CHARS));
             Some(hit(m, snippet, detail))
         })

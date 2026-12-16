@@ -1152,4 +1152,21 @@ async fn search_knowledge_takes_the_memory_arguments_over_mcp() {
         let r = call(&lead, "search_knowledge", args).await;
         assert_eq!(r.is_error, Some(true), "{}", text(&r));
     }
+
+    // HTTP `/api/search` accepts `sources=memory` and returns memory hits.
+    let (_, http_tok) = svc.create_token("alice", Some("http"), "").await.unwrap();
+    let resp = reqwest::Client::new()
+        .get(format!(
+            "{base}/api/search?q=quokka&project=NW&sources=memory"
+        ))
+        .bearer_auth(&http_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    let arr = body.as_array().unwrap();
+    assert_eq!(titles(arr), ["Quokka is active"]);
+    assert_eq!(arr[0]["source"], "memory");
+    assert_eq!(arr[0]["memory"]["status"], "active");
 }
