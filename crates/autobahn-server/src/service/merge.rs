@@ -302,6 +302,16 @@ impl Service {
             .await?
             .rows_affected();
 
+        // Project-scoped memories (docs/memory.md Section 1) follow their
+        // project, or readers of the target never see them. Both projects
+        // belong to one customer (checked above), so the
+        // memories_project_customer_update trigger accepts the move.
+        sqlx::query("UPDATE memories SET project_id = ? WHERE project_id = ?")
+            .bind(&dst.id)
+            .bind(&src.id)
+            .execute(&mut *tx)
+            .await?;
+
         let mut keys: Vec<String> =
             sqlx::query_scalar("SELECT key FROM project_key_aliases WHERE project_id = ?")
                 .bind(&src.id)
