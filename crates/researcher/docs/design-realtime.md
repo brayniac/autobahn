@@ -1,7 +1,7 @@
 # Design: post flags as they are judged
 
-Status: approved, 2026-12-13. Tasks 1 (1a to 1c), 3 and 4 are built. "Today" below means before task 1. This design changes
-how and when `match post` runs, described in
+Status: approved, 2026-12-13. Tasks 1 (1a to 1c), 3 and 4 are built.
+"Today" below means before task 1. This design changes how and when `match post` runs, described in
 [design-feedback.md](design-feedback.md), "Posting flags as tasks"; the task
 shape, the `posted` and `feedback` tables and how a lead answers are
 unchanged.
@@ -365,8 +365,8 @@ while it holds the lock. Change:
   message text, and `Client::connect`, which sends `initialize`, returns
   `anyhow::Result` (src/autobahn.rs). `CallError` gains `Unreachable` (a
   reqwest error with `is_connect()` or `is_timeout()`, a send that fails
-  with `is_request()`, a 5xx, or one of the statuses above) and `Http { status }` for any other status, and the
-  client returns the status as a value. `connect` returns `CallError` too,
+  with `is_request()`, a 5xx, or one of the statuses above) and
+  `Http { status }` for any other status, and the client returns the status as a value. `connect` returns `CallError` too,
   so a refused connection or an `initialize` timeout is `Unreachable`; a
   failed `connect` ends the run at once, since no pair can be posted
   without a session. A connection closed with no response
