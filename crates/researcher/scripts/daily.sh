@@ -2,9 +2,10 @@
 # Daily run: ingest new arXiv metadata, judge new papers against the
 # profiles, then write a digest of the new flags. By default, non-stream runs
 # fetch today's announcement from arXiv RSS with Atom API enrichment
-# (`FETCH_SOURCE=rss`), avoiding OAI-PMH outages; set `FETCH_SOURCE=oai` to
-# run an OAI-PMH date-range harvest instead, and `SETS` (space-separated,
-# default unset -> `cs`) to select arXiv sets. The judge (and OAI fetch when
+# (`FETCH_SOURCE=rss`), avoiding OAI-PMH outages; set `FETCH_SOURCE=auto`
+# (OAI-PMH with automatic Atom fallback), `FETCH_SOURCE=oai`, or
+# `FETCH_SOURCE=atom` to run a date-range harvest instead, and `SETS`
+# (space-separated, default unset -> `cs`) to select arXiv sets. The judge (and OAI fetch when
 # selected) looks back WINDOW_DAYS (default 60) days, the judge no earlier
 # than START, so a run catches up after a Mac that was off for up to that
 # long, and judges papers whose announcement arrives days after submission:
@@ -121,8 +122,12 @@ if ! [[ "$POST_RETRY_WAIT" =~ ^[0-9]+$ ]]; then
     echo "POST_RETRY_WAIT must be a whole number of seconds: $POST_RETRY_WAIT" >&2
     exit 1
 fi
-if [ -n "$FETCH_SOURCE" ] && [ "$FETCH_SOURCE" != rss ] && [ "$FETCH_SOURCE" != oai ]; then
-    echo "FETCH_SOURCE must be rss or oai: $FETCH_SOURCE" >&2
+if [ -n "$FETCH_SOURCE" ] \
+    && [ "$FETCH_SOURCE" != rss ] \
+    && [ "$FETCH_SOURCE" != oai ] \
+    && [ "$FETCH_SOURCE" != atom ] \
+    && [ "$FETCH_SOURCE" != auto ]; then
+    echo "FETCH_SOURCE must be rss, auto, oai or atom: $FETCH_SOURCE" >&2
     exit 1
 fi
 from=$(date_days_before "$(date_today)" "$WINDOW_DAYS") || exit 1
@@ -164,15 +169,15 @@ export NO_COLOR=1
 mkdir -p "$LOG_DIR" || exit 1
 exec >>"$LOG_DIR/$(date -u +%Y-%m-%d).log" 2>&1
 
-if [ "$source" = oai ] || [ "$source" = rss ]; then
+if [ "$source" = oai ] || [ "$source" = rss ] || [ "$source" = atom ]; then
     eff_source=${FETCH_SOURCE:-rss}
     set_args=()
     for s in $SETS; do
         set_args+=(--set "$s")
     done
-    if [ "$eff_source" = oai ]; then
-        fetch=(fetch --source oai ${set_args[@]+"${set_args[@]}"} --from "$from")
-        echo "== $(date -u +%FT%TZ) start: fetch oai from $from, judge from $since"
+    if [ "$eff_source" = oai ] || [ "$eff_source" = atom ] || [ "$eff_source" = auto ]; then
+        fetch=(fetch --source "$eff_source" ${set_args[@]+"${set_args[@]}"} --from "$from")
+        echo "== $(date -u +%FT%TZ) start: fetch $eff_source from $from, judge from $since"
     else
         fetch=(fetch --source rss ${set_args[@]+"${set_args[@]}"})
         echo "== $(date -u +%FT%TZ) start: fetch rss, judge from $since"
