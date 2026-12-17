@@ -26,6 +26,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
 struct Setup {
     svc: Service,
     _tmp: tempfile::TempDir,
+    /// Keeps the file-backed database alive (see `setup()`).
+    _db_tmp: tempfile::TempDir,
     remote: PathBuf,
     alice_dir: PathBuf,
     bob_dir: PathBuf,
@@ -36,7 +38,19 @@ struct Setup {
 }
 
 async fn setup() -> Setup {
-    let svc = Service::open("sqlite::memory:").await.unwrap();
+    // A file database: `stdio_calls` runs the client binary as a subprocess
+    // over HTTP against this in-process server, and a subprocess that exits
+    // with a request in flight closes its connection. The server drops the
+    // query, and with `sqlite::memory:` that can close the pool's one
+    // connection and the database with it ("no such table: actors"). Same
+    // reason as in `dispatch.rs`.
+    let db_tmp = tempfile::tempdir().unwrap();
+    let svc = Service::open(&format!(
+        "sqlite://{}",
+        db_tmp.path().join("db.sqlite").display()
+    ))
+    .await
+    .unwrap();
     let app = api::router(
         svc.clone(),
         api::Config {
@@ -150,6 +164,7 @@ async fn setup() -> Setup {
     Setup {
         svc,
         _tmp: tmp,
+        _db_tmp: db_tmp,
         remote,
         alice_dir,
         bob_dir,

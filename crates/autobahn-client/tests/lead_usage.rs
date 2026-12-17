@@ -17,6 +17,9 @@ fn msg(id: &str, ts: &str, input: i64) -> String {
 
 #[tokio::test]
 async fn recording_twice_sends_only_new_messages() {
+    // In memory is safe in the tests of this file that do not run the client
+    // binary as a subprocess (see `serve_with`): no request is dropped while
+    // the server is running one, so the pool's single connection survives.
     let svc = Service::open("sqlite::memory:").await.unwrap();
     let app = api::router(
         svc.clone(),
@@ -233,7 +236,19 @@ async fn serve_with(
     std::path::PathBuf,
     tempfile::TempDir,
 ) {
-    let svc = Service::open("sqlite::memory:").await.unwrap();
+    // A file database: `mcp_stdio_calls` runs the client binary as a
+    // subprocess over HTTP against this in-process server, and a subprocess
+    // that exits with a request in flight closes its connection. The server
+    // drops the query, and with `sqlite::memory:` that can close the pool's
+    // one connection and the database with it ("no such table: actors").
+    // Same reason as in `dispatch.rs`.
+    let tmp = tempfile::tempdir().unwrap();
+    let svc = Service::open(&format!(
+        "sqlite://{}",
+        tmp.path().join("db.sqlite").display()
+    ))
+    .await
+    .unwrap();
     let alice = svc.create_user("alice", "Alice", false).await.unwrap();
     svc.create_customer(None, "acme", "Acme").await.unwrap();
     svc.add_member("acme", "alice").await.unwrap();
@@ -259,7 +274,6 @@ async fn serve_with(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let tmp = tempfile::tempdir().unwrap();
     let client = Client {
         tracker: Tracker::new(&base, &tok),
         agent: "claude-code".into(),
