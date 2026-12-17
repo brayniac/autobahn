@@ -139,11 +139,12 @@ fn review_calls() -> Vec<(&'static str, Value)> {
 
 #[test]
 fn a_dispatched_worker_cannot_review_an_attempt() {
-    // No transcript can be read under this profile, so a call that gets past
-    // the guard fails reading one; and nothing listens on port 9, so a call
-    // that reaches the server fails connecting.
+    // No transcript exists under projects/, so a call that gets past the guard
+    // fails looking for agent-no-such-agent.jsonl; and nothing listens on port
+    // 9, so a call that reaches the server fails connecting.
     let empty = tempfile::tempdir().unwrap();
     let profile = empty.path().to_path_buf();
+    std::fs::create_dir(profile.join("projects")).unwrap();
     let calls = review_calls();
     let (_, r) = run_with_env(
         Some("job-1"),
@@ -152,6 +153,7 @@ fn a_dispatched_worker_cannot_review_an_attempt() {
         &calls,
     );
     let t = text(&r[0]);
+    assert_eq!(r[0]["isError"], true, "{t}");
     assert!(
         t.contains("started by dispatch") && t.contains("review_attempt") && t.contains("job-1"),
         "{t}"
@@ -170,6 +172,7 @@ fn a_dispatched_worker_cannot_review_an_attempt() {
 fn without_the_variable_review_attempt_is_not_refused() {
     let empty = tempfile::tempdir().unwrap();
     let profile = empty.path().to_path_buf();
+    std::fs::create_dir(profile.join("projects")).unwrap();
     let calls = review_calls();
     for worker in [None, Some("")] {
         let (_, r) = run_with_env(
@@ -179,8 +182,11 @@ fn without_the_variable_review_attempt_is_not_refused() {
             &calls,
         );
         let t = text(&r[0]);
+        assert_eq!(r[0]["isError"], true, "AUTOBAHN_WORKER={worker:?}: {t}");
         assert!(
-            !t.contains("started by dispatch"),
+            !t.contains("started by dispatch")
+                && t.contains("no transcript")
+                && t.contains("no-such-agent"),
             "AUTOBAHN_WORKER={worker:?}: {t}"
         );
     }
