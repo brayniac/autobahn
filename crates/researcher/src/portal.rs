@@ -591,14 +591,14 @@ pub(crate) fn parse_exclude_projects(raw: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-pub(crate) fn context<'a>(
-    portal: &'a Portal,
+/// Load all profiles on disk and drop any whose `[autobahn]` key matches
+/// `exclude_projects` (case-insensitive).
+pub(crate) fn visible_profiles(
+    portal: &Portal,
     exclude_projects: &BTreeSet<String>,
-) -> Result<PageContext<'a>> {
-    let model = portal.model.as_deref().ok_or(NoModel)?;
+) -> Result<Vec<LoadedProfile>> {
     let mut profiles = load_profiles(&portal.profiles)?;
-    let excluded_active = !exclude_projects.is_empty();
-    if excluded_active {
+    if !exclude_projects.is_empty() {
         profiles.retain(|p| {
             !p.project.as_deref().is_some_and(|key| {
                 exclude_projects
@@ -607,10 +607,19 @@ pub(crate) fn context<'a>(
             })
         });
     }
+    Ok(profiles)
+}
+
+pub(crate) fn context<'a>(
+    portal: &'a Portal,
+    exclude_projects: &BTreeSet<String>,
+) -> Result<PageContext<'a>> {
+    let model = portal.model.as_deref().ok_or(NoModel)?;
+    let profiles = visible_profiles(portal, exclude_projects)?;
     Ok(PageContext {
         model,
         profiles,
-        excluded_active,
+        excluded_active: !exclude_projects.is_empty(),
     })
 }
 
@@ -985,7 +994,7 @@ pub(crate) struct FeedbackEntry {
     pub(crate) answered_at: String,
 }
 
-fn latest_feedback(
+pub(crate) fn latest_feedback(
     db: &Db,
     pairs: &[(String, String)],
 ) -> Result<HashMap<(String, String), FeedbackEntry>> {
