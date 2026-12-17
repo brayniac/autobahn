@@ -21,12 +21,35 @@ package when that version is new.
   (`task/<ref>-<group id>-<job id>`) across the task's groups on the remote
   (with `--force-with-lease` against each not-chosen attempt's recorded commit,
   keeping any branch that moved with a warning), locally, and their clean job
-  worktrees (including detached worktrees). When no selection exists, or while
-  the chosen branch is not yet in the default branch, all group branches are
-  kept and named in `git.warnings`.
+  worktrees (including detached worktrees whose `HEAD` has no unpushed commits
+  beyond the attempt). When no selection exists, or while the chosen branch is
+  not yet in the default branch, all group branches are kept and named in
+  `git.warnings`.
   - Library callers: `autobahn_client::complete::Cleanup` adds the public field
     `deleted_remote_group_branches: Vec<String>`, and `SelectionAck` moves to
     `autobahn-types` (re-exported by `autobahn_server::model`).
+- researcher 0.9.5: `researcher serve` adds three read-only JSON API v1
+  endpoints (`GET /api/v1/papers/{*id}`, `/api/v1/digest`, and
+  `/api/v1/feedback`; AB-1231 / AB-577a, `docs/research-portal.md` Sections
+  2.1–2.4) and advertises `paper_detail`, `digest`, and `feedback` in
+  `/api/v1/health` `capabilities`. `/api/v1/papers/{*id}` validates unversioned
+  arXiv IDs (including old-style `cs/0701001` and `cs.DC/0701001`, returning
+  `400 bad_request` on invalid syntax and `404 not_found` when absent from
+  `papers`) and returns paper metadata, mirror versions and latest text status,
+  current-prompt and historical verdicts, `posted` rows, and `feedback` rows
+  (omitting `feedback.client`). `/api/v1/digest` supports `date`, `mode=pending`
+  (extending `digest::pending` with `mechanism` and `prompt`, returning `date:
+  null` and `digest_date: null`), `project`, and `exclude_projects`, returning
+  up to 90 newest `available_dates` and items ordered confirmed (`relevant`)
+  first, then unanswered, then rejected (`not-relevant`) last, strong before
+  weak, newest submitted first. `/api/v1/feedback` supports `since`, `until`,
+  `project`, `reasons_limit` (`1..=200`, default `50`), and `exclude_projects`,
+  returning per-profile and aggregate flag/recall counts, strong/weak/overall
+  precision (excluding `none`, with `null` on zero denominator), and capped
+  `not_relevant_reasons`. All three endpoints scope historical tables
+  (`judgements`, `digested`, `posted`, `feedback`) to currently loaded visible
+  profiles, serialize nullable `"project": string | null`, and enforce the
+  4-slot heavy-query cap and `4.5 s` SQLite `progress_handler` deadline.
 
 ### Fixed
 
