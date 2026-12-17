@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod atom;
+pub mod atom_fetch;
 pub mod autobahn;
 pub mod db;
 pub mod digest;
