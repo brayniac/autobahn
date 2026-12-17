@@ -81,6 +81,23 @@ pub struct PostPlan {
     pub dry_run: bool,
 }
 
+impl PostPlan {
+    /// The profiles of the plan that post to `project`. A flag names its
+    /// profile in its title and its question when there is more than one
+    /// ([`task_title`], [`task_body`]); with one profile per project the
+    /// project key says it all.
+    fn profiles_posting_to(&self, project: &str) -> usize {
+        self.projects.values().filter(|p| **p == project).count()
+    }
+
+    /// The profile a flag of this plan for `project` has to name to be told
+    /// apart from the other profiles' flags: `Some(profile)` when more than
+    /// one profile posts to `project`, else None.
+    fn names_profile<'a>(&self, profile: &'a str, project: &str) -> Option<&'a str> {
+        (self.profiles_posting_to(project) > 1).then_some(profile)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct PostReport {
     /// Tasks created.
@@ -487,6 +504,7 @@ pub fn run_post(
             continue;
         };
         let prompt = plan.prompts.get(&c.profile).map_or("", String::as_str);
+        let named = plan.names_profile(&c.profile, project);
         let now = clock();
         let old = c.old(now);
         let first = matches!(c.action, Action::Create);
@@ -519,7 +537,7 @@ pub fn run_post(
         let outcome = match &c.action {
             Action::Create => insert_row(db, &c, prompt, clock())
                 .map_err(CallError::from)
-                .and_then(|()| create(db, client, project, &c, prompt, clock()))
+                .and_then(|()| create(db, client, project, &c, prompt, named, clock()))
                 .map(|()| r.created += 1),
             Action::Recover => stamp(db, &c, clock())
                 .map_err(CallError::from)
@@ -536,7 +554,8 @@ pub fn run_post(
                         Ok(())
                     }
                     None if c.verdict.is_some() => {
-                        create(db, client, project, &c, prompt, clock()).map(|()| r.created += 1)
+                        create(db, client, project, &c, prompt, named, clock())
+                            .map(|()| r.created += 1)
                     }
                     None => Err(CallError::Transport(anyhow!(
                         "no task found, and the pair is not flagged under its profile's \
@@ -797,6 +816,7 @@ fn create(
     project: &str,
     c: &Candidate,
     prompt: &str,
+    named: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<(), CallError> {
     let verdict = c
@@ -814,8 +834,8 @@ fn create(
         "create_task",
         json!({
             "project": project,
-            "title": task_title(&c.title),
-            "body": task_body(&c.paper_id, &c.title, &c.abstract_text, project),
+            "title": task_title(&c.title, named),
+            "body": task_body(&c.paper_id, &c.title, &c.abstract_text, project, named),
             "acceptance": ACCEPTANCE,
             "priority": priority(verdict),
             "state": "backlog",
@@ -951,9 +971,15 @@ fn one_line(s: &str) -> String {
 }
 
 /// `research: <title>`, whitespace collapsed, cut to 120 characters with a
-/// trailing `…`.
-pub fn task_title(title: &str) -> String {
-    let full = format!("research: {}", one_line(title));
+/// trailing `…`. With `named`, the profile the flag belongs to, the title is
+/// `research: [<profile>] <title>`: the profile goes before the paper title,
+/// so a long title is the part cut to fit, and the title still starts
+/// `research: `, which is how [`find`] recognises a lost task.
+pub fn task_title(title: &str, named: Option<&str>) -> String {
+    let full = match named {
+        Some(p) => format!("research: [{p}] {}", one_line(title)),
+        None => format!("research: {}", one_line(title)),
+    };
     if full.chars().count() <= MAX_TITLE_CHARS {
         return full;
     }
@@ -965,13 +991,28 @@ pub fn task_title(title: &str) -> String {
 /// how to answer. It has nothing the judge wrote (verdict, reason,
 /// mechanism sentence, matched problems), so a lead's answer is not
 /// anchored to it, and a recall sample looks the same as a flag.
-pub fn task_body(paper_id: &str, title: &str, abstract_text: &str, project: &str) -> String {
+///
+/// `named`, the profile the flag belongs to, is Some only when more than one
+/// profile posts to the project: the question then names the profile, so a
+/// lead is asked about that profile's problems and not about the whole
+/// project ([`PostPlan::names_profile`]).
+pub fn task_body(
+    paper_id: &str,
+    title: &str,
+    abstract_text: &str,
+    project: &str,
+    named: Option<&str>,
+) -> String {
+    let question = format!(
+        "Is this paper relevant to {project}{}, and if so, to which of its problems?",
+        named.map_or_else(String::new, |p| format!(" (profile `{p}`)"))
+    );
     format!(
         "{link}\n\n\
          **{title}**\n\n\
          {abstract}\n\n\
          ## Question\n\n\
-         Is this paper relevant to {project}, and if so, to which of its problems?\n\n\
+         {question}\n\n\
          ## How to answer\n\n\
          - Relevant: add a one-sentence progress note saying which problem the paper bears on \
          and how, then accept the task.\n\
@@ -1626,7 +1667,7 @@ mod tests {
 
     #[test]
     fn the_flag_body_says_to_accept_or_decline() {
-        let b = task_body("2612.00001", "A paper", "An abstract.", "NET");
+        let b = task_body("2612.00001", "A paper", "An abstract.", "NET", None);
         let how = b.split("## How to answer\n\n").nth(1).unwrap();
         assert_eq!(
             how,
@@ -1640,12 +1681,93 @@ mod tests {
         );
     }
 
+    /// The line under a flag body's `## Question` heading.
+    fn asks(body: &str) -> &str {
+        body.split("## Question\n\n")
+            .nth(1)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+    }
+
+    /// The question asks about the project alone when the project has one
+    /// profile, and about that profile when it has several, so a lead is
+    /// asked about one profile's problems and not the whole project. Red with
+    /// `PostPlan::names_profile` returning None always, or with the question
+    /// not naming the profile.
+    #[test]
+    fn a_shared_project_is_named_in_the_question() {
+        let plan = PostPlan {
+            post_from: NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+            projects: BTreeMap::from([
+                ("paging".to_string(), "NET".to_string()),
+                ("researcher".to_string(), "NET".to_string()),
+            ]),
+            prompts: BTreeMap::new(),
+            model: "m".to_string(),
+            skip_old: false,
+            dry_run: false,
+        };
+        assert_eq!(
+            plan.names_profile("paging", "NET"),
+            Some("paging"),
+            "two profiles post to NET"
+        );
+        assert_eq!(
+            asks(&task_body(
+                "2612.00001",
+                "A paper",
+                "An abstract.",
+                "NET",
+                plan.names_profile("paging", "NET")
+            )),
+            "Is this paper relevant to NET (profile `paging`), and if so, to which of its problems?"
+        );
+        assert_eq!(
+            task_title("A paper", Some("paging")),
+            "research: [paging] A paper"
+        );
+
+        // One profile per project: the question and the title name the
+        // project alone.
+        let alone = PostPlan {
+            projects: BTreeMap::from([
+                ("paging".to_string(), "NET".to_string()),
+                ("scheduler".to_string(), "SCHED".to_string()),
+            ]),
+            ..plan
+        };
+        assert_eq!(alone.names_profile("paging", "NET"), None);
+        assert_eq!(
+            asks(&task_body(
+                "2612.00001",
+                "A paper",
+                "An abstract.",
+                "NET",
+                alone.names_profile("paging", "NET")
+            )),
+            "Is this paper relevant to NET, and if so, to which of its problems?"
+        );
+        assert_eq!(
+            task_title("A paper", alone.names_profile("paging", "NET")),
+            "research: A paper"
+        );
+    }
+
     #[test]
     fn titles_are_cut_to_fit() {
-        assert_eq!(task_title("A  short\n title"), "research: A short title");
-        let t = task_title(&"é".repeat(300));
+        assert_eq!(
+            task_title("A  short\n title", None),
+            "research: A short title"
+        );
+        let t = task_title(&"é".repeat(300), None);
         assert_eq!(t.chars().count(), MAX_TITLE_CHARS);
         assert!(t.ends_with('…'));
+        // A named profile is kept when the title is cut to fit.
+        let t = task_title(&"é".repeat(300), Some("paging"));
+        assert_eq!(t.chars().count(), MAX_TITLE_CHARS);
+        assert!(t.starts_with("research: [paging] "));
     }
 
     /// A `feedback` row for one pair, as `match feedback` writes it.
