@@ -98,7 +98,19 @@ async fn search(t: &Tracker, query: &str) -> Vec<Value> {
 
 /// A world whose remote has two entries and the journal's README.
 async fn world() -> World {
-    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    // A file database: the `journal-sync` subprocesses below run over HTTP
+    // against this in-process server, and one that exits with a request in
+    // flight closes its connection. The server drops the query, and with
+    // `sqlite::memory:` that can close the pool's one connection and the
+    // database with it ("no such table: ..."). Same reason as in
+    // `dispatch.rs`.
+    let svc = Service::open(&format!(
+        "sqlite://{}",
+        tmp.path().join("db.sqlite").display()
+    ))
+    .await
+    .unwrap();
     let app = api::router(
         svc.clone(),
         api::Config {
@@ -111,7 +123,6 @@ async fn world() -> World {
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    let tmp = tempfile::tempdir().unwrap();
     let at = |n: &str| tmp.path().join(n);
     let (remote, upstream, checkout) = (at("web.git"), at("upstream"), at("checkout"));
     let url = remote.to_str().unwrap();
