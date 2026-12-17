@@ -1,0 +1,332 @@
+#!/usr/bin/env bash
+# Tests for .autobahn/pre-handoff: each check has a passing and a failing case
+# in a temporary repository. Each check is also mutation-checked: with the
+# check's call removed from a copy of the script, its failing case must stop
+# reporting, which shows the case fails for the right reason.
+#
+# Run: bash scripts/test-pre-handoff
+# The cargo cases are skipped when cargo is not installed.
+
+set -u
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+REAL=$HERE/.autobahn/pre-handoff
+T=$(mktemp -d "${TMPDIR:-/tmp}/test-pre-handoff.XXXXXX")
+trap 'rm -rf "$T"' EXIT
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com
+export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
+
+SCRIPT=$REAL
+FAILS=0
+OUT=
+REPO=
+
+report() { # <PASS|FAIL> <name>
+  echo "$1 $2"
+  [ "$1" = PASS ] || FAILS=$((FAILS + 1))
+}
+
+# A repository whose base commit is origin/main, on a branch `work`.
+LONG=$(printf 'word %.0s' $(seq 1 30)) # 150 characters
+new_repo() {
+  REPO=$(mktemp -d "$T/repo.XXXXXX")
+  cd "$REPO" || exit 2
+  git init -q -b main
+  mkdir -p docs/journal crates/a/src
+  printf '# T\n\nShort lines wrap here\nat a narrow width.\n' >wrap.md
+  : >nowrap.md
+  for i in 1 2 3 4 5; do echo "$LONG $i" >>nowrap.md; done
+  printf '# Changelog\n\n## Unreleased\n' >CHANGELOG.md
+  printf -- '---\nstatus: open\n---\n\n# Old\n' >docs/journal/2026-01-01-old.md
+  cat >docs/journal/README.md <<'EOF'
+| Opened | Effort | Status | Result |
+| --- | --- | --- | --- |
+| 2026-01-01 | [Old](2026-01-01-old.md) | open | none |
+EOF
+  cat >.rack-ci.toml <<'EOF'
+[checks.lint]
+run = """
+bad=0
+cargo fmt --all -- --check || bad=1
+cargo clippy --locked --workspace --all-targets -- -D warnings || bad=1
+exit $bad
+"""
+EOF
+  printf '[workspace]\nmembers = ["crates/a"]\nresolver = "2"\n' >Cargo.toml
+  printf '[package]\nname = "a"\nversion = "0.1.0"\nedition = "2021"\n' >crates/a/Cargo.toml
+  printf 'pub fn f() -> bool {\n    true\n}\n' >crates/a/src/lib.rs
+  if command -v cargo >/dev/null 2>&1; then
+    cargo generate-lockfile --offline -q 2>/dev/null
+    printf 'target\n' >.gitignore
+  fi
+  git add -A
+  git commit -q -m base
+  git update-ref refs/remotes/origin/main HEAD
+  git checkout -q -b work
+}
+
+run() { # runs the script under test; sets OUT and RC
+  OUT=$(PRE_HANDOFF_SKIP_CARGO=${SKIP_CARGO-1} CARGO_TARGET_DIR=$T/target bash "$SCRIPT" "$@" 2>&1)
+  RC=$?
+}
+commit() { git add -A && git commit -q -m "${1:-work}"; }
+reports() { printf '%s\n' "$OUT" | grep -q -- "$1"; }
+
+# Each case returns 0 when it saw what it expected.
+
+# width
+case_width_fail() {
+  new_repo
+  echo "$LONG" >>wrap.md
+  commit
+  run
+  reports 'width: wrap.md:5 is 150 characters' && [ "$RC" -eq 1 ]
+}
+case_width_pass() {
+  new_repo
+  printf 'Another short line that\nstill fits.\n' >>wrap.md
+  commit
+  run
+  ! reports 'width:' && [ "$RC" -eq 0 ]
+}
+case_width_skips() { # table, code block, link definition, URL, heading, lone code span
+  new_repo
+  {
+    echo "| $LONG | x |"
+    printf '```\n%s\n```\n' "$LONG"
+    echo "[ref]: $LONG"
+    echo "see https://example.com/$LONG for it"
+    echo "# $LONG"
+    echo "- \`$LONG\`"
+    echo "oneword$(printf 'x%.0s' $(seq 1 100))"
+  } >>wrap.md
+  commit
+  run
+  ! reports 'width:' && [ "$RC" -eq 0 ]
+}
+case_width_nowrap_file() { # a file that does not wrap at the base is not checked
+  new_repo
+  echo "$LONG" >>nowrap.md
+  commit
+  run
+  ! reports 'width:' && [ "$RC" -eq 0 ]
+}
+case_width_untracked() { # an uncommitted new file is checked
+  new_repo
+  printf 'new file\nof short lines\nonly here\n%s\n' "$LONG" | head -c 2000 >new.md; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21; do echo 'a short line' >>new.md; done
+  run
+  reports 'width: new.md:4 is 150 characters'
+}
+
+# journal and CHANGELOG
+src_change() { printf '// x\n' >>crates/a/src/lib.rs; }
+case_docs_fail() {
+  new_repo
+  src_change
+  commit
+  run
+  reports 'journal: crates/\*/src changed' && reports 'changelog: crates/\*/src changed' && [ "$RC" -eq 1 ]
+}
+case_docs_pass() {
+  new_repo
+  src_change
+  echo '- a change' >>CHANGELOG.md
+  printf -- '---\nstatus: open\n---\n\n# Old\nmore\n' >docs/journal/2026-01-01-old.md
+  commit
+  run
+  ! reports 'journal:' && ! reports 'changelog:' && [ "$RC" -eq 0 ]
+}
+case_docs_journal_only_fail() { # a journal change does not satisfy the CHANGELOG
+  new_repo
+  src_change
+  echo more >>docs/journal/2026-01-01-old.md
+  commit
+  run
+  ! reports 'journal:' && reports 'changelog: crates/\*/src changed'
+}
+case_docs_changelog_only_fail() {
+  new_repo
+  src_change
+  echo '- a change' >>CHANGELOG.md
+  commit
+  run
+  reports 'journal: crates/\*/src changed' && ! reports 'changelog:'
+}
+case_docs_waived() { # prints the reason and passes
+  new_repo
+  src_change
+  git add -A
+  git commit -q -m 'Tidy a comment' -m 'Journal: not needed, because it is a single-file mechanical change' \
+    -m 'Changelog: not needed, because no behaviour changes'
+  run
+  reports 'journal: not needed, because it is a single-file mechanical change' &&
+    reports 'changelog: not needed, because no behaviour changes' && [ "$RC" -eq 0 ]
+}
+case_docs_waiver_without_reason() {
+  new_repo
+  src_change
+  git add -A
+  git commit -q -m 'Tidy' -m 'Journal: not needed, because' -m 'Changelog: not needed'
+  run
+  reports 'journal: crates/\*/src changed' && reports 'changelog: crates/\*/src changed' && [ "$RC" -eq 1 ]
+}
+case_docs_no_src() { # no crates/*/src change: nothing required
+  new_repo
+  echo more >>wrap.md
+  commit
+  run
+  [ "$RC" -eq 0 ]
+}
+
+# journal index
+add_entry() { # <status in front matter>
+  printf -- '---\nstatus: %s\n---\n\n# New\n' "$1" >docs/journal/2026-02-02-new.md
+}
+case_index_missing() {
+  new_repo
+  add_entry open
+  commit
+  run
+  reports 'journal-index: docs/journal/2026-02-02-new.md has no row' && [ "$RC" -eq 1 ]
+}
+case_index_mismatch() {
+  new_repo
+  add_entry shipped
+  echo '| 2026-02-02 | [New](2026-02-02-new.md) | open | none |' >>docs/journal/README.md
+  commit
+  run
+  reports "has status 'shipped' but its row.*shows 'open'" && [ "$RC" -eq 1 ]
+}
+case_index_pass() {
+  new_repo
+  add_entry shipped
+  echo '| 2026-02-02 | [New](2026-02-02-new.md) | shipped | none |' >>docs/journal/README.md
+  commit
+  run
+  ! reports 'journal-index:' && [ "$RC" -eq 0 ]
+}
+case_index_status_comment() { # `status: open  # comment` as in the template
+  new_repo
+  printf -- '---\nstatus: open            # open | shipped\n---\n\n# New\n' >docs/journal/2026-02-02-new.md
+  echo '| 2026-02-02 | [New](2026-02-02-new.md) | open | none |' >>docs/journal/README.md
+  commit
+  run
+  ! reports 'journal-index:' && [ "$RC" -eq 0 ]
+}
+
+# fmt and clippy
+rs_change() { printf '%s\n' "$1" >>crates/a/src/lib.rs; }
+doc_files() { echo '- c' >>CHANGELOG.md; echo more >>docs/journal/2026-01-01-old.md; }
+case_fmt_fail() {
+  new_repo
+  rs_change 'pub fn g()   {  }'
+  doc_files
+  commit
+  SKIP_CARGO= run
+  reports 'fmt: cargo fmt' && ! reports 'clippy:' && [ "$RC" -eq 1 ]
+}
+case_clippy_fail() {
+  new_repo
+  rs_change 'pub fn g() -> bool {
+    return true;
+}'
+  doc_files
+  commit
+  SKIP_CARGO= run
+  reports 'clippy:' && ! reports 'fmt:' && [ "$RC" -eq 1 ]
+}
+case_cargo_pass() {
+  new_repo
+  rs_change 'pub fn g() -> bool {
+    false
+}'
+  doc_files
+  commit
+  SKIP_CARGO= run
+  ! reports 'fmt:' && ! reports 'clippy:' && [ "$RC" -eq 0 ]
+}
+case_cargo_not_run_without_rs() {
+  new_repo
+  echo more >>wrap.md
+  commit
+  # A broken crate is not checked when no Rust file changed.
+  SKIP_CARGO= run
+  [ "$RC" -eq 0 ]
+}
+case_all_reported() { # every problem is reported, not only the first
+  new_repo
+  rs_change 'pub fn g()   {  }'
+  echo "$LONG" >>wrap.md
+  add_entry shipped
+  commit
+  SKIP_CARGO= run
+  reports 'width:' && reports 'changelog:' && reports 'journal-index:' && reports 'fmt:'
+}
+case_base_arg() { # a base given as an argument
+  new_repo
+  src_change
+  commit
+  git branch other HEAD
+  run other
+  [ "$RC" -eq 0 ]
+}
+
+t() { # <name> <case function>
+  if "$2"; then report PASS "$1"; else report FAIL "$1"; echo "$OUT" | sed 's/^/    /'; fi
+}
+
+# A mutated copy of the script with the call to check $1 removed.
+mutant() {
+  sed "s/^$1\$/true/" "$REAL" >"$T/mutant"
+  if cmp -s "$REAL" "$T/mutant"; then echo "mutant of $1 is identical to the script"; exit 2; fi
+  SCRIPT=$T/mutant
+}
+m() { # <name> <check function name> <case function>: the case must fail on the mutant
+  mutant "$2"
+  if "$3"; then report FAIL "mutation: $1 (case still passes without the check)"; else report PASS "mutation: $1"; fi
+  SCRIPT=$REAL
+}
+
+HAVE_CARGO=1
+command -v cargo >/dev/null 2>&1 || HAVE_CARGO=0
+
+t 'width: long added line is reported' case_width_fail
+t 'width: short added lines pass' case_width_pass
+t 'width: table, code, link definition, URL, heading, lone code span skipped' case_width_skips
+t 'width: file that does not wrap at the base is not checked' case_width_nowrap_file
+t 'width: untracked new file is checked' case_width_untracked
+t 'docs: src change without journal and CHANGELOG is reported' case_docs_fail
+t 'docs: src change with journal and CHANGELOG passes' case_docs_pass
+t 'docs: journal change alone leaves the CHANGELOG reported' case_docs_journal_only_fail
+t 'docs: CHANGELOG change alone leaves the journal reported' case_docs_changelog_only_fail
+t 'docs: "not needed, because" waiver is printed and passes' case_docs_waived
+t 'docs: waiver without a reason is reported' case_docs_waiver_without_reason
+t 'docs: no src change requires nothing' case_docs_no_src
+t 'index: entry with no row is reported' case_index_missing
+t 'index: status mismatch is reported' case_index_mismatch
+t 'index: matching status passes' case_index_pass
+t 'index: front matter comment is ignored' case_index_status_comment
+t 'base argument' case_base_arg
+if [ "$HAVE_CARGO" = 1 ]; then
+  t 'cargo: fmt failure is reported' case_fmt_fail
+  t 'cargo: clippy failure is reported' case_clippy_fail
+  t 'cargo: clean change passes' case_cargo_pass
+  t 'cargo: not run when no Rust file changed' case_cargo_not_run_without_rs
+  t 'every problem is reported' case_all_reported
+else
+  echo 'SKIP cargo cases: cargo is not installed'
+fi
+
+m 'width' check_width case_width_fail
+m 'docs' check_docs case_docs_fail
+m 'index' check_index case_index_missing
+if [ "$HAVE_CARGO" = 1 ]; then
+  m 'fmt' check_cargo case_fmt_fail
+  m 'clippy' check_cargo case_clippy_fail
+fi
+
+if [ "$FAILS" -gt 0 ]; then
+  echo "$FAILS failed"
+  exit 1
+fi
+echo "all passed"

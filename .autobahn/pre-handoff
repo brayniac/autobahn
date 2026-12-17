@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# Pre-handoff check for workers: run it before the final commit and fix what it
+# reports. Usage: .autobahn/pre-handoff [base]   (base defaults to origin/main)
+#
+# It compares the working tree with the merge base of <base> and HEAD and
+# reports every problem it finds, not only the first. Exit status is 1 when
+# anything is reported. It needs only git, awk and (for the Rust check) cargo,
+# and fetches nothing. See AGENTS.md, "Pre-handoff check".
+#
+# Set PRE_HANDOFF_SKIP_CARGO=1 to skip the fmt and clippy check.
+#
+# A commit message between the base and HEAD can waive the journal or the
+# CHANGELOG requirement with a line `Journal: not needed, because <reason>` or
+# `Changelog: not needed, because <reason>`. The reason is printed.
+
+set -u
+export LC_ALL=C
+
+BASE=${1:-origin/main}
+WIDTH=80
+PROBLEMS=0
+
+problem() {
+  echo "pre-handoff: $*"
+  PROBLEMS=$((PROBLEMS + 1))
+}
+
+if ! MB=$(git merge-base "$BASE" HEAD 2>/dev/null); then
+  echo "pre-handoff: no merge base between $BASE and HEAD" >&2
+  exit 2
+fi
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/pre-handoff.XXXXXX") || exit 2
+trap 'rm -rf "$TMP"' EXIT
+
+# Files added or modified since the merge base, plus untracked files, one path
+# per line. Deleted files are left out.
+git diff --name-only --no-renames --diff-filter=AM "$MB" >"$TMP/changed"
+git ls-files -o --exclude-standard >"$TMP/untracked"
+cat "$TMP/untracked" >>"$TMP/changed"
+git diff --name-only --no-renames --diff-filter=D "$MB" >"$TMP/deleted"
+
+# scan: read a markdown file on stdin and print "<line> <length>" for each
+# prose line that could be wrapped. Rust comments are not checked: 12 of the
+# last 20 merged PRs had an accepted comment line over 80. Skipped:
+# front matter, fenced code blocks, indented code after a blank line, tables,
+# headings, link definitions, HTML, lines with a URL, and lines with nowhere to
+# break (one word, or one code span or link). Length is in characters (UTF-8 continuation bytes are not counted).
+scan() {
+  awk '
+    function chars(s) { gsub(/[\200-\277]/, "", s); return length(s) }
+    { line = $0; sub(/\r$/, "", line) }
+    {
+      if (NR == 1 && line == "---") { front = 1; next }
+      if (front) { if (line == "---") front = 0; next }
+      t = line; sub(/^[ \t]+/, "", t)
+      if (t ~ /^(```|~~~)/) { fence = !fence; blank = 0; next }
+      if (fence) next
+      if (t == "") { blank = 1; next }
+      was_blank = blank; blank = 0
+      if (was_blank && line ~ /^(    |\t)/) { code = 1 }
+      else if (code && line ~ /^(    |\t)/) { next }
+      else { code = 0 }
+      if (code) next
+      if (t ~ /^\|/ || t ~ /^#/ || t ~ /^</ || t ~ /^\[[^]]+\]:[ \t]/) next
+      if (t ~ /:\/\//) next
+      # A line that is only a code span or a link, after the list marker, has
+      # nowhere to break.
+      r = t
+      sub(/^([-*+]|[0-9]+[.)])[ \t]+/, "", r)
+      gsub(/`[^`]*`/, "X", r); gsub(/\[[^]]*\]\([^)]*\)/, "X", r)
+      if (r !~ /[^ \t][ \t]+[^ \t]/) next
+      print NR, chars(line)
+    }'
+}
+
+# wraps: true when at most 5% of the wrappable lines on stdin are longer than
+# WIDTH. A file with none counts as wrapping.
+wraps() {
+  scan | awk -v w="$WIDTH" '{ t++; if ($2 > w) o++ } END { exit !(o * 20 <= t) }'
+}
+
+check_width() {
+  : >"$TMP/added"
+  # Added line numbers of tracked files: "<path> <line>".
+  git diff -U0 --no-color --no-renames --diff-filter=AM "$MB" -- '*.md' |
+    awk '
+      /^\+\+\+ / { path = substr($0, 7); next }
+      /^@@ / {
+        s = $3; sub(/^\+/, "", s)
+        n = split(s, p, ",")
+        start = p[1]; cnt = (n > 1) ? p[2] : 1
+        for (i = 0; i < cnt; i++) print path, start + i
+      }' >"$TMP/added"
+  while IFS= read -r f; do
+    case "$f" in *.md) ;; *) continue ;; esac
+    [ -f "$f" ] || continue
+    if grep -qxF -- "$f" "$TMP/untracked"; then
+      awk '{ print FILENAME, NR }' "$f" >>"$TMP/added"
+    fi
+  done <"$TMP/changed"
+
+  while IFS= read -r f; do
+    case "$f" in *.md) ;; *) continue ;; esac
+    [ -f "$f" ] || continue
+    # Judge the file as it was at the base; a file new in this change is
+    # judged as it is now.
+    if git cat-file -e "$MB:$f" 2>/dev/null; then
+      git show "$MB:$f" | wraps || continue
+    else
+      wraps <"$f" || continue
+    fi
+    awk -v f="$f" '$1 == f { print $2 }' "$TMP/added" >"$TMP/added.f"
+    scan <"$f" |
+      awk -v w="$WIDTH" 'NR == FNR { a[$1] = 1; next } ($1 in a) && $2 > w { print $1, $2 }' \
+        "$TMP/added.f" - |
+      while read -r n len; do
+        echo "pre-handoff: width: $f:$n is $len characters; this file wraps at $WIDTH"
+      done
+  done <"$TMP/changed" >"$TMP/width.out"
+  if [ -s "$TMP/width.out" ]; then
+    cat "$TMP/width.out"
+    PROBLEMS=$((PROBLEMS + $(wc -l <"$TMP/width.out")))
+  fi
+}
+
+# waiver <Journal|Changelog>: print the reason from a commit message line
+# `<Key>: not needed, because <reason>` between the base and HEAD, if any.
+waiver() {
+  git log --format=%B "$MB..HEAD" |
+    sed -n "s/^$1: not needed, because[ ]*\\(..*\\)\$/\\1/p" | head -n 1
+}
+
+check_docs() {
+  grep -q '^crates/[^/]*/src/' "$TMP/changed" || return 0
+  if ! grep -q '^docs/journal/' "$TMP/changed" && ! grep -q '^docs/journal/' "$TMP/deleted"; then
+    reason=$(waiver Journal)
+    if [ -n "$reason" ]; then
+      echo "pre-handoff: journal: not needed, because $reason"
+    else
+      problem "journal: crates/*/src changed but nothing under docs/journal/ did; add or update the entry, or add a commit message line 'Journal: not needed, because <reason>'"
+    fi
+  fi
+  if ! grep -qx 'CHANGELOG.md' "$TMP/changed"; then
+    reason=$(waiver Changelog)
+    if [ -n "$reason" ]; then
+      echo "pre-handoff: changelog: not needed, because $reason"
+    else
+      problem "changelog: crates/*/src changed but CHANGELOG.md did not; add an entry, or add a commit message line 'Changelog: not needed, because <reason>'"
+    fi
+  fi
+}
+
+# For each journal entry changed, its status in docs/journal/README.md must
+# match its front matter.
+check_index() {
+  grep '^docs/journal/.*\.md$' "$TMP/changed" | grep -v '^docs/journal/README\.md$' |
+    while IFS= read -r f; do
+      [ -f "$f" ] || continue
+      base=${f##*/}
+      status=$(awk '
+        NR == 1 && $0 != "---" { exit }
+        NR > 1 && $0 == "---" { exit }
+        /^status:/ { s = $0; sub(/^status:[ \t]*/, "", s); sub(/[ \t]*(#.*)?$/, "", s); print s; exit }' "$f")
+      row=$(grep -F "]($base)" docs/journal/README.md 2>/dev/null | head -n 1)
+      if [ -z "$row" ]; then
+        echo "pre-handoff: journal-index: $f has no row in docs/journal/README.md"
+        continue
+      fi
+      shown=$(printf '%s\n' "$row" | awk -F'|' '{ s = $4; gsub(/^[ \t]+|[ \t]+$/, "", s); print s }')
+      if [ "$shown" != "$status" ]; then
+        echo "pre-handoff: journal-index: $f has status '$status' but its row in docs/journal/README.md shows '$shown'"
+      fi
+    done >"$TMP/index.out"
+  if [ -s "$TMP/index.out" ]; then
+    cat "$TMP/index.out"
+    PROBLEMS=$((PROBLEMS + $(wc -l <"$TMP/index.out")))
+  fi
+}
+
+check_cargo() {
+  [ -n "${PRE_HANDOFF_SKIP_CARGO:-}" ] && return 0
+  grep -q '\.rs$' "$TMP/changed" || grep -q '\.rs$' "$TMP/deleted" || return 0
+  if ! command -v cargo >/dev/null 2>&1; then
+    problem "cargo: Rust files changed but cargo is not installed"
+    return 0
+  fi
+  export CARGO_NET_OFFLINE=true
+  if ! cargo fmt --all -- --check >"$TMP/fmt.out" 2>&1; then
+    head -n 40 "$TMP/fmt.out"
+    problem "fmt: cargo fmt --all -- --check failed; run cargo fmt --all"
+  fi
+  # The clippy flags are the ones .rack-ci.toml uses.
+  clippy=$(sed -n 's/^[ \t]*\(cargo clippy .*\) || bad=1[ \t]*$/\1/p; s/^[ \t]*\(cargo clippy [^|]*\)$/\1/p' .rack-ci.toml 2>/dev/null | head -n 1)
+  [ -n "$clippy" ] || clippy='cargo clippy --locked --workspace --all-targets -- -D warnings'
+  # shellcheck disable=SC2086
+  if ! $clippy >"$TMP/clippy.out" 2>&1; then
+    tail -n 60 "$TMP/clippy.out"
+    problem "clippy: '$clippy' failed"
+  fi
+}
+
+check_width
+check_docs
+check_index
+check_cargo
+
+if [ "$PROBLEMS" -gt 0 ]; then
+  echo "pre-handoff: $PROBLEMS problem(s); fix them and run this again"
+  exit 1
+fi
+echo "pre-handoff: ok"
