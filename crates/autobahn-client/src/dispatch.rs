@@ -4325,6 +4325,8 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
      a Claude Code worker is stopped shortly after a result written while no background \
      task (a background shell command or agent) runs, even if it scheduled a wakeup. To \
      wait for something, run it in a tool call or as a background task, not a wakeup.\n\n\
+     If the repository has `.autobahn/pre-handoff`, run it and fix what it reports before \
+     writing the handoff.\n\n\
      You are a headless worker started by autobahn-client's dispatch. The process that \
      started you holds this task's lease and records your handoff when you exit. Do not \
      call claim_task, write_handoff, release_task, complete_task, pickup, checkpoint, \
@@ -4668,6 +4670,23 @@ mod tests {
         );
     }
 
+    /// AB-1242: the prompt tells the worker to run the repository's
+    /// pre-handoff script, in both templates, and the version changed.
+    #[test]
+    fn prompt_tells_the_worker_to_run_pre_handoff() {
+        let sentence = "If the repository has `.autobahn/pre-handoff`, run it and fix what it reports before writing the handoff.";
+        let task = serde_json::json!({"title": "t"});
+        let p = render_prompt("WEB-1", &task, None);
+        assert!(p.contains(sentence), "{p}");
+        let exp = serde_json::json!({"title": "t", "labels": ["experiment"]});
+        let p = render_prompt("WEB-1", &exp, None);
+        assert!(p.contains(sentence), "{p}");
+        assert_ne!(
+            prompt_template_version(),
+            "ac26f3020dd194d7ac183b18d2c4fbd64d52cfcb0d110dd25004dd148c0508ad"
+        );
+    }
+
     /// The rendered prompt tells the worker to keep its job's build dir.
     #[test]
     fn prompt_tells_the_worker_to_keep_cargo_target_dir() {
@@ -4704,7 +4723,7 @@ mod tests {
         );
         assert_eq!(
             v,
-            "ac26f3020dd194d7ac183b18d2c4fbd64d52cfcb0d110dd25004dd148c0508ad"
+            "cd3008f13d5f660b0b7b27bbfe55bdfbc2ed38842ea21be4acdd4406b16a592f"
         );
     }
 

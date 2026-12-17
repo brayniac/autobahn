@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# Pre-handoff check for workers: run it before the final commit and fix what it
+# reports. Usage: .autobahn/pre-handoff [base]   (base defaults to origin/main)
+#
+# It compares the working tree with the merge base of <base> and HEAD and
+# reports every problem it finds, not only the first. Exit status is 1 when
+# anything is reported. It needs only git, awk and (for the Rust check) cargo,
+# and fetches nothing. See AGENTS.md, "Pre-handoff check".
+#
+# It does not check line width. A width check was written and run over the last
+# 20 merged PRs, where it reported accepted lines over 80 characters in 10 of
+# them (docs/journal/2026-12-17-pre-handoff-script.md), so it was left out.
+#
+# Set PRE_HANDOFF_SKIP_CARGO=1 to skip the fmt and clippy check.
+#
+# A commit message between the base and HEAD can waive the journal or the
+# CHANGELOG requirement with a line `Journal: not needed, because <reason>` or
+# `Changelog: not needed, because <reason>`. The reason is printed.
+
+set -u
+
+BASE=${1:-origin/main}
+PROBLEMS=0
+
+problem() {
+  echo "pre-handoff: $*"
+  PROBLEMS=$((PROBLEMS + 1))
+}
+
+if ! MB=$(git merge-base "$BASE" HEAD 2>/dev/null); then
+  echo "pre-handoff: no merge base between $BASE and HEAD; pass a base as the argument, or fetch origin/main" >&2
+  exit 2
+fi
+cd "$(git rev-parse --show-toplevel)" || exit 2
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/pre-handoff.XXXXXX") || exit 2
+trap 'rm -rf "$TMP"' EXIT
+
+# Files added, modified or changed in type since the merge base, plus untracked
+# files, one path per line; deleted files are listed separately, and both
+# together in "all". Without -z git quotes a path that has a non-ASCII character
+# or a double quote in it, and no pattern below would match it.
+git diff -z --name-only --no-renames --diff-filter=AMT "$MB" | tr '\0' '\n' >"$TMP/changed"
+git ls-files -z -o --exclude-standard | tr '\0' '\n' >>"$TMP/changed"
+git diff -z --name-only --no-renames --diff-filter=D "$MB" | tr '\0' '\n' >"$TMP/deleted"
+cat "$TMP/changed" "$TMP/deleted" >"$TMP/all"
+
+# waiver <Journal|Changelog>: print "<short sha>: <reason>" from a commit
+# message line `<Key>: not needed, because <reason>` in a commit between the
+# merge base and HEAD, newest commit first, if any.
+waiver() {
+  for c in $(git rev-list "$MB..HEAD"); do
+    r=$(git log -1 --format=%B "$c" |
+      sed -n "s/^$1: not needed, because[ ]*\\(..*\\)\$/\\1/p" | head -n 1)
+    if [ -n "$r" ]; then
+      echo "$(git rev-parse --short "$c"): $r"
+      return 0
+    fi
+  done
+}
+
+check_docs() {
+  grep -q '^crates/[^/]*/src/' "$TMP/all" || return 0
+  if ! grep -q '^docs/journal/' "$TMP/all"; then
+    reason=$(waiver Journal)
+    if [ -n "$reason" ]; then
+      echo "pre-handoff: journal: not needed (commit ${reason%%: *}), because ${reason#*: }"
+    else
+      problem "journal: crates/*/src changed but nothing under docs/journal/ did; add or update the entry, or add a commit message line 'Journal: not needed, because <reason>'"
+    fi
+  fi
+  if ! grep -qx 'CHANGELOG.md' "$TMP/changed"; then
+    reason=$(waiver Changelog)
+    if [ -n "$reason" ]; then
+      echo "pre-handoff: changelog: not needed (commit ${reason%%: *}), because ${reason#*: }"
+    else
+      problem "changelog: crates/*/src changed but CHANGELOG.md did not; add an entry, or add a commit message line 'Changelog: not needed, because <reason>'"
+    fi
+  fi
+}
+
+# For each journal entry changed, its status in docs/journal/README.md must
+# match its front matter.
+check_index() {
+  grep '^docs/journal/.*\.md$' "$TMP/changed" | grep -v '^docs/journal/README\.md$' |
+    while IFS= read -r f; do
+      [ -f "$f" ] || continue
+      base=${f##*/}
+      status=$(awk '
+        NR == 1 && $0 != "---" { exit }
+        NR > 1 && $0 == "---" { exit }
+        /^status:/ { s = $0; sub(/^status:[ \t]*/, "", s); sub(/[ \t]*(#.*)?$/, "", s); print s; exit }' "$f")
+      row=$(grep -F "]($base)" docs/journal/README.md 2>/dev/null | head -n 1)
+      if [ -z "$row" ]; then
+        echo "pre-handoff: journal-index: $f has no row in docs/journal/README.md"
+        continue
+      fi
+      shown=$(printf '%s\n' "$row" | awk -F'|' '{ s = $4; gsub(/^[ \t]+|[ \t]+$/, "", s); print s }')
+      if [ "$shown" != "$status" ]; then
+        echo "pre-handoff: journal-index: $f has status '$status' but its row in docs/journal/README.md shows '$shown'"
+      fi
+    done >"$TMP/index.out"
+  if [ -s "$TMP/index.out" ]; then
+    cat "$TMP/index.out"
+    PROBLEMS=$((PROBLEMS + $(wc -l <"$TMP/index.out")))
+  fi
+}
+
+check_cargo() {
+  [ -n "${PRE_HANDOFF_SKIP_CARGO:-}" ] && return 0
+  grep -q '\.rs$' "$TMP/all" || return 0
+  if ! command -v cargo >/dev/null 2>&1; then
+    problem "cargo: Rust files changed but cargo is not installed"
+    return 0
+  fi
+  export CARGO_NET_OFFLINE=true
+  if ! cargo fmt --all -- --check >"$TMP/fmt.out" 2>&1; then
+    head -n 40 "$TMP/fmt.out"
+    problem "fmt: cargo fmt --all -- --check failed; run cargo fmt --all"
+  fi
+  if ! cargo clippy --locked --workspace --all-targets -- -D warnings >"$TMP/clippy.out" 2>&1; then
+    tail -n 60 "$TMP/clippy.out"
+    problem "clippy: cargo clippy --locked --workspace --all-targets -- -D warnings failed"
+  fi
+}
+
+check_docs
+check_index
+check_cargo
+
+if [ "$PROBLEMS" -gt 0 ]; then
+  echo "pre-handoff: $PROBLEMS problem(s); fix them and run this again"
+  exit 1
+fi
+echo "pre-handoff: ok"

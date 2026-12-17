@@ -7,6 +7,15 @@ package when that version is new.
 
 ## Unreleased
 
+### Changed
+
+- autobahn-client: the worker prompt tells a worker to run the repository's
+  `.autobahn/pre-handoff`, if it has one, and fix what it reports before
+  writing the handoff. The prompt template version changes, so attempts record
+  a new `prompt_template_version`. This repository's script checks the journal,
+  the CHANGELOG, the journal index, `cargo fmt` and workspace clippy
+  (`--all-targets`); it does not check line width. (AB-1242)
+
 ### Fixed
 
 - researcher 0.9.6: `researcher serve` answers 400 for a `%` in a query name
