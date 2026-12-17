@@ -18,7 +18,7 @@ use researcher::instance::{self, Overrides, Settings, Source};
 use researcher::judge;
 use researcher::mirror::{self, Bucket, DEFAULT_CATEGORIES, IndexPlan};
 use researcher::plan::{
-    ANNOUNCE_DAYS, DayState, day_state, gaps, ranges, set_contains, stats_until,
+    ANNOUNCE_DAYS, DayState, day_state, gaps, ranges, set_contains, stats_until, unharvested,
 };
 use researcher::post;
 use researcher::profile;
@@ -274,6 +274,27 @@ enum Command {
         /// refreshed.
         #[arg(long, default_value_t = DEFAULT_REFRESH_DAYS)]
         refresh_days: i64,
+    },
+    /// Print the datestamp days from --from through --until on which a set
+    /// has no successful harvest, one YYYY-MM-DD per line, oldest first.
+    ///
+    /// A day is listed when any --set has no row in `harvests` for it, has
+    /// a row an aborted fetch wrote without trying the day, or whose last
+    /// attempt did not complete (including an RSS fetch whose Atom
+    /// enrichment failed). A day with a completed harvest is not listed,
+    /// final or not, so a day fetched only from RSS, and a weekend or
+    /// holiday harvested once with no records, is not listed again. Sends
+    /// no request. scripts/daily.sh fetches the days it prints.
+    Missing {
+        /// First day (YYYY-MM-DD).
+        #[arg(long)]
+        from: NaiveDate,
+        /// Last day (YYYY-MM-DD). Default: yesterday (UTC).
+        #[arg(long)]
+        until: Option<NaiveDate>,
+        /// Set to check, as passed to fetch --set. Repeat for several.
+        #[arg(long = "set", default_value = "cs")]
+        sets: Vec<String>,
     },
     /// Work with research profiles (profiles/*.toml).
     #[command(subcommand)]
@@ -1189,6 +1210,19 @@ fn main() -> Result<()> {
             let counts = db.submissions_per_day(from, until, &categories, primary)?;
             println!("sets: {}", sets.join(" "));
             print_stats(from, until, &categories, &counts, daily);
+        }
+        Command::Missing { from, until, sets } => {
+            let until = until.unwrap_or(today - Days::days(1));
+            if from > until {
+                bail!("--from {from} is after --until {until}");
+            }
+            let rows = sets
+                .iter()
+                .map(|s| db.harvests(s))
+                .collect::<Result<Vec<_>>>()?;
+            for day in unharvested(&rows, from, until) {
+                println!("{day}");
+            }
         }
         Command::Profile(_) => unreachable!("handled before opening the database"),
         Command::Match(MatchCommand::Judge {

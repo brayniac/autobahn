@@ -7,6 +7,19 @@ package when that version is new.
 
 ## Unreleased
 
+### Added
+
+- researcher 0.9.6: after its RSS fetch, `scripts/daily.sh` fetches each day
+  from `BACKFILL_DAYS` (default 7) days ago through yesterday that has no
+  completed harvest, with `fetch --source auto --from <day> --until <day>`.
+  Since 0.9.5 the RSS default fetched only the current announcement, so a day
+  whose daily run failed or did not run was never fetched. A day with nothing
+  missing sends no extra request. A backfill that fails is logged with the day
+  and does not fail the run; `BACKFILL_DAYS=0` turns it off (AB-1241).
+- researcher 0.9.6: `researcher missing --from <day> [--until <day>] [--set
+  <set>]...` prints the days on which a set has no completed harvest, one per
+  line, reading only the database (AB-1241).
+
 ### Fixed
 
 - researcher 0.9.6: `researcher serve` answers 400 for a `%` in a query name

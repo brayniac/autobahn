@@ -79,6 +79,16 @@ if [ "$1" = --instance ] && [[ "$*" == *" instance get "* ]]; then
         profiles) echo "${FAKE_PROFILES:-$2/profiles}" ;;
     esac
 fi
+# FAKE_MISSING: the days `missing` prints, space-separated.
+if [ "$3" = missing ]; then
+    for d in ${FAKE_MISSING:-}; do echo "$d"; done
+    exit 0
+fi
+# FAKE_BACKFILL_FAIL=<day>: a fetch of --until <day> exits 1.
+if [ "$3" = fetch ] && [ -n "${FAKE_BACKFILL_FAIL:-}" ] \
+    && [[ "$*" == *" --until $FAKE_BACKFILL_FAIL"* ]]; then
+    exit 1
+fi
 if [ "$3 $4" = "run start" ]; then
     echo "${FAKE_RUN_ID:-42}"
 fi
@@ -147,6 +157,10 @@ expect_calls() {
 # between the script and the expectation.
 if [ "$(date -u +%H%M)" -ge 2358 ]; then sleep 150; fi
 today=$(date_today)
+# The daily RSS run's backfill checks BACKFILL_DAYS (default 7) days ago
+# through yesterday.
+bf=$(date_days_before "$today" 7)
+yday=$(date_days_before "$today" 1)
 
 # --- lib.sh date arithmetic, against fixed answers -------------------------
 case="date_days_before"
@@ -178,6 +192,7 @@ expect_rc 0
 expect_calls \
     "token=set --db $DB run start daily" \
     "token=set --db $DB fetch --source rss" \
+    "token=set --db $DB missing --from $bf --until $yday" \
     "token=set --db $DB match judge --since $from --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
     "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
     "token=set --db $DB run finish 42 --status ok"
@@ -189,6 +204,7 @@ expect_rc 0
 expect_calls \
     "token=set --db $DB run start daily" \
     "token=set --db $DB fetch --source rss" \
+    "token=set --db $DB missing --from $bf --until $yday" \
     "token=set --db $DB match judge --since $from --url $GATEWAY/ --model $MODEL_DEFAULT --jobs 2" \
     "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
     "token=set --db $DB run finish 42 --status ok"
@@ -199,6 +215,7 @@ expect_rc 0
 expect_calls \
     "token=unset --db $DB run start daily" \
     "token=unset --db $DB fetch --source rss" \
+    "token=unset --db $DB missing --from $bf --until $yday" \
     "token=unset --db $DB match judge --since $from --url $OTHER --model $MODEL_DEFAULT --jobs 2" \
     "token=unset --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
     "token=unset --db $DB run finish 42 --status ok"
@@ -209,6 +226,7 @@ expect_rc 0
 expect_calls \
     "token=set --db $DB run start daily" \
     "token=set --db $DB fetch --source rss" \
+    "token=set --db $DB missing --from $bf --until $yday" \
     "token=set --db $DB match judge --since $from --url $OTHER --model $MODEL_DEFAULT --jobs 2" \
     "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
     "token=set --db $DB run finish 42 --status ok"
@@ -225,6 +243,7 @@ expect_rc 0
 expect_calls \
     "token=set --db $DB run start daily" \
     "token=set --db $DB fetch --source rss" \
+    "token=set --db $DB missing --from $bf --until $yday" \
     "token=set --db $DB match judge --since $from --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
     "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
     "token=set --db $DB run finish 42 --status ok"
@@ -252,6 +271,7 @@ expect_rc 0
 expect_calls \
     "token=set --db $DB run start daily" \
     "token=set --db $DB fetch --source rss" \
+    "token=set --db $DB missing --from $bf --until $yday" \
     "token=set --db $DB match judge --since $s3 --url $GATEWAY --model $MODEL_DEFAULT --jobs 4" \
     "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
     "token=set --db $DB run finish 42 --status ok"
@@ -262,6 +282,7 @@ expect_rc 0
 expect_calls \
     "token=set --db $DB run start daily" \
     "token=set --db $DB fetch --source rss" \
+    "token=set --db $DB missing --from $bf --until $yday" \
     "token=set --db $DB match judge --since $w7 --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
     "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
     "token=set --db $DB run finish 42 --status ok"
@@ -272,6 +293,7 @@ expect_rc 0
 expect_calls \
     "token=set --db $DB run start daily" \
     "token=set --db $DB fetch --source rss" \
+    "token=set --db $DB missing --from $bf --until $yday" \
     "token=set --db $DB match judge --since $today --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
     "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
     "token=set --db $DB run finish 42 --status ok"
@@ -292,9 +314,104 @@ expect_rc 0
 expect_calls \
     "token=set --db $DB run start daily" \
     "token=set --db $DB fetch --source rss --set cs --set stat" \
+    "token=set --db $DB missing --set cs --set stat --from $bf --until $yday" \
     "token=set --db $DB match judge --since $from --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
     "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
     "token=set --db $DB run finish 42 --status ok"
+
+# A weekday 2 to 6 days ago, inside the default 7-day backfill window.
+weekday=
+for k in 2 3 4 5 6; do
+    d=$(date_days_before "$today" "$k")
+    dow=$(date -u -d "$d" +%u 2>/dev/null || date -u -j -f %Y-%m-%d "$d" +%u)
+    if [ "$dow" -le 5 ]; then weekday=$d; break; fi
+done
+[ -n "$weekday" ] || { echo "no weekday found before $today"; exit 1; }
+
+case="daily: a past weekday missing from harvests is fetched after RSS"
+run daily.sh FAKE_MISSING="$weekday"
+expect_rc 0
+expect_calls \
+    "token=set --db $DB run start daily" \
+    "token=set --db $DB fetch --source rss" \
+    "token=set --db $DB missing --from $bf --until $yday" \
+    "token=set --db $DB fetch --source auto --from $weekday --until $weekday" \
+    "token=set --db $DB match judge --since $from --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
+    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
+    "token=set --db $DB run finish 42 --status ok"
+
+case="daily: with no day missing, no backfill fetch"
+run daily.sh FAKE_MISSING=
+expect_rc 0
+if printf '%s\n' "$calls" | grep -q -- '--source auto'; then
+    fail "backfill fetch without a missing day: $calls"
+fi
+[ "$(printf '%s\n' "$calls" | grep -c ' fetch ')" = 1 ] || fail "calls: $calls"
+
+case="daily: each missing day is fetched with SETS, BACKFILL_DAYS sets the window"
+b3=$(date_days_before "$today" 3)
+d2=$(date_days_before "$today" 2)
+run daily.sh SETS="cs stat" BACKFILL_DAYS=3 FAKE_MISSING="$b3 $d2"
+expect_rc 0
+expect_calls \
+    "token=set --db $DB run start daily" \
+    "token=set --db $DB fetch --source rss --set cs --set stat" \
+    "token=set --db $DB missing --set cs --set stat --from $b3 --until $yday" \
+    "token=set --db $DB fetch --source auto --set cs --set stat --from $b3 --until $b3" \
+    "token=set --db $DB fetch --source auto --set cs --set stat --from $d2 --until $d2" \
+    "token=set --db $DB match judge --since $from --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
+    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
+    "token=set --db $DB run finish 42 --status ok"
+
+case="daily: a failed backfill still judges and digests, logs the day, exits 0"
+rm -f "$LOG/$today.log"
+run daily.sh FAKE_MISSING="$b3 $d2" FAKE_BACKFILL_FAIL="$b3"
+expect_rc 0
+expect_calls \
+    "token=set --db $DB run start daily" \
+    "token=set --db $DB fetch --source rss" \
+    "token=set --db $DB missing --from $bf --until $yday" \
+    "token=set --db $DB fetch --source auto --from $b3 --until $b3" \
+    "token=set --db $DB fetch --source auto --from $d2 --until $d2" \
+    "token=set --db $DB match judge --since $from --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
+    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
+    "token=set --db $DB run finish 42 --status ok"
+grep -qx "== backfill of $b3 failed; $b3 is still missing" "$LOG/$today.log" \
+    || fail "log: $(cat "$LOG/$today.log")"
+if grep -q "backfill of $d2 failed" "$LOG/$today.log"; then
+    fail "logged $d2 as failed: $(cat "$LOG/$today.log")"
+fi
+
+case="daily: a failed RSS fetch with a failed backfill exits 1"
+run daily.sh FAKE_MISSING="$b3" FAKE_BACKFILL_FAIL="$b3" FAKE_FAIL="fetch --source"
+expect_rc 1
+printf '%s\n' "$calls" | grep -q ' match digest ' || fail "no digest: $calls"
+printf '%s\n' "$calls" | grep -q -- "--status failed" || fail "calls: $calls"
+
+case="daily: a failed missing check is logged and does not fail the run"
+rm -f "$LOG/$today.log"
+run daily.sh FAKE_FAIL="missing --from"
+expect_rc 0
+grep -qx "== missing failed; no backfill from $bf" "$LOG/$today.log" \
+    || fail "log: $(cat "$LOG/$today.log")"
+
+case="daily: BACKFILL_DAYS=0 turns the backfill off"
+run daily.sh BACKFILL_DAYS=0 FAKE_MISSING="$weekday"
+expect_rc 0
+expect_calls \
+    "token=set --db $DB run start daily" \
+    "token=set --db $DB fetch --source rss" \
+    "token=set --db $DB match judge --since $from --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
+    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
+    "token=set --db $DB run finish 42 --status ok"
+
+for bad in -1 1.5 x; do
+    case="daily: BACKFILL_DAYS=$bad is rejected before any command"
+    run daily.sh BACKFILL_DAYS="$bad"
+    expect_rc 1
+    expect_calls
+    [[ "$stderr" == *"BACKFILL_DAYS must be"* ]] || fail "stderr: $stderr"
+done
 
 case="daily: FETCH_SOURCE=atom runs Atom date-range fetch with --from"
 run daily.sh FETCH_SOURCE=atom WINDOW_DAYS=7
@@ -366,6 +483,7 @@ expect_calls \
     "token=unset --instance $inst instance get post-from" \
     "token=unset --instance $inst run start daily" \
     "token=unset --instance $inst fetch --source rss" \
+    "token=unset --instance $inst missing --from $bf --until $yday" \
     "token=unset --instance $inst match judge --since $from --jobs 2" \
     "token=unset --instance $inst match digest --out $inst/digest/$today.md --by-profile" \
     "token=unset --instance $inst run finish 42 --status ok"
@@ -397,6 +515,7 @@ expect_calls \
     "token=unset --instance $inst instance get post-from" \
     "token=unset --instance $inst run start daily" \
     "token=unset --instance $inst fetch --source rss" \
+    "token=unset --instance $inst missing --from $bf --until $yday" \
     "token=unset --instance $inst match judge --since $from --jobs 2" \
     "token=unset --instance $inst match digest --out $inst/digest/$today.md --by-profile" \
     "token=unset --instance $inst run finish 42 --status ok"
@@ -427,6 +546,7 @@ expect_calls \
     "token=unset --instance $inst instance get post-from" \
     "token=unset --instance $inst run start daily" \
     "token=unset --instance $inst fetch --source rss" \
+    "token=unset --instance $inst missing --from $bf --until $yday" \
     "token=unset --instance $inst match judge --since $from --jobs 2" \
     "token=unset --instance $inst match digest --out $inst/digest/$today.md --by-profile" \
     "token=unset --instance $inst match feedback --if-free" \
@@ -445,6 +565,7 @@ expect_calls \
     "token=unset --instance $inst instance get post-from" \
     "token=unset --instance $inst run start daily" \
     "token=unset --instance $inst fetch --source rss" \
+    "token=unset --instance $inst missing --from $bf --until $yday" \
     "token=unset --instance $inst match judge --since $from --model m --jobs 2" \
     "token=unset --instance $inst match digest --model m --out $inst/digest/$today.md --by-profile" \
     "token=unset --instance $inst match feedback --if-free" \
@@ -474,6 +595,7 @@ expect_calls \
     "token=unset --instance $inst instance get post-from" \
     "token=unset --instance $inst run start daily" \
     "token=unset --instance $inst fetch --source rss" \
+    "token=unset --instance $inst missing --from $bf --until $yday" \
     "token=unset --instance $inst match judge --since $from --jobs 2" \
     "token=unset --instance $inst match digest --out $inst/digest/$today.md --by-profile"
 
@@ -802,6 +924,7 @@ expect_calls \
     "token=unset --instance $scratch/inst-pkg instance get post-from" \
     "token=unset --instance $scratch/inst-pkg run start daily" \
     "token=unset --instance $scratch/inst-pkg fetch --source rss" \
+    "token=unset --instance $scratch/inst-pkg missing --from $bf --until $yday" \
     "token=unset --instance $scratch/inst-pkg match judge --since $from --jobs 2" \
     "token=unset --instance $scratch/inst-pkg match digest --out $scratch/inst-pkg/digest/$today.md --by-profile" \
     "token=unset --instance $scratch/inst-pkg run finish 42 --status ok"

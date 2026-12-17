@@ -16,6 +16,16 @@
 #     unreachable). With FETCH_SOURCE=auto|oai|atom (or instance `source = "atom"`):
 #     runs `fetch --source <mode> --from <WINDOW_DAYS days ago>`, harvesting
 #     each day through today that is not yet final.
+#   missing, then fetch --source auto --from <day> --until <day>: after an
+#     RSS fetch only. The RSS feed holds only today's announcement, so a day
+#     whose run failed or did not happen is filled here: `missing` lists the
+#     days from BACKFILL_DAYS (a whole number, default 7) days ago through
+#     yesterday with no completed harvest of a set (no row, or a failed
+#     attempt), reading only the database, and each is fetched over OAI-PMH
+#     with the Atom fallback. A day with a completed harvest is not listed
+#     again, so a weekend or holiday costs one request the first time and
+#     none after. BACKFILL_DAYS=0 turns this off. A day that cannot be
+#     filled is logged as missing and does not fail the run.
 #   match judge --since <the later of WINDOW_DAYS days ago and START>:
 #     judges papers first posted from then through today, skipping pairs
 #     already judged. Papers first posted before START (YYYY-MM-DD, not in
@@ -54,7 +64,7 @@
 # The judge runs even if the fetch fails, the digest even if the judge
 # fails, and the feedback and the post whatever failed before them, so
 # papers fetched and verdicts stored before a failure are still used. Exits
-# 1 if any command failed.
+# 1 if any command failed, other than `missing` and the backfill fetches.
 #
 # Output is appended to $LOG_DIR/<UTC date the run started>.log. Run from
 # anywhere; paths are relative to the directory above scripts/.
@@ -84,6 +94,7 @@ WINDOW_DAYS=${WINDOW_DAYS:-60}
 START=${START:-}
 FETCH_SOURCE=${FETCH_SOURCE:-}
 SETS=${SETS:-}
+BACKFILL_DAYS=${BACKFILL_DAYS:-7}
 POST_RETRY_WAIT=${POST_RETRY_WAIT:-30}
 POST_TRIES=21
 TOKEN_FILE=${TOKEN_FILE:-}
@@ -118,6 +129,10 @@ if [ -n "$MODEL" ]; then judge+=(--model "$MODEL"); fi
 
 if ! [[ "$WINDOW_DAYS" =~ ^[0-9]+$ ]]; then
     echo "WINDOW_DAYS must be a whole number of days: $WINDOW_DAYS" >&2
+    exit 1
+fi
+if ! [[ "$BACKFILL_DAYS" =~ ^[0-9]+$ ]]; then
+    echo "BACKFILL_DAYS must be a whole number of days: $BACKFILL_DAYS" >&2
     exit 1
 fi
 if ! [[ "$POST_RETRY_WAIT" =~ ^[0-9]+$ ]]; then
@@ -171,6 +186,8 @@ export NO_COLOR=1
 mkdir -p "$LOG_DIR" || exit 1
 exec >>"$LOG_DIR/$(date -u +%Y-%m-%d).log" 2>&1
 
+backfill=
+set_args=()
 if [ "$source" = oai ] || [ "$source" = rss ] || [ "$source" = atom ]; then
     if [ -n "$FETCH_SOURCE" ]; then
         eff_source=$FETCH_SOURCE
@@ -179,7 +196,6 @@ if [ "$source" = oai ] || [ "$source" = rss ] || [ "$source" = atom ]; then
     else
         eff_source=rss
     fi
-    set_args=()
     for s in $SETS; do
         set_args+=(--set "$s")
     done
@@ -188,6 +204,7 @@ if [ "$source" = oai ] || [ "$source" = rss ] || [ "$source" = atom ]; then
         echo "== $(date -u +%FT%TZ) start: fetch $eff_source from $from, judge from $since"
     else
         fetch=(fetch --source rss ${set_args[@]+"${set_args[@]}"})
+        backfill=1
         echo "== $(date -u +%FT%TZ) start: fetch rss, judge from $since"
     fi
 else
@@ -215,6 +232,24 @@ finish_run() {
 if ! keep_awake "${r[@]}" "${fetch[@]}"; then
     echo "== fetch failed"
     status=1
+fi
+# Fill past days the RSS feed no longer holds. Not a failure of the run:
+# the next run tries the day again until it is BACKFILL_DAYS old.
+if [ -n "$backfill" ] && [ "$BACKFILL_DAYS" -gt 0 ]; then
+    backfill_from=$(date_days_before "$(date_today)" "$BACKFILL_DAYS")
+    yesterday=$(date_days_before "$(date_today)" 1)
+    if missing=$("${r[@]}" missing ${set_args[@]+"${set_args[@]}"} \
+        --from "$backfill_from" --until "$yesterday"); then
+        for day in $missing; do
+            echo "== backfill: $day has no completed harvest; fetching it"
+            if ! keep_awake "${r[@]}" fetch --source auto \
+                ${set_args[@]+"${set_args[@]}"} --from "$day" --until "$day"; then
+                echo "== backfill of $day failed; $day is still missing"
+            fi
+        done
+    else
+        echo "== missing failed; no backfill from $backfill_from"
+    fi
 fi
 if ! keep_awake "${r[@]}" match judge --since "$since" \
     ${judge[@]+"${judge[@]}"} --jobs "$JOBS"; then

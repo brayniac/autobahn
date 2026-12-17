@@ -218,6 +218,24 @@ pub fn stats_until(sets: &[Vec<HarvestRow>], refresh_days: i64) -> Option<NaiveD
     None
 }
 
+/// Days in `[from, until]`, oldest first, on which at least one of `sets`
+/// has no successful harvest: no row, a row an aborted run wrote without
+/// trying the day, or an attempt that did not complete. A completed day is
+/// left out whether or not it is final, so a day fetched only from RSS or a
+/// weekend harvested once is not listed again.
+pub fn unharvested(sets: &[Vec<HarvestRow>], from: NaiveDate, until: NaiveDate) -> Vec<NaiveDate> {
+    from.iter_days()
+        .take_while(|d| *d <= until)
+        .filter(|d| {
+            sets.iter().any(|rows| {
+                let row = rows.iter().find(|r| r.day == *d);
+                // refresh_days does not decide Missing or Incomplete.
+                matches!(day_state(row, 0), DayState::Missing | DayState::Incomplete)
+            })
+        })
+        .collect()
+}
+
 /// Days in `[from, until]` of one set that are not `Final`, grouped by state.
 pub fn gaps(
     rows: &[HarvestRow],
@@ -380,6 +398,25 @@ mod tests {
         // A set with no final harvest gives no default.
         let all: Vec<HarvestRow> = (1..=30).map(|i| row(i, 30)).collect();
         assert_eq!(stats_until(&[all, vec![failed(3)]], 3), None);
+    }
+
+    #[test]
+    fn unharvested_lists_missing_and_incomplete_days_of_any_set() {
+        let not_attempted = HarvestRow {
+            attempts: 0,
+            ..failed(6)
+        };
+        // Day 2 failed, 3 has no row, 4 is unrefreshed (an RSS-only day),
+        // 5 is final, 6 was recorded by an aborted run without an attempt.
+        let a = vec![row(1, 30), failed(2), row(4, 5), row(5, 30), not_attempted];
+        // The second set lacks day 1 and has every other day.
+        let b: Vec<HarvestRow> = (2..=7).map(|i| row(i, 30)).collect();
+        assert_eq!(
+            unharvested(&[a.clone(), b], d(1), d(7)),
+            vec![d(1), d(2), d(3), d(6), d(7)]
+        );
+        assert_eq!(unharvested(std::slice::from_ref(&a), d(4), d(5)), vec![]);
+        assert_eq!(unharvested(&[a], d(5), d(4)), vec![]);
     }
 
     #[test]

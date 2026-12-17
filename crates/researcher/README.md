@@ -668,7 +668,32 @@ passed as repeated `--set` flags) so daily announcements are ingested from
 Set `FETCH_SOURCE=auto` (OAI-PMH with automatic Atom fallback),
 `FETCH_SOURCE=oai`, or `FETCH_SOURCE=atom` to run a date-range harvest (`fetch
 --source <mode> --from <60 days ago>`) instead; instances whose `config.toml`
-sets `from = "<URL>"` continue to pull from that stream unchanged. The judge
+sets `from = "<URL>"` continue to pull from that stream unchanged.
+
+The RSS feed holds only the current announcement, so after an RSS fetch
+`daily.sh` fills the days the feed no longer holds. It runs
+`researcher missing --from <BACKFILL_DAYS days ago> --until <yesterday>`,
+which reads only the database and prints each day on which a set has no
+completed harvest: no row in `harvests`, or a last attempt that failed
+(including an RSS fetch whose Atom enrichment failed). Each day it prints
+is fetched with `fetch --source auto --from <day> --until <day>`, over
+OAI-PMH with the Atom fallback. `BACKFILL_DAYS` defaults to 7;
+`BACKFILL_DAYS=0` turns the backfill off. A day with a completed harvest,
+final or not, is not listed again: a day fetched only from RSS stays
+`harvest pending` until a date-range fetch covers it, and a weekend or
+arXiv holiday costs one OAI-PMH request (the whole set's first page, which
+is empty) the first time and none after. On a day with nothing missing the
+backfill sends no request. A missed weekday of `cs` costs about 40
+requests, one per category, about 2.5 minutes at the 3 s delay. A day the
+backfill cannot fill is logged as `== backfill of <day> failed; <day> is
+still missing` and does not make the run fail; the next run tries it again
+until it is older than `BACKFILL_DAYS`, after which it must be fetched by
+hand with `fetch --from <day> --until <day>`. A day filled over the Atom
+fallback at least 3 days after it becomes final, as with any Atom fetch:
+it has the v1 submissions of that day but no revisions of older papers and
+no deletions, and a later OAI-PMH fetch skips it.
+
+The judge
 takes papers first posted from 60 days ago, or from `START` if that is
 later, through today, and skips pairs already judged. A run therefore
 catches up after a host that was off for up to 60 days, and judges papers
