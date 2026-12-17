@@ -5,15 +5,17 @@
 # (`FETCH_SOURCE=rss`), avoiding OAI-PMH outages; set `FETCH_SOURCE=auto`
 # (OAI-PMH with automatic Atom fallback), `FETCH_SOURCE=oai`, or
 # `FETCH_SOURCE=atom` to run a date-range harvest instead, and `SETS`
-# (space-separated, default unset -> `cs`) to select arXiv sets. The judge (and OAI fetch when
-# selected) looks back WINDOW_DAYS (default 60) days, the judge no earlier
-# than START, so a run catches up after a Mac that was off for up to that
-# long, and judges papers whose announcement arrives days after submission:
+# (space-separated, default unset -> `cs`) to select arXiv sets. The judge (and
+# date-range fetch when FETCH_SOURCE=auto|oai|atom or an instance sets
+# `source = "atom"`) looks back WINDOW_DAYS (default 60) days, the judge no
+# earlier than START, so a run catches up after a Mac that was off for up to
+# that long, and judges papers whose announcement arrives days after
+# submission:
 #   fetch --source rss [--set ...]: ingests today's RSS announcement and
 #     enriches via arXiv's Atom API (falling back to RSS metadata if Atom is
-#     unreachable). With FETCH_SOURCE=oai: runs `fetch --source oai --from
-#     <WINDOW_DAYS days ago>`, harvesting each datestamp day through today
-#     that is not yet final.
+#     unreachable). With FETCH_SOURCE=auto|oai|atom (or instance `source = "atom"`):
+#     runs `fetch --source <mode> --from <WINDOW_DAYS days ago>`, harvesting
+#     each day through today that is not yet final.
 #   match judge --since <the later of WINDOW_DAYS days ago and START>:
 #     judges papers first posted from then through today, skipping pairs
 #     already judged. Papers first posted before START (YYYY-MM-DD, not in
@@ -170,7 +172,13 @@ mkdir -p "$LOG_DIR" || exit 1
 exec >>"$LOG_DIR/$(date -u +%Y-%m-%d).log" 2>&1
 
 if [ "$source" = oai ] || [ "$source" = rss ] || [ "$source" = atom ]; then
-    eff_source=${FETCH_SOURCE:-rss}
+    if [ -n "$FETCH_SOURCE" ]; then
+        eff_source=$FETCH_SOURCE
+    elif [ "$source" = atom ]; then
+        eff_source=atom
+    else
+        eff_source=rss
+    fi
     set_args=()
     for s in $SETS; do
         set_args+=(--set "$s")

@@ -240,8 +240,8 @@ package when that version is new.
 
 ### Fixed
 
-- researcher 0.9.5: OAI-PMH retries (`harvest::Harvester::get`) in 0.1.0 to
-  0.9.5 slept `0 s` (`wait_secs=0`) and fired immediate unpaced retries when
+- researcher 0.9.5: OAI-PMH retries (`harvest::Harvester::get`) in 0.9.1 to
+  0.9.4 slept `0 s` (`wait_secs=0`) and fired immediate unpaced retries when
   an HTTP 429 or 503 response carried `Retry-After: 0` or a past HTTP-date
   (AB-1239). Retry waits in both OAI-PMH and Atom harvesters are now floored at
   the configured `--delay-secs` (default `3 s`).

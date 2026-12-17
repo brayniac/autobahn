@@ -371,6 +371,36 @@ expect_calls \
     "token=unset --instance $inst run finish 42 --status ok"
 [ -f "$inst/logs/daily/$today.log" ] || fail "no log in $inst/logs/daily"
 
+case="daily: instance with source = atom uses atom fetch when FETCH_SOURCE is unset"
+rm -rf "$inst/digest"
+run daily.sh INSTANCE="$inst" DB= LOG_DIR= DIGEST_DIR= FAKE_SOURCE=atom
+expect_rc 0
+expect_calls \
+    "token=unset --instance $inst instance get logs" \
+    "token=unset --instance $inst instance get digest" \
+    "token=unset --instance $inst instance get source" \
+    "token=unset --instance $inst instance get post-from" \
+    "token=unset --instance $inst run start daily" \
+    "token=unset --instance $inst fetch --source atom --from $from" \
+    "token=unset --instance $inst match judge --since $from --jobs 2" \
+    "token=unset --instance $inst match digest --out $inst/digest/$today.md --by-profile" \
+    "token=unset --instance $inst run finish 42 --status ok"
+
+case="daily: instance with source = atom can still be overridden by FETCH_SOURCE=rss"
+rm -rf "$inst/digest"
+run daily.sh INSTANCE="$inst" DB= LOG_DIR= DIGEST_DIR= FAKE_SOURCE=atom FETCH_SOURCE=rss
+expect_rc 0
+expect_calls \
+    "token=unset --instance $inst instance get logs" \
+    "token=unset --instance $inst instance get digest" \
+    "token=unset --instance $inst instance get source" \
+    "token=unset --instance $inst instance get post-from" \
+    "token=unset --instance $inst run start daily" \
+    "token=unset --instance $inst fetch --source rss" \
+    "token=unset --instance $inst match judge --since $from --jobs 2" \
+    "token=unset --instance $inst match digest --out $inst/digest/$today.md --by-profile" \
+    "token=unset --instance $inst run finish 42 --status ok"
+
 case="daily: instance with stream source still pulls from stream"
 rm -rf "$inst/digest"
 run daily.sh INSTANCE="$inst" DB= LOG_DIR= DIGEST_DIR= FAKE_SOURCE=http://producer:8095
