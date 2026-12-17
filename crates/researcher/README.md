@@ -901,8 +901,9 @@ researcher --instance /var/lib/researcher serve
   current column's link reverses it. The default is submitted, newest
   first; ties go strong before weak, then the most matched problems and
   implementations, then the most recently judged. Ties in any other sort
-  fall back to that order. Task refs sort by their number (`PK-9` before
-  `PK-10`), then flags awaiting a task, then the rest.
+  fall back to that order. Task refs sort by project prefix first, then
+  by number within a prefix (`AB-9` before `AB-10`, and every `AB` ref
+  before a `PK` ref), then flags awaiting a task, then the rest.
 - The table filters with `?project=` (a project key or a profile name),
   `?verdict=strong|weak`, `?task=posted|awaiting|none` and `?q=`, a
   case-insensitive substring of the title; the form above the table sets
@@ -911,7 +912,9 @@ researcher --instance /var/lib/researcher serve
   and 200 at a time, with `?page=N`. Sort and page links keep every other
   parameter; a new sort or filter starts again at page 1. An unknown
   parameter, or a bad value of any of them, answers 400 saying why; so
-  does a `project` that is no profile's key or name.
+  does a `project` that is no profile's key or name, a `q` whose
+  `%XX` is not exactly two ASCII hex digits or decodes to a NUL, and an
+  `until` past 9998-12-31.
 - A flag awaits a task when `match post` would create one for it (see
   Posting flags to autobahn): its profile has an `autobahn` key, it has no
   task yet, and no digest dated before `[autobahn] post_from` reported the
@@ -939,7 +942,8 @@ The pages reload every 30 seconds (a meta refresh), except `/` with a
 filter, sort or page parameter, so a filtered view stays put. Without a
 model, they answer 503 saying how to set one; without the profiles
 directory, 500. A date outside the years 1000 to 9999, or one that is not
-`YYYY-MM-DD`, answers 400. A panic while answering one request answers
+`YYYY-MM-DD`, answers 400; on `/`, an `until` past 9998-12-31 also
+answers 400. A panic while answering one request answers
 that request with 500 and leaves the worker thread serving. `/stream`
 works either way.
 

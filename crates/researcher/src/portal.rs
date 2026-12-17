@@ -267,7 +267,17 @@ pub fn parse_days_query(query: &str) -> Result<DaysQuery> {
                     .with_context(|| format!("weeks must be a whole number from 1: {v:?}"))?;
                 q.weeks_given = true;
             }
-            "until" => q.until = Some(parse_day(&v)?),
+            "until" => {
+                let d = parse_day(&v)?;
+                // `before` is `{until}~`, a string compared against the
+                // stored `submitted` timestamps: on 9999-12-31 it formats
+                // as `+10000-01-01~`, which sorts below every stored
+                // timestamp and zeroes every count, so it is refused.
+                if d > NaiveDate::from_ymd_opt(9998, 12, 31).expect("valid date") {
+                    bail!("until must be at most 9998-12-31: {v:?}");
+                }
+                q.until = Some(d);
+            }
             "sort" => {
                 q.sort = set
                     .map(|s| {
@@ -329,7 +339,9 @@ pub fn parse_days_query(query: &str) -> Result<DaysQuery> {
 }
 
 /// Decode one name or value of a query string as a form sends it: `+` is
-/// a space and `%XX` a byte, and the bytes must be UTF-8.
+/// a space and `%XX` a byte, and the bytes must be UTF-8. Each `%` must be
+/// followed by exactly two ASCII hex digits, and a decoded NUL byte is
+/// rejected: both answer 400.
 pub(crate) fn decode(s: &str) -> Result<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -338,11 +350,17 @@ pub(crate) fn decode(s: &str) -> Result<String> {
         match b[i] {
             b'+' => out.push(b' '),
             b'%' => {
-                let byte = b
+                let hex = b
                     .get(i + 1..i + 3)
-                    .and_then(|h| std::str::from_utf8(h).ok())
-                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+                    .filter(|h| h.len() == 2 && h.iter().all(u8::is_ascii_hexdigit))
                     .with_context(|| format!("bad percent-encoding in {s:?}"))?;
+                // The filter above makes `hex` two ASCII hex digits, so
+                // `from_utf8` cannot fail and neither can the radix parse.
+                let byte = u8::from_str_radix(std::str::from_utf8(hex).expect("ASCII"), 16)
+                    .expect("two hex digits");
+                if byte == 0 {
+                    bail!("NUL byte in {s:?}");
+                }
                 out.push(byte);
                 i += 2;
             }
@@ -767,6 +785,7 @@ fn flags(
         ))
     })?;
     let mut out = Vec::new();
+    let mut bad_matches = 0usize;
     for row in rows {
         let (
             submitted,
@@ -783,8 +802,13 @@ fn flags(
         if current.get(profile.as_str()) != Some(&prompt.as_str()) {
             continue;
         }
-        let matches: Vec<String> = serde_json::from_str(&matches)
-            .with_context(|| format!("matches of {paper_id} {profile}: {matches}"))?;
+        // A row whose `matches` is not a JSON array of strings is skipped
+        // and counted, so one bad row does not fail the whole page; the
+        // count is logged as a warning.
+        let Ok(matches) = serde_json::from_str::<Vec<String>>(&matches) else {
+            bad_matches += 1;
+            continue;
+        };
         out.push(Flag {
             day: day_of(&submitted)?,
             paper_id,
@@ -796,6 +820,12 @@ fn flags(
             judged_at,
             task_ref,
         });
+    }
+    if bad_matches > 0 {
+        tracing::warn!(
+            bad_matches,
+            "judgement rows with unparseable matches skipped"
+        );
     }
     Ok(out)
 }
@@ -1634,7 +1664,7 @@ fn days_page(
     heatmap_svg(
         &mut h,
         "papers",
-        "Papers ingested per day",
+        "Papers per submission day",
         "papers",
         from,
         until,
@@ -2277,9 +2307,38 @@ mod tests {
             "page=x",
             "q=%zz",
             "q=%ff",
+            // A `%` needs exactly two ASCII hex digits after it, and a
+            // decoded NUL is refused.
+            "q=%+1",
+            "q=%0",
+            "q=%00",
+            "q=%zz",
+            "q=%g1",
+            "q=%4",
+            "q=%",
+            // `until` is capped at 9998-12-31: on 9999-12-31 the exclusive
+            // upper bound formats as `+10000-01-01`, which sorts below every
+            // stored `submitted` and zeroes every count.
+            "until=9999-12-31",
+            "until=10000-01-01",
         ] {
             assert!(parse_days_query(bad).is_err(), "{bad}");
         }
+        // The cap's edge: 9998-12-31 is the last accepted `until`.
+        let q = parse_days_query("until=9998-12-31").unwrap();
+        assert_eq!(q.until, NaiveDate::from_ymd_opt(9998, 12, 31));
+    }
+
+    #[test]
+    fn decode_rejects_bad_percent_encoding_and_nul() {
+        assert_eq!(decode("a%20b").unwrap(), "a b");
+        assert_eq!(decode("%41+%42").unwrap(), "A B");
+        for bad in ["%+1", "%0", "%zz", "%00", "%4", "%", "%g1"] {
+            assert!(decode(bad).is_err(), "{bad}");
+        }
+        // Uppercase and lowercase hex digits are both fine, and any
+        // non-NUL byte passes through as long as the result is UTF-8.
+        assert_eq!(decode("%c3%a9%C3%A9").unwrap(), "\u{e9}\u{e9}");
     }
 
     /// A link carries every set parameter, encoded, and decodes to the same

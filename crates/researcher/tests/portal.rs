@@ -973,6 +973,13 @@ fn bad_table_parameters_answer_400() {
         ("weeks=0", "weeks must be a whole number from 1"),
         ("project=NOPE", "project &quot;NOPE&quot; is not"),
         ("q=%zz", "bad percent-encoding"),
+        // A `%` needs exactly two ASCII hex digits, and a decoded NUL is
+        // refused.
+        ("q=%+1", "bad percent-encoding"),
+        ("q=%0", "bad percent-encoding"),
+        ("q=%00", "NUL byte"),
+        // `until` is capped at 9998-12-31.
+        ("until=9999-12-31", "until must be at most 9998-12-31"),
         ("days=14", "unknown parameter"),
     ] {
         let (status, html) = get(&server, &format!("/?{query}"));
@@ -980,6 +987,48 @@ fn bad_table_parameters_answer_400() {
         assert!(html.contains(msg), "{query}: {html}");
         assert!(!html.contains("http-equiv=refresh"), "{query}");
     }
+}
+
+/// One judgement row whose `matches` is not a JSON array of strings is
+/// skipped and counted; `/` still answers 200 with the good rows.
+#[test]
+fn a_malformed_matches_row_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path());
+    // The baseline without the bad row.
+    let good = rows(&page(&server, "/"));
+    assert!(!good.is_empty());
+    // A bad row on day A (2026-12-01) under the current netstack prompt:
+    // `matches` is not JSON.
+    let db = dir.path().join("r.db");
+    let prompts_dir = dir.path().join("profiles");
+    let pk = judge::load_prompts(&prompts_dir, &[])
+        .unwrap()
+        .into_iter()
+        .find(|p| p.profile == "netstack")
+        .unwrap()
+        .hash;
+    let c = Connection::open(&db).unwrap();
+    c.execute(
+        "UPDATE judgements SET matches = 'not json'
+         WHERE paper_id = '2612.00003' AND profile = 'netstack'
+           AND model = ?1 AND prompt = ?2",
+        params![MODEL, pk],
+    )
+    .unwrap();
+    drop(c);
+    let html = page(&server, "/");
+    // The bad row is skipped: the page still answers 200 and shows every
+    // other flag, with only the corrupted row gone.
+    let after = rows(&html);
+    assert_eq!(after.len(), good.len() - 1, "{html}");
+    assert!(after.iter().any(|r| r.paper == "2612.00001"), "{html}");
+    assert!(
+        !after
+            .iter()
+            .any(|r| r.paper == "2612.00003" && r.profile == "netstack"),
+        "{html}"
+    );
 }
 
 #[test]
