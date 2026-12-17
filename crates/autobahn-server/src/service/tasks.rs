@@ -11,7 +11,7 @@ use super::groups::{
 };
 use super::handoffs::{agent_json, insert_handoff, newest_claim_session, slot_job, validate_agent};
 use super::memories;
-use super::projects::refuse_merged;
+use super::projects::{ProjectRef, push_key_match, refuse_merged};
 use super::workstreams::{normalize_labels, normalize_slug, set_labels};
 use super::{EventScope, OPEN_PROPOSED, Service, fts_query, new_id, push_visible};
 use crate::error::{Error, Result};
@@ -201,6 +201,99 @@ impl TaskFilter {
     fn page_size(&self) -> i64 {
         self.limit.unwrap_or(50).clamp(1, 500)
     }
+}
+
+/// A task skipped by [`Service::propose_tasks`] because it holds a live lease.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedLeasedTask {
+    pub reference: String,
+    pub lease_holder: Option<String>,
+    pub lease_expires_at: i64,
+}
+
+/// Per-project result of [`Service::propose_tasks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposeProjectReport {
+    pub project: String,
+    /// Task refs proposed (or that would be proposed under `dry_run`), in task
+    /// number order.
+    pub proposed: Vec<String>,
+    /// Matching tasks skipped because they hold a live lease, in task number
+    /// order.
+    pub skipped_leased: Vec<SkippedLeasedTask>,
+}
+
+/// Result of [`Service::propose_tasks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposeTasksReport {
+    pub label: String,
+    pub dry_run: bool,
+    pub projects: Vec<ProposeProjectReport>,
+}
+
+impl ProposeTasksReport {
+    pub fn proposed_count(&self) -> usize {
+        self.projects.iter().map(|p| p.proposed.len()).sum()
+    }
+
+    pub fn skipped_leased_count(&self) -> usize {
+        self.projects.iter().map(|p| p.skipped_leased.len()).sum()
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ProposeCandidate {
+    id: String,
+    reference: String,
+    state: String,
+    updated_at: i64,
+    lease_actor_id: Option<String>,
+    lease_holder: Option<String>,
+    lease_expires_at: Option<i64>,
+}
+
+/// Next `updated_at` timestamp for a write to a proposed task or an edit that
+/// makes a task proposed: never moves backwards, and always advances into at
+/// least the next whole second so `accept_task` (which compares at second
+/// precision) rejects a caller who read an older version.
+fn next_proposed_updated_at(before_updated_at: i64, now: i64) -> i64 {
+    now.max((before_updated_at.div_euclid(1000) + 1) * 1000)
+}
+
+async fn select_propose_candidates(
+    conn: &mut SqliteConnection,
+    project_id: &str,
+    label: &str,
+) -> Result<Vec<ProposeCandidate>> {
+    Ok(sqlx::query_as(
+        "SELECT t.id, p.key || '-' || t.number AS reference, t.state, t.updated_at, \
+                t.lease_actor_id, ln.display AS lease_holder, t.lease_expires_at \
+         FROM tasks t \
+         JOIN projects p ON p.id = t.project_id \
+         JOIN actors a ON a.id = t.created_by \
+         LEFT JOIN actor_names ln ON ln.id = t.lease_actor_id \
+         WHERE t.project_id = ?1 \
+           AND t.state IN ('backlog', 'ready') \
+           AND t.proposed = 0 \
+           AND a.files_flags = 1 \
+           AND EXISTS ( \
+               SELECT 1 FROM task_labels l \
+               WHERE l.task_id = t.id AND l.label = ?2 \
+           ) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM task_labels l \
+               WHERE l.task_id = t.id AND l.label IN ('relevant', 'not-relevant') \
+           ) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM events e \
+               WHERE e.task_id = t.id AND e.kind = 'task_accepted' \
+           ) \
+         ORDER BY t.number ASC",
+    )
+    .bind(project_id)
+    .bind(label)
+    .fetch_all(conn)
+    .await?)
 }
 
 fn check_priority(p: Option<i64>) -> Result<()> {
@@ -539,7 +632,7 @@ impl Service {
         // second, so two proposed versions never show the same second and
         // an accepter who read an older version is refused.
         let stamp = if before.proposed || reproposes {
-            now.max((before.updated_at.div_euclid(1000) + 1) * 1000)
+            next_proposed_updated_at(before.updated_at, now)
         } else {
             now.max(before.updated_at)
         };
@@ -1598,5 +1691,165 @@ impl Service {
             }
         }
         Ok(out)
+    }
+
+    /// Mark existing open tasks matching `label` proposed in `backlog`, one
+    /// write transaction per project (docs/design.md, "Research flags" ->
+    /// "Existing flags"). Admin CLI only, so it takes no actor.
+    ///
+    /// Selects tasks carrying `label` (normalized), created by an actor with
+    /// `files_flags = 1`, in `backlog` or `ready`, with `proposed = 0`, no
+    /// `task_accepted` event, and neither `relevant` nor `not-relevant`.
+    /// Matching tasks that hold a live lease (`lease_expires_at > now`) are
+    /// skipped and reported; expired leases are not treated as live and are
+    /// cleared when the task is proposed.
+    ///
+    /// When `project` is `Some`, it resolves by current key or alias
+    /// (`project_key_aliases`) and refuses a `<KEY>_MERGED` shell. When
+    /// `dry_run` is `true`, reports what would change and writes nothing.
+    pub async fn propose_tasks(
+        &self,
+        label: &str,
+        project: Option<&str>,
+        dry_run: bool,
+    ) -> Result<ProposeTasksReport> {
+        let mut normalized = normalize_labels(&[label.to_string()])?;
+        let label = normalized.pop().expect("single normalized label");
+
+        let projects: Vec<ProjectRef> = match project {
+            Some(raw) => {
+                let key = raw.trim().to_ascii_uppercase();
+                let mut conn = self.pool.acquire().await?;
+                let mut qb = QueryBuilder::<Sqlite>::new(
+                    "SELECT p.id, p.customer_id, p.key FROM projects p WHERE ",
+                );
+                push_key_match(&mut qb, &key);
+                let row: Option<(String, String, String)> =
+                    qb.build_query_as().fetch_optional(&mut *conn).await?;
+                let (id, customer_id, canonical_key) =
+                    row.ok_or_else(|| Error::NotFound(format!("project {key:?}")))?;
+                refuse_merged(&mut conn, &id).await?;
+                vec![ProjectRef {
+                    id,
+                    customer_id,
+                    key: canonical_key,
+                }]
+            }
+            None => {
+                let rows: Vec<(String, String, String)> = sqlx::query_as(
+                    "SELECT id, customer_id, key FROM projects \
+                     WHERE merged_into IS NULL ORDER BY key ASC",
+                )
+                .fetch_all(&self.pool)
+                .await?;
+                rows.into_iter()
+                    .map(|(id, customer_id, key)| ProjectRef {
+                        id,
+                        customer_id,
+                        key,
+                    })
+                    .collect()
+            }
+        };
+
+        let mut report_projects = Vec::new();
+        for p in projects {
+            if dry_run {
+                let mut conn = self.pool.acquire().await?;
+                let now = self.clock.now();
+                let candidates = select_propose_candidates(&mut conn, &p.id, &label).await?;
+                let mut proposed = Vec::new();
+                let mut skipped_leased = Vec::new();
+                for c in candidates {
+                    if c.lease_actor_id.is_some()
+                        && let Some(exp) = c.lease_expires_at
+                        && exp > now
+                    {
+                        skipped_leased.push(SkippedLeasedTask {
+                            reference: c.reference,
+                            lease_holder: c.lease_holder,
+                            lease_expires_at: exp,
+                        });
+                    } else {
+                        proposed.push(c.reference);
+                    }
+                }
+                if !proposed.is_empty() || !skipped_leased.is_empty() {
+                    report_projects.push(ProposeProjectReport {
+                        project: p.key,
+                        proposed,
+                        skipped_leased,
+                    });
+                }
+            } else {
+                let mut tx = self.write_tx().await?;
+                let now = self.clock.now();
+                let candidates = select_propose_candidates(&mut tx, &p.id, &label).await?;
+                let mut proposed = Vec::new();
+                let mut skipped_leased = Vec::new();
+                for c in candidates {
+                    if c.lease_actor_id.is_some()
+                        && let Some(exp) = c.lease_expires_at
+                        && exp > now
+                    {
+                        skipped_leased.push(SkippedLeasedTask {
+                            reference: c.reference,
+                            lease_holder: c.lease_holder,
+                            lease_expires_at: exp,
+                        });
+                        continue;
+                    }
+                    let stamp = next_proposed_updated_at(c.updated_at, now);
+                    sqlx::query(concat!(
+                        "UPDATE tasks SET proposed = 1, state = 'backlog', updated_at = ?1",
+                        ", lease_actor_id = NULL, lease_expires_at = NULL, lease_suppress_memories = 0",
+                        " WHERE id = ?2"
+                    ))
+                    .bind(stamp)
+                    .bind(&c.id)
+                    .execute(&mut *tx)
+                    .await?;
+                    let mut data = serde_json::Map::new();
+                    data.insert("reproposed".into(), json!(true));
+                    if c.state != TaskState::Backlog.as_str() {
+                        data.insert(
+                            "state".into(),
+                            json!({ "from": c.state, "to": TaskState::Backlog.as_str() }),
+                        );
+                    }
+                    self.record(
+                        &mut tx,
+                        None,
+                        EventScope {
+                            customer_id: &p.customer_id,
+                            project_id: Some(&p.id),
+                            task_id: Some(&c.id),
+                            doc_id: None,
+                        },
+                        "task_updated",
+                        data.into(),
+                    )
+                    .await?;
+                    after_lease_cleared(self, &mut tx, &c.id, None).await?;
+                    proposed.push(c.reference);
+                }
+                if !proposed.is_empty() {
+                    tx.commit().await?;
+                }
+                if !proposed.is_empty() || !skipped_leased.is_empty() {
+                    report_projects.push(ProposeProjectReport {
+                        project: p.key,
+                        proposed,
+                        skipped_leased,
+                    });
+                }
+            }
+        }
+
+        Ok(ProposeTasksReport {
+            label,
+            dry_run,
+            projects: report_projects,
+        })
     }
 }
