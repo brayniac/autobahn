@@ -528,6 +528,10 @@ pub struct PaperRowWire {
     pub unjudged_profiles: Vec<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct PapersWire {
     pub api_version: u32,
@@ -537,7 +541,7 @@ pub struct PapersWire {
     pub profiles: Vec<ProfileSummaryWire>,
     #[serde(default)]
     pub categories: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub category_matched: bool,
     #[serde(default)]
     pub page: usize,

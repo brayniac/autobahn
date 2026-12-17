@@ -2810,7 +2810,8 @@ command (`--no-mcp`, `--no-skills`) has no MCP servers or skills: job
 Headless-worker guard. After the allowlist is applied, dispatch sets
 `AUTOBAHN_WORKER=<job id>` in the worker's environment. An autobahn-client
 started with that variable set refuses `pickup`, `checkpoint`, `complete`,
-`dispatch`, `cancel_job`, `record_lead_usage` and `review_attempt`, each
+`dispatch`, `cancel_job`, `record_lead_usage`, `review_attempt` and
+`select_attempt`, each
 with an error saying the process was started by dispatch. The others
 (`list_workers`, `job_status`, `wait_job`, `extend_job` for the worker's own
 job, `subagent_usage` and `review_tier`) still work: they are read-only
@@ -2830,7 +2831,8 @@ another task succeeds at the server. The guard refuses each of them before
 any git, transcript or server call.
 
 The guard does not stop a worker calling the HTTP server's `claim_task`,
-`write_handoff`, `release_task`, `complete_task` or `review_attempt`
+`write_handoff`, `release_task`, `complete_task`, `review_attempt` or
+`select_attempt`
 directly; only the worker prompt, the server's lease checks, and (when the
 same actor holds the token) the server's own-attempt check do that. It also depends on
 the variable reaching the client, which happens only if the agent passes
@@ -9182,8 +9184,9 @@ kinds (`selections.rs`), and task 3 (AB-537): group dispatch, the resume
 pass, the group cancel and `sibling_refs` in the client
 (`crates/autobahn-client/src/groups.rs` and `sibling_refs.rs`). Task 4
 (AB-538, re-run and added slots in the client), task 6 (AB-540, export), and
-task 7 (AB-541, web UI) are implemented. Tasks 5 (`select_attempt` in the
-client) and 8 (the skills) are not. The text moved here from `docs/attempt-groups.md`
+task 7 (AB-541, web UI) and task 5 (AB-539, client `select_attempt` and
+`complete`'s group branch deletes) are implemented. Task 8 (the skills) is
+not. The text moved here from `docs/attempt-groups.md`
 (AB-518, PR #152). Bare file names are `dispatch.rs`, `supervisor.rs` and
 `complete.rs` in `crates/autobahn-client/src`, `tasks.rs`, `handoffs.rs`,
 `training.rs`, `attention.rs` and `groups.rs` in
@@ -9325,7 +9328,7 @@ Where `selections.rs` adds to or settles "Choosing":
   for groups created in the same millisecond; `get_group`
   returns `{group, attempts, selection}`.
 
-### As built: the client (AB-537, AB-538)
+### As built: the client (AB-537, AB-538, AB-539)
 
 Where the client, and the server changes made with it, add to or settle the
 design text below:
@@ -9402,6 +9405,33 @@ design text below:
   exposes MCP tools only to `codemode` scripts, whose result lists the calls
   the script made in `details.calls`. Such a result is `server` when every
   call was to a listed server, else `other`.
+- `select_attempt` on `autobahn-client` (AB-539) forwards to the server's
+  `select_attempt`, defaulting `agent` to the client's `--agent`, taking
+  Codex's `_meta["x-codex-turn-metadata"].model` over the `model` argument
+  when present, refusing in a dispatched worker (`refuse_in_worker`), and
+  deleting no branches. `SelectionAck` moved to `autobahn-types` and is
+  re-exported by `autobahn_server::model`.
+- `complete` with state `done` (AB-539) reads the task's attempt groups
+  (`list_groups` and `get_group`), ignoring newer groups that never ran
+  (`abandoned`, no attempt, every remaining slot `canceled`), matching the
+  server's `newer_group` rule. Single-job branch cleanup skips
+  `task/<ref>-<group id>-<job id>` branches. When the newest counting group
+  has no selection, or when groups cannot be read, all group branches and
+  worktrees are kept with warnings. When a selection chooses an attempt, its
+  remote branch is deleted only when its work is in the default branch (by the
+  same ancestor, `merge-tree` and `gh` PR tests as `task/<ref>`), and
+  not-chosen group branches (across all groups of the task), local group
+  branches and clean job worktrees (including detached worktrees left by
+  `forget_group_branch`, keeping any detached worktree whose `HEAD` has
+  unpushed commits beyond the attempt not in the default branch) are deleted
+  only once the chosen branch is in the
+  default branch (including when the chosen remote branch was already deleted
+  on PR merge). Not-chosen remote branches are deleted with
+  `--force-with-lease=<branch>:<attempt commit>`, keeping any branch that
+  moved since the attempt was recorded with a warning. When the newest
+  selection chose no attempt (`chosen: null`), all group branches are
+  not-chosen and deleted on `complete(done)`. Deleted remote group branches
+  are listed in `Cleanup.deleted_remote_group_branches`.
 
 ### What happens today
 
@@ -11805,6 +11835,7 @@ The app:
 | `/usage?days=N` | Notional spend over the last N UTC days, today included (default 30; 7, 30, 90 and 365 offered; 1 to 365 accepted): by project (attempts, reviews, lead sessions, the unattributed part of lead), per day by kind (chart), by kind, by model and worker, and the top 20 tasks by spend, each linked to `/t/{REF}`; and the model scorecard for the same period (see "Rollups"). |
 | `/research` | Research portal overview (mounted only when `--researcher-url` / `AUTOBAHN_RESEARCHER_URL` is configured; `docs/research-portal.md` P2a): judge activity line, 7-day / 30-day / all-time paper and flag totals, papers-per-day and flags-per-day calendar heatmaps (reusing `web/src/lib/heatmap.ts` and `theme.css` `--heat-0..4` with `/research/day/{date}` cell links), and a sortable, filterable, paginated flag table joined in-process with live `autobahn` task triage status via `Service::task_states_by_refs`. Filter form uses CSP-safe `onsubmit` + `preventDefault()` + `window.location.assign(...)`, keeping `form-action 'none'` unchanged. Served by `web/src/pages/Research.svelte`; `app::shell` emits `#autobahn-ui` (`{"research":true}`) so `Layout.svelte` (and Askama `base.html`) shows the `Research` nav tab. |
 | `/research/day/{date}` | All strong and weak research flags for one UTC submission day (`YYYY-MM-DD`, years `1000..=9999`), grouped by profile with live `autobahn` task triage status, recorded feedback, and prev/next day links. Served by `web/src/pages/ResearchDay.svelte` (mounted only when `--researcher-url` is configured). |
+| `/research/papers` | Stored arXiv papers newest submission first (`docs/research-portal.md` P2b, mounted only when `--researcher-url` is configured): search/filter form (`title`, `author`, `category` datalist, `since`, `until`) via CSP-safe `onsubmit` + `preventDefault()` + `URLSearchParams` + `window.location.assign(...)` (`form-action 'none'` unchanged), plain `<a href>` `Clear` and `Previous`/`Next` pagination, Rust-validated external arXiv links (`rel="noopener noreferrer"`), collapsible abstracts, and flagged verdicts joined in-process with live `autobahn` task triage status via `Service::task_states_by_refs` (with `exclude_projects` + defense-in-depth post-filtering on profiles, verdicts, task links, `none_profiles`, and `unjudged_profiles`, keeping public arXiv paper rows visible). Served by `web/src/pages/ResearchPapers.svelte`. |
 
 JSON endpoints, beside the pages and under the same Host check, no token:
 
@@ -11820,6 +11851,7 @@ JSON endpoints, beside the pages and under the same Host check, no token:
 | `/p/{KEY}/usage.json?days=N` | The project page's usage section: `usage` (as `/usage.json`, for the one project, top 10 tasks) and `heatmaps`. A hidden key answers 404, like a missing one. |
 | `/research.json` | The `/research` page's data (mounted only when `--researcher-url` is configured): upstream `/api/v1/overview` data joined with live `autobahn` task triage status and open flag counts, filtered by `--ui-exclude-project` (including rename/merge aliases). Errors return `application/json` `{"error": "..."}` with `400`/`404`/`501`/`502`/`503`/`504`. |
 | `/research/day.json/{date}` | The `/research/day/{date}` page's data (mounted only when `--researcher-url` is configured): upstream `/api/v1/day/{date}` grouped by profile and joined with live task triage status. |
+| `/research/papers.json` | The `/research/papers` page's data (mounted only when `--researcher-url` is configured): upstream `/api/v1/papers` filtered by `title`, `author`, `category`, `since`, `until`, `page`, `page_size` (`1..=100`), and `include_categories`, joined with live `autobahn` task triage status and post-filtered by `--ui-exclude-project` aliases across profiles, verdicts, task links, `none_profiles`, and `unjudged_profiles`. |
 
 Every page reads through the service layer: `list_projects`,
 `project_brief`, `attention`, `resolve_task`, `get_task`, `list_handoffs`,

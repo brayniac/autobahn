@@ -47,6 +47,7 @@ recorded for a commit that was not pushed.
 | `list_attempts` | autobahn | a task's worker runs and their reviews |
 | `review_tier` | autobahn-client | how deep to review a worker's run (T0, T1, T2), from its diff |
 | `review_attempt` | autobahn-client | record your verdict on a worker's run, claim by claim, with the reviewer subagent's usage since its last review |
+| `select_attempt` | autobahn-client | record which attempt of an attempt group goes forward, with its ranking and reason |
 | `subagent_usage` | autobahn-client | a subagent's cumulative token usage; not for recording a review |
 | `record_lead_usage` | autobahn-client | record a lead session's token usage for its project; see the `lead-resume` and `lead-suspend` skills |
 | `log_progress` | autobahn | a note on the task; extends your lease |

@@ -65,8 +65,8 @@ pub use autobahn_types::memory::{
 };
 pub use autobahn_types::{
     AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Detail, Handoff, HandoffAck,
-    NewAttempt, NewHandoff, NewReview, ProjectStatus, Review, ReviewAck, SiblingRef, TaskState,
-    TextSource, Verdict,
+    NewAttempt, NewHandoff, NewReview, ProjectStatus, Review, ReviewAck, SelectionAck, SiblingRef,
+    TaskState, TextSource, Verdict,
 };
 
 #[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
@@ -939,25 +939,6 @@ pub struct Selection {
     pub model: Option<String>,
     /// The task handoff written for the chosen attempt.
     pub handoff_id: Option<String>,
-    /// RFC 3339.
-    pub created_at: String,
-}
-
-/// What select_attempt recorded. The reason is not repeated.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct SelectionAck {
-    pub id: String,
-    pub group: String,
-    /// Task reference, e.g. "WEB-12".
-    pub task: String,
-    pub chosen: Option<String>,
-    pub ranking: Vec<Vec<String>>,
-    /// The task's new current handoff: from the chosen attempt, or, with
-    /// none, at the group's base when this group's previous selection wrote
-    /// the current one.
-    pub handoff_id: Option<String>,
-    /// The task's state after the selection.
-    pub task_state: String,
     /// RFC 3339.
     pub created_at: String,
 }

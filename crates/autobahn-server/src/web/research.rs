@@ -1,5 +1,6 @@
-//! `/research`, `/research.json`, `/research/day/{date}`, and
-//! `/research/day.json/{date}` handlers.
+//! `/research`, `/research.json`, `/research/day/{date}`,
+//! `/research/day.json/{date}`, `/research/papers`, and `/research/papers.json`
+//! handlers.
 //!
 //! Every HTML route and its `.json` sibling share one builder returning
 //! `Result<Data, ResearchError>`. HTML handlers render `Err` through
@@ -17,8 +18,8 @@ use axum::response::{Html, IntoResponse, Response};
 use chrono::{Datelike, Duration};
 
 use super::research_client::{
-    ActivityWire, DaySummaryWire, FlagRowWire, MAX_YEAR, MIN_YEAR, OverviewQuery, ResearchClient,
-    ResearchError, arxiv_abs_url, parse_date,
+    ActivityWire, DaySummaryWire, FlagRowWire, MAX_YEAR, MIN_YEAR, OverviewQuery, PaperVerdictWire,
+    PapersQuery, ResearchClient, ResearchError, arxiv_abs_url, parse_date,
 };
 use super::{ErrorPage, Hidden, Ui, app, usage, viewer};
 use crate::service::{LiveTaskStatus, LiveTaskTriage, Service};
@@ -26,6 +27,8 @@ use crate::service::{LiveTaskStatus, LiveTaskTriage, Service};
 const MAX_WEEKS: i64 = 156;
 const MAX_SEARCH_BYTES: usize = 200;
 const MAX_PAGE_SIZE: usize = 200;
+const DEFAULT_PAPERS_PAGE_SIZE: usize = 50;
+const MAX_PAPERS_PAGE_SIZE: usize = 100;
 
 /// HTML response error for `/research*` pages: renders `ErrorPage` with the
 /// `Research` nav tab kept visible.
@@ -266,6 +269,90 @@ fn reject_any_query(raw: Option<&str>) -> Result<(), ResearchError> {
     Ok(())
 }
 
+fn parse_papers_query(raw: Option<&str>) -> Result<PapersQuery, ResearchError> {
+    let mut q = PapersQuery::default();
+    let Some(raw) = raw else {
+        return Ok(q);
+    };
+    for pair in raw.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let k = percent_decode(k)?;
+        let v = percent_decode(v)?;
+        let trimmed = v.trim();
+        let set = (!trimmed.is_empty()).then_some(trimmed);
+        match k.as_str() {
+            "title" | "author" => {
+                if trimmed.len() > MAX_SEARCH_BYTES {
+                    return Err(ResearchError::BadRequest(format!(
+                        "{k} must be at most {MAX_SEARCH_BYTES} bytes"
+                    )));
+                }
+                let val = set.map(str::to_string);
+                if k == "title" {
+                    q.title = val;
+                } else {
+                    q.author = val;
+                }
+            }
+            "category" => {
+                q.category = set.map(str::to_string);
+            }
+            "since" => {
+                q.since = set
+                    .map(|s| parse_date(s).map_err(ResearchError::BadRequest))
+                    .transpose()?;
+            }
+            "until" => {
+                q.until = set
+                    .map(|s| parse_date(s).map_err(ResearchError::BadRequest))
+                    .transpose()?;
+            }
+            "page" => {
+                q.page = set
+                    .map(|s| {
+                        s.parse::<usize>().ok().filter(|p| *p >= 1).ok_or_else(|| {
+                            ResearchError::BadRequest(format!(
+                                "page must be a whole number from 1: {s:?}"
+                            ))
+                        })
+                    })
+                    .transpose()?;
+            }
+            "page_size" => {
+                q.page_size = set
+                    .map(|s| {
+                        s.parse::<usize>()
+                            .ok()
+                            .filter(|n| (1..=MAX_PAPERS_PAGE_SIZE).contains(n))
+                            .ok_or_else(|| {
+                                ResearchError::BadRequest(format!(
+                                    "page_size must be a whole number from 1 to {MAX_PAPERS_PAGE_SIZE}: {s:?}"
+                                ))
+                            })
+                    })
+                    .transpose()?;
+            }
+            "include_categories" => {
+                q.include_categories = set
+                    .map(|s| match s {
+                        "true" => Ok(true),
+                        "false" => Ok(false),
+                        _ => Err(ResearchError::BadRequest(format!(
+                            "include_categories must be true or false: {s:?}"
+                        ))),
+                    })
+                    .transpose()?;
+            }
+            _ => {
+                return Err(ResearchError::BadRequest(format!(
+                    "unknown parameter {k:?}"
+                )));
+            }
+        }
+    }
+    Ok(q)
+}
+
 /// Reject `?project=<hidden>` with the exact `400` status and message format
 /// that `researcher serve` returns for an unknown project (`portal::UnknownProject`),
 /// preventing existence probing (`docs/research-portal.md` Section 4.1).
@@ -299,33 +386,11 @@ fn map_day_summary(d: DaySummaryWire) -> app::ResearchDaySummary {
     }
 }
 
-fn map_flag_row(
-    f: FlagRowWire,
-    live_map: &HashMap<String, LiveTaskStatus>,
-    hidden: &Hidden,
-) -> Option<app::ResearchFlagRow> {
-    // Defense-in-depth: drop any row whose upstream project OR resolved
-    // canonical project is hidden (covers stale refs after rename/merge or
-    // an older researcher ignoring exclude_projects).
-    if f.project
-        .as_deref()
-        .is_some_and(|p| hidden.has_ignore_case(p))
-    {
-        return None;
-    }
-    let live = f.task_ref.as_deref().and_then(|r| live_map.get(r));
-    if live.is_some_and(|lt| hidden.has_ignore_case(&lt.project)) {
-        return None;
-    }
-    if live.is_none()
-        && f.task_ref
-            .as_deref()
-            .and_then(|r| r.rsplit_once('-'))
-            .is_some_and(|(k, _)| hidden.has_ignore_case(k))
-    {
-        return None;
-    }
-    let live_task = f.task_ref.as_ref().map(|raw_ref| match live {
+fn build_live_task(
+    task_ref: Option<&String>,
+    live: Option<&LiveTaskStatus>,
+) -> Option<app::ResearchLiveTask> {
+    task_ref.map(|raw_ref| match live {
         Some(lt) => {
             let inbox_href = (lt.triage == LiveTaskTriage::Proposed)
                 .then(|| format!("/p/{}?proposed=true", lt.project));
@@ -350,7 +415,42 @@ fn map_flag_row(
             href: None,
             inbox_href: None,
         },
-    });
+    })
+}
+
+fn task_ref_is_hidden(
+    task_ref: Option<&str>,
+    live: Option<&LiveTaskStatus>,
+    hidden: &Hidden,
+) -> bool {
+    if live.is_some_and(|lt| hidden.has_ignore_case(&lt.project)) {
+        return true;
+    }
+    live.is_none()
+        && task_ref
+            .and_then(|r| r.rsplit_once('-'))
+            .is_some_and(|(k, _)| hidden.has_ignore_case(k))
+}
+
+fn map_flag_row(
+    f: FlagRowWire,
+    live_map: &HashMap<String, LiveTaskStatus>,
+    hidden: &Hidden,
+) -> Option<app::ResearchFlagRow> {
+    // Defense-in-depth: drop any row whose upstream project OR resolved
+    // canonical project is hidden (covers stale refs after rename/merge or
+    // an older researcher ignoring exclude_projects).
+    if f.project
+        .as_deref()
+        .is_some_and(|p| hidden.has_ignore_case(p))
+    {
+        return None;
+    }
+    let live = f.task_ref.as_deref().and_then(|r| live_map.get(r));
+    if task_ref_is_hidden(f.task_ref.as_deref(), live, hidden) {
+        return None;
+    }
+    let live_task = build_live_task(f.task_ref.as_ref(), live);
     let arxiv_url = arxiv_abs_url(&f.paper_id);
     Some(app::ResearchFlagRow {
         day: f.day,
@@ -372,6 +472,34 @@ fn map_flag_row(
             reason: fb.reason,
             answered_at: fb.answered_at,
         }),
+    })
+}
+
+fn map_paper_verdict(
+    v: PaperVerdictWire,
+    live_map: &HashMap<String, LiveTaskStatus>,
+    hidden: &Hidden,
+    hidden_profile_names: &HashSet<String>,
+) -> Option<app::ResearchPaperVerdict> {
+    if v.project
+        .as_deref()
+        .is_some_and(|p| hidden.has_ignore_case(p))
+        || hidden_profile_names.contains(&v.profile)
+    {
+        return None;
+    }
+    let live = v.task_ref.as_deref().and_then(|r| live_map.get(r));
+    if task_ref_is_hidden(v.task_ref.as_deref(), live, hidden) {
+        return None;
+    }
+    let live_task = build_live_task(v.task_ref.as_ref(), live);
+    Some(app::ResearchPaperVerdict {
+        profile: v.profile,
+        project: v.project,
+        verdict: v.verdict,
+        summary: v.summary,
+        task_ref: v.task_ref,
+        live_task,
     })
 }
 
@@ -623,6 +751,151 @@ async fn research_day_data(
     })
 }
 
+async fn research_papers_data(
+    svc: &Service,
+    ui: &Ui,
+    raw_query: Option<&str>,
+) -> Result<app::ResearchPapersData, ResearchError> {
+    let client = client_from(ui)?;
+    let v = viewer();
+    let hidden = Hidden::load(svc, &v, ui).await.map_err(map_service_err)?;
+    let mut query = parse_papers_query(raw_query)?;
+    query.exclude_projects = hidden.sorted_keys();
+
+    let wire = client.papers(&query).await?;
+
+    let mut refs_seen = HashSet::new();
+    let refs: Vec<String> = wire
+        .items
+        .iter()
+        .flat_map(|p| p.verdicts.iter())
+        .filter_map(|verdict| verdict.task_ref.as_ref())
+        .filter(|r| refs_seen.insert((*r).clone()))
+        .cloned()
+        .collect();
+    let live_map = svc
+        .task_states_by_refs(&v, &refs)
+        .await
+        .map_err(map_service_err)?;
+
+    // Defense-in-depth: track any profile names tied to hidden projects in
+    // `wire.profiles` or `wire.items[*].verdicts` so an older researcher that
+    // ignored `exclude_projects` cannot leak them via `verdicts`,
+    // `none_profiles`, or `unjudged_profiles`.
+    let mut hidden_profile_names: HashSet<String> = wire
+        .profiles
+        .iter()
+        .filter(|p| {
+            p.project
+                .as_deref()
+                .is_some_and(|k| hidden.has_ignore_case(k))
+        })
+        .map(|p| p.name.clone())
+        .collect();
+    for item in &wire.items {
+        for verdict in &item.verdicts {
+            if verdict
+                .project
+                .as_deref()
+                .is_some_and(|k| hidden.has_ignore_case(k))
+            {
+                hidden_profile_names.insert(verdict.profile.clone());
+            }
+        }
+    }
+
+    let profiles: Vec<app::ResearchPaperProfile> = wire
+        .profiles
+        .into_iter()
+        .filter(|p| {
+            !p.project
+                .as_deref()
+                .is_some_and(|k| hidden.has_ignore_case(k))
+        })
+        .map(|p| app::ResearchPaperProfile {
+            name: p.name,
+            project: p.project,
+            title: p.title,
+        })
+        .collect();
+    let visible_profile_names: HashSet<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
+    let keep_profile_name = |name: &String| {
+        !hidden_profile_names.contains(name)
+            && (visible_profile_names.contains(name.as_str()) || !hidden.has_ignore_case(name))
+    };
+
+    let items: Vec<app::ResearchPaperRow> = wire
+        .items
+        .into_iter()
+        .map(|p| {
+            let arxiv_url = arxiv_abs_url(&p.id);
+            let verdicts = p
+                .verdicts
+                .into_iter()
+                .filter_map(|verdict| {
+                    map_paper_verdict(verdict, &live_map, &hidden, &hidden_profile_names)
+                })
+                .collect();
+            let none_profiles = p
+                .none_profiles
+                .into_iter()
+                .filter(keep_profile_name)
+                .collect();
+            let unjudged_profiles = p
+                .unjudged_profiles
+                .into_iter()
+                .filter(keep_profile_name)
+                .collect();
+            app::ResearchPaperRow {
+                id: p.id,
+                arxiv_url,
+                submitted: p.submitted,
+                submitted_day: p.submitted_day,
+                title: p.title,
+                authors: p.authors,
+                abstract_text: p.abstract_text,
+                primary_category: p.primary_category,
+                other_categories: p.other_categories,
+                verdicts,
+                none_profiles,
+                unjudged_profiles,
+            }
+        })
+        .collect();
+
+    let page = if wire.page == 0 {
+        query.page.unwrap_or(1)
+    } else {
+        wire.page
+    };
+    let page_size = if wire.page_size == 0 {
+        query.page_size.unwrap_or(DEFAULT_PAPERS_PAGE_SIZE)
+    } else {
+        wire.page_size
+    };
+
+    Ok(app::ResearchPapersData {
+        model: wire.model,
+        profiles,
+        categories: wire.categories,
+        category_matched: wire.category_matched,
+        page,
+        page_size,
+        has_more: wire.has_more,
+        items,
+        query: app::ResearchPapersQuery {
+            title: query.title,
+            author: query.author,
+            category: query.category,
+            since: query.since.map(|d| d.format("%Y-%m-%d").to_string()),
+            until: query.until.map(|d| d.format("%Y-%m-%d").to_string()),
+            page,
+            page_size: query.page_size,
+            include_categories: query.include_categories,
+        },
+    })
+}
+
 pub(super) async fn overview(
     State(svc): State<Service>,
     Extension(ui): Extension<Arc<Ui>>,
@@ -662,5 +935,27 @@ pub(super) async fn day_json(
     RawQuery(raw_query): RawQuery,
 ) -> Result<Response, ResearchJsonError> {
     let data = research_day_data(&svc, &ui, &date, raw_query.as_deref()).await?;
+    Ok(usage::json_response(&data))
+}
+
+pub(super) async fn papers(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    RawQuery(raw_query): RawQuery,
+) -> Result<Html<String>, ResearchHtmlError> {
+    let data = research_papers_data(&svc, &ui, raw_query.as_deref()).await?;
+    Ok(app::shell(
+        "research-papers.html",
+        &data,
+        ui.research_enabled(),
+    )?)
+}
+
+pub(super) async fn papers_json(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    RawQuery(raw_query): RawQuery,
+) -> Result<Response, ResearchJsonError> {
+    let data = research_papers_data(&svc, &ui, raw_query.as_deref()).await?;
     Ok(usage::json_response(&data))
 }

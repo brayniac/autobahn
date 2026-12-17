@@ -215,6 +215,25 @@ impl From<&Review> for ReviewAck {
     }
 }
 
+/// What `select_attempt` recorded. The reason is not repeated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SelectionAck {
+    pub id: String,
+    pub group: String,
+    /// Task reference, e.g. "WEB-12".
+    pub task: String,
+    pub chosen: Option<String>,
+    pub ranking: Vec<Vec<String>>,
+    /// The task's new current handoff: from the chosen attempt, or, with
+    /// none, at the group's base when this group's previous selection wrote
+    /// the current one.
+    pub handoff_id: Option<String>,
+    /// The task's state after the selection.
+    pub task_state: String,
+    /// RFC 3339.
+    pub created_at: String,
+}
+
 /// How a headless worker's run ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
