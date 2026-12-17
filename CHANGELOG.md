@@ -9,6 +9,25 @@ package when that version is new.
 
 ### Added
 
+- autobahn-server: research portal P2b (`docs/research-portal.md` Section 6
+  item 3, AB-1232). Mounts `/research/papers` and `/research/papers.json`
+  when `--researcher-url` is configured (`web/research-papers.html`,
+  `web/src/pages/ResearchPapers.svelte`, `Papers` sub-nav tab in
+  `ResearchNav.svelte`, `ts-rs` bindings in `web/src/lib/types/api.ts`, rebuilt
+  `web-dist/`). Parses and validates `title`/`author` (200-byte cap),
+  `category`, `since`/`until` (`YYYY-MM-DD`), `page`, `page_size` (`1..=100`),
+  and `include_categories` via `RawQuery` (rejecting unknown parameters and
+  caller-supplied `exclude_projects` with split HTML `ErrorPage` vs JSON
+  `{"error": "..."}` `400` responses), joins live task triage status on flagged
+  verdicts in one batched `Service::task_states_by_refs` call, constructs
+  external arXiv URLs in Rust (`https://arxiv.org/abs/{validated_id}`,
+  `rel="noopener noreferrer"`, zero `{@html}`), enforces expanded
+  `exclude_projects` aliases plus defense-in-depth post-filtering across
+  profiles, verdicts, task links, `none_profiles`, and `unjudged_profiles`
+  while keeping public paper metadata visible, and implements search/filter
+  submission via CSP-safe `onsubmit` + `preventDefault()` + `URLSearchParams` +
+  `window.location.assign` (`form-action 'none'` unchanged) with plain
+  `<a href>` `Clear` and `Previous`/`Next` pagination.
 - autobahn-server: research portal P2a (`docs/research-portal.md` Section 6
   item 2, AB-1230). Adds optional `--researcher-url <URL>` /
   `AUTOBAHN_RESEARCHER_URL` to `serve` with startup URL/SSRF validation
