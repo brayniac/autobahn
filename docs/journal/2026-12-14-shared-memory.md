@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-14
-updated: 2026-12-15
+updated: 2026-12-17
 task: AB-585
 branch: task/ab-585
 prs: [163]
@@ -24,8 +24,9 @@ Design revised in `docs/memory.md` (linked from `docs/design.md`, "Data model"
 and "Docs and concurrency") after round-1 design review (commit `2c7261f`),
 owner/lead decisions on 2026-12-14, and round-2 design review (commit
 `32ab709`). The choices in `docs/memory.md` section 11 are settled. Outcome
-open: the 13 implementation tasks are not filed or built. No Rust
-code or SQLite migration was added.
+open: Tasks 1 to 7 are built, Task 8 closed as no-go, Tasks 9 to 12 are
+canceled and Task 13 is not built. The design change itself added no Rust code
+or SQLite migration.
 
 Summary of the revised design in `docs/memory.md`:
 
@@ -315,8 +316,9 @@ met):
 
 ## Left to do
 
-- Execute Tasks 1–7 and run Stage 1 targeted replay (Task 8) before proceeding
-  to Tasks 9–12.
+- Task 13 (AB-1092). Tasks 1 to 7 shipped. Task 8 closed as no-go without a
+  replay and Tasks 9 to 12 are canceled
+  ([entry](2026-12-17-memory-stage1-replay.md)).
 - Verify Claude Code's local memory file format, auto-memory disable setting/
   env var, empty-object `--mcp-config` / `${VAR}` expansion, `ssh-agent`
   prompting behavior, Codex's per-tool approval override support, and
