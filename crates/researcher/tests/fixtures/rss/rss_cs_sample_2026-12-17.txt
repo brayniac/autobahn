@@ -1,0 +1,148 @@
+# received 2026-12-17T16:00:35Z
+# url https://rss.arxiv.org/rss/cs
+# trimmed: kept 8 representative <item> elements from 1462 verbatim
+HTTP/2 200 
+content-type: application/rss+xml
+etag: 72dd1727fe7a3e44057eb4062c78bc2d6f2aba4e60e7ecc4c764969c6283bd59
+cache-control: max-age=84200
+x-cloud-trace-context: ab69c7f7ea5d3d8287fe0f9d4bb75b88
+server: Google Frontend
+via: 1.1 google, 1.1 varnish, 1.1 varnish
+accept-ranges: bytes
+date: Thu, 17 Dec 2026 16:00:35 GMT
+age: 37437
+x-served-by: cache-lga-kjfk8660076-LGA, cache-bfi-kbfi7400044-BFI
+x-cache: HIT, HIT
+x-cache-hits: 45, 1
+x-timer: S1797523236.821039,VS0,VE11
+strict-transport-security: max-age=300
+content-length: 3076202
+
+<?xml version='1.0' encoding='UTF-8'?>
+<rss xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:content="http://purl.org/rss/1.0/modules/content/" version="2.0">
+  <channel>
+    <title>cs updates on arXiv.org</title>
+    <link>http://rss.arxiv.org/rss/cs</link>
+    <description>cs updates on the arXiv.org e-print archive.</description>
+    <atom:link href="http://rss.arxiv.org/rss/cs" rel="self" type="application/rss+xml"/>
+    <docs>http://www.rssboard.org/rss-specification</docs>
+    <language>en-us</language>
+    <lastBuildDate>Thu, 17 Dec 2026 05:36:38 +0000</lastBuildDate>
+    <managingEditor>rss-help@arxiv.org</managingEditor>
+    <pubDate>Thu, 17 Dec 2026 00:00:00 -0500</pubDate>
+    <skipDays>
+      <day>Saturday</day>
+      <day>Sunday</day>
+    </skipDays>
+    <item>
+      <title>Deep Monkey Studio: An AI-Native Platform for Programmable 3D Worlds</title>
+      <link>https://arxiv.org/abs/2612.25151</link>
+      <description>arXiv:2612.25151v1 Announce Type: new 
+Abstract: AI-assisted 3D creation requires addressable objects with data, behavior, and runtime state, together with feedback from execution. We present Deep Monkey Studio, an AI-native platform combining a modular engine, programmable scenes, and tool-driven agents. The platform connects engineering and 3D models, live data, 2D/3D editing, scripts, plugins, domain computation, physical simulation, and cross-platform delivery, making a 3D world an environment that can be constructed and operated over time. Deep Engine provides WebGPU rendering, programmable materials, render-graph scheduling, a shared resource budget, and browser/native execution interfaces. Asset, scene, and execution contracts connect these capabilities to editors and agents; agents operate through a tool gateway, revision checks, receipts, and persistent checkpoints. We articulate the design motivation from Vibe Coding to Vibe World and use industrial scenes to explain the integrated workflow. Recorded results from 86 targeted tests and engine comparisons characterize selected software behaviors and operating costs. A 1,000-object fixture records seven draw calls while exposing startup and dynamic-update costs. We discuss the environment interfaces this architecture can provide for AI for Science and world-model research, distinguishing available mechanisms from research capabilities still to be evaluated.</description>
+      <guid isPermaLink="false">oai:arXiv.org:2612.25151v1</guid>
+      <category>cs.HC</category>
+      <category>cs.SE</category>
+      <pubDate>Thu, 17 Dec 2026 00:00:00 -0500</pubDate>
+      <arxiv:announce_type>new</arxiv:announce_type>
+      <dc:rights>http://arxiv.org/licenses/nonexclusive-distrib/1.0/</dc:rights>
+      <dc:creator>Wenpeng Zhang</dc:creator>
+    </item>
+    <item>
+      <title>When chance is hard to beat: exact permutation nulls and degenerate baselines for bearing fault diagnosis and remaining useful life</title>
+      <link>https://arxiv.org/abs/2612.25159</link>
+      <description>arXiv:2612.25159v1 Announce Type: new 
+Abstract: Bearing fault diagnosis and remaining-useful-life (RUL) prediction are evaluated largely on public datasets of at most a few dozen bearings. Leakage from window-level splitting is well documented, but less is known about the reference points needed to interpret results from such small datasets. For diagnosis, we compute exact permutation nulls by enumerating all 165 (XJTU-SY) and 462 (Paderborn) class-preserving bearing labellings. With eleven bearings, meaningless labellings reach 69.1-76.4 % accuracy at the 95th percentile, depending on the model and its input. Six of our eleven attribution results fall inside their null; of the five that clear it, only three survive a Benjamini-Hochberg correction. A standard deep baseline stays inside its null on both rigs (p = 0.79, 0.72) yet identifies individual bearings at 99.5 % and 95.8 %, which suggests that it learns the bearings rather than the faults. Study-size analysis shows that detecting our strongest effect reliably takes nine bearings on Paderborn and at most seven on XJTU-SY; below seven, the exact test cannot return p &lt; 0.05. For RUL, we show that on run-to-failure data remaining-life error and total-lifetime error are exactly the same quantity. After the alarm, a constant "no life left" prediction has a lower mean absolute error than every trained estimator. RUL error magnitude alone therefore cannot support a remaining-life claim; what can be defended is a lower bound. We distil five reporting rules and publish a registry checking all 31 of our claims against their comparators.</description>
+      <guid isPermaLink="false">oai:arXiv.org:2612.25159v1</guid>
+      <category>eess.SY</category>
+      <category>cs.LG</category>
+      <category>cs.SY</category>
+      <pubDate>Thu, 17 Dec 2026 00:00:00 -0500</pubDate>
+      <arxiv:announce_type>new</arxiv:announce_type>
+      <dc:rights>http://arxiv.org/licenses/nonexclusive-distrib/1.0/</dc:rights>
+      <dc:creator>Md. Mahmudul Hasan</dc:creator>
+    </item>
+    <item>
+      <title>AI Defenders: Large Language Model Opponents for Practising Mutation Testing in Code Defenders</title>
+      <link>https://arxiv.org/abs/2612.25184</link>
+      <description>arXiv:2612.25184v1 Announce Type: new 
+Abstract: Code Defenders is a mutation testing game in which students practise writing tests and mutants by competing against each other. This interaction makes learning about testing engaging, but it also creates a dependence on suitable opponents: students need other players for self-study, and instructors need class games where opposing teams remain active and balanced. To address this problem, we integrated Large Language Models (LLMs) as attackers and defenders into Code Defenders. Generating tests is a common use case for LLMs, but that does not make them meaningful players. We therefore evaluated the LLM players, driven by gpt-5.2, in a controlled study with 24 undergraduate students, where each student played one game against another student and one game against an LLM opponent. LLM defenders achieved higher coverage and mutation scores than student defenders, while LLM attackers largely matched student attackers. Attackers reported more challenge against LLM defenders, and submitted fewer mutants, more of which no test in the study killed. The LLM usage of the entire study cost under $10, making LLM players a promising enhancement of Code Defenders for self-study and classroom use.</description>
+      <guid isPermaLink="false">oai:arXiv.org:2612.25184v1</guid>
+      <category>cs.CY</category>
+      <category>cs.SE</category>
+      <pubDate>Thu, 17 Dec 2026 00:00:00 -0500</pubDate>
+      <arxiv:announce_type>new</arxiv:announce_type>
+      <dc:rights>http://arxiv.org/licenses/nonexclusive-distrib/1.0/</dc:rights>
+      <arxiv:DOI>10.1145/3856208.3856241</arxiv:DOI>
+      <dc:creator>Aaron Prott, Gordon Fraser, Steffen Herbold</dc:creator>
+    </item>
+    <item>
+      <title>Learning to Make a Machine See: An Open-Ended Approach to Undergraduate Computer Vision Education</title>
+      <link>https://arxiv.org/abs/2612.25519</link>
+      <description>arXiv:2612.25519v1 Announce Type: new 
+Abstract: Developing AI literacy is increasingly important across computer science and STEM, as generative AI changes how students access technical knowledge, write code, and solve computational problems. These changes call for learning experiences that move beyond reproducing prescribed solutions toward problem formulation, evaluation, and critical reflection. This experience report presents the design, implementation, and evaluation of an upper-level undergraduate Computer Vision course at a liberal-arts college that combines scaffolded technical activities with open-ended, project-based learning. The course was organized around four mini-projects and an individual final project in which students formulated problems and designed, evaluated, and demonstrated computer vision systems. Peer assessment, public-facing artifacts, technical and societal readings, and responsible use of generative AI supported iterative and reflective learning. To evaluate the course, we adapted established AI literacy frameworks to an upper-level technical context and administered an anonymous retrospective post-then-pre survey measuring six constructs: Recognize, Know &amp; Understand, Use &amp; Apply, Evaluate, Create, and Navigate Ethically. Paired responses (N=18) showed significant gains in self-reported confidence across all six constructs (p&lt;0.001), while qualitative reflections highlighted the value of open-ended projects, peer learning, and connecting technical concepts with real-world applications. We also identify challenges in early scaffolding and in balancing structure with student autonomy. By sharing the course design, assignments, assessment approach, and lessons learned, this work offers a transferable model for integrating technically rigorous, reflective, and open-ended AI learning into undergraduate computing curricula.</description>
+      <guid isPermaLink="false">oai:arXiv.org:2612.25519v1</guid>
+      <category>cs.CY</category>
+      <category>cs.CV</category>
+      <pubDate>Thu, 17 Dec 2026 00:00:00 -0500</pubDate>
+      <arxiv:announce_type>new</arxiv:announce_type>
+      <dc:rights>http://creativecommons.org/licenses/by/4.0/</dc:rights>
+      <dc:creator>Tahiya Chowdhury</dc:creator>
+    </item>
+    <item>
+      <title>Quantitative Analysis of ESG Micro-Investment Strategies Using Monte Carlo Simulation</title>
+      <link>https://arxiv.org/abs/2612.25560</link>
+      <description>arXiv:2612.25560v1 Announce Type: new 
+Abstract: This dissertation investigates whether ESG (Environmental, Social, and Governance) micro-investment strategies can generate meaningful returns for UK retail investors. Round-up investing, where spare change from daily purchases is automatically invested in ESG funds, has seen growing commercial adoption, yet no peer-reviewed study has examined its performance with statistical thoroughness. Using Monte Carlo simulation with 10,000 synthetic users across UK income quintiles (1,000 scenarios each, totalling 10+ million paths), the research combines real Yahoo Finance market data with ONS household expenditure figures to model outcomes over a 5-year horizon. The project also delivers a Streamlit-based fintech web application with interactive portfolio projections. The results show an average 5-year return of approximately 36% (yearly parameter mode) with 84.6% probability of profit. Percentage returns are statistically identical across all income quintiles (p &gt; 0.05), which is partly a consequence of the model design since all quintiles share the same market parameters. The ESG round-up strategy outperforms a savings account (approximately 10.5% over 5 years with weekly deposits at 4% annual interest) while achieving returns close to the S&amp;P 500 (SPY: 14.48% annual versus ESGU: 13.29%). Walk-forward analysis achieved 75% overall predictive accuracy (15/20 correct): 15/15 under normal market conditions and 0/5 during the 2022 downturn, which is expected given the limitations of the GBM model. The research contributes a statistically validated study of round-up investing using UK household data, a fintech application, and a replicable Monte Carlo framework.</description>
+      <guid isPermaLink="false">oai:arXiv.org:2612.25560v1</guid>
+      <category>cs.CE</category>
+      <pubDate>Thu, 17 Dec 2026 00:00:00 -0500</pubDate>
+      <arxiv:announce_type>new</arxiv:announce_type>
+      <dc:rights>http://arxiv.org/licenses/nonexclusive-distrib/1.0/</dc:rights>
+      <dc:creator>David Wild</dc:creator>
+    </item>
+    <item>
+      <title>Automated Reasoning and Detection of Specious Configuration in Large Systems with Symbolic Execution</title>
+      <link>https://arxiv.org/abs/2010.06356</link>
+      <description>arXiv:2010.06356v1 Announce Type: cross 
+Abstract: Misconfiguration is a major cause of system failures. Prior solutions focus on detecting invalid settings that are introduced by user mistakes. But another type of misconfiguration that continues to haunt production services is specious configuration--settings that are valid but lead to unexpectedly poor performance in production. Such misconfigurations are subtle, so even careful administrators may fail to foresee them.
+  We propose a tool called Violet to detect such misconfiguration. We realize the crux of specious configuration is that it causes some slow code path to be executed, but the bad performance effect cannot always be triggered. Violet thus takes a novel approach that uses selective symbolic execution to systematically reason about the performance effect of configuration parameters, their combination effect, and the relationship with input. Violet outputs a performance impact model for the automatic detection of poor configuration settings. We applied Violet on four large systems. To evaluate the effectiveness of Violet, we collect 17 real-world specious configuration cases. Violet detects 15 of them. Violet also identifies 9 unknown specious configurations.</description>
+      <guid isPermaLink="false">oai:arXiv.org:2010.06356v1</guid>
+      <category>cs.SE</category>
+      <category>cs.OS</category>
+      <pubDate>Thu, 17 Dec 2026 00:00:00 -0500</pubDate>
+      <arxiv:announce_type>cross</arxiv:announce_type>
+      <dc:rights>http://creativecommons.org/licenses/by-nc-sa/4.0/</dc:rights>
+      <arxiv:journal_reference>Proceedings of the 14th USENIX Symposium on Operating Systems Design and Implementation, 2020</arxiv:journal_reference>
+      <dc:creator>Yigong Hu (Johns Hopkins University), Gongqi Huang (Johns Hopkins University), Peng Huang (Johns Hopkins University)</dc:creator>
+    </item>
+    <item>
+      <title>On the Average-case Complexity of Pattern Matching with Wildcards</title>
+      <link>https://arxiv.org/abs/1407.0950</link>
+      <description>arXiv:1407.0950v5 Announce Type: replace 
+Abstract: Pattern matching with wildcards is the problem of finding all factors of a text $t$ of length $n$ that match a pattern $x$ of length $m$, where wildcards (characters that match everything) may be present. In this paper we present a number of fast average-case algorithms for pattern matching where wildcards are restricted to either the pattern or the text, however, the results are easily adapted to the case where wildcards are allowed in both. We analyse the \textit{average-case} complexity of these algorithms and show the first non-trivial time bounds. These are the first results on the average-case complexity of pattern matching with wildcards which, as a by product, provide with first provable separation in complexity between exact pattern matching and pattern matching with wildcards in the word RAM model.</description>
+      <guid isPermaLink="false">oai:arXiv.org:1407.0950v5</guid>
+      <category>cs.DS</category>
+      <category>cs.CC</category>
+      <pubDate>Thu, 17 Dec 2026 00:00:00 -0500</pubDate>
+      <arxiv:announce_type>replace</arxiv:announce_type>
+      <dc:rights>http://creativecommons.org/licenses/by/4.0/</dc:rights>
+      <arxiv:DOI>10.1016/j.tcs.2022.04.009</arxiv:DOI>
+      <dc:creator>Carl Barton</dc:creator>
+    </item>
+    <item>
+      <title>Strong convergence rate of tamed Euler scheme for singular kinetic SDEs</title>
+      <link>https://arxiv.org/abs/2409.05706</link>
+      <description>arXiv:2409.05706v2 Announce Type: replace-cross 
+Abstract: We study a tamed Euler-type approximation for kinetic stochastic differential equations with singular drift. The proposed scheme incorporates the kinetic transport structure into the drift discretization and allows for unbounded and discontinuous coefficients through a suitable taming procedure. Under anisotropic Besov regularity assumptions on the drift, we obtain strong convergence rates for a general class of taming sequences.</description>
+      <guid isPermaLink="false">oai:arXiv.org:2409.05706v2</guid>
+      <category>math.PR</category>
+      <category>cs.NA</category>
+      <category>math.AP</category>
+      <category>math.NA</category>
+      <pubDate>Thu, 17 Dec 2026 00:00:00 -0500</pubDate>
+      <arxiv:announce_type>replace-cross</arxiv:announce_type>
+      <dc:rights>http://creativecommons.org/publicdomain/zero/1.0/</dc:rights>
+      <dc:creator>Zimo Hao, Khoa L\^e, Chengcheng Ling</dc:creator>
+    </item>
+  </channel>
+</rss>

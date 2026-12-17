@@ -1,0 +1,218 @@
+# received 2026-12-17T16:02:58Z
+# url https://export.arxiv.org/api/query?id_list=2612.25151,2612.25159,2612.25519,2612.25560,2010.06356,1407.0950,2409.05706,2612.25184,cs/0701001,cs/0701004&max_results=20
+HTTP/2 200 
+via: 1.1 google, 1.1 varnish, 1.1 varnish, 1.1 varnish
+content-type: application/atom+xml; charset=utf-8
+server: Google Frontend
+x-cloud-trace-context: 6046794c9eb0dae09c98e035ca396901
+accept-ranges: bytes
+age: 0
+date: Thu, 17 Dec 2026 16:03:02 GMT
+x-served-by: cache-lga-kjfk8660039-LGA, cache-lga-kjfk8660039-LGA, cache-lga-kjfk8660022-LGA, cache-bfi-kbfi7400072-BFI
+x-cache: MISS, MISS, MISS
+x-cache-hits: 0, 0, 0
+x-timer: S1797523378.217448,VS0,VE3898
+strict-transport-security: max-age=300
+content-length: 21834
+
+<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns="http://www.w3.org/2005/Atom">
+  <id>https://arxiv.org/api/lPTr5PIb3hX47cOiI0yUw/z/RdM</id>
+  <title>arXiv Query: search_query=&amp;id_list=2612.25151,2612.25159,2612.25519,2612.25560,2010.06356,1407.0950,2409.05706,2612.25184,cs/0701001,cs/0701004&amp;start=0&amp;max_results=20</title>
+  <updated>2026-12-17T16:03:01Z</updated>
+  <link href="https://arxiv.org/api/query?search_query=&amp;start=0&amp;max_results=20&amp;id_list=2612.25151,2612.25159,2612.25519,2612.25560,2010.06356,1407.0950,2409.05706,2612.25184,cs/0701001,cs/0701004" type="application/atom+xml"/>
+  <opensearch:itemsPerPage>20</opensearch:itemsPerPage>
+  <opensearch:totalResults>10</opensearch:totalResults>
+  <opensearch:startIndex>0</opensearch:startIndex>
+  <entry>
+    <id>http://arxiv.org/abs/cs/0701004v4</id>
+    <title>An algebraic approach to complexity of data stream computations</title>
+    <updated>2008-04-06T05:07:19Z</updated>
+    <link href="https://arxiv.org/abs/cs/0701004v4" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/cs/0701004v4" rel="related" type="application/pdf" title="pdf"/>
+    <summary>  We consider a basic problem in the general data streaming model, namely, to estimate a vector $f \in \Z^n$ that is arbitrarily updated (i.e., incremented or decremented) coordinate-wise. The estimate $\hat{f} \in \Z^n$ must satisfy $\norm{\hat{f}-f}_{\infty}\le ε\norm{f}_1 $, that is, $\forall i ~(\abs{\hat{f}_i - f_i} \le ε\norm{f}_1)$. It is known to have $\tilde{O}(ε^{-1})$ randomized space upper bound \cite{cm:jalgo}, $Ω(ε^{-1} \log (εn))$ space lower bound \cite{bkmt:sirocco03} and deterministic space upper bound of $\tildeΩ(ε^{-2})$ bits.\footnote{The $\tilde{O}$ and $\tildeΩ$ notations suppress poly-logarithmic factors in $n, \log ε^{-1}, \norm{f}_{\infty}$ and $\log δ^{-1}$, where, $δ$ is the error probability (for randomized algorithm).} We show that any deterministic algorithm for this problem requires space $Ω(ε^{-2} (\log \norm{f}_1))$ bits.</summary>
+    <category term="cs.CC" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2007-01-02T18:12:52Z</published>
+    <arxiv:comment>Revised version</arxiv:comment>
+    <arxiv:primary_category term="cs.CC"/>
+    <author>
+      <name>Sumit Ganguly</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.25184v1</id>
+    <title>AI Defenders: Large Language Model Opponents for Practising Mutation Testing in Code Defenders</title>
+    <updated>2026-10-14T08:12:08Z</updated>
+    <link href="https://arxiv.org/abs/2612.25184v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.25184v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Code Defenders is a mutation testing game in which students practise writing tests and mutants by competing against each other. This interaction makes learning about testing engaging, but it also creates a dependence on suitable opponents: students need other players for self-study, and instructors need class games where opposing teams remain active and balanced. To address this problem, we integrated Large Language Models (LLMs) as attackers and defenders into Code Defenders. Generating tests is a common use case for LLMs, but that does not make them meaningful players. We therefore evaluated the LLM players, driven by gpt-5.2, in a controlled study with 24 undergraduate students, where each student played one game against another student and one game against an LLM opponent. LLM defenders achieved higher coverage and mutation scores than student defenders, while LLM attackers largely matched student attackers. Attackers reported more challenge against LLM defenders, and submitted fewer mutants, more of which no test in the study killed. The LLM usage of the entire study cost under $10, making LLM players a promising enhancement of Code Defenders for self-study and classroom use.</summary>
+    <category term="cs.CY" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.SE" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-10-14T08:12:08Z</published>
+    <arxiv:comment>Accepted at Koli Calling 2026</arxiv:comment>
+    <arxiv:primary_category term="cs.CY"/>
+    <author>
+      <name>Aaron Prott</name>
+    </author>
+    <author>
+      <name>Gordon Fraser</name>
+    </author>
+    <author>
+      <name>Steffen Herbold</name>
+    </author>
+    <arxiv:doi>10.1145/3856208.3856241</arxiv:doi>
+    <link rel="related" href="https://doi.org/10.1145/3856208.3856241" title="doi"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.25151v1</id>
+    <title>Deep Monkey Studio: An AI-Native Platform for Programmable 3D Worlds</title>
+    <updated>2026-10-09T10:04:02Z</updated>
+    <link href="https://arxiv.org/abs/2612.25151v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.25151v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>AI-assisted 3D creation requires addressable objects with data, behavior, and runtime state, together with feedback from execution. We present Deep Monkey Studio, an AI-native platform combining a modular engine, programmable scenes, and tool-driven agents. The platform connects engineering and 3D models, live data, 2D/3D editing, scripts, plugins, domain computation, physical simulation, and cross-platform delivery, making a 3D world an environment that can be constructed and operated over time. Deep Engine provides WebGPU rendering, programmable materials, render-graph scheduling, a shared resource budget, and browser/native execution interfaces. Asset, scene, and execution contracts connect these capabilities to editors and agents; agents operate through a tool gateway, revision checks, receipts, and persistent checkpoints. We articulate the design motivation from Vibe Coding to Vibe World and use industrial scenes to explain the integrated workflow. Recorded results from 86 targeted tests and engine comparisons characterize selected software behaviors and operating costs. A 1,000-object fixture records seven draw calls while exposing startup and dynamic-update costs. We discuss the environment interfaces this architecture can provide for AI for Science and world-model research, distinguishing available mechanisms from research capabilities still to be evaluated.</summary>
+    <category term="cs.HC" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.SE" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-10-09T10:04:02Z</published>
+    <arxiv:comment>10 pages, 2 figures. Code: https://github.com/fatasia/DeepMonkey-Studio</arxiv:comment>
+    <arxiv:primary_category term="cs.HC"/>
+    <author>
+      <name>Wenpeng Zhang</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2409.05706v2</id>
+    <title>Strong convergence rate of tamed Euler scheme for singular kinetic SDEs</title>
+    <updated>2026-12-16T15:13:16Z</updated>
+    <link href="https://arxiv.org/abs/2409.05706v2" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2409.05706v2" rel="related" type="application/pdf" title="pdf"/>
+    <summary>We study a tamed Euler-type approximation for kinetic stochastic differential equations with singular drift. The proposed scheme incorporates the kinetic transport structure into the drift discretization and allows for unbounded and discontinuous coefficients through a suitable taming procedure. Under anisotropic Besov regularity assumptions on the drift, we obtain strong convergence rates for a general class of taming sequences.</summary>
+    <category term="math.PR" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="math.AP" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="math.NA" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2024-09-09T15:18:27Z</published>
+    <arxiv:comment>33 pages. This version contains only the strong convergence results; the weak convergence results appear, in full detail, in arXiv:2602.18411</arxiv:comment>
+    <arxiv:primary_category term="math.PR"/>
+    <author>
+      <name>Zimo Hao</name>
+    </author>
+    <author>
+      <name>Khoa Lê</name>
+    </author>
+    <author>
+      <name>Chengcheng Ling</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.25159v1</id>
+    <title>When chance is hard to beat: exact permutation nulls and degenerate baselines for bearing fault diagnosis and remaining useful life</title>
+    <updated>2026-10-12T06:43:04Z</updated>
+    <link href="https://arxiv.org/abs/2612.25159v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.25159v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Bearing fault diagnosis and remaining-useful-life (RUL) prediction are evaluated largely on public datasets of at most a few dozen bearings. Leakage from window-level splitting is well documented, but less is known about the reference points needed to interpret results from such small datasets. For diagnosis, we compute exact permutation nulls by enumerating all 165 (XJTU-SY) and 462 (Paderborn) class-preserving bearing labellings. With eleven bearings, meaningless labellings reach 69.1-76.4 % accuracy at the 95th percentile, depending on the model and its input. Six of our eleven attribution results fall inside their null; of the five that clear it, only three survive a Benjamini-Hochberg correction. A standard deep baseline stays inside its null on both rigs (p = 0.79, 0.72) yet identifies individual bearings at 99.5 % and 95.8 %, which suggests that it learns the bearings rather than the faults. Study-size analysis shows that detecting our strongest effect reliably takes nine bearings on Paderborn and at most seven on XJTU-SY; below seven, the exact test cannot return p &lt; 0.05. For RUL, we show that on run-to-failure data remaining-life error and total-lifetime error are exactly the same quantity. After the alarm, a constant "no life left" prediction has a lower mean absolute error than every trained estimator. RUL error magnitude alone therefore cannot support a remaining-life claim; what can be defended is a lower bound. We distil five reporting rules and publish a registry checking all 31 of our claims against their comparators.</summary>
+    <category term="eess.SY" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.LG" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-10-12T06:43:04Z</published>
+    <arxiv:comment>5 figures, 3 tables. Code, notebooks and the claim registry: https://github.com/Mahmudulmadu/when-chance-is-hard-to-beat</arxiv:comment>
+    <arxiv:primary_category term="eess.SY"/>
+    <author>
+      <name>Md. Mahmudul Hasan</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2010.06356v1</id>
+    <title>Automated Reasoning and Detection of Specious Configuration in Large Systems with Symbolic Execution</title>
+    <updated>2020-10-05T02:13:29Z</updated>
+    <link href="https://arxiv.org/abs/2010.06356v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2010.06356v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Misconfiguration is a major cause of system failures. Prior solutions focus on detecting invalid settings that are introduced by user mistakes. But another type of misconfiguration that continues to haunt production services is specious configuration--settings that are valid but lead to unexpectedly poor performance in production. Such misconfigurations are subtle, so even careful administrators may fail to foresee them.
+  We propose a tool called Violet to detect such misconfiguration. We realize the crux of specious configuration is that it causes some slow code path to be executed, but the bad performance effect cannot always be triggered. Violet thus takes a novel approach that uses selective symbolic execution to systematically reason about the performance effect of configuration parameters, their combination effect, and the relationship with input. Violet outputs a performance impact model for the automatic detection of poor configuration settings. We applied Violet on four large systems. To evaluate the effectiveness of Violet, we collect 17 real-world specious configuration cases. Violet detects 15 of them. Violet also identifies 9 unknown specious configurations.</summary>
+    <category term="cs.SE" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.OS" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2020-10-05T02:13:29Z</published>
+    <arxiv:primary_category term="cs.SE"/>
+    <arxiv:journal_ref>Proceedings of the 14th USENIX Symposium on Operating Systems Design and Implementation, 2020</arxiv:journal_ref>
+    <author>
+      <name>Yigong Hu</name>
+      <arxiv:affiliation>Johns Hopkins University</arxiv:affiliation>
+    </author>
+    <author>
+      <name>Gongqi Huang</name>
+      <arxiv:affiliation>Johns Hopkins University</arxiv:affiliation>
+    </author>
+    <author>
+      <name>Peng Huang</name>
+      <arxiv:affiliation>Johns Hopkins University</arxiv:affiliation>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/1407.0950v5</id>
+    <title>On the Average-case Complexity of Pattern Matching with Wildcards</title>
+    <updated>2026-12-16T09:52:50Z</updated>
+    <link href="https://arxiv.org/abs/1407.0950v5" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/1407.0950v5" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Pattern matching with wildcards is the problem of finding all factors of a text $t$ of length $n$ that match a pattern $x$ of length $m$, where wildcards (characters that match everything) may be present. In this paper we present a number of fast average-case algorithms for pattern matching where wildcards are restricted to either the pattern or the text, however, the results are easily adapted to the case where wildcards are allowed in both. We analyse the \textit{average-case} complexity of these algorithms and show the first non-trivial time bounds. These are the first results on the average-case complexity of pattern matching with wildcards which, as a by product, provide with first provable separation in complexity between exact pattern matching and pattern matching with wildcards in the word RAM model.</summary>
+    <category term="cs.DS" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.CC" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2014-07-03T15:29:40Z</published>
+    <arxiv:comment>Various small clarifications added. Typos fixed. Fixes a gap in a previous theorem. Added acknowledgment</arxiv:comment>
+    <arxiv:primary_category term="cs.DS"/>
+    <author>
+      <name>Carl Barton</name>
+    </author>
+    <arxiv:doi>10.1016/j.tcs.2022.04.009</arxiv:doi>
+    <link rel="related" href="https://doi.org/10.1016/j.tcs.2022.04.009" title="doi"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/cs/0701001v1</id>
+    <title>On High Spatial Reuse Link Scheduling in STDMA Wireless Ad Hoc Networks</title>
+    <updated>2007-01-02T14:14:11Z</updated>
+    <link href="https://arxiv.org/abs/cs/0701001v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/cs/0701001v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>  Graph-based algorithms for point-to-point link scheduling in Spatial reuse Time Division Multiple Access (STDMA) wireless ad hoc networks often result in a significant number of transmissions having low Signal to Interference and Noise density Ratio (SINR) at intended receivers, leading to low throughput. To overcome this problem, we propose a new algorithm for STDMA link scheduling based on a graph model of the network as well as SINR computations. The performance of our algorithm is evaluated in terms of spatial reuse and computational complexity. Simulation results demonstrate that our algorithm achieves better performance than existing algorithms.</summary>
+    <category term="cs.PF" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.NI" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2007-01-02T14:14:11Z</published>
+    <arxiv:comment>10 pages (double column), 10 figures</arxiv:comment>
+    <arxiv:primary_category term="cs.PF"/>
+    <author>
+      <name>Ashutosh Deepak Gore</name>
+    </author>
+    <author>
+      <name>Srikanth Jagabathula</name>
+    </author>
+    <author>
+      <name>Abhay Karandikar</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.25560v1</id>
+    <title>Quantitative Analysis of ESG Micro-Investment Strategies Using Monte Carlo Simulation</title>
+    <updated>2026-12-15T22:15:26Z</updated>
+    <link href="https://arxiv.org/abs/2612.25560v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.25560v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>This dissertation investigates whether ESG (Environmental, Social, and Governance) micro-investment strategies can generate meaningful returns for UK retail investors. Round-up investing, where spare change from daily purchases is automatically invested in ESG funds, has seen growing commercial adoption, yet no peer-reviewed study has examined its performance with statistical thoroughness. Using Monte Carlo simulation with 10,000 synthetic users across UK income quintiles (1,000 scenarios each, totalling 10+ million paths), the research combines real Yahoo Finance market data with ONS household expenditure figures to model outcomes over a 5-year horizon. The project also delivers a Streamlit-based fintech web application with interactive portfolio projections. The results show an average 5-year return of approximately 36% (yearly parameter mode) with 84.6% probability of profit. Percentage returns are statistically identical across all income quintiles (p &gt; 0.05), which is partly a consequence of the model design since all quintiles share the same market parameters. The ESG round-up strategy outperforms a savings account (approximately 10.5% over 5 years with weekly deposits at 4% annual interest) while achieving returns close to the S&amp;P 500 (SPY: 14.48% annual versus ESGU: 13.29%). Walk-forward analysis achieved 75% overall predictive accuracy (15/20 correct): 15/15 under normal market conditions and 0/5 during the 2022 downturn, which is expected given the limitations of the GBM model. The research contributes a statistically validated study of round-up investing using UK household data, a fintech application, and a replicable Monte Carlo framework.</summary>
+    <category term="cs.CE" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-12-15T22:15:26Z</published>
+    <arxiv:comment>Undergraduate honours dissertation, University of Liverpool, 2026. 115 pages. Supervisor: Othon Michail</arxiv:comment>
+    <arxiv:primary_category term="cs.CE"/>
+    <author>
+      <name>David Wild</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.25519v1</id>
+    <title>Learning to Make a Machine See: An Open-Ended Approach to Undergraduate Computer Vision Education</title>
+    <updated>2026-12-15T21:33:29Z</updated>
+    <link href="https://arxiv.org/abs/2612.25519v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.25519v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Developing AI literacy is increasingly important across computer science and STEM, as generative AI changes how students access technical knowledge, write code, and solve computational problems. These changes call for learning experiences that move beyond reproducing prescribed solutions toward problem formulation, evaluation, and critical reflection. This experience report presents the design, implementation, and evaluation of an upper-level undergraduate Computer Vision course at a liberal-arts college that combines scaffolded technical activities with open-ended, project-based learning. The course was organized around four mini-projects and an individual final project in which students formulated problems and designed, evaluated, and demonstrated computer vision systems. Peer assessment, public-facing artifacts, technical and societal readings, and responsible use of generative AI supported iterative and reflective learning. To evaluate the course, we adapted established AI literacy frameworks to an upper-level technical context and administered an anonymous retrospective post-then-pre survey measuring six constructs: Recognize, Know &amp; Understand, Use &amp; Apply, Evaluate, Create, and Navigate Ethically. Paired responses (N=18) showed significant gains in self-reported confidence across all six constructs (p&lt;0.001), while qualitative reflections highlighted the value of open-ended projects, peer learning, and connecting technical concepts with real-world applications. We also identify challenges in early scaffolding and in balancing structure with student autonomy. By sharing the course design, assignments, assessment approach, and lessons learned, this work offers a transferable model for integrating technically rigorous, reflective, and open-ended AI learning into undergraduate computing curricula.</summary>
+    <category term="cs.CY" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.CV" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-12-15T21:33:29Z</published>
+    <arxiv:comment>9 pages, 2 figures, Accepted to EAAI: The Symposium on Educational Advances in Artificial Intelligence at AAAI 2027</arxiv:comment>
+    <arxiv:primary_category term="cs.CY"/>
+    <author>
+      <name>Tahiya Chowdhury</name>
+    </author>
+  </entry>
+</feed>

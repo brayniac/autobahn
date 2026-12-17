@@ -1,0 +1,35 @@
+# received 2026-12-17T16:01:32Z
+# url https://export.arxiv.org/api/query?id_list=not-an-id&max_results=10
+HTTP/2 400 
+via: 1.1 google, 1.1 varnish, 1.1 varnish, 1.1 varnish
+x-cloud-trace-context: 76a6cc36007e809390208367a02a0e5c
+accept-ranges: bytes
+server: Google Frontend
+content-type: application/atom+xml; charset=utf-8
+date: Thu, 17 Dec 2026 16:01:32 GMT
+x-served-by: cache-lga-kjfk8660073-LGA, cache-lga-kjfk8660073-LGA, cache-lga-kjfk8660023-LGA, cache-bfi-kbfi7400078-BFI
+x-cache: MISS, MISS, MISS
+x-cache-hits: 0, 0, 0
+x-timer: S1797523293.544579,VS0,VE256
+strict-transport-security: max-age=300
+content-length: 860
+
+<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns="http://www.w3.org/2005/Atom">
+  <id>https://arxiv.org/</id>
+  <title>arXiv Search Results</title>
+  <updated>2026-12-17T16:01:32Z</updated>
+  <opensearch:itemsPerPage>1</opensearch:itemsPerPage>
+  <opensearch:totalResults>1</opensearch:totalResults>
+  <opensearch:startIndex>0</opensearch:startIndex>
+  <entry>
+    <id>https://arxiv.org/api/errors#incorrect_id_format_for_not-an-id</id>
+    <title>Error</title>
+    <updated>2026-12-17T16:01:32Z</updated>
+    <link href="https://arxiv.org/api/errors#incorrect_id_format_for_not-an-id" rel="alternate" type="text/html"/>
+    <summary>incorrect id format for not-an-id</summary>
+    <author>
+      <name>arXiv api core</name>
+    </author>
+  </entry>
+</feed>
