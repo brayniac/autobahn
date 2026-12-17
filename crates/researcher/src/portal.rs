@@ -329,7 +329,9 @@ pub fn parse_days_query(query: &str) -> Result<DaysQuery> {
 }
 
 /// Decode one name or value of a query string as a form sends it: `+` is
-/// a space and `%XX` a byte, and the bytes must be UTF-8.
+/// a space and `%XX` a byte, and the bytes must be UTF-8. Each `%` must be
+/// followed by exactly two ASCII hex digits, and a decoded NUL byte is
+/// rejected: both answer 400.
 pub(crate) fn decode(s: &str) -> Result<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -338,11 +340,17 @@ pub(crate) fn decode(s: &str) -> Result<String> {
         match b[i] {
             b'+' => out.push(b' '),
             b'%' => {
-                let byte = b
+                let hex = b
                     .get(i + 1..i + 3)
-                    .and_then(|h| std::str::from_utf8(h).ok())
-                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+                    .filter(|h| h.len() == 2 && h.iter().all(u8::is_ascii_hexdigit))
                     .with_context(|| format!("bad percent-encoding in {s:?}"))?;
+                // The filter above makes `hex` two ASCII hex digits, so
+                // `from_utf8` cannot fail and neither can the radix parse.
+                let byte = u8::from_str_radix(std::str::from_utf8(hex).expect("ASCII"), 16)
+                    .expect("two hex digits");
+                if byte == 0 {
+                    bail!("NUL byte in {s:?}");
+                }
                 out.push(byte);
                 i += 2;
             }
@@ -728,9 +736,9 @@ fn flags(
     model: &str,
     profiles: &[LoadedProfile],
     range: Option<(&str, &str)>,
-) -> Result<Vec<Flag>> {
+) -> Result<(Vec<Flag>, usize)> {
     if profiles.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let current = current_prompts(profiles);
     // Every day: the judgements_flags index finds the flags, a few
@@ -767,6 +775,8 @@ fn flags(
         ))
     })?;
     let mut out = Vec::new();
+    let mut bad_matches = 0usize;
+    let mut first_bad: Option<String> = None;
     for row in rows {
         let (
             submitted,
@@ -783,8 +793,19 @@ fn flags(
         if current.get(profile.as_str()) != Some(&prompt.as_str()) {
             continue;
         }
-        let matches: Vec<String> = serde_json::from_str(&matches)
-            .with_context(|| format!("matches of {paper_id} {profile}: {matches}"))?;
+        // A row whose `matches` is not a JSON array of strings is skipped
+        // and counted, so one bad row does not fail the whole page; the
+        // count is logged as a warning.
+        let matches = match serde_json::from_str::<Vec<String>>(&matches) {
+            Ok(m) => m,
+            Err(e) => {
+                bad_matches += 1;
+                if first_bad.is_none() {
+                    first_bad = Some(format!("{paper_id} {profile}: {e}"));
+                }
+                continue;
+            }
+        };
         out.push(Flag {
             day: day_of(&submitted)?,
             paper_id,
@@ -797,7 +818,14 @@ fn flags(
             task_ref,
         });
     }
-    Ok(out)
+    if let Some(first) = first_bad {
+        tracing::warn!(
+            bad_matches,
+            first,
+            "judgement rows with unparseable matches skipped (paper, profile, error of the first)"
+        );
+    }
+    Ok((out, bad_matches))
 }
 
 /// Highlight order: most matches first, then most recently judged, then
@@ -1299,6 +1327,9 @@ pub(crate) struct OverviewData {
     pub(crate) window_weeks: i64,
     pub(crate) days: Vec<DayRow>,
     pub(crate) flags: FlagPage,
+    /// Flags left out because their `matches` could not be read. Shown on
+    /// the HTML page only; the JSON API leaves such rows out silently.
+    pub(crate) skipped_flags: usize,
 }
 
 fn awaiting_for_context(
@@ -1369,7 +1400,7 @@ pub(crate) fn overview_data(
     let stored = papers_stored(db).map_err(fail)?;
     let judged =
         judged_per_day(db, ctx.model, &ctx.profiles, &from.to_string(), &before).map_err(fail)?;
-    let all = flags(db, ctx.model, &ctx.profiles, None).map_err(fail)?;
+    let (all, skipped_flags) = flags(db, ctx.model, &ctx.profiles, None).map_err(fail)?;
     let awaiting = awaiting_for_context(db, portal, &ctx, now.date_naive()).map_err(fail)?;
     let logs = set_logs(db).map_err(fail)?;
     let act = activity(db, now, &ctx.profiles, ctx.excluded_active).map_err(fail)?;
@@ -1524,6 +1555,7 @@ pub(crate) fn overview_data(
             order,
             items,
         },
+        skipped_flags,
     })
 }
 
@@ -1563,6 +1595,7 @@ fn days_page(
             " Does not reload while the table is filtered, sorted or paged.".to_string()
         },
     );
+    skipped_line(&mut h, data.skipped_flags);
 
     // Totals.
     h.push_str("<section class=volume>\n<h2>Volume</h2>\n<p class=totals>");
@@ -1634,7 +1667,7 @@ fn days_page(
     heatmap_svg(
         &mut h,
         "papers",
-        "Papers ingested per day",
+        "Papers per submission day",
         "papers",
         from,
         until,
@@ -1958,6 +1991,8 @@ pub(crate) struct DayData {
     pub(crate) activity: ActivityData,
     pub(crate) day_summary: DayRow,
     pub(crate) groups: Vec<DayGroup>,
+    /// As `OverviewData::skipped_flags`.
+    pub(crate) skipped_flags: usize,
 }
 
 /// Query and group all flags for one submission day.
@@ -1974,7 +2009,7 @@ pub(crate) fn day_data(
         .ok_or(OutOfRange)?;
     let since = day.to_string();
     let before = format!("{day}~");
-    let mut all = flags(db, ctx.model, &ctx.profiles, Some((&since, &before)))?;
+    let (mut all, skipped_flags) = flags(db, ctx.model, &ctx.profiles, Some((&since, &before)))?;
     all.sort_by(|a, b| {
         a.profile
             .cmp(&b.profile)
@@ -2082,6 +2117,7 @@ pub(crate) fn day_data(
         activity: ActivityData::from_activity(act, remaining),
         day_summary,
         groups,
+        skipped_flags,
     })
 }
 
@@ -2102,6 +2138,7 @@ fn day_page(db: &Db, portal: &Portal, day: NaiveDate, now: DateTime<Utc>) -> Res
         esc(&data.model),
         data.profiles_count,
     );
+    skipped_line(&mut h, data.skipped_flags);
     if data.groups.is_empty() {
         h.push_str("<p>No strong or weak flags.</p>\n");
     }
@@ -2118,6 +2155,17 @@ fn day_page(db: &Db, portal: &Portal, day: NaiveDate, now: DateTime<Utc>) -> Res
     }
     h.push_str("</body>\n</html>\n");
     Ok(h)
+}
+
+/// A line saying how many flags were left out of the page, when any were.
+fn skipped_line(h: &mut String, n: usize) {
+    if n > 0 {
+        let _ = writeln!(
+            h,
+            "<p class=skipped>{n} {} left out: unreadable <code>matches</code></p>",
+            if n == 1 { "flag" } else { "flags" }
+        );
+    }
 }
 
 fn flag_item(h: &mut String, f: &FlagEntry) {
@@ -2277,9 +2325,34 @@ mod tests {
             "page=x",
             "q=%zz",
             "q=%ff",
+            // A `%` needs exactly two ASCII hex digits after it, and a
+            // decoded NUL is refused.
+            "q=%+1",
+            "q=%0",
+            "q=%00",
+            "q=%zz",
+            "q=%g1",
+            "q=%4",
+            "q=%",
+            "until=10000-01-01",
         ] {
             assert!(parse_days_query(bad).is_err(), "{bad}");
         }
+        // The last day is accepted: the upper bound is `{until}~`.
+        let q = parse_days_query("until=9999-12-31").unwrap();
+        assert_eq!(q.until, NaiveDate::from_ymd_opt(9999, 12, 31));
+    }
+
+    #[test]
+    fn decode_rejects_bad_percent_encoding_and_nul() {
+        assert_eq!(decode("a%20b").unwrap(), "a b");
+        assert_eq!(decode("%41+%42").unwrap(), "A B");
+        for bad in ["%+1", "%0", "%zz", "%00", "%4", "%", "%g1"] {
+            assert!(decode(bad).is_err(), "{bad}");
+        }
+        // Uppercase and lowercase hex digits are both fine, and any
+        // non-NUL byte passes through as long as the result is UTF-8.
+        assert_eq!(decode("%c3%a9%C3%A9").unwrap(), "\u{e9}\u{e9}");
     }
 
     /// A link carries every set parameter, encoded, and decodes to the same

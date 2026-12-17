@@ -7,12 +7,33 @@ package when that version is new.
 
 ## Unreleased
 
+### Changed
+
 - autobahn-client: the worker prompt tells a worker to run the repository's
   `.autobahn/pre-handoff`, if it has one, and fix what it reports before
   writing the handoff. The prompt template version changes, so attempts record
   a new `prompt_template_version`. This repository's script checks the journal,
   the CHANGELOG, the journal index, `cargo fmt` and clippy; it does not check
   line width. (AB-1242)
+
+### Fixed
+
+- researcher 0.9.6: `researcher serve` answers 400 for a `%` in a query name
+  or value that is not followed by exactly two ASCII hex digits, on `/`,
+  `/papers` and `/api/v1`. `%+1` used to decode to the byte 0x01 and
+  answer 200 (AB-567).
+- researcher 0.9.6: `researcher serve` answers 400 for a query value that
+  decodes to a NUL byte (`%00`) on `/`, `/papers` and `/api/v1` (AB-567).
+- researcher 0.9.6: a judgement row whose `matches` is not a JSON array of
+  strings no longer makes `/`, `/day/<date>`, `/api/v1/overview` and
+  `/api/v1/day/{date}` answer 500. The row is left out and a warning names
+  the first such row. `/` and `/day/<date>` say how many flags were left
+  out; the two API routes leave the row out without saying so (AB-567).
+- researcher 0.9.6: the papers heatmap on `/` is headed "Papers per
+  submission day", since it counts papers by v1 submission day, not by
+  ingest (AB-567).
+- autobahn-server: the papers heatmap on the web UI's `/research` is headed
+  "Papers per submission day", for the same reason (AB-567).
 
 ## 0.1.30 - 2026-12-17
 

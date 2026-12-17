@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-15
-updated: 2026-12-15
+updated: 2026-12-17
 task: AB-1083
 branch: task/ab-1083
 prs: []
@@ -51,5 +51,5 @@ Let agents write, review, read and find shared memories over MCP, without changi
 
 ## Left to do
 
-- Memory 5 onward (`docs/memory.md` Section 10, items 5 to 13). Item 5 hides memories from these tools while a lease has `lease_suppress_memories`.
+- Later tasks: see [the design entry](2026-12-14-shared-memory.md).
 - `search-eval` asks for docs only, so it does not measure the order of memories.
