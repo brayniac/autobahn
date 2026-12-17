@@ -6,8 +6,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use autobahn_server::api;
 use autobahn_server::model::{MemoryAuthority, MemoryScope, MemoryType, ProjectMerge, ts};
 use autobahn_server::service::{
-    MemoryImpact, MemoryReview, MemoryReviewAction, MemoryRoute, MergeOptions, RetractActorReport,
-    Service,
+    MemoryImpact, MemoryReview, MemoryReviewAction, MemoryRoute, MergeOptions, ProposeTasksReport,
+    RetractActorReport, Service,
 };
 
 #[derive(Parser)]
@@ -247,6 +247,26 @@ enum Cmd {
         agent: Option<String>,
         #[arg(value_enum)]
         flags: OnOff,
+    },
+    /// Mark existing open tasks carrying `--label` proposed (in backlog) so
+    /// they enter the intake inbox (docs/design.md, "Research flags" ->
+    /// "Existing flags"). Selects tasks carrying `--label`, created by an
+    /// actor with `files_flags` on, in `backlog` or `ready`, with
+    /// `proposed = 0`, no `task_accepted` event, and neither `relevant` nor
+    /// `not-relevant`. Tasks with a live lease are skipped and reported. Runs
+    /// one transaction per project and is safe to repeat. Run with `--dry-run`
+    /// first.
+    ProposeTasks {
+        /// Task label to match (e.g. `research-flag`).
+        #[arg(long, required = true, value_name = "LABEL")]
+        label: String,
+        /// Limit to one project (current key or former key alias).
+        #[arg(long, value_name = "KEY")]
+        project: Option<String>,
+        /// Report what would change and any skipped leased tasks without
+        /// writing to the database.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Set whether an actor may accept proposed tasks with accept_task:
     /// allow, or deny (for worker actors).
@@ -738,6 +758,16 @@ async fn main() -> anyhow::Result<()> {
                 .await?;
             println!("{} {}", actor.display, flags_word(on));
         }
+        Cmd::ProposeTasks {
+            label,
+            project,
+            dry_run,
+        } => {
+            let report = svc
+                .propose_tasks(&label, project.as_deref(), dry_run)
+                .await?;
+            print!("{}", format_propose_tasks(&report));
+        }
         Cmd::ActorIntake {
             handle,
             agent,
@@ -1201,6 +1231,67 @@ async fn sqlx_keys(svc: &Service) -> anyhow::Result<Vec<String>> {
             .fetch_all(svc.pool())
             .await?;
     Ok(rows.into_iter().map(|r| r.0).collect())
+}
+
+/// `propose-tasks`'s output: per-project proposed and skipped-leased lists,
+/// followed by a summary line.
+fn format_propose_tasks(r: &ProposeTasksReport) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let verb = if r.dry_run {
+        "would propose"
+    } else {
+        "proposed"
+    };
+    if r.dry_run {
+        let _ = writeln!(out, "dry run, nothing written");
+    }
+    for p in &r.projects {
+        if !p.proposed.is_empty() {
+            let noun = if p.proposed.len() == 1 {
+                "task"
+            } else {
+                "tasks"
+            };
+            let _ = writeln!(
+                out,
+                "{}: {verb} {} {noun}: {}",
+                p.project,
+                p.proposed.len(),
+                p.proposed.join(", ")
+            );
+        }
+        if !p.skipped_leased.is_empty() {
+            let noun = if p.skipped_leased.len() == 1 {
+                "task"
+            } else {
+                "tasks"
+            };
+            let _ = writeln!(
+                out,
+                "{}: skipped {} leased {noun}:",
+                p.project,
+                p.skipped_leased.len()
+            );
+            for s in &p.skipped_leased {
+                let _ = writeln!(
+                    out,
+                    "  {} (leased by {} until {})",
+                    s.reference,
+                    s.lease_holder.as_deref().unwrap_or("?"),
+                    ts::fmt(s.lease_expires_at)
+                );
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "summary (label={}): {} {verb}, {} skipped (live lease)",
+        r.label,
+        r.proposed_count(),
+        r.skipped_leased_count()
+    );
+    out
 }
 
 /// `attempt-backfill-usage`'s output: per-job status and a summary line.

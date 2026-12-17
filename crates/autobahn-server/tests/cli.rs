@@ -671,3 +671,135 @@ async fn attempt_backfill_usage_through_the_binary() {
     // Requires one of --jobs-dir or --jsonl.
     assert!(!run(&db, &["attempt-backfill-usage"]).status.success());
 }
+
+/// `propose-tasks` through the real binary (AB-546): `--dry-run`, `--project`
+/// (including former-key alias), skipped live-leased reporting, idempotency,
+/// and missing required `--label`.
+#[tokio::test]
+async fn propose_tasks_through_the_binary() {
+    use autobahn_server::model::TaskState;
+    use autobahn_server::service::{NewTask, Service};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("autobahn.db");
+    let url = format!("sqlite://{}", db.display());
+    let (res_flag, res_leased, other_flag) = {
+        let svc = Service::open(&url).await.unwrap();
+        let admin = svc.create_user("root", "Root", true).await.unwrap();
+        svc.create_customer(None, "acme", "Acme").await.unwrap();
+        for key in ["RES", "OTHER"] {
+            svc.create_project(&admin, "acme", key, key, "", None)
+                .await
+                .unwrap();
+        }
+        let (_, _) = svc.create_token("root", Some("papers"), "").await.unwrap();
+        let (papers, _) = svc
+            .set_actor_files_flags("root", Some("papers"), true)
+            .await
+            .unwrap();
+        let mk = |project: &str, title: &str, state: TaskState| NewTask {
+            project: project.into(),
+            title: title.into(),
+            state: Some(state),
+            labels: vec!["research-flag".into()],
+            ..Default::default()
+        };
+        let res_flag = svc
+            .create_task(&papers, mk("RES", "Flag 1", TaskState::Ready))
+            .await
+            .unwrap();
+        let res_leased = svc
+            .create_task(&papers, mk("RES", "Leased flag", TaskState::Backlog))
+            .await
+            .unwrap();
+        let _other_flag = svc
+            .create_task(&papers, mk("OTHER", "Other flag", TaskState::Ready))
+            .await
+            .unwrap();
+        // Give res_leased a live lease far in the future.
+        let future_ms = svc.clock().now() + 3_600_000;
+        sqlx::query("UPDATE tasks SET lease_actor_id = ?, lease_expires_at = ? WHERE id = ?")
+            .bind(&admin.id)
+            .bind(future_ms)
+            .bind(&res_leased.id)
+            .execute(svc.pool())
+            .await
+            .unwrap();
+        // Rename OTHER -> NEXT so we also exercise alias resolution via --project.
+        svc.rename_project("OTHER", "NEXT", false).await.unwrap();
+        svc.pool().close().await;
+        (
+            res_flag.reference,
+            res_leased.reference,
+            "NEXT-1".to_string(),
+        )
+    };
+
+    // Missing required --label is refused.
+    assert!(!run(&db, &["propose-tasks"]).status.success());
+
+    // --dry-run reports changes and skipped leased tasks without writing.
+    let dry = stdout(&run(
+        &db,
+        &["propose-tasks", "--label", "research-flag", "--dry-run"],
+    ));
+    assert!(dry.starts_with("dry run, nothing written\n"), "{dry}");
+    assert!(
+        dry.contains(&format!("RES: would propose 1 task: {res_flag}")),
+        "{dry}"
+    );
+    assert!(
+        dry.contains(&format!("NEXT: would propose 1 task: {other_flag}")),
+        "{dry}"
+    );
+    assert!(
+        dry.contains("RES: skipped 1 leased task:")
+            && dry.contains(&format!("  {res_leased} (leased by root until ")),
+        "{dry}"
+    );
+    assert!(
+        dry.contains("summary (label=research-flag): 2 would propose, 1 skipped (live lease)"),
+        "{dry}"
+    );
+
+    // Real run scoped to --project OTHER (former key alias for NEXT).
+    let only_next = stdout(&run(
+        &db,
+        &[
+            "propose-tasks",
+            "--label",
+            "research-flag",
+            "--project",
+            "other",
+        ],
+    ));
+    assert!(!only_next.contains("dry run"), "{only_next}");
+    assert!(
+        only_next.contains(&format!("NEXT: proposed 1 task: {other_flag}")),
+        "{only_next}"
+    );
+    assert!(!only_next.contains(&res_flag), "{only_next}");
+    assert!(
+        only_next.contains("summary (label=research-flag): 1 proposed, 0 skipped (live lease)"),
+        "{only_next}"
+    );
+
+    // Real run across all projects now proposes only RES-1 and skips RES-2.
+    let all = stdout(&run(&db, &["propose-tasks", "--label", "research-flag"]));
+    assert!(
+        all.contains(&format!("RES: proposed 1 task: {res_flag}")),
+        "{all}"
+    );
+    assert!(!all.contains(&other_flag), "{all}");
+    assert!(
+        all.contains("summary (label=research-flag): 1 proposed, 1 skipped (live lease)"),
+        "{all}"
+    );
+
+    // Second run is idempotent (0 proposed, still reports the live-leased task).
+    let again = stdout(&run(&db, &["propose-tasks", "--label", "research-flag"]));
+    assert!(
+        again.contains("summary (label=research-flag): 0 proposed, 1 skipped (live lease)"),
+        "{again}"
+    );
+}
