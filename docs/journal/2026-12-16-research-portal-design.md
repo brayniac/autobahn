@@ -52,19 +52,22 @@ open: the implementation tasks (P1, P2a, P2b, updated `AB-576`, updated
   discovery, and a workspace contract test enforce real mixed-version
   compatibility. Reopen if a third consumer needs the same wire types.
 - **Keep `tiny_http` in `researcher serve` for read-only v1, with hardening**:
-  raise `SERVE_THREADS` from `4` to `8`, cap heavy portal/API SQLite queries at
-  `4` concurrent slots (so `/stream` and `/api/v1/health` are not starved), and
-  enforce per-request SQLite `progress_handler` deadlines (`9 s` / `4.5 s` ->
-  `504`) shorter than `autobahn-server`'s `reqwest` timeouts (`10 s` / `5 s`).
+  enable `rusqlite`'s `hooks` feature, raise `SERVE_THREADS` from `4` to `8`,
+  cap heavy portal/API SQLite queries at `4` concurrent slots (so `/stream` and
+  `/api/v1/health` are not starved), and enforce panic-safe per-request SQLite
+  `progress_handler` deadlines (`9 s` / `4.5 s` -> `504`, cleared and
+  `busy_timeout` restored unconditionally after `catch_unwind` returns) shorter
+  than `autobahn-server`'s `reqwest` timeouts (`10 s` / `5 s`).
   Reopen migration to `axum` when `AB-565` (write API) lands.
 - **Wildcard paper-detail routes (`/api/v1/papers/{*id}`,
   `/research/papers/{*id}`, `/research/papers.json/{*id}`)**: old-style arXiv
   IDs contain `/` (e.g. `cs/0701001`, `crates/researcher/README.md:198`), and
   new-style IDs contain `.`; matches the existing `/d/{project}/{*path}` +
   `/d.json/{project}/{*path}` pattern in `crates/autobahn-server/src/web/mod.rs:162-164`.
-- **Two-layer `--ui-exclude-project` enforcement**: `autobahn-server` expands
-  exclusions through `Hidden::load` (renames and merges) and sends
-  `exclude_projects=...` to `researcher` so counts, heatmaps, activity, and
+- **Two-layer `--ui-exclude-project` enforcement**: extend `Hidden::load` to
+  collect all `project_key_aliases` (rename and merge aliases) for every hidden
+  project ID and send that full set in `exclude_projects=...` to `researcher`
+  so counts, heatmaps, activity, `none_profiles`, historical tables, and
   pagination never leak hidden projects; `autobahn-server` also post-filters
   after resolving `task_ref`s via `Service::task_states_by_refs` (batched,
   alias-aware, at most 2 SQLite queries per page, avoiding N+1).

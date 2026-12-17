@@ -105,7 +105,8 @@ against the tree on 2026-12-16.
     (`NoModel`) when no model is configured, `400` on invalid/unknown params or
     dates outside `MIN_YEAR = 1000..=MAX_YEAR = 9999`, and `405` on non-GET.
   - Recorded measurements in `crates/researcher/README.md` (measured on copies
-    of ~1.08M-paper databases, warm page cache): `/` median 1.06 s (0.33–4.1 s
+    of ~1.08M-paper databases; warm page cache noted for `/papers` and
+    `db.rs:308`): `/` median 1.06 s (0.33–4.1 s
     under load), `/?weeks=156` 2.2–6.4 s, `/day/<date>` 0.04–0.12 s, `/papers`
     0.002 s unfiltered, 0.70 s no-match title search, 0.71 s no-match author
     search, 0.87 s `category=cs.LG`, 0.96 s `page=20000`, 1.38 s per request
@@ -139,8 +140,10 @@ against the tree on 2026-12-16.
     `can_accept: false`, `can_claim: false`).
   - `Hidden::load` (`crates/autobahn-server/src/web/mod.rs:268-311`) enforces `--ui-exclude-project` /
     `AUTOBAHN_UI_EXCLUDE_PROJECTS` (defaulting to `--metrics-exclude-project`),
-    expanding configured keys through `svc.get_project` (project renames) and
-    `svc.keys_merged_into` (project merges).
+    currently expanding configured keys through `svc.get_project` (resolving an
+    old key to its current `p.key`) and `svc.keys_merged_into` (projects with
+    `merged_into` pointing to a hidden project), though it does not yet load
+    former rename aliases from `project_key_aliases` (addressed in Section 4.1).
 - **Security headers (`crates/autobahn-server/src/web/mod.rs:44-45,174-185`)**:
   - `Content-Security-Policy`: `default-src 'none'; script-src 'self';
     style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none';
@@ -173,7 +176,8 @@ against the tree on 2026-12-16.
     `#[cfg_attr(test, derive(ts_rs::TS))]`, generating
     `web/src/lib/types/api.ts`, enforced by `app::tests::ts_bindings_are_current`.
   - **Ported vs remaining Askama pages**: `/`, `/inbox`, `/activity`, `/usage`,
-    `/p/{key}`, `/p/{key}/about`, `/d/{project}/{*path}` (and their `.json`
+    `/p/{key}` (which exposes `/p/{key}/usage.json`, not `/p/{key}.json`),
+    `/p/{key}/about`, `/d/{project}/{*path}` (and their `.json`
     endpoints) are Svelte. Only `/t/{reference}` (`templates/web/task.html`)
     and `WebError` (`templates/web/error.html`, both extending
     `templates/web/base.html`) still use Askama. New pages must not use Askama.
@@ -203,11 +207,14 @@ requests return `405 Method Not Allowed`.
     derives) are richer than `researcher`'s raw wire payloads.
   - Instead, `crates/researcher/src/api.rs` defines the serialized response
     types and `crates/autobahn-server/src/web/research_client.rs` defines the
-    deserialized client types. A workspace contract test (following
-    `crates/researcher/tests/contract.rs`) starts an in-process
-    `researcher::stream::Server`, exercises every `/api/v1/*` endpoint through
-    `autobahn-server`'s client, and includes fixture tests for older payloads
-    (missing optional fields) and newer payloads (extra unknown fields).
+    deserialized client types. A workspace contract test in
+    `crates/researcher/tests/` (where `autobahn-server` is already a
+    dev-dependency alongside `crates/researcher/tests/contract.rs`, avoiding a
+    reverse dev-dependency in `crates/autobahn-server/Cargo.toml`) starts an
+    in-process `researcher::stream::Server`, exercises every `/api/v1/*`
+    endpoint through `autobahn-server`'s client, and includes fixture tests for
+    older payloads (missing optional fields) and newer payloads (extra unknown
+    fields).
   - **Reopen condition**: move wire types to `autobahn-types` (or a dedicated
     `researcher-types` crate) if a third consumer (e.g., `autobahn-client` or a
     CLI) needs the same `/api/v1/*` structs and schema drift occurs despite the
@@ -229,16 +236,21 @@ requests return `405 Method Not Allowed`.
   {
     "api_version": 1,
     "error": {
-      "code": "bad_request | not_found | no_model | method_not_allowed | timeout | busy | internal",
+      "code": "bad_request | not_found | unknown_route | no_model | method_not_allowed | timeout | busy | internal",
       "message": "human-readable detail"
     }
   }
   ```
-  Status mapping: `400` (`bad_request`), `404` (`not_found`), `405`
-  (`method_not_allowed`), `503` (`no_model`, or `busy` with `Retry-After: 1`),
-  `504` (`timeout`), `500` (`internal`).
+  Status mapping: `400` (`bad_request`), `404` (`not_found` exclusively for a
+  missing resource such as an unknown paper ID; `unknown_route` for an
+  unrecognized `/api/v1/*` path so `autobahn-server` can distinguish a missing
+  paper from an endpoint not yet implemented by an older `researcher serve`;
+  note pre-P1 `researcher serve` returns plain-text `404` per
+  `crates/researcher/src/stream.rs:377-383`), `405` (`method_not_allowed`),
+  `503` (`no_model`, or `busy` with `Retry-After: 1`), `504` (`timeout`),
+  `500` (`internal`).
 
-### 2.2 Common query parameters
+### 2.2 Common query parameters and field conventions
 
 - `exclude_projects`: optional comma-separated list of autobahn project keys
   (case-insensitive, trimmed; e.g. `exclude_projects=SECRET,OLD_SECRET`).
@@ -247,7 +259,18 @@ requests return `405 Method Not Allowed`.
   `/api/v1/digest`, `/api/v1/feedback`). `researcher` drops matching profiles
   (those whose `autobahn` key matches any entry, case-insensitively) **before**
   computing counts, heatmaps, filter lists, pagination, verdicts, digest items,
-  or feedback statistics.
+  or feedback statistics. On endpoints that read historical tables
+  (`/api/v1/papers/{*id}`, `/api/v1/digest`, `/api/v1/feedback`), rows are
+  scoped to the currently loaded visible profiles (at minimum whenever
+  `exclude_projects` is non-empty) so a profile previously associated with a
+  hidden project and later removed or renamed in `profiles-repo` cannot leak
+  historical verdicts or statistics.
+- Nullable `"project"` (`string | null`): across every profile, flag, verdict,
+  posted, digest, and feedback object below, `"project"` is the profile's
+  configured `autobahn` key or `null` when `autobahn = None`. Endpoints **must
+  not** copy `portal.rs:916-921`'s fallback of substituting the profile name
+  for an unset project key (which would produce broken `/p/<profile>` links and
+  could collide with an excluded project key).
 - Unknown query parameters return `400 bad_request` (matching existing
   `portal::parse_days_query` and `papers::parse_query` behaviour).
 
@@ -412,6 +435,13 @@ both in parallel and degrade gracefully when talking to an older `researcher`.
     }
   }
   ```
+- **Stale crashed runs and URL hygiene**: if a `judge` or `daily` process is
+  killed with `SIGKILL` before recording `finished_at`, `/api/v1/runs` treats
+  an unfinished row whose `updated_at` is older than a staleness threshold
+  (e.g. 30 minutes for `judge`, 6 hours for `daily`) as stale/abandoned rather
+  than reporting it in `current` indefinitely. Before storing or returning
+  `runs.url`, strip any userinfo (`user:pass@`) so credentials never appear in
+  SQLite or the portal.
 - **Performance constraint on `mirror`**: `mirror::status`
   (`crates/researcher/src/mirror.rs:689`) calls `mirror::wanted`
   (`mirror.rs:357`), which joins `papers`, `paper_categories`, `gcs_objects`
@@ -470,7 +500,7 @@ Backs `/research/papers`, sharing the query builder in
   - `include_categories`: `true | false` (default `true`; populates the
     category dropdown via `papers::categories` recursive index seek).
   - `exclude_projects`: omits excluded profiles from `profiles`, `verdicts`,
-    and `unjudged_profiles`.
+    `none_profiles`, and `unjudged_profiles`.
 - **Response** (`200 OK`, or `503 no_model`):
   ```json
   {
@@ -600,7 +630,10 @@ Backs `/research/digest`.
 
 - **Query params**:
   - `date`: `YYYY-MM-DD` (default: newest date present in `digested`; `mode=pending`
-    returns `digest::pending(db, model)` for flags not yet digested).
+    returns flags not yet digested, with `"date": null` and `"digest_date": null`
+    on each item — note `digest::pending` at `crates/researcher/src/digest.rs:41-55`
+    currently selects `j.reason` but neither `j.mechanism` nor `j.prompt`, so
+    `AB-577a` extends or replaces that query to include them).
   - `project`: optional project key or profile name filter.
   - `exclude_projects`.
 - **Response** (`200 OK`, or `503 no_model`):
@@ -731,20 +764,30 @@ Backs `/research/feedback`.
        atomic in-flight counter / semaphore capped at `4` (returning `503 busy`
        with `Retry-After: 1` immediately when saturated) so at least 4 threads
        remain available for `/stream` and `/api/v1/health`.
-    2. **SQLite query deadline via `progress_handler`**: attach a per-request
-       `rusqlite::Connection::progress_handler` (invoked every ~10,000 VM ops)
-       that checks `Instant::now() >= deadline` and returns `true` to raise
-       `SQLITE_INTERRUPT`, clearing the handler before returning the connection
-       to the loop. Set deadlines slightly shorter than `autobahn-server`'s
-       client timeout (9 s for `/api/v1/overview` and `/api/v1/papers`, 4.5 s
-       for `/api/v1/day/*`, `/api/v1/papers/*`, `/api/v1/runs`,
-       `/api/v1/digest`, `/api/v1/feedback`; no short deadline on `/stream`).
-       Map `ErrorCode::OperationInterrupted` to `504 timeout`. This prevents a
-       slow query from burning CPU/disk after `autobahn-server` has timed out.
-    3. **Shorter `busy_timeout` for API threads**: keep 30 s for `/stream` (or
-       drop to 5 s on API queries before running the query and restore) so a
-       blocked WAL checkpoint surfaces `503 busy` before `autobahn-server`'s
-       HTTP timeout.
+    2. **SQLite query deadline via `progress_handler` (panic-safe)**: enable
+       the `"hooks"` feature on `rusqlite` in `crates/researcher/Cargo.toml`
+       (`features = ["bundled", "hooks"]`; `Connection::progress_handler` is
+       `#[cfg(feature = "hooks")]` and takes `&mut self`), change
+       `stream::respond` (or a thin worker-loop wrapper around it) to accept
+       `&mut Db`, and attach a per-request `progress_handler` (invoked every
+       ~10,000 VM ops) checking `Instant::now() >= deadline` and returning
+       `true` to raise `SQLITE_INTERRUPT`. Because `stream.rs:310-316` wraps
+       `respond` in `std::panic::catch_unwind` and reuses the worker thread's
+       `Connection`, clear the handler (`progress_handler(0, None::<fn() -> bool>)`)
+       and restore `busy_timeout(30 s)` **unconditionally after `catch_unwind`
+       returns** (outside the panic boundary, or via a `Drop` guard on `&mut Db`)
+       so a panic never leaves a stale deadline poisoning subsequent `/stream`
+       or API requests on that thread. Set deadlines slightly shorter than
+       `autobahn-server`'s client timeout (`9 s` for `/api/v1/overview` and
+       `/api/v1/papers`, `4.5 s` for `/api/v1/day/*`, `/api/v1/papers/*`,
+       `/api/v1/runs`, `/api/v1/digest`, `/api/v1/feedback`; no short deadline
+       on `/stream`), mapping `ErrorCode::OperationInterrupted` to
+       `504 timeout`. This prevents a slow query from burning CPU/disk after
+       `autobahn-server` has timed out.
+    3. **Shorter `busy_timeout` for API threads**: keep 30 s for `/stream`,
+       dropping to 5 s for API queries and restoring to 30 s unconditionally
+       after `catch_unwind` returns so a blocked WAL checkpoint surfaces
+       `503 busy` before `autobahn-server`'s HTTP timeout.
 - **Reopen condition for migrating `researcher serve` to `axum`**: migrate when
   `AB-565` (write API) introduces authenticated write endpoints, body size
   limits, Tower middleware, or streaming/SSE needs where `tiny_http`'s
@@ -764,7 +807,10 @@ optional flag:
 `api::Config` (`crates/autobahn-server/src/api.rs`) carries
 `pub researcher_url: Option<String>`. `crates/autobahn-server/Cargo.toml` moves
 `reqwest` from `[dev-dependencies]` to `[dependencies]` (`default-features =
-false`, `features = ["json", "rustls"]` matching workspace `reqwest 0.13.5`).
+false`, `features = ["json", "query", "rustls"]` matching workspace
+`reqwest 0.13.5`, where `RequestBuilder::query` requires the `"query"` feature),
+and adds `ca-certificates` to `[package.metadata.deb] depends` so `https://`
+`--researcher-url` targets verify cleanly on minimal Debian hosts.
 
 When `researcher_url` is `Some(_)`, `web::router` (`crates/autobahn-server/src/web/mod.rs`)
 mounts these read-only GET/HEAD routes inside the existing `api::host_allowed` +
@@ -773,7 +819,7 @@ CSP middleware:
 | HTML route | Matching `.json` endpoint | Vite shell (`web/*.html`) | Svelte component | Upstream `researcher` call(s) |
 | --- | --- | --- | --- | --- |
 | `/research` | `/research.json` | `research.html` | `Research.svelte` | `GET /api/v1/overview` + parallel `GET /api/v1/runs` |
-| `/research/day/{date}` | `/research/day/{date}.json` | `research-day.html` | `ResearchDay.svelte` | `GET /api/v1/day/{date}` |
+| `/research/day/{date}` | `/research/day.json/{date}` | `research-day.html` | `ResearchDay.svelte` | `GET /api/v1/day/{date}` |
 | `/research/papers` | `/research/papers.json` | `research-papers.html` | `ResearchPapers.svelte` | `GET /api/v1/papers` |
 | `/research/papers/{*id}` | `/research/papers.json/{*id}` | `research-paper.html` | `ResearchPaper.svelte` | `GET /api/v1/papers/{*id}` |
 | `/research/digest` | `/research/digest.json` | `research-digest.html` | `ResearchDigest.svelte` | `GET /api/v1/digest` |
@@ -781,17 +827,26 @@ CSP middleware:
 
 Design details:
 
-- **One builder per page (`app.rs` rule)**: every HTML route and its `.json`
-  sibling call the same `async fn research_*_data(svc, ui, ...) -> Result<..., WebError>`
-  function; HTML handlers wrap it with `app::shell`, JSON handlers return
-  `usage::json_response`. All view structs derive `#[cfg_attr(test, derive(ts_rs::TS))]`,
-  are registered in `app::tests::bindings()`, and compile into
-  `web/src/lib/types/api.ts`.
-- **Wildcard paper IDs**: `/research/papers/{*id}` and
-  `/research/papers.json/{*id}` mirror `/d/{project}/{*path}` and
-  `/d.json/{project}/{*path}` (`crates/autobahn-server/src/web/mod.rs:162-164`) so old-style arXiv IDs
-  containing `/` (`cs/0701001`) and new-style IDs containing `.` (`2612.00001`)
-  route cleanly without `%2F` issues or `.json` suffix collisions.
+- **One builder per page (`app.rs` rule) with split HTML/JSON error responses**:
+  every HTML route and its `.json` sibling call the same
+  `async fn research_*_data(svc, ui, ...) -> Result<..., ResearchError>`
+  builder. HTML handlers wrap `Ok(data)` with `app::shell` and render
+  `Err(e)` via `ErrorPage` (carrying `research_enabled: true` and HTTP status
+  `400`/`404`/`501`/`502`/`503`/`504`); `.json` handlers wrap `Ok(data)` with
+  `usage::json_response` and render `Err(e)` as `application/json`
+  `{ "error": "..." }` with the same status (not via `WebError`, whose
+  `IntoResponse` at `web/mod.rs:224-260` unconditionally renders HTML). All
+  view structs derive `#[cfg_attr(test, derive(ts_rs::TS))]`, are registered in
+  `app::tests::bindings()`, and compile into `web/src/lib/types/api.ts`.
+- **Route syntax (`matchit 0.8` + wildcard paper IDs)**: Axum 0.8's `matchit`
+  router forbids static suffixes after a path parameter (`/{date}.json` panics
+  at startup with `InvalidParamSegment`), so `.json` sits on the static
+  segment: `/research/day.json/{date}`, `/research/papers/{*id}`, and
+  `/research/papers.json/{*id}` — matching `/d/{project}/{*path}` and
+  `/d.json/{project}/{*path}` (`crates/autobahn-server/src/web/mod.rs:162-164`).
+  The wildcard `{*id}` also handles old-style arXiv IDs containing `/`
+  (`cs/0701001`) and new-style IDs containing `.` (`2612.00001`) cleanly
+  without `%2F` issues or `.json` suffix collisions.
 - **When `--researcher-url` is unset**: `/research*` routes are **not**
   registered in `web::router`. Requests to `/research` hit `api::router`'s
   authenticated fallback (`401` without a bearer token, `404` with one),
@@ -848,13 +903,19 @@ task and inbox state in-process without N+1 queries:
        waiting in the project's inbox; links to `/t/{canonical_ref}` and the
        project's inbox `/p/{project}?proposed=true`.
      - `accepted`: `task_accepted` event (or non-proposed task labelled
-       `relevant`), alongside its live workflow `state` (`backlog`, `ready`,
-       `in_progress`, `review`, `blocked`, `done`).
+       `relevant` and not also labelled `not-relevant`), alongside its live
+       workflow `state` (`backlog`, `ready`, `in_progress`, `review`,
+       `blocked`, `done`, or `canceled` if a previously accepted task was
+       later canceled).
      - `declined`: `task_updated` with `declined: true`, or `proposed &&
-       state == Canceled`, or `done` labelled `not-relevant`.
+       state == Canceled`, or `done` labelled `not-relevant` (and not also
+       labelled `relevant`).
      - `open`: open non-proposed task with no accept/decline signal (e.g.
        posted before the actor was held via `AB-551`).
-     - `closed`: `done` or `canceled` with no relevant/not-relevant signal.
+     - `closed`: `done` or `canceled` with no unambiguous relevant/not-relevant
+       signal (including a legacy `done` task carrying both `relevant` and
+       `not-relevant` labels, matching `post::answer` at
+       `crates/researcher/src/post.rs:1118-1125`).
    - `canonical_ref`: always displayed and linked as `/t/{canonical_ref}` even
      if `researcher.db` still holds a pre-rename or pre-merge ref.
    - **Missing tasks**: if `task_ref` is absent from `autobahn.db` (e.g.,
@@ -897,8 +958,10 @@ task and inbox state in-process without N+1 queries:
     tests pass unchanged.
 - For the remaining Askama template `crates/autobahn-server/templates/web/base.html`
   (used by `TaskPage` and `ErrorPage`), add `research_enabled: bool` to both
-  structs and conditionally render `<a href="/research">Research</a>` in
-  `base.html` so clicking from `/research` into `/t/{ref}` does not hide the
+  structs (threading `research_enabled` into `WebError` / `ResearchError` so
+  `ErrorPage` knows whether to show the tab) and conditionally render
+  `<a href="/research">Research</a>` in `base.html` so clicking from
+  `/research` into `/t/{ref}` or hitting an error page does not hide the
   `Research` tab. (Removed automatically when `/t/{ref}` is ported to Svelte.)
 
 ### 3.4 CSP compatibility
@@ -953,19 +1016,26 @@ default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; base-ur
   `HEAD` only, `405` otherwise), using `viewer()`. Any network client able to
   reach `autobahn-server`'s listen port can view `/research/*`.
 - **`--ui-exclude-project` enforcement (two layers)**:
-  1. **Upstream filtering**: `autobahn-server` calls `Hidden::load(&svc, &v, &ui)`
-     (resolving configured keys, renamed current keys, and merged-into keys)
-     and passes the sorted key set as `exclude_projects=...` to `researcher`.
-     `researcher` excludes matching profiles before computing totals, daily
-     flag/judged counts, activity counts, filter dropdowns, pagination,
-     verdicts, digest rows, and feedback stats. This keeps pagination counts
-     accurate and prevents totals or heatmaps from leaking hidden projects.
+  1. **Full alias expansion & upstream filtering**: extend `Hidden::load`
+     (`crates/autobahn-server/src/web/mod.rs:268-311`) via a `Service` helper
+     to also collect every `project_key_aliases.key` row belonging to each
+     hidden project ID (both `merged = 0` rename aliases and `merged = 1`
+     merge aliases, including former rename aliases of projects merged into a
+     hidden project — closing the gap where `svc.keys_merged_into` alone misses
+     `OLD -> SECRET` renames). `autobahn-server` passes this complete sorted
+     key set as `exclude_projects=...` to `researcher`. `researcher` excludes
+     matching profiles before computing totals, daily flag/judged counts,
+     activity counts, filter dropdowns, pagination, verdicts, `none_profiles`,
+     `unjudged_profiles`, digest rows, and feedback stats — and scopes
+     historical tables (`/api/v1/papers/{*id}`, `/api/v1/digest`,
+     `/api/v1/feedback`) to currently loaded visible profiles so removed or
+     renamed hidden profiles cannot leak historical rows.
   2. **Query-parameter rejection**: if a request passes `?project=SECRET` (or
      a former/merged alias of `SECRET`) on `/research`, `/research/digest`, or
      `/research/feedback`, `autobahn-server` checks `hidden.has(&normalized)`
-     before or alongside upstream lookup and returns the same `400` /
-     not-found error as for a nonexistent project key, preventing existence
-     probing.
+     before upstream lookup and returns the **identical** `400 Bad Request`
+     status and message format as upstream returns for a nonexistent project
+     key, preventing existence probing.
   3. **Defense-in-depth post-filtering**: after joining `task_ref`s via
      `Service::task_states_by_refs`, `autobahn-server` drops any row whose
      resolved canonical project **or** upstream `project` field is in `Hidden`.
@@ -995,7 +1065,8 @@ default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; base-ur
     fragment (`#`).
   - Path must be empty or `/` (normalized by stripping trailing `/`).
   - Reject link-local / cloud metadata IPs (`169.254.0.0/16`, `fe80::/10`,
-    `fd00:ec2::254`).
+    `fd00:ec2::254`, IPv4-mapped IPv6 equivalents such as `::ffff:169.254.0.0/112`
+    via `v6.to_ipv4_mapped()`) and unspecified addresses (`0.0.0.0`, `::`).
   - Log a startup `tracing::warn!` if the scheme is `http` and the host is not
     loopback (`localhost`, `127.0.0.1`, `::1`).
 - **Per-request defenses (`ResearchClient`)**:
@@ -1007,9 +1078,10 @@ default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; base-ur
     template + parsed, typed, validated parameters:
     - `{date}` parsed as `chrono::NaiveDate` (`1000..=9999`) and formatted as
       `%Y-%m-%d`.
-    - `{*id}` validated strictly against arXiv ID syntax matching
-      `folder_and_stem` (`crates/researcher/src/gcs.rs:113-131`): either
-      new-style `YYYY.NNNN[N]` (4 digits, `.`, 4–5 digits) or old-style
+    - `{*id}` validated strictly against unversioned arXiv ID syntax matching
+      `profile::is_arxiv_id` (`crates/researcher/src/profile.rs:245-262`,
+      without any `vN` version suffix since `papers.id` is unversioned): either
+      new-style `YYMM.NNNN[N]` (4 digits, `.`, 4–5 digits) or old-style
       `<archive>/NNNNNNN` (`[a-z-]+`, `/`, 7 digits; optionally
       `<archive>.<SUB>/NNNNNNN`), rejecting `..`, `%`, `?`, `#`, whitespace,
       control characters, and leading/trailing `/`.
@@ -1039,9 +1111,9 @@ default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; base-ur
 | `researcher` timeout or `504` | `504 Gateway Timeout` suggesting a narrower filter/date range | `504` JSON `{ "error": "..." }` |
 | `researcher` `503` (`no_model` or `busy`) | `503 Service Unavailable` forwarding the actionable message | `503` JSON `{ "error": "..." }` |
 | `researcher` `400` (`bad_request`) | `400 Bad Request` with validation message | `400` JSON `{ "error": "..." }` |
-| `researcher` `404` on primary resource (e.g. unknown paper ID) | `404 Not Found` | `404` JSON `{ "error": "..." }` |
-| `researcher` `404` on **optional sub-endpoint** (`/api/v1/runs` called from `/research`) | **`200 OK` partial render**: overview/heatmaps/flags render normally with `runs: null` and a muted note ("Run status requires a newer `researcher serve`") | `200 OK` with `runs: null`, `runs_note: "..."` |
-| `researcher` `404` on newer standalone page (`/research/digest`, `/research/feedback`, `/research/papers/{*id}` against older `researcher`) | `501 Not Implemented` (or `503`) stating that this view requires a newer `researcher serve` | Same status with JSON `{ "error": "..." }` |
+| `researcher` `404` with `code: "not_found"` on primary resource (e.g. unknown paper ID) | `404 Not Found` | `404` JSON `{ "error": "..." }` |
+| `researcher` `404` (`code: "unknown_route"` or non-JSON `404` from pre-P1 `researcher`) on **optional sub-endpoint** (`/api/v1/runs` called from `/research`) | **`200 OK` partial render**: overview/heatmaps/flags render normally with `runs: null` and a muted note ("Run status requires a newer `researcher serve`") | `200 OK` with `runs: null`, `runs_note: "..."` |
+| `researcher` `404` (`code: "unknown_route"` or non-JSON `404` from older `researcher`) on standalone page (`/research/digest`, `/research/feedback`, `/research/papers/{*id}`) | `501 Not Implemented` stating that this view requires a newer `researcher serve` | `501` JSON `{ "error": "..." }` |
 | `researcher` `500`, `3xx`, invalid JSON, or `>16 MiB` body | `502 Bad Gateway` (details logged via `tracing::warn!`, generic message shown) | `502` JSON `{ "error": "..." }` |
 
 - **Fault isolation**: no existing `autobahn-server` handler (`/`, `/inbox`,
@@ -1093,10 +1165,10 @@ lead files the new tasks and updates `AB-576` and `AB-577`.)
 ```
 P1 (researcher JSON API v1: health, overview, day, papers)
  ├──► P2a (autobahn-server client, --researcher-url, batch task join, /research + /research/day)
- │     ├──► P2b (autobahn-server /research/papers Svelte page)
- │     └──► AB-576 (runs table + /api/v1/runs + Runs/Mirror section on /research)
- └──► AB-577a (researcher /api/v1/papers/{*id}, /api/v1/digest, /api/v1/feedback)
-       └──► AB-577b (autobahn-server Svelte pages for paper detail, digest, feedback)
+ │     ├──► P2b (autobahn-server /research/papers Svelte page) ──┐
+ │     └──► AB-576 (runs table + /api/v1/runs + Runs/Mirror)    │
+ └──► AB-577a (researcher /api/v1/papers/{*id}, digest, feedback)├──► AB-577b (autobahn-server paper detail, digest, feedback)
+                                                                │     (depends on AB-577a, P2a, and P2b)
 ```
 
 ### Task breakdown
@@ -1107,41 +1179,52 @@ P1 (researcher JSON API v1: health, overview, day, papers)
      new JSON endpoints share one query/filter/sort layer.
    - Add `crates/researcher/src/api.rs` and route `/api/v1/health`,
      `/api/v1/overview`, `/api/v1/day/{date}`, and `/api/v1/papers` in
-     `stream::respond` (returning `api_version: 1`, standard error envelope,
-     `exclude_projects` filtering before counts/pagination/activity, and
-     `task_ref` on flagged paper verdicts).
-   - Harden `stream::Server`: raise `SERVE_THREADS` to `8` with a 4-slot cap
-     on heavy portal/API queries (leaving threads free for `/stream` and
-     `/api/v1/health`), and enforce SQLite `progress_handler` deadlines
-     (`9 s` / `4.5 s` -> `504 timeout`).
+     `stream::respond` (returning `api_version: 1`, standard error envelope
+     including distinct `not_found` vs `unknown_route`, nullable `project`,
+     `exclude_projects` filtering before counts/pagination/activity including
+     `none_profiles`, and `task_ref` on flagged paper verdicts).
+   - Harden `stream::Server`: enable `rusqlite` `features = ["bundled", "hooks"]`,
+     raise `SERVE_THREADS` to `8` with a 4-slot cap on heavy portal/API queries
+     (leaving threads free for `/stream` and `/api/v1/health`), and enforce
+     panic-safe SQLite `progress_handler` deadlines (`9 s` / `4.5 s` ->
+     `504 timeout`) and 5 s API `busy_timeout`, unconditionally clearing the
+     handler and restoring `busy_timeout(30 s)` after `catch_unwind` returns.
    - Tests: unit + HTTP integration tests covering every query parameter,
-     `exclude_projects`, `NoModel` `503`, `400` errors, `progress_handler`
-     interruption, and non-regression of `/`, `/day/<date>`, `/papers`, and
-     `/stream`.
+     `exclude_projects`, `NoModel` `503`, `400`/`unknown_route` errors,
+     `progress_handler` interruption + post-panic thread reuse, and
+     non-regression of `/`, `/day/<date>`, `/papers`, and `/stream`.
 
 2. **New task P2a — `autobahn-server`: `--researcher-url`, `ResearchClient`, batch task join, `Research` nav tab, and `/research` + `/research/day/{date}` Svelte pages**
-   - Move `reqwest` to `[dependencies]` in `crates/autobahn-server/Cargo.toml`.
+   - Move `reqwest` to `[dependencies]` in `crates/autobahn-server/Cargo.toml`
+     with `features = ["json", "query", "rustls"]` and add `ca-certificates` to
+     `[package.metadata.deb] depends`.
    - Add `--researcher-url` / `AUTOBAHN_RESEARCHER_URL` with startup URL/SSRF
      validation (`main.rs`, `api::Config`).
-   - Add `Service::task_states_by_refs` in
+   - Extend `Hidden::load` to include all `project_key_aliases` rename and
+     merge aliases for every hidden project ID, and add
+     `Service::task_states_by_refs` in
      `crates/autobahn-server/src/service/tasks.rs` (batched, alias-aware for
      `project-rename` and `project-merge`, returning canonical refs and live
      triage state).
    - Add `#autobahn-ui` nav metadata in `app::shell` + `uiConfig()` in
      `web/src/lib/data.ts` + conditional `Research` tab in `Layout.svelte` and
-     `templates/web/base.html`.
+     `templates/web/base.html` (threading `research_enabled` into `WebError` /
+     `ResearchError`).
    - Generalize `web/src/lib/heatmap.ts` so `Research.svelte` reuses the theme
      calendar SVG with day links.
    - Implement `/research`, `/research.json`, `/research/day/{date}`,
-     `/research/day/{date}.json` (`Research.svelte`, `ResearchDay.svelte`,
-     `ts-rs` bindings, rebuilt `web-dist/`), using CSP-safe `onsubmit` +
-     `window.location.assign` (`form-action 'none'` unchanged).
+     `/research/day.json/{date}` (`Research.svelte`, `ResearchDay.svelte`,
+     `ResearchError` HTML vs JSON error responses, `ts-rs` bindings, rebuilt
+     `web-dist/`), using CSP-safe `onsubmit` + `window.location.assign`
+     (`form-action 'none'` unchanged).
    - Tests: router tests in `crates/autobahn-server/tests/` (mounted vs
      unmounted, `Host` `403`, `405`, CSP unchanged, `--ui-exclude-project`
-     including renamed/merged aliases, upstream down `503`/timeout `504`/bad
-     JSON `502`/redirect `502`), vitest component + `dist.test.ts` tests, and a
-     cross-crate contract test against an in-process `researcher::stream::Server`
-     (plus missing-optional-field and unknown-extra-field fixture tests).
+     including renamed/merged aliases and existence-probing parity, upstream
+     down `503`/timeout `504`/bad JSON `502`/redirect `502` on both HTML and
+     `.json`), vitest component + `dist.test.ts` tests, and a cross-crate
+     contract test in `crates/researcher/tests/` against an in-process
+     `researcher::stream::Server` (plus missing-optional-field and
+     unknown-extra-field fixture tests).
 
 3. **New task P2b — `autobahn-server`: `/research/papers` Svelte page**
    - Implement `/research/papers` and `/research/papers.json`
@@ -1164,15 +1247,18 @@ P1 (researcher JSON API v1: health, overview, day, papers)
         done INTEGER, total INTEGER, url TEXT, status TEXT NOT NULL)` table (no
         `ALTER` of existing tables).
      2. Instrument `judge::run_judge` (`crates/researcher/src/judge.rs`) to
-        insert a `kind = 'judge'` row on start, update `done`/`updated_at`
-        every 100 pairs, and record `finished_at`/`status` on exit.
+        insert a `kind = 'judge'` row on start (stripping any userinfo from
+        `url`), update `done`/`updated_at` every 100 pairs, and record
+        `finished_at`/`status` on exit.
      3. Add `researcher run start|finish` subcommand and wire
         `crates/researcher/scripts/daily.sh` (and `mirror index`/`mirror fetch`)
         to record `daily` and `mirror` run rows (with `mirror` recording
         `wanted` count in `total` and `fetched` in `done`).
      4. Add `GET /api/v1/runs` in `researcher serve` (advertised in
-        `/api/v1/health` `capabilities`), computing mirror counts via fast
-        aggregates on `pdfs`/`texts` + latest `mirror` run row (never calling
+        `/api/v1/health` `capabilities`), treating unfinished rows with stale
+        `updated_at` as abandoned rather than `current`, stripping any
+        userinfo from `url`, and computing mirror counts via fast aggregates
+        on `pdfs`/`texts` + latest `mirror` run row (never calling
         `mirror::wanted` per request).
      5. Wire `autobahn-server`'s `/research` + `/research.json` to fetch
         `/api/v1/runs` in parallel with `/api/v1/overview` (degrading cleanly
@@ -1195,7 +1281,7 @@ P1 (researcher JSON API v1: health, overview, day, papers)
        excluding `none`, recall samples, capped `not-relevant` reasons).
      - Advertise `paper_detail`, `digest`, `feedback` in `/api/v1/health`.
      - Unit and HTTP tests including `exclude_projects` and old-style arXiv IDs.
-   - **`AB-577b` (`autobahn-server` Svelte views)**:
+   - **`AB-577b` (`autobahn-server` Svelte views; depends on `AB-577a`, `P2a`, and `P2b`)**:
      - Implement `/research/papers/{*id}` (`ResearchPaper.svelte`),
        `/research/digest` (`ResearchDigest.svelte`), and `/research/feedback`
        (`ResearchFeedback.svelte`) plus their `.json` siblings.
@@ -1233,9 +1319,10 @@ P1 (researcher JSON API v1: health, overview, day, papers)
   if a third consumer needs the exact same wire types and drift recurs.
 - **Migrating `researcher serve` from `tiny_http` to `axum` now**: ruled out
   for read-only v1 because all `researcher` SQLite work is synchronous
-  `rusqlite` and `tiny_http` with a concurrency cap + `progress_handler`
-  solves the blocking/timeout problem with zero new dependencies. Reopen when
-  `AB-565` (write API) needs async middleware, body limits, or streaming.
+  `rusqlite` and `tiny_http` with a concurrency cap + `rusqlite`'s `hooks`
+  feature (`progress_handler`, panic-safely cleared after `catch_unwind`)
+  solves the blocking/timeout problem with zero new crate dependencies. Reopen
+  when `AB-565` (write API) needs async middleware, body limits, or streaming.
 - **Relaxing `form-action 'none'` in `autobahn-server`'s CSP**: ruled out
   because Svelte pages already require JavaScript to render the `<form>`, so
   relaxing a security header buys nothing for no-JS clients; `onsubmit` +
