@@ -523,6 +523,8 @@ async fn a_merge_moves_everything_and_old_refs_resolve() {
         e.data["renamed_workstreams"],
         serde_json::json!([{ "from": "core", "to": "old-core" }])
     );
+    // OLD had `core` and `search`, so two slug rows for the key OLD.
+    assert_eq!(e.data["workstream_slug_aliases"], serde_json::json!(2));
 }
 
 /// Knowledge search finds a moved doc at its new path, under either key.
