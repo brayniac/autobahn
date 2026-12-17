@@ -913,8 +913,9 @@ sharing the same query, filter, and sort layer as the HTML pages
 
 - `GET /api/v1/health`: always `200 OK` (reporting `version`, `schema_version`,
   `model`, `profiles_count`, `profiles_error`, `posting_enabled`, `post_from`,
-  and `capabilities: ["overview", "day", "papers"]`), even when no model is set
-  or the profiles directory has an error.
+  and `capabilities: ["overview", "day", "papers", "runs", "paper_detail",
+  "digest", "feedback"]`), even when no model is set or the profiles directory
+  has an error.
 - `GET /api/v1/overview`: structured progress data (profiles with nullable
   `project`, posting state, recent judge activity, 7d/30d/all-time totals,
   per-day heatmap rows, and sortable/filterable/paginated flags with latest
@@ -928,6 +929,20 @@ sharing the same query, filter, and sort layer as the HTML pages
   `unjudged_profiles`. Accepts `title`, `author`, `category`, `since`, `until`,
   `page`, `page_size` (`1..=100`), `include_categories` (`true|false`), and
   `exclude_projects`.
+- `GET /api/v1/runs`: active and last `judge` and `daily` runs, recent runs
+  (accepting `limit` `1..=100` default `20`, and optional `kind`
+  `judge|daily|mirror`), and a fast SQLite aggregate `mirror` summary over
+  `pdfs`, `texts`, and the latest `kind = 'mirror'` row in `runs` (returning
+  `mirror: null` when `pdfs` and `gcs_objects` are empty; never calling
+  `mirror::wanted`). Unfinished `running` rows whose `updated_at` exceeds the
+  staleness threshold (30 minutes for `judge`, 6 hours for `daily`/`mirror`)
+  are reported as `abandoned` rather than `current`, and URL userinfo is
+  stripped on both write and read. Rows are recorded automatically by `match
+  judge`, `mirror index`, `mirror fetch`, and `daily.sh` (via `researcher run
+  start|finish`).
+- `GET /api/v1/papers/<id>`, `GET /api/v1/digest`, and `GET /api/v1/feedback`:
+  paper detail (supporting old-style `cs/0701001` IDs), digested/pending flags,
+  and per-profile precision/feedback summaries.
 
 Non-2xx `/api/v1/*` responses return `{ "api_version": 1, "error": { "code",
 "message" } }` (`400 bad_request`, `404 not_found` vs `unknown_route`,
@@ -935,8 +950,9 @@ Non-2xx `/api/v1/*` responses return `{ "api_version": 1, "error": { "code",
 `504 timeout`, `500 internal`). `serve` runs 8 worker threads and caps
 concurrent heavy portal/API queries at 4 so `/stream` and `/api/v1/health`
 remain responsive; heavy queries enforce SQLite `progress_handler` deadlines
-(`9 s` for overview/papers, `4.5 s` for day) and a `5 s` `busy_timeout`, both
-unconditionally cleared and restored to `30 s` after each request or panic.
+(`9 s` for overview/papers, `4.5 s` for day/paper detail/runs/digest/feedback)
+and a `5 s` `busy_timeout`, both unconditionally cleared and restored to `30 s`
+after each request or panic.
 
 ## Pulling from another instance
 
