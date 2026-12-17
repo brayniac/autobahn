@@ -22,7 +22,9 @@ package when that version is new.
   out; the two API routes leave the row out without saying so (AB-567).
 - researcher 0.9.6: the papers heatmap on `/` is headed "Papers per
   submission day", since it counts papers by v1 submission day, not by
-  ingest. The web UI's `/research` heading says the same (AB-567).
+  ingest (AB-567).
+- autobahn-server: the papers heatmap on the web UI's `/research` is headed
+  "Papers per submission day", for the same reason (AB-567).
 
 ## 0.1.30 - 2026-12-17
 

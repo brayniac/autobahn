@@ -5,14 +5,14 @@ updated: 2026-12-17
 task: AB-567
 branch: task/ab-567
 prs: []
-commits: [7bdc229, a7b3b8e]
+commits: [7bdc229, a7b3b8e, 47b1adb]
 ---
 
 # researcher portal follow-ups: strict %XX decoding, one bad matches row
 
 Follow-up to the review of the portal's volume heatmaps and flag table
-(brayniac/researcher#36), on top of the AB-553 import of the tool as
-`crates/researcher`.
+(brayniac/researcher#36, in a private repository), on top of the AB-553
+import of the tool as `crates/researcher`.
 
 ## Goal
 
@@ -82,9 +82,10 @@ were not committed.
 
 `cargo fmt --all -- --check`, `cargo clippy --locked --workspace
 --all-targets -- -D warnings`, `cargo test --locked -p researcher`,
-`bash crates/researcher/tests/scripts.sh` and `scripts/ci-web.sh`. The new
-tests were mutation-checked: lenient decode, NUL allowed, the old heading,
-an `until` cap and no "left out" line each fail one.
+`bash crates/researcher/tests/scripts.sh` and `scripts/ci-web.sh` all
+pass. The new tests were mutation-checked: lenient decode, NUL allowed, the
+old heading, date arithmetic in the upper bound, no "left out" line, and
+counting a malformed row of an old prompt each fail one.
 
 ## Left to do
 

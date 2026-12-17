@@ -1040,6 +1040,24 @@ fn a_malformed_matches_row_is_skipped() {
         "{day}"
     );
     assert!(!day.contains("2612.00003"), "{day}");
+    // A malformed row under an old prompt is not a flag, so it is not
+    // counted; a second one under the current prompt is.
+    let c = Connection::open(&db).unwrap();
+    let corrupt = |paper: &str, prompt: &str| {
+        c.execute(
+            "UPDATE judgements SET matches = 'not json'
+             WHERE paper_id = ?1 AND profile = 'netstack'
+               AND model = ?2 AND prompt = ?3",
+            params![paper, MODEL, prompt],
+        )
+        .unwrap()
+    };
+    assert_eq!(corrupt("2612.00006", "0000000000000000"), 1);
+    let html = page(&server, "/");
+    assert!(html.contains("1 flag left out: "), "{html}");
+    assert_eq!(corrupt("2612.00001", &pk), 1);
+    let html = page(&server, "/");
+    assert!(html.contains("2 flags left out: "), "{html}");
 }
 
 /// The last day of year 9999 is accepted: the upper bound is `{until}~`,

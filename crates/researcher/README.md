@@ -919,7 +919,8 @@ researcher --instance /var/lib/researcher serve
   out of the page, the totals and the table. `/` and `/day/<date>` say
   "N flags left out: unreadable `matches`", and the log names the first
   such row; `/api/v1/overview` and `/api/v1/day/{date}` leave it out
-  without saying so.
+  without saying so. The count on `/` covers every day and profile,
+  whatever the filters.
 - A flag awaits a task when `match post` would create one for it (see
   Posting flags to autobahn): its profile has an `autobahn` key, it has no
   task yet, and no digest dated before `[autobahn] post_from` reported the
