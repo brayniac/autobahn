@@ -1417,6 +1417,89 @@ async fn workstream_aliases_survive_a_second_merge_that_renames_again() {
     assert_eq!(t.workstream.as_deref(), Some("new-search"));
 }
 
+/// A key merged into the source of a merge keeps naming the workstream it
+/// named before, at the second merge too: for a slug the first merge renamed
+/// and for one created after it (AB-591).
+#[tokio::test]
+async fn a_chained_merge_keeps_a_merged_into_source_keys_slugs() {
+    let w = world().await;
+    w.svc
+        .create_project(&w.alice, "acme", "TOP", "Top", "", None)
+        .await
+        .unwrap();
+    workstream(&w, "NEW", "core").await;
+    workstream(&w, "OLD", "core").await;
+    doc(&w, "OLD", "plan", "old plan").await.unwrap();
+    doc(&w, "NEW", "plan", "new plan").await.unwrap();
+    let old_task = task(&w, "OLD", "old task", Some("core")).await;
+    merge(&w, "OLD", "NEW").await;
+    // OLD's `core` is NEW's `old-core`; the key OLD still names it.
+    assert_eq!(read(&w, "OLD", "plan").await.unwrap().1, "old plan");
+
+    // TOP has `viaold` as well, so the second merge renames NEW's.
+    workstream(&w, "TOP", "viaold").await;
+    task(&w, "TOP", "top viaold", Some("viaold")).await;
+    // A slug created after the first merge, through the key merged into NEW.
+    workstream(&w, "OLD", "viaold").await;
+    merge(&w, "NEW", "TOP").await;
+
+    for (proj, slug, want) in [
+        ("OLD", "viaold", "new-viaold"),
+        ("OLD", "old-core", "old-core"),
+        ("OLD", "core", "old-core"),
+        ("NEW", "viaold", "new-viaold"),
+        ("TOP", "viaold", "viaold"),
+    ] {
+        let created = w
+            .svc
+            .create_task(
+                &w.alice,
+                NewTask {
+                    project: proj.into(),
+                    title: format!("chained {proj} {slug}"),
+                    state: Some(TaskState::Ready),
+                    workstream: Some(slug.into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            created.workstream.as_deref(),
+            Some(want),
+            "create_task {proj} {slug}"
+        );
+    }
+    // OLD's docs are still under the prefix its key names, which now stacks
+    // on NEW's; a path OLD never had falls back to the project OLD names now.
+    assert_eq!(read(&w, "OLD", "plan").await.unwrap().1, "old plan");
+    doc(&w, "TOP", "top-only", "top only").await.unwrap();
+    assert_eq!(read(&w, "OLD", "top-only").await.unwrap().1, "top only");
+    assert_eq!(read(&w, "NEW", "new/old/plan").await.unwrap().1, "old plan");
+    // OLD's own task kept its workstream, and OLD-1 still names it.
+    let t = w.svc.get_task(&w.alice, &old_task).await.unwrap();
+    assert_eq!(t.task.workstream.as_deref(), Some("old-core"));
+    assert_eq!(
+        w.svc.resolve_task(&w.alice, "OLD-1").await.unwrap().id,
+        t.task.id
+    );
+    // `update_task` under an old key takes the same workstream.
+    use autobahn_server::service::TaskPatch;
+    let t = w
+        .svc
+        .update_task(
+            &w.alice,
+            "OLD-1",
+            TaskPatch {
+                workstream: Some("viaold".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(t.workstream.as_deref(), Some("new-viaold"));
+}
+
 /// Project-scoped memories follow their project (docs/memory.md Section 1),
 /// in the same transaction as the rest of the merge; other scopes stay put.
 #[tokio::test]
