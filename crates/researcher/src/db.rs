@@ -9,7 +9,7 @@ use std::path::Path;
 use crate::oai::Record;
 use crate::plan::{HarvestRow, alias};
 
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 12;
 
 const SCHEMA: &str = r#"
 CREATE TABLE papers (
@@ -293,6 +293,24 @@ CREATE INDEX feedback_pair ON feedback (paper_id, profile);
 CREATE UNIQUE INDEX feedback_task ON feedback (task_ref);
 "#;
 
+/// Added in schema version 12, for tracking `judge`, `daily`, and `mirror`
+/// runs and surfacing run progress and mirror targets in `GET /api/v1/runs`
+/// (`runs.rs`, `docs/research-portal.md` Section 2.3). Additive table only.
+const RUNS_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS runs (
+    id          INTEGER PRIMARY KEY,
+    kind        TEXT NOT NULL,
+    started_at  TEXT NOT NULL,
+    finished_at TEXT,
+    updated_at  TEXT NOT NULL,
+    done        INTEGER,
+    total       INTEGER,
+    url         TEXT,
+    status      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS runs_kind_id ON runs (kind, id DESC);
+"#;
+
 /// The partial index `match post`'s candidate query uses
 /// (`post::CANDIDATES`): one lookup per mapped profile by model, profile
 /// and current prompt hash, over flagged rows only. It is not part of the
@@ -418,7 +436,7 @@ impl Db {
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        let migrating = matches!(version, 0 | 3..=10);
+        let migrating = matches!(version, 0 | 3..=11);
         if migrating {
             // Read the version again under the write lock: another process
             // may have migrated since the read above, and ALTER TABLE ADD
@@ -429,37 +447,40 @@ impl Db {
         }
         match version {
             0 => conn.execute_batch(&format!(
-                "{SCHEMA} {MIRROR_SCHEMA} {TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} \
+                "{SCHEMA} {MIRROR_SCHEMA} {TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} \
                  PRAGMA user_version = {SCHEMA_VERSION};"
             ))?,
             3 => conn.execute_batch(&format!(
-                "{MIRROR_SCHEMA} {TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} \
+                "{MIRROR_SCHEMA} {TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} \
                  PRAGMA user_version = {SCHEMA_VERSION};"
             ))?,
             4 => conn.execute_batch(&format!(
-                "{TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} \
+                "{TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} \
                  PRAGMA user_version = {SCHEMA_VERSION};"
             ))?,
             5 => conn.execute_batch(&format!(
-                "{JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} \
+                "{JUDGE_SCHEMA} {DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} \
                  PRAGMA user_version = {SCHEMA_VERSION};"
             ))?,
             6 => conn.execute_batch(&format!(
-                "{DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} \
+                "{DIGEST_SCHEMA} {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} \
                  PRAGMA user_version = {SCHEMA_VERSION};"
             ))?,
             7 => conn.execute_batch(&format!(
-                "{MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} \
+                "{MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} \
                  PRAGMA user_version = {SCHEMA_VERSION};"
             ))?,
             8 => conn.execute_batch(&format!(
-                "{SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
+                "{SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
             ))?,
             9 => conn.execute_batch(&format!(
-                "{SUBSET_SCHEMA} {FEEDBACK_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
+                "{SUBSET_SCHEMA} {FEEDBACK_SCHEMA} {RUNS_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
             ))?,
             10 => conn.execute_batch(&format!(
-                "{FEEDBACK_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
+                "{FEEDBACK_SCHEMA} {RUNS_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
+            ))?,
+            11 => conn.execute_batch(&format!(
+                "{RUNS_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION};"
             ))?,
             SCHEMA_VERSION => {}
             v @ (1 | 2) => anyhow::bail!(
@@ -1278,6 +1299,42 @@ mod tests {
             .query_row("SELECT count(*) FROM digested", [], |r| r.get(0))
             .unwrap();
         assert_eq!(digested, 1, "existing rows kept");
+        let v: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, SCHEMA_VERSION);
+        drop(db);
+        Db::open(&path).unwrap();
+    }
+
+    /// A version 11 database keeps its rows and gains the additive `runs` table.
+    #[test]
+    fn version_11_gains_the_runs_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v11.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "{SCHEMA} {MIRROR_SCHEMA} {TEXT_SCHEMA} {JUDGE_SCHEMA} {DIGEST_SCHEMA} \
+                 {MECHANISM_SCHEMA} {SEQ_SCHEMA} {SUBSET_SCHEMA} {FEEDBACK_SCHEMA} \
+                 PRAGMA user_version = 11;"
+            ))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO posted VALUES ('2612.00001', 'p', 'NET-1', 'flag', 'strong', 'h', '2026-12-16T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let t = tables(&db.conn);
+        assert!(t.iter().any(|n| n == "runs"), "{t:?}");
+        let posted: i64 = db
+            .conn
+            .query_row("SELECT count(*) FROM posted", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(posted, 1, "existing v11 rows kept");
         let v: i64 = db
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))

@@ -194,6 +194,60 @@ pub fn research_paper_url(paper_id: &str) -> Option<String> {
         .map(|()| format!("/research/papers/{paper_id}"))
 }
 
+/// Strip any userinfo (`user[:pass]@`) from an upstream run URL as defense in
+/// depth before rendering or re-serializing it in `/research` / `/research.json`.
+pub fn strip_url_userinfo(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = Url::parse(trimmed)
+        && parsed.has_authority()
+    {
+        let authority_has_at = trimmed
+            .split_once("://")
+            .map(|(_, rest)| {
+                let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+                rest[..auth_end].contains('@')
+            })
+            .unwrap_or(false);
+        if !parsed.username().is_empty() || parsed.password().is_some() || authority_has_at {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            let mut out = parsed.to_string();
+            if !trimmed.ends_with('/')
+                && parsed.path() == "/"
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
+                && out.ends_with('/')
+            {
+                out.pop();
+            }
+            return out;
+        }
+        return trimmed.to_string();
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let auth = &rest[..auth_end];
+        if let Some(at) = auth.rfind('@') {
+            return format!("{scheme}://{}{}", &auth[at + 1..], &rest[auth_end..]);
+        }
+        return trimmed.to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("//") {
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let auth = &rest[..auth_end];
+        if let Some(at) = auth.rfind('@') {
+            return format!("//{}{}", &auth[at + 1..], &rest[auth_end..]);
+        }
+        return trimmed.to_string();
+    }
+    let auth_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+    let auth = &trimmed[..auth_end];
+    if let Some(at) = auth.rfind('@') {
+        return format!("{}{}", &auth[at + 1..], &trimmed[auth_end..]);
+    }
+    trimmed.to_string()
+}
+
 /// Strictly parse a `YYYY-MM-DD` date within years `1000..=9999`.
 pub fn parse_date(raw: &str) -> Result<NaiveDate, String> {
     let day = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
@@ -813,6 +867,66 @@ pub struct FeedbackWire {
     pub not_relevant_reasons: Vec<NotRelevantReasonsGroupWire>,
 }
 
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct RunRowWire {
+    pub id: i64,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub started_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub done: Option<i64>,
+    #[serde(default)]
+    pub total: Option<i64>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct RunSlotWire {
+    #[serde(default)]
+    pub current: Option<RunRowWire>,
+    #[serde(default)]
+    pub last: Option<RunRowWire>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct MirrorSummaryWire {
+    #[serde(default)]
+    pub pdfs_stored: i64,
+    #[serde(default)]
+    pub pdfs_bytes: i64,
+    #[serde(default)]
+    pub texts_ok: i64,
+    #[serde(default)]
+    pub texts_empty: i64,
+    #[serde(default)]
+    pub texts_failed: i64,
+    #[serde(default)]
+    pub last_target_wanted: Option<i64>,
+    #[serde(default)]
+    pub last_run_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct RunsWire {
+    pub api_version: u32,
+    #[serde(default)]
+    pub judge: RunSlotWire,
+    #[serde(default)]
+    pub daily: RunSlotWire,
+    #[serde(default)]
+    pub recent: Vec<RunRowWire>,
+    #[serde(default)]
+    pub mirror: Option<MirrorSummaryWire>,
+}
+
 // ---- Typed upstream query parameters ---------------------------------------
 
 /// Typed, validated query parameters for `GET /api/v1/overview`.
@@ -979,6 +1093,26 @@ impl FeedbackQuery {
     }
 }
 
+/// Typed, validated query parameters for `GET /api/v1/runs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunsQuery {
+    pub limit: Option<usize>,
+    pub kind: Option<String>,
+}
+
+impl RunsQuery {
+    fn to_pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = Vec::new();
+        if let Some(l) = self.limit {
+            pairs.push(("limit", l.to_string()));
+        }
+        if let Some(k) = &self.kind {
+            pairs.push(("kind", k.clone()));
+        }
+        pairs
+    }
+}
+
 // ---- HTTP client -----------------------------------------------------------
 
 /// Reusable read-only HTTP client for `researcher serve`'s `/api/v1/*` API.
@@ -1083,6 +1217,12 @@ impl ResearchClient {
 
     pub async fn feedback(&self, query: &FeedbackQuery) -> Result<FeedbackWire, ResearchError> {
         let url = format!("{}/api/v1/feedback", self.base);
+        let pairs = query.to_pairs();
+        self.get_json(&url, &pairs, self.short_timeout).await
+    }
+
+    pub async fn runs(&self, query: &RunsQuery) -> Result<RunsWire, ResearchError> {
+        let url = format!("{}/api/v1/runs", self.base);
         let pairs = query.to_pairs();
         self.get_json(&url, &pairs, self.short_timeout).await
     }
@@ -1370,5 +1510,29 @@ mod tests {
         ] {
             assert!(parse_date(bad).is_err(), "expected err for {bad:?}");
         }
+    }
+
+    #[test]
+    fn strip_url_userinfo_handles_schemeless_protocol_relative_ipv6_and_query_at() {
+        assert_eq!(
+            strip_url_userinfo("http://alice:hunter2@127.0.0.1:8090/v1"),
+            "http://127.0.0.1:8090/v1"
+        );
+        assert_eq!(
+            strip_url_userinfo("alice:hunter2@127.0.0.1:8090/v1"),
+            "127.0.0.1:8090/v1"
+        );
+        assert_eq!(
+            strip_url_userinfo("//alice:hunter2@127.0.0.1:8090/v1"),
+            "//127.0.0.1:8090/v1"
+        );
+        assert_eq!(
+            strip_url_userinfo("http://user:pass@[::1]:8080/v1"),
+            "http://[::1]:8080/v1"
+        );
+        assert_eq!(
+            strip_url_userinfo("http://example.com/v1?email=a@b.com#c@d"),
+            "http://example.com/v1?email=a@b.com#c@d"
+        );
     }
 }

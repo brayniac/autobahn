@@ -161,6 +161,22 @@ else
     echo "== $(date -u +%FT%TZ) start: pull from $source, judge from $since"
 fi
 status=0
+run_id=
+if raw_run_id=$("${r[@]}" run start daily) && [[ "$raw_run_id" =~ ^[0-9]+$ ]]; then
+    run_id=$raw_run_id
+else
+    echo "== run start daily failed; continuing without run row"
+fi
+finish_run() {
+    if [ -n "$run_id" ]; then
+        local run_status=ok
+        if [ "$status" != 0 ]; then run_status=failed; fi
+        if ! "${r[@]}" run finish "$run_id" --status "$run_status"; then
+            echo "== run finish $run_id failed"
+        fi
+        run_id=
+    fi
+}
 # keep_awake keeps a Mac from idle sleep while a command runs.
 if ! keep_awake "${r[@]}" "${fetch[@]}"; then
     echo "== fetch failed"
@@ -208,5 +224,6 @@ if [ -n "$post_from" ]; then
         status=1
     fi
 fi
+finish_run
 echo "== $(date -u +%FT%TZ) end, exit $status"
 exit $status

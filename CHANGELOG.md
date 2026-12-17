@@ -20,6 +20,35 @@ package when that version is new.
   skipped and reported; expired leases are cleared. Runs one transaction per
   project, resolves `--project` across current keys and key aliases, supports
   `--dry-run` without writing to the database, and is idempotent on re-runs.
+- researcher 0.9.5: schema v12 (`runs` table), run tracking across `match
+  judge`, `mirror index`, `mirror fetch`, and `scripts/daily.sh` (via
+  `researcher run start|finish`), and `GET /api/v1/runs` (AB-576,
+  `docs/research-portal.md` Sections 2.3 and 6 item 4). Bumps `SCHEMA_VERSION`
+  from `11` to `12` with an additive `runs` table and `(kind, id DESC)` index.
+  `judge::run_judge` inserts a `kind = 'judge'` row on start (stripping any
+  userinfo from `url`), updates `done`/`updated_at` every 100 pairs, and
+  records `finished_at`/`status` on exit; `mirror::run_index` and
+  `mirror::run_fetch` record `kind = 'mirror'` rows with `wanted` in `total`
+  and mirrored wanted count in `done`; `scripts/daily.sh` records `kind =
+  'daily'` runs via `researcher run start daily` and `researcher run finish
+  <id> --status ok|failed`. `researcher serve` adds `GET /api/v1/runs`
+  (advertised as `"runs"` in `/api/v1/health` `capabilities`, gated behind the
+  4-slot heavy-query cap and `4.5 s` SQLite `progress_handler` deadline),
+  reclassifying stale unfinished `running` rows (`updated_at` older than 30 min
+  for `judge`, 6 h for `daily`/`mirror`) as `abandoned` rather than `current`,
+  stripping URL userinfo on both write and read, and computing mirror counts
+  via fast SQLite aggregates on `pdfs`/`texts` plus the latest `mirror` run row
+  without calling `mirror::wanted` per request.
+- autobahn-server: research portal AB-576 (`docs/research-portal.md` Sections
+  2.3, 4.3, and 6 item 4, AB-576). Fetches `/api/v1/runs` in parallel with
+  `/api/v1/overview` on `/research` and `/research.json` (degrading cleanly to
+  `200 OK` with `runs: null` and a muted `runs_note` on `404 unknown_route`,
+  non-JSON `404`, or optional-endpoint errors from an older or busy `researcher
+  serve`), strips URL userinfo as defense in depth, and renders the Runs &
+  Mirror status section in `Research.svelte` (`ts-rs` bindings in
+  `web/src/lib/types/api.ts`, rebuilt `web-dist/`), keeping `CSP`
+  (`form-action 'none'`) unchanged with zero `{@html}` and no new standalone
+  HTML in `researcher serve`.
 - autobahn-server: research portal AB-577b (`docs/research-portal.md` Section 6
   item 5, AB-577). Mounts `/research/papers/{*id}`, `/research/papers.json/{*id}`,
   `/research/digest`, `/research/digest.json`, `/research/feedback`, and

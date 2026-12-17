@@ -79,6 +79,9 @@ if [ "$1" = --instance ] && [[ "$*" == *" instance get "* ]]; then
         profiles) echo "${FAKE_PROFILES:-$2/profiles}" ;;
     esac
 fi
+if [ "$3 $4" = "run start" ]; then
+    echo "${FAKE_RUN_ID:-42}"
+fi
 exit 0
 EOF
 chmod +x "$fake"
@@ -173,34 +176,42 @@ from=$(date_days_before "$today" 60)
 run daily.sh
 expect_rc 0
 expect_calls \
+    "token=set --db $DB run start daily" \
     "token=set --db $DB fetch --from $from" \
     "token=set --db $DB match judge --since $from --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
-    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile"
+    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
+    "token=set --db $DB run finish 42 --status ok"
 [ -f "$LOG/$today.log" ] || fail "no log at $LOG/$today.log"
 
 case="daily: gateway URL with a trailing slash still gets the token file"
 run daily.sh URL="$GATEWAY/"
 expect_rc 0
 expect_calls \
+    "token=set --db $DB run start daily" \
     "token=set --db $DB fetch --from $from" \
     "token=set --db $DB match judge --since $from --url $GATEWAY/ --model $MODEL_DEFAULT --jobs 2" \
-    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile"
+    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
+    "token=set --db $DB run finish 42 --status ok"
 
 case="daily: another URL gets no token from the gateway's file"
 run daily.sh URL="$OTHER"
 expect_rc 0
 expect_calls \
+    "token=unset --db $DB run start daily" \
     "token=unset --db $DB fetch --from $from" \
     "token=unset --db $DB match judge --since $from --url $OTHER --model $MODEL_DEFAULT --jobs 2" \
-    "token=unset --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile"
+    "token=unset --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
+    "token=unset --db $DB run finish 42 --status ok"
 
 case="daily: TOKEN_FILE with another URL is sent"
 run daily.sh URL="$OTHER" TOKEN_FILE="$scratch/other-token"
 expect_rc 0
 expect_calls \
+    "token=set --db $DB run start daily" \
     "token=set --db $DB fetch --from $from" \
     "token=set --db $DB match judge --since $from --url $OTHER --model $MODEL_DEFAULT --jobs 2" \
-    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile"
+    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
+    "token=set --db $DB run finish 42 --status ok"
 
 case="daily: missing token exits 1 before any command"
 run daily.sh HOME="$home_empty"
@@ -212,9 +223,11 @@ case="daily: exported RESEARCHER_LLM_TOKEN stands in for the token file"
 run daily.sh HOME="$home_empty" RESEARCHER_LLM_TOKEN=fake-env-token
 expect_rc 0
 expect_calls \
+    "token=set --db $DB run start daily" \
     "token=set --db $DB fetch --from $from" \
     "token=set --db $DB match judge --since $from --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
-    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile"
+    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
+    "token=set --db $DB run finish 42 --status ok"
 
 case="daily: blank RESEARCHER_LLM_TOKEN counts as missing"
 run daily.sh HOME="$home_empty" RESEARCHER_LLM_TOKEN=" "
@@ -226,9 +239,9 @@ mkdir -p "$DIG"
 : >"$DIG/$today.md"
 run daily.sh
 expect_rc 0
-last_call=$(printf '%s\n' "$calls" | tail -n 1)
-[[ "$last_call" =~ --out\ $DIG/${today}T[0-9]{6}Z\.md\ --by-profile$ ]] \
-    || fail "digest call: $last_call"
+digest_call=$(printf '%s\n' "$calls" | grep ' match digest ')
+[[ "$digest_call" =~ --out\ $DIG/${today}T[0-9]{6}Z\.md\ --by-profile$ ]] \
+    || fail "digest call: $digest_call"
 rm -f "$DIG/$today.md"
 
 case="daily: START inside the window sets the judge's since"
@@ -237,25 +250,31 @@ s3=$(date_days_before "$today" 3)
 run daily.sh WINDOW_DAYS=7 START="$s3" JOBS=4
 expect_rc 0
 expect_calls \
+    "token=set --db $DB run start daily" \
     "token=set --db $DB fetch --from $w7" \
     "token=set --db $DB match judge --since $s3 --url $GATEWAY --model $MODEL_DEFAULT --jobs 4" \
-    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile"
+    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
+    "token=set --db $DB run finish 42 --status ok"
 
 case="daily: START before the window is ignored"
 run daily.sh WINDOW_DAYS=7 START="$(date_days_before "$today" 30)"
 expect_rc 0
 expect_calls \
+    "token=set --db $DB run start daily" \
     "token=set --db $DB fetch --from $w7" \
     "token=set --db $DB match judge --since $w7 --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
-    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile"
+    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
+    "token=set --db $DB run finish 42 --status ok"
 
 case="daily: START today and WINDOW_DAYS=0"
 run daily.sh WINDOW_DAYS=0 START="$today"
 expect_rc 0
 expect_calls \
+    "token=set --db $DB run start daily" \
     "token=set --db $DB fetch --from $today" \
     "token=set --db $DB match judge --since $today --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
-    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile"
+    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
+    "token=set --db $DB run finish 42 --status ok"
 
 for bad in 0.5 -1 30s "1 2" abc; do
     case="daily: POST_RETRY_WAIT=$bad is rejected before any command"
@@ -299,9 +318,11 @@ expect_calls \
     "token=unset --instance $inst instance get digest" \
     "token=unset --instance $inst instance get source" \
     "token=unset --instance $inst instance get post-from" \
+    "token=unset --instance $inst run start daily" \
     "token=unset --instance $inst fetch --from $from" \
     "token=unset --instance $inst match judge --since $from --jobs 2" \
-    "token=unset --instance $inst match digest --out $inst/digest/$today.md --by-profile"
+    "token=unset --instance $inst match digest --out $inst/digest/$today.md --by-profile" \
+    "token=unset --instance $inst run finish 42 --status ok"
 [ -f "$inst/logs/daily/$today.log" ] || fail "no log in $inst/logs/daily"
 
 case="daily: with post_from set, feedback then post after the digest"
@@ -313,11 +334,13 @@ expect_calls \
     "token=unset --instance $inst instance get digest" \
     "token=unset --instance $inst instance get source" \
     "token=unset --instance $inst instance get post-from" \
+    "token=unset --instance $inst run start daily" \
     "token=unset --instance $inst fetch --from $from" \
     "token=unset --instance $inst match judge --since $from --jobs 2" \
     "token=unset --instance $inst match digest --out $inst/digest/$today.md --by-profile" \
     "token=unset --instance $inst match feedback --if-free" \
-    "token=unset --instance $inst match post --if-free"
+    "token=unset --instance $inst match post --if-free" \
+    "token=unset --instance $inst run finish 42 --status ok"
 
 case="daily: with post_from and MODEL set, the post gets --model"
 rm -rf "$inst/digest"
@@ -329,21 +352,39 @@ expect_calls \
     "token=unset --instance $inst instance get digest" \
     "token=unset --instance $inst instance get source" \
     "token=unset --instance $inst instance get post-from" \
+    "token=unset --instance $inst run start daily" \
     "token=unset --instance $inst fetch --from $from" \
     "token=unset --instance $inst match judge --since $from --model m --jobs 2" \
     "token=unset --instance $inst match digest --model m --out $inst/digest/$today.md --by-profile" \
     "token=unset --instance $inst match feedback --if-free" \
-    "token=unset --instance $inst match post --if-free --model m"
+    "token=unset --instance $inst match post --if-free --model m" \
+    "token=unset --instance $inst run finish 42 --status ok"
 
-case="daily: a failed feedback still posts, and the run exits 1"
+case="daily: a failed feedback still posts, records failed run status, and exits 1"
 rm -rf "$inst/digest"
 run daily.sh INSTANCE="$inst" DB= LOG_DIR= DIGEST_DIR= FAKE_POST_FROM=2026-12-15 \
     FAKE_FAIL="match feedback"
 expect_rc 1
-[ "$(printf '%s\n' "$calls" | tail -1)" = "token=unset --instance $inst match post --if-free" ] \
+[ "$(printf '%s\n' "$calls" | tail -2 | head -1)" = "token=unset --instance $inst match post --if-free" ] \
+    || fail "penultimate call: $(printf '%s\n' "$calls" | tail -2)"
+[ "$(printf '%s\n' "$calls" | tail -1)" = "token=unset --instance $inst run finish 42 --status failed" ] \
     || fail "last call: $(printf '%s\n' "$calls" | tail -1)"
 grep -q "== match feedback failed" "$inst/logs/daily/$today.log" \
     || fail "no feedback failure in the log"
+
+case="daily: a failed run start still runs daily steps and skips run finish"
+rm -rf "$inst/digest"
+run daily.sh INSTANCE="$inst" DB= LOG_DIR= DIGEST_DIR= FAKE_FAIL="run start"
+expect_rc 0
+expect_calls \
+    "token=unset --instance $inst instance get logs" \
+    "token=unset --instance $inst instance get digest" \
+    "token=unset --instance $inst instance get source" \
+    "token=unset --instance $inst instance get post-from" \
+    "token=unset --instance $inst run start daily" \
+    "token=unset --instance $inst fetch --from $from" \
+    "token=unset --instance $inst match judge --since $from --jobs 2" \
+    "token=unset --instance $inst match digest --out $inst/digest/$today.md --by-profile"
 
 case="daily: a failed post exits 1"
 rm -rf "$inst/digest"
@@ -668,9 +709,11 @@ expect_calls \
     "token=unset --instance $scratch/inst-pkg instance get digest" \
     "token=unset --instance $scratch/inst-pkg instance get source" \
     "token=unset --instance $scratch/inst-pkg instance get post-from" \
+    "token=unset --instance $scratch/inst-pkg run start daily" \
     "token=unset --instance $scratch/inst-pkg fetch --from $from" \
     "token=unset --instance $scratch/inst-pkg match judge --since $from --jobs 2" \
-    "token=unset --instance $scratch/inst-pkg match digest --out $scratch/inst-pkg/digest/$today.md --by-profile"
+    "token=unset --instance $scratch/inst-pkg match digest --out $scratch/inst-pkg/digest/$today.md --by-profile" \
+    "token=unset --instance $scratch/inst-pkg run finish 42 --status ok"
 [ -f "$scratch/inst-pkg/logs/daily/$today.log" ] || fail "no log under the instance"
 
 case="packaged: RESEARCHER defaults to /usr/bin/researcher"

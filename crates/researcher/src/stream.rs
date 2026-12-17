@@ -48,7 +48,7 @@ const API_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// and the corresponding standalone HTML pages.
 const OVERVIEW_PAPERS_TIMEOUT: Duration = Duration::from_millis(9_000);
 /// SQLite `progress_handler` deadline for `/api/v1/day/*`, `/api/v1/papers/*`,
-/// `/api/v1/digest`, `/api/v1/feedback`, and `/day/*`.
+/// `/api/v1/runs`, `/api/v1/digest`, `/api/v1/feedback`, and `/day/*`.
 const SHORT_API_TIMEOUT: Duration = Duration::from_millis(4_500);
 /// SQLite VM opcodes between `progress_handler` deadline checks.
 const PROGRESS_HANDLER_STEPS: c_int = 10_000;
@@ -601,6 +601,7 @@ fn respond(
             | ApiRoute::Papers
             | ApiRoute::Day(_)
             | ApiRoute::PaperDetail(_)
+            | ApiRoute::Runs
             | ApiRoute::Digest
             | ApiRoute::Feedback => {
                 let Some(_slot) = slots.try_acquire() else {
@@ -611,6 +612,7 @@ fn respond(
                 let timeout = match api_route {
                     ApiRoute::Day(_)
                     | ApiRoute::PaperDetail(_)
+                    | ApiRoute::Runs
                     | ApiRoute::Digest
                     | ApiRoute::Feedback => limits.short_timeout,
                     ApiRoute::Overview | ApiRoute::Papers => limits.overview_papers_timeout,
@@ -642,7 +644,7 @@ fn respond(
     } else if path != "/stream" {
         let msg = if portal.is_some() {
             "not found; the endpoints are /, /days, /day/<YYYY-MM-DD>, /papers, \
-             /api/v1/{health,overview,day/<YYYY-MM-DD>,papers,papers/<id>,digest,feedback} \
+             /api/v1/{health,overview,day/<YYYY-MM-DD>,papers,papers/<id>,runs,digest,feedback} \
              and /stream"
         } else {
             "not found; the only endpoint is /stream"

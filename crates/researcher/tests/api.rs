@@ -12,22 +12,64 @@ use researcher::stream::Server;
 use rusqlite::{Connection, params};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex};
 
 const MODEL: &str = "test/model";
 const POST_FROM: &str = "2026-12-01";
+/// Cap concurrent `Server` fixtures in this integration test binary so 8-thread
+/// WAL servers stay well under macOS's default `ulimit -n 256`.
+const MAX_CONCURRENT_FIXTURES: usize = 4;
+
+static ACTIVE_FIXTURES: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+struct FixtureSlot;
+
+impl FixtureSlot {
+    fn acquire() -> Self {
+        let (lock, cvar) = &ACTIVE_FIXTURES;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= MAX_CONCURRENT_FIXTURES {
+            active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Self
+    }
+}
+
+impl Drop for FixtureSlot {
+    fn drop(&mut self) {
+        let (lock, cvar) = &ACTIVE_FIXTURES;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active -= 1;
+        cvar.notify_one();
+    }
+}
 
 struct Fixture {
-    server: Server,
+    server: Option<Server>,
     client: reqwest::blocking::Client,
     db_path: PathBuf,
     profiles_dir: PathBuf,
     _dir: tempfile::TempDir,
+    _slot: FixtureSlot,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Some(server) = self.server.take() {
+            server.stop();
+        }
+    }
 }
 
 impl Fixture {
+    fn addr(&self) -> std::net::SocketAddr {
+        self.server.as_ref().expect("server active").addr()
+    }
+
     fn get_raw(&self, path: &str) -> reqwest::blocking::Response {
         self.client
-            .get(format!("http://{}{path}", self.server.addr()))
+            .get(format!("http://{}{path}", self.addr()))
             .send()
             .unwrap_or_else(|e| panic!("GET {path}: {e}"))
     }
@@ -139,6 +181,7 @@ fn insert_judgement(
 }
 
 fn setup() -> Fixture {
+    let slot = FixtureSlot::acquire();
     let dir = tempfile::tempdir().unwrap();
     let profiles_dir = write_profiles(dir.path());
     let prompts = judge::load_prompts(&profiles_dir, &[]).unwrap();
@@ -437,11 +480,12 @@ fn setup() -> Fixture {
         .build()
         .unwrap();
     Fixture {
-        server,
+        server: Some(server),
         client,
         db_path,
         profiles_dir,
         _dir: dir,
+        _slot: slot,
     }
 }
 
@@ -463,6 +507,7 @@ fn health_reports_status_without_model_and_with_profiles_error() {
             "overview",
             "day",
             "papers",
+            "runs",
             "paper_detail",
             "digest",
             "feedback"
@@ -520,7 +565,7 @@ fn health_reports_status_without_model_and_with_profiles_error() {
         assert_eq!(body["api_version"], 1);
         assert_eq!(body["error"]["code"], "no_model", "{path}: {body}");
     }
-    // /api/v1/feedback does not depend on a judge model and still returns 200 with model: null.
+    // /api/v1/feedback and /api/v1/runs do not depend on a judge model and still return 200.
     let fb_no_model = f
         .client
         .get(format!("http://{}/api/v1/feedback", no_model_server.addr()))
@@ -530,6 +575,15 @@ fn health_reports_status_without_model_and_with_profiles_error() {
     let fb_body: Value = serde_json::from_str(&fb_no_model.text().unwrap()).unwrap();
     assert_eq!(fb_body["api_version"], 1);
     assert!(fb_body["model"].is_null());
+
+    let runs_no_model = f
+        .client
+        .get(format!("http://{}/api/v1/runs", no_model_server.addr()))
+        .send()
+        .unwrap();
+    assert_eq!(runs_no_model.status().as_u16(), 200);
+    let runs_body: Value = serde_json::from_str(&runs_no_model.text().unwrap()).unwrap();
+    assert_eq!(runs_body["api_version"], 1);
     no_model_server.stop();
 
     // Server with missing profiles directory: /api/v1/health still 200 with profiles_error.
@@ -1123,7 +1177,7 @@ fn error_responses_and_standalone_non_regression() {
         "/api/v1",
         "/api/v1/",
         "/api/v1/nope",
-        "/api/v1/runs",
+        "/api/v1/runs/extra",
         "/api/v1/papers/",
         "/api/v1/day/",
         "/api/v1/day/2026-12-01/extra",
@@ -1140,12 +1194,13 @@ fn error_responses_and_standalone_non_regression() {
         "/api/v1/day/2026-12-01",
         "/api/v1/papers",
         "/api/v1/papers/2612.00001",
+        "/api/v1/runs",
         "/api/v1/digest",
         "/api/v1/feedback",
     ] {
         let r = f
             .client
-            .post(format!("http://{}{path}", f.server.addr()))
+            .post(format!("http://{}{path}", f.addr()))
             .send()
             .unwrap();
         assert_eq!(r.status().as_u16(), 405, "{path}");
@@ -1190,7 +1245,7 @@ fn error_responses_and_standalone_non_regression() {
     // Non-API POST still returns plain-text 405.
     let post_root = f
         .client
-        .post(format!("http://{}/", f.server.addr()))
+        .post(format!("http://{}/", f.addr()))
         .send()
         .unwrap();
     assert_eq!(post_root.status().as_u16(), 405);
@@ -1473,7 +1528,7 @@ fn paper_detail_returns_metadata_mirror_verdicts_posted_feedback_old_style_ids_a
     // to verify the server itself rejects path traversal with 400 bad_request.
     {
         use std::io::{Read, Write};
-        let mut sock = std::net::TcpStream::connect(f.server.addr()).unwrap();
+        let mut sock = std::net::TcpStream::connect(f.addr()).unwrap();
         sock.write_all(
             b"GET /api/v1/papers/.. HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
         )
@@ -2267,4 +2322,218 @@ fn feedback_endpoint_computes_precision_recall_reasons_limit_date_bounds_and_exc
         assert_eq!(status, 400, "{bad}: {body}");
         assert_eq!(body["error"]["code"], "bad_request", "{bad}: {body}");
     }
+}
+
+#[test]
+fn runs_endpoint_returns_slots_stale_abandonment_userinfo_stripping_and_fast_mirror_summary() {
+    let f = setup();
+
+    // 1. Empty runs + empty pdfs/gcs_objects -> mirror is null, slots empty.
+    let empty = f.ok_json("/api/v1/runs");
+    assert_eq!(empty["api_version"], 1);
+    assert!(empty["judge"]["current"].is_null());
+    assert!(empty["judge"]["last"].is_null());
+    assert!(empty["daily"]["current"].is_null());
+    assert!(empty["daily"]["last"].is_null());
+    assert_eq!(empty["recent"].as_array().unwrap().len(), 0);
+    assert!(empty["mirror"].is_null());
+
+    // 2. Seed finished, stale-abandoned, and active runs + mirror tables directly.
+    let now = chrono::Utc::now();
+    let fmt = |d: chrono::Duration| (now - d).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let conn = Connection::open(&f.db_path).unwrap();
+    // Finished judge run (#1) with raw credentials in SQLite to verify read-side stripping too.
+    conn.execute(
+        "INSERT INTO runs (kind, started_at, finished_at, updated_at, done, total, url, status)
+         VALUES ('judge', ?1, ?2, ?2, 100, 100, 'http://bob:topsecret@127.0.0.1:8090/v1', 'ok')",
+        params![
+            fmt(chrono::Duration::hours(4)),
+            fmt(chrono::Duration::hours(3))
+        ],
+    )
+    .unwrap();
+    // Stale unfinished judge run (#2, updated 45 min ago > 30 min threshold) -> abandoned, not current.
+    conn.execute(
+        "INSERT INTO runs (kind, started_at, finished_at, updated_at, done, total, url, status)
+         VALUES ('judge', ?1, NULL, ?2, 40, 200, 'http://alice:pw@127.0.0.1:8090/v1', 'running')",
+        params![
+            fmt(chrono::Duration::minutes(50)),
+            fmt(chrono::Duration::minutes(45))
+        ],
+    )
+    .unwrap();
+    // Finished daily run (#3) and active daily run (#4, updated 2 h ago < 6 h threshold).
+    conn.execute(
+        "INSERT INTO runs (kind, started_at, finished_at, updated_at, done, total, url, status)
+         VALUES ('daily', ?1, ?2, ?2, NULL, NULL, NULL, 'ok')",
+        params![
+            fmt(chrono::Duration::hours(26)),
+            fmt(chrono::Duration::hours(25))
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO runs (kind, started_at, finished_at, updated_at, done, total, url, status)
+         VALUES ('daily', ?1, NULL, ?2, NULL, NULL, NULL, 'running')",
+        params![
+            fmt(chrono::Duration::hours(2)),
+            fmt(chrono::Duration::hours(2))
+        ],
+    )
+    .unwrap();
+    // Mirror run (#5) + pdfs/texts rows whose paper_id is NOT in `papers` (proves mirror::wanted is not called).
+    conn.execute(
+        "INSERT INTO runs (kind, started_at, finished_at, updated_at, done, total, url, status)
+         VALUES ('mirror', ?1, ?2, ?2, 2, 430000, NULL, 'ok')",
+        params![
+            fmt(chrono::Duration::hours(1)),
+            fmt(chrono::Duration::minutes(55))
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO pdfs (paper_id, version, path, size, generation, fetched_at)
+         VALUES ('9999.00001', 1, 'a.pdf', 1000000, 1, '2026-12-16T01:00:00Z'),
+                ('9999.00002', 1, 'b.pdf', 2500000, 1, '2026-12-16T01:01:00Z')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO texts (paper_id, version, generation, status, path, bytes, pages, extractor, extracted_at)
+         VALUES ('9999.00001', 1, 1, 'ok', 'a.txt', 500, 3, 'pdftotext', '2026-12-16T02:00:00Z'),
+                ('9999.00002', 1, 1, 'empty', 'b.txt', 10, 1, 'pdftotext', '2026-12-16T02:01:00Z'),
+                ('9999.00003', 1, 1, 'failed', NULL, NULL, NULL, 'pdftotext', '2026-12-16T02:02:00Z')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let r = f.ok_json("/api/v1/runs");
+    assert_eq!(r["api_version"], 1);
+    // Judge: stale run #2 is abandoned (not current) and becomes last, with credentials stripped.
+    assert!(
+        r["judge"]["current"].is_null(),
+        "stale judge must not be current: {r}"
+    );
+    assert_eq!(r["judge"]["last"]["status"], "abandoned");
+    assert_eq!(r["judge"]["last"]["done"], 40);
+    assert_eq!(r["judge"]["last"]["total"], 200);
+    assert_eq!(r["judge"]["last"]["url"], "http://127.0.0.1:8090/v1");
+    assert!(!r.to_string().contains("topsecret"));
+    assert!(!r.to_string().contains("alice:pw"));
+
+    // Daily: active run #4 is current, previous run #3 is last.
+    assert_eq!(r["daily"]["current"]["status"], "running");
+    assert_eq!(r["daily"]["last"]["status"], "ok");
+
+    // Recent: all 5 rows newest first.
+    let recent = r["recent"].as_array().unwrap();
+    assert_eq!(recent.len(), 5);
+    assert_eq!(recent[0]["kind"], "mirror");
+
+    // Mirror fast summary: aggregates on pdfs/texts + latest mirror run row.
+    assert_eq!(r["mirror"]["pdfs_stored"], 2);
+    assert_eq!(r["mirror"]["pdfs_bytes"], 3_500_000);
+    assert_eq!(r["mirror"]["texts_ok"], 1);
+    assert_eq!(r["mirror"]["texts_empty"], 1);
+    assert_eq!(r["mirror"]["texts_failed"], 1);
+    assert_eq!(r["mirror"]["last_target_wanted"], 430_000);
+    assert!(r["mirror"]["last_run_at"].as_str().unwrap().ends_with('Z'));
+
+    // 3. Query filtering: kind + limit.
+    let judge_only = f.ok_json("/api/v1/runs?kind=judge&limit=1");
+    let j_recent = judge_only["recent"].as_array().unwrap();
+    assert_eq!(j_recent.len(), 1);
+    assert_eq!(j_recent[0]["kind"], "judge");
+    assert_eq!(j_recent[0]["status"], "abandoned");
+
+    // 4. Invalid query parameters -> 400 bad_request.
+    for bad in [
+        "/api/v1/runs?limit=0",
+        "/api/v1/runs?limit=101",
+        "/api/v1/runs?limit=",
+        "/api/v1/runs?kind=bogus",
+        "/api/v1/runs?extra=1",
+    ] {
+        let (status, body) = f.get_json(bad);
+        assert_eq!(status, 400, "{bad}: {body}");
+        assert_eq!(body["error"]["code"], "bad_request", "{bad}: {body}");
+    }
+}
+
+#[test]
+fn cli_run_start_and_finish_round_trip_through_api_v1_runs() {
+    let f = setup();
+    let bin = env!("CARGO_BIN_EXE_researcher");
+
+    let start_out = std::process::Command::new(bin)
+        .args([
+            "--db",
+            f.db_path.to_str().unwrap(),
+            "run",
+            "start",
+            "daily",
+            "--url",
+            "http://alice:secret@127.0.0.1:8090/v1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        start_out.status.success(),
+        "run start failed: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    let id_str = String::from_utf8(start_out.stdout)
+        .unwrap()
+        .trim()
+        .to_string();
+    let id: i64 = id_str.parse().expect("run start must print integer id");
+
+    let running = f.ok_json("/api/v1/runs");
+    assert_eq!(running["daily"]["current"]["id"], id);
+    assert_eq!(running["daily"]["current"]["status"], "running");
+    assert_eq!(
+        running["daily"]["current"]["url"],
+        "http://127.0.0.1:8090/v1"
+    );
+    assert!(!running.to_string().contains("secret"));
+
+    let finish_out = std::process::Command::new(bin)
+        .args([
+            "--db",
+            f.db_path.to_str().unwrap(),
+            "run",
+            "finish",
+            &id_str,
+            "--status",
+            "ok",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        finish_out.status.success(),
+        "run finish failed: {}",
+        String::from_utf8_lossy(&finish_out.stderr)
+    );
+
+    let finished = f.ok_json("/api/v1/runs");
+    assert!(finished["daily"]["current"].is_null());
+    assert_eq!(finished["daily"]["last"]["id"], id);
+    assert_eq!(finished["daily"]["last"]["status"], "ok");
+    assert!(finished["daily"]["last"]["finished_at"].is_string());
+
+    // Finishing a non-existent run id exits non-zero.
+    let bad_finish = std::process::Command::new(bin)
+        .args([
+            "--db",
+            f.db_path.to_str().unwrap(),
+            "run",
+            "finish",
+            "999999",
+            "--status",
+            "ok",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_finish.status.success());
 }
