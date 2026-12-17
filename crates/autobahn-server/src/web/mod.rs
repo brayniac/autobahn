@@ -11,6 +11,8 @@
 
 mod app;
 mod markdown;
+mod research;
+pub mod research_client;
 mod usage;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -121,6 +123,22 @@ struct ProjectQuery {
 struct Ui {
     /// Project keys the UI leaves out, as configured (upper-case).
     exclude: Vec<String>,
+    /// Optional client to `researcher serve`. When `Some`, `/research*`
+    /// routes are mounted and the `Research` nav tab is shown.
+    research: Option<Arc<research_client::ResearchClient>>,
+}
+
+impl Ui {
+    fn research_enabled(&self) -> bool {
+        self.research.is_some()
+    }
+
+    fn fail<E: Into<WebErrorKind>>(&self, e: E) -> WebError {
+        WebError {
+            kind: e.into(),
+            research_enabled: self.research_enabled(),
+        }
+    }
 }
 
 /// The actor every UI read runs as. An admin, so the service's visibility
@@ -142,8 +160,20 @@ fn viewer() -> Actor {
 
 /// The UI routes, for [`crate::api::router`] to merge outside its
 /// authentication layer. `hosts` are the names `host_allowed` accepts.
-pub fn router(hosts: Arc<Vec<String>>, exclude: Vec<String>) -> Router<Service> {
-    Router::new()
+/// When `researcher_url` is `Some`, `/research*` routes are mounted and the
+/// `Research` nav tab is enabled; when `None`, `/research*` is unmounted.
+pub fn router(
+    hosts: Arc<Vec<String>>,
+    exclude: Vec<String>,
+    researcher_url: Option<String>,
+) -> Router<Service> {
+    let research = researcher_url.map(|u| {
+        Arc::new(
+            research_client::ResearchClient::new(&u)
+                .unwrap_or_else(|e| panic!("invalid researcher_url {u:?}: {e}")),
+        )
+    });
+    let mut r = Router::new()
         .route("/", get(overview))
         .route("/overview.json", get(overview_json))
         .route("/heatmaps.json", get(usage::heatmaps_json))
@@ -161,8 +191,15 @@ pub fn router(hosts: Arc<Vec<String>>, exclude: Vec<String>) -> Router<Service> 
         .route("/t/{reference}", get(task))
         .route("/d/{project}/{*path}", get(doc))
         // Not `/d/.../path.json`: a doc path may end in `.json`.
-        .route("/d.json/{project}/{*path}", get(doc_json))
-        .layer(Extension(Arc::new(Ui { exclude })))
+        .route("/d.json/{project}/{*path}", get(doc_json));
+    if research.is_some() {
+        r = r
+            .route("/research", get(research::overview))
+            .route("/research.json", get(research::overview_json))
+            .route("/research/day/{date}", get(research::day))
+            .route("/research/day.json/{date}", get(research::day_json));
+    }
+    r.layer(Extension(Arc::new(Ui { exclude, research })))
         .layer(middleware::from_fn(move |req: Request, next: Next| {
             let hosts = hosts.clone();
             async move {
@@ -188,29 +225,35 @@ pub fn router(hosts: Arc<Vec<String>>, exclude: Vec<String>) -> Router<Service> 
         }))
 }
 
-/// A page handler's error: a service error or a template failure.
-enum WebError {
+/// A page handler's error: a service error or a template failure, carrying
+/// `research_enabled` so [`ErrorPage`] preserves the navigation bar.
+struct WebError {
+    kind: WebErrorKind,
+    research_enabled: bool,
+}
+
+enum WebErrorKind {
     Service(Error),
     Render(askama::Error),
     /// A Svelte page's shell is missing from the build or has no data marker.
     Shell(app::ShellError),
 }
 
-impl From<app::ShellError> for WebError {
+impl From<app::ShellError> for WebErrorKind {
     fn from(e: app::ShellError) -> Self {
-        WebError::Shell(e)
+        WebErrorKind::Shell(e)
     }
 }
 
-impl From<Error> for WebError {
+impl From<Error> for WebErrorKind {
     fn from(e: Error) -> Self {
-        WebError::Service(e)
+        WebErrorKind::Service(e)
     }
 }
 
-impl From<askama::Error> for WebError {
+impl From<askama::Error> for WebErrorKind {
     fn from(e: askama::Error) -> Self {
-        WebError::Render(e)
+        WebErrorKind::Render(e)
     }
 }
 
@@ -219,12 +262,14 @@ impl From<askama::Error> for WebError {
 struct ErrorPage {
     title: String,
     message: String,
+    research_enabled: bool,
 }
 
 impl IntoResponse for WebError {
     fn into_response(self) -> Response {
-        let (status, message) = match self {
-            WebError::Service(e) => {
+        let research_enabled = self.research_enabled;
+        let (status, message) = match self.kind {
+            WebErrorKind::Service(e) => {
                 let status = e.status();
                 if status.is_server_error() {
                     tracing::error!(error = %e, "web ui");
@@ -233,14 +278,14 @@ impl IntoResponse for WebError {
                     (status, e.to_string())
                 }
             }
-            WebError::Shell(e) => {
+            WebErrorKind::Shell(e) => {
                 tracing::error!(error = %e, "web ui shell");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "The page could not be rendered.".to_string(),
                 )
             }
-            WebError::Render(e) => {
+            WebErrorKind::Render(e) => {
                 tracing::error!(error = %e, "web ui template");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -251,6 +296,7 @@ impl IntoResponse for WebError {
         let page = ErrorPage {
             title: status.canonical_reason().unwrap_or("Error").to_string(),
             message,
+            research_enabled,
         };
         match page.render() {
             Ok(body) => (status, Html(body)).into_response(),
@@ -261,33 +307,35 @@ impl IntoResponse for WebError {
 
 type Page = std::result::Result<Html<String>, WebError>;
 
-/// Current keys of the projects the UI hides. Each configured key may be a
-/// project's current key or a former one; both are hidden, along with the
-/// project's current key, so an exclusion survives `project-rename`. A
-/// project merged into a hidden one is hidden too.
+/// All current keys and `project_key_aliases` (`merged = 0` rename and
+/// `merged = 1` merge aliases) of the projects the UI hides, plus any projects
+/// merged into them and any configured keys that match no project yet.
 struct Hidden(HashSet<String>);
 
 impl Hidden {
-    async fn load(svc: &Service, v: &Actor, ui: &Ui) -> Result<Self, Error> {
-        let mut keys = HashSet::new();
-        for k in &ui.exclude {
-            keys.insert(k.clone());
-            match svc.get_project(v, k).await {
-                Ok(p) => {
-                    keys.insert(p.key);
-                }
-                Err(Error::NotFound(_)) => {}
-                Err(e) => return Err(e),
+    async fn load(svc: &Service, _v: &Actor, ui: &Ui) -> Result<Self, Error> {
+        let mut keys: HashSet<String> = ui.exclude.iter().map(|k| k.to_ascii_uppercase()).collect();
+        if !keys.is_empty() {
+            let seed: Vec<String> = keys.iter().cloned().collect();
+            for k in svc.hidden_project_keys_and_aliases(&seed).await? {
+                keys.insert(k.to_ascii_uppercase());
             }
         }
-        // A merged project's row names the project it went into.
-        let list: Vec<String> = keys.iter().cloned().collect();
-        keys.extend(svc.keys_merged_into(&list).await?);
         Ok(Hidden(keys))
     }
 
     fn has(&self, key: &str) -> bool {
         self.0.contains(key)
+    }
+
+    fn has_ignore_case(&self, key: &str) -> bool {
+        self.0.contains(&key.to_ascii_uppercase())
+    }
+
+    fn sorted_keys(&self) -> Vec<String> {
+        let mut list: Vec<String> = self.0.iter().cloned().collect();
+        list.sort();
+        list
     }
 
     fn has_opt(&self, key: Option<&str>) -> bool {
@@ -538,10 +586,10 @@ async fn overview(
     Extension(ui): Extension<Arc<Ui>>,
     Query(q): Query<usage::DaysQuery>,
 ) -> Page {
-    Ok(app::shell(
-        "overview.html",
-        &overview_data(&svc, &ui, q.days).await?,
-    )?)
+    let data = overview_data(&svc, &ui, q.days)
+        .await
+        .map_err(|e| ui.fail(e))?;
+    app::shell("overview.html", &data, ui.research_enabled()).map_err(|e| ui.fail(e))
 }
 
 /// `/overview.json`: the overview's data, for any `?days=`.
@@ -551,7 +599,9 @@ async fn overview_json(
     Query(q): Query<usage::DaysQuery>,
 ) -> Result<Response, WebError> {
     Ok(usage::json_response(
-        &overview_data(&svc, &ui, q.days).await?,
+        &overview_data(&svc, &ui, q.days)
+            .await
+            .map_err(|e| ui.fail(e))?,
     ))
 }
 
@@ -559,7 +609,7 @@ async fn overview_data(
     svc: &Service,
     ui: &Ui,
     days: Option<i64>,
-) -> Result<app::OverviewData, WebError> {
+) -> Result<app::OverviewData, Error> {
     let v = viewer();
     let hidden = Hidden::load(svc, &v, ui).await?;
     let period = usage::Period::ending(svc.clock().now(), days);
@@ -795,12 +845,24 @@ async fn project(
     Path(key): Path<String>,
     Query(q): Query<ProjectQuery>,
 ) -> Page {
+    let data = project_data(&svc, &ui, &key, q)
+        .await
+        .map_err(|e| ui.fail(e))?;
+    app::shell("project.html", &data, ui.research_enabled()).map_err(|e| ui.fail(e))
+}
+
+async fn project_data(
+    svc: &Service,
+    ui: &Ui,
+    key: &str,
+    q: ProjectQuery,
+) -> Result<app::ProjectData, Error> {
     let v = viewer();
-    let hidden = Hidden::load(&svc, &v, &ui).await?;
-    let p = hidden.project(&svc, &v, &key).await?;
+    let hidden = Hidden::load(svc, &v, ui).await?;
+    let p = hidden.project(svc, &v, key).await?;
     // `brief.project` is the same project; `p` is moved into the data below.
     let brief = svc.project_brief(&v, &p.key).await?;
-    let held = held_set(&svc).await?;
+    let held = held_set(svc).await?;
     let workstreams = svc.list_workstreams(&v, &p.key, None).await?;
     let ws_names: HashMap<String, String> = workstreams
         .iter()
@@ -815,7 +877,7 @@ async fn project(
     // reaches the service's validation.
     let ws_sel = match selection(q.ws.as_deref()) {
         Some(s) if s != "-" => Some(
-            svc.resolve_workstream_slug(&p.id, &key, &s)
+            svc.resolve_workstream_slug(&p.id, key, &s)
                 .await?
                 .unwrap_or(s),
         ),
@@ -990,7 +1052,7 @@ async fn project(
     let state_filter = state_sel
         .as_ref()
         .map(|s| state_known.map_or_else(|| s.clone(), |(_, title)| title.to_string()));
-    let usage_data = usage::project_usage_data(&svc, &v, &p.key, &p.name, q.days).await?;
+    let usage_data = usage::project_usage_data(svc, &v, &p.key, &p.name, q.days).await?;
     let periods = usage::period_links(
         &format!("/p/{}", p.key),
         &filter_params,
@@ -1008,74 +1070,71 @@ async fn project(
         }
     });
     let usage::ProjectUsageData { usage, heatmaps } = usage_data;
-    Ok(app::shell(
-        "project.html",
-        &app::ProjectData {
-            key: p.key,
-            name: p.name,
-            customer: p.customer,
-            status: p.status,
-            repo: p.repo,
-            has_summary: !p.summary.trim().is_empty(),
-            columns,
-            workstreams: workstreams
-                .into_iter()
-                .map(|w| {
-                    let color = colors.get(&w.slug).copied().unwrap_or(0);
-                    app::WsRow {
-                        name: w.name,
-                        slug: w.slug,
-                        goal: w.goal,
-                        state: w.state,
-                        open_tasks: w.open_tasks,
-                        done_tasks: w.done_tasks,
-                        color,
-                    }
-                })
-                .collect(),
-            ws_filter,
-            ws_clear_href,
-            ws_note,
-            state_filter,
-            state_clear_href,
-            state_note,
-            proposed_filter: proposed_sel.map(|s| match proposed_known {
-                Some(true) => "Inbox only".to_string(),
-                Some(false) => "Inbox hidden".to_string(),
-                None => s,
-            }),
-            proposed_clear_href,
-            proposed_note,
-            usage,
-            heatmaps,
-            period_links: periods,
-            events: brief
-                .recent_events
-                .into_iter()
-                .map(|e| {
-                    let e = EventView::from(e);
-                    app::EventRow {
-                        at: e.at,
-                        actor: e.actor,
-                        kind: e.kind,
-                        task: e.task,
-                        doc: e.doc.map(|(project, path)| app::DocRef { project, path }),
-                        data: e.data,
-                    }
-                })
-                .collect(),
-            docs: brief
-                .docs
-                .into_iter()
-                .map(|d| app::DocRow {
-                    path: d.path,
-                    title: d.title,
-                    version: d.version,
-                    updated_by: d.updated_by,
-                })
-                .collect(),
-        },
-    )?)
+    Ok(app::ProjectData {
+        key: p.key,
+        name: p.name,
+        customer: p.customer,
+        status: p.status,
+        repo: p.repo,
+        has_summary: !p.summary.trim().is_empty(),
+        columns,
+        workstreams: workstreams
+            .into_iter()
+            .map(|w| {
+                let color = colors.get(&w.slug).copied().unwrap_or(0);
+                app::WsRow {
+                    name: w.name,
+                    slug: w.slug,
+                    goal: w.goal,
+                    state: w.state,
+                    open_tasks: w.open_tasks,
+                    done_tasks: w.done_tasks,
+                    color,
+                }
+            })
+            .collect(),
+        ws_filter,
+        ws_clear_href,
+        ws_note,
+        state_filter,
+        state_clear_href,
+        state_note,
+        proposed_filter: proposed_sel.map(|s| match proposed_known {
+            Some(true) => "Inbox only".to_string(),
+            Some(false) => "Inbox hidden".to_string(),
+            None => s,
+        }),
+        proposed_clear_href,
+        proposed_note,
+        usage,
+        heatmaps,
+        period_links: periods,
+        events: brief
+            .recent_events
+            .into_iter()
+            .map(|e| {
+                let e = EventView::from(e);
+                app::EventRow {
+                    at: e.at,
+                    actor: e.actor,
+                    kind: e.kind,
+                    task: e.task,
+                    doc: e.doc.map(|(project, path)| app::DocRef { project, path }),
+                    data: e.data,
+                }
+            })
+            .collect(),
+        docs: brief
+            .docs
+            .into_iter()
+            .map(|d| app::DocRow {
+                path: d.path,
+                title: d.title,
+                version: d.version,
+                updated_by: d.updated_by,
+            })
+            .collect(),
+    })
 }
 
 // ---- Project about page -------------------------------------------------
@@ -1098,10 +1157,8 @@ async fn about(
     Extension(ui): Extension<Arc<Ui>>,
     Path(key): Path<String>,
 ) -> Page {
-    Ok(app::shell(
-        "about.html",
-        &about_data(&svc, &ui, &key).await?,
-    )?)
+    let data = about_data(&svc, &ui, &key).await.map_err(|e| ui.fail(e))?;
+    app::shell("about.html", &data, ui.research_enabled()).map_err(|e| ui.fail(e))
 }
 
 async fn about_json(
@@ -1109,7 +1166,9 @@ async fn about_json(
     Extension(ui): Extension<Arc<Ui>>,
     Path(key): Path<String>,
 ) -> Result<Response, WebError> {
-    Ok(usage::json_response(&about_data(&svc, &ui, &key).await?))
+    Ok(usage::json_response(
+        &about_data(&svc, &ui, &key).await.map_err(|e| ui.fail(e))?,
+    ))
 }
 
 // ---- Inbox ----------------------------------------------------------------
@@ -1161,14 +1220,17 @@ async fn inbox_data(svc: &Service, ui: &Ui) -> Result<app::InboxData, Error> {
 }
 
 async fn inbox(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>) -> Page {
-    Ok(app::shell("inbox.html", &inbox_data(&svc, &ui).await?)?)
+    let data = inbox_data(&svc, &ui).await.map_err(|e| ui.fail(e))?;
+    app::shell("inbox.html", &data, ui.research_enabled()).map_err(|e| ui.fail(e))
 }
 
 async fn inbox_json(
     State(svc): State<Service>,
     Extension(ui): Extension<Arc<Ui>>,
 ) -> Result<Response, WebError> {
-    Ok(usage::json_response(&inbox_data(&svc, &ui).await?))
+    Ok(usage::json_response(
+        &inbox_data(&svc, &ui).await.map_err(|e| ui.fail(e))?,
+    ))
 }
 
 // ---- Task page ------------------------------------------------------------
@@ -1350,6 +1412,7 @@ struct TaskPage {
     attempts: Vec<AttemptView>,
     usage: TaskUsage,
     usage_rows: Vec<UsageRow>,
+    research_enabled: bool,
 }
 
 /// One row of the task page's usage table.
@@ -1382,11 +1445,18 @@ async fn task(
     Extension(ui): Extension<Arc<Ui>>,
     Path(reference): Path<String>,
 ) -> Page {
+    let page = task_page(&svc, &ui, &reference)
+        .await
+        .map_err(|e| ui.fail(e))?;
+    Ok(Html(page.render().map_err(|e| ui.fail(e))?))
+}
+
+async fn task_page(svc: &Service, ui: &Ui, reference: &str) -> Result<TaskPage, Error> {
     let v = viewer();
-    let hidden = Hidden::load(&svc, &v, &ui).await?;
-    let detail = svc.get_task(&v, &reference).await?;
+    let hidden = Hidden::load(svc, &v, ui).await?;
+    let detail = svc.get_task(&v, reference).await?;
     if hidden.has(&detail.task.project) {
-        return Err(Error::NotFound(format!("task {reference:?}")).into());
+        return Err(Error::NotFound(format!("task {reference:?}")));
     }
     let t = detail.task;
     // The label next to state and priority: the workstream's name, found in
@@ -1467,32 +1537,30 @@ async fn task(
             view
         })
         .collect();
-    let held = held_set(&svc).await?;
-    Ok(Html(
-        TaskPage {
-            group,
-            title: format!("{} · {}", t.reference, t.title),
-            ws,
-            held_creator: held.contains(&t.created_by),
-            created: ts::fmt(t.created_at),
-            updated: ts::fmt(t.updated_at),
-            lease_expires: t.lease_expires_at.map(ts::fmt),
-            body_html: markdown::render(&t.body),
-            acceptance_html: markdown::render(&t.acceptance),
-            history: detail.history.into_iter().map(Into::into).collect(),
-            handoffs,
-            attempts,
-            usage_rows: vec![
-                UsageRow::new("Attempts", &usage.attempt_totals),
-                UsageRow::new("Reviews", &usage.review_totals),
-                UsageRow::new("Lead (attributed)", &usage.lead_totals),
-                UsageRow::new("Total", &usage.total),
-            ],
-            usage,
-            task: t,
-        }
-        .render()?,
-    ))
+    let held = held_set(svc).await?;
+    Ok(TaskPage {
+        group,
+        title: format!("{} · {}", t.reference, t.title),
+        ws,
+        held_creator: held.contains(&t.created_by),
+        created: ts::fmt(t.created_at),
+        updated: ts::fmt(t.updated_at),
+        lease_expires: t.lease_expires_at.map(ts::fmt),
+        body_html: markdown::render(&t.body),
+        acceptance_html: markdown::render(&t.acceptance),
+        history: detail.history.into_iter().map(Into::into).collect(),
+        handoffs,
+        attempts,
+        usage_rows: vec![
+            UsageRow::new("Attempts", &usage.attempt_totals),
+            UsageRow::new("Reviews", &usage.review_totals),
+            UsageRow::new("Lead (attributed)", &usage.lead_totals),
+            UsageRow::new("Total", &usage.total),
+        ],
+        usage,
+        task: t,
+        research_enabled: ui.research_enabled(),
+    })
 }
 
 // ---- Doc page -------------------------------------------------------------
@@ -1529,10 +1597,10 @@ async fn doc(
     Extension(ui): Extension<Arc<Ui>>,
     Path((project, path)): Path<(String, String)>,
 ) -> Page {
-    Ok(app::shell(
-        "doc.html",
-        &doc_data(&svc, &ui, &project, &path).await?,
-    )?)
+    let data = doc_data(&svc, &ui, &project, &path)
+        .await
+        .map_err(|e| ui.fail(e))?;
+    app::shell("doc.html", &data, ui.research_enabled()).map_err(|e| ui.fail(e))
 }
 
 async fn doc_json(
@@ -1541,7 +1609,9 @@ async fn doc_json(
     Path((project, path)): Path<(String, String)>,
 ) -> Result<Response, WebError> {
     Ok(usage::json_response(
-        &doc_data(&svc, &ui, &project, &path).await?,
+        &doc_data(&svc, &ui, &project, &path)
+            .await
+            .map_err(|e| ui.fail(e))?,
     ))
 }
 
@@ -1661,10 +1731,10 @@ async fn activity(
     Extension(ui): Extension<Arc<Ui>>,
     Query(q): Query<ActivityQ>,
 ) -> Page {
-    Ok(app::shell(
-        "activity.html",
-        &activity_data(&svc, &ui, q.hours).await?,
-    )?)
+    let data = activity_data(&svc, &ui, q.hours)
+        .await
+        .map_err(|e| ui.fail(e))?;
+    app::shell("activity.html", &data, ui.research_enabled()).map_err(|e| ui.fail(e))
 }
 
 async fn activity_json(
@@ -1673,7 +1743,9 @@ async fn activity_json(
     Query(q): Query<ActivityQ>,
 ) -> Result<Response, WebError> {
     Ok(usage::json_response(
-        &activity_data(&svc, &ui, q.hours).await?,
+        &activity_data(&svc, &ui, q.hours)
+            .await
+            .map_err(|e| ui.fail(e))?,
     ))
 }
 

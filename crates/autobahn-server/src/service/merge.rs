@@ -437,16 +437,29 @@ impl Service {
         Ok(report)
     }
 
-    /// The current keys of the projects merged, directly or through another,
-    /// into a project whose current key is in `keys`.
-    pub(crate) async fn keys_merged_into(&self, keys: &[String]) -> Result<Vec<String>> {
+    /// All current keys and `project_key_aliases` (`merged = 0` rename aliases
+    /// and `merged = 1` merge aliases) belonging to every project matching
+    /// `keys` (by current key or alias), plus every project merged (directly
+    /// or transitively) into any of them.
+    pub(crate) async fn hidden_project_keys_and_aliases(
+        &self,
+        keys: &[String],
+    ) -> Result<Vec<String>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
         let keys = serde_json::to_string(keys).map_err(anyhow::Error::from)?;
         Ok(sqlx::query_scalar(
-            "WITH RECURSIVE m (id) AS ( \
-               SELECT s.id FROM projects s JOIN projects d ON d.id = s.merged_into \
-               WHERE d.key IN (SELECT value FROM json_each(?)) \
-               UNION SELECT s.id FROM projects s JOIN m ON s.merged_into = m.id) \
-             SELECT key FROM projects WHERE id IN (SELECT id FROM m)",
+            "WITH RECURSIVE hidden_ids (id) AS ( \
+               SELECT id FROM projects WHERE key IN (SELECT value FROM json_each(?1)) \
+               UNION \
+               SELECT project_id FROM project_key_aliases WHERE key IN (SELECT value FROM json_each(?1)) \
+               UNION \
+               SELECT s.id FROM projects s JOIN hidden_ids h ON s.merged_into = h.id \
+             ) \
+             SELECT key FROM projects WHERE id IN (SELECT id FROM hidden_ids) \
+             UNION \
+             SELECT key FROM project_key_aliases WHERE project_id IN (SELECT id FROM hidden_ids)",
         )
         .bind(keys)
         .fetch_all(&self.pool)

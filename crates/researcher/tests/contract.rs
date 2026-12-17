@@ -138,6 +138,7 @@ fn serve(svc: &Service, addr: &str) -> (tokio::runtime::Runtime, String) {
                 allowed_hosts: vec![],
                 metrics_exclude_projects: vec![],
                 ui_exclude_projects: vec![],
+                researcher_url: None,
             },
         );
         let listener = tokio::net::TcpListener::bind(addr).await.unwrap();

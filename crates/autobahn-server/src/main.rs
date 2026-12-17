@@ -181,6 +181,11 @@ enum Cmd {
         /// AUTOBAHN_UI_EXCLUDE_PROJECTS to an empty value hides none.
         #[arg(long = "ui-exclude-project", value_delimiter = ',')]
         ui_exclude_projects: Vec<String>,
+        /// Base URL of a `researcher serve` instance for the `/research` web UI
+        /// pages (e.g. `http://127.0.0.1:8095`). Omit to keep `/research*`
+        /// unmounted and hide the Research nav tab.
+        #[arg(long = "researcher-url", env = "AUTOBAHN_RESEARCHER_URL")]
+        researcher_url: Option<String>,
     },
     /// Create a user.
     UserAdd {
@@ -604,6 +609,7 @@ async fn main() -> anyhow::Result<()> {
             allowed_hosts,
             metrics_exclude_projects,
             ui_exclude_projects,
+            researcher_url,
         } => {
             // Attempts recorded before 0.1.26 hold trajectory and diff as
             // TEXT. Compress them in batches while serving; reads accept
@@ -640,9 +646,16 @@ async fn main() -> anyhow::Result<()> {
                     std::env::var("AUTOBAHN_UI_EXCLUDE_PROJECTS"),
                 )?
                 .as_deref(),
+                researcher_url.as_deref(),
             )?;
             tracing::info!(excluded = ?config.metrics_exclude_projects, "projects left out of /metrics");
             tracing::info!(excluded = ?config.ui_exclude_projects, "projects hidden by the web UI");
+            if let Some(url) = &config.researcher_url {
+                tracing::info!(url = %url, "research portal enabled");
+            }
+            if let Some(w) = researcher_url_warning(&config) {
+                tracing::warn!(url = ?config.researcher_url, "{w}");
+            }
             if let Some(w) = ui_exclusion_warning(&config) {
                 tracing::warn!(metrics_excluded = ?config.metrics_exclude_projects, "{w}");
             }
@@ -1115,6 +1128,7 @@ fn serve_config(
     env_exclude: Option<&str>,
     flag_ui_exclude: &[String],
     env_ui_exclude: Option<&str>,
+    researcher_url: Option<&str>,
 ) -> anyhow::Result<api::Config> {
     let list = |flag: &[String], env: Option<&str>| {
         let mut raw = flag.to_vec();
@@ -1127,11 +1141,30 @@ fn serve_config(
     } else {
         list(flag_ui_exclude, env_ui_exclude).map_err(|e| anyhow::anyhow!("web UI: {e}"))?
     };
+    let researcher_url = match researcher_url {
+        Some(raw) => Some(
+            autobahn_server::web::research_client::validate_researcher_url(raw)
+                .map_err(|e| anyhow::anyhow!(e))?
+                .base,
+        ),
+        None => None,
+    };
     Ok(api::Config {
         allowed_hosts,
         metrics_exclude_projects,
         ui_exclude_projects,
+        researcher_url,
     })
+}
+
+/// A warning for `serve` to log when `--researcher-url` uses cleartext `http`
+/// on a non-loopback host (`docs/research-portal.md` Section 4.2).
+fn researcher_url_warning(config: &api::Config) -> Option<&'static str> {
+    let url = config.researcher_url.as_deref()?;
+    let validated = autobahn_server::web::research_client::validate_researcher_url(url).ok()?;
+    validated.warn_non_loopback_http.then_some(
+        "researcher URL uses cleartext http on a non-loopback host; prefer https or loopback",
+    )
 }
 
 /// A warning for `serve` to log when the web UI hides nothing while
@@ -1372,9 +1405,16 @@ mod tests {
                 metrics_exclude_projects,
                 ..
             } => {
-                serve_config(allowed_hosts, &metrics_exclude_projects, env, &[], None)
-                    .unwrap()
-                    .metrics_exclude_projects
+                serve_config(
+                    allowed_hosts,
+                    &metrics_exclude_projects,
+                    env,
+                    &[],
+                    None,
+                    None,
+                )
+                .unwrap()
+                .metrics_exclude_projects
             }
             _ => panic!("not serve"),
         }
@@ -1449,6 +1489,7 @@ mod tests {
                     metrics_env,
                     &ui_exclude_projects,
                     ui_env,
+                    None,
                 )
                 .unwrap()
                 .ui_exclude_projects
@@ -1498,6 +1539,7 @@ mod tests {
                 None,
                 &[],
                 u,
+                None,
             )
             .unwrap()
         };
@@ -1512,20 +1554,68 @@ mod tests {
     fn invalid_exclude_entry_is_refused() {
         for bad in ["\"web\"", "a", "WE B", "1AB", "TOOLONGKEY12"] {
             assert!(
-                serve_config(vec![], &[bad.to_string()], None, &[], None).is_err(),
+                serve_config(vec![], &[bad.to_string()], None, &[], None, None).is_err(),
                 "{bad}"
             );
             assert!(
-                serve_config(vec![], &[], Some(bad), &[], None).is_err(),
+                serve_config(vec![], &[], Some(bad), &[], None, None).is_err(),
                 "{bad}"
             );
             assert!(
-                serve_config(vec![], &[], None, &[bad.to_string()], None).is_err(),
+                serve_config(vec![], &[], None, &[bad.to_string()], None, None).is_err(),
                 "{bad}"
             );
             assert!(
-                serve_config(vec![], &[], None, &[], Some(bad)).is_err(),
+                serve_config(vec![], &[], None, &[], Some(bad), None).is_err(),
                 "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn researcher_url_flag_validates_and_warns_on_non_loopback_http() {
+        let cfg =
+            serve_config(vec![], &[], None, &[], None, Some("http://127.0.0.1:8095/")).unwrap();
+        assert_eq!(cfg.researcher_url.as_deref(), Some("http://127.0.0.1:8095"));
+        assert!(researcher_url_warning(&cfg).is_none());
+
+        let cfg = serve_config(
+            vec![],
+            &[],
+            None,
+            &[],
+            None,
+            Some("http://research.internal:8095"),
+        )
+        .unwrap();
+        assert!(researcher_url_warning(&cfg).is_some());
+
+        let cfg = serve_config(
+            vec![],
+            &[],
+            None,
+            &[],
+            None,
+            Some("https://research.internal:8443"),
+        )
+        .unwrap();
+        assert!(researcher_url_warning(&cfg).is_none());
+
+        for bad in [
+            "http://user:pass@127.0.0.1:8095",
+            "http://169.254.169.254",
+            "http://[::ffff:169.254.169.254]:8095",
+            "http://[fe80::1]:8095",
+            "http://[fd00:ec2::254]:8095",
+            "http://0.0.0.0:8095",
+            "http://[::]:8095",
+            "http://127.0.0.1:8095/path",
+            "http://127.0.0.1:8095?a=1",
+            "http://127.0.0.1:8095#frag",
+        ] {
+            assert!(
+                serve_config(vec![], &[], None, &[], None, Some(bad)).is_err(),
+                "expected refusal for {bad}"
             );
         }
     }

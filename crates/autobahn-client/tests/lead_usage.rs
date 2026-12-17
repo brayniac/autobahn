@@ -24,6 +24,7 @@ async fn recording_twice_sends_only_new_messages() {
             allowed_hosts: vec![],
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
+            researcher_url: None,
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -186,6 +187,7 @@ async fn a_call_that_races_another_recording_reads_again_from_the_new_mark() {
             allowed_hosts: vec![],
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
+            researcher_url: None,
         },
     )
     .layer(race);
@@ -251,6 +253,7 @@ async fn serve_with(
                 allowed_hosts: vec![],
                 metrics_exclude_projects: vec![],
                 ui_exclude_projects: vec![],
+                researcher_url: None,
             },
         ),
         lead,

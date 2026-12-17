@@ -460,6 +460,48 @@ section {
 .heatmap .toggle button[aria-pressed="true"] {
   font-weight: 600;
 }
+.heatmap svg a rect:hover {
+  stroke: var(--text);
+  stroke-width: 1;
+}
+.subnav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-5);
+  align-items: baseline;
+  margin-bottom: var(--space-5);
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--border);
+}
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3) var(--space-5);
+  align-items: center;
+  margin-bottom: var(--space-4);
+}
+.filters label {
+  display: inline-flex;
+  gap: var(--space-2);
+  align-items: center;
+}
+.filters select,
+.filters input,
+.filters button {
+  font: inherit;
+  font-size: var(--font-s);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-s);
+  background: var(--surface);
+  color: var(--text);
+}
+.pages {
+  display: flex;
+  gap: var(--space-4);
+  align-items: center;
+  margin-top: var(--space-4);
+}
 
 /* ---- 3. Responsive rules -------------------------------------------- */
 
