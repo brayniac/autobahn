@@ -1911,8 +1911,8 @@ keywords = ["k"]
                 )
                 .unwrap();
         }
-        let observed_mid_run: Arc<Mutex<Option<(Option<i64>, Option<String>, String)>>> =
-            Arc::new(Mutex::new(None));
+        type MidRunSnap = (Option<i64>, Option<String>, String);
+        let observed_mid_run: Arc<Mutex<Option<MidRunSnap>>> = Arc::new(Mutex::new(None));
         let obs_clone = Arc::clone(&observed_mid_run);
         let db_path_clone = db_path.clone();
         let req_count = Arc::new(AtomicUsize::new(0));
