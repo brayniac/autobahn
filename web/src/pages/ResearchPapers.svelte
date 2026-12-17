@@ -121,10 +121,15 @@
       {#each data.items as p (p.id)}
         <li class="card">
           <div class="paper-title">
-            {#if p.arxiv_url !== null}
-              <a href={p.arxiv_url} rel="noopener noreferrer">{p.title}</a>
+            {#if p.paper_href !== null}
+              <a href={p.paper_href}>{p.title}</a>
             {:else}
               {p.title}
+            {/if}
+            {#if p.arxiv_url !== null}
+              <a class="paper-ext" href={p.arxiv_url} rel="noopener noreferrer">
+                arXiv
+              </a>
             {/if}
           </div>
           {#if p.authors}

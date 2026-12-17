@@ -305,12 +305,19 @@
                   </span>
                 </td>
                 <td>
-                  {#if f.arxiv_url !== null}
-                    <a href={f.arxiv_url} rel="noopener noreferrer">
-                      {f.title}
-                    </a>
+                  {#if f.paper_href !== null}
+                    <a href={f.paper_href}>{f.title}</a>
                   {:else}
                     {f.title}
+                  {/if}
+                  {#if f.arxiv_url !== null}
+                    <a
+                      class="paper-ext"
+                      href={f.arxiv_url}
+                      rel="noopener noreferrer"
+                    >
+                      arXiv
+                    </a>
                   {/if}
                 </td>
                 <td>

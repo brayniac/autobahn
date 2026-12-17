@@ -1,5 +1,5 @@
 //! Integration tests for the research portal in `autobahn-server` (AB-1230,
-//! AB-1232, `docs/research-portal.md` P2a & P2b):
+//! AB-1232, AB-577b, `docs/research-portal.md` P2a, P2b & AB-577b):
 //! - `Service::task_states_by_refs` (batched <= 2 SQLite queries per 200-ref
 //!   chunk, alias-aware for rename and merge, live triage derivation).
 //! - Router tests: mounted vs unmounted, Host 403, method 405, CSP unchanged,
@@ -679,6 +679,14 @@ async fn unmounted_when_researcher_url_unset_and_mounted_when_set() {
         "/research/day.json/2026-12-16",
         "/research/papers",
         "/research/papers.json",
+        "/research/papers/2612.00001",
+        "/research/papers.json/2612.00001",
+        "/research/papers/cs/0701001",
+        "/research/papers.json/cs/0701001",
+        "/research/digest",
+        "/research/digest.json",
+        "/research/feedback",
+        "/research/feedback.json",
     ] {
         let r = client
             .get(format!("{unmounted}{path}"))
@@ -819,6 +827,10 @@ async fn unmounted_when_researcher_url_unset_and_mounted_when_set() {
         "/p/CACHE?proposed=true"
     );
     assert_eq!(
+        data["flags"]["items"][0]["paper_href"],
+        "/research/papers/2612.00001"
+    );
+    assert_eq!(
         data["flags"]["items"][0]["arxiv_url"],
         "https://arxiv.org/abs/2612.00001"
     );
@@ -831,6 +843,14 @@ async fn unmounted_when_researcher_url_unset_and_mounted_when_set() {
         "/research/day.json/2026-12-16",
         "/research/papers",
         "/research/papers.json",
+        "/research/papers/2612.00001",
+        "/research/papers.json/2612.00001",
+        "/research/papers/cs/0701001",
+        "/research/papers.json/cs/0701001",
+        "/research/digest",
+        "/research/digest.json",
+        "/research/feedback",
+        "/research/feedback.json",
     ] {
         let r = client
             .get(format!("{mounted}{path}"))
@@ -1614,6 +1634,7 @@ async fn papers_route_joins_live_tasks_forwards_filters_validates_and_enforces_e
 
     // Paper 1: only the visible CACHE verdict survives; live task joined; none/unjudged stripped
     let p0 = &items[0];
+    assert_eq!(p0["paper_href"], "/research/papers/2612.00001");
     assert_eq!(p0["arxiv_url"], "https://arxiv.org/abs/2612.00001");
     let v0 = p0["verdicts"].as_array().unwrap();
     assert_eq!(v0.len(), 1, "unexpected verdicts: {v0:?}");
@@ -1627,12 +1648,14 @@ async fn papers_route_joins_live_tasks_forwards_filters_validates_and_enforces_e
 
     // Paper 2: old-style arXiv URL constructed in Rust; missing task_ref gets status="missing"
     let p1 = &items[1];
+    assert_eq!(p1["paper_href"], "/research/papers/cs/0701001");
     assert_eq!(p1["arxiv_url"], "https://arxiv.org/abs/cs/0701001");
     assert_eq!(p1["verdicts"][0]["live_task"]["status"], "missing");
     assert_eq!(p1["verdicts"][0]["live_task"]["canonical_ref"], "OTHER-42");
     assert!(p1["verdicts"][0]["live_task"]["href"].is_null());
 
-    // Paper 3: malformed arXiv ID produces null arxiv_url (never passed through)
+    // Paper 3: malformed arXiv ID produces null paper_href and arxiv_url (never passed through)
+    assert!(items[2]["paper_href"].is_null());
     assert!(items[2]["arxiv_url"].is_null());
 
     // Query echoed back cleanly
@@ -1763,4 +1786,953 @@ async fn papers_route_joins_live_tasks_forwards_filters_validates_and_enforces_e
         assert_eq!(j.status(), expected);
         assert!(j.json::<Value>().await.unwrap()["error"].is_string());
     }
+}
+
+#[tokio::test]
+async fn paper_detail_route_joins_live_tasks_supports_old_style_ids_enforces_exclude_projects_and_maps_404_vs_501()
+ {
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let alice = svc.create_user("alice", "Alice", true).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+
+    svc.create_project(&alice, "acme", "CACHE", "Cache", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&alice, "acme", "OLDSEC", "Old Secret", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&alice, "acme", "MERGEOLD", "Merge Old", "", None)
+        .await
+        .unwrap();
+
+    let (finder, _) = svc
+        .create_token_with(
+            "alice",
+            Some("finder"),
+            "",
+            ActorSettings {
+                held: true,
+                can_accept: false,
+                can_claim: false,
+            },
+        )
+        .await
+        .unwrap();
+    let visible_flag = svc
+        .create_task(
+            &finder,
+            NewTask {
+                project: "CACHE".into(),
+                title: "Paper: Classic Old-Style Paper".into(),
+                labels: vec!["research-flag".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(visible_flag.reference, "CACHE-1");
+
+    let secret_moved = svc
+        .create_task(
+            &alice,
+            NewTask {
+                project: "MERGEOLD".into(),
+                title: "Secret moved flag".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(secret_moved.reference, "MERGEOLD-1");
+
+    svc.rename_project("OLDSEC", "SECRET", false).await.unwrap();
+    svc.rename_project("MERGEOLD", "MERGESRC", false)
+        .await
+        .unwrap();
+    svc.merge_project("MERGESRC", "SECRET", &MergeOptions::default())
+        .await
+        .unwrap();
+
+    // Upstream intentionally leaks OLDSEC and a merged task_ref resolving to SECRET
+    // to exercise defense-in-depth post-filtering across verdicts, posted, and feedback.
+    let leaky_detail = json!({
+        "api_version": 1,
+        "model": "test/model-7b",
+        "paper": {
+            "id": "cs/0701001",
+            "datestamp": "2026-12-16",
+            "submitted": "2026-12-16T01:00:00Z",
+            "latest_version": "v2",
+            "latest_posted": "2026-12-16T03:00:00Z",
+            "primary_category": "cs.OS",
+            "categories": ["cs.OS", "cs.PF"],
+            "title": "Classic Old-Style Paper",
+            "authors": "A. One",
+            "abstract_text": "Synthetic abstract.",
+            "comments": "12 pages",
+            "license": "http://creativecommons.org/licenses/by/4.0/",
+            "deleted": false,
+            "harvested_at": "2026-12-16T06:00:00Z"
+        },
+        "mirror": {
+            "versions": [{ "version": 1, "size": 512000, "fetched_at": "2026-12-16T07:00:00Z" }],
+            "text_status": "ok"
+        },
+        "verdicts": [
+            {
+                "profile": "cache", "project": "CACHE", "model": "test/model-7b",
+                "prompt": "cur1", "is_current_prompt": true, "verdict": "strong",
+                "matches": ["Eviction"], "mechanism": "Learned filter.", "reason": "Strong fit.",
+                "secs": 1.2, "judged_at": "2026-12-16T03:00:00Z"
+            },
+            {
+                "profile": "sec", "project": "OLDSEC", "model": "test/model-7b",
+                "prompt": "sec1", "is_current_prompt": true, "verdict": "strong",
+                "matches": [], "mechanism": null, "reason": "Hidden by project alias.",
+                "secs": 1.0, "judged_at": "2026-12-16T03:00:00Z"
+            },
+            {
+                "profile": "sneaky", "project": null, "model": "test/model-7b",
+                "prompt": "snk1", "is_current_prompt": true, "verdict": "weak",
+                "matches": [], "mechanism": null, "reason": "Hidden via merged task_ref on posted.",
+                "secs": 1.0, "judged_at": "2026-12-16T03:00:00Z"
+            }
+        ],
+        "posted": [
+            {
+                "profile": "cache", "project": "CACHE", "task_ref": "CACHE-1",
+                "kind": "flag", "verdict": "strong", "prompt": "cur1",
+                "posted_at": "2026-12-16T03:05:00Z"
+            },
+            {
+                "profile": "sec", "project": "OLDSEC", "task_ref": null,
+                "kind": "flag", "verdict": "strong", "prompt": "sec1",
+                "posted_at": "2026-12-16T03:05:00Z"
+            },
+            {
+                "profile": "sneaky", "project": null, "task_ref": "MERGEOLD-1",
+                "kind": "flag", "verdict": "weak", "prompt": "snk1",
+                "posted_at": "2026-12-16T03:05:00Z"
+            },
+            {
+                "profile": "cache", "project": "CACHE", "task_ref": "MERGEOLD-1",
+                "kind": "flag", "verdict": "weak", "prompt": "cur1",
+                "posted_at": "2026-12-16T03:06:00Z"
+            }
+        ],
+        "feedback": [
+            {
+                "profile": "cache", "project": "CACHE", "source": "alice/lead",
+                "answer": "relevant", "reason": "Confirmed.", "task_ref": "CACHE-1",
+                "answered_at": "2026-12-16T09:00:00Z"
+            },
+            {
+                "profile": "cache", "project": "CACHE", "source": "alice/lead",
+                "answer": "not-relevant", "reason": "Missing task ref stays visible.",
+                "task_ref": "OTHER-7", "answered_at": "2026-12-16T08:00:00Z"
+            },
+            {
+                "profile": "sec", "project": "OLDSEC", "source": "bob",
+                "answer": "relevant", "reason": "Hidden feedback.", "task_ref": null,
+                "answered_at": "2026-12-16T09:00:00Z"
+            },
+            {
+                "profile": "cache", "project": "CACHE", "source": "bob",
+                "answer": "relevant", "reason": "Hidden via merged task_ref.",
+                "task_ref": "MERGEOLD-1", "answered_at": "2026-12-16T09:00:00Z"
+            }
+        ]
+    });
+
+    let (mock_url, state) = start_mock_researcher(MockMode::Ok(leaky_detail)).await;
+    let base = start_server(&svc, vec!["SECRET".into()], Some(mock_url)).await;
+    let client = reqwest::Client::new();
+
+    // 1. Old-style arXiv ID (`cs/0701001`) works on both .json and HTML
+    let resp = client
+        .get(format!("{base}/research/papers.json/cs/0701001"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+        CSP
+    );
+    let data: Value = resp.json().await.unwrap();
+
+    // Verify upstream received /api/v1/papers/cs/0701001 and expanded exclude_projects aliases
+    let seen = state.seen_queries.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "/api/v1/papers/cs/0701001");
+    for expected in [
+        "MERGEOLD",
+        "MERGESRC",
+        "MERGESRC_MERGED",
+        "OLDSEC",
+        "SECRET",
+    ] {
+        assert!(
+            seen[0].1.contains(expected),
+            "missing {expected} from {}",
+            seen[0].1
+        );
+    }
+
+    assert_eq!(data["paper"]["id"], "cs/0701001");
+    assert_eq!(data["paper"]["paper_href"], "/research/papers/cs/0701001");
+    assert_eq!(
+        data["paper"]["arxiv_url"],
+        "https://arxiv.org/abs/cs/0701001"
+    );
+    assert_eq!(data["paper"]["submitted_day"], "2026-12-16");
+    assert_eq!(data["mirror"]["text_status"], "ok");
+
+    // Defense-in-depth stripped OLDSEC and sneaky (whose posted task_ref resolved to SECRET)
+    let verdicts = data["verdicts"].as_array().unwrap();
+    assert_eq!(verdicts.len(), 1, "{verdicts:?}");
+    assert_eq!(verdicts[0]["profile"], "cache");
+
+    let posted = data["posted"].as_array().unwrap();
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    assert_eq!(posted[0]["live_task"]["status"], "proposed");
+    assert_eq!(posted[0]["live_task"]["href"], "/t/CACHE-1");
+    assert_eq!(
+        posted[0]["live_task"]["inbox_href"],
+        "/p/CACHE?proposed=true"
+    );
+
+    let feedback = data["feedback"].as_array().unwrap();
+    assert_eq!(feedback.len(), 2, "{feedback:?}");
+    assert_eq!(feedback[0]["live_task"]["href"], "/t/CACHE-1");
+    assert_eq!(feedback[1]["live_task"]["status"], "missing");
+    assert!(feedback[1]["live_task"]["href"].is_null());
+
+    // HTML shell serves with CSP, #autobahn-data, #autobahn-ui
+    let html_resp = client
+        .get(format!("{base}/research/papers/cs/0701001"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    assert_eq!(
+        html_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap(),
+        CSP
+    );
+    let html = html_resp.text().await.unwrap();
+    assert!(html.contains("id=\"autobahn-data\""), "{html}");
+    assert!(html.contains("id=\"autobahn-ui\""), "{html}");
+
+    // 2. Local 400 validation errors (versioned ID, invalid syntax, any query param) do NOT hit upstream
+    let before = state.seen_queries.lock().unwrap().len();
+    for (html_p, json_p) in [
+        (
+            "/research/papers/2612.00001v1",
+            "/research/papers.json/2612.00001v1",
+        ),
+        (
+            "/research/papers/cs/070100",
+            "/research/papers.json/cs/070100",
+        ),
+        (
+            "/research/papers/not-an-id",
+            "/research/papers.json/not-an-id",
+        ),
+        (
+            "/research/papers/2612.00001?extra=1",
+            "/research/papers.json/2612.00001?extra=1",
+        ),
+        (
+            "/research/papers/2612.00001?exclude_projects=CACHE",
+            "/research/papers.json/2612.00001?exclude_projects=CACHE",
+        ),
+    ] {
+        let h = client.get(format!("{base}{html_p}")).send().await.unwrap();
+        assert_eq!(h.status(), StatusCode::BAD_REQUEST, "html {html_p}");
+        assert!(
+            h.text()
+                .await
+                .unwrap()
+                .contains("<a href=\"/research\">Research</a>")
+        );
+        let j = client.get(format!("{base}{json_p}")).send().await.unwrap();
+        assert_eq!(j.status(), StatusCode::BAD_REQUEST, "json {json_p}");
+        assert!(j.json::<Value>().await.unwrap()["error"].is_string());
+    }
+    assert_eq!(
+        state.seen_queries.lock().unwrap().len(),
+        before,
+        "local 400s must not contact upstream"
+    );
+
+    // 3. Upstream 404 not_found -> 404 (HTML & .json), whereas 404 unknown_route and plain-text 404 -> 501!
+    *state.mode.lock().unwrap() = MockMode::StatusJson(
+        StatusCode::NOT_FOUND,
+        json!({ "api_version": 1, "error": { "code": "not_found", "message": "paper \"2612.99999\" not found" } }),
+    );
+    let h404 = client
+        .get(format!("{base}/research/papers/2612.99999"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(h404.status(), StatusCode::NOT_FOUND);
+    assert!(
+        h404.text()
+            .await
+            .unwrap()
+            .contains("<a href=\"/research\">Research</a>")
+    );
+    let j404 = client
+        .get(format!("{base}/research/papers.json/2612.99999"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(j404.status(), StatusCode::NOT_FOUND);
+    assert!(
+        j404.json::<Value>().await.unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .contains("2612.99999")
+    );
+
+    for mode in [
+        MockMode::StatusJson(
+            StatusCode::NOT_FOUND,
+            json!({ "api_version": 1, "error": { "code": "unknown_route", "message": "unknown" } }),
+        ),
+        MockMode::StatusText(StatusCode::NOT_FOUND, "not found\n".into()),
+    ] {
+        *state.mode.lock().unwrap() = mode;
+        assert_eq!(
+            client
+                .get(format!("{base}/research/papers/2612.00001"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_IMPLEMENTED
+        );
+        let j501 = client
+            .get(format!("{base}/research/papers.json/2612.00001"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(j501.status(), StatusCode::NOT_IMPLEMENTED);
+        assert!(
+            j501.json::<Value>().await.unwrap()["error"]
+                .as_str()
+                .unwrap()
+                .contains("newer researcher serve")
+        );
+    }
+}
+
+#[tokio::test]
+async fn digest_route_orders_confirmed_first_joins_live_tasks_validates_and_enforces_exclude_projects()
+ {
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let alice = svc.create_user("alice", "Alice", true).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+
+    svc.create_project(&alice, "acme", "CACHE", "Cache", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&alice, "acme", "OLDSEC", "Old Secret", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&alice, "acme", "MERGEOLD", "Merge Old", "", None)
+        .await
+        .unwrap();
+
+    let (finder, _) = svc
+        .create_token_with(
+            "alice",
+            Some("finder"),
+            "",
+            ActorSettings {
+                held: true,
+                can_accept: false,
+                can_claim: false,
+            },
+        )
+        .await
+        .unwrap();
+    // CACHE-1: accepted live in autobahn (even before feedback table syncs)
+    let t1 = svc
+        .create_task(
+            &finder,
+            NewTask {
+                project: "CACHE".into(),
+                title: "Live accepted paper".into(),
+                labels: vec!["research-flag".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    svc.accept_task(
+        &alice,
+        &t1.reference,
+        &autobahn_server::model::ts::fmt(t1.updated_at),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    // CACHE-2: still proposed (open)
+    let _t2 = svc
+        .create_task(
+            &finder,
+            NewTask {
+                project: "CACHE".into(),
+                title: "Open proposed paper".into(),
+                labels: vec!["research-flag".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // CACHE-3: declined live in autobahn
+    let t3 = svc
+        .create_task(
+            &finder,
+            NewTask {
+                project: "CACHE".into(),
+                title: "Live declined paper".into(),
+                labels: vec!["research-flag".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    svc.update_task(
+        &alice,
+        &t3.reference,
+        TaskPatch {
+            state: Some(TaskState::Canceled),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let _sec_moved = svc
+        .create_task(
+            &alice,
+            NewTask {
+                project: "MERGEOLD".into(),
+                title: "Secret moved digest task".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    svc.rename_project("OLDSEC", "SECRET", false).await.unwrap();
+    svc.rename_project("MERGEOLD", "MERGESRC", false)
+        .await
+        .unwrap();
+    svc.merge_project("MERGESRC", "SECRET", &MergeOptions::default())
+        .await
+        .unwrap();
+
+    // Deliberately return rejected BEFORE open BEFORE confirmed, plus hidden rows,
+    // to verify autobahn-server enforces confirmed-first ordering and post-filtering.
+    let leaky_digest = json!({
+        "api_version": 1,
+        "model": "test/model-7b",
+        "mode": "date",
+        "date": "2026-12-16",
+        "available_dates": ["2026-12-16", "2026-12-15"],
+        "profiles": [
+            { "name": "cache", "project": "CACHE", "title": "Cache" },
+            { "name": "sec", "project": "OLDSEC", "title": "Secret" }
+        ],
+        "items": [
+            {
+                "paper_id": "2612.00003", "title": "Live Declined Paper",
+                "authors": "C. Three", "submitted_day": "2026-12-16", "primary_category": "cs.OS",
+                "profile": "cache", "project": "CACHE", "verdict": "weak", "current_prompt": true,
+                "matches": ["Eviction"], "mechanism": "Declined mech.", "reason": "Declined.",
+                "digest_date": "2026-12-16", "task_ref": "CACHE-3", "feedback": null
+            },
+            {
+                "paper_id": "2612.00002", "title": "Open Proposed Paper",
+                "authors": "B. Two", "submitted_day": "2026-12-16", "primary_category": "cs.OS",
+                "profile": "cache", "project": "CACHE", "verdict": "weak", "current_prompt": true,
+                "matches": ["Eviction"], "mechanism": "Open mech.", "reason": "Open.",
+                "digest_date": "2026-12-16", "task_ref": "CACHE-2", "feedback": null
+            },
+            {
+                "paper_id": "cs/0701001", "title": "Live Accepted Old-Style Paper",
+                "authors": "A. One", "submitted_day": "2026-12-16", "primary_category": "cs.OS",
+                "profile": "cache", "project": "CACHE", "verdict": "strong", "current_prompt": true,
+                "matches": ["Eviction"], "mechanism": "Accepted mech.", "reason": "Accepted.",
+                "digest_date": "2026-12-16", "task_ref": "CACHE-1", "feedback": null
+            },
+            {
+                "paper_id": "2612.00004", "title": "Hidden Project Item",
+                "authors": "D. Four", "submitted_day": "2026-12-16", "primary_category": "cs.OS",
+                "profile": "sec", "project": "OLDSEC", "verdict": "strong", "current_prompt": true,
+                "matches": [], "mechanism": null, "reason": "Hidden.",
+                "digest_date": "2026-12-16", "task_ref": null, "feedback": null
+            },
+            {
+                "paper_id": "2612.00005", "title": "Hidden Merged Task Item",
+                "authors": "E. Five", "submitted_day": "2026-12-16", "primary_category": "cs.OS",
+                "profile": "cache", "project": "CACHE", "verdict": "weak", "current_prompt": true,
+                "matches": [], "mechanism": null, "reason": "Hidden via task_ref.",
+                "digest_date": "2026-12-16", "task_ref": "MERGEOLD-1", "feedback": null
+            }
+        ]
+    });
+
+    let (mock_url, state) = start_mock_researcher(MockMode::Ok(leaky_digest)).await;
+    let base = start_server(&svc, vec!["SECRET".into()], Some(mock_url)).await;
+    let client = reqwest::Client::new();
+
+    // 1. Confirmed first, open second, rejected last; live task links; paper_href + arxiv_url; exclude_projects
+    let resp = client
+        .get(format!(
+            "{base}/research/digest.json?date=2026-12-16&project=CACHE"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let data: Value = resp.json().await.unwrap();
+
+    let seen = state.seen_queries.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "/api/v1/digest");
+    assert!(seen[0].1.contains("date=2026-12-16"), "{}", seen[0].1);
+    assert!(seen[0].1.contains("project=CACHE"), "{}", seen[0].1);
+    for expected in ["MERGEOLD", "MERGESRC", "OLDSEC", "SECRET"] {
+        assert!(
+            seen[0].1.contains(expected),
+            "missing {expected} from {}",
+            seen[0].1
+        );
+    }
+
+    assert_eq!(data["profiles"].as_array().unwrap().len(), 1);
+    let items = data["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "{items:?}");
+    assert_eq!(items[0]["paper_id"], "cs/0701001");
+    assert_eq!(items[0]["feedback_state"], "confirmed");
+    assert_eq!(items[0]["paper_href"], "/research/papers/cs/0701001");
+    assert_eq!(items[0]["arxiv_url"], "https://arxiv.org/abs/cs/0701001");
+    assert_eq!(items[0]["live_task"]["status"], "accepted");
+    assert_eq!(items[0]["live_task"]["href"], "/t/CACHE-1");
+
+    assert_eq!(items[1]["paper_id"], "2612.00002");
+    assert_eq!(items[1]["feedback_state"], "open");
+    assert_eq!(items[1]["live_task"]["status"], "proposed");
+    assert_eq!(
+        items[1]["live_task"]["inbox_href"],
+        "/p/CACHE?proposed=true"
+    );
+
+    assert_eq!(items[2]["paper_id"], "2612.00003");
+    assert_eq!(items[2]["feedback_state"], "rejected");
+    assert_eq!(items[2]["live_task"]["status"], "declined");
+
+    // HTML shell serves with exact CSP
+    let html_resp = client
+        .get(format!("{base}/research/digest"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    assert_eq!(
+        html_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap(),
+        CSP
+    );
+    let html = html_resp.text().await.unwrap();
+    assert!(html.contains("id=\"autobahn-data\""), "{html}");
+    assert!(html.contains("id=\"autobahn-ui\""), "{html}");
+
+    // 2. Hidden project probing parity + local 400s do not hit upstream
+    let before = state.seen_queries.lock().unwrap().len();
+    for hidden_key in ["SECRET", "OLDSEC", "MERGEOLD"] {
+        let r = client
+            .get(format!("{base}/research/digest.json?project={hidden_key}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{hidden_key}");
+        let msg = r.json::<Value>().await.unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(msg.contains("is not the autobahn key"), "{msg}");
+    }
+    for qs in [
+        "mode=bogus",
+        "date=2026-13-01",
+        "mode=pending&date=2026-12-16",
+        "exclude_projects=CACHE",
+        "unknown=1",
+    ] {
+        let h = client
+            .get(format!("{base}/research/digest?{qs}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(h.status(), StatusCode::BAD_REQUEST, "html {qs}");
+        let j = client
+            .get(format!("{base}/research/digest.json?{qs}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(j.status(), StatusCode::BAD_REQUEST, "json {qs}");
+    }
+    assert_eq!(
+        state.seen_queries.lock().unwrap().len(),
+        before,
+        "hidden project / local 400s must not contact upstream"
+    );
+
+    // 3. Upstream 404 unknown_route -> 501
+    *state.mode.lock().unwrap() = MockMode::StatusJson(
+        StatusCode::NOT_FOUND,
+        json!({ "api_version": 1, "error": { "code": "unknown_route", "message": "unknown" } }),
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/research/digest"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_IMPLEMENTED
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/research/digest.json"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_IMPLEMENTED
+    );
+}
+
+#[tokio::test]
+async fn feedback_route_joins_live_open_flags_and_tasks_validates_and_enforces_exclude_projects() {
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let alice = svc.create_user("alice", "Alice", true).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+
+    svc.create_project(&alice, "acme", "CACHE", "Cache", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&alice, "acme", "OLDSEC", "Old Secret", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&alice, "acme", "MERGEOLD", "Merge Old", "", None)
+        .await
+        .unwrap();
+
+    let (finder, _) = svc
+        .create_token_with(
+            "alice",
+            Some("finder"),
+            "",
+            ActorSettings {
+                held: true,
+                can_accept: false,
+                can_claim: false,
+            },
+        )
+        .await
+        .unwrap();
+    svc.set_actor_files_flags("alice", Some("finder"), true)
+        .await
+        .unwrap();
+    // Create 2 open research-flag tasks in CACHE and 1 declined one (should not count as open)
+    for title in ["Open Flag 1", "Open Flag 2"] {
+        svc.create_task(
+            &finder,
+            NewTask {
+                project: "CACHE".into(),
+                title: title.into(),
+                labels: vec!["research-flag".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let declined = svc
+        .create_task(
+            &finder,
+            NewTask {
+                project: "CACHE".into(),
+                title: "Declined Flag".into(),
+                labels: vec!["research-flag".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(declined.reference, "CACHE-3");
+    svc.update_task(
+        &alice,
+        &declined.reference,
+        TaskPatch {
+            state: Some(TaskState::Canceled),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let _sec_task = svc
+        .create_task(
+            &finder,
+            NewTask {
+                project: "MERGEOLD".into(),
+                title: "Hidden flag".into(),
+                labels: vec!["research-flag".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    svc.rename_project("OLDSEC", "SECRET", false).await.unwrap();
+    svc.rename_project("MERGEOLD", "MERGESRC", false)
+        .await
+        .unwrap();
+    svc.merge_project("MERGESRC", "SECRET", &MergeOptions::default())
+        .await
+        .unwrap();
+
+    // Two visible profiles sharing CACHE (verify total_open_flags does not double-count),
+    // plus one hidden OLDSEC profile leaking into by_profile, totals, and not_relevant_reasons.
+    let leaky_feedback = json!({
+        "api_version": 1,
+        "model": "test/model-7b",
+        "by_profile": [
+            {
+                "profile": "cache-a", "project": "CACHE",
+                "posted_flags": 10, "answered_relevant": 3, "answered_not_relevant": 1,
+                "answered_none": 1, "awaiting_feedback": 5,
+                "strong_relevant": 2, "strong_not_relevant": 0, "strong_precision": 1.0,
+                "weak_relevant": 1, "weak_not_relevant": 1, "weak_precision": 0.5,
+                "overall_precision": 0.75,
+                "recall_samples_posted": 1, "recall_samples_relevant": 0, "recall_samples_not_relevant": 1
+            },
+            {
+                "profile": "cache-b", "project": "CACHE",
+                "posted_flags": 2, "answered_relevant": 1, "answered_not_relevant": 1,
+                "answered_none": 0, "awaiting_feedback": 0,
+                "strong_relevant": 1, "strong_not_relevant": 1, "strong_precision": 0.5,
+                "weak_relevant": 0, "weak_not_relevant": 0, "weak_precision": null,
+                "overall_precision": 0.5,
+                "recall_samples_posted": 0, "recall_samples_relevant": 0, "recall_samples_not_relevant": 0
+            },
+            {
+                "profile": "sec", "project": "OLDSEC",
+                "posted_flags": 99, "answered_relevant": 99, "answered_not_relevant": 0,
+                "answered_none": 0, "awaiting_feedback": 0,
+                "strong_relevant": 99, "strong_not_relevant": 0, "strong_precision": 1.0,
+                "weak_relevant": 0, "weak_not_relevant": 0, "weak_precision": null,
+                "overall_precision": 1.0,
+                "recall_samples_posted": 0, "recall_samples_relevant": 0, "recall_samples_not_relevant": 0
+            }
+        ],
+        "totals": {
+            "posted_flags": 111, "answered_relevant": 103, "answered_not_relevant": 2,
+            "answered_none": 1, "awaiting_feedback": 5,
+            "strong_relevant": 102, "strong_not_relevant": 1, "strong_precision": 0.99,
+            "weak_relevant": 1, "weak_not_relevant": 1, "weak_precision": 0.5,
+            "overall_precision": 0.98,
+            "recall_samples_posted": 1, "recall_samples_relevant": 0, "recall_samples_not_relevant": 1
+        },
+        "not_relevant_reasons": [
+            {
+                "profile": "cache-a", "project": "CACHE", "total": 2,
+                "items": [
+                    {
+                        "paper_id": "cs/0701001", "title": "Declined Old-Style Paper",
+                        "verdict": "weak", "reason": "Out of scope.",
+                        "source": "alice/lead", "task_ref": "CACHE-3",
+                        "answered_at": "2026-12-16T09:00:00Z"
+                    },
+                    {
+                        "paper_id": "2612.00009", "title": "Leaked Via Merged Ref",
+                        "verdict": "weak", "reason": "Secret reason.",
+                        "source": "alice/lead", "task_ref": "MERGEOLD-1",
+                        "answered_at": "2026-12-16T08:00:00Z"
+                    }
+                ]
+            },
+            {
+                "profile": "sec", "project": "OLDSEC", "total": 1,
+                "items": [
+                    {
+                        "paper_id": "2612.00010", "title": "Secret Profile Reason",
+                        "verdict": "weak", "reason": "Hidden.",
+                        "source": "bob", "task_ref": null,
+                        "answered_at": "2026-12-16T07:00:00Z"
+                    }
+                ]
+            }
+        ]
+    });
+
+    let (mock_url, state) = start_mock_researcher(MockMode::Ok(leaky_feedback)).await;
+    let base = start_server(&svc, vec!["SECRET".into()], Some(mock_url)).await;
+    let client = reqwest::Client::new();
+
+    let resp = client
+        .get(format!(
+            "{base}/research/feedback.json?since=2026-12-01&until=2026-12-16&reasons_limit=25"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let data: Value = resp.json().await.unwrap();
+
+    // Upstream received filters + expanded exclude_projects
+    let seen = state.seen_queries.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "/api/v1/feedback");
+    assert!(seen[0].1.contains("since=2026-12-01"), "{}", seen[0].1);
+    assert!(seen[0].1.contains("until=2026-12-16"), "{}", seen[0].1);
+    assert!(seen[0].1.contains("reasons_limit=25"), "{}", seen[0].1);
+    for expected in ["MERGEOLD", "MERGESRC", "OLDSEC", "SECRET"] {
+        assert!(seen[0].1.contains(expected), "{}", seen[0].1);
+    }
+
+    // Hidden OLDSEC dropped; live open_flags = 2 (deduplicated across cache-a & cache-b in total_open_flags)
+    let by_profile = data["by_profile"].as_array().unwrap();
+    assert_eq!(by_profile.len(), 2, "{by_profile:?}");
+    assert_eq!(by_profile[0]["open_flags"], 2);
+    assert_eq!(by_profile[0]["inbox_href"], "/p/CACHE?proposed=true");
+    assert_eq!(by_profile[1]["open_flags"], 2);
+    assert_eq!(data["total_open_flags"], 2);
+
+    // Totals recomputed from visible rows only (no leakage of OLDSEC's 99 posted_flags!)
+    assert_eq!(data["totals"]["posted_flags"], 12);
+    assert_eq!(data["totals"]["answered_relevant"], 4);
+    assert_eq!(data["totals"]["answered_not_relevant"], 2);
+    assert!((data["totals"]["overall_precision"].as_f64().unwrap() - (4.0 / 6.0)).abs() < 1e-9);
+    assert!((data["totals"]["strong_precision"].as_f64().unwrap() - 0.75).abs() < 1e-9);
+
+    // Reasons post-filtered: sec group dropped, MERGEOLD-1 item dropped & total decremented
+    let reasons = data["not_relevant_reasons"].as_array().unwrap();
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert_eq!(reasons[0]["profile"], "cache-a");
+    assert_eq!(reasons[0]["total"], 1);
+    assert_eq!(reasons[0]["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        reasons[0]["items"][0]["paper_href"],
+        "/research/papers/cs/0701001"
+    );
+    assert_eq!(
+        reasons[0]["items"][0]["arxiv_url"],
+        "https://arxiv.org/abs/cs/0701001"
+    );
+    assert_eq!(reasons[0]["items"][0]["live_task"]["status"], "declined");
+    assert_eq!(reasons[0]["items"][0]["live_task"]["href"], "/t/CACHE-3");
+
+    // HTML shell serves with exact CSP
+    let html_resp = client
+        .get(format!("{base}/research/feedback"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    assert_eq!(
+        html_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap(),
+        CSP
+    );
+    let html = html_resp.text().await.unwrap();
+    assert!(html.contains("id=\"autobahn-data\""), "{html}");
+    assert!(html.contains("id=\"autobahn-ui\""), "{html}");
+
+    // Hidden project probing parity + local 400s do not hit upstream
+    let before = state.seen_queries.lock().unwrap().len();
+    for hidden_key in ["SECRET", "OLDSEC", "MERGEOLD"] {
+        let r = client
+            .get(format!(
+                "{base}/research/feedback.json?project={hidden_key}"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{hidden_key}");
+        let msg = r.json::<Value>().await.unwrap()["error"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(msg.contains("is not the autobahn key"), "{msg}");
+    }
+    for qs in [
+        "since=bad",
+        "until=2026-02-29",
+        "reasons_limit=0",
+        "reasons_limit=201",
+        "reasons_limit=abc",
+        "exclude_projects=CACHE",
+        "unknown=1",
+    ] {
+        let h = client
+            .get(format!("{base}/research/feedback?{qs}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(h.status(), StatusCode::BAD_REQUEST, "html {qs}");
+        let j = client
+            .get(format!("{base}/research/feedback.json?{qs}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(j.status(), StatusCode::BAD_REQUEST, "json {qs}");
+    }
+    assert_eq!(
+        state.seen_queries.lock().unwrap().len(),
+        before,
+        "hidden project / local 400s must not contact upstream"
+    );
+
+    // Upstream 404 unknown_route -> 501
+    *state.mode.lock().unwrap() = MockMode::StatusJson(
+        StatusCode::NOT_FOUND,
+        json!({ "api_version": 1, "error": { "code": "unknown_route", "message": "unknown" } }),
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/research/feedback"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_IMPLEMENTED
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/research/feedback.json"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_IMPLEMENTED
+    );
 }

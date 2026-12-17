@@ -3,12 +3,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import Inbox from "../src/pages/Inbox.svelte";
 import Research from "../src/pages/Research.svelte";
 import ResearchDay from "../src/pages/ResearchDay.svelte";
+import ResearchDigest from "../src/pages/ResearchDigest.svelte";
+import ResearchFeedback from "../src/pages/ResearchFeedback.svelte";
+import ResearchPaper from "../src/pages/ResearchPaper.svelte";
 import ResearchPapers from "../src/pages/ResearchPapers.svelte";
 import { UI_ID } from "../src/lib/data";
 import { grid } from "../src/lib/heatmap";
 import {
   activityLine,
   dayTooltip,
+  digestHref,
+  feedbackHref,
+  feedbackStateLabel,
+  formatBytes,
+  formatPrecision,
   formatSpan,
   harvestText,
   isIsoDay,
@@ -18,7 +26,10 @@ import {
 } from "../src/lib/research";
 import type {
   ResearchDayData,
+  ResearchDigestData,
+  ResearchFeedbackData,
   ResearchOverviewData,
+  ResearchPaperDetailData,
   ResearchPapersData,
 } from "../src/lib/types/api";
 
@@ -83,6 +94,7 @@ const OVERVIEW: ResearchOverviewData = {
       {
         day: "2026-12-10",
         paper_id: "2612.00001",
+        paper_href: "/research/papers/2612.00001",
         arxiv_url: "https://arxiv.org/abs/2612.00001",
         title: "Zero-Copy Packet Framing",
         profile: "netstack",
@@ -108,6 +120,7 @@ const OVERVIEW: ResearchOverviewData = {
       {
         day: "2026-12-06",
         paper_id: "cs/0701001",
+        paper_href: "/research/papers/cs/0701001",
         arxiv_url: "https://arxiv.org/abs/cs/0701001",
         title: "Adaptive Slab Eviction",
         profile: "valuecache",
@@ -284,11 +297,25 @@ describe("Research page", () => {
     expect(container.textContent).toContain("OLD-99");
     expect(container.textContent).toContain("missing");
 
-    // External arXiv links carry rel="noopener noreferrer"
+    // Paper titles link to /research/papers/{id} (including old-style cs/0701001)
+    // while external arXiv links sit beside them with rel="noopener noreferrer"
+    const detail = container.querySelector(
+      'a[href="/research/papers/2612.00001"]',
+    );
+    expect(detail?.textContent).toBe("Zero-Copy Packet Framing");
+    const oldDetail = container.querySelector(
+      'a[href="/research/papers/cs/0701001"]',
+    );
+    expect(oldDetail?.textContent).toBe("Adaptive Slab Eviction");
     const arxiv = container.querySelector(
       'a[href="https://arxiv.org/abs/2612.00001"]',
     );
     expect(arxiv?.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(arxiv?.textContent?.trim()).toBe("arXiv");
+    const oldArxiv = container.querySelector(
+      'a[href="https://arxiv.org/abs/cs/0701001"]',
+    );
+    expect(oldArxiv?.getAttribute("rel")).toBe("noopener noreferrer");
 
     // CSP-safe filter submission uses preventDefault + navigate (resetting page)
     const form = container.querySelector("form.filters") as HTMLFormElement;
@@ -330,6 +357,14 @@ describe("ResearchDay page", () => {
       container.querySelector('a[href="/research/day/2026-12-11"]'),
     ).not.toBeNull();
     expect(container.querySelector('a[href="/p/NET"]')).not.toBeNull();
+    expect(
+      container.querySelector('a[href="/research/papers/2612.00001"]')
+        ?.textContent,
+    ).toBe("Zero-Copy Packet Framing");
+    const dayArxiv = container.querySelector(
+      'a[href="https://arxiv.org/abs/2612.00001"]',
+    );
+    expect(dayArxiv?.getAttribute("rel")).toBe("noopener noreferrer");
     expect(container.textContent).toContain("accepted");
     expect(container.textContent).toContain("canceled");
     expect(container.textContent).toContain("paused");
@@ -377,6 +412,7 @@ const PAPERS_DATA: ResearchPapersData = {
   items: [
     {
       id: "2612.00001",
+      paper_href: "/research/papers/2612.00001",
       arxiv_url: "https://arxiv.org/abs/2612.00001",
       submitted: "2026-12-16T01:00:00Z",
       submitted_day: "2026-12-16",
@@ -409,7 +445,8 @@ const PAPERS_DATA: ResearchPapersData = {
     },
     {
       id: "cs/0701001",
-      arxiv_url: null,
+      paper_href: "/research/papers/cs/0701001",
+      arxiv_url: "https://arxiv.org/abs/cs/0701001",
       submitted: "2026-12-15T01:00:00Z",
       submitted_day: "2026-12-15",
       title: "Unjudged Paper",
@@ -463,21 +500,36 @@ describe("ResearchPapers page", () => {
       navigate: (url) => navigated.push(url),
     });
 
-    // Sub-nav marks Papers current and links to Overview
+    // Sub-nav marks Papers current and links to Overview, Digest, and Feedback
     const subnav = container.querySelector("nav.subnav");
     expect(subnav?.querySelector("strong")?.textContent).toBe("Papers");
     expect(subnav?.querySelector('a[href="/research"]')?.textContent).toBe(
       "Overview",
     );
+    expect(
+      subnav?.querySelector('a[href="/research/digest"]')?.textContent,
+    ).toBe("Digest");
+    expect(
+      subnav?.querySelector('a[href="/research/feedback"]')?.textContent,
+    ).toBe("Feedback");
 
-    // External arXiv link carries rel="noopener noreferrer" and escapes HTML in title/abstract
+    // Paper title links to /research/papers/{id} (including old-style cs/0701001),
+    // external arXiv link sits beside it with rel="noopener noreferrer", and HTML is escaped
+    const paperLink = container.querySelector(
+      'a[href="/research/papers/2612.00001"]',
+    );
+    expect(paperLink?.textContent).toBe(
+      "Zero-Copy <script>alert(1)</script> Framing",
+    );
+    expect(
+      container.querySelector('a[href="/research/papers/cs/0701001"]')
+        ?.textContent,
+    ).toBe("Unjudged Paper");
     const arxiv = container.querySelector(
       'a[href="https://arxiv.org/abs/2612.00001"]',
     );
     expect(arxiv?.getAttribute("rel")).toBe("noopener noreferrer");
-    expect(arxiv?.textContent).toBe(
-      "Zero-Copy <script>alert(1)</script> Framing",
-    );
+    expect(arxiv?.textContent?.trim()).toBe("arXiv");
     expect(container.querySelectorAll("script")).toHaveLength(0);
     expect(container.querySelector("details.abstract p")?.textContent).toBe(
       "Synthetic abstract with <b>html</b>.",
@@ -569,5 +621,492 @@ describe("ResearchPapers page", () => {
       },
     });
     expect(noMatch.container.textContent).toContain("No papers match.");
+  });
+});
+
+const PAPER_DETAIL_DATA: ResearchPaperDetailData = {
+  model: "example/model-7b",
+  paper: {
+    id: "cs/0701001",
+    paper_href: "/research/papers/cs/0701001",
+    arxiv_url: "https://arxiv.org/abs/cs/0701001",
+    datestamp: "2026-12-16",
+    submitted: "2026-12-16T01:00:00Z",
+    submitted_day: "2026-12-16",
+    latest_version: "v2",
+    latest_posted: "2026-12-16T04:00:00Z",
+    primary_category: "cs.OS",
+    categories: ["cs.OS", "cs.PF"],
+    title: "Adaptive <script>alert(1)</script> Slab Eviction",
+    authors: "A. One, B. Two",
+    abstract_text: "Synthetic <b>abstract</b> for detail view.",
+    comments: "12 pages",
+    license: "http://creativecommons.org/licenses/by/4.0/",
+    deleted: false,
+    harvested_at: "2026-12-16T06:00:00Z",
+  },
+  mirror: {
+    versions: [
+      { version: 1, size: 1_245_000, fetched_at: "2026-12-16T07:00:00Z" },
+    ],
+    text_status: "ok",
+  },
+  verdicts: [
+    {
+      profile: "valuecache",
+      project: "CACHE",
+      model: "example/model-7b",
+      prompt: "cur1234",
+      is_current_prompt: true,
+      verdict: "strong",
+      matches: ["Eviction"],
+      mechanism: "Replaces LRU with a learned filter.",
+      reason: "Directly cuts flash write amplification.",
+      secs: 1.84,
+      judged_at: "2026-12-16T03:12:04Z",
+    },
+    {
+      profile: "valuecache",
+      project: "CACHE",
+      model: "older/model-3b",
+      prompt: "old9999",
+      is_current_prompt: false,
+      verdict: "weak",
+      matches: ["Caching"],
+      mechanism: null,
+      reason: "Earlier model rated weak.",
+      secs: 0.9,
+      judged_at: "2026-12-15T03:00:00Z",
+    },
+  ],
+  posted: [
+    {
+      profile: "valuecache",
+      project: "CACHE",
+      task_ref: "CACHE-12",
+      live_task: {
+        status: "proposed",
+        canonical_ref: "CACHE-12",
+        project: "CACHE",
+        project_status: "active",
+        state: "backlog",
+        proposed: true,
+        href: "/t/CACHE-12",
+        inbox_href: "/p/CACHE?proposed=true",
+      },
+      kind: "flag",
+      verdict: "strong",
+      prompt: "cur1234",
+      posted_at: "2026-12-16T03:14:00Z",
+    },
+  ],
+  feedback: [
+    {
+      profile: "valuecache",
+      project: "CACHE",
+      source: "alice/lead",
+      answer: "relevant",
+      reason: "Applies to our slab admission policy.",
+      task_ref: "CACHE-12",
+      live_task: {
+        status: "accepted",
+        canonical_ref: "CACHE-12",
+        project: "CACHE",
+        project_status: "active",
+        state: "ready",
+        proposed: false,
+        href: "/t/CACHE-12",
+        inbox_href: null,
+      },
+      answered_at: "2026-12-16T10:05:00Z",
+    },
+  ],
+};
+
+describe("ResearchPaper page", () => {
+  it("renders metadata, mirror, current/historical verdicts, live task links, feedback, and zero feedback forms", () => {
+    const { container } = render(ResearchPaper, { data: PAPER_DETAIL_DATA });
+
+    // Zero <form> elements (no unauthenticated web feedback form)
+    expect(container.querySelectorAll("form")).toHaveLength(0);
+    expect(container.querySelectorAll("script")).toHaveLength(0);
+
+    // Title escapes HTML; external arXiv link carries rel="noopener noreferrer"
+    expect(container.querySelector("h1")?.textContent?.trim()).toBe(
+      "Adaptive <script>alert(1)</script> Slab Eviction",
+    );
+    const arxiv = container.querySelector(
+      'a[href="https://arxiv.org/abs/cs/0701001"]',
+    );
+    expect(arxiv?.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(
+      container.querySelector('a[href="/research/day/2026-12-16"]'),
+    ).not.toBeNull();
+
+    // Mirror info and formatted size
+    expect(formatBytes(512)).toBe("512 B");
+    expect(formatBytes(2048)).toBe("2.0 KiB");
+    expect(formatBytes(1_245_000)).toBe("1.2 MiB");
+    expect(container.textContent).toContain("v1 (1.2 MiB");
+    expect(container.textContent).toContain("ok");
+
+    // Current and historical verdicts separated cleanly
+    expect(container.textContent).toContain(
+      "Replaces LRU with a learned filter.",
+    );
+    expect(container.querySelector("details summary")?.textContent).toContain(
+      "Historical verdicts (1)",
+    );
+    expect(container.textContent).toContain("Earlier model rated weak.");
+
+    // Live task links to /t/CACHE-12 and /p/CACHE?proposed=true
+    expect(container.querySelector('a[href="/t/CACHE-12"]')).not.toBeNull();
+    expect(
+      container.querySelector('a[href="/p/CACHE?proposed=true"]')?.textContent,
+    ).toBe("inbox");
+    expect(container.textContent).toContain(
+      "Applies to our slab admission policy.",
+    );
+  });
+});
+
+const DIGEST_DATA: ResearchDigestData = {
+  model: "example/model-7b",
+  mode: "date",
+  date: "2026-12-16",
+  available_dates: ["2026-12-16", "2026-12-15"],
+  profiles: [
+    { name: "netstack", project: "NET", title: "Netstack" },
+    { name: "valuecache", project: null, title: "Value Cache" },
+  ],
+  items: [
+    {
+      paper_id: "2612.00001",
+      paper_href: "/research/papers/2612.00001",
+      arxiv_url: "https://arxiv.org/abs/2612.00001",
+      title: "Confirmed <script>Paper</script>",
+      authors: "A. One",
+      submitted_day: "2026-12-16",
+      primary_category: "cs.NI",
+      profile: "netstack",
+      project: "NET",
+      verdict: "strong",
+      current_prompt: true,
+      matches: ["Framing"],
+      mechanism: "Eliminates RX copies.",
+      reason: "Directly applicable.",
+      digest_date: "2026-12-16",
+      task_ref: "NET-1",
+      live_task: {
+        status: "accepted",
+        canonical_ref: "NET-1",
+        project: "NET",
+        project_status: "active",
+        state: "ready",
+        proposed: false,
+        href: "/t/NET-1",
+        inbox_href: null,
+      },
+      feedback: {
+        answer: "relevant",
+        source: "alice/lead",
+        reason: "Confirmed by lead.",
+        answered_at: "2026-12-16T10:00:00Z",
+      },
+      feedback_state: "confirmed",
+    },
+    {
+      paper_id: "cs/0701001",
+      paper_href: "/research/papers/cs/0701001",
+      arxiv_url: "https://arxiv.org/abs/cs/0701001",
+      title: "Rejected Old-Style Paper",
+      authors: "B. Two",
+      submitted_day: "2026-12-15",
+      primary_category: "cs.OS",
+      profile: "valuecache",
+      project: null,
+      verdict: "weak",
+      current_prompt: false,
+      matches: ["Eviction"],
+      mechanism: null,
+      reason: "Weak overlap.",
+      digest_date: "2026-12-16",
+      task_ref: "NET-2",
+      live_task: {
+        status: "declined",
+        canonical_ref: "NET-2",
+        project: "NET",
+        project_status: "active",
+        state: "canceled",
+        proposed: true,
+        href: "/t/NET-2",
+        inbox_href: null,
+      },
+      feedback: {
+        answer: "not-relevant",
+        source: "alice/lead",
+        reason: "Out of scope.",
+        answered_at: "2026-12-16T11:00:00Z",
+      },
+      feedback_state: "rejected",
+    },
+  ],
+  query: {
+    mode: "date",
+    date: "2026-12-16",
+    project: null,
+  },
+};
+
+describe("ResearchDigest page", () => {
+  it("builds digest hrefs without combining mode=pending and date", () => {
+    expect(digestHref({})).toBe("/research/digest");
+    expect(digestHref({ date: "2026-12-15", project: "NET" })).toBe(
+      "/research/digest?date=2026-12-15&project=NET",
+    );
+    expect(
+      digestHref({ mode: "pending", date: "2026-12-15", project: "NET" }),
+    ).toBe("/research/digest?mode=pending&project=NET");
+    expect(feedbackStateLabel("confirmed")).toBe("confirmed");
+    expect(feedbackStateLabel("rejected")).toBe("rejected");
+    expect(feedbackStateLabel("open")).toBe("open task");
+    expect(feedbackStateLabel("not_posted")).toBe("not posted");
+  });
+
+  it("renders confirmed first, dims rejected items, links paper titles + arXiv, and handles CSP-safe submit", async () => {
+    const navigated: string[] = [];
+    const { container } = render(ResearchDigest, {
+      data: DIGEST_DATA,
+      navigate: (url) => navigated.push(url),
+    });
+
+    const cards = container.querySelectorAll("ul.papers > li.card");
+    expect(cards).toHaveLength(2);
+    expect(cards[0].classList.contains("dimmed")).toBe(false);
+    expect(cards[1].classList.contains("dimmed")).toBe(true);
+    expect(cards[1].textContent).toContain("older prompt");
+
+    // Titles link to /research/papers/{id}; external arXiv links have rel="noopener noreferrer"
+    expect(
+      container.querySelector('a[href="/research/papers/2612.00001"]')
+        ?.textContent,
+    ).toBe("Confirmed <script>Paper</script>");
+    expect(
+      container.querySelector('a[href="/research/papers/cs/0701001"]')
+        ?.textContent,
+    ).toBe("Rejected Old-Style Paper");
+    expect(container.querySelectorAll("script")).toHaveLength(0);
+    expect(
+      container
+        .querySelector('a[href="https://arxiv.org/abs/cs/0701001"]')
+        ?.getAttribute("rel"),
+    ).toBe("noopener noreferrer");
+
+    // Plain <a href> date and pending links
+    expect(
+      container.querySelector(
+        'p.period a[href="/research/digest?mode=pending"]',
+      ),
+    ).not.toBeNull();
+    expect(
+      container.querySelector(
+        'p.period a[href="/research/digest?date=2026-12-15"]',
+      ),
+    ).not.toBeNull();
+
+    // CSP-safe filter submit: pending mode omits date
+    const form = container.querySelector("form.filters") as HTMLFormElement;
+    const dateSel = form.querySelector(
+      'select[name="date"]',
+    ) as HTMLSelectElement;
+    const projSel = form.querySelector(
+      'select[name="project"]',
+    ) as HTMLSelectElement;
+    await fireEvent.change(dateSel, { target: { value: "pending" } });
+    await fireEvent.change(projSel, { target: { value: "NET" } });
+    const submitEvent = new Event("submit", {
+      bubbles: true,
+      cancelable: true,
+    });
+    form.dispatchEvent(submitEvent);
+    expect(submitEvent.defaultPrevented).toBe(true);
+    expect(navigated).toEqual(["/research/digest?mode=pending&project=NET"]);
+  });
+});
+
+const FEEDBACK_DATA: ResearchFeedbackData = {
+  model: "example/model-7b",
+  by_profile: [
+    {
+      profile: "netstack",
+      project: "NET",
+      open_flags: 4,
+      inbox_href: "/p/NET?proposed=true",
+      posted_flags: 10,
+      answered_relevant: 3,
+      answered_not_relevant: 5,
+      answered_none: 1,
+      awaiting_feedback: 1,
+      strong_relevant: 2,
+      strong_not_relevant: 1,
+      strong_precision: 2 / 3,
+      weak_relevant: 1,
+      weak_not_relevant: 4,
+      weak_precision: 0.2,
+      overall_precision: 0.375,
+      recall_samples_posted: 2,
+      recall_samples_relevant: 0,
+      recall_samples_not_relevant: 2,
+    },
+    {
+      profile: "valuecache",
+      project: null,
+      open_flags: 0,
+      inbox_href: null,
+      posted_flags: 0,
+      answered_relevant: 0,
+      answered_not_relevant: 0,
+      answered_none: 0,
+      awaiting_feedback: 0,
+      strong_relevant: 0,
+      strong_not_relevant: 0,
+      strong_precision: null,
+      weak_relevant: 0,
+      weak_not_relevant: 0,
+      weak_precision: null,
+      overall_precision: null,
+      recall_samples_posted: 0,
+      recall_samples_relevant: 0,
+      recall_samples_not_relevant: 0,
+    },
+  ],
+  totals: {
+    posted_flags: 10,
+    answered_relevant: 3,
+    answered_not_relevant: 5,
+    answered_none: 1,
+    awaiting_feedback: 1,
+    strong_relevant: 2,
+    strong_not_relevant: 1,
+    strong_precision: 2 / 3,
+    weak_relevant: 1,
+    weak_not_relevant: 4,
+    weak_precision: 0.2,
+    overall_precision: 0.375,
+    recall_samples_posted: 2,
+    recall_samples_relevant: 0,
+    recall_samples_not_relevant: 2,
+  },
+  total_open_flags: 4,
+  not_relevant_reasons: [
+    {
+      profile: "netstack",
+      project: "NET",
+      total: 5,
+      items: [
+        {
+          paper_id: "cs/0701001",
+          paper_href: "/research/papers/cs/0701001",
+          arxiv_url: "https://arxiv.org/abs/cs/0701001",
+          title: "Cluster <script>Placement</script>",
+          verdict: "weak",
+          reason: "Outside this engine.",
+          source: "alice/lead",
+          task_ref: "NET-19",
+          live_task: {
+            status: "declined",
+            canonical_ref: "NET-19",
+            project: "NET",
+            project_status: "active",
+            state: "canceled",
+            proposed: true,
+            href: "/t/NET-19",
+            inbox_href: null,
+          },
+          answered_at: "2026-12-16T09:00:00Z",
+        },
+      ],
+    },
+  ],
+  query: {
+    since: "2026-12-01",
+    until: "2026-12-16",
+    project: null,
+    reasons_limit: null,
+  },
+};
+
+describe("ResearchFeedback page", () => {
+  it("builds feedback hrefs and formats precision", () => {
+    expect(feedbackHref({})).toBe("/research/feedback");
+    expect(
+      feedbackHref({
+        since: "2026-12-01",
+        until: "2026-12-16",
+        project: "NET",
+        reasons_limit: 20,
+      }),
+    ).toBe(
+      "/research/feedback?since=2026-12-01&until=2026-12-16&project=NET&reasons_limit=20",
+    );
+    expect(formatPrecision(0.75, 6, 2)).toBe("75% (6/8)");
+    expect(formatPrecision(null, 0, 0)).toBe("-");
+  });
+
+  it("renders live inbox links, precision stats, capped reasons, and CSP-safe filter submit without any feedback write form", async () => {
+    const navigated: string[] = [];
+    const { container } = render(ResearchFeedback, {
+      data: FEEDBACK_DATA,
+      navigate: (url) => navigated.push(url),
+    });
+
+    // Only the read-only filter form exists; no feedback submission form
+    const forms = container.querySelectorAll("form");
+    expect(forms).toHaveLength(1);
+    expect(forms[0].classList.contains("filters")).toBe(true);
+    expect(container.querySelectorAll("textarea")).toHaveLength(0);
+    expect(container.querySelectorAll("script")).toHaveLength(0);
+
+    // Live open_flags links directly to /p/NET?proposed=true
+    const inboxLink = container.querySelector('a[href="/p/NET?proposed=true"]');
+    expect(inboxLink?.textContent).toBe("4");
+
+    // Precision formatting and totals
+    expect(container.textContent).toContain("67% (2/3)");
+    expect(container.textContent).toContain("20% (1/5)");
+    expect(container.textContent).toContain("38% (3/8)");
+
+    // Capped reasons show "showing 1 of 5", paper detail link + external arXiv link + live task link
+    expect(container.textContent).toContain("showing 1 of 5");
+    expect(
+      container.querySelector('a[href="/research/papers/cs/0701001"]')
+        ?.textContent,
+    ).toBe("Cluster <script>Placement</script>");
+    expect(
+      container
+        .querySelector('a[href="https://arxiv.org/abs/cs/0701001"]')
+        ?.getAttribute("rel"),
+    ).toBe("noopener noreferrer");
+    expect(container.querySelector('a[href="/t/NET-19"]')).not.toBeNull();
+
+    // CSP-safe filter form submission
+    const form = forms[0] as HTMLFormElement;
+    const sinceInput = form.querySelector(
+      'input[name="since"]',
+    ) as HTMLInputElement;
+    const projSel = form.querySelector(
+      'select[name="project"]',
+    ) as HTMLSelectElement;
+    await fireEvent.input(sinceInput, { target: { value: "2026-12-05" } });
+    await fireEvent.change(projSel, { target: { value: "NET" } });
+    const submitEvent = new Event("submit", {
+      bubbles: true,
+      cancelable: true,
+    });
+    form.dispatchEvent(submitEvent);
+    expect(submitEvent.defaultPrevented).toBe(true);
+    expect(navigated).toEqual([
+      "/research/feedback?since=2026-12-05&until=2026-12-16&project=NET",
+    ]);
   });
 });

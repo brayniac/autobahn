@@ -186,6 +186,14 @@ pub fn arxiv_abs_url(paper_id: &str) -> Option<String> {
         .map(|()| format!("https://arxiv.org/abs/{paper_id}"))
 }
 
+/// Construct an internal `/research/papers/{id}` URL in Rust from a strictly
+/// validated paper ID, returning `None` if the ID is malformed.
+pub fn research_paper_url(paper_id: &str) -> Option<String> {
+    validate_arxiv_id(paper_id)
+        .ok()
+        .map(|()| format!("/research/papers/{paper_id}"))
+}
+
 /// Strictly parse a `YYYY-MM-DD` date within years `1000..=9999`.
 pub fn parse_date(raw: &str) -> Result<NaiveDate, String> {
     let day = NaiveDate::parse_from_str(raw, "%Y-%m-%d")
@@ -553,6 +561,258 @@ pub struct PapersWire {
     pub items: Vec<PaperRowWire>,
 }
 
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct PaperDetailMetaWire {
+    pub id: String,
+    #[serde(default)]
+    pub datestamp: String,
+    #[serde(default)]
+    pub submitted: Option<String>,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub latest_posted: Option<String>,
+    #[serde(default)]
+    pub primary_category: Option<String>,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub authors: Option<String>,
+    #[serde(default)]
+    pub abstract_text: Option<String>,
+    #[serde(default)]
+    pub comments: Option<String>,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub harvested_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct PaperMirrorVersionWire {
+    pub version: i64,
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default)]
+    pub fetched_at: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct PaperMirrorStatusWire {
+    #[serde(default)]
+    pub versions: Vec<PaperMirrorVersionWire>,
+    #[serde(default)]
+    pub text_status: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct PaperDetailVerdictWire {
+    pub profile: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub is_current_prompt: bool,
+    pub verdict: String,
+    #[serde(default)]
+    pub matches: Vec<String>,
+    #[serde(default)]
+    pub mechanism: Option<String>,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub secs: f64,
+    #[serde(default)]
+    pub judged_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct PaperPostedRowWire {
+    pub profile: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub task_ref: Option<String>,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub verdict: String,
+    #[serde(default)]
+    pub prompt: String,
+    #[serde(default)]
+    pub posted_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct PaperFeedbackRowWire {
+    pub profile: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub source: String,
+    pub answer: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub task_ref: Option<String>,
+    #[serde(default)]
+    pub answered_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct PaperDetailWire {
+    pub api_version: u32,
+    #[serde(default)]
+    pub model: String,
+    pub paper: PaperDetailMetaWire,
+    #[serde(default)]
+    pub mirror: PaperMirrorStatusWire,
+    #[serde(default)]
+    pub verdicts: Vec<PaperDetailVerdictWire>,
+    #[serde(default)]
+    pub posted: Vec<PaperPostedRowWire>,
+    #[serde(default)]
+    pub feedback: Vec<PaperFeedbackRowWire>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct DigestItemWire {
+    pub paper_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub authors: String,
+    #[serde(default)]
+    pub submitted_day: String,
+    #[serde(default)]
+    pub primary_category: String,
+    pub profile: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    pub verdict: String,
+    #[serde(default = "default_true")]
+    pub current_prompt: bool,
+    #[serde(default)]
+    pub matches: Vec<String>,
+    #[serde(default)]
+    pub mechanism: Option<String>,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub digest_date: Option<String>,
+    #[serde(default)]
+    pub task_ref: Option<String>,
+    #[serde(default)]
+    pub feedback: Option<FeedbackSummaryWire>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct DigestWire {
+    pub api_version: u32,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub date: Option<String>,
+    #[serde(default)]
+    pub available_dates: Vec<String>,
+    #[serde(default)]
+    pub profiles: Vec<ProfileSummaryWire>,
+    #[serde(default)]
+    pub items: Vec<DigestItemWire>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct FeedbackStatsWire {
+    #[serde(default)]
+    pub posted_flags: i64,
+    #[serde(default)]
+    pub answered_relevant: i64,
+    #[serde(default)]
+    pub answered_not_relevant: i64,
+    #[serde(default)]
+    pub answered_none: i64,
+    #[serde(default)]
+    pub awaiting_feedback: i64,
+    #[serde(default)]
+    pub strong_relevant: i64,
+    #[serde(default)]
+    pub strong_not_relevant: i64,
+    #[serde(default)]
+    pub strong_precision: Option<f64>,
+    #[serde(default)]
+    pub weak_relevant: i64,
+    #[serde(default)]
+    pub weak_not_relevant: i64,
+    #[serde(default)]
+    pub weak_precision: Option<f64>,
+    #[serde(default)]
+    pub overall_precision: Option<f64>,
+    #[serde(default)]
+    pub recall_samples_posted: i64,
+    #[serde(default)]
+    pub recall_samples_relevant: i64,
+    #[serde(default)]
+    pub recall_samples_not_relevant: i64,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct ProfileFeedbackStatsWire {
+    pub profile: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(flatten)]
+    pub stats: FeedbackStatsWire,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct NotRelevantReasonItemWire {
+    pub paper_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub verdict: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub task_ref: Option<String>,
+    #[serde(default)]
+    pub answered_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct NotRelevantReasonsGroupWire {
+    pub profile: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub items: Vec<NotRelevantReasonItemWire>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct FeedbackWire {
+    pub api_version: u32,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub by_profile: Vec<ProfileFeedbackStatsWire>,
+    #[serde(default)]
+    pub totals: FeedbackStatsWire,
+    #[serde(default)]
+    pub not_relevant_reasons: Vec<NotRelevantReasonsGroupWire>,
+}
+
 // ---- Typed upstream query parameters ---------------------------------------
 
 /// Typed, validated query parameters for `GET /api/v1/overview`.
@@ -659,6 +919,66 @@ impl PapersQuery {
     }
 }
 
+/// Typed, validated query parameters for `GET /api/v1/digest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DigestQuery {
+    pub mode: Option<String>,
+    pub date: Option<NaiveDate>,
+    pub project: Option<String>,
+    pub exclude_projects: Vec<String>,
+}
+
+impl DigestQuery {
+    fn to_pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = Vec::new();
+        if let Some(m) = &self.mode {
+            pairs.push(("mode", m.clone()));
+        }
+        if let Some(d) = self.date {
+            pairs.push(("date", d.format("%Y-%m-%d").to_string()));
+        }
+        if let Some(p) = &self.project {
+            pairs.push(("project", p.clone()));
+        }
+        if !self.exclude_projects.is_empty() {
+            pairs.push(("exclude_projects", self.exclude_projects.join(",")));
+        }
+        pairs
+    }
+}
+
+/// Typed, validated query parameters for `GET /api/v1/feedback`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FeedbackQuery {
+    pub since: Option<NaiveDate>,
+    pub until: Option<NaiveDate>,
+    pub project: Option<String>,
+    pub reasons_limit: Option<usize>,
+    pub exclude_projects: Vec<String>,
+}
+
+impl FeedbackQuery {
+    fn to_pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = Vec::new();
+        if let Some(d) = self.since {
+            pairs.push(("since", d.format("%Y-%m-%d").to_string()));
+        }
+        if let Some(d) = self.until {
+            pairs.push(("until", d.format("%Y-%m-%d").to_string()));
+        }
+        if let Some(p) = &self.project {
+            pairs.push(("project", p.clone()));
+        }
+        if let Some(l) = self.reasons_limit {
+            pairs.push(("reasons_limit", l.to_string()));
+        }
+        if !self.exclude_projects.is_empty() {
+            pairs.push(("exclude_projects", self.exclude_projects.join(",")));
+        }
+        pairs
+    }
+}
+
 // ---- HTTP client -----------------------------------------------------------
 
 /// Reusable read-only HTTP client for `researcher serve`'s `/api/v1/*` API.
@@ -739,6 +1059,32 @@ impl ResearchClient {
         let url = format!("{}/api/v1/papers", self.base);
         let pairs = query.to_pairs();
         self.get_json(&url, &pairs, self.overview_timeout).await
+    }
+
+    pub async fn paper_detail(
+        &self,
+        paper_id: &str,
+        exclude_projects: &[String],
+    ) -> Result<PaperDetailWire, ResearchError> {
+        validate_arxiv_id(paper_id).map_err(ResearchError::BadRequest)?;
+        let url = format!("{}/api/v1/papers/{paper_id}", self.base);
+        let mut pairs = Vec::new();
+        if !exclude_projects.is_empty() {
+            pairs.push(("exclude_projects", exclude_projects.join(",")));
+        }
+        self.get_json(&url, &pairs, self.short_timeout).await
+    }
+
+    pub async fn digest(&self, query: &DigestQuery) -> Result<DigestWire, ResearchError> {
+        let url = format!("{}/api/v1/digest", self.base);
+        let pairs = query.to_pairs();
+        self.get_json(&url, &pairs, self.short_timeout).await
+    }
+
+    pub async fn feedback(&self, query: &FeedbackQuery) -> Result<FeedbackWire, ResearchError> {
+        let url = format!("{}/api/v1/feedback", self.base);
+        let pairs = query.to_pairs();
+        self.get_json(&url, &pairs, self.short_timeout).await
     }
 
     /// Call an arbitrary `/api/v1/<suffix>` path (used in tests for `not_found`
@@ -978,6 +1324,10 @@ mod tests {
                 arxiv_abs_url(ok).as_deref(),
                 Some(format!("https://arxiv.org/abs/{ok}").as_str())
             );
+            assert_eq!(
+                research_paper_url(ok).as_deref(),
+                Some(format!("/research/papers/{ok}").as_str())
+            );
         }
         for bad in [
             "",
@@ -998,6 +1348,7 @@ mod tests {
         ] {
             assert!(validate_arxiv_id(bad).is_err(), "expected err for {bad:?}");
             assert!(arxiv_abs_url(bad).is_none());
+            assert!(research_paper_url(bad).is_none());
         }
     }
 

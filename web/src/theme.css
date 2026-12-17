@@ -536,6 +536,31 @@ section {
   gap: var(--space-2);
   align-items: baseline;
 }
+.paper-ext {
+  font-weight: 400;
+  font-size: var(--font-s);
+  margin-left: var(--space-2);
+}
+.card.dimmed {
+  opacity: 0.65;
+}
+.digest-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: baseline;
+  margin-bottom: var(--space-2);
+}
+.digest-body {
+  margin: var(--space-2) 0 0;
+}
+.digest-foot {
+  margin-top: var(--space-2);
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: baseline;
+}
 
 /* ---- 3. Responsive rules -------------------------------------------- */
 
