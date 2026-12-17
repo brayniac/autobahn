@@ -29,8 +29,9 @@ with `duration_ms: 14757`, `last_progress_ms: 1797488356297`,
 
 Outcome: the failure was a real supervisor race in
 `crates/autobahn-client/src/supervisor.rs`, not a tight test timeout. When
-`Probe::check` overruns `progress_every` (2 s vs 200 ms in the test; up to
-10 s vs 10 s in production), `check.tick()` and then `deadline` are ready
+`Probe::check` overruns `progress_every` (2 s vs 200 ms in the test; over
+10 s — up to 20 s across file scan and git — vs 10 s in production),
+`check.tick()` and then `deadline` are ready
 alongside `child.wait()` after the worker exits. `tokio::select!` polled
 without priority, ran more `Probe::check` calls against the already-exited
 worker until `dl.at()` passed, then chose `deadline` over `child.wait()` and

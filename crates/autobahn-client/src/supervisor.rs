@@ -2768,9 +2768,9 @@ async fn worker_stage(
     let child = gate.child.as_mut().context("no worker process")?;
     let (worker_end, exit_code, error, stop_note) = loop {
         // Reap an already-exited worker before `select!` can pick a ready
-        // timer (`check.tick()`, `deadline`, `poll.tick()`, `result_timer`):
-        // an overrunning `probe.check()` leaves those timers ready alongside
-        // `child.wait()`, and `select!` polls without priority.
+        // timer (`deadline`, `poll.tick()`, `result_timer`, `check.tick()`):
+        // a slow `probe.check()` or `engines.check()` can leave timers ready
+        // alongside `child.wait()`, and `select!` polls without priority.
         if let Some(status) = child.try_wait().transpose() {
             break worker_exited(pgid, child, status).await;
         }
@@ -5647,11 +5647,11 @@ async fn watch_worker(sup: &mut Sup, w: &WorkerProc) -> Result<Option<Observed>>
             engines.kill_due(sup);
         }
         if tnow.duration_since(last_check) >= progress_every {
-            last_check = tnow;
             if let Some(k) = probe.check().await {
                 dl.progress(tokio::time::Instant::now());
                 last_kind = k;
             }
+            last_check = tokio::time::Instant::now();
         }
         let now_rec = Recorded::of(&dl, last_kind);
         if (!extends.is_empty() || rec.differs(&now_rec, drift))
