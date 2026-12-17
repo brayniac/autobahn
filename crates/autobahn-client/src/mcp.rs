@@ -11,7 +11,7 @@ use rmcp::{RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use autobahn_types::{Detail, TaskState};
+use autobahn_types::{Detail, SelectionAck, TaskState};
 
 use crate::brief::JobView;
 
@@ -19,7 +19,7 @@ use crate::dispatch::{Dispatcher, Job, JobOptions, WorkerList};
 use crate::groups::{GroupArgs, GroupView, HandoffChoice, JobOrGroup};
 use crate::{
     CheckpointArgs, CheckpointResult, Client, CompleteArgs, CompleteResult, PickupArgs,
-    PickupResult,
+    PickupResult, SelectAttemptArgs,
 };
 
 const INSTRUCTIONS: &str = "autobahn-client couples git with the autobahn tracker on this machine.
@@ -28,15 +28,15 @@ To start or resume a task, call pickup. It claims the task and, if the task has 
 
 To save your state, call checkpoint with a handoff body. It commits the working tree, pushes the branch, and records the handoff against the pushed commit. Set release=true when you are stopping, so someone else can pick the task up. It refuses, with nothing committed or pushed, if you do not hold the task; call pickup first. Never commit to main or master.
 
-To finish a task whose work is in a git repository, call complete, not the server's complete_task. It completes the task, then deletes task/<ref> on the remote when its changes are in the remote's default branch, local task/<ref> and task/<ref>-* branches whose commits are on the remote or in the default branch, and job worktrees with no uncommitted or untracked files; anything kept is named in git.warnings. Open the pull request from task/<ref> itself.
+To finish a task whose work is in a git repository, call complete, not the server's complete_task. It completes the task, then deletes task/<ref> on the remote when its changes are in the remote's default branch, local task/<ref> and task/<ref>-* branches whose commits are on the remote or in the default branch, and job worktrees with no uncommitted or untracked files; for an attempt group, once a selection exists and the chosen branch is in the default branch, it deletes the chosen branch and the not-chosen group branches (task/<ref>-<group id>-<job id>) on the remote and locally (keeping them when no selection exists, or when the chosen branch is not yet in the default branch); anything kept is named in git.warnings. Open the pull request from task/<ref> itself (or the chosen attempt's branch for a group).
 
 Every tool is safe to interrupt: if this client is reconnected or stopped during a call, call it again with the same arguments. A repeated pickup or checkpoint finishes what the first one started and does not record a second handoff; a dispatch interrupted before its worker started is released, and a repeated dispatch makes one job. A repeated dispatch refused with \"already has a job\" means the first one made its job; the refusal names it, so check it with job_status.
 
 The handoff body is markdown with these sections: Goal, Done, Decisions (and why), Ruled out, Left to do, Open questions, How to verify. Write it for a reader with none of your context, who may be a different agent on a different machine. Pass your model and session id on both calls; with Codex, the request metadata's values take precedence over the arguments.
 
-To hand a task to a headless worker, call list_workers to see which are configured and allowed to run headless (and what each is good at), then dispatch. It returns a job id once the job is queued or its worker has started; a failure to start before then is returned as an error; the worker runs in its own git worktree on this machine, in a supervisor process that outlives this client. Use wait_job to wait for it (up to 10 minutes per call) or job_status to check. When the job finishes, the task is in review if the worker succeeded (blocked if it was an experiment task whose worker parked it on SystemsLab experiments; this client dispatches it again when they finish if its project is in client.toml's [resume.projects], else dispatch it yourself then); otherwise it is back in the state it was dispatched from (review or blocked), else ready, with a handoff saying what happened; review the work, record the review with this server's review_attempt (the job's attempt id, the verdict, each handoff claim checked, and reviewer_agent_id, the Claude Code subagent that reviewed, so the review gets its usage), then complete the task or send it back. To compare workers on one task, dispatch with workers (an attempt group; with group and workers it adds slots, and with replaces too it re-runs a job that failed for a reason outside the worker) and pass the group id it returns to wait_job, job_status and cancel_job. Use the autobahn server's review_attempt only for a reviewer that is not a Claude Code subagent on this machine, passing its usage.
+To hand a task to a headless worker, call list_workers to see which are configured and allowed to run headless (and what each is good at), then dispatch. It returns a job id once the job is queued or its worker has started; a failure to start before then is returned as an error; the worker runs in its own git worktree on this machine, in a supervisor process that outlives this client. Use wait_job to wait for it (up to 10 minutes per call) or job_status to check. When the job finishes, the task is in review if the worker succeeded (blocked if it was an experiment task whose worker parked it on SystemsLab experiments; this client dispatches it again when they finish if its project is in client.toml's [resume.projects], else dispatch it yourself then); otherwise it is back in the state it was dispatched from (review or blocked), else ready, with a handoff saying what happened; review the work, record the review with this server's review_attempt (the job's attempt id, the verdict, each handoff claim checked, and reviewer_agent_id, the Claude Code subagent that reviewed, so the review gets its usage), then complete the task or send it back. To compare workers on one task, dispatch with workers (an attempt group; with group and workers it adds slots, and with replaces too it re-runs a job that failed for a reason outside the worker) and pass the group id it returns to wait_job, job_status and cancel_job; review each attempt and choose one with select_attempt. Use the autobahn server's review_attempt only for a reviewer that is not a Claude Code subagent on this machine, passing its usage.
 
-If you are a headless worker started by dispatch, the job's supervisor holds the task's lease and records your handoff. Do not call pickup, checkpoint, complete, dispatch or review_attempt, or the server's claim_task, write_handoff, release_task, complete_task or review_attempt; the lead reviews the attempt when your job is finished.";
+If you are a headless worker started by dispatch, the job's supervisor holds the task's lease and records your handoff. Do not call pickup, checkpoint, complete, dispatch, review_attempt or select_attempt, or the server's claim_task, write_handoff, release_task, complete_task, review_attempt or select_attempt; the lead reviews and selects attempts when your job is finished.";
 
 /// Appended for a process that is not a headless worker. It names no
 /// worker and no policy: a client reads the instructions when it chooses
@@ -245,6 +245,31 @@ pub struct CompleteParams {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct SelectAttemptParams {
+    /// The group id.
+    pub group: String,
+    /// The attempt that goes forward, or null for none, which sends the task
+    /// to ready.
+    #[serde(deserialize_with = "serde::Deserialize::deserialize")]
+    #[schemars(with = "serde_json::Value", extend("type" = ["string", "null"]))]
+    pub chosen: Option<String>,
+    /// Tiers of accepted attempt ids, best first; a tier with more than one
+    /// id is a tie. Lists every accepted attempt, with `chosen` in the first
+    /// tier. Required when three or more attempts are accepted; omitted, it
+    /// is `[[chosen], [every other accepted attempt]]`.
+    #[serde(default)]
+    pub ranking: Option<Vec<Vec<String>>>,
+    /// Why, at most 4 KiB. For a tie, why `chosen` is the one of them that
+    /// goes forward.
+    pub reason: String,
+    /// Your agent name. Default: this client's configured agent.
+    pub agent: Option<String>,
+    /// Your model identifier, e.g. "claude-opus-5-5". Ignored when the call
+    /// carries a non-empty `x-codex-turn-metadata.model` (Codex sends it).
+    pub model: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct PickupParams {
     /// Task reference, e.g. "WEB-12".
     pub task: String,
@@ -322,9 +347,9 @@ fn out<T>(r: anyhow::Result<T>) -> Result<Json<T>, String> {
 
 impl Mcp {
     /// Refuse a tool that takes, gives up or records the task's lease, or
-    /// that records a review of a worker's attempt, when this process was
-    /// started by dispatch. A check on this process only: the worker can
-    /// still call the HTTP server's tools.
+    /// that records a review or selection of a worker's attempt, when this
+    /// process was started by dispatch. A check on this process only: the
+    /// worker can still call the HTTP server's tools.
     fn refuse_in_worker(&self, tool: &str) -> Result<(), String> {
         match &self.worker_job {
             Some(job) => Err(format!(
@@ -407,7 +432,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Complete a task (the server's complete_task), then delete the task's branches in the repository: task/<ref> on the remote and task/<ref> and task/<ref>-* locally, only when their changes are in the remote's default branch (or, for local ones, on the remote), and job worktrees under the jobs directory that have no uncommitted changes. A branch whose changes are not in the default branch is kept and named in git.warnings with its tip. Returns the task's identity, state and lease, not its body. Use it instead of complete_task for a task whose work is in a git repository."
+        description = "Complete a task (the server's complete_task), then delete the task's branches in the repository: task/<ref> on the remote and task/<ref> and task/<ref>-* locally, only when their changes are in the remote's default branch (or, for local ones, on the remote), and job worktrees under the jobs directory that have no uncommitted changes. For a task with attempt groups, once the newest counting group has a selection and the chosen attempt's branch is in the default branch (or the selection chose no attempt), also deletes the chosen branch and the not-chosen group branches (task/<ref>-<group id>-<job id>) on the remote (with --force-with-lease against each attempt's recorded commit) and locally, and their clean job worktrees. Keeps all group branches when no selection exists or while the chosen branch is not yet in the default branch. Any branch kept is named in git.warnings with its tip. Returns the task's identity, state and lease, not its body. Use it instead of complete_task for a task whose work is in a git repository."
     )]
     async fn complete(
         &self,
@@ -436,7 +461,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Start a headless worker on a task. The worker claims the task under its own identity and runs in a new git worktree, supervised by a process that outlives this client; returns a job id once the job is queued or its worker has started. If dispatch returns while the job is queued (a worker with max_jobs passes through the queue, and dispatch can return there even with a slot free), a later failure to start it is reported by wait_job and job_status; otherwise a failure to start is a dispatch error. Refused if the worker is interactive-only or would bill per token. A task with no handoff pushes to the remote of repo_path whose fetch URL is the project's repository URL; dispatch refuses it when no remote fetches from that URL, so a remote URL or insteadOf rule an earlier worker left in the repository does not receive the push. For a task whose work is in another repository, pass repo_url with that repository's URL. With workers instead of worker, makes an attempt group to compare workers on one task: every job starts from the same commit with the same prompt and pushes to a branch of its own, and the jobs run one after another. The first job starts now; this client starts each next one when the last has ended (at its [resume] interval). Returns the group, with its id, jobs and planned slots; pass that id to wait_job, job_status and cancel_job. With group and workers, adds a slot per worker to an open or unselected finished group, or with replaces re-runs a failed job as a new slot that replaces it. Review each job's attempt, then choose one with the autobahn server's select_attempt."
+        description = "Start a headless worker on a task. The worker claims the task under its own identity and runs in a new git worktree, supervised by a process that outlives this client; returns a job id once the job is queued or its worker has started. If dispatch returns while the job is queued (a worker with max_jobs passes through the queue, and dispatch can return there even with a slot free), a later failure to start it is reported by wait_job and job_status; otherwise a failure to start is a dispatch error. Refused if the worker is interactive-only or would bill per token. A task with no handoff pushes to the remote of repo_path whose fetch URL is the project's repository URL; dispatch refuses it when no remote fetches from that URL, so a remote URL or insteadOf rule an earlier worker left in the repository does not receive the push. For a task whose work is in another repository, pass repo_url with that repository's URL. With workers instead of worker, makes an attempt group to compare workers on one task: every job starts from the same commit with the same prompt and pushes to a branch of its own, and the jobs run one after another. The first job starts now; this client starts each next one when the last has ended (at its [resume] interval). Returns the group, with its id, jobs and planned slots; pass that id to wait_job, job_status and cancel_job. With group and workers, adds a slot per worker to an open or unselected finished group, or with replaces re-runs a failed job as a new slot that replaces it. Review each job's attempt, then choose one with select_attempt."
     )]
     async fn dispatch(
         &self,
@@ -660,6 +685,29 @@ impl Mcp {
         out(self
             .client()
             .review_attempt(std::path::Path::new(&profile), p)
+            .await)
+    }
+
+    #[tool(
+        description = "Record which attempt of a finished (or abandoned) attempt group goes forward (the server's select_attempt). chosen is an attempt id, or null for none. Review every succeeded attempt first (review_attempt); only attempts that succeeded, were not replaced and whose newest review is accept can be chosen or ranked. ranking is tiers of attempt ids, best first, listing every accepted attempt with chosen in the first tier; it is required when three or more are accepted. With a chosen attempt, its commit and handoff become the task's current handoff, so pickup and dispatch start from it; with null the task goes to ready, and if the handoff of this group's earlier selection is still the current one, a handoff at the group's base replaces it. Deletes nothing (complete deletes the group's branches once the chosen one is merged); calling again records a new selection that replaces the last. Refused while the task has a lease or another open group, on a group older than the task's newest group (ignoring a newer group abandoned with no attempt and every slot canceled), and for an actor that cannot accept or that ran a job of the group."
+    )]
+    async fn select_attempt(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(p): Parameters<SelectAttemptParams>,
+    ) -> Result<Json<SelectionAck>, String> {
+        self.refuse_in_worker("select_attempt")?;
+        let model = codex_model(&ctx.meta).unwrap_or(p.model);
+        out(self
+            .client()
+            .select_attempt(SelectAttemptArgs {
+                group: p.group,
+                chosen: p.chosen,
+                ranking: p.ranking,
+                reason: p.reason,
+                agent: p.agent,
+                model,
+            })
             .await)
     }
 
@@ -1089,6 +1137,7 @@ mod tests {
                 allowed_hosts: vec![],
                 metrics_exclude_projects: vec![],
                 ui_exclude_projects: vec![],
+                researcher_url: None,
             },
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1176,9 +1225,45 @@ mod tests {
         assert!(
             INSTRUCTIONS.contains("If you are a headless worker started by dispatch")
                 && INSTRUCTIONS.contains(
-                    "Do not call pickup, checkpoint, complete, dispatch or review_attempt"
+                    "Do not call pickup, checkpoint, complete, dispatch, review_attempt or select_attempt"
                 ),
             "{INSTRUCTIONS}"
+        );
+    }
+
+    #[test]
+    fn select_attempt_params_require_chosen_key() {
+        let missing = serde_json::from_value::<super::SelectAttemptParams>(serde_json::json!({
+            "group": "g19a2b3c4-100-1-0a1b2c3d",
+            "reason": "because",
+            "model": "claude-opus-5-5",
+        }));
+        assert!(missing.is_err(), "missing chosen must be rejected");
+
+        let null_chosen = serde_json::from_value::<super::SelectAttemptParams>(serde_json::json!({
+            "group": "g19a2b3c4-100-1-0a1b2c3d",
+            "chosen": null,
+            "reason": "neither",
+            "model": "claude-opus-5-5",
+        }))
+        .unwrap();
+        assert_eq!(null_chosen.chosen, None);
+        assert_eq!(null_chosen.agent, None);
+
+        let some_chosen = serde_json::from_value::<super::SelectAttemptParams>(serde_json::json!({
+            "group": "g19a2b3c4-100-1-0a1b2c3d",
+            "chosen": "att-1",
+            "ranking": [["att-1"], ["att-2"]],
+            "reason": "att-1 wins",
+            "agent": "codex",
+            "model": "gpt-6.1-sol",
+        }))
+        .unwrap();
+        assert_eq!(some_chosen.chosen.as_deref(), Some("att-1"));
+        assert_eq!(some_chosen.agent.as_deref(), Some("codex"));
+        assert_eq!(
+            some_chosen.ranking,
+            Some(vec![vec!["att-1".to_string()], vec!["att-2".to_string()]])
         );
     }
 }

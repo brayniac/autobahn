@@ -893,7 +893,7 @@ impl Dispatcher {
             extra: Map::new(),
         };
         create(&layout, &file).await?;
-        crate::faults::pause("group_after_file").await;
+        crate::faults::pause("group_after_file").await?;
         // 4.
         if let Err(e) = self.create_on_server(lead, &file).await {
             if is_answered(&e) {
@@ -908,7 +908,7 @@ impl Dispatcher {
                 layout.group_file(&id).display()
             )));
         }
-        crate::faults::pause("group_after_create").await;
+        crate::faults::pause("group_after_create").await?;
         // 5.
         self.dispatch_next(lead, &id, warnings).await
     }
@@ -1109,7 +1109,7 @@ impl Dispatcher {
         let pending = held
             .pending_add
             .context("pending add_group_jobs not recorded")?;
-        crate::faults::pause("group_before_add_slots").await;
+        crate::faults::pause("group_before_add_slots").await?;
         let r: Result<Value> = lead
             .call(
                 "add_group_jobs",
@@ -1140,7 +1140,7 @@ impl Dispatcher {
             g.stopped = None;
         })
         .await?;
-        crate::faults::pause("group_after_add_slots").await;
+        crate::faults::pause("group_after_add_slots").await?;
         self.dispatch_next(lead, group, warnings).await
     }
 
@@ -1178,7 +1178,7 @@ impl Dispatcher {
         let Some(next) = g.next() else {
             bail!("group {group} has no planned slot");
         };
-        crate::faults::pause("group_before_start_slot").await;
+        crate::faults::pause("group_before_start_slot").await?;
         if let Err(e) = self.start_slot(group, next.slot, &next.worker, false).await {
             if let Some(j) = e.downcast_ref::<Refusal>().and_then(|r| r.job.as_ref())
                 && jobfiles::read_state(&self.layout().ctl(j))
@@ -1577,7 +1577,7 @@ impl Dispatcher {
                 )],
             });
         }
-        crate::faults::pause("group_after_abandon").await;
+        crate::faults::pause("group_after_abandon").await?;
         let mut warnings = Vec::new();
         for (id, st) in local_jobs(&layout, group) {
             if st.phase != Phase::Done
@@ -1755,7 +1755,7 @@ async fn resume_group(
             next.slot, next.worker, next.start_failures
         )));
     }
-    crate::faults::pause("group_pass_before_dispatch").await;
+    crate::faults::pause("group_pass_before_dispatch").await?;
     match d.start_slot(&f.id, next.slot, &next.worker, true).await {
         Ok(job) => Ok(Outcome::Dispatched {
             slot: next.slot,

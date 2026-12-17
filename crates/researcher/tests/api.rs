@@ -1,6 +1,7 @@
 //! End-to-end HTTP tests for `researcher serve`'s read-only JSON API v1
 //! (`/api/v1/health`, `/api/v1/overview`, `/api/v1/day/{date}`,
-//! `/api/v1/papers`) and non-regression of `/`, `/day/<date>`, `/papers`,
+//! `/api/v1/papers`, `/api/v1/papers/{*id}`, `/api/v1/digest`,
+//! `/api/v1/feedback`) and non-regression of `/`, `/day/<date>`, `/papers`,
 //! and `/stream`.
 
 use chrono::{Duration, NaiveDate, SecondsFormat, Utc};
@@ -458,7 +459,14 @@ fn health_reports_status_without_model_and_with_profiles_error() {
     assert_eq!(h["post_from"], POST_FROM);
     assert_eq!(
         h["capabilities"],
-        serde_json::json!(["overview", "day", "papers"])
+        serde_json::json!([
+            "overview",
+            "day",
+            "papers",
+            "paper_detail",
+            "digest",
+            "feedback"
+        ])
     );
 
     // Unknown param on health returns 400 bad_request.
@@ -495,6 +503,8 @@ fn health_reports_status_without_model_and_with_profiles_error() {
         "/api/v1/overview",
         "/api/v1/day/2026-12-01",
         "/api/v1/papers",
+        "/api/v1/papers/2612.00001",
+        "/api/v1/digest",
     ] {
         let r = f
             .client
@@ -510,6 +520,16 @@ fn health_reports_status_without_model_and_with_profiles_error() {
         assert_eq!(body["api_version"], 1);
         assert_eq!(body["error"]["code"], "no_model", "{path}: {body}");
     }
+    // /api/v1/feedback does not depend on a judge model and still returns 200 with model: null.
+    let fb_no_model = f
+        .client
+        .get(format!("http://{}/api/v1/feedback", no_model_server.addr()))
+        .send()
+        .unwrap();
+    assert_eq!(fb_no_model.status().as_u16(), 200);
+    let fb_body: Value = serde_json::from_str(&fb_no_model.text().unwrap()).unwrap();
+    assert_eq!(fb_body["api_version"], 1);
+    assert!(fb_body["model"].is_null());
     no_model_server.stop();
 
     // Server with missing profiles directory: /api/v1/health still 200 with profiles_error.
@@ -1104,9 +1124,7 @@ fn error_responses_and_standalone_non_regression() {
         "/api/v1/",
         "/api/v1/nope",
         "/api/v1/runs",
-        "/api/v1/digest",
-        "/api/v1/feedback",
-        "/api/v1/papers/2612.00001",
+        "/api/v1/papers/",
         "/api/v1/day/",
         "/api/v1/day/2026-12-01/extra",
     ] {
@@ -1121,6 +1139,9 @@ fn error_responses_and_standalone_non_regression() {
         "/api/v1/overview",
         "/api/v1/day/2026-12-01",
         "/api/v1/papers",
+        "/api/v1/papers/2612.00001",
+        "/api/v1/digest",
+        "/api/v1/feedback",
     ] {
         let r = f
             .client
@@ -1174,4 +1195,1076 @@ fn error_responses_and_standalone_non_regression() {
         .unwrap();
     assert_eq!(post_root.status().as_u16(), 405);
     assert_eq!(post_root.text().unwrap().trim(), "only GET is supported");
+}
+
+#[test]
+fn paper_detail_returns_metadata_mirror_verdicts_posted_feedback_old_style_ids_and_scoping() {
+    let f = setup();
+    let prompts = judge::load_prompts(&f.profiles_dir, &[]).unwrap();
+    let h_net = prompts
+        .iter()
+        .find(|p| p.profile == "netstack")
+        .unwrap()
+        .hash
+        .clone();
+    let h_vc = prompts
+        .iter()
+        .find(|p| p.profile == "valuecache")
+        .unwrap()
+        .hash
+        .clone();
+    let h_sec = prompts
+        .iter()
+        .find(|p| p.profile == "secretproj")
+        .unwrap()
+        .hash
+        .clone();
+
+    {
+        let c = Connection::open(&f.db_path).unwrap();
+        // Enrich 2612.00001 with latest_version, latest_posted, comments, license, mirror PDFs & texts,
+        // historical verdicts (older prompt + other model), orphaned profile rows, and feedback.client IP.
+        c.execute(
+            "UPDATE papers
+             SET latest_version = 'v2', latest_posted = '2026-12-03T00:00:00Z',
+                 comments = '14 pages, 6 figures',
+                 license = 'http://creativecommons.org/licenses/by/4.0/'
+             WHERE id = '2612.00001'",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO pdfs (paper_id, version, path, size, generation, fetched_at)
+             VALUES ('2612.00001', 2, 'arxiv/pdf/2612/2612.00001v2.pdf', 2200000, 20, '2026-12-03T02:00:00Z'),
+                    ('2612.00001', 1, 'arxiv/pdf/2612/2612.00001v1.pdf', 1100000, 10, '2026-12-02T02:00:00Z')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO texts (paper_id, version, generation, status, path, bytes, pages, extractor, extracted_at)
+             VALUES ('2612.00001', 1, 10, 'failed', NULL, NULL, NULL, 'pdftotext 1', '2026-12-02T03:00:00Z'),
+                    ('2612.00001', 2, 20, 'ok', 'text/v2.txt', 45000, 14, 'pdftotext 1', '2026-12-03T03:00:00Z')",
+            [],
+        )
+        .unwrap();
+        // Historical judgement (older prompt, same model) and other-model judgement (same prompt hash).
+        c.execute(
+            "INSERT INTO judgements (paper_id, profile, model, prompt, verdict, matches, reason,
+                                     secs, judged_at, mechanism)
+             VALUES ('2612.00001', 'netstack', ?1, 'old_prompt_hash', 'weak', '[\"Polling cost at light load\"]',
+                     'earlier weak reason', 2.5, '2026-12-01T15:00:00Z', NULL),
+                    ('2612.00001', 'netstack', 'other/model', ?2, 'strong', '[\"Tail loss on short responses\"]',
+                     'other model reason', 3.25, '2026-12-01T20:00:00Z', 'other model mech')",
+            params![MODEL, h_net],
+        )
+        .unwrap();
+        // Orphaned/removed profile rows across all three historical tables.
+        insert_judgement(
+            &c,
+            "2612.00001",
+            "removed_secret",
+            MODEL,
+            "removed_prompt",
+            "strong",
+            &["Leaked"],
+            "removed summary",
+            "2026-12-02T00:00:00Z",
+        );
+        c.execute(
+            "INSERT INTO posted (paper_id, profile, task_ref, kind, verdict, prompt, posted_at)
+             VALUES ('2612.00001', 'removed_secret', 'OLDSEC-9', 'flag', 'strong', 'removed_prompt', '2026-12-02T11:00:00Z')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO feedback (paper_id, profile, source, answer, reason, task_ref, client, answered_at)
+             VALUES ('2612.00001', 'removed_secret', 'eve/lead', 'relevant', 'orphan note', 'OLDSEC-9', '192.0.2.99', '2026-12-05T10:00:00Z'),
+                    ('2612.00001', 'secretproj', 'carol/lead', 'relevant', 'secret note', 'SECRET-1', '192.0.2.88', '2026-12-05T08:00:00Z'),
+                    ('2612.00001', 'valuecache', 'web', 'not-relevant', 'not a cache paper', NULL, '192.0.2.55', '2026-12-05T09:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        // Old-style arXiv IDs: cs/0701001 and cs.DC/0701001.
+        insert_paper(
+            &c,
+            "cs/0701001",
+            "2007-01-02T00:00:00Z",
+            "Legacy Archive Paper",
+            "C. Old",
+            &["cs.OS"],
+            false,
+        );
+        insert_judgement(
+            &c,
+            "cs/0701001",
+            "valuecache",
+            MODEL,
+            &h_vc,
+            "weak",
+            &["Admission of one-hit items"],
+            "old-style mech",
+            "2026-12-02T12:00:00Z",
+        );
+        insert_paper(
+            &c,
+            "cs.DC/0701001",
+            "2007-01-03T00:00:00Z",
+            "Legacy Subcategory Paper",
+            "D. Sub",
+            &["cs.DC", "cs.NI"],
+            false,
+        );
+        insert_judgement(
+            &c,
+            "cs.DC/0701001",
+            "secretproj",
+            MODEL,
+            &h_sec,
+            "strong",
+            &["Tail loss on short responses"],
+            "sub secret mech",
+            "2026-12-02T13:00:00Z",
+        );
+    }
+
+    // 1. Full detail on new-style ID 2612.00001.
+    let raw = f.get_raw("/api/v1/papers/2612.00001");
+    assert_eq!(raw.status().as_u16(), 200);
+    let body_text = raw.text().unwrap();
+    assert!(
+        !body_text.contains("192.0.2.55")
+            && !body_text.contains("192.0.2.88")
+            && !body_text.contains("192.0.2.99"),
+        "feedback.client IP must never be serialized: {body_text}"
+    );
+    let d: Value = serde_json::from_str(&body_text).unwrap();
+    assert_eq!(d["api_version"], 1);
+    assert_eq!(d["model"], MODEL);
+    assert_eq!(d["paper"]["id"], "2612.00001");
+    assert_eq!(d["paper"]["datestamp"], "2026-12-05");
+    assert_eq!(d["paper"]["submitted"], "2026-12-01T12:00:00Z");
+    assert_eq!(d["paper"]["latest_version"], "v2");
+    assert_eq!(d["paper"]["latest_posted"], "2026-12-03T00:00:00Z");
+    assert_eq!(d["paper"]["primary_category"], "cs.NI");
+    assert_eq!(
+        d["paper"]["categories"],
+        serde_json::json!(["cs.NI", "cs.OS"])
+    );
+    assert_eq!(d["paper"]["title"], "Alpha Kernel Bypass Networking");
+    assert_eq!(d["paper"]["authors"], "Ada Jones");
+    assert_eq!(d["paper"]["abstract_text"], "Abstract text.");
+    assert_eq!(d["paper"]["comments"], "14 pages, 6 figures");
+    assert_eq!(
+        d["paper"]["license"],
+        "http://creativecommons.org/licenses/by/4.0/"
+    );
+    assert_eq!(d["paper"]["deleted"], false);
+    assert_eq!(d["paper"]["harvested_at"], "2026-12-05T00:00:00Z");
+
+    // Mirror versions ordered ascending; text_status from highest version (v2 -> ok).
+    let versions = d["mirror"]["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0]["version"], 1);
+    assert_eq!(versions[0]["size"], 1100000);
+    assert_eq!(versions[1]["version"], 2);
+    assert_eq!(versions[1]["size"], 2200000);
+    assert_eq!(d["mirror"]["text_status"], "ok");
+
+    // Verdicts: current-prompt first (netstack strong, secretproj strong, valuecache none),
+    // followed by historical (other/model 20:00 then old_prompt_hash 15:00). Orphaned removed_secret absent.
+    let verdicts = d["verdicts"].as_array().unwrap();
+    assert_eq!(verdicts.len(), 5, "{verdicts:#?}");
+    assert_eq!(verdicts[0]["profile"], "netstack");
+    assert_eq!(verdicts[0]["project"], "NET");
+    assert_eq!(verdicts[0]["is_current_prompt"], true);
+    assert_eq!(verdicts[0]["verdict"], "strong");
+    assert_eq!(verdicts[0]["mechanism"], "netstack summary 1");
+    assert_eq!(verdicts[0]["reason"], "fallback reason");
+    assert_eq!(verdicts[1]["profile"], "secretproj");
+    assert_eq!(verdicts[1]["is_current_prompt"], true);
+    assert_eq!(verdicts[2]["profile"], "valuecache");
+    assert!(verdicts[2]["project"].is_null());
+    assert_eq!(verdicts[2]["is_current_prompt"], true);
+    assert_eq!(verdicts[2]["verdict"], "none");
+    // Historical verdicts: both is_current_prompt = false, newest judged_at first.
+    assert_eq!(verdicts[3]["model"], "other/model");
+    assert_eq!(verdicts[3]["is_current_prompt"], false);
+    assert_eq!(verdicts[3]["secs"], 3.25);
+    assert_eq!(verdicts[4]["prompt"], "old_prompt_hash");
+    assert_eq!(verdicts[4]["is_current_prompt"], false);
+    assert!(verdicts[4]["mechanism"].is_null());
+    assert!(
+        verdicts.iter().all(|v| v["profile"] != "removed_secret"),
+        "orphaned profile must not leak into verdicts"
+    );
+
+    // Posted: netstack + secretproj only (no removed_secret).
+    let posted = d["posted"].as_array().unwrap();
+    assert_eq!(posted.len(), 2);
+    assert_eq!(posted[0]["task_ref"], "NET-10");
+    assert_eq!(posted[1]["task_ref"], "SECRET-1");
+    assert!(posted.iter().all(|p| p["profile"] != "removed_secret"));
+
+    // Feedback: 4 rows (valuecache web, secretproj, netstack bob/none, netstack alice/relevant);
+    // no removed_secret; no `client` key on any row.
+    let fb = d["feedback"].as_array().unwrap();
+    assert_eq!(fb.len(), 4);
+    assert_eq!(fb[0]["profile"], "valuecache");
+    assert!(fb[0]["project"].is_null());
+    assert_eq!(fb[0]["source"], "web");
+    for row in fb {
+        assert!(row.get("client").is_none(), "client must be omitted: {row}");
+        assert_ne!(row["profile"], "removed_secret");
+    }
+
+    // 2. exclude_projects=SECRET strips secretproj (and keeps removed_secret absent) across all three lists.
+    let ex = f.ok_json("/api/v1/papers/2612.00001?exclude_projects=secret");
+    assert_eq!(ex["verdicts"].as_array().unwrap().len(), 4);
+    for v in ex["verdicts"].as_array().unwrap() {
+        assert_ne!(v["profile"], "secretproj");
+        assert_ne!(v["profile"], "removed_secret");
+    }
+    let ex_posted = ex["posted"].as_array().unwrap();
+    assert_eq!(ex_posted.len(), 1);
+    assert_eq!(ex_posted[0]["profile"], "netstack");
+    let ex_fb = ex["feedback"].as_array().unwrap();
+    assert_eq!(ex_fb.len(), 3);
+    for row in ex_fb {
+        assert_ne!(row["profile"], "secretproj");
+        assert_ne!(row["profile"], "removed_secret");
+    }
+
+    // 3. Old-style arXiv IDs (with `/` and subcategory `.` + `/`) + unmirrored + deleted paper.
+    let old1 = f.ok_json("/api/v1/papers/cs/0701001");
+    assert_eq!(old1["paper"]["id"], "cs/0701001");
+    assert!(old1["mirror"]["versions"].as_array().unwrap().is_empty());
+    assert!(old1["mirror"]["text_status"].is_null());
+    assert_eq!(old1["verdicts"].as_array().unwrap().len(), 1);
+    assert_eq!(old1["verdicts"][0]["profile"], "valuecache");
+    assert!(old1["verdicts"][0]["project"].is_null());
+
+    let old2 = f.ok_json("/api/v1/papers/cs.DC/0701001?exclude_projects=SECRET");
+    assert_eq!(old2["paper"]["id"], "cs.DC/0701001");
+    assert_eq!(
+        old2["paper"]["categories"],
+        serde_json::json!(["cs.DC", "cs.NI"])
+    );
+    assert!(old2["verdicts"].as_array().unwrap().is_empty());
+
+    let deleted = f.ok_json("/api/v1/papers/2612.00009");
+    assert_eq!(deleted["paper"]["deleted"], true);
+
+    // 4. Invalid syntax -> 400 bad_request; unknown valid ID -> 404 not_found (not unknown_route).
+    for bad in [
+        "/api/v1/papers/2612.00001v1",
+        "/api/v1/papers/cs/0701001v2",
+        "/api/v1/papers/2612..00001",
+        "/api/v1/papers/cs%2F0701001",
+        "/api/v1/papers/2612.00001/extra",
+        "/api/v1/papers/not-an-id",
+        "/api/v1/papers/2612.00001?bad=1",
+    ] {
+        let (status, body) = f.get_json(bad);
+        assert_eq!(status, 400, "{bad}: {body}");
+        assert_eq!(body["error"]["code"], "bad_request", "{bad}: {body}");
+    }
+    // Send a literal `..` segment over raw TCP (bypassing client-side URL normalization)
+    // to verify the server itself rejects path traversal with 400 bad_request.
+    {
+        use std::io::{Read, Write};
+        let mut sock = std::net::TcpStream::connect(f.server.addr()).unwrap();
+        sock.write_all(
+            b"GET /api/v1/papers/.. HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut resp = String::new();
+        sock.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
+        let body_str = resp.split_once("\r\n\r\n").unwrap().1;
+        let body: Value = serde_json::from_str(body_str).unwrap();
+        assert_eq!(body["api_version"], 1);
+        assert_eq!(body["error"]["code"], "bad_request");
+    }
+    for missing in ["/api/v1/papers/9999.99999", "/api/v1/papers/cs/9999999"] {
+        let (status, body) = f.get_json(missing);
+        assert_eq!(status, 404, "{missing}: {body}");
+        assert_eq!(body["error"]["code"], "not_found", "{missing}: {body}");
+    }
+}
+
+#[test]
+fn digest_endpoint_covers_dates_cap_pending_ordering_and_exclude_projects() {
+    let f = setup();
+    let prompts = judge::load_prompts(&f.profiles_dir, &[]).unwrap();
+    let h_net = prompts
+        .iter()
+        .find(|p| p.profile == "netstack")
+        .unwrap()
+        .hash
+        .clone();
+    let h_vc = prompts
+        .iter()
+        .find(|p| p.profile == "valuecache")
+        .unwrap()
+        .hash
+        .clone();
+
+    {
+        let c = Connection::open(&f.db_path).unwrap();
+        // Add extra papers for thorough confirmed / unanswered / rejected ordering across verdicts and timestamps.
+        for (id, submitted, title) in [
+            (
+                "2612.00010",
+                "2026-12-01T10:00:00Z",
+                "Older Confirmed Strong",
+            ),
+            (
+                "2612.00011",
+                "2026-12-03T10:00:00Z",
+                "Newer Confirmed Strong",
+            ),
+            ("2612.00012", "2026-12-04T10:00:00Z", "Confirmed Weak"),
+            (
+                "2612.00013",
+                "2026-12-02T10:00:00Z",
+                "Unanswered Strong NoneFb",
+            ),
+            (
+                "2612.00014",
+                "2026-12-03T12:00:00Z",
+                "Unanswered Strong NoFb",
+            ),
+            ("2612.00015", "2026-12-04T12:00:00Z", "Unanswered Weak"),
+            ("2612.00016", "2026-12-05T10:00:00Z", "Rejected Strong"),
+            ("2612.00017", "2026-12-05T12:00:00Z", "Rejected Weak"),
+            ("2612.00018", "2026-12-05T14:00:00Z", "Pending Null Mech"),
+        ] {
+            insert_paper(&c, id, submitted, title, "Author X", &["cs.OS"], false);
+        }
+
+        // Judgements on the digest-date papers:
+        // - 010: netstack strong, current prompt, confirmed relevant
+        // - 011: netstack strong, stale prompt (re-judged none under current prompt -> current_prompt=false!)
+        // - 012: valuecache weak, current prompt, confirmed relevant
+        // - 013: netstack strong, current prompt, none-only feedback (unanswered bucket!)
+        // - 014: valuecache strong, current prompt, no feedback (unanswered bucket, newer than 013)
+        // - 015: netstack weak, current prompt, no feedback (unanswered bucket)
+        // - 016: netstack strong, current prompt, rejected not-relevant
+        // - 017: valuecache weak, current prompt, rejected not-relevant
+        insert_judgement(
+            &c,
+            "2612.00010",
+            "netstack",
+            MODEL,
+            &h_net,
+            "strong",
+            &["Tail loss on short responses"],
+            "mech 010",
+            "2026-12-05T01:00:00Z",
+        );
+        insert_judgement(
+            &c,
+            "2612.00011",
+            "netstack",
+            MODEL,
+            "old_digest_prompt",
+            "strong",
+            &["Tail loss on short responses"],
+            "old mech 011",
+            "2026-12-05T01:00:00Z",
+        );
+        insert_judgement(
+            &c,
+            "2612.00011",
+            "netstack",
+            MODEL,
+            &h_net,
+            "none",
+            &[],
+            "rejudged none 011",
+            "2026-12-05T02:00:00Z",
+        );
+        insert_judgement(
+            &c,
+            "2612.00012",
+            "valuecache",
+            MODEL,
+            &h_vc,
+            "weak",
+            &["Admission of one-hit items"],
+            "mech 012",
+            "2026-12-05T01:00:00Z",
+        );
+        insert_judgement(
+            &c,
+            "2612.00013",
+            "netstack",
+            MODEL,
+            &h_net,
+            "strong",
+            &["Polling cost at light load"],
+            "mech 013",
+            "2026-12-05T01:00:00Z",
+        );
+        insert_judgement(
+            &c,
+            "2612.00014",
+            "valuecache",
+            MODEL,
+            &h_vc,
+            "strong",
+            &["Admission of one-hit items"],
+            "mech 014",
+            "2026-12-05T01:00:00Z",
+        );
+        insert_judgement(
+            &c,
+            "2612.00015",
+            "netstack",
+            MODEL,
+            &h_net,
+            "weak",
+            &["Polling cost at light load"],
+            "mech 015",
+            "2026-12-05T01:00:00Z",
+        );
+        insert_judgement(
+            &c,
+            "2612.00016",
+            "netstack",
+            MODEL,
+            &h_net,
+            "strong",
+            &["Tail loss on short responses"],
+            "mech 016",
+            "2026-12-05T01:00:00Z",
+        );
+        insert_judgement(
+            &c,
+            "2612.00017",
+            "valuecache",
+            MODEL,
+            &h_vc,
+            "weak",
+            &["Memory held by expired items"],
+            "mech 017",
+            "2026-12-05T01:00:00Z",
+        );
+        // Pending flag with NULL mechanism and stale prompt hash + orphaned removed_secret pending flag.
+        c.execute(
+            "INSERT INTO judgements (paper_id, profile, model, prompt, verdict, matches, reason,
+                                     secs, judged_at, mechanism)
+             VALUES ('2612.00018', 'netstack', ?1, 'stale_pending_prompt', 'weak', '[\"Polling cost at light load\"]',
+                     'pending reason 018', 1.0, '2026-12-05T03:00:00Z', NULL),
+                    ('2612.00018', 'removed_secret', ?1, 'orphan_p', 'strong', '[]',
+                     'orphan pending', 1.0, '2026-12-05T03:00:00Z', 'orphan mech')",
+            params![MODEL],
+        )
+        .unwrap();
+
+        // Feedback rows for digest ordering.
+        for (pid, prof, ans, at) in [
+            ("2612.00010", "netstack", "relevant", "2026-12-06T01:00:00Z"),
+            ("2612.00011", "netstack", "relevant", "2026-12-06T01:00:00Z"),
+            (
+                "2612.00012",
+                "valuecache",
+                "relevant",
+                "2026-12-06T01:00:00Z",
+            ),
+            ("2612.00013", "netstack", "none", "2026-12-06T01:00:00Z"),
+            (
+                "2612.00016",
+                "netstack",
+                "not-relevant",
+                "2026-12-06T01:00:00Z",
+            ),
+            (
+                "2612.00017",
+                "valuecache",
+                "not-relevant",
+                "2026-12-06T01:00:00Z",
+            ),
+        ] {
+            c.execute(
+                "INSERT INTO feedback (paper_id, profile, source, answer, reason, task_ref, answered_at)
+                 VALUES (?1, ?2, 'lead', ?3, 'note', NULL, ?4)",
+                params![pid, prof, ans, at],
+            )
+            .unwrap();
+        }
+
+        // Put all 8 ordering pairs into digest 2026-12-06, plus one secretproj and one removed_secret row.
+        for (pid, prof, verdict) in [
+            ("2612.00010", "netstack", "strong"),
+            ("2612.00011", "netstack", "strong"),
+            ("2612.00012", "valuecache", "weak"),
+            ("2612.00013", "netstack", "strong"),
+            ("2612.00014", "valuecache", "strong"),
+            ("2612.00015", "netstack", "weak"),
+            ("2612.00016", "netstack", "strong"),
+            ("2612.00017", "valuecache", "weak"),
+            ("2612.00001", "secretproj", "strong"),
+            ("2612.00001", "removed_secret", "strong"),
+        ] {
+            c.execute(
+                "INSERT INTO digested (paper_id, profile, verdict, digest)
+                 VALUES (?1, ?2, ?3, '2026-12-06')",
+                params![pid, prof, verdict],
+            )
+            .unwrap();
+        }
+        // A digest date (2026-12-07) belonging ONLY to secretproj, and 2026-12-08 ONLY to removed_secret.
+        c.execute(
+            "INSERT INTO digested (paper_id, profile, verdict, digest)
+             VALUES ('2612.00003', 'secretproj', 'weak', '2026-12-07'),
+                    ('2612.00004', 'removed_secret', 'strong', '2026-12-08')",
+            [],
+        )
+        .unwrap();
+        // Seed 95 older distinct digest dates for netstack to verify the 90-date cap.
+        let base_day = NaiveDate::from_ymd_opt(2026, 6, 1).unwrap();
+        for i in 0..95 {
+            let pid = format!("2606.{:05}", i + 1);
+            let day_str = (base_day + Duration::days(i)).to_string();
+            c.execute(
+                "INSERT INTO digested (paper_id, profile, verdict, digest)
+                 VALUES (?1, 'netstack', 'weak', ?2)",
+                params![pid, day_str],
+            )
+            .unwrap();
+        }
+        // Mark 2612.00001/netstack as already digested as weak on 2026-12-01 (currently strong -> still pending!).
+        c.execute(
+            "INSERT INTO digested (paper_id, profile, verdict, digest)
+             VALUES ('2612.00001', 'netstack', 'weak', '2026-12-01')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 1. Default digest without exclude_projects:
+    //    2026-12-08 (removed_secret only) MUST NOT appear; 2026-12-07 (secretproj) is newest.
+    //    available_dates is capped at 90 newest distinct dates.
+    let def = f.ok_json("/api/v1/digest");
+    assert_eq!(def["mode"], "date");
+    assert_eq!(def["date"], "2026-12-07");
+    let avail = def["available_dates"].as_array().unwrap();
+    assert_eq!(avail.len(), 90);
+    assert_eq!(avail[0], "2026-12-07");
+    assert_eq!(avail[1], "2026-12-06");
+    assert!(
+        !avail.iter().any(|d| d == "2026-12-08"),
+        "removed profile digest date must not appear"
+    );
+
+    // 2. With exclude_projects=SECRET: 2026-12-07 disappears and default date becomes 2026-12-06!
+    let ex = f.ok_json("/api/v1/digest?exclude_projects=SECRET");
+    assert_eq!(ex["mode"], "date");
+    assert_eq!(ex["date"], "2026-12-06");
+    let ex_avail = ex["available_dates"].as_array().unwrap();
+    assert_eq!(ex_avail.len(), 90);
+    assert_eq!(ex_avail[0], "2026-12-06");
+    assert!(!ex_avail.iter().any(|d| d == "2026-12-07"));
+
+    // Verify exact confirmed -> unanswered -> rejected, strong -> weak, newest submitted first order:
+    let items = ex["items"].as_array().unwrap();
+    let order: Vec<&str> = items
+        .iter()
+        .map(|it| it["paper_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            "2612.00011", // confirmed, strong, 2026-12-03
+            "2612.00010", // confirmed, strong, 2026-12-01
+            "2612.00012", // confirmed, weak,   2026-12-04
+            "2612.00014", // unanswered (no fb), strong, 2026-12-03
+            "2612.00013", // unanswered (none fb), strong, 2026-12-02
+            "2612.00015", // unanswered (no fb), weak, 2026-12-04
+            "2612.00016", // rejected, strong, 2026-12-05
+            "2612.00017", // rejected, weak,   2026-12-05
+        ],
+        "digest item ordering mismatch: {items:#?}"
+    );
+    // Check item details: 011 was re-judged none under current prompt so it falls back to digested
+    // strong judgement with current_prompt = false; 010 has current_prompt = true; 012 has project = null.
+    assert_eq!(items[0]["current_prompt"], false);
+    assert_eq!(items[0]["mechanism"], "old mech 011");
+    assert_eq!(items[0]["digest_date"], "2026-12-06");
+    assert_eq!(items[1]["current_prompt"], true);
+    assert_eq!(items[1]["project"], "NET");
+    assert_eq!(items[2]["profile"], "valuecache");
+    assert!(items[2]["project"].is_null());
+    assert_eq!(items[4]["feedback"]["answer"], "none");
+
+    // 3. Project filter + excluded-project rejection parity.
+    let only_vc =
+        f.ok_json("/api/v1/digest?date=2026-12-06&project=valuecache&exclude_projects=SECRET");
+    assert_eq!(only_vc["items"].as_array().unwrap().len(), 3);
+    for it in only_vc["items"].as_array().unwrap() {
+        assert_eq!(it["profile"], "valuecache");
+        assert!(it["project"].is_null());
+    }
+    let (s1, e1) = f.get_json("/api/v1/digest?exclude_projects=SECRET&project=SECRET");
+    let (s2, e2) = f.get_json("/api/v1/digest?project=NO_SUCH_KEY");
+    assert_eq!((s1, s2), (400, 400));
+    assert_eq!(e1["error"]["code"], "bad_request");
+    assert_eq!(e2["error"]["code"], "bad_request");
+
+    // 4. mode=pending: date is null, digest_date is null, includes mechanism + current_prompt,
+    //    includes upgraded 2612.00001/netstack (digested weak -> now strong) and 2612.00018 (NULL mech, stale prompt),
+    //    omits secretproj and removed_secret.
+    let pend = f.ok_json("/api/v1/digest?mode=pending&exclude_projects=SECRET");
+    assert_eq!(pend["mode"], "pending");
+    assert!(pend["date"].is_null());
+    let p_items = pend["items"].as_array().unwrap();
+    assert!(!p_items.is_empty());
+    for it in p_items {
+        assert!(
+            it["digest_date"].is_null(),
+            "pending item must have digest_date: null: {it}"
+        );
+        assert_ne!(it["profile"], "secretproj");
+        assert_ne!(it["profile"], "removed_secret");
+    }
+    let p001 = p_items
+        .iter()
+        .find(|it| it["paper_id"] == "2612.00001" && it["profile"] == "netstack")
+        .expect("weak->strong upgraded pair must appear in pending");
+    assert_eq!(p001["verdict"], "strong");
+    assert_eq!(p001["current_prompt"], true);
+    assert_eq!(p001["mechanism"], "netstack summary 1");
+    assert_eq!(p001["task_ref"], "NET-10");
+    assert_eq!(p001["feedback"]["answer"], "relevant");
+
+    let p018 = p_items
+        .iter()
+        .find(|it| it["paper_id"] == "2612.00018" && it["profile"] == "netstack")
+        .expect("pending pair with NULL mechanism must appear");
+    assert!(p018["mechanism"].is_null());
+    assert_eq!(p018["current_prompt"], false);
+    assert_eq!(p018["reason"], "pending reason 018");
+
+    let empty_date = f.ok_json("/api/v1/digest?date=2026-11-01");
+    assert_eq!(empty_date["mode"], "date");
+    assert_eq!(empty_date["date"], "2026-11-01");
+    assert!(empty_date["items"].as_array().unwrap().is_empty());
+
+    // 5. Validation errors -> 400 bad_request.
+    for bad in [
+        "/api/v1/digest?mode=pending&date=2026-12-06",
+        "/api/v1/digest?mode=invalid",
+        "/api/v1/digest?date=0999-12-31",
+        "/api/v1/digest?unknown=1",
+    ] {
+        let (status, body) = f.get_json(bad);
+        assert_eq!(status, 400, "{bad}: {body}");
+        assert_eq!(body["error"]["code"], "bad_request", "{bad}: {body}");
+    }
+}
+
+#[test]
+fn feedback_endpoint_computes_precision_recall_reasons_limit_date_bounds_and_exclude_projects() {
+    let f = setup();
+    let prompts = judge::load_prompts(&f.profiles_dir, &[]).unwrap();
+    let h_net = prompts
+        .iter()
+        .find(|p| p.profile == "netstack")
+        .unwrap()
+        .hash
+        .clone();
+    let h_vc = prompts
+        .iter()
+        .find(|p| p.profile == "valuecache")
+        .unwrap()
+        .hash
+        .clone();
+    let h_sec = prompts
+        .iter()
+        .find(|p| p.profile == "secretproj")
+        .unwrap()
+        .hash
+        .clone();
+
+    {
+        let c = Connection::open(&f.db_path).unwrap();
+        // Add extra papers for feedback scenarios.
+        for (id, title) in [
+            ("2612.00020", "Weak Flag Relevant"),
+            ("2612.00021", "Weak Flag Rejected 1"),
+            ("2612.00022", "Weak Flag Rejected 2"),
+            ("2612.00023", "Weak Flag None Only"),
+            ("2612.00024", "Weak Flag Awaiting"),
+            ("2612.00025", "Recall Sample Relevant"),
+            ("2612.00026", "Recall Sample Rejected"),
+            ("2612.00027", "Failed Null TaskRef"),
+        ] {
+            insert_paper(
+                &c,
+                id,
+                "2026-12-01T12:00:00Z",
+                title,
+                "Author Y",
+                &["cs.NI"],
+                false,
+            );
+        }
+
+        // Additional posted rows for netstack (setup already has NET-10 strong relevant, NET-2 strong not-relevant):
+        // - 020: weak flag -> relevant (2026-12-05)
+        // - 021: weak flag -> not-relevant (2026-12-06, reason "outside scope")
+        // - 022: weak flag -> not-relevant (2026-12-07, reason NULL)
+        // - 023: weak flag -> none only (2026-12-05)
+        // - 024: weak flag -> awaiting (no feedback)
+        // - 025: sample -> relevant (2026-12-06)
+        // - 026: sample -> not-relevant (2026-12-06)
+        // - 027: flag with NULL task_ref (must NOT count in posted_flags or awaiting_feedback)
+        for (pid, prof, tref, kind, verdict, prompt, posted_at) in [
+            (
+                "2612.00020",
+                "netstack",
+                Some("NET-20"),
+                "flag",
+                "weak",
+                h_net.as_str(),
+                "2026-12-04T10:00:00Z",
+            ),
+            (
+                "2612.00021",
+                "netstack",
+                Some("NET-21"),
+                "flag",
+                "weak",
+                h_net.as_str(),
+                "2026-12-05T10:00:00Z",
+            ),
+            (
+                "2612.00022",
+                "netstack",
+                Some("NET-22"),
+                "flag",
+                "weak",
+                h_net.as_str(),
+                "2026-12-06T10:00:00Z",
+            ),
+            (
+                "2612.00023",
+                "netstack",
+                Some("NET-23"),
+                "flag",
+                "weak",
+                h_net.as_str(),
+                "2026-12-05T10:00:00Z",
+            ),
+            (
+                "2612.00024",
+                "netstack",
+                Some("NET-24"),
+                "flag",
+                "weak",
+                h_net.as_str(),
+                "2026-12-06T10:00:00Z",
+            ),
+            (
+                "2612.00025",
+                "netstack",
+                Some("NET-25"),
+                "sample",
+                "none",
+                h_net.as_str(),
+                "2026-12-05T10:00:00Z",
+            ),
+            (
+                "2612.00026",
+                "netstack",
+                Some("NET-26"),
+                "sample",
+                "none",
+                h_net.as_str(),
+                "2026-12-05T10:00:00Z",
+            ),
+            (
+                "2612.00027",
+                "netstack",
+                None,
+                "flag",
+                "weak",
+                h_net.as_str(),
+                "2026-12-05T10:00:00Z",
+            ),
+            // valuecache (project: null): 1 posted flag answered none-only -> precision must be null!
+            (
+                "2612.00002",
+                "valuecache",
+                Some("VC-1"),
+                "flag",
+                "strong",
+                h_vc.as_str(),
+                "2026-12-02T10:00:00Z",
+            ),
+            // secretproj (setup already has SECRET-1): 1 strong relevant -> excluded when exclude_projects=SECRET.
+            // removed_secret: 1 strong not-relevant -> always excluded (not a loaded profile).
+            (
+                "2612.00020",
+                "removed_secret",
+                Some("OLDSEC-1"),
+                "flag",
+                "strong",
+                "old_p",
+                "2026-12-02T10:00:00Z",
+            ),
+            (
+                "2612.00003",
+                "secretproj",
+                Some("SECRET-2"),
+                "flag",
+                "weak",
+                h_sec.as_str(),
+                "2026-12-02T10:00:00Z",
+            ),
+        ] {
+            c.execute(
+                "INSERT INTO posted (paper_id, profile, task_ref, kind, verdict, prompt, posted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![pid, prof, tref, kind, verdict, prompt, posted_at],
+            )
+            .unwrap();
+        }
+
+        // Feedback rows:
+        // Include a same-second tie on 2612.00020 (relevant after not-relevant at the exact same
+        // timestamp -> later rowid wins, keeping 2612.00020 relevant).
+        c.execute(
+            "INSERT INTO feedback (paper_id, profile, source, answer, reason, task_ref, answered_at)
+             VALUES ('2612.00020', 'netstack', 'alice/lead', 'not-relevant', 'retracted', NULL, '2026-12-05T10:00:00Z')",
+            [],
+        )
+        .unwrap();
+        for (pid, prof, src, ans, reason, tref, at) in [
+            (
+                "2612.00020",
+                "netstack",
+                "alice/lead",
+                "relevant",
+                Some("useful"),
+                Some("NET-20"),
+                "2026-12-05T10:00:00Z",
+            ),
+            (
+                "2612.00021",
+                "netstack",
+                "bob/lead",
+                "not-relevant",
+                Some("outside scope"),
+                Some("NET-21"),
+                "2026-12-06T10:00:00Z",
+            ),
+            (
+                "2612.00022",
+                "netstack",
+                "carol/lead",
+                "not-relevant",
+                None,
+                Some("NET-22"),
+                "2026-12-07T10:00:00Z",
+            ),
+            (
+                "2612.00023",
+                "netstack",
+                "missing",
+                "none",
+                None,
+                Some("NET-23"),
+                "2026-12-05T12:00:00Z",
+            ),
+            (
+                "2612.00025",
+                "netstack",
+                "alice/lead",
+                "relevant",
+                Some("missed paper"),
+                Some("NET-25"),
+                "2026-12-06T11:00:00Z",
+            ),
+            (
+                "2612.00026",
+                "netstack",
+                "bob/lead",
+                "not-relevant",
+                Some("good reject"),
+                Some("NET-26"),
+                "2026-12-06T12:00:00Z",
+            ),
+            (
+                "2612.00001",
+                "secretproj",
+                "sec/lead",
+                "relevant",
+                Some("secret hit"),
+                Some("SECRET-1"),
+                "2026-12-05T08:00:00Z",
+            ),
+            (
+                "2612.00003",
+                "secretproj",
+                "sec/lead",
+                "not-relevant",
+                Some("secret miss"),
+                Some("SECRET-2"),
+                "2026-12-05T09:00:00Z",
+            ),
+            (
+                "2612.00020",
+                "removed_secret",
+                "eve/lead",
+                "not-relevant",
+                Some("orphan reject"),
+                Some("OLDSEC-1"),
+                "2026-12-06T09:00:00Z",
+            ),
+        ] {
+            c.execute(
+                "INSERT INTO feedback (paper_id, profile, source, answer, reason, task_ref, answered_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![pid, prof, src, ans, reason, tref, at],
+            )
+            .unwrap();
+        }
+    }
+
+    // 1. Full stats with exclude_projects=SECRET and reasons_limit=2.
+    let res = f.ok_json("/api/v1/feedback?exclude_projects=SECRET&reasons_limit=2");
+    assert_eq!(res["model"], MODEL);
+    let by_profile = res["by_profile"].as_array().unwrap();
+    let prof_names: Vec<&str> = by_profile
+        .iter()
+        .map(|p| p["profile"].as_str().unwrap())
+        .collect();
+    assert_eq!(prof_names, vec!["netstack", "valuecache"]);
+
+    // netstack:
+    // posted_flags = 7 (NET-10, NET-2, NET-20..24; NET-27 has NULL task_ref, NET-25/26 are samples)
+    // strong: 1 relevant (NET-10, even with later `none`), 1 not-relevant (NET-2, later not-relevant beat relevant) -> strong_precision = 0.5
+    // weak: 1 relevant (NET-20), 2 not-relevant (NET-21, NET-22) -> weak_precision = 1/3
+    // answered_none = 1 (NET-23), awaiting_feedback = 1 (NET-24)
+    // overall_precision = 2 / (2 + 3) = 0.4 (excludes `none`!)
+    // recall_samples: 2 posted, 1 relevant, 1 not-relevant
+    let net = &by_profile[0];
+    assert_eq!(net["profile"], "netstack");
+    assert_eq!(net["project"], "NET");
+    assert_eq!(net["posted_flags"], 7);
+    assert_eq!(net["answered_relevant"], 2);
+    assert_eq!(net["answered_not_relevant"], 3);
+    assert_eq!(net["answered_none"], 1);
+    assert_eq!(net["awaiting_feedback"], 1);
+    assert_eq!(net["strong_relevant"], 1);
+    assert_eq!(net["strong_not_relevant"], 1);
+    assert!((net["strong_precision"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+    assert_eq!(net["weak_relevant"], 1);
+    assert_eq!(net["weak_not_relevant"], 2);
+    assert!((net["weak_precision"].as_f64().unwrap() - (1.0 / 3.0)).abs() < 1e-9);
+    assert!((net["overall_precision"].as_f64().unwrap() - 0.4).abs() < 1e-9);
+    assert_eq!(net["recall_samples_posted"], 2);
+    assert_eq!(net["recall_samples_relevant"], 1);
+    assert_eq!(net["recall_samples_not_relevant"], 1);
+
+    // valuecache: project = null, 1 posted flag answered `none` only -> all precisions null!
+    let vc = &by_profile[1];
+    assert_eq!(vc["profile"], "valuecache");
+    assert!(vc["project"].is_null());
+    assert_eq!(vc["posted_flags"], 1);
+    assert_eq!(vc["answered_relevant"], 0);
+    assert_eq!(vc["answered_not_relevant"], 0);
+    assert_eq!(vc["answered_none"], 1);
+    assert_eq!(vc["awaiting_feedback"], 0);
+    assert!(vc["strong_precision"].is_null());
+    assert!(vc["weak_precision"].is_null());
+    assert!(vc["overall_precision"].is_null());
+
+    // Totals match sum of visible profiles (no secretproj, no removed_secret).
+    assert_eq!(res["totals"]["posted_flags"], 8);
+    assert_eq!(res["totals"]["answered_relevant"], 2);
+    assert_eq!(res["totals"]["answered_not_relevant"], 3);
+    assert_eq!(res["totals"]["answered_none"], 2);
+    assert_eq!(res["totals"]["awaiting_feedback"], 1);
+    assert!((res["totals"]["overall_precision"].as_f64().unwrap() - 0.4).abs() < 1e-9);
+    assert_eq!(res["totals"]["recall_samples_posted"], 2);
+    assert_eq!(res["totals"]["recall_samples_relevant"], 1);
+    assert_eq!(res["totals"]["recall_samples_not_relevant"], 1);
+
+    // not_relevant_reasons: only netstack (valuecache has 0, secretproj excluded, removed_secret omitted).
+    // total = 3, capped to reasons_limit = 2, newest answered_at first (NET-22 12-07, then NET-21 12-06).
+    let reasons = res["not_relevant_reasons"].as_array().unwrap();
+    assert_eq!(reasons.len(), 1);
+    assert_eq!(reasons[0]["profile"], "netstack");
+    assert_eq!(reasons[0]["project"], "NET");
+    assert_eq!(reasons[0]["total"], 3);
+    let r_items = reasons[0]["items"].as_array().unwrap();
+    assert_eq!(r_items.len(), 2);
+    assert_eq!(r_items[0]["paper_id"], "2612.00022");
+    assert_eq!(r_items[0]["title"], "Weak Flag Rejected 2");
+    assert_eq!(r_items[0]["verdict"], "weak");
+    assert!(r_items[0]["reason"].is_null());
+    assert_eq!(r_items[0]["source"], "carol/lead");
+    assert_eq!(r_items[0]["task_ref"], "NET-22");
+    assert_eq!(r_items[1]["paper_id"], "2612.00021");
+    assert_eq!(r_items[1]["reason"], "outside scope");
+
+    // 2. Without exclude_projects: secretproj is included (micro-averaged precision in totals),
+    //    while orphaned removed_secret is still excluded!
+    let all_fb = f.ok_json("/api/v1/feedback");
+    assert_eq!(all_fb["by_profile"].as_array().unwrap().len(), 3);
+    assert!(
+        all_fb["by_profile"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["profile"] != "removed_secret")
+    );
+    // totals: 3 relevant (2 net + 1 sec), 4 not-relevant (3 net + 1 sec) -> 3/7.
+    assert_eq!(all_fb["totals"]["answered_relevant"], 3);
+    assert_eq!(all_fb["totals"]["answered_not_relevant"], 4);
+    assert!((all_fb["totals"]["overall_precision"].as_f64().unwrap() - (3.0 / 7.0)).abs() < 1e-9);
+
+    // 3. Date bounds (`since` / `until`) scope posted_at and answered_at.
+    let bounded = f.ok_json(
+        "/api/v1/feedback?since=2026-12-05&until=2026-12-06&project=NET&exclude_projects=SECRET",
+    );
+    assert_eq!(bounded["by_profile"].as_array().unwrap().len(), 1);
+    let b_net = &bounded["by_profile"][0];
+    // posted_at in [12-05, 12-06]: flags NET-21, NET-22, NET-23, NET-24 -> 4 posted_flags, 1 awaiting (NET-24);
+    // samples NET-25, NET-26 -> 2 recall_samples_posted.
+    assert_eq!(b_net["posted_flags"], 4);
+    assert_eq!(b_net["awaiting_feedback"], 1);
+    assert_eq!(b_net["recall_samples_posted"], 2);
+    // answered_at in [12-05, 12-06]: flags NET-20 (relevant 12-05), NET-21 (not-relevant 12-06), NET-23 (none 12-05)
+    // (NET-22 is 12-07 outside until; NET-10/NET-2 are 12-03/12-04 outside since).
+    assert_eq!(b_net["answered_relevant"], 1);
+    assert_eq!(b_net["answered_not_relevant"], 1);
+    assert_eq!(b_net["answered_none"], 1);
+    assert!((b_net["overall_precision"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+    assert_eq!(b_net["recall_samples_relevant"], 1);
+    assert_eq!(b_net["recall_samples_not_relevant"], 1);
+    assert_eq!(bounded["not_relevant_reasons"][0]["total"], 1);
+
+    // 4. Excluded project filter parity and bad params -> 400 bad_request.
+    let (s1, e1) = f.get_json("/api/v1/feedback?exclude_projects=SECRET&project=SECRET");
+    let (s2, e2) = f.get_json("/api/v1/feedback?project=NO_SUCH_KEY");
+    assert_eq!((s1, s2), (400, 400));
+    assert_eq!(e1["error"]["code"], "bad_request");
+    assert_eq!(e2["error"]["code"], "bad_request");
+    for bad in [
+        "/api/v1/feedback?reasons_limit=0",
+        "/api/v1/feedback?reasons_limit=201",
+        "/api/v1/feedback?reasons_limit=",
+        "/api/v1/feedback?since=bad",
+        "/api/v1/feedback?until=0999-12-31",
+        "/api/v1/feedback?extra=1",
+    ] {
+        let (status, body) = f.get_json(bad);
+        assert_eq!(status, 400, "{bad}: {body}");
+        assert_eq!(body["error"]["code"], "bad_request", "{bad}: {body}");
+    }
 }

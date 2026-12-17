@@ -240,13 +240,9 @@ fn is_category(s: &str) -> bool {
     archive_ok && sub_ok
 }
 
-/// New-style `YYMM.NNNNN` (4 or 5 digits, optional `vN`) or old-style
-/// `archive/YYMMNNN`.
-fn is_arxiv_id(s: &str) -> bool {
-    let s = match s.rsplit_once('v') {
-        Some((base, v)) if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) => base,
-        _ => s,
-    };
+/// Unversioned arXiv ID (no `vN` suffix): new-style `YYMM.NNNN[N]` (4 digits,
+/// `.`, 4 or 5 digits) or old-style `<archive>[.<SUB>]/YYMMNNN` (7 digits).
+pub(crate) fn is_unversioned_arxiv_id(s: &str) -> bool {
     if let Some((a, n)) = s.split_once('/') {
         return is_category(a) && n.len() == 7 && n.chars().all(|c| c.is_ascii_digit());
     }
@@ -259,6 +255,16 @@ fn is_arxiv_id(s: &str) -> bool {
         }
         None => false,
     }
+}
+
+/// New-style `YYMM.NNNNN` (4 or 5 digits, optional `vN`) or old-style
+/// `archive/YYMMNNN`.
+fn is_arxiv_id(s: &str) -> bool {
+    let s = match s.rsplit_once('v') {
+        Some((base, v)) if !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()) => base,
+        _ => s,
+    };
+    is_unversioned_arxiv_id(s)
 }
 
 #[cfg(test)]
@@ -300,6 +306,45 @@ mod tests {
             "2612.02924v",
         ] {
             assert!(!is_arxiv_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn unversioned_arxiv_ids_accept_new_and_old_style_and_reject_versions_and_traversal() {
+        for ok in [
+            "2612.02924",
+            "0704.0001",
+            "cs/0701001",
+            "cs.DC/0701001",
+            "math.OC/0112017",
+            "quant-ph/0112017",
+            "astro-ph.CO/0701001",
+        ] {
+            assert!(is_unversioned_arxiv_id(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "2612.02924v1",
+            "0704.0001v2",
+            "cs/0701001v1",
+            "cs.DC/0701001v3",
+            "..",
+            "../2612.02924",
+            "cs/../0701001",
+            "cs/0701001/extra",
+            "cs/0701001/",
+            "/2612.02924",
+            "cs%2F0701001",
+            "2612.02924?x=1",
+            "2612.02924#top",
+            " 2612.02924",
+            "2612.02924\n",
+            "CS/0701001",
+            "cs/070100",
+            "cs/07010012",
+            "arXiv:2612.02924",
+        ] {
+            assert!(!is_unversioned_arxiv_id(bad), "{bad}");
         }
     }
 

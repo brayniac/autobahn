@@ -2515,23 +2515,33 @@ Two marks tell a job that autobahn made a change (AB-193):
   config writes and again immediately after them. The second write covers a
   job whose first snapshot fell between the first stamp and the config writes.
 - A removal marker. The cleanup that deletes a job branch (a job's own
-  cleanup, a group job's after a failure, `complete` or the sweep) writes `<record file name>.removed` holding
-  `removed <millis>` before its `git branch -D` and again after the delete
-  succeeds. The write before covers a job whose last snapshot falls right after
-  `branch -D`; the write after covers a job whose first snapshot fell between
-  the first marker and `branch -D`. When `branch -D` fails, the marker is
-  removed only if the branch still exists; if the branch is gone, another
-  cleanup normally deleted it, and the marker stays. If a worker deleted it
-  just before the failed `branch -D`, that marker hides the worker's deletion
-  from the informational line. A cleanup that finds the branch
-  already gone deletes nothing and writes no marker. Markers older than seven
-  days are deleted the next time a pre-delete marker is written. A process that
-  dies between the first marker and the delete leaves the branch, its config
-  and its record where they are, and the marker with them: a job that starts
-  later ignores that marker, because it predates that job's first snapshot, and
-  one already running keeps the entries, since nothing was removed. If the
-  worker of a job already running deletes that branch later, the marker keeps
-  the deletion off the informational line.
+  cleanup, a group job's when its worktree is kept, `complete` or the sweep)
+  writes `<record file name>.removed` holding `removed <millis>` before its
+  `git branch -D` and again after the delete succeeds. The write before covers
+  a job whose last snapshot falls right after `branch -D`; the write after
+  covers a job whose first snapshot fell between the first marker and
+  `branch -D`. When `branch -D` fails, the marker is removed only if the
+  branch still exists and the marker still holds the millisecond this cleanup
+  wrote; if the branch is gone or another cleanup overwrote the marker,
+  another cleanup normally deleted it, and the marker stays. If a worker
+  deleted it just before the failed `branch -D`, that marker hides the
+  worker's deletion from the informational line. A cleanup that finds the
+  branch already gone deletes nothing and writes no marker. If
+  `git show-ref --verify --quiet` fails with an exit status other than 1 (such
+  as a corrupt config or a ref pointing at a missing object, which exits 128),
+  the branch's state is unknown and `delete_job_branch` returns an error
+  without writing a marker or falling through to `branch -D`: falling through
+  would either risk leaving a false marker if a worker already deleted the
+  branch or omit the marker and make overlapping jobs report autobahn's own
+  deletion, and for a ref pointing at a missing object it would drop a corrupt
+  ref whose push state callers (`gc`, `complete`) cannot verify anyway.
+  Markers older than seven days are deleted the next time a pre-delete marker
+  is written. A process that dies between the first marker and the delete
+  leaves the branch, its config and its record where they are, and the marker
+  with them: a job that starts later ignores that marker, because it predates
+  that job's first snapshot, and one already running keeps the entries, since
+  nothing was removed. If the worker of a job already running deletes that
+  branch later, the marker keeps the deletion off the informational line.
 
 A mark counts for a job when it is no earlier than the millisecond that job's
 first snapshot began. A worker can write records, stamps and markers. With them
@@ -2800,7 +2810,8 @@ command (`--no-mcp`, `--no-skills`) has no MCP servers or skills: job
 Headless-worker guard. After the allowlist is applied, dispatch sets
 `AUTOBAHN_WORKER=<job id>` in the worker's environment. An autobahn-client
 started with that variable set refuses `pickup`, `checkpoint`, `complete`,
-`dispatch`, `cancel_job`, `record_lead_usage` and `review_attempt`, each
+`dispatch`, `cancel_job`, `record_lead_usage`, `review_attempt` and
+`select_attempt`, each
 with an error saying the process was started by dispatch. The others
 (`list_workers`, `job_status`, `wait_job`, `extend_job` for the worker's own
 job, `subagent_usage` and `review_tier`) still work: they are read-only
@@ -2820,7 +2831,8 @@ another task succeeds at the server. The guard refuses each of them before
 any git, transcript or server call.
 
 The guard does not stop a worker calling the HTTP server's `claim_task`,
-`write_handoff`, `release_task`, `complete_task` or `review_attempt`
+`write_handoff`, `release_task`, `complete_task`, `review_attempt` or
+`select_attempt`
 directly; only the worker prompt, the server's lease checks, and (when the
 same actor holds the token) the server's own-attempt check do that. It also depends on
 the variable reaching the client, which happens only if the agent passes
@@ -5818,6 +5830,13 @@ Hooks that stay in the `dispatch` process:
 - `dispatch_wait_ms`: overrides the 360 s wait, which is counted from the
   first poll.
 
+Every file-wait test hook (`pause` including `after_reclaim`,
+`pause_before_claim`, `dispatch_first_poll_after`, and `AUTOBAHN_TEST_PAUSE`)
+waits at most `faults::HOOK_DEADLINE` (120 s) for its path to appear, then
+fails with the path and what was waiting (`job <id> in phase <phase>` for
+supervisor, lease, and dispatch-wait hooks, the task and machine for
+`pause_before_claim`, or the hook name for `AUTOBAHN_TEST_PAUSE`) (AB-590).
+
 Existing tests whose assertions or helpers change (every other test in
 `tests/dispatch.rs`, `tests/handoff.rs`, `tests/worker_guard.rs` and
 `tests/skill.rs` keeps its assertions):
@@ -8296,8 +8315,8 @@ The content:
   "antigravity-stream-json"` or `agent = "antigravity"`), no transcript text
   is sent to the server: the client extracts only aggregate token and turn
   counts (`input_tokens`, `output_tokens`, `cache_read_tokens`, `turns`)
-  from `stdout.jsonl` (only when `trajectory_format` is set), leaves
-  `trajectory`, `trajectory_format`,
+  from `stdout.jsonl` (only when `trajectory_format` is set to
+  `antigravity-stream-json`), leaves `trajectory`, `trajectory_format`,
   `cache_write_tokens`, `api_ms` and `cost_usd` unset on the attempt (and the
   server drops any trajectory sent with that format or agent), and builds any
   fallback handoff (when the worker wrote no `.autobahn-handoff.md`) solely
@@ -9164,9 +9183,10 @@ the sweeper (`tasks.rs`), and group handoffs (`handoffs.rs`). So is task 2
 kinds (`selections.rs`), and task 3 (AB-537): group dispatch, the resume
 pass, the group cancel and `sibling_refs` in the client
 (`crates/autobahn-client/src/groups.rs` and `sibling_refs.rs`). Task 4
-(AB-538, re-run and added slots in the client), task 6 (AB-540, export), and
-task 7 (AB-541, web UI) are implemented. Tasks 5 (`select_attempt` in the
-client) and 8 (the skills) are not. The text moved here from `docs/attempt-groups.md`
+(AB-538, re-run and added slots in the client), task 5 (AB-539, client
+`select_attempt` and `complete`'s group branch deletes), task 6 (AB-540,
+export), task 7 (AB-541, web UI), and task 8 (AB-542, the skills) are
+implemented. The text moved here from `docs/attempt-groups.md`
 (AB-518, PR #152). Bare file names are `dispatch.rs`, `supervisor.rs` and
 `complete.rs` in `crates/autobahn-client/src`, `tasks.rs`, `handoffs.rs`,
 `training.rs`, `attention.rs` and `groups.rs` in
@@ -9308,7 +9328,7 @@ Where `selections.rs` adds to or settles "Choosing":
   for groups created in the same millisecond; `get_group`
   returns `{group, attempts, selection}`.
 
-### As built: the client (AB-537, AB-538)
+### As built: the client (AB-537, AB-538, AB-539)
 
 Where the client, and the server changes made with it, add to or settle the
 design text below:
@@ -9385,6 +9405,33 @@ design text below:
   exposes MCP tools only to `codemode` scripts, whose result lists the calls
   the script made in `details.calls`. Such a result is `server` when every
   call was to a listed server, else `other`.
+- `select_attempt` on `autobahn-client` (AB-539) forwards to the server's
+  `select_attempt`, defaulting `agent` to the client's `--agent`, taking
+  Codex's `_meta["x-codex-turn-metadata"].model` over the `model` argument
+  when present, refusing in a dispatched worker (`refuse_in_worker`), and
+  deleting no branches. `SelectionAck` moved to `autobahn-types` and is
+  re-exported by `autobahn_server::model`.
+- `complete` with state `done` (AB-539) reads the task's attempt groups
+  (`list_groups` and `get_group`), ignoring newer groups that never ran
+  (`abandoned`, no attempt, every remaining slot `canceled`), matching the
+  server's `newer_group` rule. Single-job branch cleanup skips
+  `task/<ref>-<group id>-<job id>` branches. When the newest counting group
+  has no selection, or when groups cannot be read, all group branches and
+  worktrees are kept with warnings. When a selection chooses an attempt, its
+  remote branch is deleted only when its work is in the default branch (by the
+  same ancestor, `merge-tree` and `gh` PR tests as `task/<ref>`), and
+  not-chosen group branches (across all groups of the task), local group
+  branches and clean job worktrees (including detached worktrees left by
+  `forget_group_branch`, keeping any detached worktree whose `HEAD` has
+  unpushed commits beyond the attempt not in the default branch) are deleted
+  only once the chosen branch is in the
+  default branch (including when the chosen remote branch was already deleted
+  on PR merge). Not-chosen remote branches are deleted with
+  `--force-with-lease=<branch>:<attempt commit>`, keeping any branch that
+  moved since the attempt was recorded with a warning. When the newest
+  selection chose no attempt (`chosen: null`), all group branches are
+  not-chosen and deleted on `complete(done)`. Deleted remote group branches
+  are listed in `Cleanup.deleted_remote_group_branches`.
 
 ### What happens today
 
@@ -11786,6 +11833,12 @@ The app:
 | `/d/{KEY}/{path}` | One project doc, rendered. Served by the Svelte app (`web/src/pages/Doc.svelte`) like the about page. |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most, leaving out events of proposed tasks (open or declined) before that limit. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
 | `/usage?days=N` | Notional spend over the last N UTC days, today included (default 30; 7, 30, 90 and 365 offered; 1 to 365 accepted): by project (attempts, reviews, lead sessions, the unattributed part of lead), per day by kind (chart), by kind, by model and worker, and the top 20 tasks by spend, each linked to `/t/{REF}`; and the model scorecard for the same period (see "Rollups"). |
+| `/research` | Research portal overview (mounted only when `--researcher-url` / `AUTOBAHN_RESEARCHER_URL` is configured; `docs/research-portal.md` P2a & AB-577b): judge activity line, 7-day / 30-day / all-time paper and flag totals, papers-per-day and flags-per-day calendar heatmaps (reusing `web/src/lib/heatmap.ts` and `theme.css` `--heat-0..4` with `/research/day/{date}` cell links), and a sortable, filterable, paginated flag table linking paper titles to `/research/papers/{id}` beside external arXiv links and joined in-process with live `autobahn` task triage status via `Service::task_states_by_refs`. Filter form uses CSP-safe `onsubmit` + `preventDefault()` + `window.location.assign(...)`, keeping `form-action 'none'` unchanged. Served by `web/src/pages/Research.svelte`; `app::shell` emits `#autobahn-ui` (`{"research":true}`) so `Layout.svelte` (and Askama `base.html`) shows the `Research` nav tab. |
+| `/research/day/{date}` | All strong and weak research flags for one UTC submission day (`YYYY-MM-DD`, years `1000..=9999`), grouped by profile with paper titles linked to `/research/papers/{id}` beside external arXiv links, live `autobahn` task triage status, recorded feedback, and prev/next day links. Served by `web/src/pages/ResearchDay.svelte` (mounted only when `--researcher-url` is configured). |
+| `/research/papers` | Stored arXiv papers newest submission first (`docs/research-portal.md` P2b & AB-577b, mounted only when `--researcher-url` is configured): search/filter form (`title`, `author`, `category` datalist, `since`, `until`) via CSP-safe `onsubmit` + `preventDefault()` + `URLSearchParams` + `window.location.assign(...)` (`form-action 'none'` unchanged), plain `<a href>` `Clear` and `Previous`/`Next` pagination, paper titles linked to `/research/papers/{id}` beside Rust-validated external arXiv links (`rel="noopener noreferrer"`), collapsible abstracts, and flagged verdicts joined in-process with live `autobahn` task triage status via `Service::task_states_by_refs` (with `exclude_projects` + defense-in-depth post-filtering on profiles, verdicts, task links, `none_profiles`, and `unjudged_profiles`, keeping public arXiv paper rows visible). Served by `web/src/pages/ResearchPapers.svelte`. |
+| `/research/papers/{*id}` | Full paper detail view (`docs/research-portal.md` AB-577b, mounted only when `--researcher-url` is configured): strictly validates unversioned arXiv IDs (supporting old-style IDs such as `cs/0701001`, returning `400` on invalid syntax, `404` on upstream `not_found`, and `501` on upstream `unknown_route`/older `researcher`), displays full arXiv metadata, abstract, mirror PDF versions and text extraction status, current-prompt and historical verdicts, posted tasks and recorded feedback (omitting `client`) joined in-process with live `autobahn` task status via `Service::task_states_by_refs` linking directly to `/t/{ref}` and `/p/{key}?proposed=true`, with expanded `--ui-exclude-project` aliases + defense-in-depth post-filtering and no unauthenticated web feedback form. Served by `web/src/pages/ResearchPaper.svelte`. |
+| `/research/digest` | Digested or pending (`?mode=pending`) research flags (`docs/research-portal.md` AB-577b, mounted only when `--researcher-url` is configured): plain `<a href>` date/pending/clear links plus CSP-safe `onsubmit` date/project filter bar (`form-action 'none'` unchanged), paper titles linked to `/research/papers/{id}` beside external arXiv links, live `autobahn` task triage status joined via `Service::task_states_by_refs`, confirmed flags ordered first and rejected flags dimmed, with `--ui-exclude-project` alias expansion, existence-probing parity on `?project=`, and defense-in-depth post-filtering. Served by `web/src/pages/ResearchDigest.svelte`. |
+| `/research/feedback` | Per-profile precision and feedback volume view (`docs/research-portal.md` AB-577b, mounted only when `--researcher-url` is configured): CSP-safe `onsubmit` date/project filter bar (`since`, `until`, `project`), per-profile and aggregate strong/weak/overall precision (excluding `none`), recall samples, live open `research-flag` inbox counts joined via `Service::open_flags_by_project` linking directly to `/p/{key}?proposed=true`, and capped `not-relevant` reasons grouped by profile with paper detail + arXiv links and live task status (no unauthenticated web feedback form). Enforces `--ui-exclude-project` aliases, existence-probing parity, and defense-in-depth post-filtering with totals recomputation. Served by `web/src/pages/ResearchFeedback.svelte`. |
 
 JSON endpoints, beside the pages and under the same Host check, no token:
 
@@ -11799,6 +11852,12 @@ JSON endpoints, beside the pages and under the same Host check, no token:
 | `/usage.json?days=N` | The `/usage` page's figures. |
 | `/heatmaps.json` | The overview's heatmaps: events, completions, notional cost and tokens per UTC day over the last 365 days, across visible projects. |
 | `/p/{KEY}/usage.json?days=N` | The project page's usage section: `usage` (as `/usage.json`, for the one project, top 10 tasks) and `heatmaps`. A hidden key answers 404, like a missing one. |
+| `/research.json` | The `/research` page's data (mounted only when `--researcher-url` is configured): upstream `/api/v1/overview` data joined with live `autobahn` task triage status and open flag counts, filtered by `--ui-exclude-project` (including rename/merge aliases). Errors return `application/json` `{"error": "..."}` with `400`/`404`/`501`/`502`/`503`/`504`. |
+| `/research/day.json/{date}` | The `/research/day/{date}` page's data (mounted only when `--researcher-url` is configured): upstream `/api/v1/day/{date}` grouped by profile and joined with live task triage status. |
+| `/research/papers.json` | The `/research/papers` page's data (mounted only when `--researcher-url` is configured): upstream `/api/v1/papers` filtered by `title`, `author`, `category`, `since`, `until`, `page`, `page_size` (`1..=100`), and `include_categories`, joined with live `autobahn` task triage status and post-filtered by `--ui-exclude-project` aliases across profiles, verdicts, task links, `none_profiles`, and `unjudged_profiles`. |
+| `/research/papers.json/{*id}` | The `/research/papers/{*id}` page's data (mounted only when `--researcher-url` is configured): upstream `/api/v1/papers/{*id}` (supporting old-style arXiv IDs like `cs/0701001`, mapping upstream `404 not_found` to `404` and `404 unknown_route`/non-JSON `404` to `501`), joined with live `autobahn` task status across `posted` and `feedback` and post-filtered by `--ui-exclude-project` aliases. |
+| `/research/digest.json` | The `/research/digest` page's data (mounted only when `--researcher-url` is configured): upstream `/api/v1/digest` (`mode`, `date`, `project`) joined with live `autobahn` task status, ordered confirmed first and rejected last with derived `feedback_state`, and post-filtered by `--ui-exclude-project` aliases. |
+| `/research/feedback.json` | The `/research/feedback` page's data (mounted only when `--researcher-url` is configured): upstream `/api/v1/feedback` (`since`, `until`, `project`, `reasons_limit`) joined with live `Service::open_flags_by_project` inbox counts (`open_flags`, `inbox_href`, deduplicated `total_open_flags`) and live task status on `not_relevant_reasons`, post-filtered by `--ui-exclude-project` aliases with `totals` recomputed if hidden rows are dropped. |
 
 Every page reads through the service layer: `list_projects`,
 `project_brief`, `attention`, `resolve_task`, `get_task`, `list_handoffs`,
@@ -11832,7 +11891,12 @@ Access:
   the JSON endpoints, and their project, task, doc, about and `usage.json` pages
   answer 404, the same as a key that names nothing. A key matches a current or
   former key, so a hidden project stays hidden after `project-rename`,
-  and a project merged into a hidden one is hidden with it. When
+  and a project merged into a hidden one is hidden with it (expanding every
+  `project_key_aliases` rename and merge alias via
+  `Service::hidden_project_keys_and_aliases` and passing that full key set as
+  `exclude_projects=` to `researcher serve`, rejecting `?project=<hidden>` with
+  identical `400` status/format as an unknown project, and post-filtering rows
+  after `Service::task_states_by_refs` resolution). When
   neither is given, the list is the `/metrics` exclusion list. An empty
   `AUTOBAHN_UI_EXCLUDE_PROJECTS` hides nothing; `serve` logs a warning when it
   does so while the metrics list excludes projects.

@@ -9,7 +9,7 @@
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::params;
+use rusqlite::{ToSql, params, params_from_iter};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -26,7 +26,11 @@ pub struct Flag {
     pub verdict: String,
     /// Problem and implementation names from the profile.
     pub matches: Vec<String>,
+    /// One-sentence mechanism summary, or `None` for pre-v8 verdicts.
+    pub mechanism: Option<String>,
     pub reason: String,
+    /// Prompt hash of the winning judgement row.
+    pub prompt: String,
     pub title: String,
     /// v1 posting time, RFC 3339.
     pub submitted: String,
@@ -39,38 +43,77 @@ pub struct Flag {
 /// counts, so a pair judged weak and later, after a profile edit, none is
 /// not reported. Deleted papers are left out.
 pub fn pending(db: &Db, model: &str) -> Result<Vec<Flag>> {
-    let mut stmt = db.conn.prepare(
-        "SELECT j.paper_id, j.profile, j.verdict, j.matches, j.reason,
+    pending_for_profiles(db, model, None)
+}
+
+/// As [`pending`], optionally scoped in SQL to `profiles` (`Some(&[])` returns
+/// empty without querying).
+pub(crate) fn pending_for_profiles(
+    db: &Db,
+    model: &str,
+    profiles: Option<&[&str]>,
+) -> Result<Vec<Flag>> {
+    let mut args: Vec<Box<dyn ToSql>> = vec![Box::new(model.to_string())];
+    let profile_filter = match profiles {
+        None => String::new(),
+        Some([]) => return Ok(Vec::new()),
+        Some(list) => {
+            let placeholders = (0..list.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            for &name in list {
+                args.push(Box::new(name.to_string()));
+            }
+            format!(" AND j.profile IN ({placeholders})")
+        }
+    };
+    let sql = format!(
+        "SELECT j.paper_id, j.profile, j.verdict, j.matches, j.mechanism, j.reason, j.prompt,
                 coalesce(p.title, ''), coalesce(p.submitted, ''),
                 coalesce(p.primary_category, ''), coalesce(p.authors, '')
          FROM judgements j JOIN papers p ON p.id = j.paper_id
-         WHERE j.model = ?1 AND j.verdict IN ('strong', 'weak') AND p.deleted = 0
+         WHERE j.model = ?1 AND j.verdict IN ('strong', 'weak') AND p.deleted = 0{profile_filter}
            AND j.judged_at = (SELECT max(k.judged_at) FROM judgements k
                               WHERE k.paper_id = j.paper_id AND k.profile = j.profile
                                 AND k.model = j.model)
            AND NOT EXISTS (SELECT 1 FROM digested d
                            WHERE d.paper_id = j.paper_id AND d.profile = j.profile
                              AND (d.verdict = 'strong' OR j.verdict = 'weak'))
-         ORDER BY p.submitted DESC, j.paper_id, j.profile",
-    )?;
-    let rows = stmt.query_map(params![model], |r| {
+         ORDER BY p.submitted DESC, j.paper_id, j.profile"
+    );
+    let mut stmt = db.conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args), |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
+            r.get::<_, Option<String>>(4)?,
             r.get::<_, String>(5)?,
             r.get::<_, String>(6)?,
             r.get::<_, String>(7)?,
             r.get::<_, String>(8)?,
+            r.get::<_, String>(9)?,
+            r.get::<_, String>(10)?,
         ))
     })?;
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for row in rows {
-        let (paper_id, profile, verdict, matches, reason, title, submitted, category, authors) =
-            row?;
+        let (
+            paper_id,
+            profile,
+            verdict,
+            matches,
+            mechanism,
+            reason,
+            prompt,
+            title,
+            submitted,
+            category,
+            authors,
+        ) = row?;
         // Two prompts judged in the same second tie on judged_at; keep one.
         if !seen.insert((paper_id.clone(), profile.clone())) {
             continue;
@@ -82,7 +125,9 @@ pub fn pending(db: &Db, model: &str) -> Result<Vec<Flag>> {
             profile,
             verdict,
             matches,
+            mechanism,
             reason,
+            prompt,
             title,
             submitted,
             category,
@@ -436,6 +481,47 @@ mod tests {
     }
 
     #[test]
+    fn pending_returns_mechanism_and_prompt_and_scopes_to_profiles() {
+        let db = Db::open_in_memory().unwrap();
+        paper(&db, "1", "2026-12-02T00:00:00Z", "One");
+        paper(&db, "2", "2026-12-03T00:00:00Z", "Two");
+        db.conn
+            .execute(
+                "INSERT INTO judgements VALUES ('1', 'alpha', 'm', 'prompt-a', 'strong', '[\"P1\"]',
+                                                'reason-a', 1.0, '2026-12-04T00:00:00Z', 'mech-a')",
+                [],
+            )
+            .unwrap();
+        db.conn
+            .execute(
+                "INSERT INTO judgements VALUES ('2', 'beta', 'm', 'prompt-b', 'weak', '[]',
+                                                'reason-b', 1.0, '2026-12-04T00:00:00Z', NULL)",
+                [],
+            )
+            .unwrap();
+
+        let all = pending(&db, "m").unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].paper_id, "2");
+        assert_eq!(all[0].mechanism, None);
+        assert_eq!(all[0].prompt, "prompt-b");
+        assert_eq!(all[1].paper_id, "1");
+        assert_eq!(all[1].mechanism.as_deref(), Some("mech-a"));
+        assert_eq!(all[1].prompt, "prompt-a");
+
+        let only_alpha = pending_for_profiles(&db, "m", Some(&["alpha"])).unwrap();
+        assert_eq!(ids(&only_alpha), vec![t("1 alpha strong")]);
+        assert_eq!(only_alpha[0].mechanism.as_deref(), Some("mech-a"));
+        assert_eq!(only_alpha[0].prompt, "prompt-a");
+
+        assert!(
+            pending_for_profiles(&db, "m", Some(&[]))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn reports_each_pair_once_and_again_when_it_becomes_strong() {
         let mut db = Db::open_in_memory().unwrap();
         paper(&db, "1", "2026-12-02T00:00:00Z", "One");
@@ -726,7 +812,9 @@ mod tests {
             } else {
                 vec![problem.into()]
             },
+            mechanism: None,
             reason: "a\nreason".into(),
+            prompt: "h1".into(),
             title: title.into(),
             submitted: "2026-12-05T10:00:00Z".into(),
             category: "cs.DC".into(),

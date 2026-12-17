@@ -4,10 +4,13 @@
 use std::path::{Path, PathBuf};
 
 use autobahn_client::tracker::Tracker;
-use autobahn_client::{CheckpointArgs, Client, CompleteArgs, PickupArgs};
+use autobahn_client::{CheckpointArgs, Client, CompleteArgs, PickupArgs, SelectAttemptArgs};
 use autobahn_server::api;
-use autobahn_server::model::TaskState;
-use autobahn_server::service::{NewTask, Service};
+use autobahn_server::model::{
+    Actor, AgentInfo, AttemptOutcome, CodeRef, NewAttempt, NewHandoff, NewReview, TaskState,
+    Verdict,
+};
+use autobahn_server::service::{GroupClaim, NewGroup, NewTask, Service};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = hygiene::git_command(dir, args).output().unwrap();
@@ -21,6 +24,10 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 struct Setup {
     _tmp: tempfile::TempDir,
+    svc: Service,
+    lead: Actor,
+    worker_a: Actor,
+    worker_b: Actor,
     remote: PathBuf,
     alice_dir: PathBuf,
     alice: Client,
@@ -39,6 +46,7 @@ async fn setup() -> Setup {
             allowed_hosts: vec![],
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
+            researcher_url: None,
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -64,8 +72,16 @@ async fn setup() -> Setup {
     )
     .await
     .unwrap();
-    let (_, alice_tok) = svc
+    let (lead, alice_tok) = svc
         .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let (worker_a, _) = svc
+        .create_token("alice", Some("pi-local"), "worker")
+        .await
+        .unwrap();
+    let (worker_b, _) = svc
+        .create_token("alice", Some("claude-worker"), "worker")
         .await
         .unwrap();
 
@@ -136,6 +152,10 @@ async fn setup() -> Setup {
     };
     Setup {
         _tmp: tmp,
+        svc,
+        lead,
+        worker_a,
+        worker_b,
         remote,
         alice_dir,
         alice,
@@ -472,4 +492,1074 @@ async fn complete_writes_a_removal_marker_for_a_deleted_job_branch() {
         "{:?}",
         after.removed_since(&before)
     );
+}
+
+fn gid(n: u32) -> String {
+    format!("g19a2b3c4-100-{n}-0a1b2c3d")
+}
+
+fn jid(n: u32) -> String {
+    format!("19a2b3c4-100-{n}-0a1b2c3d")
+}
+
+struct SlotAttempt {
+    attempt_id: String,
+    job_id: String,
+    branch: String,
+    commit: String,
+}
+
+async fn create_group(s: &Setup, group_id: &str, workers: &[&str]) {
+    let base = git(&s.alice_dir, &["rev-parse", "origin/main"]);
+    s.svc
+        .create_group(
+            &s.lead,
+            &NewGroup {
+                task: "WEB-1".into(),
+                group: group_id.into(),
+                repo: s.remote.to_str().unwrap().into(),
+                base_commit: base,
+                handoff_id: None,
+                prompt_sha256: "a".repeat(64),
+                task_text_sha256: "b".repeat(64),
+                workers: workers.iter().map(|w| (*w).to_string()).collect(),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// Claim `slot` of `group_id`, commit `file` onto `task/web-1-<group>-<job>`,
+/// push it to `origin` (keeping the local branch), release with a group
+/// handoff, and record a succeeded attempt.
+async fn run_slot(
+    s: &Setup,
+    worker: &Actor,
+    group_id: &str,
+    slot: i64,
+    job_id: &str,
+    file: &str,
+) -> SlotAttempt {
+    let agent = AgentInfo {
+        agent: "pi".into(),
+        model: Some("qwen".into()),
+        session_id: Some(job_id.into()),
+        machine: Some("laptop".into()),
+    };
+    s.svc
+        .claim_task_in(
+            worker,
+            "WEB-1",
+            None,
+            Some(&agent),
+            Some(&GroupClaim {
+                group: group_id.into(),
+                slot,
+            }),
+        )
+        .await
+        .unwrap();
+    let base = git(&s.alice_dir, &["rev-parse", "origin/main"]);
+    let branch = format!("task/web-1-{group_id}-{job_id}");
+    git(
+        &s.alice_dir,
+        &["switch", "--quiet", "-c", &branch, "origin/main"],
+    );
+    std::fs::write(s.alice_dir.join(file), format!("{file}\n")).unwrap();
+    git(&s.alice_dir, &["add", file]);
+    git(&s.alice_dir, &["commit", "--quiet", "-m", file]);
+    let commit = git(&s.alice_dir, &["rev-parse", "HEAD"]);
+    git(&s.alice_dir, &["push", "--quiet", "origin", &branch]);
+    git(&s.alice_dir, &["switch", "--quiet", "main"]);
+
+    let code = CodeRef {
+        repo: s.remote.to_str().unwrap().into(),
+        branch: Some(branch.clone()),
+        commit: commit.clone(),
+    };
+    s.svc
+        .release_task_job(
+            worker,
+            "WEB-1",
+            Some(TaskState::Review),
+            None,
+            Some(&NewHandoff {
+                body: format!("## Goal\n{file}"),
+                code: Some(code.clone()),
+                agent: Some(agent.clone()),
+            }),
+            false,
+            Some(job_id),
+            None,
+        )
+        .await
+        .unwrap();
+    let attempt = s
+        .svc
+        .record_attempt(
+            worker,
+            &NewAttempt {
+                task: "WEB-1".into(),
+                agent,
+                worker: Some(worker.display.clone()),
+                outcome: AttemptOutcome::Succeeded,
+                error: None,
+                base_commit: base,
+                code: Some(code),
+                handoff_id: None,
+                duration_ms: Some(100),
+                prompt: "p".into(),
+                prompt_sources: vec![],
+                prompt_template: None,
+                prompt_template_version: None,
+                trajectory: None,
+                trajectory_format: None,
+                diff: None,
+                usage: None,
+                job_id: Some(job_id.into()),
+                served_models: None,
+                idempotency_key: None,
+                sibling_refs: None,
+                default_branch_commit: None,
+                delivered_memories: vec![],
+                memory_arm: None,
+                memory_fetch_status: None,
+            },
+        )
+        .await
+        .unwrap();
+    SlotAttempt {
+        attempt_id: attempt.id,
+        job_id: job_id.into(),
+        branch,
+        commit,
+    }
+}
+
+async fn accept_attempt(s: &Setup, attempt_id: &str) {
+    s.svc
+        .review_attempt(
+            &s.lead,
+            "WEB-1",
+            attempt_id,
+            &NewReview {
+                verdict: Verdict::Accept,
+                findings: vec![],
+                claims: vec![],
+                corrected_handoff: None,
+                corrected_by: None,
+                agent: Some(AgentInfo {
+                    agent: "claude-code".into(),
+                    model: Some("claude-opus-5-5".into()),
+                    session_id: None,
+                    machine: None,
+                }),
+                prompt_template: None,
+                prompt_template_version: None,
+                usage: None,
+                usage_window: None,
+                usage_omitted: Some("test".into()),
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// Add a detached job worktree under `state/jobs/<job_id>/worktree` (matching
+/// `forget_group_branch` at the end of a real group job).
+fn add_detached_job_worktree(s: &Setup, job_id: &str, commit: &str) -> PathBuf {
+    let wt = s
+        ._tmp
+        .path()
+        .join("state/jobs")
+        .join(job_id)
+        .join("worktree");
+    std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+    git(
+        &s.alice_dir,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            wt.to_str().unwrap(),
+            commit,
+        ],
+    );
+    wt
+}
+
+#[tokio::test]
+async fn select_attempt_via_client_records_selection_and_deletes_no_branches() {
+    let s = setup().await;
+    let g1 = gid(1);
+    create_group(&s, &g1, &["pi-local", "claude-worker"]).await;
+    let a1 = run_slot(&s, &s.worker_a, &g1, 0, &jid(1), "a.txt").await;
+    let a2 = run_slot(&s, &s.worker_b, &g1, 1, &jid(2), "b.txt").await;
+    accept_attempt(&s, &a1.attempt_id).await;
+    accept_attempt(&s, &a2.attempt_id).await;
+
+    let ack = s
+        .alice
+        .select_attempt(SelectAttemptArgs {
+            group: g1.clone(),
+            chosen: Some(a1.attempt_id.clone()),
+            ranking: None,
+            reason: "a1 is simpler".into(),
+            agent: None,
+            model: "claude-opus-5-5".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(ack.group, g1);
+    assert_eq!(ack.task, "WEB-1");
+    assert_eq!(ack.chosen.as_deref(), Some(a1.attempt_id.as_str()));
+    assert_eq!(
+        ack.ranking,
+        vec![vec![a1.attempt_id.clone()], vec![a2.attempt_id.clone()]]
+    );
+    assert!(ack.handoff_id.is_some());
+
+    // select_attempt deletes no branches so a later selection can name any
+    // attempt.
+    for b in [&a1.branch, &a2.branch] {
+        assert!(has_branch(&s.remote, &format!("refs/heads/{b}")), "{b}");
+        assert!(has_branch(&s.alice_dir, &format!("refs/heads/{b}")), "{b}");
+    }
+
+    // Re-selecting a2 succeeds, and selecting none moves the task to ready.
+    let ack2 = s
+        .alice
+        .select_attempt(SelectAttemptArgs {
+            group: g1.clone(),
+            chosen: Some(a2.attempt_id.clone()),
+            ranking: Some(vec![
+                vec![a2.attempt_id.clone()],
+                vec![a1.attempt_id.clone()],
+            ]),
+            reason: "a2 handles edge cases".into(),
+            agent: Some("claude-code".into()),
+            model: "claude-opus-5-5".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(ack2.chosen.as_deref(), Some(a2.attempt_id.as_str()));
+
+    let ack3 = s
+        .alice
+        .select_attempt(SelectAttemptArgs {
+            group: g1.clone(),
+            chosen: None,
+            ranking: None,
+            reason: "start over".into(),
+            agent: None,
+            model: "claude-opus-5-5".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(ack3.chosen, None);
+    assert_eq!(ack3.task_state, "ready");
+    for b in [&a1.branch, &a2.branch] {
+        assert!(has_branch(&s.remote, &format!("refs/heads/{b}")), "{b}");
+        assert!(has_branch(&s.alice_dir, &format!("refs/heads/{b}")), "{b}");
+    }
+}
+
+#[tokio::test]
+async fn complete_after_selection_deletes_chosen_and_not_chosen_group_branches_everywhere() {
+    let s = setup().await;
+    let g1 = gid(1);
+    create_group(&s, &g1, &["pi-local", "claude-worker"]).await;
+    let a1 = run_slot(&s, &s.worker_a, &g1, 0, &jid(1), "a.txt").await;
+    let a2 = run_slot(&s, &s.worker_b, &g1, 1, &jid(2), "b.txt").await;
+    accept_attempt(&s, &a1.attempt_id).await;
+    accept_attempt(&s, &a2.attempt_id).await;
+
+    // Clean detached job worktrees (as left by forget_group_branch) and a job
+    // branch record for a2.
+    let wt1 = add_detached_job_worktree(&s, &a1.job_id, &a1.commit);
+    let wt2 = add_detached_job_worktree(&s, &a2.job_id, &a2.commit);
+    let repo = autobahn_client::git::Repo::open(&s.alice_dir)
+        .await
+        .unwrap();
+    autobahn_client::shared_state::register_job_branch(
+        &repo,
+        &a2.branch,
+        "origin",
+        &format!("refs/heads/{}", a2.branch),
+    )
+    .await
+    .unwrap();
+
+    s.alice
+        .select_attempt(SelectAttemptArgs {
+            group: g1.clone(),
+            chosen: Some(a1.attempt_id.clone()),
+            ranking: None,
+            reason: "a1 wins".into(),
+            agent: None,
+            model: "claude-opus-5-5".into(),
+        })
+        .await
+        .unwrap();
+
+    // Merge the chosen branch into main.
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", &format!("{}:main", a1.branch)],
+    );
+
+    let g = complete(&s).await.git.unwrap();
+    assert!(g.warnings.is_empty(), "{:?}", g.warnings);
+    assert!(
+        g.deleted_remote_group_branches
+            .contains(&format!("origin/{}", a1.branch)),
+        "{:?}",
+        g.deleted_remote_group_branches
+    );
+    assert!(
+        g.deleted_remote_group_branches
+            .contains(&format!("origin/{}", a2.branch)),
+        "{:?}",
+        g.deleted_remote_group_branches
+    );
+    assert!(
+        g.deleted_local_branches.contains(&a1.branch),
+        "{:?}",
+        g.deleted_local_branches
+    );
+    assert!(
+        g.deleted_local_branches.contains(&a2.branch),
+        "{:?}",
+        g.deleted_local_branches
+    );
+    for b in [&a1.branch, &a2.branch] {
+        assert!(!has_branch(&s.remote, &format!("refs/heads/{b}")), "{b}");
+        assert!(!has_branch(&s.alice_dir, &format!("refs/heads/{b}")), "{b}");
+        assert!(
+            !has_branch(&s.alice_dir, &format!("refs/remotes/origin/{b}")),
+            "tracking ref kept for {b}"
+        );
+    }
+    assert!(!wt1.exists());
+    assert!(!wt2.exists());
+    assert_eq!(g.removed_worktrees.len(), 2);
+    assert!(!autobahn_client::shared_state::has_job_branch_record(&repo, &a2.branch).await);
+}
+
+#[tokio::test]
+async fn complete_with_no_selection_keeps_all_group_branches() {
+    let s = setup().await;
+    let g1 = gid(1);
+    create_group(&s, &g1, &["pi-local", "claude-worker"]).await;
+    let a1 = run_slot(&s, &s.worker_a, &g1, 0, &jid(1), "a.txt").await;
+    let a2 = run_slot(&s, &s.worker_b, &g1, 1, &jid(2), "b.txt").await;
+    // Even if a1 is already in main, with no selection complete deletes none
+    // of the group branches (neither remotely nor locally) and keeps job
+    // worktrees.
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", &format!("{}:main", a1.branch)],
+    );
+    let wt1 = add_detached_job_worktree(&s, &a1.job_id, &a1.commit);
+    let wt2 = add_detached_job_worktree(&s, &a2.job_id, &a2.commit);
+
+    let g = complete(&s).await.git.unwrap();
+    assert!(
+        g.deleted_remote_group_branches.is_empty(),
+        "{:?}",
+        g.deleted_remote_group_branches
+    );
+    assert!(
+        g.deleted_local_branches.is_empty(),
+        "{:?}",
+        g.deleted_local_branches
+    );
+    assert!(g.removed_worktrees.is_empty(), "{:?}", g.removed_worktrees);
+    for b in [&a1.branch, &a2.branch] {
+        assert!(has_branch(&s.remote, &format!("refs/heads/{b}")), "{b}");
+        assert!(has_branch(&s.alice_dir, &format!("refs/heads/{b}")), "{b}");
+    }
+    assert!(wt1.exists());
+    assert!(wt2.exists());
+    let w = g.warnings.join("\n");
+    assert!(w.contains("no selection"), "{w}");
+}
+
+#[tokio::test]
+async fn complete_never_deletes_chosen_branch_before_it_is_in_default() {
+    let s = setup().await;
+    let g1 = gid(1);
+    create_group(&s, &g1, &["pi-local", "claude-worker"]).await;
+    let a1 = run_slot(&s, &s.worker_a, &g1, 0, &jid(1), "a.txt").await;
+    let a2 = run_slot(&s, &s.worker_b, &g1, 1, &jid(2), "b.txt").await;
+    accept_attempt(&s, &a1.attempt_id).await;
+    accept_attempt(&s, &a2.attempt_id).await;
+
+    s.alice
+        .select_attempt(SelectAttemptArgs {
+            group: g1.clone(),
+            chosen: Some(a1.attempt_id.clone()),
+            ranking: None,
+            reason: "a1 wins".into(),
+            agent: None,
+            model: "claude-opus-5-5".into(),
+        })
+        .await
+        .unwrap();
+
+    // Chosen branch is NOT merged into main yet.
+    let g = complete(&s).await.git.unwrap();
+    assert!(
+        g.deleted_remote_group_branches.is_empty(),
+        "{:?}",
+        g.deleted_remote_group_branches
+    );
+    assert!(
+        g.deleted_local_branches.is_empty(),
+        "{:?}",
+        g.deleted_local_branches
+    );
+    assert!(has_branch(&s.remote, &format!("refs/heads/{}", a1.branch)));
+    assert!(has_branch(
+        &s.alice_dir,
+        &format!("refs/heads/{}", a1.branch)
+    ));
+    // Not-chosen branch is also kept until the chosen one is merged.
+    assert!(has_branch(&s.remote, &format!("refs/heads/{}", a2.branch)));
+    assert!(has_branch(
+        &s.alice_dir,
+        &format!("refs/heads/{}", a2.branch)
+    ));
+    let w = g.warnings.join("\n");
+    assert!(w.contains(&a1.branch) && w.contains(&a1.commit), "{w}");
+    assert!(w.contains(&a2.branch) && w.contains(&a2.commit), "{w}");
+
+    // Now squash-merge a1 into main and re-run complete (idempotent on a done
+    // task): both branches are deleted everywhere.
+    git(&s.alice_dir, &["switch", "--quiet", "main"]);
+    git(&s.alice_dir, &["merge", "--quiet", "--squash", &a1.branch]);
+    git(&s.alice_dir, &["commit", "--quiet", "-m", "squash a1"]);
+    git(&s.alice_dir, &["push", "--quiet", "origin", "main"]);
+
+    let g2 = complete(&s).await.git.unwrap();
+    assert!(g2.warnings.is_empty(), "{:?}", g2.warnings);
+    for b in [&a1.branch, &a2.branch] {
+        assert!(!has_branch(&s.remote, &format!("refs/heads/{b}")), "{b}");
+        assert!(!has_branch(&s.alice_dir, &format!("refs/heads/{b}")), "{b}");
+    }
+}
+
+#[tokio::test]
+async fn complete_keeps_not_chosen_branch_that_moved_since_attempt() {
+    let s = setup().await;
+    let g1 = gid(1);
+    create_group(&s, &g1, &["pi-local", "claude-worker"]).await;
+    let a1 = run_slot(&s, &s.worker_a, &g1, 0, &jid(1), "a.txt").await;
+    let a2 = run_slot(&s, &s.worker_b, &g1, 1, &jid(2), "b.txt").await;
+    accept_attempt(&s, &a1.attempt_id).await;
+    accept_attempt(&s, &a2.attempt_id).await;
+
+    s.alice
+        .select_attempt(SelectAttemptArgs {
+            group: g1.clone(),
+            chosen: Some(a1.attempt_id.clone()),
+            ranking: None,
+            reason: "a1 wins".into(),
+            agent: None,
+            model: "claude-opus-5-5".into(),
+        })
+        .await
+        .unwrap();
+
+    // Push a new commit onto a2's branch after the attempt was recorded.
+    git(&s.alice_dir, &["switch", "--quiet", &a2.branch]);
+    std::fs::write(s.alice_dir.join("extra.txt"), "extra\n").unwrap();
+    git(&s.alice_dir, &["add", "extra.txt"]);
+    git(&s.alice_dir, &["commit", "--quiet", "-m", "extra"]);
+    let moved_tip = git(&s.alice_dir, &["rev-parse", "HEAD"]);
+    git(&s.alice_dir, &["push", "--quiet", "origin", &a2.branch]);
+    git(&s.alice_dir, &["switch", "--quiet", "main"]);
+
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", &format!("{}:main", a1.branch)],
+    );
+
+    let g = complete(&s).await.git.unwrap();
+    assert!(!has_branch(&s.remote, &format!("refs/heads/{}", a1.branch)));
+    assert!(!has_branch(
+        &s.alice_dir,
+        &format!("refs/heads/{}", a1.branch)
+    ));
+    // a2 moved beyond its recorded commit: kept both remotely and locally.
+    assert!(has_branch(&s.remote, &format!("refs/heads/{}", a2.branch)));
+    assert!(has_branch(
+        &s.alice_dir,
+        &format!("refs/heads/{}", a2.branch)
+    ));
+    let w = g.warnings.join("\n");
+    assert!(w.contains(&a2.branch) && w.contains(&moved_tip), "{w}");
+}
+
+#[tokio::test]
+async fn complete_deletes_earlier_groups_and_ignores_never_ran_newer_group() {
+    let s = setup().await;
+    // Group 1: selected none.
+    let g1 = gid(1);
+    create_group(&s, &g1, &["pi-local", "claude-worker"]).await;
+    let a1 = run_slot(&s, &s.worker_a, &g1, 0, &jid(1), "g1a.txt").await;
+    let a2 = run_slot(&s, &s.worker_b, &g1, 1, &jid(2), "g1b.txt").await;
+    accept_attempt(&s, &a1.attempt_id).await;
+    accept_attempt(&s, &a2.attempt_id).await;
+    s.alice
+        .select_attempt(SelectAttemptArgs {
+            group: g1.clone(),
+            chosen: None,
+            ranking: None,
+            reason: "retry with second group".into(),
+            agent: None,
+            model: "claude-opus-5-5".into(),
+        })
+        .await
+        .unwrap();
+
+    // Group 2: selected b1.
+    let g2 = gid(2);
+    create_group(&s, &g2, &["pi-local", "claude-worker"]).await;
+    let b1 = run_slot(&s, &s.worker_a, &g2, 0, &jid(3), "g2a.txt").await;
+    let b2 = run_slot(&s, &s.worker_b, &g2, 1, &jid(4), "g2b.txt").await;
+    accept_attempt(&s, &b1.attempt_id).await;
+    accept_attempt(&s, &b2.attempt_id).await;
+    s.alice
+        .select_attempt(SelectAttemptArgs {
+            group: g2.clone(),
+            chosen: Some(b1.attempt_id.clone()),
+            ranking: None,
+            reason: "b1 wins".into(),
+            agent: None,
+            model: "claude-opus-5-5".into(),
+        })
+        .await
+        .unwrap();
+
+    // Group 3: created and abandoned before any job ran (never ran -> ignored).
+    let g3 = gid(3);
+    create_group(&s, &g3, &["pi-local", "claude-worker"]).await;
+    s.svc
+        .abandon_group(&s.lead, &g3, "created by mistake")
+        .await
+        .unwrap();
+
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", &format!("{}:main", b1.branch)],
+    );
+
+    let g = complete(&s).await.git.unwrap();
+    assert!(g.warnings.is_empty(), "{:?}", g.warnings);
+    for b in [&a1.branch, &a2.branch, &b1.branch, &b2.branch] {
+        assert!(!has_branch(&s.remote, &format!("refs/heads/{b}")), "{b}");
+        assert!(!has_branch(&s.alice_dir, &format!("refs/heads/{b}")), "{b}");
+    }
+}
+
+#[tokio::test]
+async fn complete_keeps_group_branches_when_newer_group_has_no_selection() {
+    let s = setup().await;
+    // Group 1 has a selection (and its chosen branch is merged).
+    let g1 = gid(1);
+    create_group(&s, &g1, &["pi-local", "claude-worker"]).await;
+    let a1 = run_slot(&s, &s.worker_a, &g1, 0, &jid(1), "g1a.txt").await;
+    let a2 = run_slot(&s, &s.worker_b, &g1, 1, &jid(2), "g1b.txt").await;
+    accept_attempt(&s, &a1.attempt_id).await;
+    accept_attempt(&s, &a2.attempt_id).await;
+    s.alice
+        .select_attempt(SelectAttemptArgs {
+            group: g1.clone(),
+            chosen: Some(a1.attempt_id.clone()),
+            ranking: None,
+            reason: "a1 wins".into(),
+            agent: None,
+            model: "claude-opus-5-5".into(),
+        })
+        .await
+        .unwrap();
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", &format!("{}:main", a1.branch)],
+    );
+
+    // Group 2 ran after Group 1 and has NO selection yet.
+    let g2 = gid(2);
+    create_group(&s, &g2, &["pi-local", "claude-worker"]).await;
+    let b1 = run_slot(&s, &s.worker_a, &g2, 0, &jid(3), "g2a.txt").await;
+    let b2 = run_slot(&s, &s.worker_b, &g2, 1, &jid(4), "g2b.txt").await;
+
+    let g = complete(&s).await.git.unwrap();
+    assert!(g.deleted_remote_group_branches.is_empty());
+    assert!(g.deleted_local_branches.is_empty());
+    for b in [&a1.branch, &a2.branch, &b1.branch, &b2.branch] {
+        assert!(has_branch(&s.remote, &format!("refs/heads/{b}")), "{b}");
+        assert!(has_branch(&s.alice_dir, &format!("refs/heads/{b}")), "{b}");
+    }
+    let w = g.warnings.join("\n");
+    assert!(w.contains(&g2) && w.contains("no selection"), "{w}");
+}
+
+#[tokio::test]
+async fn complete_after_selection_of_none_deletes_group_branches() {
+    let s = setup().await;
+    let g1 = gid(1);
+    create_group(&s, &g1, &["pi-local", "claude-worker"]).await;
+    let a1 = run_slot(&s, &s.worker_a, &g1, 0, &jid(1), "a.txt").await;
+    let a2 = run_slot(&s, &s.worker_b, &g1, 1, &jid(2), "b.txt").await;
+    accept_attempt(&s, &a1.attempt_id).await;
+    accept_attempt(&s, &a2.attempt_id).await;
+
+    s.alice
+        .select_attempt(SelectAttemptArgs {
+            group: g1.clone(),
+            chosen: None,
+            ranking: None,
+            reason: "implementing manually on task branch".into(),
+            agent: None,
+            model: "claude-opus-5-5".into(),
+        })
+        .await
+        .unwrap();
+
+    // Lead does the work on task/web-1 and merges it.
+    work(&s, "manual.txt").await;
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", "task/web-1:main"],
+    );
+    git(&s.alice_dir, &["switch", "--quiet", "main"]);
+
+    let g = complete(&s).await.git.unwrap();
+    assert!(g.warnings.is_empty(), "{:?}", g.warnings);
+    assert_eq!(
+        g.deleted_remote_branch.as_deref(),
+        Some("origin/task/web-1")
+    );
+    for b in ["task/web-1", &a1.branch, &a2.branch] {
+        assert!(!has_branch(&s.remote, &format!("refs/heads/{b}")), "{b}");
+        assert!(!has_branch(&s.alice_dir, &format!("refs/heads/{b}")), "{b}");
+    }
+}
+
+#[tokio::test]
+async fn complete_deletes_not_chosen_when_chosen_remote_was_already_deleted_on_merge() {
+    let s = setup().await;
+    let g1 = gid(1);
+    create_group(&s, &g1, &["pi-local", "claude-worker"]).await;
+    let a1 = run_slot(&s, &s.worker_a, &g1, 0, &jid(1), "a.txt").await;
+    let a2 = run_slot(&s, &s.worker_b, &g1, 1, &jid(2), "b.txt").await;
+    accept_attempt(&s, &a1.attempt_id).await;
+    accept_attempt(&s, &a2.attempt_id).await;
+
+    s.alice
+        .select_attempt(SelectAttemptArgs {
+            group: g1.clone(),
+            chosen: Some(a1.attempt_id.clone()),
+            ranking: None,
+            reason: "a1 wins".into(),
+            agent: None,
+            model: "claude-opus-5-5".into(),
+        })
+        .await
+        .unwrap();
+
+    // Merge a1 into main, then delete a1 on the remote (as GitHub
+    // delete-on-merge does) before complete runs.
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", &format!("{}:main", a1.branch)],
+    );
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", "--delete", &a1.branch],
+    );
+
+    let g = complete(&s).await.git.unwrap();
+    assert!(g.warnings.is_empty(), "{:?}", g.warnings);
+    assert_eq!(
+        g.deleted_remote_group_branches,
+        vec![format!("origin/{}", a2.branch)]
+    );
+    for b in [&a1.branch, &a2.branch] {
+        assert!(!has_branch(&s.remote, &format!("refs/heads/{b}")), "{b}");
+        assert!(!has_branch(&s.alice_dir, &format!("refs/heads/{b}")), "{b}");
+    }
+}
+
+#[tokio::test]
+async fn complete_keeps_dirty_group_worktree_and_checked_out_local_branch() {
+    let s = setup().await;
+    let g1 = gid(1);
+    create_group(&s, &g1, &["pi-local", "claude-worker"]).await;
+    let a1 = run_slot(&s, &s.worker_a, &g1, 0, &jid(1), "a.txt").await;
+    let a2 = run_slot(&s, &s.worker_b, &g1, 1, &jid(2), "b.txt").await;
+    accept_attempt(&s, &a1.attempt_id).await;
+    accept_attempt(&s, &a2.attempt_id).await;
+
+    s.alice
+        .select_attempt(SelectAttemptArgs {
+            group: g1.clone(),
+            chosen: Some(a1.attempt_id.clone()),
+            ranking: None,
+            reason: "a1 wins".into(),
+            agent: None,
+            model: "claude-opus-5-5".into(),
+        })
+        .await
+        .unwrap();
+
+    // Clean detached worktree for a1; dirty worktree checking out a2.
+    let wt1 = add_detached_job_worktree(&s, &a1.job_id, &a1.commit);
+    let wt2 = s
+        ._tmp
+        .path()
+        .join("state/jobs")
+        .join(&a2.job_id)
+        .join("worktree");
+    std::fs::create_dir_all(wt2.parent().unwrap()).unwrap();
+    git(
+        &s.alice_dir,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            wt2.to_str().unwrap(),
+            &a2.branch,
+        ],
+    );
+    std::fs::write(wt2.join("scratch.txt"), "wip\n").unwrap();
+
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", &format!("{}:main", a1.branch)],
+    );
+
+    let g = complete(&s).await.git.unwrap();
+    assert!(!wt1.exists());
+    assert!(wt2.exists());
+    assert!(!has_branch(&s.remote, &format!("refs/heads/{}", a1.branch)));
+    assert!(!has_branch(&s.remote, &format!("refs/heads/{}", a2.branch)));
+    assert!(!has_branch(
+        &s.alice_dir,
+        &format!("refs/heads/{}", a1.branch)
+    ));
+    assert!(has_branch(
+        &s.alice_dir,
+        &format!("refs/heads/{}", a2.branch)
+    ));
+    let w = g.warnings.join("\n");
+    assert!(
+        w.contains("uncommitted") && w.contains("checked out"),
+        "{w}"
+    );
+}
+
+#[tokio::test]
+async fn complete_keeps_detached_group_worktree_with_unpushed_commit() {
+    let s = setup().await;
+    let g1 = gid(1);
+    create_group(&s, &g1, &["pi-local", "claude-worker"]).await;
+    let a1 = run_slot(&s, &s.worker_a, &g1, 0, &jid(1), "a.txt").await;
+    let a2 = run_slot(&s, &s.worker_b, &g1, 1, &jid(2), "b.txt").await;
+    accept_attempt(&s, &a1.attempt_id).await;
+    accept_attempt(&s, &a2.attempt_id).await;
+
+    s.alice
+        .select_attempt(SelectAttemptArgs {
+            group: g1.clone(),
+            chosen: Some(a1.attempt_id.clone()),
+            ranking: None,
+            reason: "a1 wins".into(),
+            agent: None,
+            model: "claude-opus-5-5".into(),
+        })
+        .await
+        .unwrap();
+
+    // Clean detached worktree for a1 at its recorded commit; clean detached
+    // worktree for a2 with an extra unpushed commit beyond a2.commit.
+    let wt1 = add_detached_job_worktree(&s, &a1.job_id, &a1.commit);
+    let wt2 = add_detached_job_worktree(&s, &a2.job_id, &a2.commit);
+    std::fs::write(wt2.join("wip_idea.txt"), "extra detached commit\n").unwrap();
+    git(&wt2, &["add", "wip_idea.txt"]);
+    git(&wt2, &["commit", "--quiet", "-m", "wip on detached HEAD"]);
+    let wip_tip = git(&wt2, &["rev-parse", "HEAD"]);
+
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", &format!("{}:main", a1.branch)],
+    );
+
+    let g = complete(&s).await.git.unwrap();
+    assert!(!wt1.exists());
+    assert!(
+        wt2.exists(),
+        "detached worktree with unpushed commit must be kept"
+    );
+    let w = g.warnings.join("\n");
+    assert!(
+        w.contains("detached HEAD") && w.contains(&wip_tip),
+        "warning should name detached HEAD commit: {w}"
+    );
+}
+
+/// Call `select_attempt` through the real `autobahn-client` stdio MCP binary
+/// against a real `autobahn-server`, verifying tool wiring, default `agent`,
+/// Codex `_meta` model precedence, and that branches stay intact.
+#[tokio::test]
+async fn select_attempt_mcp_tool_calls_server_and_prefers_codex_model_metadata() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("autobahn.db");
+    let svc = Service::open(db_path.to_str().unwrap()).await.unwrap();
+    let app = api::router(
+        svc.clone(),
+        api::Config {
+            allowed_hosts: vec![],
+            metrics_exclude_projects: vec![],
+            ui_exclude_projects: vec![],
+            researcher_url: None,
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "WEB", "Website", "", None)
+        .await
+        .unwrap();
+    svc.create_task(
+        &alice,
+        NewTask {
+            project: "WEB".into(),
+            title: "MCP select test".into(),
+            state: Some(TaskState::Ready),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (lead, lead_tok) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let (worker_a, _) = svc
+        .create_token("alice", Some("pi-local"), "worker")
+        .await
+        .unwrap();
+
+    let g1 = gid(10);
+    let j1 = jid(10);
+    let commit = "1234567890abcdef1234567890abcdef12345678";
+    let branch = format!("task/web-1-{g1}-{j1}");
+    svc.create_group(
+        &lead,
+        &NewGroup {
+            task: "WEB-1".into(),
+            group: g1.clone(),
+            repo: "https://example.com/acme/web.git".into(),
+            base_commit: "0000000000000000000000000000000000000001".into(),
+            handoff_id: None,
+            prompt_sha256: "a".repeat(64),
+            task_text_sha256: "b".repeat(64),
+            workers: vec!["pi-local".into()],
+        },
+    )
+    .await
+    .unwrap();
+    let agent = AgentInfo {
+        agent: "pi".into(),
+        model: Some("qwen".into()),
+        session_id: Some(j1.clone()),
+        machine: None,
+    };
+    svc.claim_task_in(
+        &worker_a,
+        "WEB-1",
+        None,
+        Some(&agent),
+        Some(&GroupClaim {
+            group: g1.clone(),
+            slot: 0,
+        }),
+    )
+    .await
+    .unwrap();
+    let code = CodeRef {
+        repo: "https://example.com/acme/web.git".into(),
+        branch: Some(branch),
+        commit: commit.into(),
+    };
+    svc.release_task_job(
+        &worker_a,
+        "WEB-1",
+        Some(TaskState::Review),
+        None,
+        Some(&NewHandoff {
+            body: "## Goal\nfix".into(),
+            code: Some(code.clone()),
+            agent: Some(agent.clone()),
+        }),
+        false,
+        Some(&j1),
+        None,
+    )
+    .await
+    .unwrap();
+    let attempt = svc
+        .record_attempt(
+            &worker_a,
+            &NewAttempt {
+                task: "WEB-1".into(),
+                agent,
+                worker: Some("pi-local".into()),
+                outcome: AttemptOutcome::Succeeded,
+                error: None,
+                base_commit: "0000000000000000000000000000000000000001".into(),
+                code: Some(code),
+                handoff_id: None,
+                duration_ms: Some(10),
+                prompt: "p".into(),
+                prompt_sources: vec![],
+                prompt_template: None,
+                prompt_template_version: None,
+                trajectory: None,
+                trajectory_format: None,
+                diff: None,
+                usage: None,
+                job_id: Some(j1),
+                served_models: None,
+                idempotency_key: None,
+                sibling_refs: None,
+                default_branch_commit: None,
+                delivered_memories: vec![],
+                memory_arm: None,
+                memory_fetch_status: None,
+            },
+        )
+        .await
+        .unwrap();
+    svc.review_attempt(
+        &lead,
+        "WEB-1",
+        &attempt.id,
+        &NewReview {
+            verdict: Verdict::Accept,
+            findings: vec![],
+            claims: vec![],
+            corrected_handoff: None,
+            corrected_by: None,
+            agent: Some(AgentInfo {
+                agent: "claude-code".into(),
+                model: Some("claude-opus-5-5".into()),
+                session_id: None,
+                machine: None,
+            }),
+            prompt_template: None,
+            prompt_template_version: None,
+            usage: None,
+            usage_window: None,
+            usage_omitted: Some("test".into()),
+        },
+    )
+    .await
+    .unwrap();
+
+    let config_path = tmp.path().join("client.toml");
+    std::fs::write(&config_path, "").unwrap();
+    let base_clone = base.clone();
+    let state_dir = tmp.path().join("state");
+    let repo_dir = tmp.path().to_path_buf();
+    let attempt_id = attempt.id.clone();
+    let g1_clone = g1.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_autobahn-client"))
+            .args([
+                "--agent",
+                "codex",
+                "--token",
+                &lead_tok,
+                "--server",
+                &base_clone,
+            ])
+            .arg("--config")
+            .arg(&config_path)
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .arg("--repo")
+            .arg(&repo_dir)
+            .env_remove("AUTOBAHN_WORKER")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut send = |v: serde_json::Value| writeln!(stdin, "{v}").unwrap();
+        let mut recv = |id: u64| loop {
+            let mut line = String::new();
+            assert!(stdout.read_line(&mut line).unwrap() > 0, "client exited");
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v["id"] == id {
+                return v;
+            }
+        };
+        send(serde_json::json!({
+            "jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": "0"}
+            }
+        }));
+        recv(0);
+        send(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        send(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "select_attempt",
+                "arguments": {
+                    "group": g1_clone,
+                    "chosen": attempt_id,
+                    "reason": "good patch",
+                    "model": "guessed-model"
+                },
+                "_meta": {
+                    "x-codex-turn-metadata": {
+                        "model": "gpt-6.1-sol"
+                    }
+                }
+            }
+        }));
+        let out = recv(1);
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        out
+    })
+    .await
+    .unwrap();
+
+    assert_ne!(resp["result"]["isError"], true, "{resp}");
+    let detail = svc.get_group(&lead, &g1).await.unwrap();
+    let sel = detail.selection.expect("selection recorded");
+    assert_eq!(sel.chosen.as_deref(), Some(attempt.id.as_str()));
+    assert_eq!(sel.agent.as_deref(), Some("codex"));
+    assert_eq!(sel.model.as_deref(), Some("gpt-6.1-sol"));
 }

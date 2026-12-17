@@ -48,7 +48,9 @@ pub mod tracker;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use autobahn_types::{AgentInfo, CodeRef, Handoff, HandoffAck, NewHandoff, TaskState};
+use autobahn_types::{
+    AgentInfo, CodeRef, Handoff, HandoffAck, NewHandoff, SelectionAck, TaskState,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -167,6 +169,24 @@ pub struct CompleteResult {
     pub git: Option<complete::Cleanup>,
 }
 
+/// Arguments for [`Client::select_attempt`].
+#[derive(Debug, Clone)]
+pub struct SelectAttemptArgs {
+    pub group: String,
+    /// The attempt that goes forward, or `None` for none (sends the task to
+    /// `ready`).
+    pub chosen: Option<String>,
+    /// Tiers of accepted attempt ids, best first. Required when three or
+    /// more attempts are accepted.
+    pub ranking: Option<Vec<Vec<String>>>,
+    /// Why, at most 4 KiB.
+    pub reason: String,
+    /// Agent name; defaults to [`Client::agent`].
+    pub agent: Option<String>,
+    /// Model identifier.
+    pub model: String,
+}
+
 /// The fields of a task `checkpoint` and `complete` return: identity, state
 /// and lease, without the body or acceptance. A caller reads those with
 /// `get_task`.
@@ -199,6 +219,173 @@ pub fn brief_task(t: &Value) -> Value {
 struct Claim {
     task: Value,
     latest_handoff: Option<Handoff>,
+}
+
+#[derive(Deserialize)]
+struct GroupListWire {
+    items: Vec<GroupSummaryWire>,
+}
+
+#[derive(Deserialize)]
+struct GroupSummaryWire {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct GroupDetailWire {
+    group: GroupWire,
+    attempts: Vec<GroupAttemptWire>,
+    selection: Option<SelectionWire>,
+}
+
+#[derive(Deserialize)]
+struct GroupWire {
+    id: String,
+    state: String,
+    #[serde(default)]
+    repo: String,
+    #[serde(default)]
+    slots: Vec<GroupSlotWire>,
+}
+
+#[derive(Deserialize)]
+struct GroupSlotWire {
+    state: String,
+    job_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GroupAttemptWire {
+    id: String,
+    job_id: Option<String>,
+    code: Option<CodeRef>,
+}
+
+#[derive(Deserialize)]
+struct SelectionWire {
+    chosen: Option<String>,
+}
+
+/// Whether a group never ran: abandoned with no attempt and every remaining
+/// slot canceled, matching the server's `newer_group` rule (AB-557).
+fn group_never_ran(d: &GroupDetailWire) -> bool {
+    d.group.state == "abandoned"
+        && d.attempts.is_empty()
+        && d.group.slots.iter().all(|s| s.state == "canceled")
+}
+
+fn attempt_branch(d: &GroupDetailWire, a: &GroupAttemptWire) -> Option<complete::GroupBranch> {
+    let code = a.code.as_ref()?;
+    let branch = code.branch.as_ref()?;
+    let repo = if code.repo.is_empty() {
+        d.group.repo.clone()
+    } else {
+        code.repo.clone()
+    };
+    Some(complete::GroupBranch {
+        group_id: d.group.id.clone(),
+        attempt_id: a.id.clone(),
+        job_id: a.job_id.clone(),
+        repo,
+        branch: branch.clone(),
+        commit: code.commit.clone(),
+    })
+}
+
+/// Build a [`complete::GroupPlan`] from `get_group` details ordered newest
+/// group first (the insertion order `list_groups` returns).
+fn group_plan_from_details(details: Vec<GroupDetailWire>) -> complete::GroupPlan {
+    let Some(newest) = details.iter().find(|d| !group_never_ran(d)) else {
+        return complete::GroupPlan::None;
+    };
+    let Some(sel) = newest.selection.as_ref() else {
+        let branches = details
+            .iter()
+            .flat_map(|d| d.attempts.iter().filter_map(|a| attempt_branch(d, a)))
+            .collect();
+        return complete::GroupPlan::Unselected {
+            group_id: newest.group.id.clone(),
+            branches,
+        };
+    };
+
+    let chosen = if let Some(chosen_id) = sel.chosen.as_deref() {
+        let found = newest
+            .attempts
+            .iter()
+            .find(|a| a.id == chosen_id)
+            .map(|a| (newest, a))
+            .or_else(|| {
+                details.iter().find_map(|d| {
+                    d.attempts
+                        .iter()
+                        .find(|a| a.id == chosen_id)
+                        .map(|a| (d, a))
+                })
+            });
+        let Some((d, a)) = found else {
+            return complete::GroupPlan::Unavailable(format!(
+                "chosen attempt {chosen_id} of group {} was not returned by get_group",
+                newest.group.id
+            ));
+        };
+        let Some(code) = a.code.as_ref() else {
+            return complete::GroupPlan::Unavailable(format!(
+                "chosen attempt {chosen_id} of group {} has no recorded commit",
+                newest.group.id
+            ));
+        };
+        let repo = if code.repo.is_empty() {
+            d.group.repo.clone()
+        } else {
+            code.repo.clone()
+        };
+        Some(complete::ChosenAttempt {
+            group_id: d.group.id.clone(),
+            attempt_id: a.id.clone(),
+            job_id: a.job_id.clone(),
+            repo,
+            branch: code.branch.clone(),
+            commit: code.commit.clone(),
+        })
+    } else {
+        None
+    };
+
+    let mut not_chosen = Vec::new();
+    let mut extra_job_ids = Vec::new();
+    let mut seen_jobs = std::collections::HashSet::new();
+    if let Some(jid) = chosen.as_ref().and_then(|c| c.job_id.as_ref()) {
+        seen_jobs.insert(jid.clone());
+    }
+    for d in &details {
+        for a in &d.attempts {
+            if sel.chosen.as_deref() == Some(a.id.as_str()) {
+                continue;
+            }
+            if let Some(jid) = &a.job_id {
+                seen_jobs.insert(jid.clone());
+            }
+            if let Some(gb) = attempt_branch(d, a) {
+                not_chosen.push(gb);
+            } else if let Some(jid) = &a.job_id {
+                extra_job_ids.push(jid.clone());
+            }
+        }
+        for s in &d.group.slots {
+            if let Some(jid) = &s.job_id
+                && seen_jobs.insert(jid.clone())
+            {
+                extra_job_ids.push(jid.clone());
+            }
+        }
+    }
+
+    complete::GroupPlan::Selected {
+        chosen,
+        not_chosen,
+        extra_job_ids,
+    }
 }
 
 impl Client {
@@ -304,9 +491,9 @@ impl Client {
         if let Some(r) = &records {
             r.write(&mut record)?;
         }
-        faults::pause("checkpoint_before_push").await;
+        faults::pause("checkpoint_before_push").await?;
         repo.push(&target, "HEAD").await?;
-        faults::pause("checkpoint_after_push").await;
+        faults::pause("checkpoint_after_push").await?;
         // The response may be lost after the server applied the call, so
         // the handoff may or may not be recorded.
         let recorded = |e: anyhow::Error| {
@@ -343,7 +530,7 @@ impl Client {
         let sent = checkpoints::send(&self.tracker, &record, release)
             .await
             .map_err(recorded)?;
-        faults::pause("checkpoint_after_record").await;
+        faults::pause("checkpoint_after_record").await?;
         if let Some(r) = &records {
             r.recorded(&mut record);
         }
@@ -439,6 +626,26 @@ impl Client {
             .to_string())
     }
 
+    /// Record which attempt of a finished (or abandoned) attempt group goes
+    /// forward by calling the server's `select_attempt`. Deletes no branches:
+    /// `complete` deletes group branches once the chosen one is merged.
+    pub async fn select_attempt(&self, a: SelectAttemptArgs) -> Result<SelectionAck> {
+        let agent = a.agent.unwrap_or_else(|| self.agent.clone());
+        self.tracker
+            .call(
+                "select_attempt",
+                json!({
+                    "group": a.group,
+                    "chosen": a.chosen,
+                    "ranking": a.ranking,
+                    "reason": a.reason,
+                    "agent": agent,
+                    "model": a.model,
+                }),
+            )
+            .await
+    }
+
     /// Complete the task on the server, then clean up its git branches.
     /// The cleanup never fails the call: the task is already complete, so
     /// a git problem is a warning in the result. Safe to call again: a
@@ -487,14 +694,27 @@ impl Client {
         let reference = task["ref"].as_str().unwrap_or(asked);
         let branch = format!("task/{}", reference.to_ascii_lowercase());
         let project = task["project"].as_str().unwrap_or_default();
+        let groups = self.group_plan(reference).await;
         let run = async {
             let repo = Repo::open(self.dir(repo_path)).await?;
             let remote = match self.project_repo(project).await? {
-                Some(url) => repo.remote_for(&url).await?,
-                None => repo.default_remote().await?,
+                Some(url) => match repo.remote_for(&url).await {
+                    Ok(r) => r,
+                    Err(e) => match groups.preferred_repo() {
+                        Some(gurl) => repo.remote_for(gurl).await.map_err(|_| e)?,
+                        None => return Err(e),
+                    },
+                },
+                None => match groups.preferred_repo() {
+                    Some(gurl) => match repo.remote_for(gurl).await {
+                        Ok(r) => r,
+                        Err(_) => repo.default_remote().await?,
+                    },
+                    None => repo.default_remote().await?,
+                },
             };
             let jobs = self.state_dir.as_ref().map(|d| d.join("jobs"));
-            complete::cleanup(&repo, &remote, &branch, jobs.as_deref()).await
+            complete::cleanup_with_groups(&repo, &remote, &branch, jobs.as_deref(), &groups).await
         };
         match run.await {
             Ok(c) => c,
@@ -503,6 +723,43 @@ impl Client {
                 ..Default::default()
             },
         }
+    }
+
+    /// Read the task's attempt groups and selections from the server to decide
+    /// which group branches `complete` may delete.
+    async fn group_plan(&self, reference: &str) -> complete::GroupPlan {
+        let list: GroupListWire = match self
+            .tracker
+            .call("list_groups", json!({ "task": reference }))
+            .await
+        {
+            Ok(l) => l,
+            Err(e) => {
+                return complete::GroupPlan::Unavailable(format!(
+                    "reading attempt groups of {reference} failed: {e:#}"
+                ));
+            }
+        };
+        if list.items.is_empty() {
+            return complete::GroupPlan::None;
+        }
+        let mut details = Vec::with_capacity(list.items.len());
+        for g in list.items {
+            match self
+                .tracker
+                .call::<GroupDetailWire>("get_group", json!({ "group": g.id }))
+                .await
+            {
+                Ok(d) => details.push(d),
+                Err(e) => {
+                    return complete::GroupPlan::Unavailable(format!(
+                        "reading attempt group {} failed: {e:#}",
+                        g.id
+                    ));
+                }
+            }
+        }
+        group_plan_from_details(details)
     }
 
     /// Claim a task and check out the commit its latest handoff points at.
@@ -521,7 +778,7 @@ impl Client {
             .await?;
         // A retry of an interrupted pickup claims again (the same actor's
         // claim renews its lease) and does the checkout this one did not.
-        faults::pause("pickup_after_claim").await;
+        faults::pause("pickup_after_claim").await?;
         let mut result = PickupResult {
             task: claim.task,
             latest_handoff: claim.latest_handoff,

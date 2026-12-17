@@ -460,6 +460,107 @@ section {
 .heatmap .toggle button[aria-pressed="true"] {
   font-weight: 600;
 }
+.heatmap svg a rect:hover {
+  stroke: var(--text);
+  stroke-width: 1;
+}
+.subnav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-5);
+  align-items: baseline;
+  margin-bottom: var(--space-5);
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--border);
+}
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3) var(--space-5);
+  align-items: center;
+  margin-bottom: var(--space-4);
+}
+.filters label {
+  display: inline-flex;
+  gap: var(--space-2);
+  align-items: center;
+}
+.filters select,
+.filters input,
+.filters button {
+  font: inherit;
+  font-size: var(--font-s);
+  padding: var(--space-1) var(--space-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-s);
+  background: var(--surface);
+  color: var(--text);
+}
+.pages {
+  display: flex;
+  gap: var(--space-4);
+  align-items: center;
+  margin-top: var(--space-4);
+}
+.papers {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.paper-title {
+  font-weight: 600;
+}
+.paper-meta {
+  margin-top: var(--space-1);
+  font-size: var(--font-s);
+}
+.abstract {
+  margin-top: var(--space-2);
+}
+.abstract summary {
+  cursor: pointer;
+  font-size: var(--font-s);
+}
+.abstract p {
+  margin: var(--space-2) 0 0;
+}
+.verdicts {
+  list-style: none;
+  padding: 0;
+  margin: var(--space-3) 0 0;
+}
+.verdicts li {
+  margin-top: var(--space-2);
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: baseline;
+}
+.paper-ext {
+  font-weight: 400;
+  font-size: var(--font-s);
+  margin-left: var(--space-2);
+}
+.card.dimmed {
+  opacity: 0.65;
+}
+.digest-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: baseline;
+  margin-bottom: var(--space-2);
+}
+.digest-body {
+  margin: var(--space-2) 0 0;
+}
+.digest-foot {
+  margin-top: var(--space-2);
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: baseline;
+}
 
 /* ---- 3. Responsive rules -------------------------------------------- */
 

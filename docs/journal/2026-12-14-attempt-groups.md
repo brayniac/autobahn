@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-14
-updated: 2026-12-16
+updated: 2026-12-17
 task: AB-518
 branch: task/ab-518
 prs: []
@@ -516,11 +516,55 @@ owner set the stage 2 limit at 30 minutes (recorded with AB-535).
 
 ## Left to do
 
-- Implementation tasks 5 and 8 (`docs/design.md`, "Attempt groups",
-  "Implementation tasks"). Implemented: task 1 (AB-535), task 2 (AB-536),
-  task 3 (AB-537), task 4 (AB-538), task 6 (AB-540), task 7 (AB-541).
+- All 8 stage 1 implementation tasks (`docs/design.md`, "Attempt groups",
+  "Implementation tasks") are implemented: task 1 (AB-535), task 2 (AB-536),
+  task 3 (AB-537), task 4 (AB-538), task 5 (AB-539), task 6 (AB-540), task 7
+  (AB-541), and task 8 (AB-542).
 - Compute the first median saving over the twin pairs and compare it with
   the owner's 30-minute limit.
+
+## Task 5 (AB-539): client `select_attempt` and `complete`'s group branch deletes
+
+`autobahn-client` adds `select_attempt` (`crates/autobahn-client/src/lib.rs`,
+`crates/autobahn-client/src/mcp.rs`), forwarding to the server's
+`select_attempt` with `SelectionAck` shared via `autobahn-types` (re-exported
+from `autobahn_server::model`), defaulting `agent` to the client's `--agent`,
+taking Codex's `_meta["x-codex-turn-metadata"].model` over the `model`
+argument, refusing in a dispatched worker (`refuse_in_worker`), and deleting
+no branches.
+
+`complete` with state `done` (`crates/autobahn-client/src/complete.rs`,
+`Client::cleanup` and `Client::group_plan` in `lib.rs`) reads the task's
+groups via `list_groups` and `get_group`, ignoring newer groups that never ran
+(matching the server's `newer_group` rule in AB-557). Single-task branch
+cleanup excludes `task/<ref>-<group id>-<job id>` branches
+(`is_group_branch` / `is_single_task_branch`) so an unselected or unmerged
+group branch is never deleted by the `task/<ref>-*` pass. When the newest
+counting group has no selection (or group reads fail), all group branches and
+worktrees are kept with warnings. When a selection chooses an attempt, the
+chosen branch is deleted only when in the default branch (ancestor,
+`merge-tree` or merged GitHub PR); not-chosen group branches across all groups
+of the task (deleted remotely with `--force-with-lease=<branch>:<attempt
+commit>`, locally when at or an ancestor of the recorded commit or in the
+default branch, and clean job worktrees including detached HEAD worktrees
+under `state/jobs/<job id>/worktree` left by `forget_group_branch` whose
+detached `HEAD` does not carry unpushed commits beyond the attempt) are
+deleted only once the chosen branch is in the default branch (or when the
+newest selection chose no attempt, `chosen: null`). Remote group branch
+deletes are reported in `Cleanup.deleted_remote_group_branches`.
+
+Tests are in `crates/autobahn-client/tests/complete.rs`,
+`crates/autobahn-client/tests/worker_guard.rs`,
+`crates/autobahn-client/src/complete.rs` and
+`crates/autobahn-client/src/mcp.rs` (plus the tool-table row in
+`plugins/autobahn-skills/skills/autobahn/SKILL.md` checked by
+`tests/skill.rs`). Nine mutation checks each failed their target test:
+removing `refuse_in_worker("select_attempt")?`, ignoring `codex_model`
+metadata, treating an unselected newest group as `chosen: None`, skipping the
+`!chosen_merged` gate, letting `is_single_task_branch` match group branches,
+deleting a not-chosen remote branch whose tip moved since the attempt,
+disabling `group_never_ran`, skipping detached group worktrees, and deleting
+the chosen remote branch without checking `in_default`.
 
 ## Task 6 (AB-540): export
 
@@ -567,3 +611,60 @@ tiers, a tie, no choice (`Chosen: none`), an unreviewed attempt, a re-run
 slot (`re-runs <job>`) and an HTML-escaped abandon reason. After abandon the
 re-run slot is not listed (only the replaced slot shows), so the re-run row
 is asserted before the abandon.
+
+## Task 8 (AB-542): delegate and lead skills for groups
+
+Updated `plugins/autobahn-skills/skills/delegate/SKILL.md`,
+`plugins/autobahn-skills/skills/lead-suspend/SKILL.md`, and
+`plugins/autobahn-skills/skills/lead-resume/SKILL.md` for stage 1 attempt
+groups, and bumped both `plugins/autobahn-skills/.claude-plugin/plugin.json`
+and `plugins/autobahn-skills/.antigravity-plugin/plugin.json` from `0.4.13`
+to `0.4.14`.
+
+- `delegate/SKILL.md` adds tool-table entries for `list_groups`, `get_group`,
+  `add_group_jobs`, `abandon_group` (`autobahn`) and `select_attempt`
+  (`autobahn-client`), plus section 3 ("Attempt groups") summarizing the
+  workflow and all three 2026-12-14 owner rules (alternate worker order
+  between groups, never merge a group attempt before `select_attempt`, and
+  rank all accepted attempts when three or more are accepted) and pointing
+  to `plugins/autobahn-skills/skills/delegate/references/attempt-groups.md`
+  for the full procedure (group dispatch with `workers`/`samples`/`base`/
+  `handoff`/`repo_url`, watching and `needs_lead` recovery — separating
+  stalled `claimed` slot replacement/abandonment from `dispatch(task, group)`
+  alone — extending or re-running failed slots, canceling or abandoning,
+  reviewing each attempt from its lowercase-`<ref>` `code.branch`
+  `task/<ref>-<group id>-<job id>` in a detached worktree without `pickup`
+  including `sibling_refs` trajectory checks, calling `autobahn-client`'s
+  `select_attempt` and handling newer-group and `earlier_selectable_group`
+  refusals from AB-593, merging only after `select_attempt`, and letting
+  `complete` delete chosen and not-chosen group branches and clean
+  worktrees). Keeping the detailed procedure in
+  `references/attempt-groups.md` keeps `delegate/SKILL.md`'s body under
+  Antigravity's 24,000-byte skill load limit (`agy plugin validate` initially
+  warned at 31,602 bytes before the split).
+- `lead-suspend/SKILL.md` and `lead-resume/SKILL.md` add `list_groups` and
+  `get_group` (plus `select_attempt`, `add_group_jobs`, `abandon_group`, and
+  `cancel_job` in `lead-resume`), an `## Attempt groups` handoff template
+  section recording group state, per-slot jobs/branches/outcomes/reviews,
+  `sibling_refs`, selection status, and the latest slot-0 worker for
+  alternating order, and resume steps for open, unselected, and
+  selected-unmerged groups (redirecting attempt-group tasks before the
+  single-worker later-job skip, and scoping `replaces` re-runs to `finished`
+  groups).
+- `crates/autobahn-client/tests/skill.rs` adds
+  `every_skill_body_fits_antigravity_limit` (guarding the 24,000-byte body
+  limit across every skill) and
+  `attempt_group_skills_state_their_tools_and_rules`, checking the tool-table
+  server bindings, core attempt-group rules, `references/attempt-groups.md`
+  procedure details, and lead-resume ordering across all three skills.
+- Blind-reader checks: two independent fresh `research` subagents (one during
+  implementation, one during lead review) given only the delegate skill text
+  accurately described dispatching a two-worker group with alternating worker
+  order, watching and re-running a failed slot with `replaces`, reviewing
+  both branches without `pickup`, inspecting `sibling_refs`, calling
+  `select_attempt` (2 vs. 3+ accepted attempts) before merging, and cleaning
+  up via `complete`. Their clarity findings and four adversarial review
+  findings (stalled `claimed` slot recovery, `abandon_group` lease refusal
+  wording on `finished` groups, scoping `replaces` to `finished` groups in
+  `lead-resume`, and ordering the attempt-group redirect before the
+  single-worker later-job skip in `lead-resume`) were folded in.

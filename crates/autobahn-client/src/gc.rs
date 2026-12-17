@@ -911,11 +911,7 @@ async fn remove_worktree(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Resu
     // worker that switched branches), so its commits are checked too
     // before `branch -D`.
     let full = format!("refs/heads/{branch}");
-    if repo
-        .git(&["show-ref", "--verify", "--quiet", &full])
-        .await
-        .is_ok()
-    {
+    if repo.ref_exists(&full).await? {
         let n = repo
             .git(&["rev-list", "--count", &full, "--not", "--remotes"])
             .await?;
@@ -1969,5 +1965,167 @@ mod tests {
         };
         sweep(&layout, &later).await;
         assert!(!layout.job_dir("job-agy").exists());
+    }
+
+    /// A `show-ref` error in `remove_worktree` must not be treated as "branch
+    /// gone": it must not skip the unpushed-commit check, and must keep the
+    /// worktree, the branch (with its unpushed commit) and the record even when
+    /// a subsequent `show-ref` would succeed (AB-1108).
+    #[tokio::test]
+    async fn remove_worktree_keeps_unpushed_branch_and_record_when_show_ref_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin.git");
+        let root = tmp.path().join("repo");
+        std::fs::create_dir(&origin).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let git_in = |dir: &Path, args: &[&str]| {
+            let st = crate::hygiene::git_command(dir, args).status().unwrap();
+            assert!(st.success(), "git {args:?} in {}", dir.display());
+        };
+        git_in(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        git_in(&root, &["init", "-q", "-b", "main"]);
+        git_in(&root, &["config", "user.name", "t"]);
+        git_in(&root, &["config", "user.email", "t@example.com"]);
+        git_in(&root, &["commit", "-q", "--allow-empty", "-m", "initial"]);
+        git_in(
+            &root,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git_in(&root, &["push", "-q", "origin", "main"]);
+
+        let branch = "task/ab-1108-gc";
+        let wt = tmp.path().join("wt");
+        git_in(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch,
+                wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+        // Make an unpushed commit on the job branch.
+        std::fs::write(wt.join("unpushed.txt"), "work\n").unwrap();
+        git_in(&wt, &["add", "unpushed.txt"]);
+        git_in(&wt, &["commit", "-q", "-m", "unpushed work"]);
+
+        let repo = Repo::open(&root).await.unwrap();
+        shared_state::register_job_branch(&repo, branch, "origin", &format!("refs/heads/{branch}"))
+            .await
+            .unwrap();
+
+        let spec = jobfiles::Spec {
+            spec_version: jobfiles::SPEC_VERSION,
+            id: "job-gc-show-ref".into(),
+            task: "AB-1108".into(),
+            worker: "w".into(),
+            worker_actor: "alice/w".into(),
+            worker_config: crate::config::WorkerConfig {
+                agent: "claude-code".into(),
+                model: Some("m".into()),
+                billing: crate::config::Billing::Subscription,
+                headless: true,
+                command: vec!["true".into()],
+                token: None,
+                token_env: None,
+                env: vec![],
+                max_minutes: None,
+                idle_timeout_minutes: None,
+                result_grace_seconds: None,
+                max_jobs: None,
+                gateway: false,
+                needs_lease: false,
+                notes: None,
+                trajectory_format: None,
+                trajectory_stdout: false,
+                model_name: None,
+                attribution: None,
+                autobahn_mcp_servers: None,
+            },
+            timeout_ms: 60_000,
+            idle_timeout_ms: None,
+            result_grace_ms: None,
+            server: "http://127.0.0.1:7400".into(),
+            machine: None,
+            prompt: "p".into(),
+            prompt_sources: vec![],
+            prompt_template: String::new(),
+            prompt_template_version: String::new(),
+            program: "true".into(),
+            args: vec![],
+            stdin_prompt: false,
+            repo_root: root.clone(),
+            job_dir: tmp.path().join("job"),
+            worktree: wt.clone(),
+            base_rev: "HEAD".into(),
+            base: "main".into(),
+            branch: branch.into(),
+            remote: "origin".into(),
+            remote_branch: branch.into(),
+            base_code: None,
+            warnings: vec![],
+            prior_state: "ready".into(),
+            retry_delays_ms: vec![],
+            build_dirs: None,
+            no_push: false,
+            push: Default::default(),
+            sweep: Default::default(),
+            remote_url: None,
+            autobahn_mcp_servers: vec![],
+            delivered_memories: vec![],
+            memory_arm: None,
+            memory_fetch_status: None,
+        };
+
+        // Only the first `show-ref` fails; if `remove_worktree` treats that as
+        // "branch gone" and skips the unpushed-commit check, `delete_job_branch`
+        // runs a second `show-ref` (which succeeds) and deletes the branch.
+        crate::git::fail_next_show_ref(&root);
+        let err = remove_worktree(&wt, Some(&spec))
+            .await
+            .expect_err("remove_worktree must fail when show-ref errors");
+        assert!(
+            format!("{err:#}").contains("show-ref"),
+            "unexpected error: {err:#}"
+        );
+        assert!(wt.exists(), "worktree must be kept when show-ref errors");
+        assert!(
+            repo.ref_exists(&format!("refs/heads/{branch}"))
+                .await
+                .unwrap(),
+            "branch with unpushed commit must be kept when show-ref errors"
+        );
+        assert!(
+            shared_state::has_job_branch_record(&repo, branch).await,
+            "job-branch record must be kept when show-ref errors"
+        );
+        assert_eq!(
+            repo.git(&[
+                "rev-list",
+                "--count",
+                &format!("refs/heads/{branch}"),
+                "--not",
+                "--remotes",
+            ])
+            .await
+            .unwrap()
+            .trim(),
+            "1",
+            "unpushed commit must still be on the branch"
+        );
+
+        // Once show-ref succeeds, the unpushed-commit check runs and still
+        // refuses to delete the branch.
+        let err2 = remove_worktree(&wt, Some(&spec))
+            .await
+            .expect_err("unpushed commit must block removal");
+        assert!(
+            format!("{err2:#}").contains("has 1 commit(s) on no remote"),
+            "unexpected error: {err2:#}"
+        );
+        shared_state::forget_job_branch(&repo, branch).await;
     }
 }

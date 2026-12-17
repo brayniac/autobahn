@@ -7,16 +7,164 @@ package when that version is new.
 
 ## Unreleased
 
+### Added
+
+- autobahn-server: research portal AB-577b (`docs/research-portal.md` Section 6
+  item 5, AB-577). Mounts `/research/papers/{*id}`, `/research/papers.json/{*id}`,
+  `/research/digest`, `/research/digest.json`, `/research/feedback`, and
+  `/research/feedback.json` when `--researcher-url` is configured
+  (`web/research-paper.html`, `ResearchPaper.svelte`, `web/research-digest.html`,
+  `ResearchDigest.svelte`, `web/research-feedback.html`, `ResearchFeedback.svelte`,
+  `Digest` and `Feedback` tabs in `ResearchNav.svelte`, `ts-rs` bindings in
+  `web/src/lib/types/api.ts`, rebuilt `web-dist/`). Links paper titles across
+  `/research`, `/research/day/{date}`, `/research/papers`, `/research/digest`,
+  and `/research/feedback` to Rust-validated `/research/papers/{id}` (supporting
+  old-style arXiv IDs such as `cs/0701001`) alongside external
+  `https://arxiv.org/abs/{id}` (`rel="noopener noreferrer"`). Joins live task
+  triage status (`Service::task_states_by_refs`) on Paper detail, Digest, and
+  Feedback `not_relevant_reasons`, and live open `research-flag` inbox counts
+  (`Service::open_flags_by_project`) on Feedback, linking directly to `/t/{ref}`
+  and `/p/{key}?proposed=true` with no unauthenticated web feedback form. Orders
+  confirmed digest flags first and dims rejected ones, preserves `404 not_found`
+  vs `unknown_route` -> `501` mapping, enforces expanded `--ui-exclude-project`
+  aliases, existence-probing parity, and defense-in-depth post-filtering
+  (including recomputing Feedback `totals` when hidden profiles are dropped),
+  and keeps `CSP` (`form-action 'none'`) unchanged with zero `{@html}`.
+- autobahn-client: `select_attempt` MCP tool calling the server's
+  `select_attempt` (defaulting `agent` to the client's `--agent`, preferring
+  Codex's `_meta["x-codex-turn-metadata"].model` when present, refused in a
+  dispatched worker, and deleting no branches), and attempt-group branch
+  cleanup in `complete` with state `done` (AB-539). Once the task's newest
+  counting group (ignoring a newer group abandoned with no attempt and every
+  remaining slot canceled) has a selection and the chosen attempt's branch is
+  in the remote's default branch (or the selection chose no attempt),
+  `complete` deletes the chosen branch and all not-chosen group branches
+  (`task/<ref>-<group id>-<job id>`) across the task's groups on the remote
+  (with `--force-with-lease` against each not-chosen attempt's recorded commit,
+  keeping any branch that moved with a warning), locally, and their clean job
+  worktrees (including detached worktrees whose `HEAD` has no unpushed commits
+  beyond the attempt). When no selection exists, or while the chosen branch is
+  not yet in the default branch, all group branches are kept and named in
+  `git.warnings`.
+  - Library callers: `autobahn_client::complete::Cleanup` adds the public field
+    `deleted_remote_group_branches: Vec<String>`, and `SelectionAck` moves to
+    `autobahn-types` (re-exported by `autobahn_server::model`).
+- autobahn-server: research portal P2b (`docs/research-portal.md` Section 6
+  item 3, AB-1232). Mounts `/research/papers` and `/research/papers.json`
+  when `--researcher-url` is configured (`web/research-papers.html`,
+  `web/src/pages/ResearchPapers.svelte`, `Papers` sub-nav tab in
+  `ResearchNav.svelte`, `ts-rs` bindings in `web/src/lib/types/api.ts`, rebuilt
+  `web-dist/`). Parses and validates `title`/`author` (200-byte cap),
+  `category`, `since`/`until` (`YYYY-MM-DD`), `page`, `page_size` (`1..=100`),
+  and `include_categories` via `RawQuery` (rejecting unknown parameters and
+  caller-supplied `exclude_projects` with split HTML `ErrorPage` vs JSON
+  `{"error": "..."}` `400` responses), joins live task triage status on flagged
+  verdicts in one batched `Service::task_states_by_refs` call, constructs
+  external arXiv URLs in Rust (`https://arxiv.org/abs/{validated_id}`,
+  `rel="noopener noreferrer"`, zero `{@html}`), enforces expanded
+  `exclude_projects` aliases plus defense-in-depth post-filtering across
+  profiles, verdicts, task links, `none_profiles`, and `unjudged_profiles`
+  while keeping public paper metadata visible, and implements search/filter
+  submission via CSP-safe `onsubmit` + `preventDefault()` + `URLSearchParams` +
+  `window.location.assign` (`form-action 'none'` unchanged) with plain
+  `<a href>` `Clear` and `Previous`/`Next` pagination.
+- autobahn-server: research portal P2a (`docs/research-portal.md` Section 6
+  item 2, AB-1230). Adds optional `--researcher-url <URL>` /
+  `AUTOBAHN_RESEARCHER_URL` to `serve` with startup URL/SSRF validation
+  (requiring `http`/`https`, host, empty or `/` path, and no userinfo, query,
+  or fragment; rejecting link-local/cloud-metadata IPs `169.254.0.0/16`,
+  `fe80::/10`, `fd00:ec2::254`, IPv4-mapped IPv6 equivalents, `0.0.0.0`, and
+  `::`; logging a startup warning on non-loopback `http`), moves `reqwest` to
+  `[dependencies]` (`features = ["json", "query", "rustls"]`), and adds
+  `ca-certificates` to `[package.metadata.deb] depends`. When configured, mounts
+  `/research`, `/research.json`, `/research/day/{date}`, and
+  `/research/day.json/{date}` in Svelte (`Research.svelte`,
+  `ResearchDay.svelte`, shared `heatmap.ts` helper, `#autobahn-ui` nav toggle
+  in `app::shell`/`Layout.svelte`/`templates/web/base.html`) while leaving the
+  `CSP` (`form-action 'none'`) and existing `.json` schemas unchanged; when
+  unset, `/research*` stays unmounted (`401` unauthenticated / `404`
+  authenticated) and the `Research` nav tab stays hidden. Adds `ResearchClient`
+  (`redirect::Policy::none()`, 2 s connect / 10 s & 5 s request timeouts,
+  16 MiB response body cap, typed URL/query construction, split HTML `ErrorPage`
+  vs JSON `{"error": "..."}` error mapping across
+  `400`/`404`/`501`/`502`/`503`/`504`), extends `Hidden::load` with full
+  `project_key_aliases` rename/merge expansion + existence-probing parity +
+  post-filtering, and adds batched alias-aware `Service::task_states_by_refs`
+  (at most 2 SQLite queries per chunk of 200 refs).
+- researcher 0.9.5: `researcher serve` adds three read-only JSON API v1
+  endpoints (`GET /api/v1/papers/{*id}`, `/api/v1/digest`, and
+  `/api/v1/feedback`; AB-1231 / AB-577a, `docs/research-portal.md` Sections
+  2.1–2.4) and advertises `paper_detail`, `digest`, and `feedback` in
+  `/api/v1/health` `capabilities`. `/api/v1/papers/{*id}` validates unversioned
+  arXiv IDs (including old-style `cs/0701001` and `cs.DC/0701001`, returning
+  `400 bad_request` on invalid syntax and `404 not_found` when absent from
+  `papers`) and returns paper metadata, mirror versions and latest text status,
+  current-prompt and historical verdicts, `posted` rows, and `feedback` rows
+  (omitting `feedback.client`). `/api/v1/digest` supports `date`, `mode=pending`
+  (extending `digest::pending` with `mechanism` and `prompt`, returning `date:
+  null` and `digest_date: null`), `project`, and `exclude_projects`, returning
+  up to 90 newest `available_dates` and items ordered confirmed (`relevant`)
+  first, then unanswered, then rejected (`not-relevant`) last, strong before
+  weak, newest submitted first. `/api/v1/feedback` supports `since`, `until`,
+  `project`, `reasons_limit` (`1..=200`, default `50`), and `exclude_projects`,
+  returning per-profile and aggregate flag/recall counts, strong/weak/overall
+  precision (excluding `none`, with `null` on zero denominator), and capped
+  `not_relevant_reasons`. All three endpoints scope historical tables
+  (`judgements`, `digested`, `posted`, `feedback`) to currently loaded visible
+  profiles, serialize nullable `"project": string | null`, and enforce the
+  4-slot heavy-query cap and `4.5 s` SQLite `progress_handler` deadline.
+
 ### Changed
 
 - researcher 0.9.5: `match post` names the profile in a flag's title
-  (`research: [<profile>] <paper title>`) and question (`Is this paper relevant
-  to KEY (profile `<profile>`), and if so, to which of its problems?`) when the
+  (`research: [<profile>] <paper title>`) and question ("Is this paper relevant
+  to KEY (profile `<profile>`), and if so, to which of its problems?") when the
   run's plan maps more than one profile to the project; projects with one
   profile keep the existing title and question (AB-589).
+- autobahn-skills 0.4.14: `delegate`, `lead-suspend` and `lead-resume` add
+  procedures and handoff fields for stage 1 attempt groups (AB-542).
+  `delegate` adds section 3 and `references/attempt-groups.md` covering
+  group dispatch (`workers`/`samples`),
+  extending or re-running failed slots (`dispatch` with `group` and
+  `workers`/`replaces`, or `add_group_jobs`), canceling or abandoning
+  (`cancel_job` with a group id, or `abandon_group`), reviewing each attempt
+  from its `task/<ref>-<group id>-<job id>` branch without `pickup`,
+  selecting with `autobahn-client`'s `select_attempt` (and handling
+  newer-group and `earlier_selectable_group` refusals), merging only after
+  `select_attempt`, and letting `complete` clean up not-chosen group branches
+  and worktrees; it encodes the owner rules to alternate worker order between
+  groups, never merge a group attempt before `select_attempt`, and rank all
+  accepted attempts when three or more are accepted. `lead-suspend` and
+  `lead-resume` add `list_groups`, `get_group`, an `## Attempt groups`
+  handoff section (per-slot jobs, branches, review verdicts and selection
+  status), and resume steps for open, unselected and unmerged groups.
 
 ### Fixed
 
+- autobahn-client: two job-branch cleanup bugs around removal markers and
+  `git show-ref` errors (AB-1108). First, in 0.1.28 and 0.1.29, if one
+  cleanup's `git branch -D` failed (for example on a ref lock) and another
+  cleanup deleted the branch and wrote its removal marker before the first
+  cleanup rolled back, the first cleanup unlinked the second cleanup's marker
+  and a third concurrent job reported autobahn's own cleanup on the
+  informational line; rollback now unlinks the marker only if the file still
+  holds the millisecond this cleanup wrote. Second, two `git show-ref` callers
+  treated a non-1 `show-ref` error (such as exit 128 on a corrupt config or a
+  ref pointing at a missing object) as "branch gone": failed-start cleanup
+  (0.1.14 to 0.1.29) dropped the `autobahn-job-branches` record of a branch
+  that could still exist, and `gc` worktree removal (0.1.11 to 0.1.29) skipped
+  its unpushed-commit check (allowing a later succeeding `show-ref` to delete
+  a branch with unpushed commits). Both now check refs through
+  `Repo::ref_exists` and keep the branch, worktree and record on an error.
+- autobahn-client: a dispatched worker that exited normally could be recorded
+  as `timed_out` (`worker timed out: ...; it exited after SIGTERM`), in
+  0.1.10 to 0.1.29, when a slow `git rev-parse` progress check overran the
+  check interval or the worker exited during the deadline's final progress
+  check (and during recovery's worker watch in 0.1.27 to 0.1.29). The
+  supervisor now reaps an exited worker before ready timers or stop actions,
+  races each progress check against worker exit, resets the check interval
+  after a probe completes, and re-checks worker liveness before recording a
+  recovery timeout (AB-1235).
 - autobahn-server: `project-merge` keeps a key merged into the source naming
   its workstream when the source is itself merged (0.1.27–0.1.29). Merging OLD
   into NEW wrote `workstream_slug_aliases` rows for OLD's workstreams; merging

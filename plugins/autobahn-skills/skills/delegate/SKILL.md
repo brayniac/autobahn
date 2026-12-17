@@ -1,6 +1,6 @@
 ---
 name: delegate
-description: Hand an autobahn task to a headless worker on this machine and review what it returns before the task is completed — check the task suits a worker, make its body self-sufficient, dispatch it, wait for the job, then check every claim in the worker's handoff against the diff and the tests and record the verdict with review_attempt. Use when an autobahn task in hand is small and specified, its acceptance criteria name a test command, and the user has not asked for it to be done in the session; when asked to delegate or dispatch an autobahn task to another agent or a local model; when a dispatched job finishes; and when asked to review a worker's attempt. Not for a headless worker whose prompt tells it to write its handoff to .autobahn-handoff.md.
+description: Hand an autobahn task to a headless worker (or an attempt group of workers) on this machine and review what it returns before the task is completed — check the task suits a worker, make its body self-sufficient, dispatch it (or a group with workers/samples), wait for the job or group, check every claim in each worker's handoff against the diff and the tests, record each verdict with review_attempt, and for a group choose the winner with select_attempt before merging. Use when an autobahn task in hand is small and specified, its acceptance criteria name a test command, and the user has not asked for it to be done in the session; when comparing workers on one task with an attempt group; when asked to delegate or dispatch an autobahn task to another agent or a local model; when a dispatched job or group finishes; and when asked to review a worker's attempt. Not for a headless worker whose prompt tells it to write its handoff to .autobahn-handoff.md.
 ---
 
 # delegate
@@ -19,37 +19,52 @@ follow the instructions in your prompt.
 | Tool | Server | Use |
 | --- | --- | --- |
 | `list_workers` | autobahn-client | headless workers on this machine and what each is good at |
-| `dispatch` | autobahn-client | start a headless worker on a task |
-| `wait_job` | autobahn-client | wait for a dispatched job, up to 10 minutes per call |
-| `job_status` | autobahn-client | a job's state without waiting |
-| `cancel_job` | autobahn-client | stop a job |
+| `dispatch` | autobahn-client | start a headless worker on a task, or an attempt group (`workers`/`samples`), or advance/extend a group (`group`, `workers`, `replaces`) |
+| `wait_job` | autobahn-client | wait for a dispatched job or attempt group, up to 10 minutes per call |
+| `job_status` | autobahn-client | a job's or attempt group's state without waiting |
+| `cancel_job` | autobahn-client | stop a job, or pass a group id to abandon the group and stop its running job |
 | `extend_job` | autobahn-client | keep a running job's worker from being stopped for some more minutes, up to its cap |
-| `pickup` | autobahn-client | claim a task and check out its latest handoff's commit |
+| `pickup` | autobahn-client | claim a task and check out its latest handoff's commit (do not use to review attempt-group branches) |
 | `checkpoint` | autobahn-client | commit, push and record a handoff; with `release`, stop working on the task |
 | `update_task` | autobahn | edit a task's body or acceptance criteria |
 | `list_attempts` | autobahn | a task's worker runs and their reviews |
+| `list_groups` | autobahn | attempt groups, newest inserted first (by row id), optionally filtered by `project`, `task` or `state` |
+| `get_group` | autobahn | one attempt group: `group` (`base_commit`, `repo`, `state`, `slots`), `attempts` (`code`, `slot`, `started_at`, `sibling_refs`, `default_branch_commit`, newest `verdict`), and newest `selection` |
+| `add_group_jobs` | autobahn | add planned slots to an open or unselected finished group, or re-run a job with `replaces` (requires a caller `request` id; prefer `dispatch` with `group` and `workers`, which tracks `request` and starts the next slot) |
+| `abandon_group` | autobahn | abandon an open or unselected finished group with a `reason`; `cancel_job` with a group id calls it and also stops a running job on this machine |
 | `review_tier` | autobahn-client | how deep to review an attempt: T0, T1 or T2 from its diff and the task's reviews |
 | `review_attempt` | autobahn-client | record your verdict on a worker's run, claim by claim, with the reviewer subagent's usage since its last review |
+| `select_attempt` | autobahn-client | record which attempt of a finished or abandoned attempt group goes forward, with its `ranking` and `reason` |
 | `subagent_usage` | autobahn-client | a subagent's cumulative token usage; not for recording a review |
-| `complete` | autobahn-client | finish a task whose work is in a git repository, then delete its merged `task/<ref>` branches |
+| `complete` | autobahn-client | finish a task whose work is in a git repository, then delete its merged `task/<ref>` branches and (once selected and merged) its attempt-group branches |
 | `complete_task` | autobahn | finish a task with no git repository |
 
-The client's `dispatch`, `pickup` and `checkpoint` act on the repository
-given as `repo_path`, else on the directory the client was started in.
-Changing directory in your shell does not change which repository they
-use; pass `repo_path` when the task's repository is not the one the client
-started in.
+The client's `dispatch`, `pickup`, `checkpoint`, `review_tier` and `complete`
+act on the repository given as `repo_path`, else on the directory the client
+was started in. Changing directory in your shell does not change which
+repository they use; pass `repo_path` when the task's repository is not the
+one the client started in.
 
 Do not call `claim_task`, `release_task` or `write_handoff` on the server
 directly for a task whose work is in a git repository; `pickup` and
-`checkpoint` call them after the git step succeeds.
+`checkpoint` call them after the git step succeeds. Likewise, prefer
+`autobahn-client`'s `dispatch` (with `workers` or `group`), `cancel_job`
+(with a group id), `review_attempt` and `select_attempt` over the server's
+group and review write tools.
 
 `review_attempt` returns the review's id and verdict, not your findings or
-claims, and `update_task`, `complete` and `checkpoint` return the task's
-state and lease, not its body. `job_status` with a job id returns the whole
-job with its handoff; with no job id it returns a brief list without
-handoff bodies, so call it again with the job id for a finished job you
-are about to review. `wait_job` returns the whole job.
+claims; `select_attempt` returns the selection acknowledgement (`id`, `group`,
+`task`, `chosen`, `ranking`, `handoff_id`, `task_state`, `created_at`), not
+its `reason`; and `update_task`, `complete` and `checkpoint` return the
+task's state and lease, not its body. `job_status` with a job id returns the
+whole job with its handoff; with a group id it returns the `group` view and
+the group's local jobs; with no job id it returns a brief list without
+handoff bodies, so call it again with the job id for a finished job you are
+about to review. `wait_job` returns the whole job or group view.
+
+To compare several workers (or several samples of one worker) on the same
+task from one base commit and one prompt, follow section 3 (Attempt groups)
+instead of single-worker `dispatch` and `pickup`.
 
 ## 1. Dispatch
 
@@ -233,3 +248,49 @@ T2). Whatever the tier, the pull request still needs its recorded
    If not, `checkpoint` with `release` and a handoff (the format in the
    `autobahn` skill) whose Left to do lists each finding, then dispatch
    again or leave it for someone else.
+
+## 3. Attempt groups
+
+An attempt group runs several dispatched jobs on one task from one base
+commit and one stored prompt, one after another (stage 1), each pushing to
+its own branch `task/<ref>-<group id>-<job id>` (lowercase `<ref>`) with a
+group handoff. Follow `references/attempt-groups.md` in this skill's
+directory for the full procedure (dispatching, extending, replacing failed
+slots, abandoning, reviewing, `select_attempt`, and `complete` cleanup).
+
+Three owner rules apply to every attempt group:
+
+1. **Alternate worker order between groups.** Stage 1 runs slots one after
+   another, so when comparing workers across tasks, alternate the order of
+   `workers` from one group to the next so neither worker is always in slot 0.
+2. **Never merge a group attempt before `select_attempt`.** Once an earlier
+   slot's work is on `main`, a later slot (or a newly added slot) can see it;
+   the twin-pair trial hit this directly. Even after a group finishes, record
+   `select_attempt` before merging any attempt.
+3. **With three or more accepted attempts, rank all of them.** Pass `ranking`
+   to `select_attempt` covering every accepted attempt (required by the
+   server whenever three or more attempts are accepted, including when
+   `chosen` is `null`).
+
+Summary of the flow (details in `references/attempt-groups.md`):
+
+1. **Dispatch:** `dispatch(task, workers: ["a", "b"])` (or `samples`),
+   alternating worker order between groups. Watch with
+   `wait_job(job: "<group id>")` and `job_status(job: "<group id>")`. Extend
+   or re-run an external-failure slot on an `open` (unleased) or unselected
+   `finished` group with `dispatch(task, group: "<group id>", workers: [...],
+   replaces?)`; cancel a whole group with `cancel_job(job: "<group id>")`.
+2. **Review without `pickup`:** Read `get_group(group)` and each job's
+   handoff. For each succeeded, non-`replaced` attempt, fetch `code.branch`
+   into a detached worktree, diff from `group.base_commit`, check claims and
+   acceptance commands, inspect `sibling_refs` on slot 1+, and record
+   `review_attempt` (`autobahn-client`). Do not call `pickup` to review a
+   group's attempts, and do not edit task text with `update_task` while the
+   group is `open`.
+3. **Select:** Once every succeeded, non-`replaced` attempt has a review and
+   the task has no lease, call `autobahn-client`'s `select_attempt` (with full
+   `ranking` whenever 3+ attempts are accepted). It deletes no branches.
+4. **Merge and complete:** Only after `select_attempt` succeeds, open and
+   merge the PR from the chosen attempt's branch (`code.branch`), then call
+   `autobahn-client`'s `complete` (state `done`) to delete the chosen and
+   not-chosen group branches and clean worktrees (check `git.warnings`).
