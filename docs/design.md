@@ -9405,7 +9405,9 @@ design text below:
   same ancestor, `merge-tree` and `gh` PR tests as `task/<ref>`), and
   not-chosen group branches (across all groups of the task), local group
   branches and clean job worktrees (including detached worktrees left by
-  `forget_group_branch`) are deleted only once the chosen branch is in the
+  `forget_group_branch`, keeping any detached worktree whose `HEAD` has
+  unpushed commits beyond the attempt not in the default branch) are deleted
+  only once the chosen branch is in the
   default branch (including when the chosen remote branch was already deleted
   on PR merge). Not-chosen remote branches are deleted with
   `--force-with-lease=<branch>:<attempt commit>`, keeping any branch that

@@ -547,7 +547,8 @@ chosen branch is deleted only when in the default branch (ancestor,
 of the task (deleted remotely with `--force-with-lease=<branch>:<attempt
 commit>`, locally when at or an ancestor of the recorded commit or in the
 default branch, and clean job worktrees including detached HEAD worktrees
-under `state/jobs/<job id>/worktree` left by `forget_group_branch`) are
+under `state/jobs/<job id>/worktree` left by `forget_group_branch` whose
+detached `HEAD` does not carry unpushed commits beyond the attempt) are
 deleted only once the chosen branch is in the default branch (or when the
 newest selection chose no attempt, `chosen: null`). Remote group branch
 deletes are reported in `Cleanup.deleted_remote_group_branches`.

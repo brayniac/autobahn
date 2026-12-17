@@ -172,24 +172,31 @@ fn is_valid_group_branch_for_delete(
     group_id: &str,
     job_id: Option<&str>,
 ) -> bool {
-    if !autobahn_types::valid_branch_name(branch) || branch == default_name {
+    if !autobahn_types::valid_branch_name(branch)
+        || branch == default_name
+        || !autobahn_types::is_group_id(group_id)
+    {
         return false;
     }
-    if is_group_branch(branch, task_branch) {
-        return true;
-    }
-    // Also allow a group branch created under an earlier project key before a
-    // project rename: `task/<old-ref>-<group id>-<job id>`.
-    if let Some(jid) = job_id
-        && autobahn_types::is_group_id(group_id)
-        && autobahn_types::is_job_id(jid)
-    {
-        let suffix = format!("-{group_id}-{jid}");
-        if let Some(prefix) = branch.strip_suffix(&suffix) {
-            return prefix.starts_with("task/") && prefix.len() > "task/".len();
+    if let Some(jid) = job_id {
+        if !autobahn_types::is_job_id(jid) {
+            return false;
         }
+        let suffix = format!("-{group_id}-{jid}");
+        let Some(prefix) = branch.strip_suffix(&suffix) else {
+            return false;
+        };
+        // Accept both the current task ref and an earlier project key from
+        // before a project rename (`task/<old-ref>-<group id>-<job id>`).
+        return prefix == task_branch
+            || (prefix.starts_with("task/") && prefix.len() > "task/".len());
     }
-    false
+    // Without a job_id, require the current task prefix plus this group_id
+    // and a valid job_id tail.
+    let Some(rest) = branch.strip_prefix(&format!("{task_branch}-{group_id}-")) else {
+        return false;
+    };
+    autobahn_types::is_job_id(rest)
 }
 
 /// Whether `tip`'s work is in `default`: `tip` is an ancestor of it, or
@@ -554,6 +561,23 @@ struct GroupCleanupCtx<'a> {
     c: &'a mut Cleanup,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChosenRemote {
+    /// Chosen branch is in the default branch and deleted (or absent) on the
+    /// remote, or no attempt was chosen.
+    Ready,
+    /// Chosen branch's changes are not yet in the remote's default branch.
+    NotInDefault,
+    /// Reading, fetching, or deleting the chosen branch failed.
+    Failed,
+}
+
+enum DetachedTarget<'a> {
+    Chosen,
+    NotChosen(&'a GroupBranch),
+    Extra,
+}
+
 impl<'a> GroupCleanupCtx<'a> {
     async fn run(&mut self, groups: &GroupPlan) -> Result<()> {
         match groups {
@@ -563,7 +587,9 @@ impl<'a> GroupCleanupCtx<'a> {
                 Ok(())
             }
             GroupPlan::Unselected { group_id, branches } => {
-                self.warn_unselected(group_id, branches).await
+                let reason = format!("attempt group {group_id} has no selection");
+                self.warn_kept_group_branches(branches, &reason, &HashSet::new())
+                    .await
             }
             GroupPlan::Selected {
                 chosen,
@@ -576,8 +602,13 @@ impl<'a> GroupCleanupCtx<'a> {
         }
     }
 
-    async fn warn_unselected(&mut self, group_id: &str, branches: &[GroupBranch]) -> Result<()> {
-        let mut seen = HashSet::new();
+    async fn warn_kept_group_branches(
+        &mut self,
+        branches: &[GroupBranch],
+        reason: &str,
+        already_seen_remote: &HashSet<(String, String)>,
+    ) -> Result<()> {
+        let mut seen = already_seen_remote.clone();
         for gb in branches {
             let Ok(r) = resolve_group_remote(self.repo, self.fallback_remote, &gb.repo).await
             else {
@@ -599,10 +630,9 @@ impl<'a> GroupCleanupCtx<'a> {
                 continue;
             }
             if let Ok(Some(tip)) = remote_tip(self.repo, &r, &gb.branch).await {
-                self.c.warnings.push(format!(
-                    "{r}/{} (tip {tip}) was kept: attempt group {group_id} has no selection",
-                    gb.branch
-                ));
+                self.c
+                    .warnings
+                    .push(format!("{r}/{} (tip {tip}) was kept: {reason}", gb.branch));
             }
         }
         let listed = self
@@ -618,10 +648,9 @@ impl<'a> GroupCleanupCtx<'a> {
                 continue;
             };
             if self.known_group_branches.contains(b) || is_group_branch(b, self.task_branch) {
-                self.c.warnings.push(format!(
-                    "local branch {b} (tip {tip}) was kept: attempt group {group_id} has no \
-                     selection"
-                ));
+                self.c
+                    .warnings
+                    .push(format!("local branch {b} (tip {tip}) was kept: {reason}"));
             }
         }
         Ok(())
@@ -638,7 +667,7 @@ impl<'a> GroupCleanupCtx<'a> {
         let mut chosen_default_ref: Option<String> = None;
 
         // 1. Check (and delete if merged) the chosen attempt's remote branch.
-        let chosen_merged = if let Some(ch) = chosen {
+        let chosen_status = if let Some(ch) = chosen {
             self.check_and_delete_chosen_remote(
                 ch,
                 &mut seen_remote,
@@ -647,35 +676,22 @@ impl<'a> GroupCleanupCtx<'a> {
             )
             .await
         } else {
-            true
+            ChosenRemote::Ready
         };
 
         // Never delete not-chosen group branches or local group branches before
         // the chosen attempt's branch is in the default branch.
-        if !chosen_merged {
-            let has_other_group_branches = !not_chosen.is_empty()
-                || self
-                    .repo
-                    .git(&[
-                        "for-each-ref",
-                        "--format=%(refname:short)",
-                        "refs/heads/task/",
-                    ])
-                    .await
-                    .is_ok_and(|out| {
-                        out.lines().any(|b| {
-                            self.known_group_branches.contains(b)
-                                || is_group_branch(b, self.task_branch)
-                        })
-                    });
-            if has_other_group_branches {
-                let what = chosen
-                    .and_then(|ch| ch.branch.as_deref())
-                    .unwrap_or("the chosen attempt");
-                self.c.warnings.push(format!(
-                    "group branches were kept: {what} is not yet in the default branch"
-                ));
-            }
+        if chosen_status != ChosenRemote::Ready {
+            let what = chosen
+                .and_then(|ch| ch.branch.as_deref())
+                .unwrap_or("the chosen attempt");
+            let reason = match chosen_status {
+                ChosenRemote::NotInDefault => format!("{what} is not yet in the default branch"),
+                ChosenRemote::Failed => format!("checking or deleting {what} did not complete"),
+                ChosenRemote::Ready => unreachable!(),
+            };
+            self.warn_kept_group_branches(not_chosen, &reason, &seen_remote)
+                .await?;
             return Ok(());
         }
 
@@ -780,19 +796,39 @@ impl<'a> GroupCleanupCtx<'a> {
             }
         }
 
+        let (_, fallback_default_ref) =
+            default_for_remote(self.repo, self.fallback_remote, self.defaults).await?;
+
         // 3. Remove clean group job worktrees under jobs_dir, including
         // worktrees whose HEAD was detached by end-of-job cleanup
-        // (`forget_group_branch`).
+        // (`forget_group_branch`). For a detached worktree, verify that its
+        // HEAD commit does not go beyond the attempt's recorded commit (or is
+        // already in the default branch) so unpushed detached commits are not
+        // orphaned.
         if let Some(jobs) = self.jobs_dir {
-            let mut group_job_worktrees: HashSet<PathBuf> = HashSet::new();
-            for jid in chosen
-                .and_then(|ch| ch.job_id.as_deref())
-                .into_iter()
-                .chain(not_chosen.iter().filter_map(|nc| nc.job_id.as_deref()))
-                .chain(extra_job_ids.iter().map(String::as_str))
+            let mut detached_targets: HashMap<PathBuf, DetachedTarget<'_>> = HashMap::new();
+            if let Some(jid) = chosen.and_then(|ch| ch.job_id.as_deref())
+                && autobahn_types::is_job_id(jid)
             {
+                detached_targets.insert(
+                    canon(&jobs.join(jid).join("worktree")),
+                    DetachedTarget::Chosen,
+                );
+            }
+            for nc in not_chosen {
+                if let Some(jid) = nc.job_id.as_deref()
+                    && autobahn_types::is_job_id(jid)
+                {
+                    detached_targets
+                        .entry(canon(&jobs.join(jid).join("worktree")))
+                        .or_insert(DetachedTarget::NotChosen(nc));
+                }
+            }
+            for jid in extra_job_ids {
                 if autobahn_types::is_job_id(jid) {
-                    group_job_worktrees.insert(canon(&jobs.join(jid).join("worktree")));
+                    detached_targets
+                        .entry(canon(&jobs.join(jid).join("worktree")))
+                        .or_insert(DetachedTarget::Extra);
                 }
             }
             let all = worktrees(self.repo).await?;
@@ -800,15 +836,82 @@ impl<'a> GroupCleanupCtx<'a> {
                 if !under(path, jobs) {
                     continue;
                 }
-                let is_group_wt = match branch.as_deref() {
-                    Some(b) => {
-                        self.known_group_branches.contains(b)
-                            || is_group_branch(b, self.task_branch)
+                match branch.as_deref() {
+                    Some(b)
+                        if self.known_group_branches.contains(b)
+                            || is_group_branch(b, self.task_branch) =>
+                    {
+                        remove_clean_worktree(self.repo, path, Some(b), self.c).await;
                     }
-                    None => group_job_worktrees.contains(&canon(path)),
-                };
-                if is_group_wt {
-                    remove_clean_worktree(self.repo, path, branch.as_deref(), self.c).await;
+                    Some(_) => {}
+                    None => {
+                        let Some(target) = detached_targets.get(&canon(path)) else {
+                            continue;
+                        };
+                        let head = match Repo::open(path).await {
+                            Ok(wt) => wt.git(&["rev-parse", "HEAD"]).await,
+                            Err(e) => Err(e),
+                        };
+                        let head = match head {
+                            Ok(h) => h.trim().to_string(),
+                            Err(e) => {
+                                self.c.warnings.push(format!(
+                                    "worktree {} was kept: reading detached HEAD failed: {e:#}",
+                                    path.display()
+                                ));
+                                continue;
+                            }
+                        };
+                        let safe = match target {
+                            DetachedTarget::Chosen => {
+                                let ch = chosen.expect("Chosen target requires chosen attempt");
+                                let def_ref = chosen_default_ref
+                                    .as_deref()
+                                    .unwrap_or(&fallback_default_ref);
+                                in_default(self.repo, &head, def_ref).await
+                                    || (autobahn_types::valid_commit_sha(&ch.commit)
+                                        && (head == ch.commit
+                                            || is_ancestor(self.repo, &head, &ch.commit).await))
+                                    || match chosen_deleted_tip.as_deref() {
+                                        Some(rt) => {
+                                            head == rt || is_ancestor(self.repo, &head, rt).await
+                                        }
+                                        None => false,
+                                    }
+                            }
+                            DetachedTarget::NotChosen(nc) => {
+                                let def_ref = not_chosen_default_refs
+                                    .get(nc.branch.as_str())
+                                    .map(String::as_str)
+                                    .unwrap_or(&fallback_default_ref);
+                                in_default(self.repo, &head, def_ref).await
+                                    || (autobahn_types::valid_commit_sha(&nc.commit)
+                                        && (head == nc.commit
+                                            || is_ancestor(self.repo, &head, &nc.commit).await))
+                            }
+                            DetachedTarget::Extra => {
+                                in_default(self.repo, &head, &fallback_default_ref).await
+                            }
+                        };
+                        if !safe {
+                            let detail = match target {
+                                DetachedTarget::NotChosen(nc) => format!(
+                                    "it has commits beyond attempt {} ({}) that are not in the \
+                                     default branch",
+                                    nc.attempt_id, nc.commit
+                                ),
+                                DetachedTarget::Chosen | DetachedTarget::Extra => {
+                                    "it has commits that are not in the default branch".into()
+                                }
+                            };
+                            self.c.warnings.push(format!(
+                                "worktree {} (detached HEAD {head}) was kept: {detail}",
+                                path.display()
+                            ));
+                            continue;
+                        }
+                        remove_clean_worktree(self.repo, path, None, self.c).await;
+                    }
                 }
             }
         }
@@ -816,8 +919,6 @@ impl<'a> GroupCleanupCtx<'a> {
         // 4. Delete local group branches after worktrees are gone.
         let all = worktrees(self.repo).await?;
         let checked_out: Vec<&str> = all.iter().filter_map(|(_, b)| b.as_deref()).collect();
-        let (_, fallback_default_ref) =
-            default_for_remote(self.repo, self.fallback_remote, self.defaults).await?;
         let not_chosen_by_branch: HashMap<&str, &GroupBranch> = not_chosen
             .iter()
             .map(|nc| (nc.branch.as_str(), nc))
@@ -850,8 +951,8 @@ impl<'a> GroupCleanupCtx<'a> {
                     .as_deref()
                     .unwrap_or(&fallback_default_ref);
                 let safe = in_default(self.repo, tip, def_ref).await
-                    || tip == ch.commit
-                    || is_ancestor(self.repo, tip, &ch.commit).await
+                    || (autobahn_types::valid_commit_sha(&ch.commit)
+                        && (tip == ch.commit || is_ancestor(self.repo, tip, &ch.commit).await))
                     || match chosen_deleted_tip.as_deref() {
                         Some(rt) => tip == rt || is_ancestor(self.repo, tip, rt).await,
                         None => false,
@@ -869,8 +970,8 @@ impl<'a> GroupCleanupCtx<'a> {
                     .get(b)
                     .map(String::as_str)
                     .unwrap_or(&fallback_default_ref);
-                let safe = tip == nc.commit
-                    || is_ancestor(self.repo, tip, &nc.commit).await
+                let safe = (autobahn_types::valid_commit_sha(&nc.commit)
+                    && (tip == nc.commit || is_ancestor(self.repo, tip, &nc.commit).await))
                     || in_default(self.repo, tip, def_ref).await;
                 if safe {
                     delete_local_branch(self.repo, b, tip, self.c).await;
@@ -899,13 +1000,13 @@ impl<'a> GroupCleanupCtx<'a> {
         seen_remote: &mut HashSet<(String, String)>,
         chosen_deleted_tip: &mut Option<String>,
         chosen_default_ref: &mut Option<String>,
-    ) -> bool {
+    ) -> ChosenRemote {
         if !autobahn_types::valid_commit_sha(&ch.commit) {
             self.c.warnings.push(format!(
                 "chosen attempt {} was kept: invalid recorded commit {:?}",
                 ch.attempt_id, ch.commit
             ));
-            return false;
+            return ChosenRemote::Failed;
         }
         let ch_remote = match resolve_group_remote(self.repo, self.fallback_remote, &ch.repo).await
         {
@@ -914,7 +1015,7 @@ impl<'a> GroupCleanupCtx<'a> {
                 self.c
                     .warnings
                     .push(format!("chosen attempt {} was kept: {e:#}", ch.attempt_id));
-                return false;
+                return ChosenRemote::Failed;
             }
         };
         let (ch_def_name, ch_def_ref) =
@@ -924,7 +1025,7 @@ impl<'a> GroupCleanupCtx<'a> {
                     self.c
                         .warnings
                         .push(format!("chosen attempt {} was kept: {e:#}", ch.attempt_id));
-                    return false;
+                    return ChosenRemote::Failed;
                 }
             };
         *chosen_default_ref = Some(ch_def_ref.clone());
@@ -936,8 +1037,9 @@ impl<'a> GroupCleanupCtx<'a> {
                     "chosen attempt {} ({}) is not in {ch_remote}/{ch_def_name}",
                     ch.attempt_id, ch.commit
                 ));
+                return ChosenRemote::NotInDefault;
             }
-            return merged;
+            return ChosenRemote::Ready;
         };
 
         if !is_valid_group_branch_for_delete(
@@ -950,7 +1052,7 @@ impl<'a> GroupCleanupCtx<'a> {
             self.c.warnings.push(format!(
                 "{ch_remote}/{b} was kept: not a valid group branch name"
             ));
-            return false;
+            return ChosenRemote::Failed;
         }
         seen_remote.insert((ch_remote.clone(), b.to_string()));
 
@@ -960,7 +1062,7 @@ impl<'a> GroupCleanupCtx<'a> {
                 self.c.warnings.push(format!(
                     "{ch_remote}/{b} was kept: reading its tip failed: {e:#}"
                 ));
-                return false;
+                return ChosenRemote::Failed;
             }
         };
         let Some(tip) = tip else {
@@ -972,14 +1074,14 @@ impl<'a> GroupCleanupCtx<'a> {
                     .repo
                     .git(&["update-ref", "-d", &format!("refs/remotes/{ch_remote}/{b}")])
                     .await;
-                return true;
+                return ChosenRemote::Ready;
             }
             self.c.warnings.push(format!(
                 "{ch_remote}/{b} is not on {ch_remote} and chosen attempt {} ({}) is not in \
                  {ch_remote}/{ch_def_name}",
                 ch.attempt_id, ch.commit
             ));
-            return false;
+            return ChosenRemote::NotInDefault;
         };
 
         let refspec = format!("+refs/heads/{b}:refs/remotes/{ch_remote}/{b}");
@@ -991,7 +1093,7 @@ impl<'a> GroupCleanupCtx<'a> {
             self.c.warnings.push(format!(
                 "{ch_remote}/{b} (tip {tip}) was kept: fetching it failed: {e:#}"
             ));
-            return false;
+            return ChosenRemote::Failed;
         }
         let merged = in_default(self.repo, &tip, &ch_def_ref).await
             || merged_pr_head(self.repo, &ch_remote, b, &ch_def_name, &tip).await;
@@ -1000,7 +1102,7 @@ impl<'a> GroupCleanupCtx<'a> {
                 "{ch_remote}/{b} (tip {tip}) was kept: its changes are not in \
                  {ch_remote}/{ch_def_name}"
             ));
-            return false;
+            return ChosenRemote::NotInDefault;
         }
 
         let target = format!("refs/heads/{b}");
@@ -1019,13 +1121,13 @@ impl<'a> GroupCleanupCtx<'a> {
                     .git(&["update-ref", "-d", &format!("refs/remotes/{ch_remote}/{b}")])
                     .await;
                 *chosen_deleted_tip = Some(tip);
-                true
+                ChosenRemote::Ready
             }
             Err(e) => {
                 self.c.warnings.push(format!(
                     "{ch_remote}/{b} (tip {tip}) is merged but deleting it failed: {e:#}"
                 ));
-                false
+                ChosenRemote::Failed
             }
         }
     }
@@ -1127,6 +1229,38 @@ mod tests {
             "task/web-1",
             gid,
             Some(jid)
+        ));
+        // Mismatched group_id or job_id under the same task_branch must be rejected.
+        let other_gid = "g19a2b3c4-100-9-0a1b2c3d";
+        let other_jid = "19a2b3c4-100-9-deadbeef";
+        assert!(!is_valid_group_branch_for_delete(
+            &format!("task/web-1-{other_gid}-{jid}"),
+            "main",
+            "task/web-1",
+            gid,
+            Some(jid)
+        ));
+        assert!(!is_valid_group_branch_for_delete(
+            &format!("task/web-1-{gid}-{other_jid}"),
+            "main",
+            "task/web-1",
+            gid,
+            Some(jid)
+        ));
+        // Without a job_id, require matching task_branch and group_id plus a valid job_id tail.
+        assert!(is_valid_group_branch_for_delete(
+            &group_b,
+            "main",
+            "task/web-1",
+            gid,
+            None
+        ));
+        assert!(!is_valid_group_branch_for_delete(
+            &format!("task/web-1-{other_gid}-{jid}"),
+            "main",
+            "task/web-1",
+            gid,
+            None
         ));
     }
 }

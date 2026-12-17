@@ -932,6 +932,7 @@ async fn complete_never_deletes_chosen_branch_before_it_is_in_default() {
     ));
     let w = g.warnings.join("\n");
     assert!(w.contains(&a1.branch) && w.contains(&a1.commit), "{w}");
+    assert!(w.contains(&a2.branch) && w.contains(&a2.commit), "{w}");
 
     // Now squash-merge a1 into main and re-run complete (idempotent on a done
     // task): both branches are deleted everywhere.
@@ -1257,6 +1258,55 @@ async fn complete_keeps_dirty_group_worktree_and_checked_out_local_branch() {
     assert!(
         w.contains("uncommitted") && w.contains("checked out"),
         "{w}"
+    );
+}
+
+#[tokio::test]
+async fn complete_keeps_detached_group_worktree_with_unpushed_commit() {
+    let s = setup().await;
+    let g1 = gid(1);
+    create_group(&s, &g1, &["pi-local", "claude-worker"]).await;
+    let a1 = run_slot(&s, &s.worker_a, &g1, 0, &jid(1), "a.txt").await;
+    let a2 = run_slot(&s, &s.worker_b, &g1, 1, &jid(2), "b.txt").await;
+    accept_attempt(&s, &a1.attempt_id).await;
+    accept_attempt(&s, &a2.attempt_id).await;
+
+    s.alice
+        .select_attempt(SelectAttemptArgs {
+            group: g1.clone(),
+            chosen: Some(a1.attempt_id.clone()),
+            ranking: None,
+            reason: "a1 wins".into(),
+            agent: None,
+            model: "claude-opus-5-5".into(),
+        })
+        .await
+        .unwrap();
+
+    // Clean detached worktree for a1 at its recorded commit; clean detached
+    // worktree for a2 with an extra unpushed commit beyond a2.commit.
+    let wt1 = add_detached_job_worktree(&s, &a1.job_id, &a1.commit);
+    let wt2 = add_detached_job_worktree(&s, &a2.job_id, &a2.commit);
+    std::fs::write(wt2.join("wip_idea.txt"), "extra detached commit\n").unwrap();
+    git(&wt2, &["add", "wip_idea.txt"]);
+    git(&wt2, &["commit", "--quiet", "-m", "wip on detached HEAD"]);
+    let wip_tip = git(&wt2, &["rev-parse", "HEAD"]);
+
+    git(
+        &s.alice_dir,
+        &["push", "--quiet", "origin", &format!("{}:main", a1.branch)],
+    );
+
+    let g = complete(&s).await.git.unwrap();
+    assert!(!wt1.exists());
+    assert!(
+        wt2.exists(),
+        "detached worktree with unpushed commit must be kept"
+    );
+    let w = g.warnings.join("\n");
+    assert!(
+        w.contains("detached HEAD") && w.contains(&wip_tip),
+        "warning should name detached HEAD commit: {w}"
     );
 }
 
