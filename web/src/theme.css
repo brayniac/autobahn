@@ -502,6 +502,40 @@ section {
   align-items: center;
   margin-top: var(--space-4);
 }
+.papers {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.paper-title {
+  font-weight: 600;
+}
+.paper-meta {
+  margin-top: var(--space-1);
+  font-size: var(--font-s);
+}
+.abstract {
+  margin-top: var(--space-2);
+}
+.abstract summary {
+  cursor: pointer;
+  font-size: var(--font-s);
+}
+.abstract p {
+  margin: var(--space-2) 0 0;
+}
+.verdicts {
+  list-style: none;
+  padding: 0;
+  margin: var(--space-3) 0 0;
+}
+.verdicts li {
+  margin-top: var(--space-2);
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: baseline;
+}
 
 /* ---- 3. Responsive rules -------------------------------------------- */
 

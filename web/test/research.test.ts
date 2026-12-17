@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import Inbox from "../src/pages/Inbox.svelte";
 import Research from "../src/pages/Research.svelte";
 import ResearchDay from "../src/pages/ResearchDay.svelte";
+import ResearchPapers from "../src/pages/ResearchPapers.svelte";
 import { UI_ID } from "../src/lib/data";
 import { grid } from "../src/lib/heatmap";
 import {
@@ -10,12 +11,15 @@ import {
   dayTooltip,
   formatSpan,
   harvestText,
+  isIsoDay,
   nextSortOrder,
   overviewHref,
+  papersHref,
 } from "../src/lib/research";
 import type {
   ResearchDayData,
   ResearchOverviewData,
+  ResearchPapersData,
 } from "../src/lib/types/api";
 
 const OVERVIEW: ResearchOverviewData = {
@@ -356,5 +360,214 @@ describe("ResearchDay page", () => {
       (el) => el.textContent === "Framing",
     );
     expect(tags).toHaveLength(2);
+  });
+});
+
+const PAPERS_DATA: ResearchPapersData = {
+  model: "example/model-7b",
+  profiles: [
+    { name: "netstack", project: "NET", title: "Netstack" },
+    { name: "valuecache", project: null, title: "Value Cache" },
+  ],
+  categories: ["cs.DC", "cs.NI", "cs.OS"],
+  category_matched: true,
+  page: 2,
+  page_size: 50,
+  has_more: true,
+  items: [
+    {
+      id: "2612.00001",
+      arxiv_url: "https://arxiv.org/abs/2612.00001",
+      submitted: "2026-12-16T01:00:00Z",
+      submitted_day: "2026-12-16",
+      title: "Zero-Copy <script>alert(1)</script> Framing",
+      authors: "A. One, B. Two",
+      abstract_text: "Synthetic abstract with <b>html</b>.",
+      primary_category: "cs.NI",
+      other_categories: ["cs.OS"],
+      verdicts: [
+        {
+          profile: "netstack",
+          project: "NET",
+          verdict: "strong",
+          summary: "Avoids RX ring copies.",
+          task_ref: "NET-1",
+          live_task: {
+            status: "proposed",
+            canonical_ref: "NET-1",
+            project: "NET",
+            project_status: "active",
+            state: "backlog",
+            proposed: true,
+            href: "/t/NET-1",
+            inbox_href: "/p/NET?proposed=true",
+          },
+        },
+      ],
+      none_profiles: ["valuecache"],
+      unjudged_profiles: [],
+    },
+    {
+      id: "cs/0701001",
+      arxiv_url: null,
+      submitted: "2026-12-15T01:00:00Z",
+      submitted_day: "2026-12-15",
+      title: "Unjudged Paper",
+      authors: "C. Three",
+      abstract_text: "",
+      primary_category: "cs.DC",
+      other_categories: [],
+      verdicts: [],
+      none_profiles: [],
+      unjudged_profiles: ["netstack", "valuecache"],
+    },
+  ],
+  query: {
+    title: "framing",
+    author: "One",
+    category: "cs.NI",
+    since: "2026-12-01",
+    until: "2026-12-16",
+    page: 2,
+    page_size: null,
+    include_categories: null,
+  },
+};
+
+describe("ResearchPapers page", () => {
+  it("builds papers hrefs and validates ISO days", () => {
+    expect(papersHref({})).toBe("/research/papers");
+    expect(
+      papersHref({
+        title: "slab",
+        author: "One",
+        category: "cs.OS",
+        since: "2026-12-01",
+        until: "2026-12-16",
+        page: 1,
+      }),
+    ).toBe(
+      "/research/papers?title=slab&author=One&category=cs.OS&since=2026-12-01&until=2026-12-16",
+    );
+    expect(papersHref({ title: "slab", page: 3, page_size: 25 })).toBe(
+      "/research/papers?title=slab&page=3&page_size=25",
+    );
+    expect(isIsoDay("2026-12-16")).toBe(true);
+    expect(isIsoDay("not-a-day")).toBe(false);
+  });
+
+  it("renders papers, arXiv links, live tasks, escaped text, CSP-safe submit, Clear, and pagination", async () => {
+    const navigated: string[] = [];
+    const { container } = render(ResearchPapers, {
+      data: PAPERS_DATA,
+      navigate: (url) => navigated.push(url),
+    });
+
+    // Sub-nav marks Papers current and links to Overview
+    const subnav = container.querySelector("nav.subnav");
+    expect(subnav?.querySelector("strong")?.textContent).toBe("Papers");
+    expect(subnav?.querySelector('a[href="/research"]')?.textContent).toBe(
+      "Overview",
+    );
+
+    // External arXiv link carries rel="noopener noreferrer" and escapes HTML in title/abstract
+    const arxiv = container.querySelector(
+      'a[href="https://arxiv.org/abs/2612.00001"]',
+    );
+    expect(arxiv?.getAttribute("rel")).toBe("noopener noreferrer");
+    expect(arxiv?.textContent).toBe(
+      "Zero-Copy <script>alert(1)</script> Framing",
+    );
+    expect(container.querySelectorAll("script")).toHaveLength(0);
+    expect(container.querySelector("details.abstract p")?.textContent).toBe(
+      "Synthetic abstract with <b>html</b>.",
+    );
+
+    // Live proposed task renders canonical ref link and inbox link
+    expect(container.querySelector('a[href="/t/NET-1"]')).not.toBeNull();
+    expect(
+      container.querySelector('a[href="/p/NET?proposed=true"]')?.textContent,
+    ).toBe("inbox");
+    expect(container.textContent).toContain("none for valuecache");
+    expect(container.textContent).toContain("not judged");
+
+    // Plain Clear link resets filters
+    const clear = Array.from(container.querySelectorAll("form.filters a")).find(
+      (a) => a.textContent === "Clear",
+    );
+    expect(clear?.getAttribute("href")).toBe("/research/papers");
+
+    // Previous omits page=1 and keeps filters; Next increments to page=3
+    expect(container.querySelector('a[rel="prev"]')?.getAttribute("href")).toBe(
+      "/research/papers?title=framing&author=One&category=cs.NI&since=2026-12-01&until=2026-12-16",
+    );
+    expect(container.querySelector('a[rel="next"]')?.getAttribute("href")).toBe(
+      "/research/papers?title=framing&author=One&category=cs.NI&since=2026-12-01&until=2026-12-16&page=3",
+    );
+
+    // CSP-safe form submit calls preventDefault and navigates with URLSearchParams (resetting page to 1)
+    const form = container.querySelector("form.filters") as HTMLFormElement;
+    const titleInput = form.querySelector(
+      'input[name="title"]',
+    ) as HTMLInputElement;
+    const authorInput = form.querySelector(
+      'input[name="author"]',
+    ) as HTMLInputElement;
+    const categoryInput = form.querySelector(
+      'input[name="category"]',
+    ) as HTMLInputElement;
+    const sinceInput = form.querySelector(
+      'input[name="since"]',
+    ) as HTMLInputElement;
+    const untilInput = form.querySelector(
+      'input[name="until"]',
+    ) as HTMLInputElement;
+    await fireEvent.input(titleInput, { target: { value: "cache eviction" } });
+    await fireEvent.input(authorInput, { target: { value: "Smith" } });
+    await fireEvent.input(categoryInput, { target: { value: "cs.OS" } });
+    await fireEvent.input(sinceInput, { target: { value: "2026-11-01" } });
+    await fireEvent.input(untilInput, { target: { value: "2026-12-15" } });
+    const submitEvent = new Event("submit", {
+      bubbles: true,
+      cancelable: true,
+    });
+    form.dispatchEvent(submitEvent);
+    expect(submitEvent.defaultPrevented).toBe(true);
+    expect(navigated).toEqual([
+      "/research/papers?title=cache+eviction&author=Smith&category=cs.OS&since=2026-11-01&until=2026-12-15",
+    ]);
+  });
+
+  it("renders all three empty states cleanly", () => {
+    const unmatched = render(ResearchPapers, {
+      data: { ...PAPERS_DATA, category_matched: false, items: [], page: 1 },
+    });
+    expect(unmatched.container.textContent).toContain(
+      "No stored paper is in that category.",
+    );
+    unmatched.unmount();
+
+    const pastPage = render(ResearchPapers, {
+      data: {
+        ...PAPERS_DATA,
+        category_matched: true,
+        items: [],
+        page: 3,
+        has_more: false,
+      },
+    });
+    expect(pastPage.container.textContent).toContain("No papers on this page.");
+    pastPage.unmount();
+
+    const noMatch = render(ResearchPapers, {
+      data: {
+        ...PAPERS_DATA,
+        category_matched: true,
+        items: [],
+        page: 1,
+        has_more: false,
+      },
+    });
+    expect(noMatch.container.textContent).toContain("No papers match.");
   });
 });

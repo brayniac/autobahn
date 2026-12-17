@@ -100,6 +100,8 @@ fn seed_researcher_db(dir: &Path) -> (PathBuf, PathBuf) {
 
     for (paper, profile, verdict, summary) in [
         ("2612.00001", "netstack", "strong", "Avoids RX ring copies."),
+        ("2612.00001", "valuecache", "none", "Unrelated to caches."),
+        ("2612.00001", "secretproj", "none", "Unrelated to secret."),
         ("cs/0701001", "valuecache", "weak", "Learns slab weights."),
         ("2612.00002", "secretproj", "strong", "Hidden finding."),
     ] {
@@ -323,6 +325,110 @@ async fn client_and_server_contract_against_in_process_researcher_serve() {
     assert!(day_html.contains("id=\"autobahn-data\""));
     assert!(day_html.contains("id=\"autobahn-ui\""));
 
+    // /research/papers.json and /research/papers against real researcher::stream::Server
+    let papers_res: Value = http
+        .get(format!("{web_base}/research/papers.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(papers_res["profiles"].as_array().unwrap().len(), 2);
+    assert!(
+        papers_res["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["name"] != "secretproj")
+    );
+    assert_eq!(papers_res["category_matched"], true);
+    let p_items = papers_res["items"].as_array().unwrap();
+    assert_eq!(p_items.len(), 3);
+    let p_net = p_items.iter().find(|p| p["id"] == "2612.00001").unwrap();
+    assert_eq!(p_net["arxiv_url"], "https://arxiv.org/abs/2612.00001");
+    assert_eq!(p_net["verdicts"][0]["live_task"]["status"], "proposed");
+    assert_eq!(p_net["verdicts"][0]["live_task"]["canonical_ref"], "NET-1");
+    assert_eq!(
+        p_net["verdicts"][0]["live_task"]["inbox_href"],
+        "/p/NET?proposed=true"
+    );
+    assert_eq!(p_net["none_profiles"], json!(["valuecache"]));
+    assert_eq!(p_net["unjudged_profiles"], json!([]));
+
+    let p_old = p_items.iter().find(|p| p["id"] == "cs/0701001").unwrap();
+    assert_eq!(p_old["arxiv_url"], "https://arxiv.org/abs/cs/0701001");
+
+    // Public paper whose only flag was secretproj stays visible with verdicts/profiles stripped
+    let p_sec = p_items.iter().find(|p| p["id"] == "2612.00002").unwrap();
+    assert_eq!(p_sec["verdicts"], json!([]));
+    assert_eq!(p_sec["none_profiles"], json!([]));
+    assert_eq!(
+        p_sec["unjudged_profiles"],
+        json!(["netstack", "valuecache"])
+    );
+
+    // Search filters and pagination round-trip cleanly
+    let filtered: Value = http
+        .get(format!(
+            "{web_base}/research/papers.json?title=Framing&category=cs.ni&since=2026-12-16&until=2026-12-16"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(filtered["items"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["items"][0]["id"], "2612.00001");
+
+    let page1: Value = http
+        .get(format!(
+            "{web_base}/research/papers.json?page=1&page_size=2"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page1["items"].as_array().unwrap().len(), 2);
+    assert_eq!(page1["has_more"], true);
+    let page2: Value = http
+        .get(format!(
+            "{web_base}/research/papers.json?page=2&page_size=2"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page2["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page2["has_more"], false);
+
+    let unmatched_cat: Value = http
+        .get(format!("{web_base}/research/papers.json?category=math.ZZ"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unmatched_cat["category_matched"], false);
+    assert_eq!(unmatched_cat["items"], json!([]));
+
+    let papers_html = http
+        .get(format!("{web_base}/research/papers"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(papers_html.contains("id=\"autobahn-data\""));
+    assert!(papers_html.contains("id=\"autobahn-ui\""));
+
     server.stop();
 }
 
@@ -373,6 +479,7 @@ fn wire_deserializers_accept_older_payloads_missing_optional_fields() {
         }]
     }))
     .unwrap();
+    assert_eq!(papers.category_matched, true);
     assert_eq!(papers.items[0].verdicts[0].task_ref, None);
     assert!(papers.items[0].none_profiles.is_empty());
 }

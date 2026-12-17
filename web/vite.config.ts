@@ -58,6 +58,7 @@ export default defineConfig({
         project: "project.html",
         research: "research.html",
         "research-day": "research-day.html",
+        "research-papers": "research-papers.html",
       },
     },
   },
