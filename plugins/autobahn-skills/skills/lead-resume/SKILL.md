@@ -140,12 +140,13 @@ Collect, without duplicates:
 ## 4. Handle each item
 
 First, for each finished job and each task in `review`: `get_task` and
-`list_attempts`. Skip it if the task is `done` or `canceled`, if a later
-job or attempt exists for the task, or if someone other than you holds its
-lease. If the task has an `open`, `abandoning`, unselected, or unmerged
-attempt group, handle it under the **Attempt group** bullets below rather
-than calling `pickup`. Otherwise handle it below, even if its attempt already
-has a review:
+`list_attempts`. Skip it if the task is `done` or `canceled`, or if someone
+other than you holds its lease. If the task has an `open`, `abandoning`,
+unselected, or unmerged attempt group, handle it under the **Attempt group**
+bullets below rather than calling `pickup` (do not skip an earlier slot just
+because a later slot's job or attempt exists on the task). Otherwise, for a
+single-worker job, skip it if a later job or attempt exists for the task;
+if not, handle it below, even if its attempt already has a review:
 
 - **Attempt group `open` or `abandoning`.** Do not call `pickup` and never
   merge any attempt while the group is open or abandoning. Keep the group
@@ -160,32 +161,34 @@ has a review:
   custom reason).
 - **Attempt group `finished` (or `abandoned` with attempts), not yet
   selected.** Never merge a group attempt before `select_attempt`. Read
-  `get_group(group)` for every slot's job, attempt id, branch
-  (`task/<ref>-<group id>-<job id>`), outcome, `sibling_refs` and verdict:
-  - If a slot failed for a reason outside the worker and should be re-run
-    before selecting, call `dispatch(task, group, workers: [w], replaces:
-    "<job id>")`.
+  `get_group(group)` for every slot's job, attempt id, `code.branch`
+  (`task/<ref>-<group id>-<job id>`, lowercase `<ref>`), outcome,
+  `sibling_refs` and verdict:
+  - On a `finished` group, if a slot failed for a reason outside the worker
+    and should be re-run before selecting, call `dispatch(task, group,
+    workers: [w], replaces: "<job id>")` (an `abandoned` group refuses new
+    slots).
   - For each succeeded, non-replaced attempt without a review, review it per
-    the `delegate` skill, section 3.2: fetch and check out its branch in a
-    detached worktree without `pickup`, diff against `base_commit`, run
-    `review_tier` and acceptance commands, inspect any non-`server`
-    `sibling_refs` trajectory while it is still on disk, and record
-    `review_attempt`.
+    the `delegate` skill's `references/attempt-groups.md`, section 3.2:
+    fetch and check out `code.branch` in a detached worktree without
+    `pickup`, diff against `base_commit`, run `review_tier` and acceptance
+    commands, inspect any non-`server` `sibling_refs` trajectory while it is
+    still on disk, and record `review_attempt`.
   - Once every succeeded, non-replaced attempt has a review (and no lease is
     held on the task), call `autobahn-client`'s `select_attempt` (per
-    `delegate` section 3.3). With three or more accepted attempts, pass
-    `ranking` covering all accepted attempts. If `select_attempt` reports a
-    newer counting group, follow its next step; if `get_task` showed a newer
-    group abandoned with no attempt, `select_attempt` names the earlier
-    selectable group (or inspect `list_groups(task: "<ref>")`).
+    `delegate` `references/attempt-groups.md`, section 3.3). With three or
+    more accepted attempts, pass `ranking` covering all accepted attempts. If
+    `select_attempt` reports a newer counting group, follow its next step; if
+    `get_task` showed a newer group abandoned with no attempt, `select_attempt`
+    names the earlier selectable group (or inspect `list_groups(task: "<ref>")`).
 - **Attempt group selected, chosen attempt not yet merged.** Do not record
   another selection unless overturning the choice. If `chosen` is an attempt
-  id, open, review and merge the PR from its branch
-  `task/<ref>-<group id>-<job id>`, then call `complete` (state `done`) so
-  `autobahn-client` deletes the chosen and not-chosen group branches and
-  clean worktrees (check `git.warnings`). If `chosen` is `null`, the task is
-  in `ready`; dispatch a new group (alternating worker order), dispatch a
-  single worker, or `pickup` the task.
+  id, open, review and merge the PR from its `code.branch`
+  (`task/<ref>-<group id>-<job id>`, lowercase `<ref>`), then call `complete`
+  (state `done`) so `autobahn-client` deletes the chosen and not-chosen group
+  branches and clean worktrees (check `git.warnings`). If `chosen` is `null`,
+  the task is in `ready`; dispatch a new group (alternating worker order),
+  dispatch a single worker, or `pickup` the task.
 
 - **Running.** Keep it watched until it ends: `wait_job` in the foreground
   with `timeout_seconds` under 120, repeated (the `delegate` skill,

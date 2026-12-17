@@ -89,9 +89,10 @@ From the moment the person asks to suspend:
      `abandoned`), `base_commit`, and any `needs_lead`, `last_error` or
      `abandon_reason`;
    - each slot: slot index, worker, slot state (`planned`, `claimed`,
-     `ended`, `canceled`, `replaced`), `job_id`, `attempt` id, branch
-     (`task/<ref>-<group id>-<job id>`), outcome, newest review verdict (or
-     `unreviewed`), and any non-`server` `sibling_refs` findings;
+     `ended`, `canceled`, `replaced`), `job_id`, `attempt` id, `code.branch`
+     (`task/<ref>-<group id>-<job id>`, lowercase `<ref>`), outcome, newest
+     review verdict (or `unreviewed`), and any non-`server` `sibling_refs`
+     findings;
    - selection status: `none` yet, or `chosen` attempt id (or `null`),
      ranking tiers, and whether the chosen branch is merged and completed;
    - which worker ran in slot 0 of the latest group (when comparing workers

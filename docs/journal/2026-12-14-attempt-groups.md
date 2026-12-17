@@ -623,48 +623,48 @@ to `0.4.14`.
 
 - `delegate/SKILL.md` adds tool-table entries for `list_groups`, `get_group`,
   `add_group_jobs`, `abandon_group` (`autobahn`) and `select_attempt`
-  (`autobahn-client`), and section 3 ("Attempt groups") covering group
-  dispatch (`workers`, `samples`, `base`, `handoff`, `repo_url`), watching
-  and `needs_lead` recovery, extending or re-running failed slots (`dispatch`
-  with `group` and `workers`/`replaces`, or `add_group_jobs`), canceling or
-  abandoning (`cancel_job` with a group id, or `abandon_group`), reviewing
-  each attempt from its `task/<ref>-<group id>-<job id>` branch in a detached
-  worktree without `pickup` (including `sibling_refs` trajectory checks),
-  calling `autobahn-client`'s `select_attempt` (defaulting `agent` to
-  `--agent`, preferring Codex `_meta["x-codex-turn-metadata"].model`, refused
-  in `AUTOBAHN_WORKER`, deleting no branches) and handling newer-group and
-  `earlier_selectable_group` refusals (AB-593), merging only after
-  `select_attempt`, and letting `complete` delete chosen and not-chosen group
-  branches and clean worktrees. All three 2026-12-14 owner rules are encoded:
-  alternate worker order between groups, never merge a group attempt before
-  `select_attempt`, and rank all accepted attempts when three or more are
-  accepted.
+  (`autobahn-client`), plus section 3 ("Attempt groups") summarizing the
+  workflow and all three 2026-12-14 owner rules (alternate worker order
+  between groups, never merge a group attempt before `select_attempt`, and
+  rank all accepted attempts when three or more are accepted) and pointing
+  to `plugins/autobahn-skills/skills/delegate/references/attempt-groups.md`
+  for the full procedure (group dispatch with `workers`/`samples`/`base`/
+  `handoff`/`repo_url`, watching and `needs_lead` recovery — separating
+  stalled `claimed` slot replacement/abandonment from `dispatch(task, group)`
+  alone — extending or re-running failed slots, canceling or abandoning,
+  reviewing each attempt from its lowercase-`<ref>` `code.branch`
+  `task/<ref>-<group id>-<job id>` in a detached worktree without `pickup`
+  including `sibling_refs` trajectory checks, calling `autobahn-client`'s
+  `select_attempt` and handling newer-group and `earlier_selectable_group`
+  refusals from AB-593, merging only after `select_attempt`, and letting
+  `complete` delete chosen and not-chosen group branches and clean
+  worktrees). Keeping the detailed procedure in
+  `references/attempt-groups.md` keeps `delegate/SKILL.md`'s body under
+  Antigravity's 24,000-byte skill load limit (`agy plugin validate` initially
+  warned at 31,602 bytes before the split).
 - `lead-suspend/SKILL.md` and `lead-resume/SKILL.md` add `list_groups` and
   `get_group` (plus `select_attempt`, `add_group_jobs`, `abandon_group`, and
   `cancel_job` in `lead-resume`), an `## Attempt groups` handoff template
   section recording group state, per-slot jobs/branches/outcomes/reviews,
   `sibling_refs`, selection status, and the latest slot-0 worker for
   alternating order, and resume steps for open, unselected, and
-  selected-unmerged groups.
+  selected-unmerged groups (redirecting attempt-group tasks before the
+  single-worker later-job skip, and scoping `replaces` re-runs to `finished`
+  groups).
 - `crates/autobahn-client/tests/skill.rs` adds
+  `every_skill_body_fits_antigravity_limit` (guarding the 24,000-byte body
+  limit across every skill) and
   `attempt_group_skills_state_their_tools_and_rules`, checking the tool-table
-  server bindings and core attempt-group rules across all three skills. Nine
-  mutations (moving `select_attempt` to `autobahn`, dropping `list_groups`,
-  breaking each of the three owner rules, dropping
-  `earlier_selectable_group`, renaming `## Attempt groups` in `lead-suspend`,
-  inverting `without pickup` in `lead-resume`, and mismatching the
-  Antigravity manifest version) each failed `cargo test --locked -p
-  autobahn-client --test skill`.
-- Blind-reader check: a fresh `research` subagent given only
-  `delegate/SKILL.md` accurately described dispatching a two-worker group
-  with alternating worker order, watching and re-running a failed slot with
-  `replaces`, reviewing both branches without `pickup`, inspecting
-  `sibling_refs`, calling `select_attempt` (2 vs. 3+ accepted attempts)
-  before merging, and cleaning up via `complete`. Its clarity findings
-  (trajectory path `<state_dir>/jobs/<job id>/trajectory/` and where to
-  record findings, `group.base_commit` and `default_branch_commit`, not
-  editing task text with `update_task` while a group is `open`, `replaces`
-  reopening a `finished` group, `0–2` `ranking` defaults, server-enforced
-  all-reviewed precondition, `repo_path` on `review_tier`/`complete`, and
-  that a first `chosen: null` selection writes no handoff) were incorporated
-  into `delegate/SKILL.md`.
+  server bindings, core attempt-group rules, `references/attempt-groups.md`
+  procedure details, and lead-resume ordering across all three skills.
+- Blind-reader checks: two independent fresh `research` subagents (one during
+  implementation, one during lead review) given only the delegate skill text
+  accurately described dispatching a two-worker group with alternating worker
+  order, watching and re-running a failed slot with `replaces`, reviewing
+  both branches without `pickup`, inspecting `sibling_refs`, calling
+  `select_attempt` (2 vs. 3+ accepted attempts) before merging, and cleaning
+  up via `complete`. Their clarity findings and four adversarial review
+  findings (stalled `claimed` slot recovery, `abandon_group` lease refusal
+  wording on `finished` groups, scoping `replaces` to `finished` groups in
+  `lead-resume`, and ordering the attempt-group redirect before the
+  single-worker later-job skip in `lead-resume`) were folded in.

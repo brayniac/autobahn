@@ -97,7 +97,8 @@ package when that version is new.
 
 - autobahn-skills 0.4.14: `delegate`, `lead-suspend` and `lead-resume` add
   procedures and handoff fields for stage 1 attempt groups (AB-542).
-  `delegate` adds section 3 covering group dispatch (`workers`/`samples`),
+  `delegate` adds section 3 and `references/attempt-groups.md` covering
+  group dispatch (`workers`/`samples`),
   extending or re-running failed slots (`dispatch` with `group` and
   `workers`/`replaces`, or `add_group_jobs`), canceling or abandoning
   (`cancel_job` with a group id, or `abandon_group`), reviewing each attempt

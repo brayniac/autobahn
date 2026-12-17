@@ -238,6 +238,33 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+const DELEGATE_ATTEMPT_GROUPS: &str =
+    include_str!("../../../plugins/autobahn-skills/skills/delegate/references/attempt-groups.md");
+
+/// Antigravity truncates any skill body past 24,000 bytes (`agy plugin
+/// validate`). Keep every skill's SKILL.md body within that limit, moving
+/// detailed procedures into `references/*.md` when needed.
+#[test]
+fn every_skill_body_fits_antigravity_limit() {
+    const MAX_BODY_BYTES: usize = 24_000;
+    for (name, skill) in SKILLS
+        .iter()
+        .map(|(n, s, _)| (*n, *s))
+        .chain(std::iter::once(("experiment", EXPERIMENT)))
+    {
+        let body = skill
+            .strip_prefix("---\n")
+            .and_then(|s| s.split_once("\n---\n"))
+            .map(|(_, b)| b)
+            .unwrap_or_else(|| panic!("{name}: SKILL.md starts with a frontmatter block"));
+        assert!(
+            body.len() <= MAX_BODY_BYTES,
+            "{name}/SKILL.md body is {} bytes (limit {MAX_BODY_BYTES}); move detail to references/",
+            body.len()
+        );
+    }
+}
+
 /// The delegate and lead skills state the attempt-group tools, procedure
 /// (without `pickup`, client `select_attempt` wrapper, `earlier_selectable_group`,
 /// `complete` cleanup) and all three owner rules (AB-542).
@@ -288,15 +315,29 @@ fn attempt_group_skills_state_their_tools_and_rules() {
         .expect("delegate skill has an Attempt groups section");
     let group_norm = collapse_ws(group_section);
     for must in [
+        "references/attempt-groups.md",
         "Alternate worker order between groups",
         "Never merge a group attempt before `select_attempt`",
         "With three or more accepted attempts, rank all of them",
+        "task/<ref>-<group id>-<job id>",
+        "Do not call `pickup` to review a group's attempts",
+    ] {
+        assert!(
+            group_norm.contains(must),
+            "delegate Attempt groups section lacks {must:?}"
+        );
+    }
+
+    let ref_norm = collapse_ws(DELEGATE_ATTEMPT_GROUPS);
+    for must in [
         "task/<ref>-<group id>-<job id>",
         "`workers`",
         "`samples`",
         "`replaces`",
         "`add_group_jobs`",
         "`abandon_group`",
+        "`dispatch(task, group)` alone is refused",
+        "on a `finished` group, it is refused while the task has a lease",
         "Do not call `pickup` to review a group's attempts",
         "defaults `agent` to the client's configured `--agent`",
         "x-codex-turn-metadata",
@@ -308,8 +349,8 @@ fn attempt_group_skills_state_their_tools_and_rules() {
         "--force-with-lease",
     ] {
         assert!(
-            group_norm.contains(must),
-            "delegate Attempt groups section lacks {must:?}"
+            ref_norm.contains(must),
+            "delegate references/attempt-groups.md lacks {must:?}"
         );
     }
 
@@ -341,10 +382,22 @@ fn attempt_group_skills_state_their_tools_and_rules() {
         "Never merge a group attempt before `select_attempt`",
         "With three or more accepted attempts, pass `ranking` covering all accepted attempts",
         "alternate the order of `workers` relative to the previous group",
+        "On a `finished` group, if a slot failed for a reason outside the worker",
+        "references/attempt-groups.md",
     ] {
         assert!(
             resume_norm.contains(must),
             "lead-resume skill lacks {must:?}"
         );
     }
+    let group_redirect_pos = resume_norm
+        .find("handle it under the **Attempt group** bullets below")
+        .expect("lead-resume redirects attempt groups");
+    let later_job_skip_pos = resume_norm
+        .find("for a single-worker job, skip it if a later job or attempt exists")
+        .expect("lead-resume scopes later-job skip to single-worker jobs");
+    assert!(
+        group_redirect_pos < later_job_skip_pos,
+        "lead-resume must redirect attempt groups before skipping on a later job/attempt"
+    );
 }
