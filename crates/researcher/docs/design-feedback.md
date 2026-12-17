@@ -6,7 +6,8 @@ v11 (`posted`, `feedback`), `match post`, `match feedback`, and `daily.sh`
 running them when `[autobahn] post_from` is set. So does step 3,
 `match labels --from-feedback`, which writes the answers as a labels file for
 `match eval`. Of the web pages, the progress-by-day page and the papers page exist
-("Web UI" below). The rest of the feedback loop and the other pages do not.
+("Web UI" below). The run status, paper, digest and feedback pages shipped in
+autobahn-server 0.1.30, under `/research`. The recall sample does not exist.
 The 2026-12-16 owner decision moves the later portal views into
 `autobahn-server`'s Svelte web UI over a read-only JSON API in `researcher
 serve` and drops the unauthenticated web feedback form; see
@@ -413,11 +414,11 @@ with FTS5 if that becomes too slow.
 2. The progress-by-day page: built, from the schema-11 tables.
 3. `match labels --from-feedback`: built.
 4. The papers list and search page: built, with no schema change.
-5. `runs` and `/api/v1/runs`, plus the Runs/Mirror section on `/research` in
-   `autobahn-server` (updated scope in
+5. Built: `runs` and `/api/v1/runs`, plus the Runs/Mirror section on
+   `/research` in `autobahn-server` (updated scope in
    [docs/research-portal.md](../../../docs/research-portal.md)).
-6. Digest, paper detail, and feedback/precision JSON endpoints in `researcher
-   serve` and Svelte pages in `autobahn-server`, linking to `autobahn`'s
+6. Built: digest, paper detail, and feedback/precision JSON endpoints in
+   `researcher serve` and Svelte pages in `autobahn-server`, linking to `autobahn`'s
    proposed-task inbox in place of the web feedback form (updated scope in
    [docs/research-portal.md](../../../docs/research-portal.md)).
 7. The recall sample, once leads are answering flags.

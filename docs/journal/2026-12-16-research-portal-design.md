@@ -1,7 +1,7 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-16
-updated: 2026-12-16
+updated: 2026-12-17
 task: AB-1170
 branch: task/ab-1170
 prs: []
@@ -27,13 +27,25 @@ of `autobahn`'s proposed-task inbox.
 
 ## Current result
 
-Design written in `docs/research-portal.md` and cross-referenced from
-`crates/researcher/docs/design-feedback.md`. Every cited file path, route,
-table, symbol, and existing measurement was checked against the live tree at
-`8c48be34`. Design-only change; no Rust or Svelte code was modified. Outcome
-open: the implementation tasks (P1, P2a, P2b, updated `AB-576`, updated
-`AB-577a`/`AB-577b`, and the deployment follow-up) are specified in
-`docs/research-portal.md` section 6 for the lead to file/update.
+Shipped. The design is `docs/research-portal.md` (be5a35e1, #199). Every item
+of its section 6 has landed:
+
+| Item | Change |
+| --- | --- |
+| P1: `researcher serve` JSON API v1 | 4d1723b1 (#201, AB-1229) |
+| P2a: `--researcher-url`, `/research`, `/research/day/{date}` | bf85ac89 (#205, AB-1230) |
+| P2b: `/research/papers` | ae634243 (#212, AB-1232) |
+| Paper detail, digest and feedback API | b267e364 (#206, AB-1231) |
+| Paper detail, digest and feedback pages | 16c695db (#214, AB-577) |
+| `runs` table, `/api/v1/runs`, run status on `/research` | 65147360 (#217, AB-576) |
+| READMEs: the setting and the pages | the change that closes this entry (AB-1233) |
+
+They were released in autobahn-server 0.1.30 and researcher 0.9.5, and turned
+on with `AUTOBAHN_RESEARCHER_URL` on the production server on 2026-12-17.
+Verified there on that day with `curl -s -o /dev/null -w '%{http_code}'`:
+`/research`, a day, the paper list, one paper, the digest and feedback pages
+each give 200, and so do `/`, `/usage` and `/p/AB`. `curl -s` on
+`/research.json` returns 17 profiles.
 
 ## Decisions (and why)
 
@@ -110,20 +122,4 @@ open: the implementation tasks (P1, P2a, P2b, updated `AB-576`, updated
 
 ## Left to do
 
-Implementation tasks specified in `docs/research-portal.md` section 6 (for the
-lead to file/update):
-
-- P1: `researcher serve` JSON API v1 (`health`, `overview`, `day/{date}`,
-  `papers`) + `tiny_http` concurrency cap and `progress_handler` timeouts.
-- P2a: `autobahn-server` `--researcher-url`, `ResearchClient`,
-  `Service::task_states_by_refs`, `Research` nav tab, `/research` and
-  `/research/day/{date}` Svelte pages + contract tests.
-- P2b: `autobahn-server` `/research/papers` Svelte page.
-- `AB-576` (updated): `runs` table (schema v12), `judge`/`daily.sh`/`mirror`
-  recording, `/api/v1/runs`, and Runs/Mirror section in `Research.svelte`.
-- `AB-577a` + `AB-577b` (updated): `/api/v1/papers/{*id}`, `/api/v1/digest`,
-  `/api/v1/feedback` and corresponding Svelte pages (`ResearchPaper.svelte`,
-  `ResearchDigest.svelte`, `ResearchFeedback.svelte`), replacing the web
-  feedback form with inbox links.
-- Operational follow-up: configure `AUTOBAHN_RESEARCHER_URL` in
-  `/etc/autobahn/server.env` and update READMEs.
+Nothing. The write API (AB-565) is separate work.

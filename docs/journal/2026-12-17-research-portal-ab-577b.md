@@ -191,7 +191,5 @@ vitest/`dist.test.ts` tests.
 
 ## Left to do
 
-Remaining portal phases in `docs/research-portal.md` Section 6:
-- `AB-576`: `runs` table, `/api/v1/runs`, and Runs/Mirror section on `/research`.
-- Operational follow-up: set `AUTOBAHN_RESEARCHER_URL` in `/etc/autobahn/server.env`
-  and update crate READMEs.
+Nothing: the later phases and the deployment are done. See
+[the design entry](2026-12-16-research-portal-design.md).

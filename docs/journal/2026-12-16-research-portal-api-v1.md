@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-16
-updated: 2026-12-16
+updated: 2026-12-17
 task: AB-1229
 branch: task/ab-1229
 prs: []
@@ -128,11 +128,5 @@ starvation, runaway SQLite scans, and post-panic connection poisoning.
 
 ## Left to do
 
-Unblocks the next steps in `docs/research-portal.md` Section 6:
-- `P2a`: `autobahn-server` `--researcher-url`, `ResearchClient`, batch task join,
-  `Research` nav tab, `/research` and `/research/day/{date}` Svelte pages +
-  cross-crate contract tests.
-- `P2b`: `autobahn-server` `/research/papers` Svelte page.
-- `AB-576`: `runs` table and `/api/v1/runs`.
-- `AB-577a` / `AB-577b`: `/api/v1/papers/{*id}`, `/api/v1/digest`,
-  `/api/v1/feedback` and corresponding Svelte views.
+Nothing: the later phases and the deployment are done. See
+[the design entry](2026-12-16-research-portal-design.md).

@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-15
-updated: 2026-12-15
+updated: 2026-12-17
 task: AB-1084
 branch: task/ab-1084
 prs: []
@@ -67,6 +67,6 @@ The weights were set before the corpus was first measured and were not tuned on 
 
 ## Left to do
 
-- Items 6 to 13 of `docs/memory.md` Section 10. Item 7 makes the client fetch and send what this stores.
+- Later tasks: see [the design entry](2026-12-14-shared-memory.md).
 - Recall on real memories is not measured. There are none yet.
 - Between the expiry of a lease that hides memories and the next claim, the actor can read them. The supervisor renews leases, so this needs a lapse. Reopen before Stage 2 if attempts show one.

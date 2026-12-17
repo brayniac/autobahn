@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-16
-updated: 2026-12-16
+updated: 2026-12-17
 task: AB-1086
 branch: task/ab-1086
 prs: []
@@ -57,5 +57,5 @@ Wire `autobahn-client`'s `pickup`, `dispatch`, and `attempt_groups` to fetch sha
 
 ## Left to do
 
-- Tasks 8–13 of `docs/memory.md` Section 10: Stage 1 targeted replay experiment (Task 8), `memory-import` (Task 9), `memory-sync` (Task 10), hooks/skills/auto-memory disable (Task 11), Stage 2 holdout and `memory-report` (Task 12), and `export` (Task 13).
+- Later tasks: see [the design entry](2026-12-14-shared-memory.md).
 - Verify equivalent MCP isolation checks for Codex and Antigravity (`agy`) before enabling memory delivery to those workers.

@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-16
-updated: 2026-12-16
+updated: 2026-12-17
 task: AB-1230
 branch: task/ab-1230
 prs: []
@@ -165,11 +165,5 @@ contract tests.
 
 ## Left to do
 
-Unblocks the next steps in `docs/research-portal.md` Section 6:
-- `P2b`: `/research/papers` and `/research/papers.json` Svelte page.
-- `AB-576`: `runs` table, `/api/v1/runs`, and Runs/Mirror section in
-  `Research.svelte`.
-- `AB-577a` / `AB-577b`: `/api/v1/papers/{*id}`, `/api/v1/digest`,
-  `/api/v1/feedback` and corresponding Svelte views.
-- Operational follow-up: configure `AUTOBAHN_RESEARCHER_URL` in
-  `/etc/autobahn/server.env` and update READMEs.
+Nothing: the later phases and the deployment are done. See
+[the design entry](2026-12-16-research-portal-design.md).

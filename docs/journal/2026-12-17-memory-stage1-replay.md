@@ -23,7 +23,8 @@ bars are `docs/memory.md` Section 9, "Stage 1".
 No-go. The candidates were counted and the cost was estimated. No replay ran,
 so whether a memory stops a repeated failure is not known. On 2026-12-17 the
 owner decided not to run the replay, and canceled Memory 9 to 12 (AB-1088 to
-AB-1091), which waited for it.
+AB-1091), which waited for it, and Memory 13 (AB-1092), which has little use
+while delivery is off.
 
 Why the replay was not worth its cost:
 
@@ -54,7 +55,8 @@ could have stopped the experiment early.
 
 Reopen when at least 15 past rejections have as their main reason a fact that
 the worker could not read in the repository or its instruction files, and that
-a command cannot check.
+a command cannot check. Memory 13 does not depend on the replay: reopen it when
+delivery is turned on, or when someone needs memories in the export.
 
 What is already built stays: the memory tables, the MCP tools, memories in
 `search_knowledge`, `project_brief` and `attention`, the context endpoint, the
@@ -149,5 +151,3 @@ or `0`, and `NONE` with either switch.
 
 - AB-1242: the pre-handoff check for line width, journal, CHANGELOG, fmt and
   clippy.
-- Task 13 of `docs/memory.md` (memories in `autobahn-server export`, AB-1092)
-  does not depend on this result and is not built.

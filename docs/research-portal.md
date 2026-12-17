@@ -1,6 +1,7 @@
 # Design: Research portal in the autobahn web UI
 
-Status: proposed, 2026-12-16 (AB-1170).
+Status: shipped in autobahn-server 0.1.30 and researcher 0.9.5 (design AB-1170,
+2026-12-16; `docs/journal/2026-12-16-research-portal-design.md`).
 
 Owner decision (2026-12-16): unify the research portal into `autobahn-server`'s
 Svelte web UI using **Option B**:
