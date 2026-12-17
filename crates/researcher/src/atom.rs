@@ -4,6 +4,7 @@
 //! The shapes handled here come from live captures in `tests/fixtures/atom/`;
 //! see the README there for what each capture showed.
 
+use anyhow::{Result, bail};
 use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::rss::split_version;
@@ -250,6 +251,114 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Archives whose papers carry only the bare archive name (no `.CAT`
+/// subcategory). On `export.arxiv.org/api/query`, `cat:<arch>.*` returns zero
+/// results for these; `cat:<arch>` must be queried instead.
+const SINGLE_CATEGORY_ARCHIVES: &[&str] = &[
+    "gr-qc", "hep-ex", "hep-lat", "hep-ph", "hep-th", "math-ph", "nucl-ex", "nucl-th", "quant-ph",
+];
+
+/// Archives whose papers always carry a `.CAT` subcategory (`cat:<arch>` alone
+/// returns zero results on `export.arxiv.org/api/query`).
+const SUBCATEGORY_ONLY_ARCHIVES: &[&str] =
+    &["cs", "econ", "eess", "math", "q-bio", "q-fin", "stat"];
+
+/// Full OAI-PMH `physics` group expression matching `plan::PHYSICS_ARCHIVES`.
+const PHYSICS_GROUP_QUERY: &str = "(cat:astro-ph OR cat:astro-ph.* OR cat:cond-mat OR cat:cond-mat.* \
+     OR cat:gr-qc OR cat:hep-ex OR cat:hep-lat OR cat:hep-ph OR cat:hep-th OR cat:math-ph \
+     OR cat:nlin OR cat:nlin.* OR cat:nucl-ex OR cat:nucl-th OR cat:physics OR cat:physics.* \
+     OR cat:quant-ph)";
+
+fn archive_query(archive: &str) -> String {
+    if SINGLE_CATEGORY_ARCHIVES.contains(&archive) {
+        format!("cat:{archive}")
+    } else if SUBCATEGORY_ONLY_ARCHIVES.contains(&archive) {
+        format!("cat:{archive}.*")
+    } else {
+        // Covers archives with both subcategories and pre-2009 bare-archive
+        // papers (`astro-ph`, `cond-mat`, `nlin`, `physics`) as well as any
+        // future archive whose subcategory structure is unknown.
+        format!("(cat:{archive} OR cat:{archive}.*)")
+    }
+}
+
+fn single_set_query(spec: &str) -> Result<String> {
+    if spec.is_empty()
+        || !spec
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_'))
+    {
+        bail!("invalid arXiv set for Atom query: {spec:?}");
+    }
+    if spec.contains(':') {
+        let parts: Vec<&str> = spec.split(':').collect();
+        if parts.iter().any(|p| p.is_empty() || p.contains('.')) {
+            bail!("invalid arXiv set for Atom query: {spec:?}");
+        }
+        return match parts.as_slice() {
+            [_, archive] => Ok(archive_query(archive)),
+            [_, archive, category] => Ok(format!("cat:{archive}.{category}")),
+            _ => bail!("invalid arXiv set for Atom query: {spec:?}"),
+        };
+    }
+    if spec == "physics" {
+        return Ok(PHYSICS_GROUP_QUERY.to_string());
+    }
+    if spec.contains('.') {
+        if spec.starts_with('.') || spec.ends_with('.') || spec.contains("..") {
+            bail!("invalid arXiv set for Atom query: {spec:?}");
+        }
+        return Ok(format!("cat:{spec}"));
+    }
+    Ok(archive_query(spec))
+}
+
+/// Build the Atom API `search_query` category clause for a `--set` value.
+///
+/// Accepts OAI-PMH set specs (`cs`, `physics`, `cs:cs`, `cs:cs:DC`,
+/// `physics:astro-ph`, `physics:quant-ph`), native categories (`cs.DC`,
+/// `quant-ph`), and `+`-joined compound specs (`cs+stat`).
+pub fn category_query(set: &str) -> Result<String> {
+    let trimmed = set.trim();
+    if trimmed.is_empty() {
+        bail!("invalid arXiv set for Atom query: {set:?}");
+    }
+    if !trimmed.contains('+') {
+        return single_set_query(trimmed);
+    }
+    let mut clauses = Vec::new();
+    for part in trimmed.split('+') {
+        if part.is_empty() {
+            bail!("invalid arXiv set for Atom query: {set:?}");
+        }
+        clauses.push(single_set_query(part)?);
+    }
+    Ok(format!("({})", clauses.join(" OR ")))
+}
+
+/// Build an Atom API `search_query` matching `set` and v1 `submittedDate`
+/// within `[start_minute, end_minute]` (inclusive UTC minute-of-day, `0..1440`)
+/// on `day`.
+///
+/// Live probes against `export.arxiv.org/api/query` (2026-12-17) showed that
+/// `lastUpdatedDate:[...]` is rewritten server-side to `submittedDate`, and
+/// that timestamps are truncated to 12-digit UTC minutes (`YYYYMMDDHHMM`).
+pub fn date_window_query(
+    set: &str,
+    day: NaiveDate,
+    start_minute: u16,
+    end_minute: u16,
+) -> Result<String> {
+    if start_minute > end_minute || end_minute >= 1440 {
+        bail!("invalid minute window [{start_minute}, {end_minute}] for {day}");
+    }
+    let cat = category_query(set)?;
+    let date = day.format("%Y%m%d");
+    let start = format!("{date}{:02}{:02}", start_minute / 60, start_minute % 60);
+    let end = format!("{date}{:02}{:02}", end_minute / 60, end_minute % 60);
+    Ok(format!("{cat} AND submittedDate:[{start} TO {end}]"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,5 +528,128 @@ mod tests {
             parse_feed(r#"<?xml version="1.0"?><rss version="2.0"><channel/></rss>"#),
             Err(ParseError::Unexpected)
         ));
+    }
+
+    #[test]
+    fn captured_date_window_pages_parse_non_overlapping_results_and_totals() {
+        let p1 = parse_feed(&fixture("atom_search_cs_2026-12-15_page1_2026-12-17.txt")).unwrap();
+        assert_eq!(p1.total_results, Some(885));
+        assert_eq!(p1.start_index, Some(0));
+        assert_eq!(p1.items_per_page, Some(5));
+        assert_eq!(
+            p1.updated,
+            Some(Utc.with_ymd_and_hms(2026, 12, 17, 16, 55, 13).unwrap())
+        );
+        assert!(p1.skipped.is_empty());
+        assert_eq!(p1.entries.len(), 5);
+        assert_eq!(p1.entries[0].id, "2612.23471");
+        // Cross-listed entry: primary is stat.ML, matched cat:cs.* via cs.LG.
+        assert_eq!(p1.entries[3].id, "2612.23478");
+        assert_eq!(p1.entries[3].primary_category, "stat.ML");
+        assert!(p1.entries[3].categories.contains(&"cs.LG".to_string()));
+
+        let p2 = parse_feed(&fixture("atom_search_cs_2026-12-15_page2_2026-12-17.txt")).unwrap();
+        assert_eq!(p2.total_results, Some(885));
+        assert_eq!(p2.start_index, Some(5));
+        assert_eq!(p2.items_per_page, Some(5));
+        assert!(p2.skipped.is_empty());
+        assert_eq!(p2.entries.len(), 5);
+        let ids1: std::collections::HashSet<&str> =
+            p1.entries.iter().map(|e| e.id.as_str()).collect();
+        for e in &p2.entries {
+            assert!(!ids1.contains(e.id.as_str()), "page overlap on {}", e.id);
+        }
+    }
+
+    #[test]
+    fn captured_empty_and_past_end_date_window_feeds_parse_cleanly() {
+        let empty = parse_feed(&fixture("atom_search_empty_2026-12-17.txt")).unwrap();
+        assert_eq!(empty.total_results, Some(0));
+        assert_eq!(empty.start_index, Some(0));
+        assert_eq!(empty.items_per_page, Some(10));
+        assert!(empty.entries.is_empty());
+        assert!(empty.skipped.is_empty());
+
+        let past_end = parse_feed(&fixture("atom_search_past_end_2026-12-17.txt")).unwrap();
+        assert_eq!(past_end.total_results, Some(26));
+        assert_eq!(past_end.start_index, Some(50));
+        assert_eq!(past_end.items_per_page, Some(5));
+        assert!(past_end.entries.is_empty());
+        assert!(past_end.skipped.is_empty());
+    }
+
+    #[test]
+    fn captured_quant_ph_date_window_parses_single_category_archive() {
+        let feed = parse_feed(&fixture("atom_search_quant_ph_2026-12-15_2026-12-17.txt")).unwrap();
+        assert_eq!(feed.total_results, Some(131));
+        assert_eq!(feed.entries.len(), 5);
+        assert!(feed.skipped.is_empty());
+        assert!(
+            feed.entries
+                .iter()
+                .all(|e| e.primary_category == "quant-ph")
+        );
+    }
+
+    #[test]
+    fn category_query_maps_top_level_colon_single_archive_physics_and_compound_sets() {
+        assert_eq!(category_query("cs").unwrap(), "cat:cs.*");
+        assert_eq!(category_query("stat").unwrap(), "cat:stat.*");
+        assert_eq!(category_query("math").unwrap(), "cat:math.*");
+        assert_eq!(category_query("cs:cs").unwrap(), "cat:cs.*");
+        assert_eq!(category_query("cs:cs:DC").unwrap(), "cat:cs.DC");
+        assert_eq!(category_query("cs.DC").unwrap(), "cat:cs.DC");
+        assert_eq!(category_query("quant-ph").unwrap(), "cat:quant-ph");
+        assert_eq!(category_query("physics:quant-ph").unwrap(), "cat:quant-ph");
+        assert_eq!(
+            category_query("physics:astro-ph").unwrap(),
+            "(cat:astro-ph OR cat:astro-ph.*)"
+        );
+        assert_eq!(
+            category_query("physics:astro-ph:CO").unwrap(),
+            "cat:astro-ph.CO"
+        );
+        assert_eq!(
+            category_query("cs+stat").unwrap(),
+            "(cat:cs.* OR cat:stat.*)"
+        );
+        let phys = category_query("physics").unwrap();
+        assert!(phys.contains("cat:astro-ph.*"), "{phys}");
+        assert!(phys.contains("cat:quant-ph"), "{phys}");
+        assert!(!phys.contains("cat:quant-ph.*"), "{phys}");
+
+        for bad in [
+            "",
+            "  ",
+            "cs/dc",
+            "cs?a=1",
+            "cs#x",
+            "cs:",
+            ":cs",
+            "a:b:c:d",
+            "cs..DC",
+            ".cs",
+            "cs.",
+            "cs+",
+            "+cs",
+            "cs OR all:foo",
+        ] {
+            assert!(category_query(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    #[test]
+    fn date_window_query_formats_twelve_digit_utc_bounds_and_rejects_bad_minutes() {
+        let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        assert_eq!(
+            date_window_query("cs", day, 0, 1439).unwrap(),
+            "cat:cs.* AND submittedDate:[202612150000 TO 202612152359]"
+        );
+        assert_eq!(
+            date_window_query("cs:cs:DC", day, 720, 1439).unwrap(),
+            "cat:cs.DC AND submittedDate:[202612151200 TO 202612152359]"
+        );
+        assert!(date_window_query("cs", day, 720, 719).is_err());
+        assert!(date_window_query("cs", day, 0, 1440).is_err());
     }
 }

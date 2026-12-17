@@ -405,10 +405,12 @@ impl Harvester {
     }
 
     /// GET and read the body, with retries. Honours `Retry-After` (seconds
-    /// or HTTP-date) on 503 and 429; retries other 5xx, transport errors and
-    /// body read errors with linear backoff. Fails with [`Unreachable`] when
-    /// retries run out, `Retry-After` exceeds the maximum wait, or the
-    /// server answers 401, 403 or 404.
+    /// or HTTP-date) on 503 and 429, flooring every retry wait at `self.delay`
+    /// so `Retry-After: 0` or a past HTTP-date never fires an immediate
+    /// unpaced retry; retries other 5xx, transport errors and body read errors
+    /// with linear backoff. Fails with [`Unreachable`] when retries run out,
+    /// `Retry-After` exceeds the maximum wait, or the server answers 401, 403
+    /// or 404.
     fn get(&self, url: &Url) -> Result<String> {
         let mut attempt = 0;
         loop {
@@ -459,7 +461,7 @@ impl Harvester {
                 }
                 .into());
             }
-            let wait = wait.min(self.max_wait);
+            let wait = wait.max(self.delay).min(self.max_wait);
             warn!(attempt, error = %last, wait_secs = wait.as_secs(), "retrying");
             sleep(wait);
         }
@@ -572,6 +574,8 @@ pub struct FetchReport {
     pub stale: Vec<(String, NaiveDate)>,
     /// Set when the run ended early because the endpoint was unreachable.
     pub aborted: Option<String>,
+    /// `(set, day)` pairs completed in this run.
+    pub completed: Vec<(String, NaiveDate)>,
 }
 
 /// How long a stored `ListSets` answer is used before `fetch` asks again.
@@ -708,6 +712,7 @@ pub fn run_fetch(
                     Ok(Some(as_of)) => {
                         info!(set, %day, "no records in the set's day; its subsets are not requested");
                         db.put_harvest(Slot::Set(set), day, 0, 0, Some(as_of), None, Utc::now())?;
+                        report.completed.push((set.clone(), day));
                         let state =
                             day_state(db.harvest_row(set, day)?.as_ref(), plan.refresh_days);
                         if state == DayState::Unrefreshed
@@ -759,6 +764,8 @@ pub fn run_fetch(
                             report
                                 .incomplete
                                 .push(format!("{name} {day}: {} records skipped", r.skipped));
+                        } else if subsets.is_empty() {
+                            report.completed.push((set.clone(), day));
                         }
                     }
                     Err(e) => {
@@ -779,15 +786,18 @@ pub fn run_fetch(
                         records,
                         skipped,
                         as_of,
-                    } => db.put_harvest(
-                        Slot::Set(set),
-                        day,
-                        records as usize,
-                        skipped as usize,
-                        Some(as_of),
-                        None,
-                        now,
-                    )?,
+                    } => {
+                        db.put_harvest(
+                            Slot::Set(set),
+                            day,
+                            records as usize,
+                            skipped as usize,
+                            Some(as_of),
+                            None,
+                            now,
+                        )?;
+                        report.completed.push((set.clone(), day));
+                    }
                     SetDay::Incomplete {
                         records,
                         skipped,

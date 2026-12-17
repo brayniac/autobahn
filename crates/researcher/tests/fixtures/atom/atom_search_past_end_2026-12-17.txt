@@ -1,0 +1,27 @@
+# received: 2026-12-17T16:56:31Z
+# url: https://export.arxiv.org/api/query?search_query=cat%3Acs.DC+AND+submittedDate%3A%5B202612150000+TO+202612152359%5D&start=50&max_results=5&sortBy=submittedDate&sortOrder=ascending
+HTTP/2 200 
+via: 1.1 google, 1.1 varnish, 1.1 varnish, 1.1 varnish
+server: Google Frontend
+content-type: application/atom+xml; charset=utf-8
+x-cloud-trace-context: aa8401c014abe785daa6180db1b2c90c
+accept-ranges: bytes
+age: 0
+date: Thu, 17 Dec 2026 16:56:32 GMT
+x-served-by: cache-lga-kjfk8660020-LGA, cache-lga-kjfk8660020-LGA, cache-lga-kjfk8660020-LGA, cache-bfi-kbfi7400031-BFI
+x-cache: MISS, MISS, MISS
+x-cache-hits: 0, 0, 0
+x-timer: S1797526592.869672,VS0,VE209
+strict-transport-security: max-age=300
+content-length: 795
+
+<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns="http://www.w3.org/2005/Atom">
+  <id>https://arxiv.org/api/63ioetxT5Nsf6XawvDjeuuZ14ZA</id>
+  <title>arXiv Query: search_query=cat:cs.DC AND submittedDate:"202612150000 TO 202612152359"&amp;id_list=&amp;start=50&amp;max_results=5</title>
+  <updated>2026-12-17T16:56:32Z</updated>
+  <link href="https://arxiv.org/api/query?search_query=cat:cs.DC+AND+submittedDate:%22202612150000+TO+202612152359%22&amp;start=50&amp;max_results=5&amp;id_list=" type="application/atom+xml"/>
+  <opensearch:itemsPerPage>5</opensearch:itemsPerPage>
+  <opensearch:totalResults>26</opensearch:totalResults>
+  <opensearch:startIndex>50</opensearch:startIndex>
+</feed>

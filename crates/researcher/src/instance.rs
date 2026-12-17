@@ -9,7 +9,8 @@
 //! digest = "digest"
 //! logs = "logs"
 //! # Paper source: OAI-PMH harvests (the default; `source = "oai"` says so
-//! # explicitly), RSS daily ingest (`source = "rss"`), or another instance's `serve`:
+//! # explicitly), RSS daily ingest (`source = "rss"`), Atom API date-window
+//! # backfill (`source = "atom"`), or another instance's `serve`:
 //! from = "http://producer.example:8095"
 //!
 //! [judge]
@@ -68,10 +69,13 @@ struct AutobahnConfig {
 /// Where `fetch` gets paper metadata.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Source {
-    /// Harvest arXiv over OAI-PMH.
+    /// Harvest arXiv over OAI-PMH (with automatic Atom API fallback on
+    /// unreachable errors unless `--no-fallback` or `--source oai` is given).
     Oai,
     /// Ingest daily arXiv announcements from RSS with Atom API enrichment.
     Rss,
+    /// Backfill arXiv date windows directly over the Atom API.
+    Atom,
     /// Pull the `/stream` of the `serve` at this base URL.
     Stream(String),
 }
@@ -144,8 +148,9 @@ pub fn resolve(instance: Option<&Path>, o: Overrides) -> Result<Settings> {
         (Some(_), Some(_)) => bail!("{}: set source or from, not both", path.display()),
         (Some("oai") | None, None) => Source::Oai,
         (Some("rss"), None) => Source::Rss,
+        (Some("atom"), None) => Source::Atom,
         (Some(other), None) => bail!(
-            "{}: source must be \"oai\" or \"rss\" (or set from = \"<URL>\" instead): {other:?}",
+            "{}: source must be \"oai\", \"rss\" or \"atom\" (or set from = \"<URL>\" instead): {other:?}",
             path.display()
         ),
         (None, Some(url)) => Source::Stream(
@@ -309,11 +314,19 @@ post_from = "2026-12-15"
     }
 
     #[test]
+    fn atom_source_config_resolves_to_atom() {
+        let d = instance("source = \"atom\"\n");
+        let s = resolve(Some(d.path()), Overrides::default()).unwrap();
+        assert_eq!(s.source, Source::Atom);
+    }
+
+    #[test]
     fn bad_configs_are_rejected() {
         for bad in [
             "typo = 1",
             "source = \"oai\"\nfrom = \"http://x\"",
             "source = \"rss\"\nfrom = \"http://x\"",
+            "source = \"atom\"\nfrom = \"http://x\"",
             "source = \"arxiv\"",
             "from = \"ftp://x\"",
             "[autobahn]\nurl = \"http://x\"",

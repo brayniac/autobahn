@@ -1,0 +1,146 @@
+# received: 2026-12-17T16:55:22Z
+# url: https://export.arxiv.org/api/query?search_query=cat%3Acs.*+AND+submittedDate%3A%5B202612150000+TO+202612152359%5D&start=5&max_results=5&sortBy=submittedDate&sortOrder=ascending
+HTTP/2 200 
+content-type: application/atom+xml; charset=utf-8
+server: Google Frontend
+x-cloud-trace-context: 23999c31df0949fd6b7d3c6b34b5121d
+via: 1.1 google, 1.1 varnish, 1.1 varnish, 1.1 varnish
+accept-ranges: bytes
+age: 0
+date: Thu, 17 Dec 2026 16:55:23 GMT
+x-served-by: cache-lga-kjfk8660021-LGA, cache-lga-kjfk8660021-LGA, cache-lga-kjfk8660044-LGA, cache-bfi-kbfi7400100-BFI
+x-cache: MISS, MISS, MISS
+x-cache-hits: 0, 0, 0
+x-timer: S1797526523.030347,VS0,VE543
+strict-transport-security: max-age=300
+content-length: 12223
+
+<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns="http://www.w3.org/2005/Atom">
+  <id>https://arxiv.org/api/Rly7XhYeNEXhyQtOjZsPdwaxmm0</id>
+  <title>arXiv Query: search_query=cat:cs.* AND submittedDate:"202612150000 TO 202612152359"&amp;id_list=&amp;start=5&amp;max_results=5</title>
+  <updated>2026-12-17T16:55:23Z</updated>
+  <link href="https://arxiv.org/api/query?search_query=cat:cs.*+AND+submittedDate:%22202612150000+TO+202612152359%22&amp;start=5&amp;max_results=5&amp;id_list=" type="application/atom+xml"/>
+  <opensearch:itemsPerPage>5</opensearch:itemsPerPage>
+  <opensearch:totalResults>885</opensearch:totalResults>
+  <opensearch:startIndex>5</opensearch:startIndex>
+  <entry>
+    <id>http://arxiv.org/abs/2612.23481v1</id>
+    <title>Pentarnion Studio: Symbolic and Numerical Computation with Quaternions, Octonions, Clifford Algebras and User-Defined Algebras</title>
+    <updated>2026-12-15T00:10:47Z</updated>
+    <link href="https://arxiv.org/abs/2612.23481v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.23481v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Computations in real algebras, e.g. in Hamilton's quaternions, range from symbolic equation solving and geometric transformations to the numerical solution of ordinary and partial differential equations. A common challenge is to preserve the multiplication law of the algebra across these tasks.
+  We introduce Pentarnion Studio (Studio), an open-source scientific computing environment with its own typed programming language, in which finite-dimensional real algebras are first-class objects. Researchers can select a built-in algebra, e.g. the quaternion, octonion or Clifford algebras, or supply Pentarnion Studio with the multiplication table of their own algebra. The algebra may be noncommutative and nonassociative and can have dimension up to 64. Studio then uses the algebra definition to derive symbolic coordinate equations and Jacobians, generate and compile C++20 code for supported model functions, and visualise results in the declared basis. We demonstrate Studio's capabilities by solving left and right multiplication equations exactly, visualising rotations by quaternion conjugation, and comparing a quaternion-valued trajectory with an analytic solution verified by exact symbolic computation. We also illustrate the effect of bracketing on octonion-valued differential equations and study Clifford-algebra Maxwell waves in one and two spatial dimensions.</summary>
+    <category term="cs.MS" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-12-15T00:10:47Z</published>
+    <arxiv:comment>20 pages, 7 figures, 1 table. Open-source software and computational examples available on GitHub</arxiv:comment>
+    <arxiv:primary_category term="cs.MS"/>
+    <author>
+      <name>Alireza Poshtkohi</name>
+    </author>
+    <author>
+      <name>Susanne Pumplün</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.23484v1</id>
+    <title>Open Perception Error Models for Connected and Autonomous Driving</title>
+    <updated>2026-12-15T00:13:27Z</updated>
+    <link href="https://arxiv.org/abs/2612.23484v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.23484v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Connected and Autonomous Vehicles (CAVs) rely on sensing and perception systems to detect and characterize objects in their surroundings. Modelling the performance of these systems by explicitly reproducing the underlying sensing and perception processes can be computationally demanding. Perception Error Models (PEMs) offer a computationally efficient alternative by statistically characterizing key perception metrics. This paper presents the first openly available set of statistical PEMs for CAVs equipped with three different real-world rooftop LiDAR models. Derived from CARLA-SUMO co-simulations using the Autoware autonomous driving stack, the proposed PEMs characterize object detection probability and confidence, longitudinal and lateral position estimation errors, and heading estimation errors at both the detection and validation stages. The proposed PEMs provide a computationally efficient abstraction of sensing and perception performance that can support a broad range of CAV research and engineering activities including, for example, virtual testing and large-scale simulations. Python and MATLAB implementations of all proposed PEMs are publicly released to facilitate reproducibility and further research.</summary>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.AI" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-12-15T00:13:27Z</published>
+    <arxiv:primary_category term="cs.RO"/>
+    <author>
+      <name>Luca Lusvarghi</name>
+    </author>
+    <author>
+      <name>Miguel Sepulcre</name>
+    </author>
+    <author>
+      <name>Javier Gozalvez</name>
+    </author>
+    <author>
+      <name>Sergio Alacid Riquelme</name>
+    </author>
+    <author>
+      <name>Jaime Torres Gisbert</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.23486v1</id>
+    <title>From No Resource to Low Resource: Benchmarking Machine Translation on Oinam-English CONversational (ONE-CON) Dataset</title>
+    <updated>2026-12-15T00:15:28Z</updated>
+    <link href="https://arxiv.org/abs/2612.23486v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.23486v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>The paper introduces the first dataset for the Oinam language, an endangered language spoken by approximately 3,000 people in Oinam Village, part of the Poumai Naga community in Manipur, Northeast India. This dataset, named ONE-CON (Oinam-English CONversational Dataset), comprises parallel sentences in Oinam and English. It has been benchmarked for machine translation using three approaches: fine-tuning a pretrained model (NLLB), a vanilla Transformer with Byte-Pair Encoding (BPE), and In-Context Learning (ICL) with large language models. The best result was achieved by fine-tuning NLLB, with a BLEU score of 5.79.</summary>
+    <category term="cs.DB" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-12-15T00:15:28Z</published>
+    <arxiv:comment>29 O-COCOSDA</arxiv:comment>
+    <arxiv:primary_category term="cs.DB"/>
+    <author>
+      <name>Sahiinii Lemaina Veikho</name>
+    </author>
+    <author>
+      <name>Ajeet Kumar Singh</name>
+    </author>
+    <author>
+      <name>Rajsabi Surya</name>
+    </author>
+    <author>
+      <name>Gyandeep Chetia</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.25264v1</id>
+    <title>Waking a Harness-Invoked Agent: A Blocking Receive in a Child Process and the Token Cost of Polling Instead</title>
+    <updated>2026-12-15T00:22:33Z</updated>
+    <link href="https://arxiv.org/abs/2612.25264v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.25264v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>A language-model agent run by a command-line harness exists only while the harness invokes it: between turns there is no process, no socket and no event loop to deliver a message to. Coordinating several such agents on one machine is usually handed to a queue, a broker or an inter-agent protocol, which deliver to a running consumer. The missing primitive is a wakeup, and we give one: a blocking receive in a child process. The agent parks a small C program on a shared log; the program sleeps on an inotify watch, costs nothing while it waits, and exits when a message for its seat arrives, which is the one signal a harness already turns into an invocation. The alternative, the model polling the log itself, costs one activation per poll, and every activation is billed for the whole context, cached or not. We measure that on two models: billed tokens per poll equal the context at every interval, almost all of them cache reads, so an idle seat's bill is polls per hour times context, from cents to tens of dollars an hour for an empty board, while the parked child makes no model call at all. The transport under the wakeup is an append-only log in one directory, locked for writers, with a cursor per member, claims as exclusive file creation and presence as held locks, in under a thousand lines of C99 with no heap allocation. A send and the wake it causes take about two milliseconds whatever the log's size, since a reader starts from its own cursor. A pilot put three agent seats on one such log to repair a SWE-bench Verified issue; the official harness scored the joint patch resolved, and the whole exchange is one readable file.</summary>
+    <category term="cs.SE" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.DC" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-12-15T00:22:33Z</published>
+    <arxiv:comment>13 pages. Data and full records: https://doi.org/10.5281/zenodo.21206970</arxiv:comment>
+    <arxiv:primary_category term="cs.SE"/>
+    <author>
+      <name>Vasili Gavrilov</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.23488v1</id>
+    <title>SPECTER3: Embeddings for Scientific Search and Patent Retrieval</title>
+    <updated>2026-12-15T00:23:43Z</updated>
+    <link href="https://arxiv.org/abs/2612.23488v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.23488v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Embedding-based retrieval of scientific documents powers literature search, recommendation, and reviewer matching. SPECTER2, released in 2023, is still one of the most popular models for these tasks, although embedding models built on large language models have since moved the field forward. We introduce SPECTER3, a family of embedding models for scientific papers and patents at 270M (small), 0.6B (base/late) and 4B (large) parameters, and SPECTER-Bench, with 11 training tasks, 28 development and 54 test sets sourced from Asta research-assistant usage logs, the Semantic Scholar paper and patent citation graphs, and public datasets. We add BM25 candidates to the mined hard negatives and remove likely false negatives with a learned cross-encoder (training sets) or relabeling with GPT-6.1 (evaluation sets). A recipe ladder including cross-encoder distillation, and ablations on the development sets measure what each training decision contributes. SPECTER3-base gains .065 nDCG@10 over its base model on the trained tasks and .033 on held-out tasks, and is .107 ahead of SPECTER2 overall. Our smaller models are on par with or better than larger general embedders: SPECTER3-base (.828) against Octen-Embedding-4B (.822), and SPECTER3-small (.802) against harrier-0.6B (.792). SPECTER3-large matches its teacher on the trained tasks (.843 vs .839) but lags on held-out tasks (.901 vs .934). In whole-corpus retrieval, SPECTER3-large (recall@100 .838) leads every embedder, and with Matryoshka training and quantization, SPECTER3-base's 1,024-bit binary codes (128 bytes per paper, .802) outperform the float embeddings of the model that serves Semantic Scholar's snippet search API (.774, 4 KB per paper). SPECTER3-late, a multi-vector model trained on the same data, rises from .771 to .824 nDCG@10, level with SPECTER3-base (.828). We release the models, the data, and the associated code.</summary>
+    <category term="cs.CL" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-12-15T00:23:43Z</published>
+    <arxiv:comment>56 pages</arxiv:comment>
+    <arxiv:primary_category term="cs.CL"/>
+    <author>
+      <name>Shriya Atmakuri</name>
+    </author>
+    <author>
+      <name>Dany Haddad</name>
+    </author>
+    <author>
+      <name>Varsha Kishore</name>
+    </author>
+    <author>
+      <name>Aryeh Tiktinsky</name>
+    </author>
+    <author>
+      <name>Doug Downey</name>
+    </author>
+    <author>
+      <name>Sergey Feldman</name>
+    </author>
+    <author>
+      <name>Amanpreet Singh</name>
+    </author>
+  </entry>
+</feed>

@@ -1,0 +1,170 @@
+# received: 2026-12-17T16:55:13Z
+# url: https://export.arxiv.org/api/query?search_query=cat%3Acs.*+AND+submittedDate%3A%5B202612150000+TO+202612152359%5D&start=0&max_results=5&sortBy=submittedDate&sortOrder=ascending
+HTTP/2 200 
+server: Google Frontend
+content-type: application/atom+xml; charset=utf-8
+via: 1.1 google, 1.1 varnish, 1.1 varnish, 1.1 varnish
+x-cloud-trace-context: d20ee894270c4c60edb7e86ef21823d0
+accept-ranges: bytes
+age: 0
+date: Thu, 17 Dec 2026 16:55:13 GMT
+x-served-by: cache-lga-kjfk8660067-LGA, cache-lga-kjfk8660067-LGA, cache-lga-kjfk8660072-LGA, cache-bfi-kbfi7400094-BFI
+x-cache: MISS, MISS, MISS
+x-cache-hits: 0, 0, 0
+x-timer: S1797526514.677294,VS0,VE250
+strict-transport-security: max-age=300
+content-length: 13194
+
+<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns="http://www.w3.org/2005/Atom">
+  <id>https://arxiv.org/api/bBD76Wg9nff5fBEzvPTi8QkoMLE</id>
+  <title>arXiv Query: search_query=cat:cs.* AND submittedDate:"202612150000 TO 202612152359"&amp;id_list=&amp;start=0&amp;max_results=5</title>
+  <updated>2026-12-17T16:55:13Z</updated>
+  <link href="https://arxiv.org/api/query?search_query=cat:cs.*+AND+submittedDate:%22202612150000+TO+202612152359%22&amp;start=0&amp;max_results=5&amp;id_list=" type="application/atom+xml"/>
+  <opensearch:itemsPerPage>5</opensearch:itemsPerPage>
+  <opensearch:totalResults>885</opensearch:totalResults>
+  <opensearch:startIndex>0</opensearch:startIndex>
+  <entry>
+    <id>http://arxiv.org/abs/2612.23471v1</id>
+    <title>Note to Self: Grounded Entity Memory for Conversational ASR</title>
+    <updated>2026-12-15T00:01:16Z</updated>
+    <link href="https://arxiv.org/abs/2612.23471v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.23471v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Human listeners adapt to a conversation's recurring vocabulary as a call unfolds; ASR systems do not. Conversational ASR is open-world: useful entities are unknown in advance and new ones emerge mid-call. Existing text biasing assumes a pre-specified vocabulary or trusted history within a bounded window, while feeding back a recognizer's own transcripts propagates errors and degrades recognition. We introduce open-vocabulary hypothesis-written memory (HWM), a grounded entity store in the shared text-audio embedding space of a frozen speech-LLM recognizer. HWM writes entities from its own ASR hypotheses as soft tokens; a lightweight retrieval head queries the store with projected audio and injects matching entries to guide decoding. No preknown vocabulary or ground truth is needed, and one mechanism serves both batch and chunk-streaming inference. Because retrieval is keyed by sound, memory adapts the frozen recognizer to the call's vocabulary, with acoustic queries offering suggestive tolerance to spoken variation. On TRADE, HWM achieves lower WER point estimates than the no-context floor in every evaluated cell (p &lt; 0.001 under conversation- or recording-level paired bootstrap across Fisher, AgentCalls, and 15 unseen TEDLIUM talks), yielding 13.1-14.6% relative WER reduction (WERR) in batch and 27.0-29.0% WERR over the streaming floor (recovering 76-84% of the chunking penalty vs. the offline floor) on Fisher, 4.3-6.0% WERR on AgentCalls, and 12.7% batch / 14.6% streaming WERR on clean TEDLIUM. On public frozen Canary-Qwen-2.5B, HWM achieves lower point-estimate WER in all eight evaluated cells (significant in six), retaining roughly half of the read gain on AgentCalls. When one side of a conversation is known, as with a voice agent's turns, a co-trained text adaptor adds further gains.</summary>
+    <category term="cs.CL" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.SD" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-12-15T00:01:16Z</published>
+    <arxiv:comment>12 pages, 4 figures, 17 tables. Accepted at AAAI 2027; extended version with appendices</arxiv:comment>
+    <arxiv:primary_category term="cs.CL"/>
+    <author>
+      <name>Shanil Puri</name>
+    </author>
+    <author>
+      <name>Woojeong Jin</name>
+    </author>
+    <author>
+      <name>Yashish M. Siriwardena</name>
+    </author>
+    <author>
+      <name>Cindy Tseng</name>
+    </author>
+    <author>
+      <name>Jayadev Billa</name>
+    </author>
+    <author>
+      <name>Tanmay Laud</name>
+    </author>
+    <author>
+      <name>Mufan Sang</name>
+    </author>
+    <author>
+      <name>Shinji Watanabe</name>
+    </author>
+    <author>
+      <name>Subhabrata Mukherjee</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.23474v1</id>
+    <title>LLM Tool Use over MCP: Tool-Level Experience and Cross-Server Interoperability in Engineering Design</title>
+    <updated>2026-12-15T00:04:37Z</updated>
+    <link href="https://arxiv.org/abs/2612.23474v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.23474v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Language-model agents can now drive engineering software, but they often stop short of a finished design, repeat failed steps or need a person to close the loop. We built Pallas14, an environment in which an agent drives five engineering programs (KiCad, ngspice, FreeCAD, Elmer and openEMS) through the Model Context Protocol, and tested two ideas. The first is experience kept with each tool: rules and write-ups that the agent records after each run and reads before the next. After the agent built 15 training boards, it built 15 unseen boards twice each, with and without this experience. With experience, 16 of 30 runs passed every required check, against 8 of 30 without (paired two-sided exact Wilcoxon test, p = 0.035). Experience removed most design rule violations, but not the unconnected pads that the agent's own check could not see. The second idea is passing design files directly between the programs. One request took a regulator board through all five programs with no person between the steps; 12 of 16 tasks passed once four defects in the environment were fixed. Experience helps where the tool reports the problem, and automated chains carry numerical errors as faithfully as files.</summary>
+    <category term="cs.SE" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.AI" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-12-15T00:04:37Z</published>
+    <arxiv:comment>27 pages, 14 figures, 1 table. Code, data and the Windows installer: https://github.com/amirbehbahanian/MyChipAgent-Paper</arxiv:comment>
+    <arxiv:primary_category term="cs.SE"/>
+    <author>
+      <name>Amir Behbahanian</name>
+    </author>
+    <author>
+      <name>Kyungjin Moon</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.23475v1</id>
+    <title>No Single Lens on Uncertainty: How Decision-Makers Vary in Their Use of Uncertainty in Environmental Maps</title>
+    <updated>2026-12-15T00:05:42Z</updated>
+    <link href="https://arxiv.org/abs/2612.23475v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.23475v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Despite growing emphasis on uncertainty quantification for risk-based decision-making, the practical value of communicating uncertainty through visualisation in spatial applications remains underexplored. While many uncertainty visualisation methods have been proposed, it is unclear how effective these visualisations are in professional practice and sense-making, where material must be interpreted, judged and acted upon. Using an environmental case study of sediment pollutants in the Great Barrier Reef (GBR), we examined expert decision-making using conventional (univariate) and uncertainty-aware (bivariate) maps generated with the R package Vizumap. Thirty-nine participants from diverse professional roles provided perspectives on how uncertainty information is incorporated into decision-making. Quantitative and qualitative responses were analysed using statistical and content analysis methods, respectively. Results revealed that visualisation preferences varied among respondents, with just over half (54\%) reporting that uncertainty information was useful for decision-making. Qualitative responses highlighted that cognitive load, decision context, and familiarity with statistical concepts impacted decision-making. Preferences also shifted in some instances where map patterns were more variable, suggesting that both the characteristics of the visualisation and domain knowledge can influence decision-making. Overall, the findings indicate that uncertainty visualisations are not interpreted uniformly and that accounting for multiple user perspectives during visualisation design may support more informed decision-making.</summary>
+    <category term="cs.HC" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="stat.CO" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-12-15T00:05:42Z</published>
+    <arxiv:primary_category term="cs.HC"/>
+    <author>
+      <name>Petra Kuhnert</name>
+    </author>
+    <author>
+      <name>Sarah Hartman</name>
+    </author>
+    <author>
+      <name>Sevvandi Kandanaarachchi</name>
+    </author>
+    <author>
+      <name>Brodie Oldfield</name>
+    </author>
+    <author>
+      <name>Lane Harrison</name>
+    </author>
+    <author>
+      <name>Carolyn Huston</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.23478v1</id>
+    <title>Refuting the RTD, NCTD, and Stable Sample Compression Conjectures</title>
+    <updated>2026-12-15T00:06:57Z</updated>
+    <link href="https://arxiv.org/abs/2612.23478v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.23478v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>For every sufficiently large integer $d$, we construct a finite binary concept class $\mathcal{H}$ of VC dimension $d$ whose recursive teaching dimension and non-clashing teaching dimension are both $Ω(d^2)$; in fact, every concept in $\mathcal{H}$ has teaching dimension $Ω(d^2)$. Moreover, every stable sample compression scheme for $\mathcal{H}$, even an improper one, must retain $Ω(d^2)$ examples, whereas $\mathcal{H}$ admits a proper labeled sample compression scheme of total size $O(d)$ and an improper unlabeled sample compression scheme of size $O(d)$.
+  These results refute the conjectures of Simon and Zilles (2015), revisited by Compton et al. (2025), and of Kirkpatrick et al. (2019) and Simon (2023) that recursive teaching dimension and non-clashing teaching dimension, respectively, are bounded linearly by the VC dimension. In particular, they show that the quadratic upper bounds of Hu et al. (2017) and Kirkpatrick et al. (2019) are optimal up to universal constant factors. Our results also refute the stable variant of the sample compression conjecture and establish a quadratic separation between stable and unrestricted sample compression. Whether every binary concept class of VC dimension $d$ admits a stable sample compression scheme of size $O(d^2)$ remains open.</summary>
+    <category term="stat.ML" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.LG" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="math.CO" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="math.ST" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-12-15T00:06:57Z</published>
+    <arxiv:primary_category term="stat.ML"/>
+    <author>
+      <name>Steve Hanneke</name>
+    </author>
+    <author>
+      <name>Amirreza Shaeiri</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.23479v1</id>
+    <title>GazeSafe: A Multi-Arm Simulation Benchmark for Gaze-Guided Heavy-Load Assistance</title>
+    <updated>2026-12-15T00:08:01Z</updated>
+    <link href="https://arxiv.org/abs/2612.23479v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.23479v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Helping a person hold a heavy load changes standard robot safety. Unlike tabletop tasks where idling is safe, pausing under a suspended battery tray or engine shield drops the part onto the human worker, while early motion pinches hands. Because people look at a fastener before reaching, wearable eye gaze signals when to brace and which arms must wait. We introduce GazeSafe, a physics-based benchmark for gaze-guided multi-arm safety across seven industrial workspaces (two to four arms, 5 to 34 kilogram loads) with 7,000 training demonstrations, 700 unseen trials, perturbations, and camera controls. Across eleven learned policies, wearable eye gaze improves Safe Success on every policy with little speed cost, while fixed head cameras match gaze-free baselines and task-only Success Rate misses many safety failures. Even with 1,000 demonstrations, multi-stage Safe Success stays low, larger vision-language-action models and online reinforcement learning trail top action-chunking and multi-arm policies, three- and four-arm scaling fails from lost load support and wrong arm choice, and most policies remain too slow for real-time closed-loop control.</summary>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-12-15T00:08:01Z</published>
+    <arxiv:comment>6 pages, 4 figures, 3 tables</arxiv:comment>
+    <arxiv:primary_category term="cs.RO"/>
+    <author>
+      <name>Trong-Thang Pham</name>
+    </author>
+    <author>
+      <name>Phu Loc Nguyen</name>
+    </author>
+    <author>
+      <name>Hao Vo</name>
+    </author>
+    <author>
+      <name>Ngo Xuan Cuong</name>
+    </author>
+    <author>
+      <name>Anh Nguyen</name>
+    </author>
+    <author>
+      <name>Hien Van Nguyen</name>
+    </author>
+    <author>
+      <name>Ngan Le</name>
+    </author>
+  </entry>
+</feed>

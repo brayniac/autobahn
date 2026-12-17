@@ -5,14 +5,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use researcher::atom_fetch::{
+    AtomFetchPlan, AtomHarvester, run_atom_fetch, run_fetch_with_atom_fallback,
+};
 use researcher::autobahn;
 use researcher::db::Db;
 use researcher::digest;
 use researcher::extract::{self, ExtractPlan};
 use researcher::gcs::{DEFAULT_DOWNLOAD_URL, DEFAULT_LIST_URL};
-use researcher::harvest::{
-    DEFAULT_BASE_URL, DEFAULT_REFRESH_DAYS, FetchPlan, Harvester, run_fetch,
-};
+use researcher::harvest::{DEFAULT_BASE_URL, DEFAULT_REFRESH_DAYS, FetchPlan, Harvester};
 use researcher::instance::{self, Overrides, Settings, Source};
 use researcher::judge;
 use researcher::mirror::{self, Bucket, DEFAULT_CATEGORIES, IndexPlan};
@@ -117,13 +118,27 @@ enum Command {
     /// the older days it did not try, so the next fetch without --from reaches
     /// them. A process killed outright records nothing for them: run it again
     /// with the same --from.
+    /// Atom API date-window backfill (`--source atom`, or automatic fallback
+    /// when OAI-PMH aborts with Unreachable under default / `--source auto`):
+    /// Queries `https://export.arxiv.org/api/query` by category and UTC v1
+    /// `submittedDate` day (`[YYYYMMDD0000 TO YYYYMMDD2359]`), paginating and
+    /// splitting days into narrower minute windows if needed, paced at least
+    /// `--delay-secs` (minimum 3 s against live `export.arxiv.org`) between
+    /// requests and retries. Existing non-null `license`, `submitted`, and
+    /// `comments` columns are preserved on upsert. Pass `--source oai` or
+    /// `--no-fallback` to disable automatic fallback.
+    ///
     /// Takes a lock on <db>.fetch-lock: one fetch at a time per database.
     Fetch {
-        /// Metadata source: `oai` (OAI-PMH date-range harvest) or `rss` (daily
-        /// RSS announcement with Atom API enrichment). Default: the instance's
-        /// `source` (or `oai` when unset).
+        /// Metadata source: `auto` (OAI-PMH with automatic Atom fallback),
+        /// `oai` (OAI-PMH only), `atom` (Atom API date-window backfill), or
+        /// `rss` (daily RSS announcement with Atom API enrichment).
         #[arg(long, value_enum)]
         source: Option<FetchSource>,
+        /// Disable automatic fallback to the Atom API when OAI-PMH is
+        /// unreachable.
+        #[arg(long)]
+        no_fallback: bool,
         /// arXiv set, e.g. `cs` or `cs:cs:DC` (or `cs.DC` / `stat` for RSS).
         /// Repeat for several. Under OAI-PMH, a set with sets under it is
         /// harvested as the ones with none under them (`cs`: `cs:cs:AI` ...
@@ -301,8 +316,18 @@ enum InstanceKey {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum FetchSource {
-    Rss,
+    Auto,
     Oai,
+    Atom,
+    Rss,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FetchMode {
+    Stream(String),
+    Rss,
+    Atom,
+    Oai { allow_atom_fallback: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -769,6 +794,7 @@ fn main() -> Result<()> {
         Command::Serve { .. } | Command::Instance(_) => unreachable!("handled above"),
         Command::Fetch {
             source: cli_source,
+            no_fallback,
             sets,
             from,
             until,
@@ -783,24 +809,65 @@ fn main() -> Result<()> {
             restart,
         } => {
             let _lock = mirror::lock_runs(&db_path, "fetch")?;
-            let (source, from) = match (cli_source, from) {
+            let (mode, from) = match (cli_source, from) {
                 (Some(_), Some(FetchFrom::Url(_))) => {
                     bail!("cannot combine --source with a stream URL in --from");
                 }
-                (None, Some(FetchFrom::Url(u))) => (Source::Stream(u), None),
-                (Some(FetchSource::Rss), Some(FetchFrom::Date(d))) => (Source::Rss, Some(d)),
-                (Some(FetchSource::Rss), None) => (Source::Rss, None),
-                (Some(FetchSource::Oai), Some(FetchFrom::Date(d))) => (Source::Oai, Some(d)),
-                (Some(FetchSource::Oai), None) => (Source::Oai, None),
-                (None, Some(FetchFrom::Date(d))) => (settings.source.clone(), Some(d)),
-                (None, None) => (settings.source.clone(), None),
+                (None, Some(FetchFrom::Url(u))) => (FetchMode::Stream(u), None),
+                (Some(FetchSource::Rss), Some(FetchFrom::Date(d))) => (FetchMode::Rss, Some(d)),
+                (Some(FetchSource::Rss), None) => (FetchMode::Rss, None),
+                (Some(FetchSource::Atom), Some(FetchFrom::Date(d))) => (FetchMode::Atom, Some(d)),
+                (Some(FetchSource::Atom), None) => (FetchMode::Atom, None),
+                (Some(FetchSource::Oai), Some(FetchFrom::Date(d))) => (
+                    FetchMode::Oai {
+                        allow_atom_fallback: false,
+                    },
+                    Some(d),
+                ),
+                (Some(FetchSource::Oai), None) => (
+                    FetchMode::Oai {
+                        allow_atom_fallback: false,
+                    },
+                    None,
+                ),
+                (Some(FetchSource::Auto), Some(FetchFrom::Date(d))) => (
+                    FetchMode::Oai {
+                        allow_atom_fallback: !no_fallback,
+                    },
+                    Some(d),
+                ),
+                (Some(FetchSource::Auto), None) => (
+                    FetchMode::Oai {
+                        allow_atom_fallback: !no_fallback,
+                    },
+                    None,
+                ),
+                (None, from_opt) => {
+                    let from_date = match from_opt {
+                        Some(FetchFrom::Date(d)) => Some(d),
+                        Some(FetchFrom::Url(_)) => unreachable!("handled above"),
+                        None => None,
+                    };
+                    let mode = match &settings.source {
+                        Source::Stream(u) => FetchMode::Stream(u.clone()),
+                        Source::Rss => FetchMode::Rss,
+                        Source::Atom => FetchMode::Atom,
+                        Source::Oai => FetchMode::Oai {
+                            allow_atom_fallback: !no_fallback,
+                        },
+                    };
+                    (mode, from_date)
+                }
             };
-            if let Source::Stream(url) = source {
+            if let FetchMode::Stream(url) = mode {
                 if from.is_some() || until.is_some() {
                     bail!(
                         "this fetch pulls from {url}; a date --from or --until applies only to \
-                         OAI harvests"
+                         OAI or Atom harvests"
                     );
+                }
+                if no_fallback {
+                    bail!("--no-fallback applies only to OAI-PMH harvests");
                 }
                 if restart && stream::forget_cursor(&db, &url)? {
                     eprintln!("forgot the cursor for {url}; pulling from seq 0");
@@ -828,12 +895,15 @@ fn main() -> Result<()> {
             if restart {
                 bail!("--restart applies only to a pull from another instance's serve");
             }
-            if matches!(source, Source::Rss) {
+            if matches!(mode, FetchMode::Rss) {
                 if from.is_some() || until.is_some() {
                     bail!(
-                        "RSS fetch serves today's announcement only; pass --source oai for a \
-                         date range"
+                        "RSS fetch serves today's announcement only; pass --source auto, \
+                         --source oai, or --source atom for a date range"
                     );
+                }
+                if no_fallback {
+                    bail!("--no-fallback applies only to OAI-PMH harvests");
                 }
                 let delay = Duration::from_secs(delay_secs);
                 if atom_url == DEFAULT_ATOM_BASE_URL && delay < MIN_ATOM_DELAY {
@@ -880,7 +950,78 @@ fn main() -> Result<()> {
                 }
                 return Ok(());
             }
-            let harvester = Harvester::new(&base_url, Duration::from_secs(delay_secs))?;
+            if matches!(mode, FetchMode::Atom) {
+                if no_fallback {
+                    bail!("--no-fallback applies only to OAI-PMH harvests");
+                }
+                let delay = Duration::from_secs(delay_secs);
+                if atom_url == DEFAULT_ATOM_BASE_URL && delay < MIN_ATOM_DELAY {
+                    bail!(
+                        "--delay-secs must be at least {} when querying {DEFAULT_ATOM_BASE_URL}",
+                        MIN_ATOM_DELAY.as_secs()
+                    );
+                }
+                let harvester = AtomHarvester::new(&atom_url, delay)?;
+                let plan = AtomFetchPlan {
+                    sets,
+                    from,
+                    until: until.unwrap_or(today),
+                    refresh_days,
+                    accept_skipped,
+                    skip_days: BTreeSet::new(),
+                };
+                let report = run_atom_fetch(&mut db, &harvester, &plan, today)?;
+                println!(
+                    "harvested {} records over {} set-day(s) via Atom from {}; database holds {} \
+                     papers",
+                    report.records,
+                    report.days_attempted,
+                    report.from.map(|d| d.to_string()).unwrap_or_default(),
+                    db.paper_count()?
+                );
+                let mut stale: BTreeMap<&str, Vec<NaiveDate>> = BTreeMap::new();
+                for (set, day) in &report.stale {
+                    stale.entry(set).or_default().push(*day);
+                }
+                for (set, days) in stale {
+                    eprintln!(
+                        "stale: set {set}: {}: feed updated less than --refresh-days after the \
+                         day; fetch will try again",
+                        ranges(&days)
+                    );
+                }
+                for f in &report.incomplete {
+                    eprintln!("incomplete: {f}");
+                }
+                if let Some(reason) = report.aborted {
+                    bail!("stopped early, Atom endpoint unreachable: {reason}");
+                }
+                if !report.incomplete.is_empty() {
+                    bail!(
+                        "{} set day(s) incomplete; fetch will try them again",
+                        report.incomplete.len()
+                    );
+                }
+                return Ok(());
+            }
+            let allow_atom_fallback = matches!(
+                mode,
+                FetchMode::Oai {
+                    allow_atom_fallback: true
+                }
+            );
+            let delay = Duration::from_secs(delay_secs);
+            let harvester = Harvester::new(&base_url, delay)?;
+            let atom_harvester = if allow_atom_fallback {
+                let atom_delay = if atom_url == DEFAULT_ATOM_BASE_URL {
+                    delay.max(MIN_ATOM_DELAY)
+                } else {
+                    delay
+                };
+                Some(AtomHarvester::new(&atom_url, atom_delay)?)
+            } else {
+                None
+            };
             let plan = FetchPlan {
                 sets,
                 from,
@@ -888,17 +1029,50 @@ fn main() -> Result<()> {
                 refresh_days,
                 accept_skipped,
             };
-            let report = run_fetch(&mut db, &harvester, &plan, today)?;
-            println!(
-                "harvested {} records over {} set-day(s) from {}; database holds {} papers",
-                report.records,
-                report.days_attempted,
-                report.from.map(|d| d.to_string()).unwrap_or_default(),
-                db.paper_count()?
-            );
+            let combined = run_fetch_with_atom_fallback(
+                &mut db,
+                &harvester,
+                atom_harvester.as_ref(),
+                &plan,
+                today,
+            )?;
+            if let Some(atom_report) = &combined.atom {
+                if let Some(reason) = &combined.oai.aborted {
+                    eprintln!(
+                        "warning: OAI-PMH unreachable ({reason}); fell back to Atom API \
+                         date-window backfill"
+                    );
+                }
+                println!(
+                    "harvested {} records over {} set-day(s) from {} (OAI-PMH: {} records / {} \
+                     set-day(s); Atom fallback: {} records / {} set-day(s)); database holds {} \
+                     papers",
+                    combined.oai.records + atom_report.records,
+                    combined.oai.days_attempted + atom_report.days_attempted,
+                    combined.oai.from.map(|d| d.to_string()).unwrap_or_default(),
+                    combined.oai.records,
+                    combined.oai.days_attempted,
+                    atom_report.records,
+                    atom_report.days_attempted,
+                    db.paper_count()?
+                );
+            } else {
+                println!(
+                    "harvested {} records over {} set-day(s) from {}; database holds {} papers",
+                    combined.oai.records,
+                    combined.oai.days_attempted,
+                    combined.oai.from.map(|d| d.to_string()).unwrap_or_default(),
+                    db.paper_count()?
+                );
+            }
             let mut stale: BTreeMap<&str, Vec<NaiveDate>> = BTreeMap::new();
-            for (set, day) in &report.stale {
+            for (set, day) in &combined.oai.stale {
                 stale.entry(set).or_default().push(*day);
+            }
+            if let Some(atom_report) = &combined.atom {
+                for (set, day) in &atom_report.stale {
+                    stale.entry(set).or_default().push(*day);
+                }
             }
             for (set, days) in stale {
                 eprintln!(
@@ -907,16 +1081,16 @@ fn main() -> Result<()> {
                     ranges(&days)
                 );
             }
-            for f in &report.incomplete {
+            for f in combined.effective_incomplete() {
                 eprintln!("incomplete: {f}");
             }
-            if let Some(reason) = report.aborted {
+            if let Some(reason) = combined.effective_aborted() {
                 bail!("stopped early, endpoint unreachable: {reason}");
             }
-            if !report.incomplete.is_empty() {
+            if !combined.effective_incomplete().is_empty() {
                 bail!(
                     "{} set or category day(s) incomplete; fetch will try them again",
-                    report.incomplete.len()
+                    combined.effective_incomplete().len()
                 );
             }
         }
@@ -1532,6 +1706,7 @@ fn instance_get(settings: &Settings, key: InstanceKey) -> Result<()> {
         InstanceKey::Source => match &settings.source {
             Source::Oai => "oai".to_string(),
             Source::Rss => "rss".to_string(),
+            Source::Atom => "atom".to_string(),
             Source::Stream(url) => url.clone(),
         },
         InstanceKey::PostFrom => settings
@@ -1779,6 +1954,45 @@ mod tests {
             cli.command,
             Command::Fetch {
                 source: Some(FetchSource::Oai),
+                from: Some(FetchFrom::Date(_)),
+                ..
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "researcher",
+            "fetch",
+            "--source",
+            "atom",
+            "--from",
+            "2026-12-01",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Fetch {
+                source: Some(FetchSource::Atom),
+                from: Some(FetchFrom::Date(_)),
+                no_fallback: false,
+                ..
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "researcher",
+            "fetch",
+            "--source",
+            "auto",
+            "--no-fallback",
+            "--from",
+            "2026-12-01",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Fetch {
+                source: Some(FetchSource::Auto),
+                no_fallback: true,
                 from: Some(FetchFrom::Date(_)),
                 ..
             }

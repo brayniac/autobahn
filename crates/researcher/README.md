@@ -16,9 +16,14 @@ cargo build --release -p researcher
 # Harvest today's cs announcement from arXiv RSS with Atom API enrichment.
 ../../target/release/researcher --db data/researcher.db fetch --source rss
 
-# Harvest the cs set for a date range over OAI-PMH (datestamp days, UTC).
+# Harvest the cs set for a date range (prefers OAI-PMH; falls back to the Atom
+# API automatically if OAI-PMH is unreachable).
 ../../target/release/researcher --db data/researcher.db fetch \
     --from 2026-11-01 --until 2026-12-07
+
+# Backfill directly over the Atom API (skipping OAI-PMH).
+../../target/release/researcher --db data/researcher.db fetch --source atom \
+    --from 2026-12-10 --until 2026-12-17
 
 # New submissions per day by v1 date, for some categories. The default range
 # ends at the latest day with 4 harvested and refreshed datestamp days after it.
@@ -32,11 +37,13 @@ or the database of the instance given with `--instance` (see Instances).
 
 ## How harvesting works
 
-`fetch` supports two arXiv metadata sources — daily RSS with Atom API
+`fetch` supports three arXiv metadata modes — daily RSS with Atom API
 enrichment (`--source rss`, or `source = "rss"` in an instance's
-`config.toml`) and date-range OAI-PMH harvesting (`--source oai`, the default
-when `--source` and `source` are omitted) — as well as pulling from another
-instance's `serve` (`--from <URL>` or `from = "<URL>"`).
+`config.toml`), date-range OAI-PMH harvesting with automatic Atom API fallback
+(`--source auto` / default when `--source` and `source` are omitted; pass
+`--source oai` or `--no-fallback` to disable Atom fallback), and direct Atom
+API date-window backfill (`--source atom`, or `source = "atom"`) — as well as
+pulling from another instance's `serve` (`--from <URL>` or `from = "<URL>"`).
 
 ### Daily RSS ingest with Atom API enrichment (`--source rss`)
 
@@ -80,11 +87,41 @@ refresh them (capturing deleted-record tombstones), and `portal.rs` /
 `researcher serve` heatmaps report those days as `harvest pending` until
 OAI-PMH finalizes them (while still plotting all papers, counts, and flags).
 
-### OAI-PMH date-range harvesting (`--source oai`)
+### OAI-PMH date-range harvesting and Atom API fallback (`--source auto`, `--source oai`, `--source atom`)
 
-`fetch` (default, or `--source oai`) uses arXiv's OAI-PMH endpoint (`https://oaipmh.arxiv.org/oai`) in the
-`arXivRaw` format, one datestamp day per request series, following resumption
-tokens to the end of each day.
+`fetch` (default, or `--source auto`) prefers arXiv's OAI-PMH endpoint
+(`https://oaipmh.arxiv.org/oai`) in the `arXivRaw` format, one datestamp day per
+request series, following resumption tokens to the end of each day. Both
+OAI-PMH and Atom retry loops honour `Retry-After` (seconds or HTTP-date) on
+HTTP 429/503 and floor retry waits at `--delay-secs` (default 3 s) so
+`Retry-After: 0` or a past HTTP-date never fires an immediate unpaced retry.
+
+When OAI-PMH `ListSets` or `ListRecords` aborts with `Unreachable` (for example
+during an HTTP 429/503 outage), `fetch` automatically falls back to arXiv's
+Atom API (`https://export.arxiv.org/api/query`) for the remaining unharvested
+set-days (skipping days already `Final` in `harvests` and any days OAI-PMH
+already completed in the same run). Pass `--source oai` or `--no-fallback` to
+disable automatic fallback, or `--source atom` to backfill directly over the
+Atom API without querying OAI-PMH.
+
+Atom date-window backfill queries `submittedDate:[YYYYMMDD0000 TO YYYYMMDD2359]`
+sorted ascending (`--delay-secs` enforced `>= 3` against live
+`export.arxiv.org`), mapping top-level sets (`cs`, `stat`, `math`, ...) to
+`cat:<set>.*`, single-category archives (`quant-ph`, `gr-qc`, ...) to
+`cat:<set>`, OAI colon specs (`cs:cs:DC`, `physics:astro-ph`) to their Atom
+category clauses, and `physics` to the union of the 13 physics archives. It
+paginates until `start + returned >= opensearch:totalResults` and splits a day
+into narrower minute sub-windows if `totalResults` exceeds the per-window cap
+(10,000, below arXiv's 30,000 offset limit). Live captures
+(`tests/fixtures/atom/README.md`) showed that `export.arxiv.org` rewrites
+`lastUpdatedDate:[...]` to `submittedDate` server-side, so Atom date-window
+backfills cover v1 submissions (including cross-lists) on each UTC day and do
+not return revisions of older papers, `status="deleted"` tombstones, or
+`<license>` elements. Existing non-null `license`, `submitted`, and `comments`
+columns are preserved on upsert via `COALESCE`, and each completed set-day
+records the feed's UTC `<updated>` timestamp in `harvests.as_of` so past days
+at least `--refresh-days` old become `Final` for portal heatmaps and subsequent
+incremental runs while recent days stay `Unrefreshed`.
 
 A set with category sets under it is harvested as those category sets. arXiv
 lists them in its `ListSets` answer: for `cs` (the default `--set`) they are
@@ -628,9 +665,10 @@ exits 1 before the fetch. For non-stream runs, `daily.sh` defaults to
 `fetch --source rss` (`FETCH_SOURCE=rss`, with optional space-separated `SETS`
 passed as repeated `--set` flags) so daily announcements are ingested from
 `rss.arxiv.org` with Atom enrichment without failing when OAI-PMH is down.
-Set `FETCH_SOURCE=oai` to run an OAI-PMH harvest (`fetch --source oai --from
-<60 days ago>`) instead; instances whose `config.toml` sets `from = "<URL>"`
-continue to pull from that stream unchanged. The judge
+Set `FETCH_SOURCE=auto` (OAI-PMH with automatic Atom fallback),
+`FETCH_SOURCE=oai`, or `FETCH_SOURCE=atom` to run a date-range harvest (`fetch
+--source <mode> --from <60 days ago>`) instead; instances whose `config.toml`
+sets `from = "<URL>"` continue to pull from that stream unchanged. The judge
 takes papers first posted from 60 days ago, or from `START` if that is
 later, through today, and skips pairs already judged. A run therefore
 catches up after a host that was off for up to 60 days, and judges papers
@@ -1085,8 +1123,10 @@ digest = "digest"
 logs = "logs"
 
 # Where fetch gets papers: omitted, or source = "oai", harvests arXiv over
-# OAI-PMH; source = "rss" ingests daily RSS announcements with Atom API
-# enrichment; from = "<URL>" pulls another instance's stream instead.
+# OAI-PMH (with automatic Atom fallback unless --no-fallback or --source oai
+# is passed); source = "rss" ingests daily RSS announcements with Atom API
+# enrichment; source = "atom" backfills date windows directly over the Atom
+# API; from = "<URL>" pulls another instance's stream instead.
 from = "http://producer.example:8095"
 
 [judge]

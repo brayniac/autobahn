@@ -296,11 +296,31 @@ expect_calls \
     "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
     "token=set --db $DB run finish 42 --status ok"
 
+case="daily: FETCH_SOURCE=atom runs Atom date-range fetch with --from"
+run daily.sh FETCH_SOURCE=atom WINDOW_DAYS=7
+expect_rc 0
+expect_calls \
+    "token=set --db $DB run start daily" \
+    "token=set --db $DB fetch --source atom --from $w7" \
+    "token=set --db $DB match judge --since $w7 --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
+    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
+    "token=set --db $DB run finish 42 --status ok"
+
+case="daily: FETCH_SOURCE=auto runs auto OAI/Atom fallback fetch with --from"
+run daily.sh FETCH_SOURCE=auto WINDOW_DAYS=7
+expect_rc 0
+expect_calls \
+    "token=set --db $DB run start daily" \
+    "token=set --db $DB fetch --source auto --from $w7" \
+    "token=set --db $DB match judge --since $w7 --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
+    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
+    "token=set --db $DB run finish 42 --status ok"
+
 case="daily: invalid FETCH_SOURCE is rejected before any command"
 run daily.sh FETCH_SOURCE=bogus
 expect_rc 1
 expect_calls
-[[ "$stderr" == *"FETCH_SOURCE must be rss or oai"* ]] || fail "stderr: $stderr"
+[[ "$stderr" == *"FETCH_SOURCE must be rss, auto, oai or atom"* ]] || fail "stderr: $stderr"
 
 for bad in 0.5 -1 30s "1 2" abc; do
     case="daily: POST_RETRY_WAIT=$bad is rejected before any command"
@@ -350,6 +370,36 @@ expect_calls \
     "token=unset --instance $inst match digest --out $inst/digest/$today.md --by-profile" \
     "token=unset --instance $inst run finish 42 --status ok"
 [ -f "$inst/logs/daily/$today.log" ] || fail "no log in $inst/logs/daily"
+
+case="daily: instance with source = atom uses atom fetch when FETCH_SOURCE is unset"
+rm -rf "$inst/digest"
+run daily.sh INSTANCE="$inst" DB= LOG_DIR= DIGEST_DIR= FAKE_SOURCE=atom
+expect_rc 0
+expect_calls \
+    "token=unset --instance $inst instance get logs" \
+    "token=unset --instance $inst instance get digest" \
+    "token=unset --instance $inst instance get source" \
+    "token=unset --instance $inst instance get post-from" \
+    "token=unset --instance $inst run start daily" \
+    "token=unset --instance $inst fetch --source atom --from $from" \
+    "token=unset --instance $inst match judge --since $from --jobs 2" \
+    "token=unset --instance $inst match digest --out $inst/digest/$today.md --by-profile" \
+    "token=unset --instance $inst run finish 42 --status ok"
+
+case="daily: instance with source = atom can still be overridden by FETCH_SOURCE=rss"
+rm -rf "$inst/digest"
+run daily.sh INSTANCE="$inst" DB= LOG_DIR= DIGEST_DIR= FAKE_SOURCE=atom FETCH_SOURCE=rss
+expect_rc 0
+expect_calls \
+    "token=unset --instance $inst instance get logs" \
+    "token=unset --instance $inst instance get digest" \
+    "token=unset --instance $inst instance get source" \
+    "token=unset --instance $inst instance get post-from" \
+    "token=unset --instance $inst run start daily" \
+    "token=unset --instance $inst fetch --source rss" \
+    "token=unset --instance $inst match judge --since $from --jobs 2" \
+    "token=unset --instance $inst match digest --out $inst/digest/$today.md --by-profile" \
+    "token=unset --instance $inst run finish 42 --status ok"
 
 case="daily: instance with stream source still pulls from stream"
 rm -rf "$inst/digest"

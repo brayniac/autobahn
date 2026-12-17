@@ -1,0 +1,195 @@
+# received: 2026-12-17T16:57:17Z
+# url: https://export.arxiv.org/api/query?search_query=%28cat%3Aquant-ph+OR+cat%3Aquant-ph.*%29+AND+submittedDate%3A%5B202612150000+TO+202612152359%5D&start=0&max_results=5&sortBy=submittedDate&sortOrder=ascending
+HTTP/2 200 
+content-type: application/atom+xml; charset=utf-8
+via: 1.1 google, 1.1 varnish, 1.1 varnish, 1.1 varnish
+x-cloud-trace-context: fbd137210a8a7bc15b7017e618bfa2da
+server: Google Frontend
+accept-ranges: bytes
+age: 0
+date: Thu, 17 Dec 2026 16:57:17 GMT
+x-served-by: cache-lga-kjfk8660045-LGA, cache-lga-kjfk8660045-LGA, cache-lga-kjfk8660045-LGA, cache-bfi-kbfi7400035-BFI
+x-cache: MISS, MISS, MISS
+x-cache-hits: 0, 0, 0
+x-timer: S1797526637.102006,VS0,VE206
+strict-transport-security: max-age=300
+content-length: 13031
+
+<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns="http://www.w3.org/2005/Atom">
+  <id>https://arxiv.org/api/WmORaF56bnnklxDbKq6wejxMFwk</id>
+  <title>arXiv Query: search_query=(cat:quant-ph OR cat:quant-ph.*) AND submittedDate:"202612150000 TO 202612152359"&amp;id_list=&amp;start=0&amp;max_results=5</title>
+  <updated>2026-12-17T16:57:17Z</updated>
+  <link href="https://arxiv.org/api/query?search_query=(cat:quant-ph+OR+cat:quant-ph.*)+AND+submittedDate:%22202612150000+TO+202612152359%22&amp;start=0&amp;max_results=5&amp;id_list=" type="application/atom+xml"/>
+  <opensearch:itemsPerPage>5</opensearch:itemsPerPage>
+  <opensearch:totalResults>131</opensearch:totalResults>
+  <opensearch:startIndex>0</opensearch:startIndex>
+  <entry>
+    <id>http://arxiv.org/abs/2612.23518v1</id>
+    <title>Bloch oscillations and correlation revivals of high-dimensionally entangled particles</title>
+    <updated>2026-12-15T01:05:24Z</updated>
+    <link href="https://arxiv.org/abs/2612.23518v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.23518v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Bloch oscillations arise when waves propagating in periodic lattices are driven by a static external field, with an oscillation frequency proportional to the field strength. Here, we investigate Bloch oscillations of particle pairs exhibiting high-dimensional spatial entanglement. We show that, although the particles evolve independently, their spatial correlations revive at half the single-particle Bloch period for symmetric energy band dispersions, even when the individual particles remain spatially delocalized. We explain these revivals through the focusing of two-particle ray bundles in the relative coordinate. In composite lattices, the strength of the intermediate revival depends on the probability of finding the two particles in the same or different energy bands. Interband transitions give rise to a competing revival mechanism, as we demonstrate in a gapless lattice where Landau-Zener transitions at a Dirac point double both the single-particle and correlation-revival periods. We experimentally verify these predictions using a reprogrammable photonic platform, measuring spatial two-photon correlations with a time-stamping camera. Our findings predict analogous correlation revivals in solid-state systems, where electrons originating from Cooper pairs propagate coherently in semiconductor lattices under a static electric field.</summary>
+    <category term="quant-ph" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cond-mat.mes-hall" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cond-mat.supr-con" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="physics.optics" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-12-15T01:05:24Z</published>
+    <arxiv:comment>18 pages, 11 Figures</arxiv:comment>
+    <arxiv:primary_category term="quant-ph"/>
+    <author>
+      <name>Nazanin Dehghan</name>
+    </author>
+    <author>
+      <name>Alessio D'Errico</name>
+    </author>
+    <author>
+      <name>Maria Gorizia Ammendola</name>
+    </author>
+    <author>
+      <name>Daniel Deiros Hernández</name>
+    </author>
+    <author>
+      <name>Farzam Nosrati</name>
+    </author>
+    <author>
+      <name>Francesco Di Colandrea</name>
+    </author>
+    <author>
+      <name>Filippo Cardano</name>
+    </author>
+    <author>
+      <name>Andrew N. Jordan</name>
+    </author>
+    <author>
+      <name>Ebrahim Karimi</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.23530v1</id>
+    <title>Tighter phase-error bound from joint finite statistics in decoy-state BB84</title>
+    <updated>2026-12-15T01:17:47Z</updated>
+    <link href="https://arxiv.org/abs/2612.23530v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.23530v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Finite statistical fluctuations limit the performance of quantum key distribution, particularly in free-space and mobile links where channel loss and short communication windows restrict data collection. In conventional phase-error estimation for decoy-state BB84, combining separate worst-case estimates of single-photon detection and error counts can introduce additional conservatism. Here, we develop a joint finite-statistics approach that obtains a tighter phase-error bound by consistently accounting for these counts within the constraints imposed by decoy-state estimation. We prove that the method preserves the original parameter-estimation failure budget and composable-security guarantee, without modifying the underlying quantum communication protocol. Simulations using both analytical and numerical statistical tools show higher secret-key rates and reduced sifted-data requirements for positive key generation in the investigated finite-block regime, with the largest relative gains near the positive-key threshold. By reducing finite-data requirements, this approach may facilitate secure key generation during short communication windows in satellite-to-ground and mobile-platform links, supporting the development of more flexible quantum networks.</summary>
+    <category term="quant-ph" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-12-15T01:17:47Z</published>
+    <arxiv:comment>11 pages, 1 figure</arxiv:comment>
+    <arxiv:primary_category term="quant-ph"/>
+    <author>
+      <name>Xiang Wang</name>
+    </author>
+    <author>
+      <name>Jia-Xuan Li</name>
+    </author>
+    <author>
+      <name>Feng-Yu Lu</name>
+    </author>
+    <author>
+      <name>Zhen-Qiang Yin</name>
+    </author>
+    <author>
+      <name>Shuang Wang</name>
+    </author>
+    <author>
+      <name>Wei Chen</name>
+    </author>
+    <author>
+      <name>De-Yong He</name>
+    </author>
+    <author>
+      <name>Guang-Can Guo</name>
+    </author>
+    <author>
+      <name>Zheng-Fu Han</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.23537v1</id>
+    <title>Subspace Enrichment for Distributed-Memory Real-Space Parallel DMRG</title>
+    <updated>2026-12-15T01:27:58Z</updated>
+    <link href="https://arxiv.org/abs/2612.23537v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.23537v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>The density-matrix renormalization group (DMRG) is a leading numerical method for computing ground states of strongly correlated quantum systems, but its inherently sequential sweep structure limits the system sizes and bond dimensions accessible in practice. Real-space parallel DMRG alleviates this bottleneck by partitioning the matrix product state across processors and updating partitions concurrently, distributing both computation and memory. However, increasing the number of partitions slows per-sweep convergence relative to serial DMRG and, in systems with periodic or long-range couplings, two-site updates can stall in local minima. In this work, we extend real-space parallel DMRG with subspace-enrichment methods-including single-site DMRG with density-matrix correction (DMRG1c), strictly single-site DMRG (DMRG3s), controlled bond expansion (CBE), and alternating minimum energy (AMEn)-as well as hybrid variants. We benchmark these algorithms on a 100-site periodic spin-1 Heisenberg chain and a frustrated 12x12 triangular-lattice Heisenberg cylinder up to a bond dimension of 7516, examining stability, per-sweep convergence, and strong scaling. While local subspace enrichment improves convergence in serial and low-rank runs, global-residual methods such as AMEn can oscillate or stagnate at higher partition counts. To mitigate rank dependent convergence degradation on periodic systems, we introduce a global Ritz correction that fits a low-rank approximation of the global residual and combines it with the distributed state via a Rayleigh-Ritz step. Overall, we find the single-site methods with subspace enrichment, particularly DMRG1c, DMRG3s, and CBE, deliver a substantially better mix of parallel scalability and convergence behavior than the distributed two-site DMRG and that our global Ritz correction approach achieves the lowest, nearly rank-independent, error on the periodic chain.</summary>
+    <category term="quant-ph" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="math-ph" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-12-15T01:27:58Z</published>
+    <arxiv:primary_category term="quant-ph"/>
+    <author>
+      <name>Matthew Blomquist</name>
+    </author>
+    <author>
+      <name>Gregor Daiß</name>
+    </author>
+    <author>
+      <name>Alec Dektor</name>
+    </author>
+    <author>
+      <name>Elijah Pelofske</name>
+    </author>
+    <author>
+      <name>Philip Fackler</name>
+    </author>
+    <author>
+      <name>William Godoy</name>
+    </author>
+    <author>
+      <name>Abhijith Jayakumar</name>
+    </author>
+    <author>
+      <name>Katherine Klymko</name>
+    </author>
+    <author>
+      <name>Neil Mehta</name>
+    </author>
+    <author>
+      <name>Pedro Valero-Lara</name>
+    </author>
+    <author>
+      <name>Patrick Diehl</name>
+    </author>
+    <author>
+      <name>Ermal Rrapaj</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.23556v1</id>
+    <title>Hybrid Quantum Machine Learning for Passive OS Fingerprinting</title>
+    <updated>2026-12-15T01:45:15Z</updated>
+    <link href="https://arxiv.org/abs/2612.23556v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.23556v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>We apply a hybrid quantum-classical classifier to passive operating system fingerprinting, a task well solved by classical machine learning but not previously attempted with variational quantum circuits. Packets from the CIC-IDS 2017 capture are converted to nPrint bit vectors, stripped of label-leaking columns, and reduced to 20 features by XGBoost gain ranking. The circuit assigns one feature per qubit under a ternary angle encoding, then applies four variational layers, each re-uploading the input and combining trainable $R_Y$ and $R_Z$ rotations with a CNOT ring augmented by fixed long-range shortcuts at offsets 5 and 10. Over 12 OS versions on a stratified held-out split, the model reaches parity with a feature-matched XGBoost baseline (0.365 against 0.348 macro F1; 48.8 against 49.8 percent accuracy). We claim no quantum advantage: the margin is single-seed, and a residual path to the classifier head means the circuit's own contribution is not isolated. Under a random packet split, 20 inputs recover only 52 percent of the macro F1 this data supports, so the binding constraint is register width rather than ansatz design. Beyond the scores, the paper is a worked path from packet captures to qubits, a use of quantum computing in security other than cryptography and an evaluation protocol for testing whether such a layer earns its cost.</summary>
+    <category term="quant-ph" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-12-15T01:45:15Z</published>
+    <arxiv:comment>11 pages, 1 figure, 4 tables. Accepted at the NeurIPS 2026 Workshop on Secure and Trustworthy Quantum Machine Learning (SaTQuML)</arxiv:comment>
+    <arxiv:primary_category term="quant-ph"/>
+    <author>
+      <name>Jae Sung Kim</name>
+    </author>
+    <author>
+      <name>La Alsulaim</name>
+    </author>
+    <author>
+      <name>Daniel Justice</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2612.23557v1</id>
+    <title>Nonmonotonic Annealing from Two Gap Scales in Kerr-Cat Quantum Annealers</title>
+    <updated>2026-12-15T01:47:57Z</updated>
+    <link href="https://arxiv.org/abs/2612.23557v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2612.23557v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Avoided crossings in Kerr-cat quantum annealers are governed not by a single minimum gap, but by two gap scales: the pump driving the crossing also enlarges the cats and exponentially suppresses tunneling. One parameter $g$ fixes the shifted minimum gap, the adiabatic exponent, and a two-level mixing floor $w_{\min}(g)$ causing nonmonotonic annealing: at $g=0.10$, a 16-fold slower sweep cuts success 40-fold ($0.36$ to $0.009$). Landscape-based semiclassical curves predict $96\%$ of 687 exact failure probabilities within a factor of two, while at present device loss slower ramps lose their advantage.</summary>
+    <category term="quant-ph" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-12-15T01:47:57Z</published>
+    <arxiv:comment>6 pages, 3 figures</arxiv:comment>
+    <arxiv:primary_category term="quant-ph"/>
+    <author>
+      <name>Yaocheng Chen</name>
+    </author>
+    <author>
+      <name>Jiapei Zhuang</name>
+    </author>
+  </entry>
+</feed>
