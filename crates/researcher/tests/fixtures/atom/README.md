@@ -58,6 +58,10 @@ the Atom 1.0 XML body. Parser tests strip everything before `<?xml`.
     OAI-PMH `<license>` and RSS `<dc:rights>`).
   - **Entities and whitespace:** `<summary>` and `<title>` carry XML entities
     (`&lt;`, `&gt;`, `&amp;`) and can contain embedded newlines/indentation.
+  - **Query encoding:** Probed live on 2026-12-17 with
+    `id_list=2612.25151%2Ccs%2F0701001&max_results=10`: `export.arxiv.org`
+    accepts percent-encoded commas and slashes (HTTP 200, `totalResults = 2`,
+    both entries returned).
 - **Do any values freeze or lie?**
   - `<updated>` reflects the last version upload, NOT a later cross-list
     announcement: `2010.06356v1` was cross-listed into `cs` on 2026-12-17, yet
