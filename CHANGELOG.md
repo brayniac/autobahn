@@ -192,9 +192,10 @@ package when that version is new.
 ### Fixed
 
 - autobahn-server: `project-merge` keeps a key merged into the source naming
-  its workstream when the source is itself merged. Merging OLD into NEW wrote
-  `workstream_slug_aliases` rows for OLD's workstreams; merging NEW into a
-  third project wrote rows only for NEW's key, so a slug NEW had since OLD's
+  its workstream when the source is itself merged (0.1.27–0.1.28). Merging OLD
+  into NEW wrote `workstream_slug_aliases` rows for OLD's workstreams; merging
+  NEW into a third project wrote rows only for NEW's key and its rename
+  aliases (not keys merged into it earlier), so a slug NEW had since OLD's
   merge, such as one created through the key OLD, named the third project's
   own workstream of that slug under OLD (`create_task project=OLD
   workstream=X` filed the task there). The merge now writes a row for every

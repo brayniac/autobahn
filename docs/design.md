@@ -158,7 +158,7 @@ undo: back up the database first. Below, SOURCE is
 | --- | --- |
 | `tasks` | `project_id`, `number` and, for tasks with no workstream, `workstream_id` under `--workstream`. New column `training_withheld` (see "Training"). Moved tasks take numbers from NEW's `next_number` on, in OLD's number order. Ids, states, dates and proposals are kept. |
 | `task_ref_aliases` (new) | One row per moved task for `OLD` and for each key `OLD` was renamed from: `(key, number) -> task id`. A key merged into OLD earlier needs no row for OLD's present tasks: a ref names a number that project reached, and its own merge stored its rows. |
-| `workstream_slug_aliases` (new) | One row per moved workstream for every key the source's projects had, renamed or not: `OLD`, each key `OLD` was renamed from, and each key merged into OLD earlier: `(key, slug) -> workstream id`. A row a key already has for a slug is left as it is, because it names the same workstream. |
+| `workstream_slug_aliases` (new) | One row per moved workstream for every key the source's projects had, renamed or not: `OLD`, each key `OLD` was renamed from, and each key merged into OLD earlier: `(key, slug) -> workstream id`. A row a key already has for a slug is left as it is, because it already names that key's original workstream (which this merge moves by id); when the earlier merge renamed that slug on a collision, the source's own workstream of that slug is a different one. |
 | `project_key_aliases` | `OLD` and all of OLD's aliases point at NEW. New columns `merged` and `doc_prefix`. |
 | `docs` | `project_id` and `path`: `<prefix>/<path>`. Ids and versions are kept. |
 | `workstreams` | `project_id`; `slug` on a collision. |
@@ -278,9 +278,11 @@ destination of a merge, or be renamed.
   the merge writes a row `(key, slug) -> workstream id` in
   `workstream_slug_aliases` for every moved workstream and each key the
   source's projects had (its current key, its `merged = 0` rename aliases and
-  the keys merged into it earlier). A key merged into OLD earlier had rows for
-  the workstreams OLD held at its own merge; without rows for the ones NEW has
-  since, its slug would name NEW's or TOP's workstream of that slug instead. Workstreams that were not renamed still get rows, because
+  the keys merged into it earlier). A key merged into OLD earlier had rows
+  only for the workstreams that earlier project held at its own merge, not for
+  the workstreams OLD has since; without rows for OLD's workstreams here, that
+  key's slug would name NEW's workstream of that slug instead. Workstreams
+  that were not renamed still get rows, because
   a later merge of NEW can rename them. Whenever a project key and a
   workstream slug are given together (`create_task`, `update_workstream`,
   `search_tasks`, `GET /api/tasks`, `workstream_state_counts` and the web

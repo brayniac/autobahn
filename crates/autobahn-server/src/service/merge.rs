@@ -228,8 +228,10 @@ impl Service {
         // included. Their merges wrote rows for the workstreams they had then,
         // but not for a slug the source has since: without a row here the key
         // names the destination's own workstream of that slug, which is a
-        // different one. A key whose row for a slug already exists keeps it,
-        // since the row already names the workstream this merge moves.
+        // different one. A key whose row for a slug already exists keeps it:
+        // that row already names the key's original workstream (moved by id
+        // here), whereas the source's own workstream of that slug can be a
+        // different one after an earlier collision.
         let merged_from: Vec<String> = sqlx::query_scalar(
             "SELECT key FROM project_key_aliases WHERE project_id = ? AND merged = 1 ORDER BY key",
         )

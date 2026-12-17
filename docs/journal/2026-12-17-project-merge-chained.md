@@ -25,8 +25,10 @@ report, which the README says lists the rows changed per table.
   writes a `workstream_slug_aliases` row for every key the source's projects
   had: its own key, its `merged = 0` rename aliases, and now the keys merged
   into it earlier (`merged = 1` in `project_key_aliases`). A row a key already
-  has for a slug is left alone (`INSERT OR IGNORE`), because it names the same
-  workstream, whose row the move updates by id.
+  has for a slug is left alone (`INSERT OR IGNORE`): it already names that
+  key's original workstream (which this merge moves by id), whereas the
+  source's own workstream of that slug may be a different one after an earlier
+  collision.
 - `ProjectMerge.workstream_slug_aliases` (`crates/autobahn-server/src/model.rs`)
   counts the rows written; `project-merge` prints it and the `project_merged`
   event carries it.

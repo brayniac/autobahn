@@ -1445,7 +1445,9 @@ async fn a_chained_merge_keeps_a_merged_into_source_keys_slugs() {
     task(&w, "TOP", "top viaold", Some("viaold")).await;
     // A slug created after the first merge, through the key merged into NEW.
     workstream(&w, "OLD", "viaold").await;
-    merge(&w, "NEW", "TOP").await;
+    let second = merge(&w, "NEW", "TOP").await;
+    // 3 workstreams for NEW plus 2 for OLD (`(OLD, core)` already existed).
+    assert_eq!(second.workstream_slug_aliases, 5);
 
     for (proj, slug, want) in [
         // Both of these name the workstream that came from OLD, not TOP's own
