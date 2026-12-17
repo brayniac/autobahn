@@ -335,7 +335,7 @@ expect_calls \
     "token=set --db $DB run start daily" \
     "token=set --db $DB fetch --source rss" \
     "token=set --db $DB missing --from $bf --until $yday" \
-    "token=set --db $DB fetch --source auto --from $weekday --until $weekday" \
+    "token=set --db $DB fetch --source oai --from $weekday --until $weekday" \
     "token=set --db $DB match judge --since $from --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
     "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
     "token=set --db $DB run finish 42 --status ok"
@@ -343,7 +343,7 @@ expect_calls \
 case="daily: with no day missing, no backfill fetch"
 run daily.sh FAKE_MISSING=
 expect_rc 0
-if printf '%s\n' "$calls" | grep -q -- '--source auto'; then
+if printf '%s\n' "$calls" | grep -q -- '--source oai'; then
     fail "backfill fetch without a missing day: $calls"
 fi
 [ "$(printf '%s\n' "$calls" | grep -c ' fetch ')" = 1 ] || fail "calls: $calls"
@@ -351,19 +351,43 @@ fi
 case="daily: each missing day is fetched with SETS, BACKFILL_DAYS sets the window"
 b3=$(date_days_before "$today" 3)
 d2=$(date_days_before "$today" 2)
-run daily.sh SETS="cs stat" BACKFILL_DAYS=3 FAKE_MISSING="$b3 $d2"
+run daily.sh SETS="cs physics:quant-ph" BACKFILL_DAYS=3 FAKE_MISSING="$b3 $d2"
 expect_rc 0
 expect_calls \
     "token=set --db $DB run start daily" \
-    "token=set --db $DB fetch --source rss --set cs --set stat" \
-    "token=set --db $DB missing --set cs --set stat --from $b3 --until $yday" \
-    "token=set --db $DB fetch --source auto --set cs --set stat --from $b3 --until $b3" \
-    "token=set --db $DB fetch --source auto --set cs --set stat --from $d2 --until $d2" \
+    "token=set --db $DB fetch --source rss --set cs --set physics:quant-ph" \
+    "token=set --db $DB missing --set cs --set physics:quant-ph --from $b3 --until $yday" \
+    "token=set --db $DB fetch --source oai --set cs --set physics:quant-ph --from $b3 --until $b3" \
+    "token=set --db $DB fetch --source oai --set cs --set physics:quant-ph --from $d2 --until $d2" \
     "token=set --db $DB match judge --since $from --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
     "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
     "token=set --db $DB run finish 42 --status ok"
 
+case="daily: a missing day is logged before its fetch"
+rm -f "$LOG/$today.log"
+run daily.sh FAKE_MISSING="$weekday"
+grep -qx "== backfill: $weekday has no completed harvest; fetching it" \
+    "$LOG/$today.log" || fail "log: $(cat "$LOG/$today.log")"
+
 case="daily: a failed backfill still judges and digests, logs the day, exits 0"
+rm -f "$LOG/$today.log"
+run daily.sh FAKE_MISSING="$d2" FAKE_BACKFILL_FAIL="$d2"
+expect_rc 0
+expect_calls \
+    "token=set --db $DB run start daily" \
+    "token=set --db $DB fetch --source rss" \
+    "token=set --db $DB missing --from $bf --until $yday" \
+    "token=set --db $DB fetch --source oai --from $d2 --until $d2" \
+    "token=set --db $DB match judge --since $from --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
+    "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
+    "token=set --db $DB run finish 42 --status ok"
+grep -qx "== backfill of $d2 failed; $d2 is still missing" "$LOG/$today.log" \
+    || fail "log: $(cat "$LOG/$today.log")"
+if grep -q "backfill stopped" "$LOG/$today.log"; then
+    fail "logged untried days when none were left: $(cat "$LOG/$today.log")"
+fi
+
+case="daily: a failed backfill stops the backfill, logs both days, exits 0"
 rm -f "$LOG/$today.log"
 run daily.sh FAKE_MISSING="$b3 $d2" FAKE_BACKFILL_FAIL="$b3"
 expect_rc 0
@@ -371,16 +395,14 @@ expect_calls \
     "token=set --db $DB run start daily" \
     "token=set --db $DB fetch --source rss" \
     "token=set --db $DB missing --from $bf --until $yday" \
-    "token=set --db $DB fetch --source auto --from $b3 --until $b3" \
-    "token=set --db $DB fetch --source auto --from $d2 --until $d2" \
+    "token=set --db $DB fetch --source oai --from $b3 --until $b3" \
     "token=set --db $DB match judge --since $from --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
     "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
     "token=set --db $DB run finish 42 --status ok"
 grep -qx "== backfill of $b3 failed; $b3 is still missing" "$LOG/$today.log" \
     || fail "log: $(cat "$LOG/$today.log")"
-if grep -q "backfill of $d2 failed" "$LOG/$today.log"; then
-    fail "logged $d2 as failed: $(cat "$LOG/$today.log")"
-fi
+grep -qx "== backfill stopped; not tried, still missing: $d2" "$LOG/$today.log" \
+    || fail "log: $(cat "$LOG/$today.log")"
 
 case="daily: a failed RSS fetch with a failed backfill exits 1"
 run daily.sh FAKE_MISSING="$b3" FAKE_BACKFILL_FAIL="$b3" FAKE_FAIL="fetch --source"
@@ -404,6 +426,31 @@ expect_calls \
     "token=set --db $DB match judge --since $from --url $GATEWAY --model $MODEL_DEFAULT --jobs 2" \
     "token=set --db $DB match digest --model $MODEL_DEFAULT --out $DIG/$today.md --by-profile" \
     "token=set --db $DB run finish 42 --status ok"
+
+for bad in cs.DC quant-ph cs+stat astro-ph.CO "cs cs.DC"; do
+    case="daily: SETS=$bad (an RSS name) is rejected with the backfill on"
+    run daily.sh SETS="$bad"
+    expect_rc 1
+    expect_calls
+    [[ "$stderr" == *"is not an OAI-PMH set spec"* ]] || fail "stderr: $stderr"
+done
+
+case="daily: SETS takes an RSS name with BACKFILL_DAYS=0"
+run daily.sh SETS="cs.DC quant-ph" BACKFILL_DAYS=0
+expect_rc 0
+printf '%s\n' "$calls" | grep -qx \
+    "token=set --db $DB fetch --source rss --set cs.DC --set quant-ph" \
+    || fail "calls: $calls"
+
+case="daily: SETS takes OAI-PMH set specs with the backfill on"
+run daily.sh SETS="cs math physics q-bio cs:cs:DC physics:astro-ph:CO"
+expect_rc 0
+printf '%s\n' "$calls" | grep -q " missing --set cs --set math" \
+    || fail "calls: $calls"
+
+case="daily: FETCH_SOURCE=oai does not check SETS for the backfill"
+run daily.sh FETCH_SOURCE=oai SETS=cs.DC
+expect_rc 0
 
 for bad in -1 1.5 x; do
     case="daily: BACKFILL_DAYS=$bad is rejected before any command"

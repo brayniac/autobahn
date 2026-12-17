@@ -13,19 +13,28 @@
 # submission:
 #   fetch --source rss [--set ...]: ingests today's RSS announcement and
 #     enriches via arXiv's Atom API (falling back to RSS metadata if Atom is
-#     unreachable). With FETCH_SOURCE=auto|oai|atom (or instance `source = "atom"`):
-#     runs `fetch --source <mode> --from <WINDOW_DAYS days ago>`, harvesting
-#     each day through today that is not yet final.
-#   missing, then fetch --source auto --from <day> --until <day>: after an
+#     unreachable). With FETCH_SOURCE=auto|oai|atom (or instance
+#     `source = "atom"`): runs `fetch --source <mode> --from <WINDOW_DAYS
+#     days ago>`, harvesting each day through today that is not yet final.
+#   missing, then fetch --source oai --from <day> --until <day>: after an
 #     RSS fetch only. The RSS feed holds only today's announcement, so a day
 #     whose run failed or did not happen is filled here: `missing` lists the
 #     days from BACKFILL_DAYS (a whole number, default 7) days ago through
 #     yesterday with no completed harvest of a set (no row, or a failed
 #     attempt), reading only the database, and each is fetched over OAI-PMH
-#     with the Atom fallback. A day with a completed harvest is not listed
-#     again, so a weekend or holiday costs one request the first time and
-#     none after. BACKFILL_DAYS=0 turns this off. A day that cannot be
-#     filled is logged as missing and does not fail the run.
+#     only. Not with the Atom fallback: Atom selects papers by submission
+#     day, and the papers announced on a day were submitted earlier, so it
+#     would fill the day with the wrong papers and record it complete. The
+#     loop stops at the first fetch that fails and logs the days it did not
+#     try; they stay missing and each run tries them again until they are
+#     older than BACKFILL_DAYS. The failed fetch delays the judge by one
+#     OAI-PMH retry series, at most 80 minutes (6 tries that each time out
+#     after 300 s, and 5 waits of at most 600 s), after about 2.5 minutes
+#     for each day of cs fetched before it. With the backfill
+#     on, each SETS entry must be an OAI-PMH set spec (cs, math, cs:cs:DC,
+#     physics:quant-ph, ...), not an RSS name such as cs.DC or quant-ph;
+#     otherwise the script exits 1 before any command. BACKFILL_DAYS=0
+#     turns the backfill off. A failed backfill does not fail the run.
 #   match judge --since <the later of WINDOW_DAYS days ago and START>:
 #     judges papers first posted from then through today, skipping pairs
 #     already judged. Papers first posted before START (YYYY-MM-DD, not in
@@ -147,6 +156,35 @@ if [ -n "$FETCH_SOURCE" ] \
     echo "FETCH_SOURCE must be rss, auto, oai or atom: $FETCH_SOURCE" >&2
     exit 1
 fi
+# harvest=1: this run harvests arXiv (not a stream pull), with eff_source.
+harvest=
+eff_source=
+if [ "$source" = oai ] || [ "$source" = rss ] || [ "$source" = atom ]; then
+    harvest=1
+    if [ -n "$FETCH_SOURCE" ]; then
+        eff_source=$FETCH_SOURCE
+    elif [ "$source" = atom ]; then
+        eff_source=atom
+    else
+        eff_source=rss
+    fi
+fi
+# The backfill passes SETS to OAI-PMH, which names a category cs:cs:DC
+# where RSS takes cs.DC, and an archive physics:quant-ph where RSS takes
+# quant-ph. An RSS name is not an OAI-PMH set; if arXiv answered it with
+# noRecordsMatch, the day would be recorded complete with no records. The
+# RSS fetch translates the OAI-PMH form (rss_fetch.rs, rss_set_spec).
+oai_set='^(cs|econ|eess|math|physics|q-bio|q-fin|stat)(:[A-Za-z-]+)*$'
+if [ "$eff_source" = rss ] && [ "$BACKFILL_DAYS" -gt 0 ]; then
+    for s in $SETS; do
+        if ! [[ "$s" =~ $oai_set ]]; then
+            echo "SETS: $s is not an OAI-PMH set spec, which the backfill" \
+                "needs (cs:cs:DC for cs.DC, physics:quant-ph for quant-ph);" \
+                "the RSS fetch takes either form. Or set BACKFILL_DAYS=0" >&2
+            exit 1
+        fi
+    done
+fi
 from=$(date_days_before "$(date_today)" "$WINDOW_DAYS") || exit 1
 since=$from
 if [ -n "$START" ]; then
@@ -188,14 +226,7 @@ exec >>"$LOG_DIR/$(date -u +%Y-%m-%d).log" 2>&1
 
 backfill=
 set_args=()
-if [ "$source" = oai ] || [ "$source" = rss ] || [ "$source" = atom ]; then
-    if [ -n "$FETCH_SOURCE" ]; then
-        eff_source=$FETCH_SOURCE
-    elif [ "$source" = atom ]; then
-        eff_source=atom
-    else
-        eff_source=rss
-    fi
+if [ "$harvest" = 1 ]; then
     for s in $SETS; do
         set_args+=(--set "$s")
     done
@@ -240,11 +271,23 @@ if [ -n "$backfill" ] && [ "$BACKFILL_DAYS" -gt 0 ]; then
     yesterday=$(date_days_before "$(date_today)" 1)
     if missing=$("${r[@]}" missing ${set_args[@]+"${set_args[@]}"} \
         --from "$backfill_from" --until "$yesterday"); then
-        for day in $missing; do
+        # Stop at the first failure: with OAI-PMH down each fetch would
+        # spend a full retry series, and the judge waits for them all.
+        days=($missing)
+        i=0
+        while [ "$i" -lt "${#days[@]}" ]; do
+            day=${days[$i]}
+            i=$((i + 1))
             echo "== backfill: $day has no completed harvest; fetching it"
-            if ! keep_awake "${r[@]}" fetch --source auto \
-                ${set_args[@]+"${set_args[@]}"} --from "$day" --until "$day"; then
+            if ! keep_awake "${r[@]}" fetch --source oai \
+                ${set_args[@]+"${set_args[@]}"} \
+                --from "$day" --until "$day"; then
                 echo "== backfill of $day failed; $day is still missing"
+                if [ "$i" -lt "${#days[@]}" ]; then
+                    echo "== backfill stopped; not tried, still missing:" \
+                        "${days[*]:$i}"
+                fi
+                break
             fi
         done
     else

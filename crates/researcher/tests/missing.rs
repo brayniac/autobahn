@@ -126,3 +126,27 @@ fn missing_prints_days_without_a_completed_harvest() {
     );
     assert!(!o.status.success(), "{o:?}");
 }
+
+/// Without --until, the range ends yesterday (UTC): today, which the RSS
+/// fetch covers, is not listed.
+#[test]
+fn missing_defaults_until_to_yesterday() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("researcher.db");
+    Db::open(&db_path).unwrap();
+    loop {
+        let today = Utc::now().date_naive();
+        let from = today - chrono::Days::new(2);
+        let o = run(&db_path, &["missing", "--from", &from.to_string()]);
+        if Utc::now().date_naive() != today {
+            // The run straddled midnight UTC; try again.
+            continue;
+        }
+        assert!(o.status.success(), "{o:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stdout),
+            format!("{from}\n{}\n", today - chrono::Days::new(1))
+        );
+        break;
+    }
+}
