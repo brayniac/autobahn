@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-14
-updated: 2026-12-15
+updated: 2026-12-17
 task: AB-523
 branch: task/ab-523
 prs: []
@@ -104,8 +104,8 @@ priority raise keeps working once its actor is held; a declined task keeps
 Implementation task 8 (paging `search_tasks` and `maintain`'s all-tasks
 read) is done in AB-549: `Service::search_tasks_page` in
 `crates/autobahn-server/src/service/tasks.rs` and `Live::read_tasks` in
-`crates/autobahn-client/src/maintain/mod.rs`. The other tasks are not
-implemented.
+`crates/autobahn-client/src/maintain/mod.rs`. Implementation tasks 1
+(AB-545) and 2 (AB-546) are also done below; tasks 3 to 7 and 9 remain.
 
 ## Decisions
 
@@ -468,8 +468,53 @@ Verified in code and tests:
   `a_held_actors_flag_is_proposed`; adding `"states": ["ready"]` to `find`
   fails `a_lost_task_is_found_again`.
 
+## Implementation task 2 (AB-546, branch task/ab-546)
+
+Implemented `autobahn-admin propose-tasks --label <LABEL> [--project <KEY>] [--dry-run]`
+per `docs/design.md` "Research flags" -> "Existing flags":
+
+- `Service::propose_tasks` (`crates/autobahn-server/src/service/tasks.rs`),
+  with report types `ProposeTasksReport`, `ProposeProjectReport`, and
+  `SkippedLeasedTask` re-exported from `service/mod.rs`.
+- `Cmd::ProposeTasks` and `format_propose_tasks` in
+  `crates/autobahn-server/src/main.rs` (and listed in
+  `crates/autobahn-server/debian/autobahn-admin`).
+- Selection matches tasks carrying the normalized `--label`, created by an
+  actor with `files_flags = 1`, in `backlog` or `ready`, with `proposed = 0`,
+  no `task_accepted` event, and neither `relevant` nor `not-relevant`.
+  Matching tasks with a live lease (`lease_actor_id IS NOT NULL` and
+  `lease_expires_at > now`) are skipped and reported; expired leases
+  (`lease_expires_at <= now`) are not treated as live and are cleared along
+  with `after_lease_cleared`.
+- Updates set `proposed = 1`, `state = 'backlog'`, advance `updated_at` via
+  the shared `next_proposed_updated_at` helper used by `update_task` (moving
+  into at least the next whole second), and record a `task_updated` event
+  with `actor_id = NULL` (matching other CLI admin events) and
+  `reproposed: true` (plus `state: {from, to}` when moving from `ready`).
+  `tasks_fts` is unchanged because title, body and acceptance do not change.
+- Runs one `BEGIN IMMEDIATE` write transaction per project (skipping dead
+  `merged_into IS NOT NULL` shells when `--project` is omitted). When
+  `--project` is provided, resolves current keys and `project_key_aliases`
+  via `push_key_match` and refuses `<KEY>_MERGED` shells via `refuse_merged`.
+  `--dry-run` runs the same selection query over read connections without
+  starting a write transaction or modifying the database.
+- Tests: 8 service tests in `crates/autobahn-server/tests/propose_tasks.rs`
+  (covering every selection predicate, timestamp/event payload and inbox
+  visibility, live vs expired lease boundary, `--dry-run`, idempotency with
+  later `accept_task`, `--project` filtering and alias resolution, and a
+  trigger-injected mid-project failure verifying strictly one transaction per
+  project) plus `propose_tasks_through_the_binary` in
+  `crates/autobahn-server/tests/cli.rs`.
+- Mutation checks: 18 targeted mutations (label filter, `files_flags = 1`,
+  state filter, `proposed = 0`, `task_accepted` exclusion, `relevant` and
+  `not-relevant` exclusions, live-lease skip, `>= now` boundary, ignoring
+  expiry, `updated_at` next-second bump, `reproposed: true`, `state = 'backlog'`,
+  `dry_run` write guard, project alias resolution, one global tx across
+  projects, per-task tx commit, and CLI `--dry-run` forwarding) — all 18
+  failed the tests and restored cleanly.
+
 ## Left to do
 
-- Implementation tasks 2 to 9 in the design's order: `propose-tasks`, the
-  research tool's changes, the admin steps, the skills, the measurement,
-  `maintain` paging and the flag pass.
+- Implementation tasks 3 to 7 and 9 in the design's order: the research
+  tool's remaining changes, the admin steps, the skills, the measurement,
+  and the flag pass. (Tasks 1, 2 and 8 are done: AB-545, AB-546, AB-549.)

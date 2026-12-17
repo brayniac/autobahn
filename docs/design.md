@@ -992,17 +992,21 @@ brief call above). Making the actor held does not change them. Three ways
 were weighed; the owner chose the first (decision 6).
 
 - A one-off admin subcommand, `autobahn-admin propose-tasks --label
-  research-flag [--project KEY] [--dry-run]` (name to be settled in the
-  task). It selects tasks that carry the label, were created by an actor
-  with `files_flags` on, are in `backlog` or `ready` with no live lease, have
-  `proposed = 0`, have no `task_accepted` event, and carry neither
-  `relevant` nor `not-relevant` (those are answered or half-answered the
-  old way). For each it sets `proposed = 1` and state `backlog`, moves
-  `updated_at` to the next second as a re-proposing edit does ("Intake
-  gate"), and records a `task_updated` event with `reproposed: true`. It
-  runs one transaction per project. A second run, or a run after a partial
-  failure, selects only the tasks not yet done: the first run's tasks are
-  proposed, and accepted ones are excluded by their `task_accepted` event.
+  research-flag [--project KEY] [--dry-run]` (AB-546). It selects tasks that
+  carry the label, were created by an actor with `files_flags` on, are in
+  `backlog` or `ready`, have `proposed = 0`, have no `task_accepted` event,
+  and carry neither `relevant` nor `not-relevant` (those are answered or
+  half-answered the old way). Matching tasks holding a live lease
+  (`lease_expires_at` in the future) are skipped and reported; expired leases
+  are not treated as live and are cleared. For each proposed task it sets
+  `proposed = 1` and state `backlog`, moves `updated_at` to at least the next
+  second as a re-proposing edit does ("Intake gate"), and records a
+  `task_updated` event with `reproposed: true` (and `state` when moving from
+  `ready`). It runs one transaction per project (`--project` resolves current
+  keys and former-key aliases) and `--dry-run` reports what would change and
+  any skipped leased tasks without writing. A second run, or a run after a
+  partial failure, selects only the tasks not yet done: the first run's tasks
+  are proposed, and accepted ones are excluded by their `task_accepted` event.
   Run it after step 1 above, so no trusted flag is filed after it. The
   flags then join the inbox and are answered like new ones. Cost: a
   subcommand with tests, and one event per flag on one day, which the

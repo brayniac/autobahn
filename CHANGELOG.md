@@ -9,6 +9,17 @@ package when that version is new.
 
 ### Added
 
+- autobahn-server: `autobahn-admin propose-tasks --label <LABEL> [--project <KEY>] [--dry-run]`
+  marks existing open tasks (`backlog` or `ready`) carrying `<LABEL>`, created
+  by an actor with `files_flags` on, with `proposed = 0`, no `task_accepted`
+  event, and neither `relevant` nor `not-relevant` as proposed in `backlog`
+  (AB-546). Each proposed task has `updated_at` advanced by the intake-gate
+  rule (at least the start of the next second) and records a `task_updated`
+  event with `reproposed: true` (plus `state` when moving from `ready`).
+  Matching tasks holding a live lease (`lease_expires_at` in the future) are
+  skipped and reported; expired leases are cleared. Runs one transaction per
+  project, resolves `--project` across current keys and key aliases, supports
+  `--dry-run` without writing to the database, and is idempotent on re-runs.
 - autobahn-client: `select_attempt` MCP tool calling the server's
   `select_attempt` (defaulting `agent` to the client's `--agent`, preferring
   Codex's `_meta["x-codex-turn-metadata"].model` when present, refused in a
