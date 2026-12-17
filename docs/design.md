@@ -159,8 +159,8 @@ undo: back up the database first. Below, SOURCE is
 | Table | Change |
 | --- | --- |
 | `tasks` | `project_id`, `number` and, for tasks with no workstream, `workstream_id` under `--workstream`. New column `training_withheld` (see "Training"). Moved tasks take numbers from NEW's `next_number` on, in OLD's number order. Ids, states, dates and proposals are kept. |
-| `task_ref_aliases` (new) | One row per moved task for `OLD` and for each key `OLD` was renamed from: `(key, number) -> task id`. |
-| `workstream_slug_aliases` (new) | One row per moved workstream for `OLD` and for each key `OLD` was renamed from, renamed or not: `(key, slug) -> workstream id`. |
+| `task_ref_aliases` (new) | One row per moved task for `OLD` and for each key `OLD` was renamed from: `(key, number) -> task id`. A key merged into OLD earlier needs no row for OLD's present tasks: a ref names a number that project reached, and its own merge stored its rows. |
+| `workstream_slug_aliases` (new) | One row per moved workstream for every key the source's projects had, renamed or not: `OLD`, each key `OLD` was renamed from, and each key merged into OLD earlier: `(key, slug) -> workstream id`. A row a key already has for a slug is left as it is, because it already names that key's original workstream (which this merge moves by id); when the earlier merge renamed that slug on a collision, the source's own workstream of that slug is a different one. |
 | `project_key_aliases` | `OLD` and all of OLD's aliases point at NEW. New columns `merged` and `doc_prefix`. |
 | `docs` | `project_id` and `path`: `<prefix>/<path>`. Ids and versions are kept. |
 | `workstreams` | `project_id`; `slug` on a collision. |
@@ -259,8 +259,17 @@ destination of a merge, or be renamed.
   link to `/d/OLD/notes` would 404 or show NEW's `notes`.
   `read_doc` falls back to the path as given when there is no doc at the
   prefixed path, because `list_docs` for `OLD` lists NEW's docs. `write_doc`
-  takes the path as given only when it already starts with the prefix. After
-  a second merge, of NEW into a third project, both prefixes apply.
+  takes the path as given only when it already starts with the prefix.
+- **Chained merges.** After a second merge, of NEW into a third project TOP,
+  both prefixes apply: OLD's `notes` is TOP's `new/old/notes`, and the prefix
+  on the alias stacks on the one it had. A path OLD had keeps its own doc
+  through the chain; a path OLD never had still falls back to the path as
+  given, so `OLD` and `plan` reads the project OLD names now, NEW's `plan`
+  after the first merge and TOP's after the second. That fallback is the
+  fallback of the first merge, not a new one: it is how a reader that still
+  uses `OLD` sees the destination's docs. Each merge adds `<prefix>/` to the
+  chains, so a long chain can pass the 200-character path limit, and the
+  merge is then refused with the paths listed; pass `--doc-prefix`.
 - **Workstreams.** A slug that NEW already has becomes `<old>-<slug>`, with
   OLD in lower case. The merge is refused if that slug is taken too, in
   either project, or is over 40 characters. `--workstream SLUG` puts moved
@@ -269,10 +278,13 @@ destination of a merge, or be renamed.
 
   To keep callers that still use `OLD` from acting on NEW's colliding slug,
   the merge writes a row `(key, slug) -> workstream id` in
-  `workstream_slug_aliases` for every moved workstream and each key OLD had
-  (its current key and its `merged = 0` rename aliases; keys merged into OLD
-  earlier already have their rows, which stay valid because they name the
-  workstream's id). Workstreams that were not renamed still get rows, because
+  `workstream_slug_aliases` for every moved workstream and each key the
+  source's projects had (its current key, its `merged = 0` rename aliases and
+  the keys merged into it earlier). A key merged into OLD earlier had rows
+  only for the workstreams that earlier project held at its own merge, not for
+  the workstreams OLD has since; without rows for OLD's workstreams here, that
+  key's slug would name NEW's workstream of that slug instead. Workstreams
+  that were not renamed still get rows, because
   a later merge of NEW can rename them. Whenever a project key and a
   workstream slug are given together (`create_task`, `update_workstream`,
   `search_tasks`, `GET /api/tasks`, `workstream_state_counts` and the web
@@ -350,8 +362,11 @@ being exported while NEW is opted out.
   refs to the wrong tasks. Upgrade and restart the server before a dry run
   too.
 - The merge records one `project_merged` event on NEW with `{from, to, keys,
-  source_key, refs, tasks, docs, doc_prefix, events, lead_usage, workstreams,
-  renamed_workstreams, workstream, training, forced_training, withheld_tasks}`.
+  source_key, refs, tasks, workstream_slug_aliases, docs, doc_prefix, events,
+  lead_usage, workstreams, renamed_workstreams, workstream, training,
+  forced_training, withheld_tasks}`. `workstream_slug_aliases` counts the rows
+  written, which is not the number of workstreams moved times the keys: a key
+  that already had a row for a slug is left as it is.
   `refs` is a list of runs `{from, to, count}`; there is one run unless OLD's
   numbers have gaps. `catch_up` reports the event.
 
@@ -9277,10 +9292,20 @@ Where `selections.rs` adds to or settles "Choosing":
   uses the same order but does not skip a group that never ran, so it can
   show one while the group to select on is an earlier one that
   `list_groups` returns. `add_group_jobs` refuses to reopen a `finished`
-  group under the same rule. The `select_attempt` error names the newer
-  group and what to do next (section 4).
+  group under the same rule. Every one of these refusals ends with what to
+  do next: `select on <id>` for a newer `finished` group or one abandoned
+  with an attempt, `select on <id> once it ends` for a newer `open` or
+  `abandoning` group, or `select on <id> once its attempt arrives, or start
+  a new group` for an `abandoned` group with no attempt and a slot that is
+  not `canceled` (AB-593). A refusal of an abandoned group with no attempt
+  names the earlier group that takes a selection when no live or newer
+  counting group blocks it, or says nothing more when there is none
+  (`earlier_selectable_group`, `groups.rs`, called from `selections.rs`).
 - `select_attempt` returns an acknowledgement without the reason.
-  `list_groups` returns the newest 100 groups with their slots; `get_group`
+  `list_groups` returns the newest 100 groups with their slots, ordered by
+  insertion (`g.rowid DESC`), not by `created_at` or the group id, so its
+  order matches `task_group` and `newer_group` whatever the clock does and
+  for groups created in the same millisecond; `get_group`
   returns `{group, attempts, selection}`.
 
 ### As built: the client (AB-537, AB-538)
@@ -9745,7 +9770,7 @@ handoffs. `list_handoffs` returns group handoffs with their group id.
 |---|---|---|
 | `create_group(task, group, repo, base_commit, handoff_id, prompt_sha256, task_text_sha256, workers)` | a trusted actor with `can_claim` | Refused for a proposed, done or canceled task, an experiment task, a task whose `lease_actor_id` is set (live or lapsed and not yet swept), or a task with another `open` or `abandoning` group. Creates the group and one `planned` slot per worker. Idempotent on `group`: a known group id is answered before any other check, and a repeat with the same arguments returns the group and records no event. The first call records `group_created`. |
 | `abandon_group(group, reason)` | the creator or a trusted actor | On a `finished` group with no selection: with `lease_actor_id` null, `finished` to `abandoned` and `group_abandoned` recorded; with it set, refused: the lease may be a `pickup` or a single dispatch (allowed once the group is `finished`), or a group job whose slot ended by its attempt upload while its release has not reached the server, and the event would end that holder's lease check. Refused on a group with a selection. With the task's `lease_actor_id` null: `open` to `abandoned`, `planned` slots dropped, `group_abandoned` recorded. With it set (a live lease, or a lapsed one not yet swept): `open` to `abandoning` with the reason stored on the group row and no task event; the server then refuses every first slot claim and `add_group_jobs`, and applies the abandon (state, dropped slots, `group_abandoned`) in every transaction that clears the task's lease (below). A repeat on an `abandoning` group whose task's `lease_actor_id` is null applies it; otherwise idempotent on an `abandoning` or `abandoned` group. |
-| `add_group_jobs(group, request, workers, replaces?)` | the creator or a trusted actor | Adds `planned` slots (section 4). Refused while the task's `lease_actor_id` is set, once the group has a selection, on an `abandoning` or `abandoned` group, and on a `finished` group while the task has another `open` or `abandoning` group or a newer group (ignoring a newer group that never ran: `abandoned`, with no attempt, and every remaining slot `canceled`). `request` is an id the client writes to the group file before the call. A known `request` is answered before any other check: a repeat with the same arguments returns the slots it added and records no event, so a call that got no response can be sent again without adding slots twice; a repeat with other arguments is refused. |
+| `add_group_jobs(group, request, workers, replaces?)` | the creator or a trusted actor | Adds `planned` slots (section 4). Refused while the task's `lease_actor_id` is set, once the group has a selection, on an `abandoning` or `abandoned` group, and on a `finished` group while the task has another `open` or `abandoning` group or a newer group (ignoring a newer group that never ran: `abandoned`, with no attempt, and every remaining slot `canceled`); the last two refusals end with what to do next (section 4). `request` is an id the client writes to the group file before the call. A known `request` is answered before any other check: a repeat with the same arguments returns the slots it added and records no event, so a call that got no response can be sent again without adding slots twice; a repeat with other arguments is refused. |
 
 At most one group per task is `open` or `abandoning` at a time.
 
@@ -10407,12 +10432,20 @@ Rules, checked by the server:
   newest group that is not ignored and what to do next: `select on <id>`;
   `select on <id> once it ends` for an `open` or `abandoning` group; or
   `select on <id> once its attempt arrives, or start a new group` for an
-  `abandoned` group with no attempt and a slot that is not `canceled`. A
-  newer group
+  `abandoned` group with no attempt and a slot that is not `canceled`.
+  The same three end the `add_group_jobs` refusal for an older `finished`
+  group (AB-593). A newer group
   may build on an earlier selection of this one, so a later selection here
   would leave that work out of account: none would write a handoff at this
   group's base, and choosing the newer group's attempt afterwards would
   bring the earlier one back.
+- A group abandoned with no attempt takes no selection, and the error for one
+  names the group to select on when the task has an earlier one that actually
+  takes it: the newest earlier group that is `finished` or `abandoned` with
+  an attempt, provided no live group and no newer counting group
+  (`newer_group`, including the queried group itself if it ran a slot) blocks
+  that earlier group (`earlier_selectable_group`, `groups.rs`). `get_task`
+  shows the newest group even when it never ran (AB-593).
 - Every attempt of the group that succeeded and is not replaced has a
   review. Failed attempts need none.
 - `chosen`, when set, is an attempt of the group whose newest review is

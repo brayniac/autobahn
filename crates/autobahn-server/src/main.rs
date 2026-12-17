@@ -1308,6 +1308,7 @@ fn format_merge(m: &ProjectMerge) -> String {
     for (table, n) in [
         ("tasks", m.tasks),
         ("task_ref_aliases", m.ref_aliases),
+        ("workstream_slug_aliases", m.workstream_slug_aliases),
         ("docs", m.docs),
         ("workstreams", m.workstreams),
         ("events", m.events),

@@ -61,6 +61,11 @@ impl World {
 }
 
 async fn world() -> World {
+    // In memory is safe here: every request to the server below is made by
+    // this test task, which awaits it. Nothing spawns a subprocess or drops a
+    // connection with a query in flight, so the pool's one connection is
+    // never closed out from under a running query (the failure mode that
+    // `dispatch.rs` documents for `sqlite::memory:`).
     let svc = Service::open("sqlite::memory:").await.unwrap();
     let app = api::router(
         svc.clone(),

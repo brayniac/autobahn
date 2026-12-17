@@ -582,6 +582,10 @@ pub struct ProjectMerge {
     pub tasks: u64,
     /// Former refs stored: tasks times the keys the source had.
     pub ref_aliases: u64,
+    /// Former workstream slugs stored: one row per workstream that moved, for
+    /// each key its projects had, and none for a key that already had a row
+    /// for that slug.
+    pub workstream_slug_aliases: u64,
     pub docs: u64,
     pub doc_prefix: String,
     pub workstreams: u64,

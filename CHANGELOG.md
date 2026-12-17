@@ -7,6 +7,49 @@ package when that version is new.
 
 ## Unreleased
 
+### Added
+
+- autobahn-server: research portal P2a (`docs/research-portal.md` Section 6
+  item 2, AB-1230). Adds optional `--researcher-url <URL>` /
+  `AUTOBAHN_RESEARCHER_URL` to `serve` with startup URL/SSRF validation
+  (requiring `http`/`https`, host, empty or `/` path, and no userinfo, query,
+  or fragment; rejecting link-local/cloud-metadata IPs `169.254.0.0/16`,
+  `fe80::/10`, `fd00:ec2::254`, IPv4-mapped IPv6 equivalents, `0.0.0.0`, and
+  `::`; logging a startup warning on non-loopback `http`), moves `reqwest` to
+  `[dependencies]` (`features = ["json", "query", "rustls"]`), and adds
+  `ca-certificates` to `[package.metadata.deb] depends`. When configured, mounts
+  `/research`, `/research.json`, `/research/day/{date}`, and
+  `/research/day.json/{date}` in Svelte (`Research.svelte`,
+  `ResearchDay.svelte`, shared `heatmap.ts` helper, `#autobahn-ui` nav toggle
+  in `app::shell`/`Layout.svelte`/`templates/web/base.html`) while leaving the
+  `CSP` (`form-action 'none'`) and existing `.json` schemas unchanged; when
+  unset, `/research*` stays unmounted (`401` unauthenticated / `404`
+  authenticated) and the `Research` nav tab stays hidden. Adds `ResearchClient`
+  (`redirect::Policy::none()`, 2 s connect / 10 s & 5 s request timeouts,
+  16 MiB response body cap, typed URL/query construction, split HTML `ErrorPage`
+  vs JSON `{"error": "..."}` error mapping across
+  `400`/`404`/`501`/`502`/`503`/`504`), extends `Hidden::load` with full
+  `project_key_aliases` rename/merge expansion + existence-probing parity +
+  post-filtering, and adds batched alias-aware `Service::task_states_by_refs`
+  (at most 2 SQLite queries per chunk of 200 refs).
+
+### Fixed
+
+- autobahn-server: `project-merge` keeps a key merged into the source naming
+  its workstream when the source is itself merged (0.1.27–0.1.29). Merging OLD
+  into NEW wrote `workstream_slug_aliases` rows for OLD's workstreams; merging
+  NEW into a third project wrote rows only for NEW's key and its rename
+  aliases (not keys merged into it earlier), so a slug NEW had since OLD's
+  merge, such as one created through the key OLD, named the third project's
+  own workstream of that slug under OLD (`create_task project=OLD
+  workstream=X` filed the task there). The merge now writes a row for every
+  key the source's projects had, and leaves a row a key already has for a slug
+  alone. `project-merge` prints the `workstream_slug_aliases` rows it wrote and
+  the `project_merged` event carries them as
+  `workstream_slug_aliases` (AB-591).
+
+## 0.1.29 - 2026-12-16
+
 ### Upgrading from 0.1.28
 
 - Back up the server's database first (with the backup snippet under "Upgrading
@@ -58,29 +101,6 @@ package when that version is new.
 
 ### Added
 
-- autobahn-server: research portal P2a (`docs/research-portal.md` Section 6
-  item 2, AB-1230). Adds optional `--researcher-url <URL>` /
-  `AUTOBAHN_RESEARCHER_URL` to `serve` with startup URL/SSRF validation
-  (requiring `http`/`https`, host, empty or `/` path, and no userinfo, query,
-  or fragment; rejecting link-local/cloud-metadata IPs `169.254.0.0/16`,
-  `fe80::/10`, `fd00:ec2::254`, IPv4-mapped IPv6 equivalents, `0.0.0.0`, and
-  `::`; logging a startup warning on non-loopback `http`), moves `reqwest` to
-  `[dependencies]` (`features = ["json", "query", "rustls"]`), and adds
-  `ca-certificates` to `[package.metadata.deb] depends`. When configured, mounts
-  `/research`, `/research.json`, `/research/day/{date}`, and
-  `/research/day.json/{date}` in Svelte (`Research.svelte`,
-  `ResearchDay.svelte`, shared `heatmap.ts` helper, `#autobahn-ui` nav toggle
-  in `app::shell`/`Layout.svelte`/`templates/web/base.html`) while leaving the
-  `CSP` (`form-action 'none'`) and existing `.json` schemas unchanged; when
-  unset, `/research*` stays unmounted (`401` unauthenticated / `404`
-  authenticated) and the `Research` nav tab stays hidden. Adds `ResearchClient`
-  (`redirect::Policy::none()`, 2 s connect / 10 s & 5 s request timeouts,
-  16 MiB response body cap, typed URL/query construction, split HTML `ErrorPage`
-  vs JSON `{"error": "..."}` error mapping across
-  `400`/`404`/`501`/`502`/`503`/`504`), extends `Hidden::load` with full
-  `project_key_aliases` rename/merge expansion + existence-probing parity +
-  post-filtering, and adds batched alias-aware `Service::task_states_by_refs`
-  (at most 2 SQLite queries per chunk of 200 refs).
 - researcher 0.9.4: `researcher serve` adds a read-only versioned JSON API
   (`GET /api/v1/health`, `/api/v1/overview`, `/api/v1/day/{date}`, and
   `/api/v1/papers`; AB-1229, `docs/research-portal.md` Sections 2.1–2.4)
@@ -235,6 +255,16 @@ package when that version is new.
 
 ### Changed
 
+- autobahn-server: `list_groups` now returns attempt groups in insertion order
+  (`rowid DESC`), matching `get_task`, `select_attempt` and `add_group_jobs`,
+  so a clock step back or two groups created in the same millisecond no longer
+  reorder it (AB-593).
+- autobahn-server: `select_attempt` on an abandoned group with no attempt now
+  names the earlier group that takes a selection when no live or newer counting
+  group blocks it, and `add_group_jobs` refusing to reopen an older `finished`
+  group now ends with the same next step as `select_attempt`: `select on <id>`,
+  `select on <id> once it ends`, or `select on <id> once its attempt arrives,
+  or start a new group` (AB-593).
 - autobahn-client: a client connected to a dispatched worker (`AUTOBAHN_WORKER`
   set and not empty) now refuses `review_attempt`, before it reads a reviewer's
   transcript or calls the server, like it already refused `pickup`,
