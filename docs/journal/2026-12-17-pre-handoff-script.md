@@ -67,8 +67,9 @@ the file, and the supervisor holds tokens the worker does not (AB-87).
 
 ## Ruled out: the line-width check
 
-The check was written in commit 07927fb7 and run over the last 20 merged PRs,
-each with its first parent as the base. That commit checks Markdown only. A
+The check was written in commit 07927fb7 and run over the last 20 merged PRs
+(the first-parent commits `b267e364` to `e92c30fc`), each with its first parent
+as the base. That commit checks Markdown only. A
 variant that also checked Rust `//` comments was run but never committed: it
 reported 17 of 20 PRs. The branch is squash-merged and deleted, so the
 Markdown rule is reproduced here. It reads added lines of changed `.md` files,
@@ -76,7 +77,9 @@ judged against the file at the base (a new file as it is now), and skips front
 matter, fenced code, indented code after a blank line, tables, headings, link
 definitions, HTML, lines with a URL, and lines with nowhere to break. A file
 wraps if at most 5% of its wrappable lines are over 80 characters. `scan`
-prints `<line> <length>` for each wrappable line:
+prints `<line> <length>` for each wrappable line. Run it with `LC_ALL=C`:
+`chars` counts characters by dropping UTF-8 continuation bytes, and in a UTF-8
+locale the count comes out too high.
 
 ````awk
 awk '
@@ -126,8 +129,8 @@ was removed from the script and its tests. The rule stays in `AGENTS.md`.
 
 Reopen condition: the owner decides the rule is enforced from now on (a width
 failure then means the PR is not accepted), or a rule narrower than 80 columns
-for prose is written down. The commit above has the working check and its
-tests.
+for prose is written down. The rule above is the working check. Its tests were
+only in 07927fb7.
 
 ## Verification
 

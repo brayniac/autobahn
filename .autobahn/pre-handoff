@@ -37,10 +37,11 @@ trap 'rm -rf "$TMP"' EXIT
 
 # Files added, modified or changed in type since the merge base, plus untracked
 # files, one path per line; deleted files are listed separately, and both
-# together in "all". core.quotePath=false keeps non-ASCII paths unquoted.
-git -c core.quotePath=false diff --name-only --no-renames --diff-filter=AMT "$MB" >"$TMP/changed"
-git -c core.quotePath=false ls-files -o --exclude-standard >>"$TMP/changed"
-git -c core.quotePath=false diff --name-only --no-renames --diff-filter=D "$MB" >"$TMP/deleted"
+# together in "all". Without -z git quotes a path that has a non-ASCII character
+# or a double quote in it, and no pattern below would match it.
+git diff -z --name-only --no-renames --diff-filter=AMT "$MB" | tr '\0' '\n' >"$TMP/changed"
+git ls-files -z -o --exclude-standard | tr '\0' '\n' >>"$TMP/changed"
+git diff -z --name-only --no-renames --diff-filter=D "$MB" | tr '\0' '\n' >"$TMP/deleted"
 cat "$TMP/changed" "$TMP/deleted" >"$TMP/all"
 
 # waiver <Journal|Changelog>: print "<short sha>: <reason>" from a commit

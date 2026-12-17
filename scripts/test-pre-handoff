@@ -417,6 +417,99 @@ case_clippy_test_code() { # needs --all-targets
   reports 'clippy:' && ! reports 'fmt:' && [ "$RC" -eq 1 ]
 }
 
+case_docs_quoted_path() { # git quotes this path unless -z is given
+  new_repo
+  printf '// x\n' >'crates/a/src/q"q.rs'
+  commit
+  run
+  reports 'journal: crates/\*/src changed' && [ "$RC" -eq 1 ]
+}
+case_docs_renamed_src() { # moving a file out of src is a change to src
+  new_repo
+  mkdir web
+  git mv crates/a/src/lib.rs web/lib.rs
+  commit
+  run
+  reports 'journal: crates/\*/src changed' && [ "$RC" -eq 1 ]
+}
+case_docs_crate_changelog() { # only the root CHANGELOG.md counts
+  new_repo
+  src_change
+  echo more >>docs/journal/2026-01-01-old.md
+  echo '- c' >crates/a/CHANGELOG.md
+  commit
+  run
+  reports 'changelog: crates/\*/src changed'
+}
+case_docs_deleted_changelog() { # deleting the CHANGELOG is not an entry
+  new_repo
+  src_change
+  echo more >>docs/journal/2026-01-01-old.md
+  git rm -q CHANGELOG.md
+  commit
+  run
+  reports 'changelog: crates/\*/src changed'
+}
+case_docs_other_doc() { # a doc outside docs/journal/ is not a journal change
+  new_repo
+  src_change
+  echo '- c' >>CHANGELOG.md
+  echo x >docs/other.md
+  commit
+  run
+  reports 'journal: crates/\*/src changed'
+}
+case_index_two_missing() { # one missing row does not hide the next
+  new_repo
+  add_entry open
+  cp docs/journal/2026-02-02-new.md docs/journal/2026-03-03-other.md
+  commit
+  run
+  reports '2026-02-02-new.md has no row' && reports '2026-03-03-other.md has no row'
+}
+case_index_status_in_body() { # a status line after the front matter is text
+  new_repo
+  printf -- '---\ntask: X\n---\n\nstatus: open\n' >docs/journal/2026-02-02-new.md
+  echo '| 2026-02-02 | [New](2026-02-02-new.md) | open | none |' >>docs/journal/README.md
+  commit
+  run
+  reports "has status '' but its row"
+}
+case_fmt_and_clippy() { # clippy runs when fmt has failed
+  new_repo
+  rs_change 'pub fn g() -> bool   {
+    return true;
+}'
+  doc_files
+  commit
+  SKIP_CARGO= run
+  reports 'fmt:' && reports 'clippy:'
+}
+case_clippy_researcher() { # the workspace's researcher crate is linted too
+  new_repo
+  mkdir -p crates/researcher/src
+  printf '[workspace]\nmembers = ["crates/a", "crates/researcher"]\nresolver = "2"\n' >Cargo.toml
+  printf '[package]\nname = "researcher"\nversion = "0.1.0"\nedition = "2021"\n' >crates/researcher/Cargo.toml
+  printf 'pub fn r() -> bool {\n    return true;\n}\n' >crates/researcher/src/lib.rs
+  cargo generate-lockfile --offline -q
+  doc_files
+  commit
+  SKIP_CARGO= run
+  reports 'clippy:' && ! reports 'fmt:' && [ "$RC" -eq 1 ]
+}
+case_no_cargo() { # Rust changed and no cargo on PATH
+  new_repo
+  src_change
+  doc_files
+  commit
+  rm -rf "$T/bin"
+  mkdir "$T/bin"
+  for c in bash git awk sed grep head tail cat mktemp rm tr wc; do ln -s "$(command -v "$c")" "$T/bin/$c"; done
+  OUT=$(PATH=$T/bin PRE_HANDOFF_SKIP_CARGO= bash "$SCRIPT" 2>&1)
+  RC=$?
+  reports 'cargo is not installed' && [ "$RC" -eq 1 ]
+}
+
 t() { # <name> <case function>
   if "$2"; then report PASS "$1"; else report FAIL "$1"; echo "$OUT" | sed 's/^/    /'; fi
 }
@@ -449,6 +542,11 @@ t 'docs: deleted journal entry counts as a journal change' case_docs_deleted_jou
 t 'docs: run from a subdirectory' case_docs_subdir
 t 'docs: untracked file outside the current directory' case_docs_subdir_untracked
 t 'docs: non-ASCII path' case_docs_nonascii
+t 'docs: path with a double quote' case_docs_quoted_path
+t 'docs: source moved out of src' case_docs_renamed_src
+t 'docs: CHANGELOG of a crate does not count' case_docs_crate_changelog
+t 'docs: deleted CHANGELOG does not count' case_docs_deleted_changelog
+t 'docs: other doc does not count as the journal' case_docs_other_doc
 t 'docs: base moved ahead of the merge base' case_base_moved
 t 'docs: waiver only in the base history does not count' case_waiver_in_base_history
 t 'docs: waiver in an older commit of the branch counts' case_waiver_older_commit
@@ -461,6 +559,9 @@ t 'index: no front matter, row has a status' case_index_no_front_matter
 t 'index: statuses with the same first letter' case_index_first_letter
 t 'index: status that is a prefix of the row status' case_index_prefix
 t 'index: row names the file without a link' case_index_row_without_link
+t 'index: two entries with no row are both reported' case_index_two_missing
+t 'index: status line in the body is ignored' case_index_status_in_body
+t 'cargo: missing cargo is reported' case_no_cargo
 t 'base argument' case_base_arg
 if [ "$HAVE_CARGO" = 1 ]; then
   t 'cargo: fmt failure is reported' case_fmt_fail
@@ -470,6 +571,8 @@ if [ "$HAVE_CARGO" = 1 ]; then
   t 'cargo: run when a Rust file is deleted' case_cargo_deleted_rs
   t 'cargo: fmt failure in a path dependency' case_fmt_path_dep
   t 'cargo: clippy failure in test code' case_clippy_test_code
+  t 'cargo: fmt and clippy failures are both reported' case_fmt_and_clippy
+  t 'cargo: clippy failure in crates/researcher' case_clippy_researcher
   t 'every problem is reported' case_all_reported
 else
   echo 'SKIP cargo cases: cargo is not installed'
@@ -478,11 +581,16 @@ fi
 mut 'check_docs removed' 's/^check_docs$/true/' case_docs_fail
 mut 'check_index removed' 's/^check_index$/true/' case_index_missing
 mut 'only committed files are read' 's#--diff-filter=AMT "[$]MB"#--diff-filter=AMT "$MB" HEAD#' case_docs_unstaged_src
-mut 'untracked files dropped' 's#^git -c core.quotePath=false ls-files -o.*$#true#' case_docs_untracked_src
+mut 'untracked files dropped' 's#^git ls-files .*$#true#' case_docs_untracked_src
 mut 'untracked files of the current directory only' 's/^cd "[$](git rev-parse --show-toplevel)" || exit 2$/true/' case_docs_subdir_untracked
 mut 'no cd to the top level' 's/^cd "[$](git rev-parse --show-toplevel)" || exit 2$/true/' case_docs_subdir
 mut 'type changes ignored' 's/--diff-filter=AMT/--diff-filter=AM/' case_docs_symlinked_src
-mut 'quoted paths' 's/ -c core.quotePath=false//' case_docs_nonascii
+mut 'quoted paths (non-ASCII)' 's/ -z / /' case_docs_nonascii
+mut 'quoted paths (double quote)' 's/ -z / -c core.quotePath=false /; s/^git \([a-z-]*\) -c core.quotePath=false /git -c core.quotePath=false \1 /' case_docs_quoted_path
+mut 'renames followed' 's/ --no-renames/ -M/' case_docs_renamed_src
+mut 'any CHANGELOG.md counts' "s#grep -qx 'CHANGELOG.md'#grep -q 'CHANGELOG.md'#" case_docs_crate_changelog
+mut 'deleted CHANGELOG counts' "s#'CHANGELOG.md' \"[$]TMP/changed\"#'CHANGELOG.md' \"\$TMP/all\"#" case_docs_deleted_changelog
+mut 'any docs/ change counts as the journal' "s#grep -q '^docs/journal/'#grep -q '^docs/'#" case_docs_other_doc
 mut 'base tip instead of merge base' 's#git merge-base "[$]BASE" HEAD#git rev-parse "$BASE"#' case_base_moved
 mut 'waiver read from all history' 's#rev-list "[$]MB..HEAD"#rev-list HEAD#' case_waiver_in_base_history
 mut 'waiver read from the newest commit only' 's#rev-list "[$]MB..HEAD"#rev-list -n 1 "$MB..HEAD"#' case_waiver_older_commit
@@ -494,6 +602,9 @@ mut 'status compared by first letter' 's@\[ "[$]shown" != "[$]status" \]@[ "${sh
 mut 'status compared by prefix' 's@\[ "[$]shown" != "[$]status" \]@[ "${shown#"$status"}" = "$shown" ]@' case_index_prefix
 mut 'empty status accepted' 's@if \[ "[$]shown" != "[$]status" \]; then@if [ -n "$status" ] \&\& [ "$shown" != "$status" ]; then@' case_index_no_front_matter
 mut 'row matched without ](' 's@"]([$]base)"@"$base"@' case_index_row_without_link
+mut 'index stops at the first missing row' 's/^        continue$/        break/' case_index_two_missing
+mut 'front matter end ignored' 's/^ *NR > 1 && .*$//' case_index_status_in_body
+mut 'missing cargo is silent' 's/^    problem "cargo: .*$/    true/' case_no_cargo
 if [ "$HAVE_CARGO" = 1 ]; then
   mut 'check_cargo removed (fmt)' 's/^check_cargo$/true/' case_fmt_fail
   mut 'check_cargo removed (clippy)' 's/^check_cargo$/true/' case_clippy_fail
@@ -501,6 +612,8 @@ if [ "$HAVE_CARGO" = 1 ]; then
   mut 'deleted list ignored in check_cargo' 's#\(rs[$].\) "[$]TMP/all"#\1 "$TMP/changed"#' case_cargo_deleted_rs
   mut 'fmt without --all' 's/cargo fmt --all --/cargo fmt --/' case_fmt_path_dep
   mut 'clippy without --all-targets' 's/--workspace --all-targets/--workspace/' case_clippy_test_code
+  mut 'clippy skipped after an fmt failure' 's/^  if ! cargo clippy/  if [ "$PROBLEMS" -eq 0 ] \&\& ! cargo clippy/' case_fmt_and_clippy
+  mut 'clippy without researcher' 's/--workspace --all-targets/--workspace --exclude researcher --all-targets/' case_clippy_researcher
 fi
 
 if [ "$FAILS" -gt 0 ]; then

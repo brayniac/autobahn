@@ -37,7 +37,9 @@ adding to it.
 
 Before the final commit, run `.autobahn/pre-handoff` and fix what it reports.
 It compares your branch with its merge base with `origin/main` (or a base given
-as an argument) and reports every problem it finds:
+as an argument) and reports every problem it finds. It does not fetch, so if
+you merged main into the branch, fetch `origin/main` first; otherwise main's own
+changes count as yours. It reports:
 
 - a change under `crates/*/src` with no change under `docs/journal/`, or with
   no `CHANGELOG.md` change;
