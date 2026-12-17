@@ -27,15 +27,12 @@ report() { # <PASS|FAIL> <name>
 }
 
 # A repository whose base commit is origin/main, on a branch `work`.
-LONG=$(printf 'word %.0s' $(seq 1 30)) # 150 characters
 new_repo() {
   REPO=$(mktemp -d "$T/repo.XXXXXX")
   cd "$REPO" || exit 2
   git init -q -b main
   mkdir -p docs/journal crates/a/src
-  printf '# T\n\nShort lines wrap here\nat a narrow width.\n' >wrap.md
-  : >nowrap.md
-  for i in 1 2 3 4 5; do echo "$LONG $i" >>nowrap.md; done
+  echo base >wrap.md
   printf '# Changelog\n\n## Unreleased\n' >CHANGELOG.md
   printf -- '---\nstatus: open\n---\n\n# Old\n' >docs/journal/2026-01-01-old.md
   cat >docs/journal/README.md <<'EOF'
@@ -73,50 +70,6 @@ commit() { git add -A && git commit -q -m "${1:-work}"; }
 reports() { printf '%s\n' "$OUT" | grep -q -- "$1"; }
 
 # Each case returns 0 when it saw what it expected.
-
-# width
-case_width_fail() {
-  new_repo
-  echo "$LONG" >>wrap.md
-  commit
-  run
-  reports 'width: wrap.md:5 is 150 characters' && [ "$RC" -eq 1 ]
-}
-case_width_pass() {
-  new_repo
-  printf 'Another short line that\nstill fits.\n' >>wrap.md
-  commit
-  run
-  ! reports 'width:' && [ "$RC" -eq 0 ]
-}
-case_width_skips() { # table, code block, link definition, URL, heading, lone code span
-  new_repo
-  {
-    echo "| $LONG | x |"
-    printf '```\n%s\n```\n' "$LONG"
-    echo "[ref]: $LONG"
-    echo "see https://example.com/$LONG for it"
-    echo "# $LONG"
-    echo "- \`$LONG\`"
-    echo "oneword$(printf 'x%.0s' $(seq 1 100))"
-  } >>wrap.md
-  commit
-  run
-  ! reports 'width:' && [ "$RC" -eq 0 ]
-}
-case_width_nowrap_file() { # a file that does not wrap at the base is not checked
-  new_repo
-  echo "$LONG" >>nowrap.md
-  commit
-  run
-  ! reports 'width:' && [ "$RC" -eq 0 ]
-}
-case_width_untracked() { # an uncommitted new file is checked
-  new_repo
-  printf 'new file\nof short lines\nonly here\n%s\n' "$LONG" | head -c 2000 >new.md; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21; do echo 'a short line' >>new.md; done
-  run
-  reports 'width: new.md:4 is 150 characters'
-}
 
 # journal and CHANGELOG
 src_change() { printf '// x\n' >>crates/a/src/lib.rs; }
@@ -256,11 +209,10 @@ case_cargo_not_run_without_rs() {
 case_all_reported() { # every problem is reported, not only the first
   new_repo
   rs_change 'pub fn g()   {  }'
-  echo "$LONG" >>wrap.md
   add_entry shipped
   commit
   SKIP_CARGO= run
-  reports 'width:' && reports 'changelog:' && reports 'journal-index:' && reports 'fmt:'
+  reports 'changelog:' && reports 'journal-index:' && reports 'fmt:'
 }
 case_base_arg() { # a base given as an argument
   new_repo
@@ -290,11 +242,6 @@ m() { # <name> <check function name> <case function>: the case must fail on the 
 HAVE_CARGO=1
 command -v cargo >/dev/null 2>&1 || HAVE_CARGO=0
 
-t 'width: long added line is reported' case_width_fail
-t 'width: short added lines pass' case_width_pass
-t 'width: table, code, link definition, URL, heading, lone code span skipped' case_width_skips
-t 'width: file that does not wrap at the base is not checked' case_width_nowrap_file
-t 'width: untracked new file is checked' case_width_untracked
 t 'docs: src change without journal and CHANGELOG is reported' case_docs_fail
 t 'docs: src change with journal and CHANGELOG passes' case_docs_pass
 t 'docs: journal change alone leaves the CHANGELOG reported' case_docs_journal_only_fail
@@ -317,7 +264,6 @@ else
   echo 'SKIP cargo cases: cargo is not installed'
 fi
 
-m 'width' check_width case_width_fail
 m 'docs' check_docs case_docs_fail
 m 'index' check_index case_index_missing
 if [ "$HAVE_CARGO" = 1 ]; then

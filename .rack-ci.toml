@@ -23,6 +23,29 @@ cargo clippy --locked --workspace --exclude researcher --all-targets -- -D warni
 exit $bad
 """
 
+# Tests for .autobahn/pre-handoff (scripts/test-pre-handoff). Only a change to
+# the script or its test can change the result, so every other path is ignored.
+# The test builds a one-crate workspace in a temporary directory, runs cargo fmt
+# and clippy on it, and needs no network.
+[checks.pre-handoff]
+target = "pi"
+paths_ignore = [
+    "crates/**",
+    "web/**",
+    "plugins/**",
+    ".claude-plugin/**",
+    "experiments/**",
+    "prompts/**",
+    "docs/**",
+    "README.md",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "CHANGELOG.md",
+    "Cargo.toml",
+    "Cargo.lock",
+]
+run = "bash scripts/test-pre-handoff"
+
 # The simulator's default of 200 seeds is slow in CI, so CI runs 50.
 # `cargo test -p autobahn-server --test sim -- --ignored` runs 5000. See
 # docs/journal/2026-12-01-test-hygiene.md.
