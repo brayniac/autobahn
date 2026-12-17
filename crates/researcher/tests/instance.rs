@@ -474,6 +474,19 @@ fn instance_with_rss_source_prints_rss_on_get_source() {
     );
 }
 
+#[test]
+fn instance_with_atom_source_prints_atom_on_get_source() {
+    let (_dir, root) = instance("source = \"atom\"\n");
+    let inst = root.to_str().unwrap();
+    assert_eq!(
+        stdout(&run(
+            &root,
+            &["--instance", inst, "instance", "get", "source"]
+        )),
+        "atom"
+    );
+}
+
 /// Every profile in a real profiles checkout passes `profile check` with
 /// this build. The checkout is not in this repository, so the test is
 /// ignored by default; run it with
