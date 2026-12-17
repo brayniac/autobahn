@@ -28,10 +28,9 @@ exit $bad
 # docs/journal/2026-12-01-test-hygiene.md.
 #
 # Runs on `x86` (delta's `validation` target, 8 GiB guest) rather than `pi`
-# (4 GiB / 3918 MiB, no swap): even with `line-tables-only`, concurrent
-# rustc + GNU ld links of `autobahn-client` and `autobahn-server` test
-# binaries exceeded 3918 MiB and OOM-killed `rustc` twice on 2026-12-17
-# (PR #213 and PR #216). Keeps `line-tables-only` for faster sccache/link
+# (4 GiB / 3918 MiB, no swap): concurrent rustc + GNU ld links of
+# `autobahn-client` and `autobahn-server` test binaries exceed 3918 MiB even
+# with `line-tables-only`. Keeps `line-tables-only` for faster sccache/link
 # times while keeping file:line backtraces. Local builds keep full debug
 # info. See docs/journal/2026-12-02-ci-link-oom.md and
 # docs/journal/2026-12-17-ci-test-x86.md.
