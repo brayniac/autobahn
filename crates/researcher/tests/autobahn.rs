@@ -735,6 +735,95 @@ fn each_flag_becomes_one_task_in_its_profiles_project() {
     assert!(fake.calls("search_tasks").is_empty());
 }
 
+/// A project two profiles post to gets tasks that name the profile, in the
+/// title and in the question, so a lead is asked about that profile's
+/// problems and not about the whole project. A project one profile posts to
+/// gets the body as before.
+#[test]
+fn a_project_two_profiles_post_to_names_the_profile() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    let both = PostPlan {
+        post_from: NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+        projects: BTreeMap::from([
+            ("scheduler".to_string(), "SCHED".to_string()),
+            ("gpukern".to_string(), "SCHED".to_string()),
+            // GPU has this one profile only.
+            ("telemetry".to_string(), "GPU".to_string()),
+        ]),
+        prompts: prompts(),
+        model: "m".to_string(),
+        skip_old: false,
+        dry_run: false,
+    };
+    // One paper both SCHED profiles flag, and one GPU's own.
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00001", "gpukern", "weak", "2026-12-15");
+    s.flag("2612.00002", "telemetry", "weak", "2026-12-15");
+    assert_eq!(post_with(&s, &fake, &both).created, 3);
+    let created = fake.calls("create_task");
+    assert_eq!(created.len(), 3);
+
+    let mut named: Vec<String> = Vec::new();
+    for call in created.iter().filter(|c| c["project"] == "SCHED") {
+        let profile = call["labels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|l| l.as_str())
+            .filter(|l| *l != post::FLAG_LABEL)
+            .find_map(|l| l.strip_prefix("research-"))
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            call["title"],
+            json!(format!(
+                "research: [{profile}] A paper on paging, 2612.00001"
+            ))
+        );
+        let body = call["body"].as_str().unwrap();
+        assert_eq!(
+            body.split("## Question\n\n")
+                .nth(1)
+                .unwrap()
+                .split('\n')
+                .next()
+                .unwrap(),
+            format!(
+                "Is this paper relevant to SCHED (profile `{profile}`), and if so, to which of its problems?"
+            )
+        );
+        // The rest of the body is as it is for a project of one profile.
+        named.push(body.to_string());
+    }
+    assert_eq!(named.len(), 2);
+    assert_ne!(named[0], named[1], "each flag names its own profile");
+
+    // GPU has one profile, so its title and question name the project alone.
+    let gpu = created.iter().find(|c| c["project"] == "GPU").unwrap();
+    assert_eq!(
+        gpu["title"],
+        json!("research: A paper on paging, 2612.00002")
+    );
+    assert_eq!(
+        gpu["body"].as_str().unwrap(),
+        task_body_for_test("2612.00002", "GPU")
+    );
+}
+
+/// The body `match post` sends for a flag of one profile in a project.
+fn task_body_for_test(paper_id: &str, project: &str) -> String {
+    format!(
+        "https://arxiv.org/abs/{paper_id}\n\n**A paper on paging, {paper_id}**\n\n\
+         We study offset paging in {paper_id}. It is slow.\n\n\
+         ## Question\n\n\
+         Is this paper relevant to {project}, and if so, to which of its problems?\n\n\
+         ## How to answer\n\n\
+         - Relevant: add a one-sentence progress note saying which problem the paper bears on and how, then accept the task.\n\
+         - Not relevant: add a one-sentence progress note saying why not (for example, \"acts at the cluster scheduler, which {project} does not control\"), then decline the task (set its state to canceled).\n"
+    )
+}
+
 #[test]
 fn nothing_digested_before_post_from_is_posted() {
     let s = Setup::new();
@@ -1233,6 +1322,14 @@ fn recovery_does_not_take_another_pairs_task() {
         .find(|t| t.reference == p_fer)
         .unwrap();
     assert!(t.labels.contains(&"research-gpukern".to_string()), "{t:?}");
+    assert_eq!(t.title, "research: [gpukern] A paper on paging, 2612.00001");
+    assert!(
+        t.body.contains(
+            "Is this paper relevant to SCHED (profile `gpukern`), and if so, to which of its problems?"
+        ),
+        "{}",
+        t.body
+    );
     let mut q: Vec<String> = ["gpukern", "scheduler"]
         .iter()
         .map(|p| s.task_ref("2612.00002", p).unwrap())
