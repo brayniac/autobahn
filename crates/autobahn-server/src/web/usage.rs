@@ -5,8 +5,9 @@
 //! Every figure comes from the service layer: `usage_in_period` (spend by
 //! kind, by worker and model, and by task over a period), `usage_by_day`
 //! (spend per day) and `activity_by_day` (events and completions per day).
-//! A page embeds its data in the shell, because the CSP has no `connect-src`
-//! and the script cannot fetch.
+//! Each page embeds its initial data in the shell (one request on load, and
+//! the handler decides the status code); the overview `/` polls
+//! `/overview.json` under `connect-src 'self'` (AB-177).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

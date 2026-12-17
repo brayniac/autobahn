@@ -405,6 +405,15 @@ section {
 .period strong {
   margin-right: var(--space-4);
 }
+.refresh-note {
+  font-size: var(--font-s);
+  margin: 0 0 var(--space-4);
+}
+.refresh-note button {
+  font: inherit;
+  font-size: var(--font-xs);
+  margin-left: var(--space-2);
+}
 .chart {
   position: relative;
   height: 260px;

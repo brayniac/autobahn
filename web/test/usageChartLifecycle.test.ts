@@ -91,4 +91,32 @@ describe("UsageChart lifecycle", () => {
     expect(made[0].destroy).toHaveBeenCalledTimes(1);
     expect(removed).toEqual([listeners[0]]);
   });
+
+  it("destroys the previous chart and listener when the report prop updates", async () => {
+    const { rerender, unmount } = render(UsageChart, {
+      report: REPORT,
+      kind: "daily",
+      label: "x",
+    });
+    expect(made).toHaveLength(1);
+    expect(listeners).toHaveLength(1);
+
+    const nextReport = { ...REPORT, days: 7 } as unknown as Report;
+    await rerender({ report: nextReport, kind: "daily", label: "x" });
+    expect(made[0].destroy).toHaveBeenCalledTimes(1);
+    expect(made).toHaveLength(2);
+    expect(listeners).toHaveLength(2);
+    expect(removed).toEqual([listeners[0]]);
+
+    const thirdReport = { ...REPORT, days: 30 } as unknown as Report;
+    await rerender({ report: thirdReport, kind: "daily", label: "x" });
+    expect(made[1].destroy).toHaveBeenCalledTimes(1);
+    expect(made).toHaveLength(3);
+    expect(listeners).toHaveLength(3);
+    expect(removed).toEqual([listeners[0], listeners[1]]);
+
+    unmount();
+    expect(made[2].destroy).toHaveBeenCalledTimes(1);
+    expect(removed).toEqual(listeners);
+  });
 });

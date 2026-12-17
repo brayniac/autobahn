@@ -11829,7 +11829,7 @@ The app:
 
 | Route | Page |
 |---|---|
-| `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked (open proposed tasks left out), proposed tasks that are not research flags, open research flags, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). When any `owner` or `user`-scoped memory was activated in the last 14 days, a "Recent memory activations" table below the projects (omitting descriptions for `user`-scoped activations and leaving `memory_activated` out of badges). Below that, the three heatmaps across every visible project. Served by the Svelte app (`web/src/pages/Overview.svelte`, heatmaps in `web/src/lib/Heatmap.svelte`); the badge, its reason and the relative last-activity time are decided in Rust (`status_badge`, `rel_age`) and reach the page as data. |
+| `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked (open proposed tasks left out), proposed tasks that are not research flags, open research flags, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). When any `owner` or `user`-scoped memory was activated in the last 14 days, a "Recent memory activations" table below the projects (omitting descriptions for `user`-scoped activations and leaving `memory_activated` out of badges). Below that, the three heatmaps across every visible project. Served by the Svelte app (`web/src/pages/Overview.svelte`, heatmaps in `web/src/lib/Heatmap.svelte`); the badge, its reason and the relative last-activity time are decided in Rust (`status_badge`, `rel_age`) and reach the page as data. While the tab is visible, `Overview.svelte` polls `/overview.json?days=<current>` every 30 s (`OVERVIEW_REFRESH_MS` in `web/src/lib/overviewRefresh.ts`) and updates badges, counts, last activity, memory activations and heatmaps in place without recreating SVG nodes or losing the spend heatmap toggle (AB-177). Polling pauses while `document.visibilityState === "hidden"`, fetches once on becoming visible, and skips ticks while a request is in flight. On a non-2xx, network or malformed-JSON failure, the page keeps the last snapshot and shows a stale note with the last UTC update time until the next successful poll; a `401` stops silent interval retries and shows a session-expired note with a `Retry` button until `Retry` or a visibility resume succeeds. |
 | `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked), after an Inbox column of the open proposed tasks (left out of backlog), with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. The Inbox column shows only with neither `?ws=` nor `?state=`; its "+N more" links to `?proposed=true`, which shows the Inbox column alone with up to 500 cards; `?proposed=false` leaves it out. The links that clear `?ws=` or `?state=`, and a column's "+N more", keep a known `?proposed=`. Recent activity leaves out events of proposed tasks. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. Below the board and the legend, a usage section for the period (`?days=`, default 30; the period links keep a known `?ws=`, `?state=` and `?proposed=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the board's columns and cards with each workstream's palette index, the legend, the usage `Report`, the heatmaps, the period links, the recent events and the docs). `workstream_colors` stays in Rust. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." Served by the Svelte app (`web/src/pages/About.svelte`); the server renders the markdown and the page inserts it with `{@html}`. |
 | `/inbox` | Proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
@@ -11912,10 +11912,13 @@ inline) turned into escaped text; a link whose scheme is not http, https or
 mailto gets `#` as its target; an image becomes a link to its URL. Every
 other field goes through askama's HTML escaping, or, on a Svelte page,
 Svelte's text escaping (`{@html}` is refused by eslint). Each response carries
-`Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'`
+`Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'`
 (plus `base-uri`, `form-action` and `frame-ancestors` set to `'none'`), so
-only scripts served by autobahn-server itself run: an inline script, or one
-from another origin, that got past the renderer would not.
+only scripts served by autobahn-server itself run and only same-origin
+requests (`fetch`) are allowed (added in AB-177 so `/` can poll
+`/overview.json`; the middleware sets `CSP` on every UI response, so
+`connect-src 'self'` applies to every page). An inline script, or a script or
+fetch targeting another origin, is still blocked.
 
 The overview's badge (AB-161) is a word and a colour, never colour alone,
 and its `title` gives the reason. The first rule that matches a project wins,
@@ -12022,9 +12025,11 @@ buttons to switch between notional cost and total tokens, and its cost figures
 go through `usd()` (`web/src/lib/format.ts`), which rounds a half cent to even
 as Rust's `{:.2}` does.
 
-The CSP has no `connect-src`, so the app cannot fetch the JSON endpoints.
-Each page's shell embeds its data in a `<script type="application/json">`
-block instead, written by the same function as the endpoint. That JSON has
+The CSP includes `connect-src 'self'` (AB-177, sent on every UI response) so
+`/` can poll `/overview.json` without a reload. Each page's shell still embeds
+its initial data in a `<script type="application/json">` block, written by the
+same function as the endpoint, so initial load stays one request and the
+handler decides the status code. That JSON has
 `<`, `>` and `&` written as `\u003c`, `\u003e` and `\u0026` (`safe_json`).
 Every figure the charts show is also in a table on the page, except the
 per-day chart and the heatmaps, which need JavaScript.

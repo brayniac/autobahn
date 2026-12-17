@@ -156,6 +156,18 @@ package when that version is new.
 
 ### Changed
 
+- autobahn-server: the projects overview `/` now refreshes badges, task counts,
+  last activity, recent memory activations, and heatmaps in place by polling
+  `/overview.json?days=<current>` every 30 s while the tab is visible, pausing
+  while hidden, fetching once on becoming visible, and skipping overlapping
+  requests (AB-177). Failed fetches keep the last snapshot and show a stale
+  note with the last update time until the next successful poll; a `401`
+  response pauses silent polling and shows a session-expired note with a
+  `Retry` button until `Retry` or a visibility resume succeeds. To permit
+  same-origin `fetch`, the web UI `Content-Security-Policy` header adds
+  `connect-src 'self'` (with no other new directive); because the middleware
+  sends `CSP` on every UI response, this widens the policy for every web UI
+  page and JSON endpoint.
 - researcher 0.9.5: `match post` names the profile in a flag's title
   (`research: [<profile>] <paper title>`) and question ("Is this paper relevant
   to KEY (profile `<profile>`), and if so, to which of its problems?") when the
