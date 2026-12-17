@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { DATA_ID, pageData, projectHref, taskHref } from "../src/lib/data";
+import {
+  DATA_ID,
+  UI_ID,
+  pageData,
+  projectHref,
+  researchDayHref,
+  taskHref,
+  uiConfig,
+} from "../src/lib/data";
 
 function docWith(html: string): Document {
   return new DOMParser().parseFromString(html, "text/html");
@@ -19,9 +27,28 @@ describe("pageData", () => {
   });
 });
 
+describe("uiConfig", () => {
+  it("defaults to research: false when #autobahn-ui is absent or invalid", () => {
+    expect(uiConfig(docWith("<p>plain</p>"))).toEqual({ research: false });
+    expect(
+      uiConfig(
+        docWith(`<script type="application/json" id="${UI_ID}">{bad</script>`),
+      ),
+    ).toEqual({ research: false });
+  });
+
+  it("reads research: true from #autobahn-ui", () => {
+    const doc = docWith(
+      `<script type="application/json" id="${UI_ID}">{"research":true}</script>`,
+    );
+    expect(uiConfig(doc)).toEqual({ research: true });
+  });
+});
+
 describe("hrefs", () => {
   it("percent-encodes path segments", () => {
     expect(taskHref("WEB-1")).toBe("/t/WEB-1");
     expect(projectHref("A/B?c")).toBe("/p/A%2FB%3Fc");
+    expect(researchDayHref("2026-12-16")).toBe("/research/day/2026-12-16");
   });
 });

@@ -18,6 +18,7 @@ async fn serve() -> (Service, String) {
             allowed_hosts: vec![],
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
+            researcher_url: None,
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

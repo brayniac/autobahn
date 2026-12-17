@@ -62,6 +62,7 @@ async fn setup_inner(record_requests: bool) -> Setup {
             allowed_hosts: vec![],
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
+            researcher_url: None,
         },
     );
     if record_requests {
@@ -4779,6 +4780,7 @@ async fn with_front(s: &mut Setup, fault: Fault, budget: usize) -> Arc<Front> {
             allowed_hosts: vec![],
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
+            researcher_url: None,
         },
     )
     .layer(middleware::from_fn_with_state(

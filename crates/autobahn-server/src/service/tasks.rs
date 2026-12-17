@@ -1,6 +1,6 @@
 //! Tasks and task leases.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
@@ -88,6 +88,93 @@ pub struct ClaimOptions<'a> {
 pub struct GroupClaim {
     pub group: String,
     pub slot: i64,
+}
+
+/// Maximum number of task references resolved per SQLite batch in
+/// [`Service::task_states_by_refs`].
+pub const TASK_STATES_CHUNK_SIZE: usize = 200;
+
+/// Derived live triage state of a task referenced from the research portal
+/// (`docs/research-portal.md` Section 3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveTaskTriage {
+    Proposed,
+    Accepted,
+    Declined,
+    Open,
+    Closed,
+}
+
+impl LiveTaskTriage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LiveTaskTriage::Proposed => "proposed",
+            LiveTaskTriage::Accepted => "accepted",
+            LiveTaskTriage::Declined => "declined",
+            LiveTaskTriage::Open => "open",
+            LiveTaskTriage::Closed => "closed",
+        }
+    }
+}
+
+/// Live task status joined from `autobahn.db` by [`Service::task_states_by_refs`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveTaskStatus {
+    pub canonical_ref: String,
+    pub project: String,
+    pub project_status: String,
+    pub state: TaskState,
+    pub proposed: bool,
+    pub priority: i64,
+    pub updated_at: i64,
+    pub triage: LiveTaskTriage,
+}
+
+fn parse_task_state_db(raw: &str) -> Result<TaskState> {
+    match raw {
+        "backlog" => Ok(TaskState::Backlog),
+        "ready" => Ok(TaskState::Ready),
+        "in_progress" => Ok(TaskState::InProgress),
+        "review" => Ok(TaskState::Review),
+        "blocked" => Ok(TaskState::Blocked),
+        "done" => Ok(TaskState::Done),
+        "canceled" => Ok(TaskState::Canceled),
+        other => Err(Error::Other(anyhow::anyhow!(
+            "unknown task state in database: {other:?}"
+        ))),
+    }
+}
+
+fn derive_live_triage(
+    state: TaskState,
+    proposed: bool,
+    decision_event: Option<&str>,
+    has_relevant: bool,
+    has_not_relevant: bool,
+) -> LiveTaskTriage {
+    let closed = matches!(state, TaskState::Done | TaskState::Canceled);
+    if proposed && !closed {
+        return LiveTaskTriage::Proposed;
+    }
+    match decision_event {
+        Some("accepted") => return LiveTaskTriage::Accepted,
+        Some("declined") => return LiveTaskTriage::Declined,
+        _ => {}
+    }
+    if proposed && state == TaskState::Canceled {
+        return LiveTaskTriage::Declined;
+    }
+    if !proposed && has_relevant && !has_not_relevant {
+        return LiveTaskTriage::Accepted;
+    }
+    if state == TaskState::Done && has_not_relevant && !has_relevant {
+        return LiveTaskTriage::Declined;
+    }
+    if closed {
+        LiveTaskTriage::Closed
+    } else {
+        LiveTaskTriage::Open
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -1342,5 +1429,174 @@ impl Service {
             .push(" GROUP BY t.state");
         let counts: Vec<(String, i64)> = qb.build_query_as().fetch_all(&self.pool).await?;
         Ok(counts.into_iter().collect())
+    }
+
+    /// Resolve a batch of task references (`KEY-N`, including pre-rename and
+    /// pre-merge aliases) to their canonical references, live workflow states,
+    /// and derived triage status in at most 2 SQLite queries per chunk of
+    /// [`TASK_STATES_CHUNK_SIZE`] (200) references (`docs/research-portal.md`
+    /// Section 3.2).
+    ///
+    /// Malformed, missing, or invisible references are omitted from the
+    /// returned map. Keys in the returned map are the input strings from
+    /// `refs`.
+    pub async fn task_states_by_refs(
+        &self,
+        actor: &Actor,
+        refs: &[String],
+    ) -> Result<HashMap<String, LiveTaskStatus>> {
+        let mut seen: HashSet<&str> = HashSet::with_capacity(refs.len());
+        let mut parsed: Vec<(&str, String, i64)> = Vec::new();
+        for raw in refs {
+            if !seen.insert(raw.as_str()) {
+                continue;
+            }
+            let Some((key, num_str)) = raw.rsplit_once('-') else {
+                continue;
+            };
+            if key.is_empty() {
+                continue;
+            }
+            let Ok(number) = num_str.parse::<i64>() else {
+                continue;
+            };
+            parsed.push((raw.as_str(), key.to_ascii_uppercase(), number));
+        }
+        if parsed.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut out: HashMap<String, LiveTaskStatus> = HashMap::with_capacity(parsed.len());
+        for chunk in parsed.chunks(TASK_STATES_CHUNK_SIZE) {
+            let wanted_json = serde_json::to_string(chunk).map_err(anyhow::Error::from)?;
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "WITH wanted AS ( \
+                   SELECT json_extract(value, '$[0]') AS input_ref, \
+                          json_extract(value, '$[1]') AS key, \
+                          CAST(json_extract(value, '$[2]') AS INTEGER) AS number \
+                   FROM json_each(",
+            );
+            qb.push_bind(wanted_json);
+            qb.push(
+                ") \
+                 ), resolved AS ( \
+                   SELECT w.input_ref, \
+                     COALESCE( \
+                       (SELECT tra.task_id FROM task_ref_aliases tra \
+                        WHERE tra.key = w.key AND tra.number = w.number), \
+                       (SELECT t.id FROM tasks t \
+                        WHERE t.number = w.number AND t.project_id = ( \
+                          SELECT p.id FROM projects p WHERE p.key = w.key \
+                          UNION ALL \
+                          SELECT a.project_id FROM project_key_aliases a \
+                          WHERE a.merged = 0 AND a.key = w.key \
+                        )) \
+                     ) AS task_id \
+                   FROM wanted w \
+                 ) \
+                 SELECT r.input_ref, t.id, p.key || '-' || t.number, p.key, p.status, \
+                        t.state, t.proposed, t.priority, t.updated_at \
+                 FROM resolved r \
+                 JOIN tasks t ON t.id = r.task_id \
+                 JOIN projects p ON p.id = t.project_id \
+                 WHERE 1=1",
+            );
+            push_visible(&mut qb, actor, "p.customer_id");
+
+            #[allow(clippy::type_complexity)]
+            let rows: Vec<(
+                String,
+                String,
+                String,
+                String,
+                String,
+                String,
+                bool,
+                i64,
+                i64,
+            )> = qb.build_query_as().fetch_all(&self.pool).await?;
+
+            if rows.is_empty() {
+                continue;
+            }
+
+            let mut task_ids: Vec<&str> = rows.iter().map(|r| r.1.as_str()).collect();
+            task_ids.sort_unstable();
+            task_ids.dedup();
+            let ids_json = serde_json::to_string(&task_ids).map_err(anyhow::Error::from)?;
+
+            let meta_rows: Vec<(String, Option<String>, bool, bool)> = sqlx::query_as(
+                "SELECT \
+                   ids.value AS task_id, \
+                   ( \
+                     SELECT CASE WHEN e.kind = 'task_accepted' THEN 'accepted' ELSE 'declined' END \
+                     FROM events e \
+                     WHERE e.task_id = ids.value \
+                       AND ( \
+                         e.kind = 'task_accepted' \
+                         OR (e.kind = 'task_updated' AND json_extract(e.data, '$.declined') = 1) \
+                       ) \
+                     ORDER BY e.id DESC \
+                     LIMIT 1 \
+                   ) AS decision_event, \
+                   EXISTS( \
+                     SELECT 1 FROM task_labels l \
+                     WHERE l.task_id = ids.value AND l.label = 'relevant' \
+                   ) AS has_relevant, \
+                   EXISTS( \
+                     SELECT 1 FROM task_labels l \
+                     WHERE l.task_id = ids.value AND l.label = 'not-relevant' \
+                   ) AS has_not_relevant \
+                 FROM json_each(?1) AS ids",
+            )
+            .bind(ids_json)
+            .fetch_all(&self.pool)
+            .await?;
+
+            let meta_by_id: HashMap<String, (Option<String>, bool, bool)> = meta_rows
+                .into_iter()
+                .map(|(id, ev, rel, not_rel)| (id, (ev, rel, not_rel)))
+                .collect();
+
+            for (
+                input_ref,
+                task_id,
+                canonical_ref,
+                project,
+                project_status,
+                state_raw,
+                proposed,
+                priority,
+                updated_at,
+            ) in rows
+            {
+                let state = parse_task_state_db(&state_raw)?;
+                let (decision_event, has_relevant, has_not_relevant) = meta_by_id
+                    .get(&task_id)
+                    .map(|(ev, rel, not_rel)| (ev.as_deref(), *rel, *not_rel))
+                    .unwrap_or((None, false, false));
+                let triage = derive_live_triage(
+                    state,
+                    proposed,
+                    decision_event,
+                    has_relevant,
+                    has_not_relevant,
+                );
+                out.insert(
+                    input_ref,
+                    LiveTaskStatus {
+                        canonical_ref,
+                        project,
+                        project_status,
+                        state,
+                        proposed,
+                        priority,
+                        updated_at,
+                        triage,
+                    },
+                );
+            }
+        }
+        Ok(out)
     }
 }

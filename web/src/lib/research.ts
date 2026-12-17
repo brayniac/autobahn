@@ -1,0 +1,174 @@
+// Formatting and URL helpers for /research and /research/day/{date}.
+import type {
+  ResearchActivity,
+  ResearchDaySummary,
+  ResearchOverviewQuery,
+} from "./types/api";
+
+/** Format seconds as "45 s", "7 min", "3 h 05 min", or "2 d 4 h". */
+export function formatSpan(secs: number): string {
+  const s = Math.max(0, Math.floor(secs));
+  if (s < 120) return `${s} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} min`;
+  if (s < 86_400) {
+    const h = Math.floor(s / 3600);
+    const m = String(Math.floor((s % 3600) / 60)).padStart(2, "0");
+    return `${h} h ${m} min`;
+  }
+  const d = Math.floor(s / 86_400);
+  const h = Math.floor((s % 86_400) / 3600);
+  return `${d} d ${h} h`;
+}
+
+/** Human-readable judge activity line matching researcher's "now" line. */
+export function activityLine(a: ResearchActivity): string {
+  const latest =
+    a.latest_judged_at === null
+      ? "no verdicts stored yet"
+      : `latest verdict ${a.latest_judged_at.replace("T", " ").replace(/Z$/, "")} UTC`;
+  let out =
+    a.recent_judged > 0
+      ? `Judging: ${a.recent_judged} pairs in the last ${a.recent_minutes} min (${a.rate_per_min.toFixed(1)}/min); ${latest}.`
+      : `Idle: no verdicts in the last ${a.recent_minutes} min; ${latest}.`;
+  if (a.remaining_pairs_in_window > 0) {
+    out += ` ${a.remaining_pairs_in_window} pairs in window not judged`;
+    if (a.eta_seconds !== null) {
+      out += `, about ${formatSpan(a.eta_seconds)} at this rate`;
+    }
+    out += ".";
+  }
+  return out;
+}
+
+/** Human-readable harvest state phrase. */
+export function harvestText(d: ResearchDaySummary): string {
+  if (d.harvest_state === "final") return "harvest final";
+  if (d.harvest_state === "pending") {
+    return `harvest pending (${d.harvest_final_days} of ${d.harvest_required_days} days final)`;
+  }
+  if (d.harvest_state === "no_log") return "no harvest log";
+  return d.harvest_state ? `harvest ${d.harvest_state}` : "no harvest log";
+}
+
+/** Per-day tooltip text for the papers and flags calendar heatmaps. */
+export function dayTooltip(
+  day: string,
+  d: ResearchDaySummary | undefined,
+): string {
+  if (!d) {
+    return `${day}: 0 papers; judged 0 of 0 pairs; 0 strong, 0 weak; no harvest log`;
+  }
+  return `${day}: ${d.papers} papers; judged ${d.judged_pairs} of ${d.expected_pairs} pairs; ${d.strong} strong, ${d.weak} weak; ${harvestText(d)}`;
+}
+
+export interface OverviewHrefParams {
+  weeks?: number | null;
+  until?: string | null;
+  project?: string | null;
+  verdict?: string | null;
+  task?: string | null;
+  q?: string | null;
+  sort?: string | null;
+  order?: string | null;
+  page?: number | null;
+  page_size?: number | null;
+}
+
+/** Build a `/research` URL with non-empty query parameters in stable order. */
+export function overviewHref(p: OverviewHrefParams): string {
+  const qs = new URLSearchParams();
+  if (p.weeks !== null && p.weeks !== undefined) {
+    qs.set("weeks", String(p.weeks));
+  }
+  if (p.until) qs.set("until", p.until);
+  if (p.project) qs.set("project", p.project);
+  if (p.verdict) qs.set("verdict", p.verdict);
+  if (p.task) qs.set("task", p.task);
+  if (p.q) qs.set("q", p.q);
+  if (p.sort) qs.set("sort", p.sort);
+  if (p.order) qs.set("order", p.order);
+  if (p.page !== null && p.page !== undefined && p.page > 1) {
+    qs.set("page", String(p.page));
+  }
+  if (p.page_size !== null && p.page_size !== undefined) {
+    qs.set("page_size", String(p.page_size));
+  }
+  const str = qs.toString();
+  return str === "" ? "/research" : `/research?${str}`;
+}
+
+export const SORT_COLUMNS = [
+  "project",
+  "verdict",
+  "title",
+  "submitted",
+  "task",
+] as const;
+
+export type SortColumn = (typeof SORT_COLUMNS)[number];
+
+/** Next sort order when clicking a column header. */
+export function nextSortOrder(
+  col: SortColumn,
+  currentSort: string,
+  currentOrder: string,
+): "asc" | "desc" {
+  if (currentSort === col) {
+    return currentOrder === "asc" ? "desc" : "asc";
+  }
+  return col === "submitted" ? "desc" : "asc";
+}
+
+/** Convert echoed server query params into `OverviewHrefParams`. */
+export function fromQuery(q: ResearchOverviewQuery): OverviewHrefParams {
+  return {
+    weeks: q.weeks,
+    until: q.until,
+    project: q.project,
+    verdict: q.verdict,
+    task: q.task,
+    q: q.q,
+    sort: q.sort,
+    order: q.order,
+    page: q.page,
+    page_size: q.page_size,
+  };
+}
+
+/** CSS badge class for a flag verdict (reuses theme.css tokens). */
+export function verdictClass(verdict: string): string {
+  if (verdict === "strong") return "needs-you";
+  if (verdict === "weak") return "waiting";
+  return "quiet";
+}
+
+/** CSS badge class for a live task triage status (reuses theme.css tokens). */
+export function triageClass(status: string): string {
+  switch (status) {
+    case "proposed":
+      return "waiting";
+    case "accepted":
+      return "moving";
+    case "declined":
+      return "quiet";
+    case "open":
+      return "ready";
+    case "closed":
+      return "quiet";
+    default:
+      return "quiet";
+  }
+}
+
+/** Sorted, deduplicated project/profile filter options for `/research`. */
+export function projectFilterOptions(
+  profiles: { name: string; project: string | null }[],
+  selected: string | null,
+): string[] {
+  const seen = new Set<string>();
+  for (const p of profiles) {
+    seen.add(p.project ?? p.name);
+  }
+  if (selected) seen.add(selected);
+  return [...seen].sort();
+}

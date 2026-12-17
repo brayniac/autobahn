@@ -472,9 +472,11 @@ pub(super) async fn usage_page(
     Query(q): Query<DaysQuery>,
 ) -> Page {
     let v = viewer();
-    let hidden = Hidden::load(&svc, &v, &ui).await?;
-    let data = usage_data(&svc, &v, &hidden, q.days).await?;
-    Ok(super::app::shell("usage.html", &data)?)
+    let hidden = Hidden::load(&svc, &v, &ui).await.map_err(|e| ui.fail(e))?;
+    let data = usage_data(&svc, &v, &hidden, q.days)
+        .await
+        .map_err(|e| ui.fail(e))?;
+    super::app::shell("usage.html", &data, ui.research_enabled()).map_err(|e| ui.fail(e))
 }
 
 pub(super) async fn usage_json(
@@ -483,8 +485,12 @@ pub(super) async fn usage_json(
     Query(q): Query<DaysQuery>,
 ) -> Result<Response, WebError> {
     let v = viewer();
-    let hidden = Hidden::load(&svc, &v, &ui).await?;
-    Ok(json_response(&usage_data(&svc, &v, &hidden, q.days).await?))
+    let hidden = Hidden::load(&svc, &v, &ui).await.map_err(|e| ui.fail(e))?;
+    Ok(json_response(
+        &usage_data(&svc, &v, &hidden, q.days)
+            .await
+            .map_err(|e| ui.fail(e))?,
+    ))
 }
 
 /// `/heatmaps.json`: the overview's heatmaps, over every visible project.
@@ -493,10 +499,14 @@ pub(super) async fn heatmaps_json(
     Extension(ui): Extension<Arc<Ui>>,
 ) -> Result<Response, WebError> {
     let v = viewer();
-    let hidden = Hidden::load(&svc, &v, &ui).await?;
-    let projects = visible_projects(&svc, &v, &hidden).await?;
+    let hidden = Hidden::load(&svc, &v, &ui).await.map_err(|e| ui.fail(e))?;
+    let projects = visible_projects(&svc, &v, &hidden)
+        .await
+        .map_err(|e| ui.fail(e))?;
     Ok(json_response(
-        &heatmaps(&svc, &v, &projects, svc.clock().now()).await?,
+        &heatmaps(&svc, &v, &projects, svc.clock().now())
+            .await
+            .map_err(|e| ui.fail(e))?,
     ))
 }
 
@@ -534,10 +544,15 @@ pub(super) async fn project_usage_json(
     Query(q): Query<DaysQuery>,
 ) -> Result<Response, WebError> {
     let v = viewer();
-    let hidden = Hidden::load(&svc, &v, &ui).await?;
-    let p = hidden.project(&svc, &v, &key).await?;
+    let hidden = Hidden::load(&svc, &v, &ui).await.map_err(|e| ui.fail(e))?;
+    let p = hidden
+        .project(&svc, &v, &key)
+        .await
+        .map_err(|e| ui.fail(e))?;
     Ok(json_response(
-        &project_usage_data(&svc, &v, &p.key, &p.name, q.days).await?,
+        &project_usage_data(&svc, &v, &p.key, &p.name, q.days)
+            .await
+            .map_err(|e| ui.fail(e))?,
     ))
 }
 
