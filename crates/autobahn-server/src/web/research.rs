@@ -21,8 +21,9 @@ use chrono::{Datelike, Duration};
 
 use super::research_client::{
     ActivityWire, DaySummaryWire, DigestQuery, FeedbackQuery, FeedbackStatsWire,
-    FeedbackSummaryWire, FlagRowWire, MAX_YEAR, MIN_YEAR, OverviewQuery, PaperVerdictWire,
-    PapersQuery, ResearchClient, ResearchError, arxiv_abs_url, parse_date, research_paper_url,
+    FeedbackSummaryWire, FlagRowWire, MAX_YEAR, MIN_YEAR, MirrorSummaryWire, OverviewQuery,
+    PaperVerdictWire, PapersQuery, ResearchClient, ResearchError, RunRowWire, RunSlotWire,
+    RunsQuery, RunsWire, arxiv_abs_url, parse_date, research_paper_url, strip_url_userinfo,
     validate_arxiv_id,
 };
 use super::{ErrorPage, Hidden, Ui, app, usage, viewer};
@@ -604,6 +605,48 @@ fn map_paper_verdict(
     })
 }
 
+fn map_run_row(r: RunRowWire) -> app::ResearchRunRow {
+    app::ResearchRunRow {
+        id: r.id,
+        kind: r.kind,
+        started_at: r.started_at,
+        finished_at: r.finished_at,
+        updated_at: r.updated_at,
+        done: r.done,
+        total: r.total,
+        url: r.url.map(|u| strip_url_userinfo(&u)),
+        status: r.status,
+    }
+}
+
+fn map_run_slot(s: RunSlotWire) -> app::ResearchRunSlot {
+    app::ResearchRunSlot {
+        current: s.current.map(map_run_row),
+        last: s.last.map(map_run_row),
+    }
+}
+
+fn map_mirror_summary(m: MirrorSummaryWire) -> app::ResearchMirrorSummary {
+    app::ResearchMirrorSummary {
+        pdfs_stored: m.pdfs_stored,
+        pdfs_bytes: m.pdfs_bytes,
+        texts_ok: m.texts_ok,
+        texts_empty: m.texts_empty,
+        texts_failed: m.texts_failed,
+        last_target_wanted: m.last_target_wanted,
+        last_run_at: m.last_run_at,
+    }
+}
+
+fn map_runs(w: RunsWire) -> app::ResearchRunsData {
+    app::ResearchRunsData {
+        judge: map_run_slot(w.judge),
+        daily: map_run_slot(w.daily),
+        recent: w.recent.into_iter().map(map_run_row).collect(),
+        mirror: w.mirror.map(map_mirror_summary),
+    }
+}
+
 async fn research_overview_data(
     svc: &Service,
     ui: &Ui,
@@ -620,7 +663,23 @@ async fn research_overview_data(
     }
     query.exclude_projects = hidden.sorted_keys();
 
-    let wire = client.overview(&query).await?;
+    let runs_query = RunsQuery::default();
+    let (overview_res, runs_res) = tokio::join!(client.overview(&query), client.runs(&runs_query));
+    let wire = overview_res?;
+    let (runs, runs_note) = match runs_res {
+        Ok(runs_wire) => (Some(map_runs(runs_wire)), None),
+        Err(ResearchError::NotImplemented(_)) => (
+            None,
+            Some("Run status requires a newer researcher serve.".into()),
+        ),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "optional /api/v1/runs fetch failed; rendering /research without run status"
+            );
+            (None, Some("Run status is temporarily unavailable.".into()))
+        }
+    };
 
     let mut refs_seen = HashSet::new();
     let refs: Vec<String> = wire
@@ -754,6 +813,8 @@ async fn research_overview_data(
             order: order.clone(),
             items,
         },
+        runs,
+        runs_note,
         query: app::ResearchOverviewQuery {
             weeks: query.weeks,
             until: query.until.map(|d| d.format("%Y-%m-%d").to_string()),

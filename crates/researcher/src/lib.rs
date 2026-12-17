@@ -18,4 +18,5 @@ pub mod plan;
 pub mod portal;
 pub mod post;
 pub mod profile;
+pub mod runs;
 pub mod stream;

@@ -9,14 +9,23 @@
     SORT_COLUMNS,
     activityLine,
     dayTooltip,
+    formatBytes,
+    formatRunProgress,
+    formatUtc,
     fromQuery,
     nextSortOrder,
     overviewHref,
     projectFilterOptions,
+    runStatusClass,
     verdictClass,
     type SortColumn,
   } from "../lib/research";
-  import type { ResearchDayCell, ResearchOverviewData } from "../lib/types/api";
+  import type {
+    ResearchDayCell,
+    ResearchOverviewData,
+    ResearchRunRow,
+    ResearchRunSlot,
+  } from "../lib/types/api";
 
   let {
     data,
@@ -152,6 +161,46 @@
   </div>
 {/snippet}
 
+{#snippet runSummary(row: ResearchRunRow)}
+  <span class="badge {runStatusClass(row.status)}">{row.status}</span>
+  {#if row.done !== null || row.total !== null}
+    <span> {formatRunProgress(row.done, row.total)}</span>
+  {/if}
+  <span class="muted">
+    · started {formatUtc(row.started_at)}{#if row.finished_at !== null},
+      finished {formatUtc(row.finished_at)}{:else}, updated {formatUtc(
+        row.updated_at,
+      )}{/if}
+  </span>
+  {#if row.url !== null}
+    <span> · <code>{row.url}</code></span>
+  {/if}
+{/snippet}
+
+{#snippet runSlotRow(label: string, slot: ResearchRunSlot)}
+  <tr>
+    <td><strong>{label}</strong></td>
+    <td>
+      {#if slot.current !== null}
+        <div>
+          <strong>Current:</strong>
+          {@render runSummary(slot.current)}
+        </div>
+      {/if}
+      {#if slot.last !== null}
+        <div>
+          {#if slot.current !== null}<strong>Last:</strong>
+          {/if}
+          {@render runSummary(slot.last)}
+        </div>
+      {/if}
+      {#if slot.current === null && slot.last === null}
+        <span class="muted">No {label.toLowerCase()} runs recorded yet.</span>
+      {/if}
+    </td>
+  </tr>
+{/snippet}
+
 <svelte:head>
   <title>Research · autobahn</title>
 </svelte:head>
@@ -226,6 +275,100 @@
       {@render researchCalendar(papersMap)}
       {@render researchCalendar(flagsMap)}
     </div>
+  </section>
+
+  <section>
+    <h2>Runs &amp; Mirror</h2>
+    {#if data.runs === null}
+      <p class="muted">{data.runs_note ?? "Run status is unavailable."}</p>
+    {:else}
+      <div class="scroll-x">
+        <table>
+          <thead>
+            <tr>
+              <th>Component</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {@render runSlotRow("Judge", data.runs.judge)}
+            {@render runSlotRow("Daily", data.runs.daily)}
+            <tr>
+              <td><strong>Mirror</strong></td>
+              <td>
+                {#if data.runs.mirror === null}
+                  <span class="muted">PDF mirror not configured or empty.</span>
+                {:else}
+                  {@const m = data.runs.mirror}
+                  <div>
+                    {`${num(m.pdfs_stored)} PDFs (${formatBytes(m.pdfs_bytes)})`}{#if m.last_target_wanted !== null}
+                      {` of ${num(m.last_target_wanted)} wanted`}{#if m.last_target_wanted > 0}
+                        {` (${Math.round((m.pdfs_stored / m.last_target_wanted) * 100)}%)`}
+                      {/if}
+                    {/if}
+                  </div>
+                  <div class="muted">
+                    {`Text: ${num(m.texts_ok)} ok, ${num(m.texts_empty)} empty, ${num(m.texts_failed)} failed`}{#if m.last_run_at !== null}
+                      {` · last mirror run ${formatUtc(m.last_run_at)}`}
+                    {/if}.
+                  </div>
+                {/if}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      {#if data.runs.recent.length > 0}
+        <details class="abstract">
+          <summary>Recent runs ({data.runs.recent.length})</summary>
+          <div class="scroll-x">
+            <table>
+              <thead>
+                <tr>
+                  <th>Kind</th>
+                  <th>Status</th>
+                  <th class="n">Progress</th>
+                  <th>Started</th>
+                  <th>Finished</th>
+                  <th>URL</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each data.runs.recent as r (r.id)}
+                  <tr>
+                    <td>{r.kind}</td>
+                    <td>
+                      <span class="badge {runStatusClass(r.status)}">
+                        {r.status}
+                      </span>
+                    </td>
+                    <td class="n">{formatRunProgress(r.done, r.total)}</td>
+                    <td>{formatUtc(r.started_at)}</td>
+                    <td>
+                      {#if r.finished_at !== null}
+                        {formatUtc(r.finished_at)}
+                      {:else}
+                        <span class="muted">
+                          updated {formatUtc(r.updated_at)}
+                        </span>
+                      {/if}
+                    </td>
+                    <td>
+                      {#if r.url !== null}
+                        <code>{r.url}</code>
+                      {:else}
+                        <span class="muted">-</span>
+                      {/if}
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      {/if}
+    {/if}
   </section>
 
   <section>

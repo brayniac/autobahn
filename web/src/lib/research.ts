@@ -327,5 +327,48 @@ export function formatPrecision(
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  if (bytes < 1024 * 1024 * 1024)
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  if (bytes < 1024 * 1024 * 1024 * 1024)
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GiB`;
+  return `${(bytes / (1024 * 1024 * 1024 * 1024)).toFixed(2)} TiB`;
+}
+
+/** CSS badge class for a run status (reuses theme.css tokens). */
+export function runStatusClass(status: string): string {
+  switch (status) {
+    case "ok":
+      return "moving";
+    case "running":
+      return "ready";
+    case "abandoned":
+    case "stale":
+      return "waiting";
+    case "failed":
+    case "stopped":
+    case "error":
+      return "needs-you";
+    default:
+      return "quiet";
+  }
+}
+
+/** Format an RFC 3339 UTC timestamp cleanly as "YYYY-MM-DD HH:MM:SS UTC". */
+export function formatUtc(ts: string | null): string {
+  if (ts === null || ts === "") return "-";
+  return `${ts.replace("T", " ").replace(/Z$/, "")} UTC`;
+}
+
+/** Format a run's done/total progress counts. */
+export function formatRunProgress(
+  done: number | null,
+  total: number | null,
+): string {
+  if (done === null && total === null) return "-";
+  if (done !== null && total !== null) {
+    const pct = total > 0 ? ` (${Math.round((done / total) * 100)}%)` : "";
+    return `${done.toLocaleString("en-US")} / ${total.toLocaleString("en-US")}${pct}`;
+  }
+  if (done !== null) return done.toLocaleString("en-US");
+  return `0 / ${(total as number).toLocaleString("en-US")}`;
 }

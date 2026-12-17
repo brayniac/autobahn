@@ -633,8 +633,50 @@ pub(super) struct ResearchOverviewQuery {
     pub page_size: Option<usize>,
 }
 
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchRunRow {
+    pub id: i64,
+    pub kind: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub updated_at: String,
+    pub done: Option<i64>,
+    pub total: Option<i64>,
+    pub url: Option<String>,
+    pub status: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchRunSlot {
+    pub current: Option<ResearchRunRow>,
+    pub last: Option<ResearchRunRow>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchMirrorSummary {
+    pub pdfs_stored: i64,
+    pub pdfs_bytes: i64,
+    pub texts_ok: i64,
+    pub texts_empty: i64,
+    pub texts_failed: i64,
+    pub last_target_wanted: Option<i64>,
+    pub last_run_at: Option<String>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchRunsData {
+    pub judge: ResearchRunSlot,
+    pub daily: ResearchRunSlot,
+    pub recent: Vec<ResearchRunRow>,
+    pub mirror: Option<ResearchMirrorSummary>,
+}
+
 /// `/research` and `/research.json`: research overview, calendar heatmaps,
-/// and paginated flags joined with live `autobahn` task status.
+/// Runs & Mirror status, and paginated flags joined with live `autobahn` task status.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct ResearchOverviewData {
@@ -647,6 +689,8 @@ pub(super) struct ResearchOverviewData {
     pub window: ResearchWindow,
     pub days: Vec<ResearchDayCell>,
     pub flags: ResearchFlags,
+    pub runs: Option<ResearchRunsData>,
+    pub runs_note: Option<String>,
     pub query: ResearchOverviewQuery,
 }
 
@@ -1033,6 +1077,10 @@ mod tests {
             ResearchLiveTask::decl(&cfg),
             ResearchFlagRow::decl(&cfg),
             ResearchFlags::decl(&cfg),
+            ResearchRunRow::decl(&cfg),
+            ResearchRunSlot::decl(&cfg),
+            ResearchMirrorSummary::decl(&cfg),
+            ResearchRunsData::decl(&cfg),
             ResearchOverviewQuery::decl(&cfg),
             ResearchOverviewData::decl(&cfg),
             ResearchDayGroup::decl(&cfg),
