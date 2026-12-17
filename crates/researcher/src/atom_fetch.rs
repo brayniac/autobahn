@@ -147,7 +147,15 @@ impl AtomHarvester {
         match outcome {
             Ok(()) if skipped == 0 || accept_skipped => {
                 let as_of = result.as_of.unwrap_or(now);
-                db.put_harvest(Slot::Set(set), day, records, skipped, Some(as_of), None, now)?;
+                db.put_harvest(
+                    Slot::Set(set),
+                    day,
+                    records,
+                    skipped,
+                    Some(as_of),
+                    None,
+                    now,
+                )?;
                 result.complete = true;
                 Ok(result)
             }
@@ -564,8 +572,13 @@ mod tests {
     #[test]
     fn page_url_matches_live_probed_encoding() {
         let h = AtomHarvester::new("https://export.arxiv.org/api/query", Duration::ZERO).unwrap();
-        let q = date_window_query("cs", NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(), 0, 1439)
-            .unwrap();
+        let q = date_window_query(
+            "cs",
+            NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+            0,
+            1439,
+        )
+        .unwrap();
         let url = h.page_url(&q, 5, 500).unwrap();
         assert_eq!(
             url.as_str(),

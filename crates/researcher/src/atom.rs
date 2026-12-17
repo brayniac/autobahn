@@ -260,7 +260,8 @@ const SINGLE_CATEGORY_ARCHIVES: &[&str] = &[
 
 /// Archives whose papers always carry a `.CAT` subcategory (`cat:<arch>` alone
 /// returns zero results on `export.arxiv.org/api/query`).
-const SUBCATEGORY_ONLY_ARCHIVES: &[&str] = &["cs", "econ", "eess", "math", "q-bio", "q-fin", "stat"];
+const SUBCATEGORY_ONLY_ARCHIVES: &[&str] =
+    &["cs", "econ", "eess", "math", "q-bio", "q-fin", "stat"];
 
 /// Full OAI-PMH `physics` group expression matching `plan::PHYSICS_ARCHIVES`.
 const PHYSICS_GROUP_QUERY: &str = "(cat:astro-ph OR cat:astro-ph.* OR cat:cond-mat OR cat:cond-mat.* \
@@ -583,7 +584,11 @@ mod tests {
         assert_eq!(feed.total_results, Some(131));
         assert_eq!(feed.entries.len(), 5);
         assert!(feed.skipped.is_empty());
-        assert!(feed.entries.iter().all(|e| e.primary_category == "quant-ph"));
+        assert!(
+            feed.entries
+                .iter()
+                .all(|e| e.primary_category == "quant-ph")
+        );
     }
 
     #[test]

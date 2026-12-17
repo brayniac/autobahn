@@ -154,12 +154,21 @@ impl MockServer {
     }
 }
 
+struct TestEntry<'a> {
+    id: &'a str,
+    published: &'a str,
+    updated: &'a str,
+    title: &'a str,
+    cat: &'a str,
+    comment: Option<&'a str>,
+}
+
 fn synthetic_atom_feed(
     updated: &str,
     total_results: u64,
     start_index: u64,
     items_per_page: u64,
-    entries: &[(&str, &str, &str, &str, &str, Option<&str>)],
+    entries: &[TestEntry<'_>],
 ) -> String {
     let mut xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -170,7 +179,7 @@ fn synthetic_atom_feed(
   <opensearch:itemsPerPage>{items_per_page}</opensearch:itemsPerPage>
 "#
     );
-    for (id, published, entry_updated, title, cat, comment) in entries {
+    for e in entries {
         xml.push_str(&format!(
             r#"  <entry>
     <id>http://arxiv.org/abs/{id}v1</id>
@@ -181,9 +190,14 @@ fn synthetic_atom_feed(
     <author><name>Author {id}</name></author>
     <arxiv:primary_category term="{cat}"/>
     <category term="{cat}"/>
-"#
+"#,
+            id = e.id,
+            published = e.published,
+            entry_updated = e.updated,
+            title = e.title,
+            cat = e.cat,
         ));
-        if let Some(c) = comment {
+        if let Some(c) = e.comment {
             xml.push_str(&format!("    <arxiv:comment>{c}</arxiv:comment>\n"));
         }
         xml.push_str("  </entry>\n");
@@ -203,7 +217,12 @@ fn oai_list_sets_single() -> String {
         .to_string()
 }
 
-fn oai_one_record_page(id: &str, datestamp: &str, submitted_rfc2822: &str, license: &str) -> String {
+fn oai_one_record_page(
+    id: &str,
+    datestamp: &str,
+    submitted_rfc2822: &str,
+    license: &str,
+) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
@@ -256,14 +275,14 @@ fn oai_list_sets_503_outage_falls_back_to_atom_and_marks_final_vs_unrefreshed() 
                 1,
                 0,
                 500,
-                &[(
-                    "2612.16001",
-                    "2026-12-16T08:00:00Z",
-                    "2026-12-16T08:00:00Z",
-                    "Recent Day Paper",
-                    "cs.DC",
-                    Some("8 pages"),
-                )],
+                &[TestEntry {
+                    id: "2612.16001",
+                    published: "2026-12-16T08:00:00Z",
+                    updated: "2026-12-16T08:00:00Z",
+                    title: "Recent Day Paper",
+                    cat: "cs.DC",
+                    comment: Some("8 pages"),
+                }],
             ))
         } else if target.contains("202612100000") {
             MockResponse::ok(synthetic_atom_feed(
@@ -271,14 +290,14 @@ fn oai_list_sets_503_outage_falls_back_to_atom_and_marks_final_vs_unrefreshed() 
                 1,
                 0,
                 500,
-                &[(
-                    "2612.10001",
-                    "2026-12-10T09:30:00Z",
-                    "2026-12-10T09:30:00Z",
-                    "Older Day Paper",
-                    "cs.OS",
-                    None,
-                )],
+                &[TestEntry {
+                    id: "2612.10001",
+                    published: "2026-12-10T09:30:00Z",
+                    updated: "2026-12-10T09:30:00Z",
+                    title: "Older Day Paper",
+                    cat: "cs.OS",
+                    comment: None,
+                }],
             ))
         } else {
             panic!("unexpected Atom target: {target}");
@@ -395,14 +414,14 @@ fn oai_mid_run_429_outage_skips_completed_oai_days_and_falls_back_for_remaining_
                 1,
                 0,
                 500,
-                &[(
-                    "2612.15001",
-                    "2026-12-15T10:00:00Z",
-                    "2026-12-15T10:00:00Z",
-                    "Atom Dec 15",
-                    "cs.LG",
-                    None,
-                )],
+                &[TestEntry {
+                    id: "2612.15001",
+                    published: "2026-12-15T10:00:00Z",
+                    updated: "2026-12-15T10:00:00Z",
+                    title: "Atom Dec 15",
+                    cat: "cs.LG",
+                    comment: None,
+                }],
             ))
         } else if target.contains("202612140000") {
             MockResponse::ok(synthetic_atom_feed(
@@ -410,14 +429,14 @@ fn oai_mid_run_429_outage_skips_completed_oai_days_and_falls_back_for_remaining_
                 1,
                 0,
                 500,
-                &[(
-                    "2612.14001",
-                    "2026-12-14T10:00:00Z",
-                    "2026-12-14T10:00:00Z",
-                    "Atom Dec 14",
-                    "cs.AI",
-                    None,
-                )],
+                &[TestEntry {
+                    id: "2612.14001",
+                    published: "2026-12-14T10:00:00Z",
+                    updated: "2026-12-14T10:00:00Z",
+                    title: "Atom Dec 14",
+                    cat: "cs.AI",
+                    comment: None,
+                }],
             ))
         } else {
             panic!("unexpected Atom target: {target}");
@@ -474,10 +493,14 @@ fn oai_mid_run_429_outage_skips_completed_oai_days_and_falls_back_for_remaining_
 
 #[test]
 fn atom_pagination_walks_captured_pages_with_pacing() {
-    let page1 = atom_fixture("atom_search_cs_2026-12-15_page1_2026-12-17.txt")
-        .replace("<opensearch:totalResults>885</opensearch:totalResults>", "<opensearch:totalResults>10</opensearch:totalResults>");
-    let page2 = atom_fixture("atom_search_cs_2026-12-15_page2_2026-12-17.txt")
-        .replace("<opensearch:totalResults>885</opensearch:totalResults>", "<opensearch:totalResults>10</opensearch:totalResults>");
+    let page1 = atom_fixture("atom_search_cs_2026-12-15_page1_2026-12-17.txt").replace(
+        "<opensearch:totalResults>885</opensearch:totalResults>",
+        "<opensearch:totalResults>10</opensearch:totalResults>",
+    );
+    let page2 = atom_fixture("atom_search_cs_2026-12-15_page2_2026-12-17.txt").replace(
+        "<opensearch:totalResults>885</opensearch:totalResults>",
+        "<opensearch:totalResults>10</opensearch:totalResults>",
+    );
 
     let srv = MockServer::start(2, move |target, _| {
         if target.contains("start=0&") {
@@ -517,13 +540,7 @@ fn atom_splits_day_into_subwindows_when_total_results_exceeds_limit() {
     let srv = MockServer::start(3, |target, _| {
         if target.contains("202612150000+TO+202612152359") {
             // Full day exceeds limit=4 -> triggers split into [00:00..11:59] and [12:00..23:59].
-            MockResponse::ok(synthetic_atom_feed(
-                "2026-12-17T16:00:00Z",
-                10,
-                0,
-                5,
-                &[],
-            ))
+            MockResponse::ok(synthetic_atom_feed("2026-12-17T16:00:00Z", 10, 0, 5, &[]))
         } else if target.contains("202612150000+TO+202612151159") {
             MockResponse::ok(synthetic_atom_feed(
                 "2026-12-17T16:00:00Z",
@@ -531,22 +548,22 @@ fn atom_splits_day_into_subwindows_when_total_results_exceeds_limit() {
                 0,
                 5,
                 &[
-                    (
-                        "2612.00001",
-                        "2026-12-15T01:00:00Z",
-                        "2026-12-15T01:00:00Z",
-                        "Morning 1",
-                        "cs.DC",
-                        None,
-                    ),
-                    (
-                        "2612.00002",
-                        "2026-12-15T06:00:00Z",
-                        "2026-12-15T06:00:00Z",
-                        "Morning 2",
-                        "cs.DC",
-                        None,
-                    ),
+                    TestEntry {
+                        id: "2612.00001",
+                        published: "2026-12-15T01:00:00Z",
+                        updated: "2026-12-15T01:00:00Z",
+                        title: "Morning 1",
+                        cat: "cs.DC",
+                        comment: None,
+                    },
+                    TestEntry {
+                        id: "2612.00002",
+                        published: "2026-12-15T06:00:00Z",
+                        updated: "2026-12-15T06:00:00Z",
+                        title: "Morning 2",
+                        cat: "cs.DC",
+                        comment: None,
+                    },
                 ],
             ))
         } else if target.contains("202612151200+TO+202612152359") {
@@ -556,22 +573,22 @@ fn atom_splits_day_into_subwindows_when_total_results_exceeds_limit() {
                 0,
                 5,
                 &[
-                    (
-                        "2612.00003",
-                        "2026-12-15T14:00:00Z",
-                        "2026-12-15T14:00:00Z",
-                        "Afternoon 1",
-                        "cs.OS",
-                        None,
-                    ),
-                    (
-                        "2612.00004",
-                        "2026-12-15T20:00:00Z",
-                        "2026-12-15T20:00:00Z",
-                        "Afternoon 2",
-                        "cs.OS",
-                        None,
-                    ),
+                    TestEntry {
+                        id: "2612.00003",
+                        published: "2026-12-15T14:00:00Z",
+                        updated: "2026-12-15T14:00:00Z",
+                        title: "Afternoon 1",
+                        cat: "cs.OS",
+                        comment: None,
+                    },
+                    TestEntry {
+                        id: "2612.00004",
+                        published: "2026-12-15T20:00:00Z",
+                        updated: "2026-12-15T20:00:00Z",
+                        title: "Afternoon 2",
+                        cat: "cs.OS",
+                        comment: None,
+                    },
                 ],
             ))
         } else {
@@ -654,11 +671,10 @@ fn atom_zero_entries_before_total_results_marks_day_incomplete() {
     let harvester = AtomHarvester::new(&srv.url("/api/query"), Duration::ZERO).unwrap();
     let day = NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
 
-    let err = harvester.harvest_day(&mut db, "cs.DC", day, false).unwrap_err();
-    assert!(
-        format!("{err:#}").contains("returned 0 entries"),
-        "{err:#}"
-    );
+    let err = harvester
+        .harvest_day(&mut db, "cs.DC", day, false)
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("returned 0 entries"), "{err:#}");
     let row = db.harvest_row("cs.DC", day).unwrap().unwrap();
     assert_eq!(day_state(Some(&row), 3), DayState::Incomplete);
 }
@@ -742,14 +758,14 @@ fn atom_backfill_preserves_existing_oai_license_submitted_and_comments() {
             1,
             0,
             500,
-            &[(
-                "2612.23471",
-                "2026-12-15T00:01:16Z",
-                "2026-12-15T00:01:16Z",
-                "Refreshed Title From Atom",
-                "cs.CL",
-                None,
-            )],
+            &[TestEntry {
+                id: "2612.23471",
+                published: "2026-12-15T00:01:16Z",
+                updated: "2026-12-15T00:01:16Z",
+                title: "Refreshed Title From Atom",
+                cat: "cs.CL",
+                comment: None,
+            }],
         ))
     });
 
@@ -823,14 +839,14 @@ fn cli_fetch_auto_fallback_no_fallback_and_source_atom_work_end_to_end() {
             1,
             0,
             500,
-            &[(
-                "2612.15999",
-                "2026-12-15T12:00:00Z",
-                "2026-12-15T12:00:00Z",
-                "CLI Fallback Paper",
-                "cs.DC",
-                Some("5 pages"),
-            )],
+            &[TestEntry {
+                id: "2612.15999",
+                published: "2026-12-15T12:00:00Z",
+                updated: "2026-12-15T12:00:00Z",
+                title: "CLI Fallback Paper",
+                cat: "cs.DC",
+                comment: Some("5 pages"),
+            }],
         ))
     });
 
@@ -862,7 +878,10 @@ fn cli_fetch_auto_fallback_no_fallback_and_source_atom_work_end_to_end() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stdout.contains("Atom fallback: 1 records / 1 set-day(s)"), "{stdout}");
+    assert!(
+        stdout.contains("Atom fallback: 1 records / 1 set-day(s)"),
+        "{stdout}"
+    );
     assert!(stderr.contains("fell back to Atom API"), "{stderr}");
 
     let db = Db::open(&db_auto).unwrap();
@@ -896,7 +915,10 @@ fn cli_fetch_auto_fallback_no_fallback_and_source_atom_work_end_to_end() {
         .env_remove("RESEARCHER_DB")
         .output()
         .unwrap();
-    assert!(!out.status.success(), "--no-fallback unexpectedly succeeded");
+    assert!(
+        !out.status.success(),
+        "--no-fallback unexpectedly succeeded"
+    );
     assert_eq!(atom_ok.targets().len(), 1);
 
     // 3. `--source oai` forces OAI-PMH only (no fallback).

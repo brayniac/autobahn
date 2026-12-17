@@ -9,6 +9,33 @@ package when that version is new.
 
 ### Added
 
+- researcher 0.9.5: Atom API (`https://export.arxiv.org/api/query`) date-window
+  backfill and automatic OAI-PMH fallback (AB-1239). Default date-range
+  `researcher fetch --from <YYYY-MM-DD>` runs (and `--source auto`) still
+  prefer OAI-PMH `arXivRaw` when healthy, and now automatically fall back to
+  paced Atom API `submittedDate:[YYYYMMDD0000 TO YYYYMMDD2359]` queries for
+  remaining unharvested set-days when OAI-PMH `ListSets` or `ListRecords`
+  aborts with `Unreachable` (for example during an HTTP 429/503 outage);
+  pass `--source oai` or `--no-fallback` to disable automatic fallback, or
+  `--source atom` (`source = "atom"` in `config.toml`, `FETCH_SOURCE=atom` or
+  `FETCH_SOURCE=auto` in `scripts/daily.sh`) to backfill directly over Atom.
+  Maps top-level sets (`cs`, `stat`, `math`), single-category archives
+  (`quant-ph`, `gr-qc`), OAI colon specs (`cs:cs:DC`, `physics:astro-ph`), and
+  the `physics` group to Atom `cat:` clauses, paginates until
+  `start + returned >= opensearch:totalResults` (splitting days into narrower
+  minute windows if `totalResults` exceeds 10,000), paces requests at least
+  `--delay-secs` (enforced `>= 3` s against live `export.arxiv.org`) with
+  retry waits floored at the delay, upserts non-destructively via
+  `Db::upsert_papers` (preserving existing `license`, `submitted`, and
+  `comments`), and updates `harvests` with each feed's UTC `<updated>`
+  timestamp so past days become `Final` and already-completed OAI-PMH days are
+  skipped.
+  - Library callers: new public module `researcher::atom_fetch`
+    (`AtomHarvester`, `AtomFetchPlan`, `AtomFetchReport`, `FallbackFetchReport`,
+    `run_atom_fetch`, `run_fetch_with_atom_fallback`); `researcher::atom` adds
+    `category_query` and `date_window_query`; `researcher::instance::Source`
+    adds the `Atom` variant; `researcher::harvest::FetchReport` adds the public
+    field `completed: Vec<(String, NaiveDate)>`.
 - researcher 0.9.5: daily arXiv RSS ingest (`https://rss.arxiv.org/rss/<set>`)
   with batched Atom API (`https://export.arxiv.org/api/query?id_list=...`)
   enrichment (AB-1238). `scripts/daily.sh` now defaults non-stream runs to
@@ -213,6 +240,11 @@ package when that version is new.
 
 ### Fixed
 
+- researcher 0.9.5: OAI-PMH retries (`harvest::Harvester::get`) in 0.1.0 to
+  0.9.5 slept `0 s` (`wait_secs=0`) and fired immediate unpaced retries when
+  an HTTP 429 or 503 response carried `Retry-After: 0` or a past HTTP-date
+  (AB-1239). Retry waits in both OAI-PMH and Atom harvesters are now floored at
+  the configured `--delay-secs` (default `3 s`).
 - autobahn-client: two job-branch cleanup bugs around removal markers and
   `git show-ref` errors (AB-1108). First, in 0.1.28 and 0.1.29, if one
   cleanup's `git branch -D` failed (for example on a ref lock) and another
