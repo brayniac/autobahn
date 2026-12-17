@@ -5818,6 +5818,13 @@ Hooks that stay in the `dispatch` process:
 - `dispatch_wait_ms`: overrides the 360 s wait, which is counted from the
   first poll.
 
+Every file-wait test hook (`pause` including `after_reclaim`,
+`pause_before_claim`, `dispatch_first_poll_after`, and `AUTOBAHN_TEST_PAUSE`)
+waits at most `faults::HOOK_DEADLINE` (120 s) for its path to appear, then
+fails with the path and what was waiting (`job <id> in phase <phase>` for
+supervisor, lease, and dispatch-wait hooks, the task and machine for
+`pause_before_claim`, or the hook name for `AUTOBAHN_TEST_PAUSE`) (AB-590).
+
 Existing tests whose assertions or helpers change (every other test in
 `tests/dispatch.rs`, `tests/handoff.rs`, `tests/worker_guard.rs` and
 `tests/skill.rs` keeps its assertions):
