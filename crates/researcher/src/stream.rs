@@ -17,13 +17,14 @@ use anyhow::{Context, Result, bail};
 use chrono::{SecondsFormat, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use std::ffi::c_int;
 use std::path::Path;
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
+use crate::api::{self, ApiRoute, JsonResponse};
 use crate::db::{Db, SCHEMA_VERSION};
 use crate::portal::{self, Portal};
 
@@ -34,13 +35,99 @@ pub const DEFAULT_LIMIT: u64 = 1000;
 /// The largest `limit` the server honours; a larger one is reduced to it.
 pub const MAX_LIMIT: u64 = 10_000;
 /// Threads answering requests, each with its own read-only connection.
-const SERVE_THREADS: usize = 4;
+const SERVE_THREADS: usize = 8;
+/// Maximum concurrent heavy portal/API queries; leaves at least four of the
+/// eight worker threads free for `/stream` and `/api/v1/health`.
+const MAX_HEAVY_QUERIES: usize = 4;
+/// Default SQLite `busy_timeout` for `/stream` and baseline worker connections.
+const STREAM_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Shorter SQLite `busy_timeout` during API/portal queries so WAL contention
+/// surfaces `503 busy` before the upstream HTTP client times out.
+const API_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// SQLite `progress_handler` deadline for `/api/v1/overview`, `/api/v1/papers`,
+/// and the corresponding standalone HTML pages.
+const OVERVIEW_PAPERS_TIMEOUT: Duration = Duration::from_millis(9_000);
+/// SQLite `progress_handler` deadline for `/api/v1/day/*` and `/day/*`.
+const DAY_TIMEOUT: Duration = Duration::from_millis(4_500);
+/// SQLite VM opcodes between `progress_handler` deadline checks.
+const PROGRESS_HANDLER_STEPS: c_int = 10_000;
+
+#[derive(Debug, Clone, Copy)]
+struct RequestLimits {
+    heavy_limit: usize,
+    overview_papers_timeout: Duration,
+    day_timeout: Duration,
+    api_busy_timeout: Duration,
+    progress_steps: c_int,
+}
+
+impl Default for RequestLimits {
+    fn default() -> Self {
+        Self {
+            heavy_limit: MAX_HEAVY_QUERIES,
+            overview_papers_timeout: OVERVIEW_PAPERS_TIMEOUT,
+            day_timeout: DAY_TIMEOUT,
+            api_busy_timeout: API_BUSY_TIMEOUT,
+            progress_steps: PROGRESS_HANDLER_STEPS,
+        }
+    }
+}
+
+/// Bounded in-flight counter gating heavy portal/API queries.
+struct HeavySlots {
+    in_flight: AtomicUsize,
+    limit: usize,
+}
+
+struct HeavySlotGuard<'a> {
+    slots: &'a HeavySlots,
+}
+
+impl HeavySlots {
+    fn new(limit: usize) -> Self {
+        Self {
+            in_flight: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    fn try_acquire(&self) -> Option<HeavySlotGuard<'_>> {
+        let mut cur = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if cur >= self.limit {
+                return None;
+            }
+            match self.in_flight.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(HeavySlotGuard { slots: self }),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for HeavySlotGuard<'_> {
+    fn drop(&mut self) {
+        self.slots.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[cfg(test)]
 const TEST_PANIC_PATH: &str = "/test-panic";
+#[cfg(test)]
+const TEST_BUSY_TIMEOUT_PATH: &str = "/test-busy-timeout";
+#[cfg(test)]
+const TEST_HOLD_HEAVY_PATH: &str = "/test-hold-heavy";
 
 #[cfg(test)]
-static TEST_PANIC_ARMED: AtomicBool = AtomicBool::new(false);
+static TEST_PANIC_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static TEST_HOLD_BARRIER: std::sync::Mutex<Option<Arc<(std::sync::Barrier, std::sync::Barrier)>>> =
+    std::sync::Mutex::new(None);
 
 /// Arm the test-only panic route in `respond` until the guard drops.
 #[cfg(test)]
@@ -218,7 +305,7 @@ pub fn open_read_only(path: &Path) -> Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .with_context(|| format!("opening {} read-only", path.display()))?;
-    conn.busy_timeout(Duration::from_secs(30))?;
+    conn.busy_timeout(STREAM_BUSY_TIMEOUT)?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version != SCHEMA_VERSION {
         bail!(
@@ -284,9 +371,19 @@ impl Server {
     }
 
     /// As [`Server::start`], and with `portal`, also answer the progress
-    /// pages (`/`, `/days`, `/day/<date>`; see [`crate::portal`]) and
-    /// `/papers` ([`crate::papers`]).
+    /// pages (`/`, `/days`, `/day/<date>`; see [`crate::portal`]), `/papers`
+    /// ([`crate::papers`]), and the read-only JSON API (`/api/v1/*`; see
+    /// [`crate::api`]).
     pub fn start_with(db_path: &Path, addr: &str, portal: Option<Portal>) -> Result<Self> {
+        Self::start_with_limits(db_path, addr, portal, RequestLimits::default())
+    }
+
+    fn start_with_limits(
+        db_path: &Path,
+        addr: &str,
+        portal: Option<Portal>,
+        limits: RequestLimits,
+    ) -> Result<Self> {
         // Fail at start, not on the first request, if the database is unusable.
         drop(open_read_only(db_path)?);
         let http = Arc::new(
@@ -294,11 +391,13 @@ impl Server {
                 .map_err(|e| anyhow::anyhow!("listening on {addr}: {e}"))?,
         );
         let portal = Arc::new(portal);
+        let slots = Arc::new(HeavySlots::new(limits.heavy_limit));
         let mut threads = Vec::new();
         for _ in 0..SERVE_THREADS {
-            let db = Db::from_read_only(open_read_only(db_path)?);
+            let mut db = Db::from_read_only(open_read_only(db_path)?);
             let http = Arc::clone(&http);
             let portal = Arc::clone(&portal);
+            let slots = Arc::clone(&slots);
             threads.push(std::thread::spawn(move || {
                 for request in http.incoming_requests() {
                     // A panic while answering ends this request only: the
@@ -308,8 +407,12 @@ impl Server {
                     // workers for good while the process stayed up.
                     let url = request.url().to_string();
                     let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        respond(&db, portal.as_ref().as_ref(), request)
+                        respond(&mut db, portal.as_ref().as_ref(), &slots, limits, request)
                     }));
+                    // Unconditionally clear the SQLite progress_handler and
+                    // restore the 30 s busy_timeout after catch_unwind returns
+                    // so a panic never poisons subsequent requests on this thread.
+                    reset_db_limits(&mut db);
                     if answered.is_err() {
                         warn!("GET {url}: panicked while answering; the worker carries on");
                     }
@@ -345,38 +448,192 @@ impl Server {
     }
 }
 
-fn respond(db: &Db, portal: Option<&Portal>, request: tiny_http::Request) {
-    let conn = &db.conn;
+fn apply_query_limits(
+    db: &mut Db,
+    timeout: Duration,
+    busy_timeout: Duration,
+    progress_steps: c_int,
+) {
+    let deadline = Instant::now() + timeout;
+    if let Err(e) = db
+        .conn
+        .progress_handler(progress_steps, Some(move || Instant::now() >= deadline))
+    {
+        warn!("setting request progress_handler: {e}");
+    }
+    if let Err(e) = db.conn.busy_timeout(busy_timeout) {
+        warn!("setting request busy_timeout: {e}");
+    }
+}
+
+fn reset_db_limits(db: &mut Db) {
+    if let Err(e) = db.conn.progress_handler(0, None::<fn() -> bool>) {
+        warn!("clearing progress_handler: {e}");
+    }
+    if let Err(e) = db.conn.busy_timeout(STREAM_BUSY_TIMEOUT) {
+        warn!("restoring busy_timeout: {e}");
+    }
+}
+
+fn send_json(
+    request: tiny_http::Request,
+    url: &str,
+    started: Instant,
+    resp: JsonResponse,
+) -> std::io::Result<()> {
+    info!(
+        "GET {url}: {}, {} bytes, {:.3} s",
+        resp.status,
+        resp.body.len(),
+        started.elapsed().as_secs_f64()
+    );
+    let ct = tiny_http::Header::from_bytes(
+        &b"Content-Type"[..],
+        &b"application/json; charset=utf-8"[..],
+    )
+    .expect("static header is valid");
+    let mut http_resp = tiny_http::Response::from_data(resp.body)
+        .with_status_code(resp.status)
+        .with_header(ct);
+    if let Some(secs) = resp.retry_after {
+        let retry = tiny_http::Header::from_bytes(&b"Retry-After"[..], secs.to_string().as_bytes())
+            .expect("numeric Retry-After header is valid");
+        http_resp = http_resp.with_header(retry);
+    }
+    request.respond(http_resp)
+}
+
+fn send_html(
+    request: tiny_http::Request,
+    url: &str,
+    started: Instant,
+    page: portal::Page,
+    retry_after: Option<u32>,
+) -> std::io::Result<()> {
+    info!(
+        "GET {url}: {}, {} bytes, {:.3} s",
+        page.status,
+        page.html.len(),
+        started.elapsed().as_secs_f64()
+    );
+    let ct = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..])
+        .expect("static header is valid");
+    let mut http_resp = tiny_http::Response::from_data(page.html)
+        .with_status_code(page.status)
+        .with_header(ct);
+    if let Some(secs) = retry_after {
+        let retry = tiny_http::Header::from_bytes(&b"Retry-After"[..], secs.to_string().as_bytes())
+            .expect("numeric Retry-After header is valid");
+        http_resp = http_resp.with_header(retry);
+    }
+    request.respond(http_resp)
+}
+
+fn respond(
+    db: &mut Db,
+    portal: Option<&Portal>,
+    slots: &HeavySlots,
+    limits: RequestLimits,
+    request: tiny_http::Request,
+) {
     let started = Instant::now();
     let url = request.url().to_string();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     #[cfg(test)]
     if path == TEST_PANIC_PATH && TEST_PANIC_ARMED.load(Ordering::SeqCst) {
+        // Install an expired progress_handler and a 1 ms busy_timeout right
+        // before panicking to verify that the worker loop clears both after
+        // catch_unwind returns.
+        let _ = db.conn.progress_handler(1, Some(|| true));
+        let _ = db.conn.busy_timeout(Duration::from_millis(1));
         panic!("test hook armed: panicking while answering {url}");
+    }
+    #[cfg(test)]
+    if path == TEST_BUSY_TIMEOUT_PATH {
+        let ms: i64 = db
+            .conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap_or(-1);
+        let _ = request.respond(tiny_http::Response::from_string(format!("{ms}\n")));
+        return;
+    }
+    #[cfg(test)]
+    if path == TEST_HOLD_HEAVY_PATH {
+        let Some(_guard) = slots.try_acquire() else {
+            let _ = send_json(
+                request,
+                &url,
+                started,
+                api::busy("too many concurrent portal queries; retry shortly"),
+            );
+            return;
+        };
+        let barriers = TEST_HOLD_BARRIER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(barriers) = barriers {
+            barriers.0.wait();
+            barriers.1.wait();
+        }
+        let _ = request.respond(tiny_http::Response::from_string("ok\n"));
+        return;
     }
     let text = |code: u16, msg: String| {
         tiny_http::Response::from_string(msg + "\n").with_status_code(code)
     };
+    let is_api = portal.is_some() && api::is_api_v1_path(path);
     let result = if *request.method() != tiny_http::Method::Get {
-        request.respond(text(405, "only GET is supported".into()))
-    } else if let Some(page) = portal.and_then(|p| portal::route(db, p, path, query)) {
-        info!(
-            "GET {url}: {}, {} bytes, {:.3} s",
-            page.status,
-            page.html.len(),
-            started.elapsed().as_secs_f64()
-        );
-        let header =
-            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..])
-                .expect("static header is valid");
-        request.respond(
-            tiny_http::Response::from_data(page.html)
-                .with_status_code(page.status)
-                .with_header(header),
-        )
+        if is_api {
+            send_json(request, &url, started, api::method_not_allowed())
+        } else {
+            request.respond(text(405, "only GET is supported".into()))
+        }
+    } else if let Some((p, api_route)) = portal.and_then(|p| api::classify(path).map(|r| (p, r))) {
+        match api_route {
+            ApiRoute::Health => {
+                let resp = api::handle(db, p, api_route, path, query);
+                send_json(request, &url, started, resp)
+            }
+            ApiRoute::Unknown => send_json(request, &url, started, api::unknown_route(path)),
+            ApiRoute::Overview | ApiRoute::Papers | ApiRoute::Day(_) => {
+                let Some(_slot) = slots.try_acquire() else {
+                    let resp = api::busy("too many concurrent portal queries; retry shortly");
+                    let _ = send_json(request, &url, started, resp);
+                    return;
+                };
+                let timeout = match api_route {
+                    ApiRoute::Day(_) => limits.day_timeout,
+                    ApiRoute::Overview | ApiRoute::Papers => limits.overview_papers_timeout,
+                    ApiRoute::Health | ApiRoute::Unknown => unreachable!(),
+                };
+                apply_query_limits(db, timeout, limits.api_busy_timeout, limits.progress_steps);
+                let resp = api::handle(db, p, api_route, path, query);
+                send_json(request, &url, started, resp)
+            }
+        }
+    } else if let Some(p) = portal.filter(|_| portal::is_portal_path(path)) {
+        let Some(_slot) = slots.try_acquire() else {
+            let page = portal::error_page_response(
+                503,
+                "too many concurrent portal queries; retry shortly",
+            );
+            let _ = send_html(request, &url, started, page, Some(1));
+            return;
+        };
+        let timeout = if path.starts_with("/day/") {
+            limits.day_timeout
+        } else {
+            limits.overview_papers_timeout
+        };
+        apply_query_limits(db, timeout, limits.api_busy_timeout, limits.progress_steps);
+        let (page, busy) = portal::route_with_retry(db, p, path, query)
+            .expect("is_portal_path matches every portal::route path");
+        send_html(request, &url, started, page, busy.then_some(1))
     } else if path != "/stream" {
         let msg = if portal.is_some() {
-            "not found; the endpoints are /, /days, /day/<YYYY-MM-DD>, /papers and /stream"
+            "not found; the endpoints are /, /days, /day/<YYYY-MM-DD>, /papers, \
+             /api/v1/{health,overview,day/<YYYY-MM-DD>,papers} and /stream"
         } else {
             "not found; the only endpoint is /stream"
         };
@@ -384,7 +641,7 @@ fn respond(db: &Db, portal: Option<&Portal>, request: tiny_http::Request) {
     } else {
         match parse_query(query) {
             Err(e) => request.respond(text(400, format!("{e:#}"))),
-            Ok(q) => match read_page(conn, q.after, q.limit).and_then(|(papers, end)| {
+            Ok(q) => match read_page(&db.conn, q.after, q.limit).and_then(|(papers, end)| {
                 let n = papers.len();
                 let (last, more) = (end.last, end.more);
                 Ok((encode_page(papers, end)?, n, last, more))
@@ -734,8 +991,9 @@ mod tests {
         assert!(decode_page(cut).is_err());
     }
 
-    /// Without the `catch_unwind`, the first four panics end the four workers,
-    /// and the fifth `/test-panic` request times out.
+    /// Without the `catch_unwind` and post-panic reset, the panics either end
+    /// the worker threads or leave an expired `progress_handler` and 1 ms
+    /// `busy_timeout` poisoning every subsequent request on those threads.
     #[test]
     fn a_panicking_request_leaves_the_workers_answering() {
         let dir = tempfile::tempdir().unwrap();
@@ -766,20 +1024,300 @@ mod tests {
                 .unwrap_or_else(|e| panic!("GET {path}: {e}"))
         };
         let hook = TestPanicGuard::arm();
-        // serve runs SERVE_THREADS (4) workers; 8 panics is more than enough
-        // to end all of them if a panic is not caught.
-        for _ in 0..8 {
+        // serve runs SERVE_THREADS (8) workers; 24 panics hits every worker
+        // thread multiple times with an immediately-interrupting
+        // progress_handler and a 1 ms busy_timeout installed right before panic.
+        for _ in 0..(SERVE_THREADS * 3) {
             let r = get(TEST_PANIC_PATH);
             assert_eq!(r.status().as_u16(), 500, "the panicking request");
         }
         drop(hook);
-        // Nothing is armed now; both pages must still answer.
-        for _ in 0..4 {
-            for path in ["/", "/stream"] {
+        // Nothing is armed now; every worker's progress_handler must be cleared
+        // and its busy_timeout restored to 30_000 ms.
+        for _ in 0..(SERVE_THREADS * 2) {
+            for path in ["/", "/stream", "/api/v1/health", "/api/v1/overview"] {
                 let r = get(path);
                 assert_eq!(r.status().as_u16(), 200, "{path} after the panics");
             }
+            let r = get(TEST_BUSY_TIMEOUT_PATH);
+            assert_eq!(r.status().as_u16(), 200);
+            assert_eq!(
+                r.text().unwrap().trim(),
+                STREAM_BUSY_TIMEOUT.as_millis().to_string(),
+                "busy_timeout must be restored after panic"
+            );
         }
+        server.stop();
+    }
+
+    #[test]
+    fn progress_handler_interrupts_api_and_portal_with_504_while_stream_and_health_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("r.db");
+        {
+            let db = Db::open(&db_path).unwrap();
+            db.conn
+                .execute(
+                    "INSERT INTO papers (id, datestamp, submitted, primary_category, title,
+                                         authors, abstract, harvested_at)
+                     VALUES ('2612.00001', '2026-12-01', '2026-12-01T00:00:00Z', 'cs.OS',
+                             'Title', 'Author', 'Abstract', '2026-12-01T00:00:00Z')",
+                    [],
+                )
+                .unwrap();
+        }
+        let profiles = dir.path().join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/examples/valuecache.toml"),
+            profiles.join("valuecache.toml"),
+        )
+        .unwrap();
+        let portal = Portal {
+            profiles,
+            model: Some("test-model".into()),
+            post_from: None,
+            autobahn_url: None,
+        };
+        let limits = RequestLimits {
+            overview_papers_timeout: Duration::ZERO,
+            day_timeout: Duration::ZERO,
+            progress_steps: 1,
+            ..RequestLimits::default()
+        };
+        let server =
+            Server::start_with_limits(&db_path, "127.0.0.1:0", Some(portal), limits).unwrap();
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let get = |path: &str| {
+            client
+                .get(format!("http://{}{path}", server.addr()))
+                .send()
+                .unwrap_or_else(|e| panic!("GET {path}: {e}"))
+        };
+
+        for path in [
+            "/api/v1/overview",
+            "/api/v1/papers",
+            "/api/v1/day/2026-12-01",
+        ] {
+            let r = get(path);
+            assert_eq!(r.status().as_u16(), 504, "{path}");
+            assert_eq!(
+                r.headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/json; charset=utf-8")
+            );
+            let body: serde_json::Value = serde_json::from_str(&r.text().unwrap()).unwrap();
+            assert_eq!(body["api_version"], 1);
+            assert_eq!(body["error"]["code"], "timeout", "{path}: {body}");
+        }
+
+        let html_resp = get("/");
+        assert_eq!(html_resp.status().as_u16(), 504);
+
+        // /stream and /api/v1/health have no short progress_handler deadline.
+        for path in ["/stream", "/api/v1/health"] {
+            let r = get(path);
+            assert_eq!(r.status().as_u16(), 200, "{path} must not be interrupted");
+        }
+        server.stop();
+    }
+
+    #[test]
+    fn heavy_query_cap_returns_503_busy_while_stream_and_health_stay_responsive() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("r.db");
+        drop(Db::open(&db_path).unwrap());
+        let profiles = dir.path().join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/examples/valuecache.toml"),
+            profiles.join("valuecache.toml"),
+        )
+        .unwrap();
+        let portal = Portal {
+            profiles,
+            model: Some("test-model".into()),
+            post_from: None,
+            autobahn_url: None,
+        };
+        let server = Server::start_with(&db_path, "127.0.0.1:0", Some(portal)).unwrap();
+        let addr = server.addr();
+
+        let enter = std::sync::Barrier::new(MAX_HEAVY_QUERIES + 1);
+        let release = std::sync::Barrier::new(MAX_HEAVY_QUERIES + 1);
+        let barriers = Arc::new((enter, release));
+        *TEST_HOLD_BARRIER.lock().unwrap() = Some(Arc::clone(&barriers));
+
+        let mut holders = Vec::new();
+        for _ in 0..MAX_HEAVY_QUERIES {
+            holders.push(std::thread::spawn(move || {
+                let c = reqwest::blocking::Client::builder()
+                    .timeout(Duration::from_secs(10))
+                    .build()
+                    .unwrap();
+                let r = c
+                    .get(format!("http://{addr}{TEST_HOLD_HEAVY_PATH}"))
+                    .send()
+                    .unwrap();
+                assert_eq!(r.status().as_u16(), 200);
+            }));
+        }
+        // Wait until all 4 heavy slots (and 4 of the 8 threads) are occupied.
+        barriers.0.wait();
+
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let get = |path: &str| {
+            client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .unwrap_or_else(|e| panic!("GET {path}: {e}"))
+        };
+
+        for path in [
+            "/api/v1/overview",
+            "/api/v1/papers",
+            "/api/v1/day/2026-12-01",
+        ] {
+            let r = get(path);
+            assert_eq!(r.status().as_u16(), 503, "{path}");
+            assert_eq!(
+                r.headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1"),
+                "{path} missing Retry-After: 1"
+            );
+            let body: serde_json::Value = serde_json::from_str(&r.text().unwrap()).unwrap();
+            assert_eq!(body["api_version"], 1);
+            assert_eq!(body["error"]["code"], "busy", "{path}: {body}");
+        }
+
+        for path in ["/", "/papers"] {
+            let r = get(path);
+            assert_eq!(r.status().as_u16(), 503, "{path}");
+            assert_eq!(
+                r.headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1"),
+                "{path} missing Retry-After: 1"
+            );
+        }
+
+        // The remaining 4 threads stay free for /stream and /api/v1/health.
+        for path in ["/stream", "/api/v1/health"] {
+            let r = get(path);
+            assert_eq!(r.status().as_u16(), 200, "{path} must stay available");
+        }
+        // Unknown API route and non-GET bypass heavy slots.
+        assert_eq!(get("/api/v1/nope").status().as_u16(), 404);
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/api/v1/overview"))
+                .send()
+                .unwrap()
+                .status()
+                .as_u16(),
+            405
+        );
+
+        // Release all 4 slots and verify heavy queries succeed again.
+        barriers.1.wait();
+        for h in holders {
+            h.join().unwrap();
+        }
+        *TEST_HOLD_BARRIER.lock().unwrap() = None;
+
+        let r = get("/api/v1/overview");
+        assert_eq!(r.status().as_u16(), 200);
+        server.stop();
+    }
+
+    #[test]
+    fn sqlite_busy_surfaces_503_busy_with_retry_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("r.db");
+        {
+            let db = Db::open(&db_path).unwrap();
+            // Switch to rollback journal mode before starting the server so an
+            // EXCLUSIVE transaction blocks read-only worker connections.
+            db.conn
+                .execute_batch("PRAGMA journal_mode = DELETE;")
+                .unwrap();
+        }
+        let profiles = dir.path().join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/examples/valuecache.toml"),
+            profiles.join("valuecache.toml"),
+        )
+        .unwrap();
+        let portal = Portal {
+            profiles,
+            model: Some("test-model".into()),
+            post_from: None,
+            autobahn_url: None,
+        };
+        let limits = RequestLimits {
+            api_busy_timeout: Duration::from_millis(50),
+            ..RequestLimits::default()
+        };
+        let server =
+            Server::start_with_limits(&db_path, "127.0.0.1:0", Some(portal), limits).unwrap();
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let get = |path: &str| {
+            client
+                .get(format!("http://{}{path}", server.addr()))
+                .send()
+                .unwrap_or_else(|e| panic!("GET {path}: {e}"))
+        };
+
+        let locker = Connection::open(&db_path).unwrap();
+        locker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+        for path in [
+            "/api/v1/overview",
+            "/api/v1/papers",
+            "/api/v1/day/2026-12-01",
+        ] {
+            let r = get(path);
+            assert_eq!(r.status().as_u16(), 503, "{path}");
+            assert_eq!(
+                r.headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1"),
+                "{path} missing Retry-After: 1"
+            );
+            let body: serde_json::Value = serde_json::from_str(&r.text().unwrap()).unwrap();
+            assert_eq!(body["api_version"], 1);
+            assert_eq!(body["error"]["code"], "busy", "{path}: {body}");
+        }
+        let html_r = get("/");
+        assert_eq!(html_r.status().as_u16(), 503);
+        assert_eq!(
+            html_r
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+
+        locker.execute_batch("COMMIT;").unwrap();
+        drop(locker);
+
+        assert_eq!(get("/api/v1/overview").status().as_u16(), 200);
         server.stop();
     }
 }
