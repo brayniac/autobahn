@@ -4,12 +4,12 @@
 # and a check that the committed crates/autobahn-server/web-dist/ is what the
 # build makes from the source. Every step runs even after one fails.
 #
-# Node: the version in web/.nvmrc. If `node` on PATH is another version (or
-# missing, as on the pi target's guest, whose root is clean each run), this
-# downloads that version's official tarball from nodejs.org into a cache
-# directory and checks it against the
-# sha256 recorded below, which was copied from that release's
-# SHASUMS256.txt. Changing web/.nvmrc means updating these sums.
+# Node: the version in web/.nvmrc. The pi target's image has Node installed
+# (brayniac/infra, docs/guides/ci.md, "Bumping Node"). If `node` on PATH is
+# another version or missing, this downloads that version's official tarball
+# from nodejs.org into a cache directory and checks it against the sha256
+# recorded below, which was copied from that release's SHASUMS256.txt.
+# Changing web/.nvmrc means updating these sums.
 # See docs/journal/2026-12-10-web-ui-svelte.md.
 set -uo pipefail
 
