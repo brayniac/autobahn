@@ -1,9 +1,8 @@
 // The calendar heatmap's geometry, as a function of the data so the tests can
-// call it without a DOM. Heatmap.svelte draws it. One column per week
-// (Sunday first), one square per UTC day from `from` to `to`; a square's
-// level is 0 (empty) to 4, and the theme fills the class `l<level>`
+// call it without a DOM. Heatmap.svelte and Research.svelte draw it. One column
+// per week (Sunday first), one square per UTC day from `from` to `to`; a
+// square's level is 0 (empty) to 4, and the theme fills the class `l<level>`
 // (src/theme.css, --heat-0 to --heat-4).
-import type { HeatDay } from "./types/api";
 
 const DAY = 86_400_000;
 export const LEVELS = 5;
@@ -56,6 +55,7 @@ export interface Grid {
   total: number;
   active: number;
   max: number;
+  busiestDay: string | null;
 }
 
 function parseDay(s: string): number {
@@ -70,11 +70,11 @@ export function level(v: number, max: number): number {
 
 /** The grid for `days` between `from` and `to` (YYYY-MM-DD), taking each
  * day's value from `metric`. A day missing from `days` is 0. */
-export function grid(
+export function grid<T extends { day: string }>(
   from: string,
   to: string,
-  days: HeatDay[],
-  metric: (d: HeatDay) => number,
+  days: T[],
+  metric: (d: T) => number,
 ): Grid {
   const byDay = new Map(days.map((d) => [d.day, d]));
   const first = parseDay(from);
@@ -86,13 +86,17 @@ export function grid(
 
   const values: { day: string; t: number; value: number }[] = [];
   let max = 0;
+  let busiestDay: string | null = null;
   let total = 0;
   let active = 0;
   for (let t = first; t <= last; t += DAY) {
     const day = new Date(t).toISOString().slice(0, 10);
     const d = byDay.get(day);
     const value = d ? metric(d) : 0;
-    if (value > max) max = value;
+    if (value > max) {
+      max = value;
+      busiestDay = day;
+    }
     total += value;
     if (value > 0) active += 1;
     values.push({ day, t, value });
@@ -142,5 +146,6 @@ export function grid(
     total,
     active,
     max,
+    busiestDay,
   };
 }

@@ -90,6 +90,7 @@ async fn setup_with_fault(fault: ContextFault) -> Setup {
             allowed_hosts: vec![],
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
+            researcher_url: None,
         },
     )
     .layer(axum::middleware::from_fn(
