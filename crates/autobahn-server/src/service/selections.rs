@@ -380,9 +380,9 @@ async fn check_selectable(
         GroupState::Finished => {}
         GroupState::Abandoned if !attempts.is_empty() => {}
         GroupState::Abandoned => {
-            // The group `get_task` shows: it may be newer than every group
-            // that takes a selection, which `newer_group` ignores. Point at
-            // the earlier one, so the reader has somewhere to go.
+            // The group `get_task` shows: if it never ran and no live or
+            // newer counting group blocks the earlier candidate, point at
+            // that earlier selectable group so the reader has somewhere to go.
             let earlier = if live_group(conn, &task.id).await?.is_none() {
                 earlier_selectable_group(conn, &task.id, &g.id).await?
             } else {

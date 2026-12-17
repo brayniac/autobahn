@@ -2674,7 +2674,41 @@ async fn a_group_that_never_ran_names_the_earlier_group_that_selects() {
     let err = w.svc.select_attempt(&w.lead, &pick).await.unwrap_err();
     assert!(
         err.to_string()
-            .contains("was abandoned with no attempt; there is nothing to select"),
+            .ends_with("was abandoned with no attempt; there is nothing to select"),
+        "{err}"
+    );
+
+    // Scenario 1A: G2 was abandoned with an ended slot and no attempt yet, so
+    // G2 itself blocks selection on G1. Selecting on G2 must not point at G1.
+    let w = world().await;
+    let (t, ids) = finished_group(&w, &[Verdict::Accept]).await;
+    create(&w, &t, &gid(2), &["pi"]).await;
+    claim(&w, &w.pi, &t, &gid(2), 0, &job(1)).await.unwrap();
+    w.svc.abandon_group(&w.lead, &gid(2), "stop").await.unwrap();
+    release(&w, &w.pi, &t, &job(1), None, true).await.unwrap();
+    let mut pick = selection(Some(&ids[0]), None);
+    pick.group = gid(2);
+    let err = w.svc.select_attempt(&w.lead, &pick).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .ends_with("was abandoned with no attempt; there is nothing to select"),
+        "{err}"
+    );
+
+    // Scenario 1B: G3 never ran, but intervening G2 ran a slot and has no
+    // attempt yet, so G2 blocks selection on G1. Selecting on G3 must not
+    // point at G1.
+    create(&w, &t, &gid(3), &["pi"]).await;
+    w.svc
+        .abandon_group(&w.lead, &gid(3), "mistake")
+        .await
+        .unwrap();
+    let mut pick = selection(Some(&ids[0]), None);
+    pick.group = gid(3);
+    let err = w.svc.select_attempt(&w.lead, &pick).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .ends_with("was abandoned with no attempt; there is nothing to select"),
         "{err}"
     );
 }
@@ -2781,8 +2815,7 @@ async fn add_group_jobs_refusing_an_older_finished_group_says_what_to_do_next() 
             .add_group_jobs(&w.lead, &gid(1), "r1", &["pi".into()], None)
             .await,
         &format!(
-            "{} (open); group {} cannot reopen; select on {} once it is finished or \
-             abandoned, or start a new group",
+            "{} (open); group {} cannot reopen; select on {} once it ends",
             gid(2),
             gid(1),
             gid(2)

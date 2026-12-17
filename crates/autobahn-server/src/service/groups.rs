@@ -160,10 +160,11 @@ pub(crate) async fn newer_group(
     }))
 }
 
-/// An earlier group on the same task that takes a selection: `finished`, or
-/// `abandoned` with an attempt. Ordered by `rowid`, as in [`newer_group`],
-/// and used only to point at a selectable group when the one asked about
-/// never ran.
+/// An earlier group on the same task that actually takes a selection: the
+/// newest earlier group (by `rowid`) that is `finished`, or `abandoned` with
+/// an attempt, provided no newer counting group (`newer_group`) blocks it.
+/// Used only to point at a selectable group when the one asked about was
+/// abandoned with no attempt.
 pub(crate) async fn earlier_selectable_group(
     conn: &mut SqliteConnection,
     task_id: &str,
@@ -181,12 +182,16 @@ pub(crate) async fn earlier_selectable_group(
     .bind(group_id)
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(row.map(|(id, state)| {
-        (
-            id,
-            GroupState::parse(&state).unwrap_or(GroupState::Abandoned),
-        )
-    }))
+    let Some((id, state)) = row else {
+        return Ok(None);
+    };
+    if newer_group(&mut *conn, task_id, &id).await?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some((
+        id,
+        GroupState::parse(&state).unwrap_or(GroupState::Abandoned),
+    )))
 }
 
 /// What to do next when a newer group keeps this one from being selected or
@@ -837,7 +842,7 @@ impl Service {
                 if let Some(other) = live_group(&mut tx, &task.id).await? {
                     return Err(Error::Conflict(format!(
                         "{} has another attempt group, {} ({}); group {group} cannot reopen; \
-                         select on {} once it is finished or abandoned, or start a new group",
+                         select on {} once it ends",
                         task.reference, other.id, other.state, other.id
                     )));
                 }

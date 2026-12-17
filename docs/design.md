@@ -9262,10 +9262,12 @@ Where `selections.rs` adds to or settles "Choosing":
   group under the same rule. Every one of these refusals ends with what to
   do next: `select on <id>` for a newer `finished` group or one abandoned
   with an attempt, `select on <id> once it ends` for a newer `open` or
-  `abandoning` group, or `start a new group` where no selection is on offer
-  (AB-593). A refusal of a group that never ran names the earlier group
-  that does take a selection, or says nothing more when there is none
-  (`earlier_selectable_group`, `selections.rs`).
+  `abandoning` group, or `select on <id> once its attempt arrives, or start
+  a new group` for an `abandoned` group with no attempt and a slot that is
+  not `canceled` (AB-593). A refusal of an abandoned group with no attempt
+  names the earlier group that takes a selection when no live or newer
+  counting group blocks it, or says nothing more when there is none
+  (`earlier_selectable_group`, `groups.rs`, called from `selections.rs`).
 - `select_attempt` returns an acknowledgement without the reason.
   `list_groups` returns the newest 100 groups with their slots, ordered by
   insertion (`g.rowid DESC`), not by `created_at` or the group id, so its
@@ -10404,12 +10406,13 @@ Rules, checked by the server:
   would leave that work out of account: none would write a handoff at this
   group's base, and choosing the newer group's attempt afterwards would
   bring the earlier one back.
-- A group that never ran takes no selection, and the error for one names the
-  group to select on when the task has an earlier one that takes it: the
-  newest earlier group that is `finished` or `abandoned` with an attempt
-  (`earlier_selectable_group`, `groups.rs`), named only while the task has
-  no `open` or `abandoning` group, which blocks every selection. `get_task`
-  shows the group that never ran (AB-593).
+- A group abandoned with no attempt takes no selection, and the error for one
+  names the group to select on when the task has an earlier one that actually
+  takes it: the newest earlier group that is `finished` or `abandoned` with
+  an attempt, provided no live group and no newer counting group
+  (`newer_group`, including the queried group itself if it ran a slot) blocks
+  that earlier group (`earlier_selectable_group`, `groups.rs`). `get_task`
+  shows the newest group even when it never ran (AB-593).
 - Every attempt of the group that succeeded and is not replaced has a
   review. Failed attempts need none.
 - `chosen`, when set, is an attempt of the group whose newest review is
