@@ -7,6 +7,25 @@ package when that version is new.
 
 ## Unreleased
 
+### Fixed
+
+- researcher 0.9.6: `researcher serve` answers 400 for a `%` in a query name
+  or value that is not followed by exactly two ASCII hex digits, on `/`,
+  `/papers` and `/api/v1`. `%+1` used to decode to the byte 0x01 and
+  answer 200 (AB-567).
+- researcher 0.9.6: `researcher serve` answers 400 for a query value that
+  decodes to a NUL byte (`%00`) on `/`, `/papers` and `/api/v1` (AB-567).
+- researcher 0.9.6: a judgement row whose `matches` is not a JSON array of
+  strings no longer makes `/`, `/day/<date>`, `/api/v1/overview` and
+  `/api/v1/day/{date}` answer 500. The row is left out and a warning names
+  the first such row. `/` and `/day/<date>` say how many flags were left
+  out; the two API routes leave the row out without saying so (AB-567).
+- researcher 0.9.6: the papers heatmap on `/` is headed "Papers per
+  submission day", since it counts papers by v1 submission day, not by
+  ingest (AB-567).
+- autobahn-server: the papers heatmap on the web UI's `/research` is headed
+  "Papers per submission day", for the same reason (AB-567).
+
 ## 0.1.30 - 2026-12-17
 
 ### Upgrading from 0.1.29

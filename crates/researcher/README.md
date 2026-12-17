@@ -901,8 +901,9 @@ researcher --instance /var/lib/researcher serve
   current column's link reverses it. The default is submitted, newest
   first; ties go strong before weak, then the most matched problems and
   implementations, then the most recently judged. Ties in any other sort
-  fall back to that order. Task refs sort by their number (`PK-9` before
-  `PK-10`), then flags awaiting a task, then the rest.
+  fall back to that order. Task refs sort by project prefix first, then
+  by number within a prefix (`AB-9` before `AB-10`, and every `AB` ref
+  before a `PK` ref), then flags awaiting a task, then the rest.
 - The table filters with `?project=` (a project key or a profile name),
   `?verdict=strong|weak`, `?task=posted|awaiting|none` and `?q=`, a
   case-insensitive substring of the title; the form above the table sets
@@ -911,7 +912,15 @@ researcher --instance /var/lib/researcher serve
   and 200 at a time, with `?page=N`. Sort and page links keep every other
   parameter; a new sort or filter starts again at page 1. An unknown
   parameter, or a bad value of any of them, answers 400 saying why; so
-  does a `project` that is no profile's key or name.
+  does a `project` that is no profile's key or name, and a name or value
+  with a `%` not followed by exactly two ASCII hex digits or one that
+  decodes to a NUL.
+- A judgement row whose `matches` is not a JSON array of strings is left
+  out of the page, the totals and the table. `/` and `/day/<date>` say
+  "N flags left out: unreadable `matches`", and the log names the first
+  such row; `/api/v1/overview` and `/api/v1/day/{date}` leave it out
+  without saying so. The count on `/` covers every day and profile,
+  whatever the filters.
 - A flag awaits a task when `match post` would create one for it (see
   Posting flags to autobahn): its profile has an `autobahn` key, it has no
   task yet, and no digest dated before `[autobahn] post_from` reported the
