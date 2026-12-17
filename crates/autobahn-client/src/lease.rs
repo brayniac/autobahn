@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Result;
 use autobahn_types::AgentInfo;
 use serde_json::{Value, json};
 
@@ -456,7 +457,14 @@ impl Secure {
                         Ok(t) => t,
                         Err(e) if is_expired_refusal(&e) => match self.claim().await {
                             Ok(t) => {
-                                self.after_claim().await;
+                                if let Err(e) = self.after_claim().await {
+                                    let lost = LeaseLost {
+                                        reason: Some(format!("{e:#}")),
+                                        ..LeaseLost::default()
+                                    };
+                                    self.record_lost(&lost);
+                                    return Secured::Lost(lost);
+                                }
                                 t
                             }
                             // Refused (someone claimed meanwhile) or sent
@@ -476,7 +484,14 @@ impl Secure {
                 }
                 Class::Own { swept: true } => match self.claim().await {
                     Ok(t) => {
-                        self.after_claim().await;
+                        if let Err(e) = self.after_claim().await {
+                            let lost = LeaseLost {
+                                reason: Some(format!("{e:#}")),
+                                ..LeaseLost::default()
+                            };
+                            self.record_lost(&lost);
+                            return Secured::Lost(lost);
+                        }
                         t
                     }
                     Err((_, _)) => continue,
@@ -532,10 +547,19 @@ impl Secure {
         Secured::Lost(lost)
     }
 
-    async fn after_claim(&self) {
+    /// The `after_reclaim` pause point, if a test set one. `Err` when a
+    /// test set one and never released it: the message names the job and
+    /// its phase ([`crate::faults::HOOK_DEADLINE`]).
+    async fn after_claim(&self) -> Result<()> {
         if let Some(p) = &self.pause_after_reclaim {
-            crate::dispatch::pause_at(p).await;
+            let from = {
+                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.recovering_from.as_ref().unwrap_or(&st.phase).to_string()
+            };
+            crate::dispatch::pause_at(p, &format!("job {} in phase {from}", self.who.job_id))
+                .await?;
         }
+        Ok(())
     }
 }
 
