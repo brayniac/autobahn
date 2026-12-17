@@ -5818,6 +5818,13 @@ Hooks that stay in the `dispatch` process:
 - `dispatch_wait_ms`: overrides the 360 s wait, which is counted from the
   first poll.
 
+Every hook that waits for a file (`pause`, `pause_before_claim`,
+`dispatch_first_poll_after`, and `AUTOBAHN_TEST_PAUSE`) waits at most
+`faults::HOOK_DEADLINE` (120 s) for its release file, and then fails with
+a message naming the job and its phase. A hook with no deadline hung its
+test for as long as the test ran: `dispatch_returns_a_job_already_finishing`
+ran for over two hours on a machine at a load average near 200 (AB-590).
+
 Existing tests whose assertions or helpers change (every other test in
 `tests/dispatch.rs`, `tests/handoff.rs`, `tests/worker_guard.rs` and
 `tests/skill.rs` keeps its assertions):
