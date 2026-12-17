@@ -15,6 +15,16 @@ fn run(worker: Option<&str>, calls: &[(&str, Value)]) -> Vec<Value> {
 /// Like `run`, with the client.toml text `config`; also returns the
 /// `instructions` string from the initialize response.
 fn run_with(worker: Option<&str>, config: &str, calls: &[(&str, Value)]) -> (String, Vec<Value>) {
+    run_with_env(worker, config, &[], calls)
+}
+
+/// Like `run_with`, with `extra_env` set on the client's process.
+fn run_with_env(
+    worker: Option<&str>,
+    config: &str,
+    extra_env: &[(&str, &str)],
+    calls: &[(&str, Value)],
+) -> (String, Vec<Value>) {
     let tmp = tempfile::tempdir().unwrap();
     let config_path = tmp.path().join("client.toml");
     std::fs::write(&config_path, config).unwrap();
@@ -37,6 +47,9 @@ fn run_with(worker: Option<&str>, config: &str, calls: &[(&str, Value)]) -> (Str
         .stderr(Stdio::null());
     if let Some(w) = worker {
         cmd.env("AUTOBAHN_WORKER", w);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
     }
     let mut child = cmd.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -106,6 +119,70 @@ fn without_the_variable_the_guard_does_not_fire() {
     let r = run(None, &calls()[..3]);
     for v in r {
         assert!(!text(&v).contains("started by dispatch"), "{}", text(&v));
+    }
+}
+
+/// A `review_attempt` call naming a reviewer agent that has no transcript
+/// under the profile. The guard's refusal must come first: a call that gets
+/// past it fails looking for the transcript, not with the guard's words.
+fn review_calls() -> Vec<(&'static str, Value)> {
+    vec![(
+        "review_attempt",
+        json!({
+            "task": "WEB-1",
+            "attempt": "6b000000-1-0",
+            "verdict": "accept",
+            "reviewer_agent_id": "no-such-agent",
+        }),
+    )]
+}
+
+#[test]
+fn a_dispatched_worker_cannot_review_an_attempt() {
+    // No transcript can be read under this profile, so a call that gets past
+    // the guard fails reading one; and nothing listens on port 9, so a call
+    // that reaches the server fails connecting.
+    let empty = tempfile::tempdir().unwrap();
+    let profile = empty.path().to_path_buf();
+    let calls = review_calls();
+    let (_, r) = run_with_env(
+        Some("job-1"),
+        "",
+        &[("CLAUDE_CONFIG_DIR", profile.to_str().unwrap())],
+        &calls,
+    );
+    let t = text(&r[0]);
+    assert!(
+        t.contains("started by dispatch") && t.contains("review_attempt") && t.contains("job-1"),
+        "{t}"
+    );
+    // No transcript was read and no request was made.
+    assert!(
+        !t.contains("no-such-agent") && !t.contains("connection"),
+        "{t}"
+    );
+}
+
+/// With the variable unset or empty, `review_attempt` reaches the code
+/// behind the guard: it fails reading a transcript that is not there, not
+/// with the guard's refusal.
+#[test]
+fn without_the_variable_review_attempt_is_not_refused() {
+    let empty = tempfile::tempdir().unwrap();
+    let profile = empty.path().to_path_buf();
+    let calls = review_calls();
+    for worker in [None, Some("")] {
+        let (_, r) = run_with_env(
+            worker,
+            "",
+            &[("CLAUDE_CONFIG_DIR", profile.to_str().unwrap())],
+            &calls,
+        );
+        let t = text(&r[0]);
+        assert!(
+            !t.contains("started by dispatch"),
+            "AUTOBAHN_WORKER={worker:?}: {t}"
+        );
     }
 }
 

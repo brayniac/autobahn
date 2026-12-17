@@ -36,7 +36,7 @@ The handoff body is markdown with these sections: Goal, Done, Decisions (and why
 
 To hand a task to a headless worker, call list_workers to see which are configured and allowed to run headless (and what each is good at), then dispatch. It returns a job id once the job is queued or its worker has started; a failure to start before then is returned as an error; the worker runs in its own git worktree on this machine, in a supervisor process that outlives this client. Use wait_job to wait for it (up to 10 minutes per call) or job_status to check. When the job finishes, the task is in review if the worker succeeded (blocked if it was an experiment task whose worker parked it on SystemsLab experiments; this client dispatches it again when they finish if its project is in client.toml's [resume.projects], else dispatch it yourself then); otherwise it is back in the state it was dispatched from (review or blocked), else ready, with a handoff saying what happened; review the work, record the review with this server's review_attempt (the job's attempt id, the verdict, each handoff claim checked, and reviewer_agent_id, the Claude Code subagent that reviewed, so the review gets its usage), then complete the task or send it back. To compare workers on one task, dispatch with workers (an attempt group; with group and workers it adds slots, and with replaces too it re-runs a job that failed for a reason outside the worker) and pass the group id it returns to wait_job, job_status and cancel_job. Use the autobahn server's review_attempt only for a reviewer that is not a Claude Code subagent on this machine, passing its usage.
 
-If you are a headless worker started by dispatch, the job's supervisor holds the task's lease and records your handoff. Do not call pickup, checkpoint, complete or dispatch, or the server's claim_task, write_handoff, release_task or complete_task.";
+If you are a headless worker started by dispatch, the job's supervisor holds the task's lease and records your handoff. Do not call pickup, checkpoint, complete, dispatch or review_attempt, or the server's claim_task, write_handoff, release_task or complete_task; the lead reviews the attempt when your job is finished.";
 
 /// Appended for a process that is not a headless worker. It names no
 /// worker and no policy: a client reads the instructions when it chooses
@@ -321,9 +321,10 @@ fn out<T>(r: anyhow::Result<T>) -> Result<Json<T>, String> {
 }
 
 impl Mcp {
-    /// Refuse a tool that takes, gives up or records the task's lease when
-    /// this process was started by dispatch. A check on this process only:
-    /// the worker can still call the HTTP server's tools.
+    /// Refuse a tool that takes, gives up or records the task's lease, or
+    /// that records a review of a worker's attempt, when this process was
+    /// started by dispatch. A check on this process only: the worker can
+    /// still call the HTTP server's tools.
     fn refuse_in_worker(&self, tool: &str) -> Result<(), String> {
         match &self.worker_job {
             Some(job) => Err(format!(
@@ -654,6 +655,7 @@ impl Mcp {
         &self,
         Parameters(p): Parameters<crate::review_usage::ReviewArgs>,
     ) -> Result<Json<crate::review_usage::ReviewRecorded>, String> {
+        self.refuse_in_worker("review_attempt")?;
         let profile = claude_profile()?;
         out(self
             .client()
@@ -1004,6 +1006,50 @@ mod tests {
         assert!(e.contains("started by dispatch (job job-1)"), "{e}");
     }
 
+    /// A process started by dispatch refuses review_attempt before it reads
+    /// a reviewer's transcript or calls the server: the lead reviews the
+    /// attempt, not the worker that wrote it.
+    #[tokio::test]
+    async fn a_worker_process_refuses_review_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = crate::Client {
+            tracker: crate::tracker::Tracker::new("http://127.0.0.1:9", "t"),
+            agent: "claude-code".into(),
+            default_dir: dir.path().to_path_buf(),
+            machine: None,
+            state_dir: None,
+        };
+        let mcp = super::Mcp::new(
+            client,
+            dispatcher_with(Config::default(), vec![]),
+            Some("job-1".into()),
+        );
+        let e = mcp
+            .review_attempt(rmcp::handler::server::wrapper::Parameters(
+                crate::review_usage::ReviewArgs {
+                    task: "WEB-1".into(),
+                    attempt: "6b000000-1-0".into(),
+                    verdict: autobahn_types::Verdict::Accept,
+                    findings: vec![],
+                    claims: vec![],
+                    corrected_handoff: None,
+                    corrected_by: None,
+                    agent: None,
+                    prompt_template: None,
+                    tier: None,
+                    prompt_template_version: None,
+                    reviewer_agent_id: Some("no-such-agent".into()),
+                    reviewer_session_id: None,
+                    usage: None,
+                    no_usage_reason: None,
+                },
+            ))
+            .await
+            .err()
+            .expect("refused");
+        assert!(e.contains("started by dispatch (job job-1)"), "{e}");
+    }
+
     /// One Claude Code assistant line: a tool call with `usage`, as the
     /// client's own tests read them back.
     fn claude_tool_use_line(id: &str, ts: &str) -> String {
@@ -1129,7 +1175,9 @@ mod tests {
     fn instructions_keep_a_headless_worker_off_the_lease() {
         assert!(
             INSTRUCTIONS.contains("If you are a headless worker started by dispatch")
-                && INSTRUCTIONS.contains("Do not call pickup, checkpoint, complete or dispatch"),
+                && INSTRUCTIONS.contains(
+                    "Do not call pickup, checkpoint, complete, dispatch or review_attempt"
+                ),
             "{INSTRUCTIONS}"
         );
     }
