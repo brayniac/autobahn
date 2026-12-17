@@ -18,9 +18,10 @@ package when that version is new.
   about 42 OAI-PMH requests. The backfill does not fall back to Atom, which
   would store the papers submitted on that day rather than those announced on
   it; while OAI-PMH is down the day stays missing. The backfill stops at the
-  first fetch that fails, logs the days still missing, and does not fail the
-  run; the judge waits at most one OAI-PMH retry series, 80 minutes in the
-  worst case. `BACKFILL_DAYS=0` turns it off (AB-1241).
+  first request that still fails after its retries, which takes at most 80
+  minutes, logs the days still missing, and does not fail the run. Requests
+  that succeed only after retries are not limited, so a slow OAI-PMH endpoint
+  can delay the judge longer. `BACKFILL_DAYS=0` turns it off (AB-1241).
 - researcher 0.9.6: `researcher missing --from <day> [--until <day>] [--set
   <set>]...` prints the days on which a set has no completed harvest, one per
   line, reading only the database (AB-1241).

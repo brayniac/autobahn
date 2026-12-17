@@ -448,6 +448,12 @@ expect_rc 0
 printf '%s\n' "$calls" | grep -q " missing --set cs --set math" \
     || fail "calls: $calls"
 
+case="daily: SETS takes the econ, eess, q-fin and stat archives"
+run daily.sh SETS="econ eess q-fin stat q-fin:q-fin:CP"
+expect_rc 0
+printf '%s\n' "$calls" | grep -q " missing --set econ --set eess --set q-fin --set stat" \
+    || fail "calls: $calls"
+
 case="daily: FETCH_SOURCE=oai does not check SETS for the backfill"
 run daily.sh FETCH_SOURCE=oai SETS=cs.DC
 expect_rc 0

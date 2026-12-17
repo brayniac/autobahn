@@ -690,12 +690,14 @@ fails and logs `== backfill of <day> failed; <day> is still missing` and
 tries those days again until they are older than `BACKFILL_DAYS`; after
 that, fetch them by hand with `fetch --source oai --from <day> --until
 <day>`. A failed backfill does not make the run fail, and the judge and the
-digest run after it. The failed fetch delays the judge by one OAI-PMH retry
+digest run after it. The failed fetch ends after one request's retry
 series: 6 tries, each with a 300 s timeout, and 5 waits of 10 to 50 s, or
 up to 600 s when the server sends `Retry-After`. That is at most 80
 minutes; a run of `503` answers without `Retry-After` takes about 2.5
 minutes. Days fetched before the failure add about 2.5 minutes each for
-`cs`.
+`cs`. Requests that succeed only after retries are not limited: if most
+requests need several tries, a day of `cs` (about 42 requests) can take
+hours, and the judge waits for it.
 
 A day with a completed harvest, final or not, is not listed. On a normal
 day every recent day has a row, so `missing` lists nothing and the

@@ -96,8 +96,16 @@ failed days do occur.
   = 4,800 s, 80 minutes; 503 answers without `Retry-After` give about
   150 s; `Retry-After: 600` on each gives about 50 minutes. Days fetched
   successfully before the failure add about 2.5 minutes each for `cs`.
-  These bounds are computed from the code, not measured. The days not
-  tried are logged and left for the next run.
+  These bounds are computed from the code, not measured. They bound the
+  failed request only: a request that succeeds on a later try returns
+  `Ok`, and the fetch goes on to the next set, so a slow endpoint (for
+  example 503 with `Retry-After: 600` and every sixth try answered) can
+  make one day of `cs`, about 42 requests, take about 35 hours, and the
+  unit's timeout ends the run before the judge. Other errors (a 4xx other
+  than 401, 403 and 404, an OAI error, a parse error) mark that set
+  incomplete and the fetch goes on. A time limit checked before each day
+  (`$SECONDS`) would bound the loop but not a fetch already running; it
+  was not added. The days not tried are logged and left for the next run.
 - Look back 7 days (`BACKFILL_DAYS`), through yesterday. Today is left out
   because the RSS fetch just covered it; if that fetch failed, today becomes
   yesterday for the next run. 7 days covers a host that was off over a long
