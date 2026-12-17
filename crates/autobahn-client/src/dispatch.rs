@@ -5249,6 +5249,21 @@ mod tests {
             agy_stream_result(&p),
             Some((Some("ERROR".into()), Some("unrecognised".into())))
         );
+        // Tokens longer than 64 characters are replaced with "unrecognised",
+        // while a 64-character token is kept.
+        let too_long = "a".repeat(65);
+        let at_limit = "a".repeat(64);
+        std::fs::write(
+            &p,
+            format!(
+                "{{\"event\":\"result\",\"result\":{{\"status\":\"{too_long}\",\"finished_reason\":\"{at_limit}\"}}}}\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            agy_stream_result(&p),
+            Some((Some("unrecognised".into()), Some(at_limit)))
+        );
     }
 
     #[test]

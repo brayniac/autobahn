@@ -664,16 +664,16 @@ const REMOVED_KEEP_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// `require_record` true, nothing is written when no record exists, because a
 /// branch no dispatch has a record for is nobody's job branch, and a worker
 /// that deleted the record must not keep its removals off the informational
-/// line. Returns whether it wrote a marker.
-fn write_removal_marker(common: &Path, branch: &str, require_record: bool) -> bool {
+/// line. Returns the millisecond written, or `None` when no marker was written.
+fn write_removal_marker(common: &Path, branch: &str, require_record: bool) -> Option<u64> {
     // Written relative to the opened directory, so a link in the directory's
     // place does not write a file wherever it points.
     let Ok(dir) = open_job_branch_dir(common, false) else {
-        return false;
+        return None;
     };
     let name = job_branch_name(branch);
     if require_record && read_record(&dir, &name).is_none() {
-        return false;
+        return None;
     }
     let now = crate::jobfiles::now_ms();
     if require_record {
@@ -690,13 +690,26 @@ fn write_removal_marker(common: &Path, branch: &str, require_record: bool) -> bo
         &format!("{name}{REMOVED_SUFFIX}"),
         &format!("removed {now}\n"),
     )
-    .is_ok()
+    .ok()
+    .map(|()| now)
 }
 
-/// Remove `branch`'s removal marker, if it has one.
-fn remove_removal_marker(common: &Path, branch: &str) {
-    if let Ok(dir) = open_job_branch_dir(common, false) {
-        let _ = dir.unlink(&format!("{}{REMOVED_SUFFIX}", job_branch_name(branch)));
+/// Parse the millisecond from a removal marker's text (`removed <ms>`).
+fn parse_removal_marker(body: &str) -> Option<u64> {
+    body.lines().next()?.strip_prefix("removed ")?.parse().ok()
+}
+
+/// Remove `branch`'s removal marker if it still holds `expected_ms`, the
+/// millisecond this cleanup wrote. A racing cleanup that deleted the branch
+/// after this cleanup's `branch -D` failed wrote its own timestamp, so
+/// comparing avoids unlinking it.
+fn remove_removal_marker(common: &Path, branch: &str, expected_ms: u64) {
+    let Ok(dir) = open_job_branch_dir(common, false) else {
+        return;
+    };
+    let name = format!("{}{REMOVED_SUFFIX}", job_branch_name(branch));
+    if read_record(&dir, &name).and_then(|b| parse_removal_marker(&b)) == Some(expected_ms) {
+        let _ = dir.unlink(&name);
     }
 }
 
@@ -709,15 +722,19 @@ fn remove_removal_marker(common: &Path, branch: &str) {
 /// first snapshot fell between the first marker and `branch -D`.
 ///
 /// When `branch -D` fails, the marker is removed only if the branch still
-/// exists: if the branch is gone, another cleanup normally deleted it, so the
-/// marker stays. If a worker deleted it between the check and `branch -D`, the
-/// marker keeps that deletion off the informational line.
+/// exists and the marker still holds the millisecond this cleanup wrote: if the
+/// branch is gone, or another cleanup deleted it and overwrote the marker
+/// between the check and the unlink, that marker stays. If a worker deleted it
+/// between the check and `branch -D`, the marker keeps that deletion off the
+/// informational line.
 ///
 /// A branch that is already gone is left alone, marker included: this cleanup
 /// removed nothing, and a marker would take a worker's own deletion off that
-/// line. A `git show-ref` failure other than "missing" (exit 1) is returned as
-/// an error rather than treated as missing, so a caller does not drop the
-/// record of a branch that still exists. A process that dies before its
+/// line. A `git show-ref` failure other than "missing" (exit 1) — including a
+/// ref pointing at a missing object (exit 128) — is returned as an error
+/// without writing a marker or running `branch -D`: falling through when the
+/// branch's state is unknown could leave a false marker or drop a corrupt ref
+/// whose push state callers cannot check. A process that dies before its
 /// `branch -D` leaves the marker, the branch, its config and its record. A job
 /// that starts later ignores the marker, because it predates that job's first
 /// snapshot. If the worker of a job already running deletes the branch later,
@@ -729,20 +746,21 @@ pub async fn delete_job_branch(repo: &Repo, branch: &str) -> Result<()> {
     let common = common_dir(repo).await.ok();
     let marked = common
         .as_deref()
-        .is_some_and(|common| write_removal_marker(common, branch, true));
+        .and_then(|common| write_removal_marker(common, branch, true));
     match repo.git(&["branch", "--quiet", "-D", branch]).await {
         Ok(_) => {
-            if marked && let Some(common) = common.as_deref() {
+            if marked.is_some()
+                && let Some(common) = common.as_deref()
+            {
                 write_removal_marker(common, branch, false);
             }
             Ok(())
         }
         Err(e) => {
-            if marked
-                && let Some(common) = common.as_deref()
+            if let (Some(ms), Some(common)) = (marked, common.as_deref())
                 && matches!(branch_exists(repo, branch).await, Ok(true))
             {
-                remove_removal_marker(common, branch);
+                remove_removal_marker(common, branch, ms);
             }
             Err(e)
         }
@@ -804,8 +822,7 @@ fn read_removals_in(dir: &DirFd) -> BTreeMap<String, u64> {
         .filter_map(|name| {
             let branch = unhex(name.strip_suffix(REMOVED_SUFFIX)?)?;
             let body = read_record(dir, &name)?;
-            let ms = body.lines().next()?.strip_prefix("removed ")?;
-            Some((branch, ms.parse().ok()?))
+            Some((branch, parse_removal_marker(&body)?))
         })
         .collect()
 }
@@ -2401,6 +2418,102 @@ mod tests {
         forget_job_branch(&r, branch).await;
     }
 
+    /// Cleanup A's `branch -D` fails on a ref lock and its rollback
+    /// `branch_exists` sees the branch still there; cleanup B then deletes the
+    /// branch and writes its own marker before A unlinks. A must leave B's
+    /// marker alone so a third job does not report autobahn's own cleanup
+    /// (AB-1108).
+    #[tokio::test]
+    async fn rollback_does_not_remove_another_cleanups_marker() {
+        let (t, r) = repo().await;
+        let (branch, merge) = ("task/ab-1108-race", "refs/heads/task/ab-1108-race");
+        write_job_record(&r, branch, "origin", merge).await.unwrap();
+        git(t.path(), &["branch", branch]);
+        plant(t.path(), branch, "origin", merge);
+        let common = common_dir(&r).await.unwrap();
+        let marker_path = marker_file(&common, branch);
+        let lock_path = common.join("refs/heads").join(format!("{branch}.lock"));
+        std::fs::write(&lock_path, "").unwrap();
+        let before = Snapshot::take(&r).await.unwrap();
+
+        let b_ms = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let b_ms_slot = b_ms.clone();
+        let (root, b, common_b, mp, lp) = (
+            t.path().to_path_buf(),
+            branch.to_string(),
+            common.clone(),
+            marker_path.clone(),
+            lock_path.clone(),
+        );
+        on_next_open(move || {
+            // 1st open: cleanup A's pre-delete marker write. Install the hook
+            // for the 2nd open: cleanup A's rollback, after its `branch -D`
+            // fails on the ref lock and its `branch_exists` returns `Ok(true)`.
+            on_next_open(move || {
+                let a_body = std::fs::read_to_string(&mp).unwrap();
+                let a_ms: u64 = a_body
+                    .trim()
+                    .strip_prefix("removed ")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                std::fs::remove_file(&lp).unwrap();
+                while crate::jobfiles::now_ms() <= a_ms {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                // Cleanup B now deletes the branch and writes its marker.
+                let _ = write_removal_marker(&common_b, &b, true);
+                let st = crate::hygiene::git_command(&root, &["branch", "--quiet", "-D", &b])
+                    .status()
+                    .unwrap();
+                assert!(st.success(), "cleanup B's git branch -D must succeed");
+                let _ = write_removal_marker(&common_b, &b, false);
+                let b_body = std::fs::read_to_string(&mp).unwrap();
+                let ms: u64 = b_body
+                    .trim()
+                    .strip_prefix("removed ")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert!(
+                    ms > a_ms,
+                    "cleanup B's marker ({ms}) must postdate A's ({a_ms})"
+                );
+                *b_ms_slot.lock().unwrap() = Some(ms);
+            });
+        });
+
+        assert!(
+            delete_job_branch(&r, branch).await.is_err(),
+            "cleanup A's branch -D must fail on the ref lock"
+        );
+        let expected_b = b_ms
+            .lock()
+            .unwrap()
+            .expect("cleanup B hook did not run during cleanup A's rollback");
+        assert!(
+            marker_path.is_file(),
+            "cleanup A's rollback must not unlink cleanup B's marker"
+        );
+        let final_ms: u64 = std::fs::read_to_string(&marker_path)
+            .unwrap()
+            .trim()
+            .strip_prefix("removed ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(final_ms, expected_b);
+
+        let after = Snapshot::take(&r).await.unwrap();
+        assert!(after.changes_since(&before).is_empty());
+        assert!(
+            after.removed_since(&before).is_empty(),
+            "third job must not report autobahn's own cleanup: {:?}",
+            after.removed_since(&before)
+        );
+        forget_job_branch(&r, branch).await;
+    }
+
     /// A `git show-ref` failure other than "ref missing" (exit 1) is returned
     /// as an error rather than treated as "branch gone", so callers do not drop
     /// the record of a branch that still exists (AB-560).
@@ -2438,6 +2551,144 @@ mod tests {
             "the branch itself stays"
         );
         forget_job_branch(&r, branch).await;
+    }
+
+    /// A ref pointing at a missing object makes `git show-ref --verify --quiet`
+    /// exit 128. `delete_job_branch` does not fall through to `git branch -D`
+    /// (which would delete it): it returns `Err` and keeps the ref, its record,
+    /// and no marker (AB-1108 item 3).
+    #[tokio::test]
+    async fn delete_job_branch_errors_when_ref_points_at_missing_object() {
+        let (t, r) = repo().await;
+        let (branch, merge) = (
+            "task/ab-1108-missing-obj",
+            "refs/heads/task/ab-1108-missing-obj",
+        );
+        write_job_record(&r, branch, "origin", merge).await.unwrap();
+        git(t.path(), &["branch", branch]);
+        let common = common_dir(&r).await.unwrap();
+        let ref_path = common.join("refs/heads").join(branch);
+        std::fs::write(&ref_path, "0123456789012345678901234567890123456789\n").unwrap();
+
+        let res = delete_job_branch(&r, branch).await;
+        assert!(
+            res.is_err(),
+            "a ref pointing at a missing object must return Err, not fall through to branch -D"
+        );
+        assert!(
+            !marker_file(&common, branch).exists(),
+            "no removal marker is written when show-ref errors"
+        );
+        assert!(
+            job_branch_file(&common, branch).is_file(),
+            "the branch's record stays"
+        );
+        assert!(
+            ref_path.is_file(),
+            "the dangling ref itself must not be deleted by branch -D"
+        );
+        forget_job_branch(&r, branch).await;
+    }
+
+    /// The post-delete marker write does not require the record file to still
+    /// exist, so a concurrent cleanup calling `forget_job_branch` after
+    /// `git branch -D` cannot prevent the second timestamp update (AB-1108).
+    #[tokio::test]
+    async fn the_post_delete_marker_write_runs_after_record_is_forgotten() {
+        let (t, r) = repo().await;
+        let (branch, merge) = ("task/ab-1108-second", "refs/heads/task/ab-1108-second");
+        write_job_record(&r, branch, "origin", merge).await.unwrap();
+        git(t.path(), &["branch", branch]);
+        let common = common_dir(&r).await.unwrap();
+        let marker_path = marker_file(&common, branch);
+        let record_path = job_branch_file(&common, branch);
+
+        let first_ts = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let ts_slot = first_ts.clone();
+        let (mp, rp) = (marker_path.clone(), record_path.clone());
+        on_next_open(move || {
+            // 2nd open: post-delete marker write. Remove the record file before
+            // `write_removal_marker` checks it, simulating a racing cleanup's
+            // `forget_job_branch`.
+            on_next_open(move || {
+                let t1 = parse_removal_marker(&std::fs::read_to_string(&mp).unwrap()).unwrap();
+                *ts_slot.lock().unwrap() = Some(t1);
+                std::fs::remove_file(&rp).unwrap();
+                while crate::jobfiles::now_ms() <= t1 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+        });
+
+        delete_job_branch(&r, branch).await.unwrap();
+        let t1 = first_ts
+            .lock()
+            .unwrap()
+            .expect("post-delete marker write did not run");
+        let t2 = parse_removal_marker(&std::fs::read_to_string(&marker_path).unwrap()).unwrap();
+        assert!(
+            t2 > t1,
+            "post-delete marker ({t2}) must still be updated after record removal (was {t1})"
+        );
+    }
+
+    /// When `branch -D` fails and rollback's `branch_exists` returns `Err`
+    /// (branch state unknown), rollback must leave the removal marker in place
+    /// (AB-1108).
+    #[tokio::test]
+    async fn rollback_leaves_marker_when_branch_state_is_unknown() {
+        let (t, r) = repo().await;
+        let (branch, merge) = ("task/ab-1108-unknown", "refs/heads/task/ab-1108-unknown");
+        write_job_record(&r, branch, "origin", merge).await.unwrap();
+        git(t.path(), &["branch", branch]);
+        let common = common_dir(&r).await.unwrap();
+        let config_path = common.join("config");
+        let original = std::fs::read(&config_path).unwrap();
+        let mut broken = original.clone();
+        broken.extend_from_slice(b"\n[broken\n");
+
+        let cfg = config_path.clone();
+        on_next_open(move || {
+            // Corrupt `.git/config` during the pre-delete marker write so
+            // `branch -D` fails and rollback's `branch_exists` exits 128 (`Err`).
+            std::fs::write(&cfg, &broken).unwrap();
+        });
+
+        let res = delete_job_branch(&r, branch).await;
+        std::fs::write(&config_path, &original).unwrap();
+
+        assert!(res.is_err(), "branch -D must fail on broken config");
+        assert!(
+            marker_file(&common, branch).is_file(),
+            "rollback must not remove the marker when branch_exists returns Err"
+        );
+        forget_job_branch(&r, branch).await;
+    }
+
+    /// Deleting an existing branch that has no record file writes no removal
+    /// marker, even when the record directory already exists (AB-1108).
+    #[tokio::test]
+    async fn delete_job_branch_writes_no_marker_without_a_record() {
+        let (t, r) = repo().await;
+        // Create the record directory via another branch's record so
+        // `open_job_branch_dir(common, false)` succeeds.
+        write_job_record(&r, "task/other", "origin", "refs/heads/task/other")
+            .await
+            .unwrap();
+        let branch = "task/ab-1108-norecord";
+        git(t.path(), &["branch", branch]);
+        let common = common_dir(&r).await.unwrap();
+
+        delete_job_branch(&r, branch).await.unwrap();
+        assert!(
+            !branch_exists(&r, branch).await.unwrap(),
+            "the branch itself is deleted"
+        );
+        assert!(
+            !marker_file(&common, branch).exists(),
+            "no removal marker may be written for a branch with no record"
+        );
+        forget_job_branch(&r, "task/other").await;
     }
 
     /// A worker deletes another job's branch by hand, and that job's cleanup
