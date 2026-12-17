@@ -212,6 +212,16 @@ package when that version is new.
 
 ### Changed
 
+- autobahn-server: `list_groups` now returns attempt groups in insertion order
+  (`rowid DESC`), matching `get_task`, `select_attempt` and `add_group_jobs`,
+  so a clock step back or two groups created in the same millisecond no longer
+  reorder it (AB-593).
+- autobahn-server: `select_attempt` on an abandoned group with no attempt now
+  names the earlier group that takes a selection when no live or newer counting
+  group blocks it, and `add_group_jobs` refusing to reopen an older `finished`
+  group now ends with the same next step as `select_attempt`: `select on <id>`,
+  `select on <id> once it ends`, or `select on <id> once its attempt arrives,
+  or start a new group` (AB-593).
 - autobahn-client: a client connected to a dispatched worker (`AUTOBAHN_WORKER`
   set and not empty) now refuses `review_attempt`, before it reads a reviewer's
   transcript or calls the server, like it already refused `pickup`,
