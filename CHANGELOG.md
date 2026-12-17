@@ -7,6 +7,21 @@ package when that version is new.
 
 ## Unreleased
 
+### Fixed
+
+- autobahn-server: `project-merge` keeps a key merged into the source naming
+  its workstream when the source is itself merged (0.1.27–0.1.29). Merging OLD
+  into NEW wrote `workstream_slug_aliases` rows for OLD's workstreams; merging
+  NEW into a third project wrote rows only for NEW's key and its rename
+  aliases (not keys merged into it earlier), so a slug NEW had since OLD's
+  merge, such as one created through the key OLD, named the third project's
+  own workstream of that slug under OLD (`create_task project=OLD
+  workstream=X` filed the task there). The merge now writes a row for every
+  key the source's projects had, and leaves a row a key already has for a slug
+  alone. `project-merge` prints the `workstream_slug_aliases` rows it wrote and
+  the `project_merged` event carries them as
+  `workstream_slug_aliases` (AB-591).
+
 ## 0.1.29 - 2026-12-16
 
 ### Upgrading from 0.1.28
@@ -211,21 +226,6 @@ package when that version is new.
   conversation and its diff. The manifest counts `groups` and
   `dpo_group_pairs`, and counts skipped groups under `groups: no selection`
   and `groups: no stored attempts` (AB-540).
-
-### Fixed
-
-- autobahn-server: `project-merge` keeps a key merged into the source naming
-  its workstream when the source is itself merged (0.1.27–0.1.28). Merging OLD
-  into NEW wrote `workstream_slug_aliases` rows for OLD's workstreams; merging
-  NEW into a third project wrote rows only for NEW's key and its rename
-  aliases (not keys merged into it earlier), so a slug NEW had since OLD's
-  merge, such as one created through the key OLD, named the third project's
-  own workstream of that slug under OLD (`create_task project=OLD
-  workstream=X` filed the task there). The merge now writes a row for every
-  key the source's projects had, and leaves a row a key already has for a slug
-  alone. `project-merge` prints the `workstream_slug_aliases` rows it wrote and
-  the `project_merged` event carries them as
-  `workstream_slug_aliases` (AB-591).
 
 ### Changed
 
