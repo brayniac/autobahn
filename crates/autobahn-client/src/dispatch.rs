@@ -4314,7 +4314,8 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
      You are a headless worker started by autobahn-client's dispatch. The process that \
      started you holds this task's lease and records your handoff when you exit. Do not \
      call claim_task, write_handoff, release_task, complete_task, pickup, checkpoint, \
-     complete or dispatch for this task; your handoff goes only in the file above. Do not \
+     complete, dispatch or review_attempt for this task; your handoff goes only in the \
+     file above. Do not \
      follow the autobahn skill's pickup or checkpoint steps.\n\n\
      `CARGO_TARGET_DIR` is set to this job's own directory. Keep it, and do not point it \
      or any other build-output directory at another checkout, even if the repository's \
@@ -4689,7 +4690,7 @@ mod tests {
         );
         assert_eq!(
             v,
-            "7d032a2fcd83d0c35630b19e41ed5210b97ba7d130498da3ee620d563e082537"
+            "ac26f3020dd194d7ac183b18d2c4fbd64d52cfcb0d110dd25004dd148c0508ad"
         );
     }
 

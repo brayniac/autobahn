@@ -2782,21 +2782,30 @@ command (`--no-mcp`, `--no-skills`) has no MCP servers or skills: job
 
 Headless-worker guard. After the allowlist is applied, dispatch sets
 `AUTOBAHN_WORKER=<job id>` in the worker's environment. An autobahn-client
-started with that variable set refuses `pickup`, `checkpoint` and
-`dispatch` with an error saying the process was started by dispatch; the
-other tools (`list_workers`, `job_status`, `wait_job`, `cancel_job`) still
-work. The dispatcher holds the lease under the worker's actor. A worker's
-client that acts as that same actor could shorten it with `pickup` (which
-also checks out the handoff's commit in the worktree) or release it with
-`checkpoint(release=true)`. One that acts as the profile's actor is
-refused by the server on the dispatched task, but `checkpoint` commits and
-pushes before that refusal, and `pickup` or `dispatch` of another task
-succeeds at the server. The guard refuses all three before any git or
-server call.
+started with that variable set refuses `pickup`, `checkpoint`, `complete`,
+`dispatch`, `cancel_job`, `record_lead_usage` and `review_attempt`, each
+with an error saying the process was started by dispatch. The others
+(`list_workers`, `job_status`, `wait_job`, `extend_job` for the worker's own
+job, `subagent_usage` and `review_tier`) still work: they are read-only
+(reading local state and, for `review_tier` and group `job_status` /
+`wait_job`, the server) or, for `extend_job`, move only the worker's own
+deadline. A worker does not review an attempt, its own earlier ones
+included: it holds no lease to review against, and its client has the token
+its agent's profile registered for autobahn-client (`AUTOBAHN_TOKEN`), which
+when one profile serves both interactive and dispatched runs is the
+interactive session's. The dispatcher holds the lease under the worker's
+actor. A worker's client that acts as that same actor could shorten it with
+`pickup` (which also checks out the handoff's commit in the worktree) or
+release it with `checkpoint(release=true)`. One that acts as the profile's
+actor is refused by the server on the dispatched task, but `checkpoint`
+commits and pushes before that refusal, and `pickup` or `dispatch` of
+another task succeeds at the server. The guard refuses each of them before
+any git, transcript or server call.
 
 The guard does not stop a worker calling the HTTP server's `claim_task`,
-`write_handoff`, `release_task` or `complete_task` directly; only the
-worker prompt and the server's lease checks do that. It also depends on
+`write_handoff`, `release_task`, `complete_task` or `review_attempt`
+directly; only the worker prompt, the server's lease checks, and (when the
+same actor holds the token) the server's own-attempt check do that. It also depends on
 the variable reaching the client, which happens only if the agent passes
 its environment to stdio MCP servers. Claude Code 2.1.332 (`claude -p` and
 `claude mcp list`) and pi 1.5.0 (`pi mcp list`) pass it. Codex 0.162.1
@@ -8836,6 +8845,13 @@ required: the task is in review before the attempt is recorded, so the
 task's newest attempt can be an earlier run than the one reviewed. An
 actor cannot review its own attempt. The `delegate` skill's review
 procedure asks for all of it.
+
+An autobahn-client connected to a dispatched worker refuses
+`review_attempt` ("Headless-worker guard"): the lead records the review
+when the job is finished. The refusal comes before the client reads a
+reviewer's transcript or calls the server, so a worker's client holding the
+interactive session's token cannot record a verdict on any attempt, its own
+earlier ones included.
 
 A review can also carry `prompt_template` and `prompt_template_version`
 for the reviewer's own prompt (its brief). When the brief comes from a
