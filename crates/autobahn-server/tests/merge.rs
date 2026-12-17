@@ -1438,19 +1438,26 @@ async fn a_chained_merge_keeps_a_merged_into_source_keys_slugs() {
     // OLD's `core` is NEW's `old-core`; the key OLD still names it.
     assert_eq!(read(&w, "OLD", "plan").await.unwrap().1, "old plan");
 
-    // TOP has `viaold` as well, so the second merge renames NEW's.
+    // TOP has `viaold` and `old-core` as well, so the second merge renames
+    // NEW's, both slugs NEW had since OLD's merge.
     workstream(&w, "TOP", "viaold").await;
+    workstream(&w, "TOP", "old-core").await;
     task(&w, "TOP", "top viaold", Some("viaold")).await;
     // A slug created after the first merge, through the key merged into NEW.
     workstream(&w, "OLD", "viaold").await;
     merge(&w, "NEW", "TOP").await;
 
     for (proj, slug, want) in [
+        // Both of these name the workstream that came from OLD, not TOP's own
+        // `old-core`: the key OLD kept its row for `core`, and the merge
+        // writes the one for `old-core`, which OLD never had as a slug.
         ("OLD", "viaold", "new-viaold"),
-        ("OLD", "old-core", "old-core"),
-        ("OLD", "core", "old-core"),
+        ("OLD", "old-core", "new-old-core"),
+        ("OLD", "core", "new-old-core"),
         ("NEW", "viaold", "new-viaold"),
+        ("NEW", "old-core", "new-old-core"),
         ("TOP", "viaold", "viaold"),
+        ("TOP", "old-core", "old-core"),
     ] {
         let created = w
             .svc
@@ -1480,7 +1487,7 @@ async fn a_chained_merge_keeps_a_merged_into_source_keys_slugs() {
     assert_eq!(read(&w, "NEW", "new/old/plan").await.unwrap().1, "old plan");
     // OLD's own task kept its workstream, and OLD-1 still names it.
     let t = w.svc.get_task(&w.alice, &old_task).await.unwrap();
-    assert_eq!(t.task.workstream.as_deref(), Some("old-core"));
+    assert_eq!(t.task.workstream.as_deref(), Some("new-old-core"));
     assert_eq!(
         w.svc.resolve_task(&w.alice, "OLD-1").await.unwrap().id,
         t.task.id
