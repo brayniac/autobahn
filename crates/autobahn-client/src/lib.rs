@@ -491,9 +491,9 @@ impl Client {
         if let Some(r) = &records {
             r.write(&mut record)?;
         }
-        faults::pause("checkpoint_before_push").await;
+        faults::pause("checkpoint_before_push").await?;
         repo.push(&target, "HEAD").await?;
-        faults::pause("checkpoint_after_push").await;
+        faults::pause("checkpoint_after_push").await?;
         // The response may be lost after the server applied the call, so
         // the handoff may or may not be recorded.
         let recorded = |e: anyhow::Error| {
@@ -530,7 +530,7 @@ impl Client {
         let sent = checkpoints::send(&self.tracker, &record, release)
             .await
             .map_err(recorded)?;
-        faults::pause("checkpoint_after_record").await;
+        faults::pause("checkpoint_after_record").await?;
         if let Some(r) = &records {
             r.recorded(&mut record);
         }
@@ -778,7 +778,7 @@ impl Client {
             .await?;
         // A retry of an interrupted pickup claims again (the same actor's
         // claim renews its lease) and does the checkout this one did not.
-        faults::pause("pickup_after_claim").await;
+        faults::pause("pickup_after_claim").await?;
         let mut result = PickupResult {
             task: claim.task,
             latest_handoff: claim.latest_handoff,

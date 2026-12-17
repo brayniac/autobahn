@@ -35,6 +35,7 @@ const ATTEMPT_BODY_LIMIT: usize = 48 * 1024 * 1024;
 /// markdown one sync can carry, plus room for JSON escaping.
 const JOURNAL_BODY_LIMIT: usize = 3 * autobahn_types::journal::MAX_TOTAL_BYTES;
 
+#[derive(Default)]
 pub struct Config {
     /// Hostnames accepted in the `Host` header on `/mcp`, `/metrics` and the
     /// web UI. Loopback names are
@@ -46,6 +47,9 @@ pub struct Config {
     /// answered with 404 on their own pages. `serve` defaults it to
     /// `metrics_exclude_projects`.
     pub ui_exclude_projects: Vec<String>,
+    /// Optional base URL of a `researcher serve` instance. When `Some`,
+    /// `/research*` routes are mounted and the `Research` nav tab is shown.
+    pub researcher_url: Option<String>,
 }
 
 pub fn router(svc: Service, config: Config) -> Router {
@@ -61,7 +65,11 @@ pub fn router(svc: Service, config: Config) -> Router {
 
     let exclude = Arc::new(config.metrics_exclude_projects);
     let metrics_hosts = Arc::new(metrics_hosts);
-    let ui = crate::web::router(metrics_hosts.clone(), config.ui_exclude_projects);
+    let ui = crate::web::router(
+        metrics_hosts.clone(),
+        config.ui_exclude_projects,
+        config.researcher_url,
+    );
     let api = Router::new()
         .route("/me", get(me))
         .route("/projects", get(projects))

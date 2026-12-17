@@ -1242,15 +1242,22 @@ impl Sup {
         }
     }
 
-    async fn pause_point(&self, name: &str) {
+    /// The pause point `name`, if a test set one. Errors when a test set
+    /// one and never released it ([`crate::faults::HOOK_DEADLINE`]); the
+    /// message names the job and its phase, so an unreleased pause is
+    /// recorded instead of hanging.
+    async fn pause_point(&self, name: &str) -> Result<()> {
         if !cfg!(debug_assertions) {
-            return;
+            return Ok(());
         }
         if let Some((point, path)) = &self.hooks.pause
             && point == name
         {
-            pause_at(path).await;
+            let st = self.st();
+            let from = st.recovering_from.as_ref().unwrap_or(&st.phase);
+            crate::dispatch::pause_at(path, &format!("job {} in phase {from}", self.id)).await?;
         }
+        Ok(())
     }
 
     fn worktree(&self) -> &Path {
@@ -1547,15 +1554,6 @@ impl Sup {
         )
         .await?;
         Ok(a.id)
-    }
-}
-
-async fn pause_at(path: &Path) {
-    let mut paused = path.as_os_str().to_os_string();
-    paused.push(".paused");
-    let _ = std::fs::write(&paused, b"");
-    while !path.exists() {
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -2564,7 +2562,7 @@ async fn start_stage(
             return Ok(Next::Ended);
         }
     };
-    sup.pause_point("before_gate").await;
+    sup.pause_point("before_gate").await?;
     if sup.cancel_requested() {
         failed_start(sup, End::Canceled, "canceled".into()).await?;
         return Ok(Next::Ended);
@@ -2655,7 +2653,7 @@ async fn start_stage(
         return Ok(Next::Ended);
     }
     sup.exit_point("after_running");
-    sup.pause_point("before_byte").await;
+    sup.pause_point("before_byte").await?;
     if let Some(w) = gate.gate_w.take() {
         let mut f = File::from(w);
         let _ = f.write_all(&[1]);
@@ -2679,7 +2677,7 @@ async fn worker_stage(
     _prep: &Prepared,
 ) -> Result<Next<LoopResult>> {
     sup.exit_point("after_gate");
-    sup.pause_point("before_status_read").await;
+    sup.pause_point("before_status_read").await?;
     gate.status.wait().await;
     if let Some(errno) = gate.status.errno() {
         if let Some(mut c) = gate.child.take() {
@@ -2767,14 +2765,16 @@ async fn worker_stage(
         .as_millis() as u64;
     let child = gate.child.as_mut().context("no worker process")?;
     let (worker_end, exit_code, error, stop_note) = loop {
+        // Reap an already-exited worker before `select!` can pick a ready
+        // timer (`deadline`, `poll.tick()`, `result_timer`, `check.tick()`):
+        // a slow `probe.check()` or `engines.check()` can leave timers ready
+        // alongside `child.wait()`, and `select!` polls without priority.
+        if let Some(status) = child.try_wait().transpose() {
+            break worker_exited(pgid, child, status).await;
+        }
         tokio::select! {
             status = child.wait() => {
-                dispatch::kill_group(pgid, child).await;
-                break match status {
-                    Ok(s) if s.success() => (End::Succeeded, s.code(), None, None),
-                    Ok(s) => (End::Failed, s.code(), Some(format!("worker exited with {s}")), None),
-                    Err(e) => (End::Failed, None, Some(format!("waiting for worker: {e}")), None),
-                };
+                break worker_exited(pgid, child, status).await;
             }
             _ = &mut deadline => {
                 if tokio::time::Instant::now() < dl.at() {
@@ -2785,10 +2785,16 @@ async fn worker_stage(
                 // check: `extend_job` accepts a request until the deadline,
                 // and the poll reads requests only once a second.
                 let extends = apply_extends(sup, &mut dl, " at the deadline");
-                if let Some(k) = probe.check().await {
+                let kind = tokio::select! {
+                    biased;
+                    status = child.wait() => break worker_exited(pgid, child, status).await,
+                    k = probe.check() => k,
+                };
+                if let Some(k) = kind {
                     dl.progress(tokio::time::Instant::now());
                     last_kind = k;
                 }
+                check.reset();
                 if tokio::time::Instant::now() < dl.at() {
                     deadline.as_mut().reset(dl.at());
                     let now = Recorded::of(&dl, last_kind);
@@ -2800,6 +2806,9 @@ async fn worker_stage(
                         }
                     }
                     continue;
+                }
+                if let Some(status) = child.try_wait().transpose() {
+                    break worker_exited(pgid, child, status).await;
                 }
                 // Test hook: a suspend just before the deadline.
                 if let Some(ms) = sup.hooks.stale_deadline_ms.filter(|_| cfg!(debug_assertions)) {
@@ -2836,6 +2845,9 @@ async fn worker_stage(
                 let g = result_grace.unwrap_or_default();
                 match results.as_mut().and_then(|w| w.poll(now)) {
                     Some(seen) if seen.1 + g <= now => {
+                        if let Some(status) = child.try_wait().transpose() {
+                            break worker_exited(pgid, child, status).await;
+                        }
                         let seen = seen.clone();
                         write_before_stop(sup, &dl, last_kind, &recorded, drift);
                         break stop_after_result(sup, pgid, child, grace, seen, StopBy::Grace)
@@ -2848,10 +2860,16 @@ async fn worker_stage(
                 }
             }
             _ = check.tick() => {
-                if let Some(k) = probe.check().await {
+                let kind = tokio::select! {
+                    biased;
+                    status = child.wait() => break worker_exited(pgid, child, status).await,
+                    k = probe.check() => k,
+                };
+                if let Some(k) = kind {
                     dl.progress(tokio::time::Instant::now());
                     last_kind = k;
                 }
+                check.reset();
                 if let (Some(w), Some(g)) = (results.as_mut(), result_grace) {
                     let at = w.poll(tokio::time::Instant::now()).map(|(_, seen)| *seen + g);
                     if at != result_at {
@@ -2870,6 +2888,9 @@ async fn worker_stage(
             }
             _ = poll.tick() => {
                 if sup.cancel_requested() {
+                    if let Some(status) = child.try_wait().transpose() {
+                        break worker_exited(pgid, child, status).await;
+                    }
                     dispatch::kill_group(pgid, child).await;
                     break (End::Canceled, None, Some("canceled".to_string()), None);
                 }
@@ -2912,6 +2933,31 @@ async fn worker_stage(
         duration: started.elapsed(),
         stop_note,
     }))
+}
+
+/// Clean up the worker's process group after it exited and turn its wait
+/// result into the loop's end tuple.
+async fn worker_exited(
+    pgid: Option<u32>,
+    child: &mut tokio::process::Child,
+    status: std::io::Result<std::process::ExitStatus>,
+) -> (End, Option<i32>, Option<String>, Option<String>) {
+    dispatch::kill_group(pgid, child).await;
+    match status {
+        Ok(s) if s.success() => (End::Succeeded, s.code(), None, None),
+        Ok(s) => (
+            End::Failed,
+            s.code(),
+            Some(format!("worker exited with {s}")),
+            None,
+        ),
+        Err(e) => (
+            End::Failed,
+            None,
+            Some(format!("waiting for worker: {e}")),
+            None,
+        ),
+    }
 }
 
 /// The inference engines the running worker started that were sent SIGTERM.
@@ -3790,7 +3836,7 @@ fn now_nanos() -> u128 {
 /// [`finish_job`].
 async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepared) -> Result<()> {
     let _backstop = Backstop::start(sup.hooks.after_worker_limit(), &sup.id, &sup.ctl);
-    sup.pause_point("after_loop").await;
+    sup.pause_point("after_loop").await?;
     // The worker's group is dead; what it started elsewhere is ended
     // before the handoff and the worktree are read.
     sweep_leftovers(sup).await;
@@ -3811,7 +3857,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
         });
     })?;
     sup.slot_lock = None;
-    sup.pause_point("in_finishing").await;
+    sup.pause_point("in_finishing").await?;
     // 2.
     let handoff_path = sup.worktree().join(HANDOFF_FILE);
     let (written, written_note) = read_handoff_file(&handoff_path);
@@ -4106,7 +4152,9 @@ async fn side_handoff(
     let Some(tracker) = sup.tracker.clone() else {
         return Ok("no handoff was written (no token)".into());
     };
-    sup.pause_point("before_side_handoff").await;
+    sup.pause_point("before_side_handoff")
+        .await
+        .map_err(|e| format!("{e:#}"))?;
     let st = sup.st();
     let v: Value = match tracker
         .call(
@@ -4409,7 +4457,7 @@ async fn finish_job(
     }
     // 5.
     sup.save_point(Phase::Uploading, |s| s.job.warnings.extend(notes))?;
-    sup.pause_point("in_uploading").await;
+    sup.pause_point("in_uploading").await?;
     // 6. A `no_push` job whose worker changed the worktree keeps it: what
     // the worker left was not pushed anywhere.
     let unpushed = sup.spec.no_push
@@ -4907,7 +4955,7 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
     if from != Phase::Running {
         sig.record_only(&sup.state, &sup.ctl);
     }
-    sup.pause_point("before_kill").await;
+    sup.pause_point("before_kill").await?;
     // 2. The worker's group: killed here when a stop was requested (resumed
     // from `stopping`) or a `cancel` file exists, and for a worker that has
     // already ended. A worker resumed from `running` is watched instead (S6).
@@ -5114,7 +5162,8 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
             };
             let _ = std::fs::remove_dir_all(sup.layout.job_dir(&id));
             if claimed {
-                sup.pause_point("recovery_before_dispatching_release").await;
+                sup.pause_point("recovery_before_dispatching_release")
+                    .await?;
                 let (r, what) = sup
                     .release_checked_r(
                         release_state(&st.prior_state),
@@ -5193,7 +5242,7 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                     EndRule::Result
                 };
                 let args = finishing_args(&sup, &fi, &written).await?;
-                sup.pause_point("recovery_before_finish").await;
+                sup.pause_point("recovery_before_finish").await?;
                 let mut notes = did.clone();
                 if !recovered {
                     notes.push(format!(
@@ -5224,7 +5273,7 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
             if let Some(t) = sup.tracker.clone() {
                 let h = recovery_handoff(&sup, &lost_phase, &written).await;
                 let to = lost_state(&st.prior_state);
-                sup.pause_point("recovery_before_finish_release").await;
+                sup.pause_point("recovery_before_finish_release").await?;
                 let (r, w) = sup
                     .release_checked_r(
                         to,
@@ -5455,7 +5504,7 @@ struct Observed {
 /// S6: watch a live worker until it exits, stopping it at its deadline or
 /// on `cancel`. Returns `None` when the worker had already exited.
 async fn watch_worker(sup: &mut Sup, w: &WorkerProc) -> Result<Option<Observed>> {
-    sup.pause_point("before_watch").await;
+    sup.pause_point("before_watch").await?;
     let opened = if sup.hooks.watch_open_fails() {
         Err(std::io::Error::from_raw_os_error(libc::EMFILE))
     } else {
@@ -5599,11 +5648,11 @@ async fn watch_worker(sup: &mut Sup, w: &WorkerProc) -> Result<Option<Observed>>
             engines.kill_due(sup);
         }
         if tnow.duration_since(last_check) >= progress_every {
-            last_check = tnow;
             if let Some(k) = probe.check().await {
                 dl.progress(tokio::time::Instant::now());
                 last_kind = k;
             }
+            last_check = tokio::time::Instant::now();
         }
         let now_rec = Recorded::of(&dl, last_kind);
         if (!extends.is_empty() || rec.differs(&now_rec, drift))
@@ -5615,6 +5664,15 @@ async fn watch_worker(sup: &mut Sup, w: &WorkerProc) -> Result<Option<Observed>>
             }
         }
         if tokio::time::Instant::now() >= dl.at() {
+            // Re-check liveness after `probe.check().await`: a worker that
+            // exited during a slow git check was not timed out.
+            let w_check = w.clone();
+            if !tokio::task::spawn_blocking(move || same_process(&w_check))
+                .await
+                .unwrap_or(true)
+            {
+                break;
+            }
             let why = timeout_reason(&dl, last_kind);
             sup.save(|s| {
                 s.kill_reason = Some("timed_out".into());
@@ -5848,7 +5906,7 @@ async fn recover_stopping(
     let blocked = sup.check_git_blocked();
     let name = st.stopped_by.clone().unwrap_or_else(|| "a signal".into());
     let body_tail = sup.handoff_body(written.0.as_deref(), None, written.1.as_deref(), None);
-    sup.pause_point("recovery_before_stop_release").await;
+    sup.pause_point("recovery_before_stop_release").await?;
     let mut no_response: Option<String> = None;
     if !st.released && sup.tracker.is_some() {
         let h = NewHandoff {

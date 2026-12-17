@@ -5820,6 +5820,13 @@ Hooks that stay in the `dispatch` process:
 - `dispatch_wait_ms`: overrides the 360 s wait, which is counted from the
   first poll.
 
+Every file-wait test hook (`pause` including `after_reclaim`,
+`pause_before_claim`, `dispatch_first_poll_after`, and `AUTOBAHN_TEST_PAUSE`)
+waits at most `faults::HOOK_DEADLINE` (120 s) for its path to appear, then
+fails with the path and what was waiting (`job <id> in phase <phase>` for
+supervisor, lease, and dispatch-wait hooks, the task and machine for
+`pause_before_claim`, or the hook name for `AUTOBAHN_TEST_PAUSE`) (AB-590).
+
 Existing tests whose assertions or helpers change (every other test in
 `tests/dispatch.rs`, `tests/handoff.rs`, `tests/worker_guard.rs` and
 `tests/skill.rs` keeps its assertions):
@@ -11816,6 +11823,9 @@ The app:
 | `/d/{KEY}/{path}` | One project doc, rendered. Served by the Svelte app (`web/src/pages/Doc.svelte`) like the about page. |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most, leaving out events of proposed tasks (open or declined) before that limit. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
 | `/usage?days=N` | Notional spend over the last N UTC days, today included (default 30; 7, 30, 90 and 365 offered; 1 to 365 accepted): by project (attempts, reviews, lead sessions, the unattributed part of lead), per day by kind (chart), by kind, by model and worker, and the top 20 tasks by spend, each linked to `/t/{REF}`; and the model scorecard for the same period (see "Rollups"). |
+| `/research` | Research portal overview (mounted only when `--researcher-url` / `AUTOBAHN_RESEARCHER_URL` is configured; `docs/research-portal.md` P2a): judge activity line, 7-day / 30-day / all-time paper and flag totals, papers-per-day and flags-per-day calendar heatmaps (reusing `web/src/lib/heatmap.ts` and `theme.css` `--heat-0..4` with `/research/day/{date}` cell links), and a sortable, filterable, paginated flag table joined in-process with live `autobahn` task triage status via `Service::task_states_by_refs`. Filter form uses CSP-safe `onsubmit` + `preventDefault()` + `window.location.assign(...)`, keeping `form-action 'none'` unchanged. Served by `web/src/pages/Research.svelte`; `app::shell` emits `#autobahn-ui` (`{"research":true}`) so `Layout.svelte` (and Askama `base.html`) shows the `Research` nav tab. |
+| `/research/day/{date}` | All strong and weak research flags for one UTC submission day (`YYYY-MM-DD`, years `1000..=9999`), grouped by profile with live `autobahn` task triage status, recorded feedback, and prev/next day links. Served by `web/src/pages/ResearchDay.svelte` (mounted only when `--researcher-url` is configured). |
+| `/research/papers` | Stored arXiv papers newest submission first (`docs/research-portal.md` P2b, mounted only when `--researcher-url` is configured): search/filter form (`title`, `author`, `category` datalist, `since`, `until`) via CSP-safe `onsubmit` + `preventDefault()` + `URLSearchParams` + `window.location.assign(...)` (`form-action 'none'` unchanged), plain `<a href>` `Clear` and `Previous`/`Next` pagination, Rust-validated external arXiv links (`rel="noopener noreferrer"`), collapsible abstracts, and flagged verdicts joined in-process with live `autobahn` task triage status via `Service::task_states_by_refs` (with `exclude_projects` + defense-in-depth post-filtering on profiles, verdicts, task links, `none_profiles`, and `unjudged_profiles`, keeping public arXiv paper rows visible). Served by `web/src/pages/ResearchPapers.svelte`. |
 
 JSON endpoints, beside the pages and under the same Host check, no token:
 
@@ -11829,6 +11839,9 @@ JSON endpoints, beside the pages and under the same Host check, no token:
 | `/usage.json?days=N` | The `/usage` page's figures. |
 | `/heatmaps.json` | The overview's heatmaps: events, completions, notional cost and tokens per UTC day over the last 365 days, across visible projects. |
 | `/p/{KEY}/usage.json?days=N` | The project page's usage section: `usage` (as `/usage.json`, for the one project, top 10 tasks) and `heatmaps`. A hidden key answers 404, like a missing one. |
+| `/research.json` | The `/research` page's data (mounted only when `--researcher-url` is configured): upstream `/api/v1/overview` data joined with live `autobahn` task triage status and open flag counts, filtered by `--ui-exclude-project` (including rename/merge aliases). Errors return `application/json` `{"error": "..."}` with `400`/`404`/`501`/`502`/`503`/`504`. |
+| `/research/day.json/{date}` | The `/research/day/{date}` page's data (mounted only when `--researcher-url` is configured): upstream `/api/v1/day/{date}` grouped by profile and joined with live task triage status. |
+| `/research/papers.json` | The `/research/papers` page's data (mounted only when `--researcher-url` is configured): upstream `/api/v1/papers` filtered by `title`, `author`, `category`, `since`, `until`, `page`, `page_size` (`1..=100`), and `include_categories`, joined with live `autobahn` task triage status and post-filtered by `--ui-exclude-project` aliases across profiles, verdicts, task links, `none_profiles`, and `unjudged_profiles`. |
 
 Every page reads through the service layer: `list_projects`,
 `project_brief`, `attention`, `resolve_task`, `get_task`, `list_handoffs`,
@@ -11862,7 +11875,12 @@ Access:
   the JSON endpoints, and their project, task, doc, about and `usage.json` pages
   answer 404, the same as a key that names nothing. A key matches a current or
   former key, so a hidden project stays hidden after `project-rename`,
-  and a project merged into a hidden one is hidden with it. When
+  and a project merged into a hidden one is hidden with it (expanding every
+  `project_key_aliases` rename and merge alias via
+  `Service::hidden_project_keys_and_aliases` and passing that full key set as
+  `exclude_projects=` to `researcher serve`, rejecting `?project=<hidden>` with
+  identical `400` status/format as an unknown project, and post-filtering rows
+  after `Service::task_states_by_refs` resolution). When
   neither is given, the list is the `/metrics` exclusion list. An empty
   `AUTOBAHN_UI_EXCLUDE_PROJECTS` hides nothing; `serve` logs a warning when it
   does so while the metrics list excludes projects.

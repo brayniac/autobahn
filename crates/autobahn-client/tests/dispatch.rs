@@ -62,6 +62,7 @@ async fn setup_inner(record_requests: bool) -> Setup {
             allowed_hosts: vec![],
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
+            researcher_url: None,
         },
     );
     if record_requests {
@@ -4779,6 +4780,7 @@ async fn with_front(s: &mut Setup, fault: Fault, budget: usize) -> Arc<Front> {
             allowed_hosts: vec![],
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
+            researcher_url: None,
         },
     )
     .layer(middleware::from_fn_with_state(
@@ -5439,6 +5441,29 @@ async fn a_printing_worker_is_not_stopped_when_git_is_slow() {
         log.contains("reading HEAD with git timed out after 2s"),
         "{log}"
     );
+}
+
+/// A worker that exits cleanly while the supervisor's final deadline
+/// progress check is blocked on a slow git call succeeds instead of being
+/// reported as timed out (AB-1235).
+#[tokio::test]
+async fn a_worker_that_exits_during_a_slow_deadline_check_is_not_timed_out() {
+    let s = setup().await;
+    // Quiet so the 1 s idle deadline has already passed when the 3 s baseline
+    // check ends; the worker then exits 0 during the final 3 s HEAD check.
+    let quiet_exit = script(&s, "quiet_exit.sh", "sleep 3.2");
+    let d = deadline_dispatcher(&s, &quiet_exit, |h| {
+        h.timeout_ms = Some(60_000);
+        h.idle_timeout_ms = Some(1000);
+        h.progress_every_ms = Some(10_000);
+        h.head_delay_ms = Some(60_000);
+        h.head_timeout_ms = Some(3000);
+    });
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{}", job_report(&s, &job));
+    assert_eq!(job.end.as_deref(), Some("succeeded"));
+    assert_eq!(job.exit_code, Some(0));
 }
 
 /// A worker that goes quiet is stopped once its idle timeout passes:

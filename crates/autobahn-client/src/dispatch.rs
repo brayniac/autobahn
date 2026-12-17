@@ -289,13 +289,11 @@ fn done_result(st: &State) -> Result<Job> {
 }
 
 /// Create `<path>.paused` and wait until `<path>` exists (a test hook).
-pub(crate) async fn pause_at(path: &Path) {
-    let mut paused = path.as_os_str().to_os_string();
-    paused.push(".paused");
-    let _ = std::fs::write(&paused, b"");
-    while !path.exists() {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+///
+/// `what` names the hook and what it holds, and goes into the error when
+/// the release file never appears ([`crate::faults::HOOK_DEADLINE`]).
+pub(crate) async fn pause_at(path: &Path, what: &str) -> Result<()> {
+    crate::faults::wait_for_release(path, what).await
 }
 
 /// What `list_workers` shows: the config entry and whether policy lets it
@@ -1102,7 +1100,16 @@ impl Dispatcher {
         if cfg!(debug_assertions)
             && let Some(p) = &self.dispatch_hooks.pause_before_claim
         {
-            pause_at(p).await;
+            // No job yet: this is before the claim, so the message names
+            // the task and the machine.
+            pause_at(
+                p,
+                &format!(
+                    "the dispatch of {task} on {}",
+                    self.machine.as_deref().unwrap_or("this machine")
+                ),
+            )
+            .await?;
         }
         // 5.
         let id = new_job_id();
@@ -1189,7 +1196,7 @@ impl Dispatcher {
         if cfg!(debug_assertions) && self.dispatch_hooks.stop_after_claim {
             bail!("dispatch stopped after its claim (test hook)");
         }
-        crate::faults::pause("dispatch_after_claim").await;
+        crate::faults::pause("dispatch_after_claim").await?;
         let release_prior = |e: &anyhow::Error| {
             let state = match prior_state.as_str() {
                 "backlog" | "ready" | "review" | "blocked" => prior_state.clone(),
@@ -1328,7 +1335,7 @@ impl Dispatcher {
             abandon(&id);
             return Err(e);
         }
-        crate::faults::pause("dispatch_before_start").await;
+        crate::faults::pause("dispatch_before_start").await?;
         // 8.
         let mut worker_env = self.worker_env(&w);
         worker_env.extend(prepared.isolation_env.iter().cloned());
@@ -1496,9 +1503,16 @@ impl Dispatcher {
         if cfg!(debug_assertions)
             && let Some(p) = &self.dispatch_hooks.dispatch_first_poll_after
         {
-            while !p.exists() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+            // Read state.json lazily on timeout so the error names the job's
+            // phase at the deadline rather than right after spawn.
+            crate::faults::wait_for_file(p, || {
+                let phase = jobfiles::read_state(&ctl)
+                    .ok()
+                    .map(|s| s.recovering_from.as_ref().unwrap_or(&s.phase).to_string())
+                    .unwrap_or_else(|| Phase::Dispatching.to_string());
+                format!("job {id} in phase {phase}")
+            })
+            .await?;
         }
         let limit = match self.dispatch_hooks.dispatch_wait_ms {
             Some(ms) if cfg!(debug_assertions) => Duration::from_millis(ms),
@@ -1788,7 +1802,7 @@ impl Dispatcher {
             .with_context(|| format!("creating {}", ctl.join(CANCEL_FILE).display()))?;
         // The supervisor acts on the file whether or not this process is
         // still running to wait for it.
-        crate::faults::pause("cancel_after_request").await;
+        crate::faults::pause("cancel_after_request").await?;
         self.wait(id, Duration::from_secs(60)).await
     }
 

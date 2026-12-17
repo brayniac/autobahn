@@ -83,15 +83,27 @@ impl std::fmt::Display for ShellError {
 
 /// The built shell `page` (for example `inbox.html`) with `data` in place
 /// of its marker, as JSON whose `<`, `>` and `&` are escaped, so no string
-/// in it can close the element or start a tag.
-pub(super) fn shell<T: Serialize>(page: &str, data: &T) -> Result<Html<String>, ShellError> {
+/// in it can close the element or start a tag. When `research_enabled` is
+/// true, emits a second static JSON data block `#autobahn-ui` so
+/// `Layout.svelte` shows the `Research` nav tab without adding unrelated
+/// fields to existing `.json` endpoints.
+pub(super) fn shell<T: Serialize>(
+    page: &str,
+    data: &T,
+    research_enabled: bool,
+) -> Result<Html<String>, ShellError> {
     let html = asset(page).ok_or_else(|| ShellError(format!("web-dist has no {page}")))?;
     let html = std::str::from_utf8(html).map_err(|e| ShellError(format!("{page}: {e}")))?;
     let (head, tail) = html
         .split_once(DATA_MARKER)
         .ok_or_else(|| ShellError(format!("{page} has no {DATA_MARKER}")))?;
+    let ui_block = if research_enabled {
+        "<script type=\"application/json\" id=\"autobahn-ui\">{\"research\":true}</script>"
+    } else {
+        ""
+    };
     Ok(Html(format!(
-        "{head}<script type=\"application/json\" id=\"autobahn-data\">{}</script>{tail}",
+        "{head}<script type=\"application/json\" id=\"autobahn-data\">{}</script>{ui_block}{tail}",
         safe_json(data)
     )))
 }
@@ -457,6 +469,275 @@ pub(super) struct DocRow {
     pub updated_by: String,
 }
 
+// ---- Research portal pages (/research, /research/day/{date}, /research/papers) -
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchProfile {
+    pub name: String,
+    pub project: Option<String>,
+    pub title: String,
+    /// Live open `research-flag` inbox count from `autobahn.db` when `project` is set.
+    pub open_flags: i64,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchPosting {
+    pub enabled: bool,
+    pub post_from: Option<String>,
+    pub rule: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchActivity {
+    pub recent_minutes: i64,
+    pub recent_judged: i64,
+    pub rate_per_min: f64,
+    pub latest_judged_at: Option<String>,
+    pub remaining_pairs_in_window: i64,
+    pub eta_seconds: Option<i64>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchWindowTotals {
+    pub papers: i64,
+    pub strong: i64,
+    pub weak: i64,
+    pub tasks: i64,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchAllTimeTotals {
+    pub papers_stored: i64,
+    pub strong: i64,
+    pub weak: i64,
+    pub tasks: i64,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchTotals {
+    pub days_7: ResearchWindowTotals,
+    pub days_30: ResearchWindowTotals,
+    pub all_time: ResearchAllTimeTotals,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchWindow {
+    pub from: String,
+    pub until: String,
+    pub weeks: i64,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchDaySummary {
+    pub papers: i64,
+    pub judged_pairs: i64,
+    pub expected_pairs: i64,
+    pub strong: i64,
+    pub weak: i64,
+    pub harvest_state: String,
+    pub harvest_final_days: i64,
+    pub harvest_required_days: i64,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchDayCell {
+    pub day: String,
+    #[serde(flatten)]
+    pub summary: ResearchDaySummary,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchFeedback {
+    pub answer: String,
+    pub source: String,
+    pub reason: Option<String>,
+    pub answered_at: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchLiveTask {
+    /// "proposed", "accepted", "declined", "open", "closed", or "missing".
+    pub status: &'static str,
+    /// Canonical task reference (`KEY-N`) when found; raw `task_ref` when missing.
+    pub canonical_ref: String,
+    /// Canonical project key when found; `None` when missing.
+    pub project: Option<String>,
+    /// Project status (`active`, `paused`, `done`) when found.
+    pub project_status: Option<String>,
+    /// Live workflow state when found.
+    pub state: Option<String>,
+    pub proposed: bool,
+    /// `/t/{canonical_ref}` when found; `None` when missing.
+    pub href: Option<String>,
+    /// `/p/{project}?proposed=true` when `status == "proposed"`; `None` otherwise.
+    pub inbox_href: Option<String>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchFlagRow {
+    pub day: String,
+    pub paper_id: String,
+    /// Validated `https://arxiv.org/abs/{paper_id}` link constructed in Rust, or `None` if invalid.
+    pub arxiv_url: Option<String>,
+    pub title: String,
+    pub profile: String,
+    pub project: Option<String>,
+    pub verdict: String,
+    pub matches: Vec<String>,
+    pub summary: String,
+    pub judged_at: String,
+    pub task_ref: Option<String>,
+    pub task_status: String,
+    pub live_task: Option<ResearchLiveTask>,
+    pub feedback: Option<ResearchFeedback>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchFlags {
+    pub total_matching: usize,
+    pub page: usize,
+    pub page_size: usize,
+    pub total_pages: usize,
+    pub sort: String,
+    pub order: String,
+    pub items: Vec<ResearchFlagRow>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchOverviewQuery {
+    pub weeks: Option<i64>,
+    pub until: Option<String>,
+    pub project: Option<String>,
+    pub verdict: Option<String>,
+    pub task: Option<String>,
+    pub q: Option<String>,
+    pub sort: String,
+    pub order: String,
+    pub page: usize,
+    pub page_size: Option<usize>,
+}
+
+/// `/research` and `/research.json`: research overview, calendar heatmaps,
+/// and paginated flags joined with live `autobahn` task status.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchOverviewData {
+    pub generated_at: String,
+    pub model: String,
+    pub profiles: Vec<ResearchProfile>,
+    pub posting: ResearchPosting,
+    pub activity: ResearchActivity,
+    pub totals: ResearchTotals,
+    pub window: ResearchWindow,
+    pub days: Vec<ResearchDayCell>,
+    pub flags: ResearchFlags,
+    pub query: ResearchOverviewQuery,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchDayGroup {
+    pub profile: String,
+    pub project: Option<String>,
+    pub flags: Vec<ResearchFlagRow>,
+}
+
+/// `/research/day/{date}` and `/research/day.json/{date}`: all flags of one
+/// UTC submission day grouped by profile with live task status.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchDayData {
+    pub day: String,
+    pub prev_day: Option<String>,
+    pub next_day: Option<String>,
+    pub model: String,
+    pub profiles_count: usize,
+    pub activity: ResearchActivity,
+    pub day_summary: ResearchDaySummary,
+    pub groups: Vec<ResearchDayGroup>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchPaperProfile {
+    pub name: String,
+    pub project: Option<String>,
+    pub title: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchPaperVerdict {
+    pub profile: String,
+    pub project: Option<String>,
+    pub verdict: String,
+    pub summary: String,
+    pub task_ref: Option<String>,
+    pub live_task: Option<ResearchLiveTask>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchPaperRow {
+    pub id: String,
+    /// Validated `https://arxiv.org/abs/{id}` link constructed in Rust, or `None` if invalid.
+    pub arxiv_url: Option<String>,
+    pub submitted: String,
+    pub submitted_day: String,
+    pub title: String,
+    pub authors: String,
+    pub abstract_text: String,
+    pub primary_category: String,
+    pub other_categories: Vec<String>,
+    pub verdicts: Vec<ResearchPaperVerdict>,
+    pub none_profiles: Vec<String>,
+    pub unjudged_profiles: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchPapersQuery {
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub category: Option<String>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub page: usize,
+    pub page_size: Option<usize>,
+    pub include_categories: Option<bool>,
+}
+
+/// `/research/papers` and `/research/papers.json`: stored papers newest first
+/// with search/filter controls and flagged verdicts joined with live `autobahn`
+/// task status.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchPapersData {
+    pub model: String,
+    pub profiles: Vec<ResearchPaperProfile>,
+    pub categories: Vec<String>,
+    pub category_matched: bool,
+    pub page: usize,
+    pub page_size: usize,
+    pub has_more: bool,
+    pub items: Vec<ResearchPaperRow>,
+    pub query: ResearchPapersQuery,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,6 +790,28 @@ mod tests {
             EventRow::decl(&cfg),
             DocRef::decl(&cfg),
             DocRow::decl(&cfg),
+            ResearchProfile::decl(&cfg),
+            ResearchPosting::decl(&cfg),
+            ResearchActivity::decl(&cfg),
+            ResearchWindowTotals::decl(&cfg),
+            ResearchAllTimeTotals::decl(&cfg),
+            ResearchTotals::decl(&cfg),
+            ResearchWindow::decl(&cfg),
+            ResearchDaySummary::decl(&cfg),
+            ResearchDayCell::decl(&cfg),
+            ResearchFeedback::decl(&cfg),
+            ResearchLiveTask::decl(&cfg),
+            ResearchFlagRow::decl(&cfg),
+            ResearchFlags::decl(&cfg),
+            ResearchOverviewQuery::decl(&cfg),
+            ResearchOverviewData::decl(&cfg),
+            ResearchDayGroup::decl(&cfg),
+            ResearchDayData::decl(&cfg),
+            ResearchPaperProfile::decl(&cfg),
+            ResearchPaperVerdict::decl(&cfg),
+            ResearchPaperRow::decl(&cfg),
+            ResearchPapersQuery::decl(&cfg),
+            ResearchPapersData::decl(&cfg),
         ];
         let mut out = String::from(
             "// Generated from crates/autobahn-server/src/web/app.rs by ts-rs. Do not edit.\n\
@@ -559,17 +862,26 @@ mod tests {
             }],
             flags: vec![],
         };
-        let Html(body) = shell("inbox.html", &data).unwrap();
+        let Html(body) = shell("inbox.html", &data, false).unwrap();
         assert!(!body.contains(DATA_MARKER), "{body}");
         assert!(!body.contains("</script><script>alert"), "{body}");
         assert!(body.contains("\\u003c/script\\u003e"), "{body}");
         assert!(body.contains("\\u0026 co"), "{body}");
         assert_eq!(body.matches("id=\"autobahn-data\"").count(), 1);
+        assert!(!body.contains("id=\"autobahn-ui\""), "{body}");
+
+        let Html(with_research) = shell("inbox.html", &data, true).unwrap();
+        assert!(
+            with_research.contains(
+                "<script type=\"application/json\" id=\"autobahn-ui\">{\"research\":true}</script>"
+            ),
+            "{with_research}"
+        );
     }
 
     #[test]
     fn a_page_the_build_lacks_is_an_error() {
-        assert!(shell("nope.html", &()).is_err());
+        assert!(shell("nope.html", &(), false).is_err());
     }
 
     #[test]

@@ -28,6 +28,48 @@ package when that version is new.
   - Library callers: `autobahn_client::complete::Cleanup` adds the public field
     `deleted_remote_group_branches: Vec<String>`, and `SelectionAck` moves to
     `autobahn-types` (re-exported by `autobahn_server::model`).
+- autobahn-server: research portal P2b (`docs/research-portal.md` Section 6
+  item 3, AB-1232). Mounts `/research/papers` and `/research/papers.json`
+  when `--researcher-url` is configured (`web/research-papers.html`,
+  `web/src/pages/ResearchPapers.svelte`, `Papers` sub-nav tab in
+  `ResearchNav.svelte`, `ts-rs` bindings in `web/src/lib/types/api.ts`, rebuilt
+  `web-dist/`). Parses and validates `title`/`author` (200-byte cap),
+  `category`, `since`/`until` (`YYYY-MM-DD`), `page`, `page_size` (`1..=100`),
+  and `include_categories` via `RawQuery` (rejecting unknown parameters and
+  caller-supplied `exclude_projects` with split HTML `ErrorPage` vs JSON
+  `{"error": "..."}` `400` responses), joins live task triage status on flagged
+  verdicts in one batched `Service::task_states_by_refs` call, constructs
+  external arXiv URLs in Rust (`https://arxiv.org/abs/{validated_id}`,
+  `rel="noopener noreferrer"`, zero `{@html}`), enforces expanded
+  `exclude_projects` aliases plus defense-in-depth post-filtering across
+  profiles, verdicts, task links, `none_profiles`, and `unjudged_profiles`
+  while keeping public paper metadata visible, and implements search/filter
+  submission via CSP-safe `onsubmit` + `preventDefault()` + `URLSearchParams` +
+  `window.location.assign` (`form-action 'none'` unchanged) with plain
+  `<a href>` `Clear` and `Previous`/`Next` pagination.
+- autobahn-server: research portal P2a (`docs/research-portal.md` Section 6
+  item 2, AB-1230). Adds optional `--researcher-url <URL>` /
+  `AUTOBAHN_RESEARCHER_URL` to `serve` with startup URL/SSRF validation
+  (requiring `http`/`https`, host, empty or `/` path, and no userinfo, query,
+  or fragment; rejecting link-local/cloud-metadata IPs `169.254.0.0/16`,
+  `fe80::/10`, `fd00:ec2::254`, IPv4-mapped IPv6 equivalents, `0.0.0.0`, and
+  `::`; logging a startup warning on non-loopback `http`), moves `reqwest` to
+  `[dependencies]` (`features = ["json", "query", "rustls"]`), and adds
+  `ca-certificates` to `[package.metadata.deb] depends`. When configured, mounts
+  `/research`, `/research.json`, `/research/day/{date}`, and
+  `/research/day.json/{date}` in Svelte (`Research.svelte`,
+  `ResearchDay.svelte`, shared `heatmap.ts` helper, `#autobahn-ui` nav toggle
+  in `app::shell`/`Layout.svelte`/`templates/web/base.html`) while leaving the
+  `CSP` (`form-action 'none'`) and existing `.json` schemas unchanged; when
+  unset, `/research*` stays unmounted (`401` unauthenticated / `404`
+  authenticated) and the `Research` nav tab stays hidden. Adds `ResearchClient`
+  (`redirect::Policy::none()`, 2 s connect / 10 s & 5 s request timeouts,
+  16 MiB response body cap, typed URL/query construction, split HTML `ErrorPage`
+  vs JSON `{"error": "..."}` error mapping across
+  `400`/`404`/`501`/`502`/`503`/`504`), extends `Hidden::load` with full
+  `project_key_aliases` rename/merge expansion + existence-probing parity +
+  post-filtering, and adds batched alias-aware `Service::task_states_by_refs`
+  (at most 2 SQLite queries per chunk of 200 refs).
 - researcher 0.9.5: `researcher serve` adds three read-only JSON API v1
   endpoints (`GET /api/v1/papers/{*id}`, `/api/v1/digest`, and
   `/api/v1/feedback`; AB-1231 / AB-577a, `docs/research-portal.md` Sections
@@ -53,6 +95,15 @@ package when that version is new.
 
 ### Fixed
 
+- autobahn-client: a dispatched worker that exited normally could be recorded
+  as `timed_out` (`worker timed out: ...; it exited after SIGTERM`), in
+  0.1.10 to 0.1.29, when a slow `git rev-parse` progress check overran the
+  check interval or the worker exited during the deadline's final progress
+  check (and during recovery's worker watch in 0.1.27 to 0.1.29). The
+  supervisor now reaps an exited worker before ready timers or stop actions,
+  races each progress check against worker exit, resets the check interval
+  after a probe completes, and re-checks worker liveness before recording a
+  recovery timeout (AB-1235).
 - autobahn-server: `project-merge` keeps a key merged into the source naming
   its workstream when the source is itself merged (0.1.27–0.1.29). Merging OLD
   into NEW wrote `workstream_slug_aliases` rows for OLD's workstreams; merging

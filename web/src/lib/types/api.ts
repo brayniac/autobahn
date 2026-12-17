@@ -538,3 +538,87 @@ data: string, };
 export type DocRef = { project: string, path: string, };
 
 export type DocRow = { path: string, title: string, version: number, updated_by: string, };
+
+export type ResearchProfile = { name: string, project: string | null, title: string, 
+/**
+ * Live open `research-flag` inbox count from `autobahn.db` when `project` is set.
+ */
+open_flags: number, };
+
+export type ResearchPosting = { enabled: boolean, post_from: string | null, rule: string, };
+
+export type ResearchActivity = { recent_minutes: number, recent_judged: number, rate_per_min: number, latest_judged_at: string | null, remaining_pairs_in_window: number, eta_seconds: number | null, };
+
+export type ResearchWindowTotals = { papers: number, strong: number, weak: number, tasks: number, };
+
+export type ResearchAllTimeTotals = { papers_stored: number, strong: number, weak: number, tasks: number, };
+
+export type ResearchTotals = { days_7: ResearchWindowTotals, days_30: ResearchWindowTotals, all_time: ResearchAllTimeTotals, };
+
+export type ResearchWindow = { from: string, until: string, weeks: number, };
+
+export type ResearchDaySummary = { papers: number, judged_pairs: number, expected_pairs: number, strong: number, weak: number, harvest_state: string, harvest_final_days: number, harvest_required_days: number, };
+
+export type ResearchDayCell = { day: string, papers: number, judged_pairs: number, expected_pairs: number, strong: number, weak: number, harvest_state: string, harvest_final_days: number, harvest_required_days: number, };
+
+export type ResearchFeedback = { answer: string, source: string, reason: string | null, answered_at: string, };
+
+export type ResearchLiveTask = { 
+/**
+ * "proposed", "accepted", "declined", "open", "closed", or "missing".
+ */
+status: string, 
+/**
+ * Canonical task reference (`KEY-N`) when found; raw `task_ref` when missing.
+ */
+canonical_ref: string, 
+/**
+ * Canonical project key when found; `None` when missing.
+ */
+project: string | null, 
+/**
+ * Project status (`active`, `paused`, `done`) when found.
+ */
+project_status: string | null, 
+/**
+ * Live workflow state when found.
+ */
+state: string | null, proposed: boolean, 
+/**
+ * `/t/{canonical_ref}` when found; `None` when missing.
+ */
+href: string | null, 
+/**
+ * `/p/{project}?proposed=true` when `status == "proposed"`; `None` otherwise.
+ */
+inbox_href: string | null, };
+
+export type ResearchFlagRow = { day: string, paper_id: string, 
+/**
+ * Validated `https://arxiv.org/abs/{paper_id}` link constructed in Rust, or `None` if invalid.
+ */
+arxiv_url: string | null, title: string, profile: string, project: string | null, verdict: string, matches: Array<string>, summary: string, judged_at: string, task_ref: string | null, task_status: string, live_task: ResearchLiveTask | null, feedback: ResearchFeedback | null, };
+
+export type ResearchFlags = { total_matching: number, page: number, page_size: number, total_pages: number, sort: string, order: string, items: Array<ResearchFlagRow>, };
+
+export type ResearchOverviewQuery = { weeks: number | null, until: string | null, project: string | null, verdict: string | null, task: string | null, q: string | null, sort: string, order: string, page: number, page_size: number | null, };
+
+export type ResearchOverviewData = { generated_at: string, model: string, profiles: Array<ResearchProfile>, posting: ResearchPosting, activity: ResearchActivity, totals: ResearchTotals, window: ResearchWindow, days: Array<ResearchDayCell>, flags: ResearchFlags, query: ResearchOverviewQuery, };
+
+export type ResearchDayGroup = { profile: string, project: string | null, flags: Array<ResearchFlagRow>, };
+
+export type ResearchDayData = { day: string, prev_day: string | null, next_day: string | null, model: string, profiles_count: number, activity: ResearchActivity, day_summary: ResearchDaySummary, groups: Array<ResearchDayGroup>, };
+
+export type ResearchPaperProfile = { name: string, project: string | null, title: string, };
+
+export type ResearchPaperVerdict = { profile: string, project: string | null, verdict: string, summary: string, task_ref: string | null, live_task: ResearchLiveTask | null, };
+
+export type ResearchPaperRow = { id: string, 
+/**
+ * Validated `https://arxiv.org/abs/{id}` link constructed in Rust, or `None` if invalid.
+ */
+arxiv_url: string | null, submitted: string, submitted_day: string, title: string, authors: string, abstract_text: string, primary_category: string, other_categories: Array<string>, verdicts: Array<ResearchPaperVerdict>, none_profiles: Array<string>, unjudged_profiles: Array<string>, };
+
+export type ResearchPapersQuery = { title: string | null, author: string | null, category: string | null, since: string | null, until: string | null, page: number, page_size: number | null, include_categories: boolean | null, };
+
+export type ResearchPapersData = { model: string, profiles: Array<ResearchPaperProfile>, categories: Array<string>, category_matched: boolean, page: number, page_size: number, has_more: boolean, items: Array<ResearchPaperRow>, query: ResearchPapersQuery, };
