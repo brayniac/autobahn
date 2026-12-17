@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-15
-updated: 2026-12-15
+updated: 2026-12-17
 task: AB-1081
 branch: task/ab-1081
 prs: []
@@ -47,4 +47,4 @@ Implement the rules on who may write, activate, replace, retract and see a memor
 
 ## Left to do
 
-Memory 3 onward (`docs/memory.md` Section 10, items 3 to 13). Memory 3 adds conflict detection, `stale`, `verify` and `flag_stale`; Memory 4 adds the MCP tools.
+Later tasks: see [the design entry](2026-12-14-shared-memory.md).

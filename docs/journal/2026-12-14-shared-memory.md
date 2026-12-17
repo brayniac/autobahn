@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-14
 updated: 2026-12-17
 task: AB-585
@@ -23,10 +23,13 @@ headless workers, and statistically valid measurement.
 Design revised in `docs/memory.md` (linked from `docs/design.md`, "Data model"
 and "Docs and concurrency") after round-1 design review (commit `2c7261f`),
 owner/lead decisions on 2026-12-14, and round-2 design review (commit
-`32ab709`). The choices in `docs/memory.md` section 11 are settled. Outcome
-open: Tasks 1 to 7 are built, Task 8 closed as no-go, Tasks 9 to 12 are
-canceled and Task 13 is not built. The design change itself added no Rust code
-or SQLite migration.
+`32ab709`). The choices in `docs/memory.md` section 11 are settled. Tasks 1 to
+7 shipped, with delivery to workers off: baae4299 (#183), 010439f4 (#187),
+9ba32500 (#190), 9477436f (#194), 51342b58 (#195), d37e766f (#197) and
+8c48be34 (#198). Each task's entry has its verification commands and results.
+Task 8 closed as no-go and Tasks 9 to 13 are canceled
+([entry](2026-12-17-memory-stage1-replay.md)). The design change itself added
+no Rust code or SQLite migration.
 
 Summary of the revised design in `docs/memory.md`:
 
@@ -316,11 +319,14 @@ met):
 
 ## Left to do
 
-- Task 13 (AB-1092). Tasks 1 to 7 shipped. Task 8 closed as no-go without a
-  replay and Tasks 9 to 12 are canceled
-  ([entry](2026-12-17-memory-stage1-replay.md)).
-- Verify Claude Code's local memory file format, auto-memory disable setting/
-  env var, empty-object `--mcp-config` / `${VAR}` expansion, `ssh-agent`
-  prompting behavior, Codex's per-tool approval override support, and
-  Antigravity's MCP/skill config paths during implementation (not settled in
-  autobahn's code).
+Nothing is planned. Open points outside Tasks 9 to 13 are in the entries for
+Memory [3](2026-12-15-memory-conflicts.md),
+[4](2026-12-15-memory-mcp-tools.md), [5](2026-12-15-memory-context.md) and
+[7](2026-12-16-memory-client-delivery.md).
+
+If Tasks 9 to 13 are reopened (the conditions are in
+[the replay entry](2026-12-17-memory-stage1-replay.md)), first check what the
+design assumes and the code does not settle: Claude Code's local memory file
+format, empty-object `--mcp-config` and `${VAR}` expansion, when `ssh-agent`
+prompts, Codex's per-tool approval override, and Antigravity's MCP and skill
+config paths.

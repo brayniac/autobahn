@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-15
-updated: 2026-12-15
+updated: 2026-12-17
 task: AB-1080
 branch: task/ab-1080
 prs: []
@@ -38,4 +38,4 @@ Land the storage the later tasks need, so they can be reviewed without schema ch
 
 ## Left to do
 
-Memory 2 onward (`docs/memory.md` Section 10, items 2 to 13). Set this entry's state and `prs` when the pull request merges.
+Later tasks: see [the design entry](2026-12-14-shared-memory.md).

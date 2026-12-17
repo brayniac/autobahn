@@ -173,6 +173,5 @@ Mutation checks (13/13 caught and restored on `7ec8f78b`):
 
 ## Left to do
 
-- Operational follow-up (`docs/research-portal.md` Section 6 item 6): deploy the
-  new `researcher` and `autobahn-server` builds and enable
-  `AUTOBAHN_RESEARCHER_URL` in `/etc/autobahn/server.env`.
+Nothing: the later phases and the deployment are done. See
+[the design entry](2026-12-16-research-portal-design.md).

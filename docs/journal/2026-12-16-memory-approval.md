@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-16
-updated: 2026-12-16
+updated: 2026-12-17
 task: AB-1085
 branch: task/ab-1085
 prs: []
@@ -61,4 +61,4 @@ Give the owner dedicated CLI paths for reviewing, approving, retracting and veri
 
 ## Left to do
 
-- Items 7 to 13 of `docs/memory.md` Section 10 (dispatch delivery, client cache/checkout, prompt guidance, import/export, and evaluation).
+Later tasks: see [the design entry](2026-12-14-shared-memory.md).

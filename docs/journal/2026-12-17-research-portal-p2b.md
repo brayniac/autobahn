@@ -166,11 +166,5 @@ vitest, and `dist.test.ts` tests.
 
 ## Left to do
 
-Unblocks the remaining portal phases in `docs/research-portal.md` Section 6:
-- `AB-576`: `runs` table, `/api/v1/runs`, and Runs/Mirror section in
-  `Research.svelte`.
-- `AB-577b`: `/research/papers/{*id}`, `/research/digest`, and
-  `/research/feedback` Svelte views (linking paper titles on `/research/papers`
-  to `/research/papers/{id}` alongside the arXiv link).
-- Operational follow-up: configure `AUTOBAHN_RESEARCHER_URL` in
-  `/etc/autobahn/server.env` and update READMEs.
+Nothing: the later phases and the deployment are done. See
+[the design entry](2026-12-16-research-portal-design.md).

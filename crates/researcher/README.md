@@ -1015,7 +1015,10 @@ not measured.
 `serve` also exposes a read-only versioned JSON API (`Content-Type:
 application/json; charset=utf-8`, every response carrying `"api_version": 1`)
 sharing the same query, filter, and sort layer as the HTML pages
-(`docs/research-portal.md` Sections 2.1–2.4):
+(`docs/research-portal.md` Sections 2.1–2.4). autobahn-server's `/research`
+pages read it: set `AUTOBAHN_RESEARCHER_URL` there to this server's address
+(the repository README, "Research pages"). The API has no login, so let only
+the hosts that need it reach the listen address.
 
 - `GET /api/v1/health`: always `200 OK` (reporting `version`, `schema_version`,
   `model`, `profiles_count`, `profiles_error`, `posting_enabled`, `post_from`,

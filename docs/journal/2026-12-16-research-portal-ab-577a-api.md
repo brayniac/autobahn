@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-16
-updated: 2026-12-16
+updated: 2026-12-17
 task: AB-1231
 branch: task/ab-1231
 prs: []
@@ -139,6 +139,5 @@ feedback form.
 
 ## Left to do
 
-- `AB-577b`: `autobahn-server` Svelte views (`/research/papers/{*id}`,
-  `/research/digest`, `/research/feedback` and `.json` siblings) plus cross-crate
-  contract tests.
+Nothing: the later phases and the deployment are done. See
+[the design entry](2026-12-16-research-portal-design.md).

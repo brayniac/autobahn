@@ -805,6 +805,46 @@ the UI hides the projects in the `/metrics` exclusion list; set
 `AUTOBAHN_UI_EXCLUDE_PROJECTS=` (empty) to hide none. See "Web UI" in
 `docs/design.md`.
 
+### Research pages
+
+With `--researcher-url URL` or `AUTOBAHN_RESEARCHER_URL=URL`, `serve` also
+shows what the research tool has found. URL is the address a `researcher serve`
+of 0.9.5 or later listens on (see [Research tool](#research-tool)), with a
+scheme and host and no path, for example `http://127.0.0.1:8095`. For the
+tool's Debian package, use `http://` and the `LISTEN` value in
+`/etc/researcher/serve.env`; if that is `0.0.0.0`, use the host's own address.
+The tool needs its profiles directory and a judge model, from its instance
+directory (`researcher --instance DIR serve`) or from `--profiles` and
+`serve --model`.
+
+The server reads the tool's JSON API and adds the state of each flag's task.
+An invalid or empty value stops the server from starting; `0.0.0.0` and
+link-local addresses are refused. Plain `http` to another host works and logs
+a warning.
+
+| Page | Shows |
+|---|---|
+| `/research` | Papers and flags per day as heatmaps, flag totals, the status of the judge, the daily run and the PDF mirror, and the flag table |
+| `/research/day/YYYY-MM-DD` | The strong and weak flags of papers submitted that day, by profile |
+| `/research/papers` | Stored papers, newest first, with filters (deleted and untitled ones left out) |
+| `/research/papers/ID` | One paper, its verdicts, the tasks filed from it and their feedback; ID is an arXiv id with no version |
+| `/research/digest` | One day's digest, the latest unless `?date=YYYY-MM-DD` is given, or with `?mode=pending` the flags not yet in any digest |
+| `/research/feedback` | Per profile, how many flags were marked relevant or not, and the reasons given |
+
+Each page has a JSON version: `/research.json`,
+`/research/day.json/YYYY-MM-DD`, `/research/papers.json`,
+`/research/papers.json/ID`, `/research/digest.json` and
+`/research/feedback.json`. The Host check applies as on every page, and the
+verdicts and tasks of a hidden project are left out. Papers are not hidden, and
+neither is run status: `/research` shows the judge's progress over all profiles
+and the URL of its model server.
+
+Without the setting the pages do not exist and the navigation has no Research
+link. With it, they return 503 when the tool cannot be reached, is busy or has
+no judge model (the feedback page needs none), 504 when it is too slow, and 502
+when it fails. The rest of the UI is not affected. The design is in
+`docs/research-portal.md`.
+
 ## JSON API
 
 All routes need `Authorization: Bearer <token>`.
@@ -865,6 +905,7 @@ AUTOBAHN_LISTEN=0.0.0.0:7400
 AUTOBAHN_ALLOWED_HOSTS=autobahn,autobahn.localdomain
 AUTOBAHN_METRICS_EXCLUDE_PROJECTS=KEY1,KEY2
 AUTOBAHN_UI_EXCLUDE_PROJECTS=KEY1,KEY2
+AUTOBAHN_RESEARCHER_URL=http://127.0.0.1:8095
 ```
 
 `AUTOBAHN_ALLOWED_HOSTS` is the `--allowed-host` list above.
@@ -872,6 +913,9 @@ AUTOBAHN_UI_EXCLUDE_PROJECTS=KEY1,KEY2
 `GET /metrics`, which needs no token (see `docs/design.md`).
 `AUTOBAHN_UI_EXCLUDE_PROJECTS` lists project keys the web UI hides; unset,
 it is the metrics list.
+`AUTOBAHN_RESEARCHER_URL` turns on the [research pages](#research-pages);
+leave the line out when there is no `researcher serve`, since an empty value
+stops the server from starting.
 
 The server speaks plain HTTP. On `0.0.0.0`, bearer tokens cross the network
 in cleartext, so listen there only on a trusted LAN or put a TLS-terminating

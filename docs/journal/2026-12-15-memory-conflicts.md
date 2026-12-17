@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-15
-updated: 2026-12-15
+updated: 2026-12-17
 task: AB-1082
 branch: task/ab-1082
 prs: []
@@ -69,6 +69,6 @@ Measured on `crates/autobahn-server/tests/fixtures/memory_pairs.tsv`: 58 invente
 
 ## Left to do
 
-- Memory 4 onward (`docs/memory.md` Section 10, items 4 to 13). Memory 4 is [2026-12-15-memory-mcp-tools](2026-12-15-memory-mcp-tools.md).
+- Later tasks: see [the design entry](2026-12-14-shared-memory.md).
 - `docs/memory.md` Section 5 has `get_memory` and `attention` show a pending replacement of a memory. No item of Section 10 lists the `get_memory` part, and it is not built.
 - `tasks.lease_suppress_memories` (item 5) has to leave the quoted memories out of a refusal; `Conflicts::check` writes that text.
