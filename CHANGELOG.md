@@ -201,6 +201,18 @@ package when that version is new.
   group now ends with the same next step as `select_attempt`: `select on <id>`,
   `select on <id> once it ends`, or `select on <id> once its attempt arrives,
   or start a new group` (AB-593).
+- autobahn-client: a client connected to a dispatched worker (`AUTOBAHN_WORKER`
+  set and not empty) now refuses `review_attempt`, before it reads a reviewer's
+  transcript or calls the server, like it already refused `pickup`,
+  `checkpoint`, `complete`, `dispatch`, `cancel_job` and `record_lead_usage`.
+  A worker's client carries the token its agent profile registered for
+  `autobahn-client`, which when one profile serves both interactive and
+  dispatched runs is the interactive session's, so a worker could have recorded
+  a verdict on an attempt, its own earlier ones included. The tools a worker
+  may still call are unchanged: `list_workers`, `job_status`, `wait_job`,
+  `extend_job` (its own job only), `subagent_usage` and `review_tier`. The
+  worker prompt lists `review_attempt` among the tools a worker must not call,
+  so `prompt_template_version` changes (AB-1107).
 - Attempts that belong to a group no longer go through the task, base and
   prompt pairing in `dpo_attempts.jsonl`, which would have paired replaced
   and failed attempts. Their pairs come from the group's selection (a higher
