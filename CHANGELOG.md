@@ -9,6 +9,26 @@ package when that version is new.
 
 ### Added
 
+- researcher 0.9.5: daily arXiv RSS ingest (`https://rss.arxiv.org/rss/<set>`)
+  with batched Atom API (`https://export.arxiv.org/api/query?id_list=...`)
+  enrichment (AB-1238). `scripts/daily.sh` now defaults non-stream runs to
+  `fetch --source rss` (override with `FETCH_SOURCE=oai` for OAI-PMH
+  date-range harvests, and optional space-separated `SETS` for `--set`);
+  instances configured with `from = "<URL>"` keep pulling their stream
+  unchanged. Adds `fetch --source <rss|oai>` and `--atom-batch-size <1..=100>`
+  (default `75`), `source = "rss"` in instance `config.toml` (`instance get
+  source` prints `rss`), pure RSS 2.0 and Atom 1.0 XML parsers (`rss.rs`,
+  `atom.rs`), batched Atom `id_list` enrichment (`rss_fetch.rs`, paced by
+  `--delay-secs`, enforced `>= 3` s against live `export.arxiv.org`, with
+  429/503 retry waits floored at the delay) that degrades gracefully to RSS
+  metadata when Atom is unreachable, and non-destructive SQLite upserts
+  (`Db::upsert_papers`) preserving existing non-null `license`, `submitted`,
+  `comments`, `latest_version`, and `latest_posted` values via `COALESCE`.
+  `fetch --from <YYYY-MM-DD>` retains its existing OAI-PMH backfill behavior.
+  - Library callers: `researcher::instance::Source` adds the `Rss` variant;
+    new public modules `researcher::rss`, `researcher::atom`, and
+    `researcher::rss_fetch`, plus `researcher::db::PaperUpsert` and
+    `Db::upsert_papers`.
 - autobahn-server: `autobahn-admin propose-tasks --label <LABEL> [--project <KEY>] [--dry-run]`
   marks existing open tasks (`backlog` or `ready`) carrying `<LABEL>`, created
   by an actor with `files_flags` on, with `proposed = 0`, no `task_accepted`

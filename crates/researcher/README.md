@@ -13,7 +13,10 @@ Run the commands in this file from `crates/researcher/`. cargo builds into
 ```sh
 cargo build --release -p researcher
 
-# Harvest the cs set for a date range (datestamp days, UTC).
+# Harvest today's cs announcement from arXiv RSS with Atom API enrichment.
+../../target/release/researcher --db data/researcher.db fetch --source rss
+
+# Harvest the cs set for a date range over OAI-PMH (datestamp days, UTC).
 ../../target/release/researcher --db data/researcher.db fetch \
     --from 2026-11-01 --until 2026-12-07
 
@@ -29,7 +32,57 @@ or the database of the instance given with `--instance` (see Instances).
 
 ## How harvesting works
 
-`fetch` uses arXiv's OAI-PMH endpoint (`https://oaipmh.arxiv.org/oai`) in the
+`fetch` supports two arXiv metadata sources — daily RSS with Atom API
+enrichment (`--source rss`, or `source = "rss"` in an instance's
+`config.toml`) and date-range OAI-PMH harvesting (`--source oai`, the default
+when `--source` and `source` are omitted) — as well as pulling from another
+instance's `serve` (`--from <URL>` or `from = "<URL>"`).
+
+### Daily RSS ingest with Atom API enrichment (`--source rss`)
+
+`fetch --source rss` fetches `https://rss.arxiv.org/rss/<set>` for each
+`--set` (default `cs`), deduplicates paper IDs across sets, and enriches them
+in batches through arXiv's Atom API
+(`https://export.arxiv.org/api/query?id_list=...&max_results=...`, default
+`--atom-batch-size 75`, valid `1..=100`). Atom requests are paced by at least
+`--delay-secs` (default `3`, enforced `>= 3` against live `export.arxiv.org`),
+and retry waits on HTTP 429/503 are floored at that delay even when the server
+sends `Retry-After: 0`.
+
+RSS items supply the daily announcement list (`new`, `replace`, `cross`,
+`replace-cross`), categories, and license URI (`<dc:rights>`), while Atom
+enrichment adds exact v1 submission time (`<published>`), latest revision time
+(`<updated>`), comments (`<arxiv:comment>`), and UTF-8 author names without
+affiliations. If the Atom API fails or times out, `fetch --source rss` logs a
+warning, stops issuing further Atom requests once the endpoint is unreachable,
+persists the RSS metadata (giving `new` and `v1` `cross` items the feed's
+`pubDate` as a fallback `submitted` timestamp so `match judge` still runs),
+and exits 0. Existing non-null `license`, `submitted`, `comments`,
+`latest_version`, and `latest_posted` columns are preserved on upsert via
+`COALESCE` (and a fallback RSS `submitted` never overwrites an existing
+non-null `submitted`), so a richer OAI-PMH row is never downgraded to `NULL`.
+
+RSS set naming follows `rss.arxiv.org`: archive names (`cs`, `stat`, `math`,
+`astro-ph`, ...), single categories (`cs.DC`), or `+`-joined specs
+(`cs+stat`). OAI-PMH colon specs (`cs:cs:DC`, `physics:astro-ph`) are
+translated to RSS syntax automatically. Note that `physics` on `rss.arxiv.org`
+selects the `physics.*` archive only, not the full OAI-PMH physics group
+(`astro-ph`, `cond-mat`, `quant-ph`, etc. are separate RSS archives).
+
+Interaction with `harvests` and portal heatmaps: each RSS set fetch writes a
+row in `harvests` for `(set, announce_day)` with `as_of` set to the feed's
+`lastBuildDate` (or `NULL` with an error note if Atom enrichment degraded or
+items were skipped), without ever downgrading an existing `DayState::Final`
+OAI-PMH row. Because `as_of` is the announcement day itself (0 days after
+`day`, less than `--refresh-days 3`), RSS-only days remain `Unrefreshed` in
+`harvests`: a subsequent OAI-PMH backfill (`fetch --source oai`) knows to
+refresh them (capturing deleted-record tombstones), and `portal.rs` /
+`researcher serve` heatmaps report those days as `harvest pending` until
+OAI-PMH finalizes them (while still plotting all papers, counts, and flags).
+
+### OAI-PMH date-range harvesting (`--source oai`)
+
+`fetch` (default, or `--source oai`) uses arXiv's OAI-PMH endpoint (`https://oaipmh.arxiv.org/oai`) in the
 `arXivRaw` format, one datestamp day per request series, following resumption
 tokens to the end of each day.
 
@@ -571,10 +624,13 @@ lock is left to that run. A skipped post is tried again every
 `POST_RETRY_WAIT` seconds (default 30), 21 tries in all, the last about 10
 minutes after the first; a post still skipped then is logged. Neither skip
 makes the run fail. `POST_RETRY_WAIT` must be a whole number, or the run
-exits 1 before the fetch. The fetch
-harvests each datestamp day from 60 days ago through today that is not yet
-final; a final day costs no request. A day before the window that was left
-incomplete is not retried; `fetch` with no `--from` retries it. The judge
+exits 1 before the fetch. For non-stream runs, `daily.sh` defaults to
+`fetch --source rss` (`FETCH_SOURCE=rss`, with optional space-separated `SETS`
+passed as repeated `--set` flags) so daily announcements are ingested from
+`rss.arxiv.org` with Atom enrichment without failing when OAI-PMH is down.
+Set `FETCH_SOURCE=oai` to run an OAI-PMH harvest (`fetch --source oai --from
+<60 days ago>`) instead; instances whose `config.toml` sets `from = "<URL>"`
+continue to pull from that stream unchanged. The judge
 takes papers first posted from 60 days ago, or from `START` if that is
 later, through today, and skips pairs already judged. A run therefore
 catches up after a host that was off for up to 60 days, and judges papers
@@ -1028,8 +1084,9 @@ profiles = "profiles"
 digest = "digest"
 logs = "logs"
 
-# Where fetch gets papers: omitted, or source = "oai", harvests arXiv;
-# from = "<URL>" pulls another instance's stream instead.
+# Where fetch gets papers: omitted, or source = "oai", harvests arXiv over
+# OAI-PMH; source = "rss" ingests daily RSS announcements with Atom API
+# enrichment; from = "<URL>" pulls another instance's stream instead.
 from = "http://producer.example:8095"
 
 [judge]
