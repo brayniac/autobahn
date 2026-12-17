@@ -9173,10 +9173,10 @@ the sweeper (`tasks.rs`), and group handoffs (`handoffs.rs`). So is task 2
 kinds (`selections.rs`), and task 3 (AB-537): group dispatch, the resume
 pass, the group cancel and `sibling_refs` in the client
 (`crates/autobahn-client/src/groups.rs` and `sibling_refs.rs`). Task 4
-(AB-538, re-run and added slots in the client), task 6 (AB-540, export), and
-task 7 (AB-541, web UI) and task 5 (AB-539, client `select_attempt` and
-`complete`'s group branch deletes) are implemented. Task 8 (the skills) is
-not. The text moved here from `docs/attempt-groups.md`
+(AB-538, re-run and added slots in the client), task 5 (AB-539, client
+`select_attempt` and `complete`'s group branch deletes), task 6 (AB-540,
+export), task 7 (AB-541, web UI), and task 8 (AB-542, the skills) are
+implemented. The text moved here from `docs/attempt-groups.md`
 (AB-518, PR #152). Bare file names are `dispatch.rs`, `supervisor.rs` and
 `complete.rs` in `crates/autobahn-client/src`, `tasks.rs`, `handoffs.rs`,
 `training.rs`, `attention.rs` and `groups.rs` in
