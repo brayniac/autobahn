@@ -192,6 +192,38 @@ fn without_the_variable_review_attempt_is_not_refused() {
     }
 }
 
+fn select_calls() -> Vec<(&'static str, Value)> {
+    vec![(
+        "select_attempt",
+        json!({
+            "group": "g19a2b3c4-100-1-0a1b2c3d",
+            "chosen": null,
+            "reason": "neither passed",
+            "model": "claude-opus-5-5",
+        }),
+    )]
+}
+
+#[test]
+fn a_dispatched_worker_cannot_select_an_attempt() {
+    let r = run(Some("job-1"), &select_calls());
+    let t = text(&r[0]);
+    assert_eq!(r[0]["isError"], true, "{t}");
+    assert!(
+        t.contains("started by dispatch") && t.contains("select_attempt") && t.contains("job-1"),
+        "{t}"
+    );
+    assert!(!t.contains("connection"), "{t}");
+}
+
+#[test]
+fn without_the_variable_select_attempt_is_not_refused() {
+    let r = run(None, &select_calls());
+    let t = text(&r[0]);
+    assert_eq!(r[0]["isError"], true, "{t}");
+    assert!(!t.contains("started by dispatch"), "{t}");
+}
+
 const CONFIG: &str = r#"
 dispatch_policy = "POLICYTEXT after one rejection, dispatch to claude"
 

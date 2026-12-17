@@ -9,6 +9,25 @@ package when that version is new.
 
 ### Added
 
+- autobahn-client: `select_attempt` MCP tool calling the server's
+  `select_attempt` (defaulting `agent` to the client's `--agent`, preferring
+  Codex's `_meta["x-codex-turn-metadata"].model` when present, refused in a
+  dispatched worker, and deleting no branches), and attempt-group branch
+  cleanup in `complete` with state `done` (AB-539). Once the task's newest
+  counting group (ignoring a newer group abandoned with no attempt and every
+  remaining slot canceled) has a selection and the chosen attempt's branch is
+  in the remote's default branch (or the selection chose no attempt),
+  `complete` deletes the chosen branch and all not-chosen group branches
+  (`task/<ref>-<group id>-<job id>`) across the task's groups on the remote
+  (with `--force-with-lease` against each not-chosen attempt's recorded commit,
+  keeping any branch that moved with a warning), locally, and their clean job
+  worktrees (including detached worktrees whose `HEAD` has no unpushed commits
+  beyond the attempt). When no selection exists, or while the chosen branch is
+  not yet in the default branch, all group branches are kept and named in
+  `git.warnings`.
+  - Library callers: `autobahn_client::complete::Cleanup` adds the public field
+    `deleted_remote_group_branches: Vec<String>`, and `SelectionAck` moves to
+    `autobahn-types` (re-exported by `autobahn_server::model`).
 - autobahn-server: research portal P2b (`docs/research-portal.md` Section 6
   item 3, AB-1232). Mounts `/research/papers` and `/research/papers.json`
   when `--researcher-url` is configured (`web/research-papers.html`,

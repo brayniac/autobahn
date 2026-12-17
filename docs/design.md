@@ -2800,7 +2800,8 @@ command (`--no-mcp`, `--no-skills`) has no MCP servers or skills: job
 Headless-worker guard. After the allowlist is applied, dispatch sets
 `AUTOBAHN_WORKER=<job id>` in the worker's environment. An autobahn-client
 started with that variable set refuses `pickup`, `checkpoint`, `complete`,
-`dispatch`, `cancel_job`, `record_lead_usage` and `review_attempt`, each
+`dispatch`, `cancel_job`, `record_lead_usage`, `review_attempt` and
+`select_attempt`, each
 with an error saying the process was started by dispatch. The others
 (`list_workers`, `job_status`, `wait_job`, `extend_job` for the worker's own
 job, `subagent_usage` and `review_tier`) still work: they are read-only
@@ -2820,7 +2821,8 @@ another task succeeds at the server. The guard refuses each of them before
 any git, transcript or server call.
 
 The guard does not stop a worker calling the HTTP server's `claim_task`,
-`write_handoff`, `release_task`, `complete_task` or `review_attempt`
+`write_handoff`, `release_task`, `complete_task`, `review_attempt` or
+`select_attempt`
 directly; only the worker prompt, the server's lease checks, and (when the
 same actor holds the token) the server's own-attempt check do that. It also depends on
 the variable reaching the client, which happens only if the agent passes
@@ -9172,8 +9174,9 @@ kinds (`selections.rs`), and task 3 (AB-537): group dispatch, the resume
 pass, the group cancel and `sibling_refs` in the client
 (`crates/autobahn-client/src/groups.rs` and `sibling_refs.rs`). Task 4
 (AB-538, re-run and added slots in the client), task 6 (AB-540, export), and
-task 7 (AB-541, web UI) are implemented. Tasks 5 (`select_attempt` in the
-client) and 8 (the skills) are not. The text moved here from `docs/attempt-groups.md`
+task 7 (AB-541, web UI) and task 5 (AB-539, client `select_attempt` and
+`complete`'s group branch deletes) are implemented. Task 8 (the skills) is
+not. The text moved here from `docs/attempt-groups.md`
 (AB-518, PR #152). Bare file names are `dispatch.rs`, `supervisor.rs` and
 `complete.rs` in `crates/autobahn-client/src`, `tasks.rs`, `handoffs.rs`,
 `training.rs`, `attention.rs` and `groups.rs` in
@@ -9315,7 +9318,7 @@ Where `selections.rs` adds to or settles "Choosing":
   for groups created in the same millisecond; `get_group`
   returns `{group, attempts, selection}`.
 
-### As built: the client (AB-537, AB-538)
+### As built: the client (AB-537, AB-538, AB-539)
 
 Where the client, and the server changes made with it, add to or settle the
 design text below:
@@ -9392,6 +9395,33 @@ design text below:
   exposes MCP tools only to `codemode` scripts, whose result lists the calls
   the script made in `details.calls`. Such a result is `server` when every
   call was to a listed server, else `other`.
+- `select_attempt` on `autobahn-client` (AB-539) forwards to the server's
+  `select_attempt`, defaulting `agent` to the client's `--agent`, taking
+  Codex's `_meta["x-codex-turn-metadata"].model` over the `model` argument
+  when present, refusing in a dispatched worker (`refuse_in_worker`), and
+  deleting no branches. `SelectionAck` moved to `autobahn-types` and is
+  re-exported by `autobahn_server::model`.
+- `complete` with state `done` (AB-539) reads the task's attempt groups
+  (`list_groups` and `get_group`), ignoring newer groups that never ran
+  (`abandoned`, no attempt, every remaining slot `canceled`), matching the
+  server's `newer_group` rule. Single-job branch cleanup skips
+  `task/<ref>-<group id>-<job id>` branches. When the newest counting group
+  has no selection, or when groups cannot be read, all group branches and
+  worktrees are kept with warnings. When a selection chooses an attempt, its
+  remote branch is deleted only when its work is in the default branch (by the
+  same ancestor, `merge-tree` and `gh` PR tests as `task/<ref>`), and
+  not-chosen group branches (across all groups of the task), local group
+  branches and clean job worktrees (including detached worktrees left by
+  `forget_group_branch`, keeping any detached worktree whose `HEAD` has
+  unpushed commits beyond the attempt not in the default branch) are deleted
+  only once the chosen branch is in the
+  default branch (including when the chosen remote branch was already deleted
+  on PR merge). Not-chosen remote branches are deleted with
+  `--force-with-lease=<branch>:<attempt commit>`, keeping any branch that
+  moved since the attempt was recorded with a warning. When the newest
+  selection chose no attempt (`chosen: null`), all group branches are
+  not-chosen and deleted on `complete(done)`. Deleted remote group branches
+  are listed in `Cleanup.deleted_remote_group_branches`.
 
 ### What happens today
 
