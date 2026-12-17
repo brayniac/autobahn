@@ -1,6 +1,7 @@
 //! Harvest arXiv metadata over OAI-PMH into SQLite, and mirror the PDFs of
 //! chosen categories from arXiv's GCS bucket.
 
+pub mod api;
 pub mod autobahn;
 pub mod db;
 pub mod digest;

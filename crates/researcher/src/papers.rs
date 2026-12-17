@@ -13,15 +13,19 @@
 use anyhow::{Context, Result, bail};
 use chrono::NaiveDate;
 use rusqlite::{ToSql, params, params_from_iter};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use crate::db::Db;
-use crate::judge::Prompt;
-use crate::portal::{PageContext, Portal, context, current, decode, encode, esc, head, parse_day};
+use crate::portal::{
+    LoadedProfile, Portal, ProfileInfo, context, current_prompts, decode, encode, esc, head,
+    parse_day,
+};
 
 /// Papers on one page.
 pub const PAGE_PAPERS: usize = 50;
+/// Maximum `page_size` honoured by `/api/v1/papers`.
+pub const MAX_API_PAGE_PAPERS: usize = 100;
 /// The longest title or author search, in bytes.
 pub const MAX_SEARCH: usize = 200;
 
@@ -119,23 +123,65 @@ fn like(word: &str) -> String {
     out
 }
 
-struct Paper {
-    id: String,
-    submitted: String,
-    title: String,
-    authors: String,
-    abstract_text: String,
-    primary: String,
-    /// The other categories.
-    others: Vec<String>,
-    verdicts: Vec<Verdict>,
+/// Options for [`papers_data`].
+#[derive(Debug, Clone)]
+pub(crate) struct PapersOptions {
+    pub(crate) query: PapersQuery,
+    pub(crate) page_size: usize,
+    pub(crate) include_categories: bool,
+    pub(crate) exclude_projects: BTreeSet<String>,
+    pub(crate) include_task_refs: bool,
 }
 
-struct Verdict {
-    profile: String,
-    verdict: String,
+/// One flagged (`strong` or `weak`) verdict on a paper.
+#[derive(Debug, Clone)]
+pub(crate) struct PaperVerdict {
+    pub(crate) profile: String,
+    /// The profile's configured `[autobahn]` key, or `None`.
+    pub(crate) project: Option<String>,
+    pub(crate) verdict: String,
     /// The mechanism sentence, or the reason for verdicts stored before it
     /// was asked for.
+    pub(crate) summary: String,
+    pub(crate) task_ref: Option<String>,
+}
+
+/// One paper item shared between HTML `/papers` and `GET /api/v1/papers`.
+#[derive(Debug, Clone)]
+pub(crate) struct PaperItem {
+    pub(crate) id: String,
+    pub(crate) submitted: String,
+    pub(crate) submitted_day: String,
+    pub(crate) title: String,
+    pub(crate) authors: String,
+    pub(crate) abstract_text: String,
+    pub(crate) primary_category: String,
+    /// The other categories.
+    pub(crate) other_categories: Vec<String>,
+    /// Flagged (`strong`, then `weak`) verdicts under current prompts of visible profiles.
+    pub(crate) verdicts: Vec<PaperVerdict>,
+    /// Visible profiles whose current-prompt verdict is `none`.
+    pub(crate) none_profiles: Vec<String>,
+    /// Visible profiles with no current-prompt verdict for this paper.
+    pub(crate) unjudged_profiles: Vec<String>,
+}
+
+/// Structured papers page data shared between HTML `/papers` and `GET /api/v1/papers`.
+#[derive(Debug, Clone)]
+pub(crate) struct PapersData {
+    pub(crate) model: String,
+    pub(crate) profiles: Vec<ProfileInfo>,
+    pub(crate) categories: Vec<String>,
+    pub(crate) category_matched: bool,
+    pub(crate) page: usize,
+    pub(crate) page_size: usize,
+    pub(crate) has_more: bool,
+    pub(crate) items: Vec<PaperItem>,
+}
+
+struct RawVerdict {
+    profile: String,
+    verdict: String,
     summary: String,
 }
 
@@ -157,7 +203,13 @@ fn categories(db: &Db) -> Result<Vec<String>> {
 /// One page of the papers that match `q`, newest first, and whether more
 /// follow. Deleted papers and papers with no title are left out.
 /// `category` is `q.category` as the database spells it.
-fn search(db: &Db, q: &PapersQuery, category: Option<&str>) -> Result<(Vec<Paper>, bool)> {
+fn search(
+    db: &Db,
+    q: &PapersQuery,
+    category: Option<&str>,
+    page_size: usize,
+) -> Result<(Vec<PaperItem>, bool)> {
+    let page_size = page_size.max(1);
     let mut sql = String::from(
         "SELECT p.id, coalesce(p.submitted, ''), p.title, coalesce(p.authors, ''),
                 coalesce(p.abstract, ''), coalesce(p.primary_category, '')
@@ -184,33 +236,81 @@ fn search(db: &Db, q: &PapersQuery, category: Option<&str>) -> Result<(Vec<Paper
         args.push(Box::new(format!("{d}~")));
     }
     sql.push_str(" AND p.deleted = 0 ORDER BY p.submitted DESC, p.id DESC LIMIT ? OFFSET ?");
-    args.push(Box::new(PAGE_PAPERS as i64 + 1));
-    let skip = (q.page.unwrap_or(1) - 1).saturating_mul(PAGE_PAPERS);
+    args.push(Box::new(page_size as i64 + 1));
+    let skip = (q.page.unwrap_or(1) - 1).saturating_mul(page_size);
     args.push(Box::new(i64::try_from(skip).unwrap_or(i64::MAX)));
     let mut stmt = db.conn.prepare_cached(&sql)?;
     let mut papers = stmt
         .query_map(params_from_iter(args), |r| {
-            Ok(Paper {
+            let submitted: String = r.get(1)?;
+            let submitted_day = submitted.get(..10).unwrap_or(&submitted).to_string();
+            Ok(PaperItem {
                 id: r.get(0)?,
-                submitted: r.get(1)?,
+                submitted,
+                submitted_day,
                 title: r.get(2)?,
                 authors: r.get(3)?,
                 abstract_text: r.get(4)?,
-                primary: r.get(5)?,
-                others: Vec::new(),
+                primary_category: r.get(5)?,
+                other_categories: Vec::new(),
                 verdicts: Vec::new(),
+                none_profiles: Vec::new(),
+                unjudged_profiles: Vec::new(),
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let more = papers.len() > PAGE_PAPERS;
-    papers.truncate(PAGE_PAPERS);
+    let more = papers.len() > page_size;
+    papers.truncate(page_size);
     Ok((papers, more))
 }
 
-/// Fill in each paper's other categories, and its verdicts from `model`
-/// under the current prompts.
-fn fill(db: &Db, papers: &mut [Paper], model: &str, prompts: &[Prompt]) -> Result<()> {
-    let current = current(prompts);
+/// Batch lookup of posted task refs for a page of papers (`IN (paper_ids)`).
+fn posted_task_refs(db: &Db, papers: &[PaperItem]) -> Result<HashMap<(String, String), String>> {
+    if papers.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders = vec!["?"; papers.len()].join(", ");
+    let sql = format!(
+        "SELECT paper_id, profile, task_ref
+         FROM posted
+         WHERE paper_id IN ({placeholders}) AND task_ref IS NOT NULL"
+    );
+    let mut stmt = db.conn.prepare(&sql)?;
+    let ids = papers.iter().map(|p| p.id.as_str());
+    let rows = stmt.query_map(params_from_iter(ids), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (paper_id, profile, task_ref) = row?;
+        out.insert((paper_id, profile), task_ref);
+    }
+    Ok(out)
+}
+
+/// Fill in each paper's other categories, current-prompt verdicts across
+/// visible `profiles`, and (when requested) posted task refs.
+fn fill(
+    db: &Db,
+    papers: &mut [PaperItem],
+    model: &str,
+    profiles: &[LoadedProfile],
+    include_task_refs: bool,
+) -> Result<()> {
+    let current = current_prompts(profiles);
+    let projects: HashMap<&str, Option<&str>> = profiles
+        .iter()
+        .map(|p| (p.prompt.profile.as_str(), p.project.as_deref()))
+        .collect();
+    let task_refs = if include_task_refs && !profiles.is_empty() {
+        posted_task_refs(db, papers)?
+    } else {
+        HashMap::new()
+    };
     let mut cats = db.conn.prepare_cached(
         "SELECT category FROM paper_categories WHERE paper_id = ?1 ORDER BY category",
     )?;
@@ -221,44 +321,117 @@ fn fill(db: &Db, papers: &mut [Paper], model: &str, prompts: &[Prompt]) -> Resul
     for p in papers {
         for c in cats.query_map(params![p.id], |r| r.get::<_, String>(0))? {
             let c = c?;
-            if c != p.primary {
-                p.others.push(c);
+            if c != p.primary_category {
+                p.other_categories.push(c);
             }
+        }
+        if profiles.is_empty() {
+            continue;
         }
         let rows = verdicts.query_map(params![p.id, model], |r| {
             Ok((
                 r.get::<_, String>(1)?,
-                Verdict {
+                RawVerdict {
                     profile: r.get(0)?,
                     verdict: r.get(2)?,
                     summary: r.get(3)?,
                 },
             ))
         })?;
+        let mut raw = Vec::new();
         for row in rows {
             let (prompt, v) = row?;
             if current.get(v.profile.as_str()) == Some(&prompt.as_str()) {
-                p.verdicts.push(v);
+                raw.push(v);
+            }
+        }
+        for verdict in ["strong", "weak"] {
+            for v in raw.iter().filter(|v| v.verdict == verdict) {
+                let project = projects
+                    .get(v.profile.as_str())
+                    .and_then(|k| k.map(str::to_string));
+                let task_ref = task_refs.get(&(p.id.clone(), v.profile.clone())).cloned();
+                p.verdicts.push(PaperVerdict {
+                    profile: v.profile.clone(),
+                    project,
+                    verdict: v.verdict.clone(),
+                    summary: v.summary.clone(),
+                    task_ref,
+                });
+            }
+        }
+        let by_profile: HashMap<&str, &str> = raw
+            .iter()
+            .map(|v| (v.profile.as_str(), v.verdict.as_str()))
+            .collect();
+        for lp in profiles {
+            let name = lp.prompt.profile.as_str();
+            match by_profile.get(name) {
+                Some(&("strong" | "weak")) => {}
+                Some(_) => p.none_profiles.push(name.to_string()),
+                None => p.unjudged_profiles.push(name.to_string()),
             }
         }
     }
     Ok(())
 }
 
+/// Query and assemble structured papers data for both `/papers` and `/api/v1/papers`.
+pub(crate) fn papers_data(db: &Db, portal: &Portal, opts: &PapersOptions) -> Result<PapersData> {
+    let ctx = context(portal, &opts.exclude_projects)?;
+    let (returned_categories, category_matched, canonical_cat) =
+        if opts.include_categories || opts.query.category.is_some() {
+            let all = categories(db)?;
+            let matched = opts
+                .query
+                .category
+                .as_ref()
+                .map(|c| all.iter().find(|a| a.eq_ignore_ascii_case(c)).cloned());
+            let category_matched = !matches!(matched, Some(None));
+            let canonical_cat = matched.flatten();
+            let returned = if opts.include_categories {
+                all
+            } else {
+                Vec::new()
+            };
+            (returned, category_matched, canonical_cat)
+        } else {
+            (Vec::new(), true, None)
+        };
+    let (mut items, has_more) = if !category_matched {
+        (Vec::new(), false)
+    } else {
+        search(db, &opts.query, canonical_cat.as_deref(), opts.page_size)?
+    };
+    fill(
+        db,
+        &mut items,
+        ctx.model,
+        &ctx.profiles,
+        opts.include_task_refs,
+    )?;
+    Ok(PapersData {
+        model: ctx.model.to_string(),
+        profiles: ctx.profile_infos(),
+        categories: returned_categories,
+        category_matched,
+        page: opts.query.page.unwrap_or(1),
+        page_size: opts.page_size,
+        has_more,
+        items,
+    })
+}
+
 /// Render the page `q` asks for.
 pub(crate) fn page(db: &Db, portal: &Portal, q: &PapersQuery) -> Result<String> {
-    let PageContext { model, prompts, .. } = context(portal)?;
-    let all = categories(db)?;
-    let category = q
-        .category
-        .as_ref()
-        .map(|c| all.iter().find(|a| a.eq_ignore_ascii_case(c)));
-    let (mut papers, more) = match category {
-        // No paper is in the category asked for.
-        Some(None) => (Vec::new(), false),
-        _ => search(db, q, category.flatten().map(String::as_str))?,
+    let opts = PapersOptions {
+        query: q.clone(),
+        page_size: PAGE_PAPERS,
+        include_categories: true,
+        exclude_projects: BTreeSet::new(),
+        include_task_refs: false,
     };
-    fill(db, &mut papers, model, &prompts)?;
+    let data = papers_data(db, portal, &opts)?;
 
     let mut h = head("researcher: papers", false);
     let _ = write!(
@@ -266,13 +439,13 @@ pub(crate) fn page(db: &Db, portal: &Portal, q: &PapersQuery) -> Result<String> 
         "<p><a href=\"/\">Progress</a></p>\n<h1>Papers</h1>\n\
          <p class=meta>Newest submission (v1, UTC) first. Verdicts are those of model {} \
          under the current prompts of {} profiles.</p>\n",
-        esc(model),
-        prompts.len()
+        esc(&data.model),
+        data.profiles.len()
     );
-    form(&mut h, q, &all);
-    let page = q.page.unwrap_or(1);
-    if papers.is_empty() {
-        h.push_str(if matches!(category, Some(None)) {
+    form(&mut h, q, &data.categories);
+    let page = data.page;
+    if data.items.is_empty() {
+        h.push_str(if !data.category_matched {
             "<p class=count>No stored paper is in that category.</p>\n"
         } else if page > 1 {
             "<p class=count>No papers on this page.</p>\n"
@@ -281,11 +454,11 @@ pub(crate) fn page(db: &Db, portal: &Portal, q: &PapersQuery) -> Result<String> 
         });
     }
     h.push_str("<ul class=papers>\n");
-    for p in &papers {
-        item(&mut h, p, &prompts);
+    for p in &data.items {
+        item(&mut h, p, data.profiles.len());
     }
     h.push_str("</ul>\n");
-    if page > 1 || more {
+    if page > 1 || data.has_more {
         h.push_str("<nav class=pages>");
         let link = |n: usize| {
             let q = PapersQuery {
@@ -298,7 +471,7 @@ pub(crate) fn page(db: &Db, portal: &Portal, q: &PapersQuery) -> Result<String> 
             let _ = write!(h, "<a rel=prev href=\"{}\">Previous</a> ", link(page - 1));
         }
         let _ = write!(h, "Page {page}");
-        if more {
+        if data.has_more {
             let _ = write!(h, " <a rel=next href=\"{}\">Next</a>", link(page + 1));
         }
         h.push_str("</nav>\n");
@@ -339,7 +512,7 @@ fn form(h: &mut String, q: &PapersQuery, categories: &[String]) {
     );
 }
 
-fn item(h: &mut String, p: &Paper, prompts: &[Prompt]) {
+fn item(h: &mut String, p: &PaperItem, profiles_len: usize) {
     let _ = write!(
         h,
         "<li class=paper data-paper=\"{id}\"><a href=\"https://arxiv.org/abs/{id}\">{title}</a><br>\n\
@@ -348,10 +521,10 @@ fn item(h: &mut String, p: &Paper, prompts: &[Prompt]) {
         id = esc(&p.id),
         title = esc(&p.title),
         authors = esc(&p.authors),
-        day = esc(p.submitted.get(..10).unwrap_or(&p.submitted)),
-        primary = esc(&p.primary),
+        day = esc(&p.submitted_day),
+        primary = esc(&p.primary_category),
         others = p
-            .others
+            .other_categories
             .iter()
             .map(|c| format!(" {}", esc(c)))
             .collect::<String>(),
@@ -364,37 +537,21 @@ fn item(h: &mut String, p: &Paper, prompts: &[Prompt]) {
         );
     }
     h.push_str("<ul class=verdicts>\n");
-    // Strong, then weak, each with its summary; the rest on one line.
-    for verdict in ["strong", "weak"] {
-        for v in p.verdicts.iter().filter(|v| v.verdict == verdict) {
-            let _ = writeln!(
-                h,
-                "<li class=\"verdict {verdict}\" data-profile=\"{profile}\">{verdict} for \
-                 <b>{profile}</b>: <span class=summary>{}</span></li>",
-                esc(&v.summary),
-                profile = esc(&v.profile),
-            );
-        }
-    }
-    let by_profile: HashMap<&str, &str> = p
-        .verdicts
-        .iter()
-        .map(|v| (v.profile.as_str(), v.verdict.as_str()))
-        .collect();
-    let mut none = Vec::new();
-    let mut unjudged = Vec::new();
-    for prompt in prompts {
-        match by_profile.get(prompt.profile.as_str()) {
-            Some(&("strong" | "weak")) => {}
-            Some(_) => none.push(prompt.profile.as_str()),
-            None => unjudged.push(prompt.profile.as_str()),
-        }
+    for v in &p.verdicts {
+        let _ = writeln!(
+            h,
+            "<li class=\"verdict {verdict}\" data-profile=\"{profile}\">{verdict} for \
+             <b>{profile}</b>: <span class=summary>{}</span></li>",
+            esc(&v.summary),
+            verdict = esc(&v.verdict),
+            profile = esc(&v.profile),
+        );
     }
     for (class, label, names) in [
-        ("none", "none for", none),
-        ("unjudged", "not judged for", unjudged),
+        ("none", "none for", &p.none_profiles),
+        ("unjudged", "not judged for", &p.unjudged_profiles),
     ] {
-        if names.len() == prompts.len() && class == "unjudged" {
+        if names.len() == profiles_len && class == "unjudged" {
             h.push_str("<li class=\"unjudged meta\">not judged</li>\n");
         } else if !names.is_empty() {
             let _ = writeln!(

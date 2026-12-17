@@ -58,6 +58,27 @@ package when that version is new.
 
 ### Added
 
+- researcher 0.9.4: `researcher serve` adds a read-only versioned JSON API
+  (`GET /api/v1/health`, `/api/v1/overview`, `/api/v1/day/{date}`, and
+  `/api/v1/papers`; AB-1229, `docs/research-portal.md` Sections 2.1–2.4)
+  sharing structured query/filter/sort builders with the existing standalone
+  HTML pages (`/`, `/days`, `/day/<date>`, `/papers`). Every `/api/v1/*`
+  response carries `"api_version": 1`; non-2xx responses return a standard JSON
+  error envelope distinguishing `not_found` (missing resource) from
+  `unknown_route` (unrecognized `/api/v1/*` path), alongside `bad_request`,
+  `no_model`, `method_not_allowed`, `timeout`, `busy` (with `Retry-After: 1`),
+  and `internal`. Profile-bearing endpoints serialize nullable `"project":
+  string | null` (never substituting the profile name when `autobahn` is unset),
+  support case-insensitive `exclude_projects` filtering before totals, daily
+  counts, judge activity, pagination, verdicts, `none_profiles`, and
+  `unjudged_profiles`, and include `feedback` on overview/day flags and batched
+  `task_ref` lookups on flagged `/api/v1/papers` verdicts. `stream::Server` is
+  hardened with `rusqlite`'s `hooks` feature, `8` worker threads (up from `4`)
+  with a `4`-slot concurrency cap on heavy portal/API queries (leaving threads
+  free for `/stream` and `/api/v1/health`), panic-safe per-request SQLite
+  `progress_handler` deadlines (`9 s` for overview/papers, `4.5 s` for day ->
+  `504 timeout`), and a `5 s` API `busy_timeout` (`503 busy`), unconditionally
+  cleared and restored to `30 s` after `catch_unwind` returns.
 - autobahn-client: shared memory delivery in `pickup` and `dispatch`, gated off
   by default behind `[memory] enabled = false` in `client.toml` (AB-1086;
   `docs/memory.md` Sections 4, 6 and 10 item 7). With it off, no request is
@@ -206,6 +227,16 @@ package when that version is new.
 
 ### Changed
 
+- autobahn-server: `list_groups` now returns attempt groups in insertion order
+  (`rowid DESC`), matching `get_task`, `select_attempt` and `add_group_jobs`,
+  so a clock step back or two groups created in the same millisecond no longer
+  reorder it (AB-593).
+- autobahn-server: `select_attempt` on an abandoned group with no attempt now
+  names the earlier group that takes a selection when no live or newer counting
+  group blocks it, and `add_group_jobs` refusing to reopen an older `finished`
+  group now ends with the same next step as `select_attempt`: `select on <id>`,
+  `select on <id> once it ends`, or `select on <id> once its attempt arrives,
+  or start a new group` (AB-593).
 - autobahn-client: a client connected to a dispatched worker (`AUTOBAHN_WORKER`
   set and not empty) now refuses `review_attempt`, before it reads a reviewer's
   transcript or calls the server, like it already refused `pickup`,
