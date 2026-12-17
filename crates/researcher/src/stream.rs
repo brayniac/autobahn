@@ -47,8 +47,9 @@ const API_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// SQLite `progress_handler` deadline for `/api/v1/overview`, `/api/v1/papers`,
 /// and the corresponding standalone HTML pages.
 const OVERVIEW_PAPERS_TIMEOUT: Duration = Duration::from_millis(9_000);
-/// SQLite `progress_handler` deadline for `/api/v1/day/*` and `/day/*`.
-const DAY_TIMEOUT: Duration = Duration::from_millis(4_500);
+/// SQLite `progress_handler` deadline for `/api/v1/day/*`, `/api/v1/papers/*`,
+/// `/api/v1/digest`, `/api/v1/feedback`, and `/day/*`.
+const SHORT_API_TIMEOUT: Duration = Duration::from_millis(4_500);
 /// SQLite VM opcodes between `progress_handler` deadline checks.
 const PROGRESS_HANDLER_STEPS: c_int = 10_000;
 
@@ -56,7 +57,7 @@ const PROGRESS_HANDLER_STEPS: c_int = 10_000;
 struct RequestLimits {
     heavy_limit: usize,
     overview_papers_timeout: Duration,
-    day_timeout: Duration,
+    short_timeout: Duration,
     api_busy_timeout: Duration,
     progress_steps: c_int,
 }
@@ -66,7 +67,7 @@ impl Default for RequestLimits {
         Self {
             heavy_limit: MAX_HEAVY_QUERIES,
             overview_papers_timeout: OVERVIEW_PAPERS_TIMEOUT,
-            day_timeout: DAY_TIMEOUT,
+            short_timeout: SHORT_API_TIMEOUT,
             api_busy_timeout: API_BUSY_TIMEOUT,
             progress_steps: PROGRESS_HANDLER_STEPS,
         }
@@ -596,14 +597,22 @@ fn respond(
                 send_json(request, &url, started, resp)
             }
             ApiRoute::Unknown => send_json(request, &url, started, api::unknown_route(path)),
-            ApiRoute::Overview | ApiRoute::Papers | ApiRoute::Day(_) => {
+            ApiRoute::Overview
+            | ApiRoute::Papers
+            | ApiRoute::Day(_)
+            | ApiRoute::PaperDetail(_)
+            | ApiRoute::Digest
+            | ApiRoute::Feedback => {
                 let Some(_slot) = slots.try_acquire() else {
                     let resp = api::busy("too many concurrent portal queries; retry shortly");
                     let _ = send_json(request, &url, started, resp);
                     return;
                 };
                 let timeout = match api_route {
-                    ApiRoute::Day(_) => limits.day_timeout,
+                    ApiRoute::Day(_)
+                    | ApiRoute::PaperDetail(_)
+                    | ApiRoute::Digest
+                    | ApiRoute::Feedback => limits.short_timeout,
                     ApiRoute::Overview | ApiRoute::Papers => limits.overview_papers_timeout,
                     ApiRoute::Health | ApiRoute::Unknown => unreachable!(),
                 };
@@ -622,7 +631,7 @@ fn respond(
             return;
         };
         let timeout = if path.starts_with("/day/") {
-            limits.day_timeout
+            limits.short_timeout
         } else {
             limits.overview_papers_timeout
         };
@@ -633,7 +642,8 @@ fn respond(
     } else if path != "/stream" {
         let msg = if portal.is_some() {
             "not found; the endpoints are /, /days, /day/<YYYY-MM-DD>, /papers, \
-             /api/v1/{health,overview,day/<YYYY-MM-DD>,papers} and /stream"
+             /api/v1/{health,overview,day/<YYYY-MM-DD>,papers,papers/<id>,digest,feedback} \
+             and /stream"
         } else {
             "not found; the only endpoint is /stream"
         };
@@ -1081,7 +1091,7 @@ mod tests {
         };
         let limits = RequestLimits {
             overview_papers_timeout: Duration::ZERO,
-            day_timeout: Duration::ZERO,
+            short_timeout: Duration::ZERO,
             progress_steps: 1,
             ..RequestLimits::default()
         };
@@ -1102,6 +1112,10 @@ mod tests {
             "/api/v1/overview",
             "/api/v1/papers",
             "/api/v1/day/2026-12-01",
+            "/api/v1/papers/2612.00001",
+            "/api/v1/digest",
+            "/api/v1/digest?mode=pending",
+            "/api/v1/feedback",
         ] {
             let r = get(path);
             assert_eq!(r.status().as_u16(), 504, "{path}");
@@ -1125,6 +1139,52 @@ mod tests {
             assert_eq!(r.status().as_u16(), 200, "{path} must not be interrupted");
         }
         server.stop();
+
+        // Verify the 4.5 s short_timeout (not the 9 s overview/papers timeout) governs
+        // /api/v1/day/*, /api/v1/papers/*, /api/v1/digest, and /api/v1/feedback.
+        let short_only_limits = RequestLimits {
+            overview_papers_timeout: Duration::from_secs(9),
+            short_timeout: Duration::ZERO,
+            progress_steps: 1,
+            ..RequestLimits::default()
+        };
+        let short_server = Server::start_with_limits(
+            &db_path,
+            "127.0.0.1:0",
+            Some(Portal {
+                profiles: dir.path().join("profiles"),
+                model: Some("test-model".into()),
+                post_from: None,
+                autobahn_url: None,
+            }),
+            short_only_limits,
+        )
+        .unwrap();
+        for path in ["/api/v1/overview", "/api/v1/papers"] {
+            let r = client
+                .get(format!("http://{}{path}", short_server.addr()))
+                .send()
+                .unwrap();
+            assert_eq!(
+                r.status().as_u16(),
+                200,
+                "{path} must use overview_papers_timeout"
+            );
+        }
+        for path in [
+            "/api/v1/day/2026-12-01",
+            "/api/v1/papers/2612.00001",
+            "/api/v1/digest",
+            "/api/v1/digest?mode=pending",
+            "/api/v1/feedback",
+        ] {
+            let r = client
+                .get(format!("http://{}{path}", short_server.addr()))
+                .send()
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 504, "{path} must use short_timeout");
+        }
+        short_server.stop();
     }
 
     #[test]
@@ -1185,6 +1245,9 @@ mod tests {
             "/api/v1/overview",
             "/api/v1/papers",
             "/api/v1/day/2026-12-01",
+            "/api/v1/papers/2612.00001",
+            "/api/v1/digest",
+            "/api/v1/feedback",
         ] {
             let r = get(path);
             assert_eq!(r.status().as_u16(), 503, "{path}");
@@ -1290,6 +1353,9 @@ mod tests {
             "/api/v1/overview",
             "/api/v1/papers",
             "/api/v1/day/2026-12-01",
+            "/api/v1/papers/2612.00001",
+            "/api/v1/digest",
+            "/api/v1/feedback",
         ] {
             let r = get(path);
             assert_eq!(r.status().as_u16(), 503, "{path}");

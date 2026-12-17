@@ -255,6 +255,7 @@ async fn world(ui_exclude: &[&str]) -> World {
             allowed_hosts: vec!["autobahn.internal".into()],
             metrics_exclude_projects: vec![],
             ui_exclude_projects: ui_exclude.iter().map(|s| s.to_string()).collect(),
+            researcher_url: None,
         },
     );
     let base = listen(app).await;
@@ -1852,6 +1853,7 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
             allowed_hosts: vec!["autobahn.internal".into()],
             metrics_exclude_projects: vec![],
             ui_exclude_projects: ui_exclude.iter().map(|s| s.to_string()).collect(),
+            researcher_url: None,
         },
     );
     let base = listen(app).await;
@@ -4722,6 +4724,7 @@ async fn overview_shows_memory_activations_without_user_description_and_outside_
             allowed_hosts: vec![],
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec!["SECRET".into()],
+            researcher_url: None,
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

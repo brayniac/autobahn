@@ -7,6 +7,54 @@ package when that version is new.
 
 ## Unreleased
 
+### Added
+
+- autobahn-server: research portal P2a (`docs/research-portal.md` Section 6
+  item 2, AB-1230). Adds optional `--researcher-url <URL>` /
+  `AUTOBAHN_RESEARCHER_URL` to `serve` with startup URL/SSRF validation
+  (requiring `http`/`https`, host, empty or `/` path, and no userinfo, query,
+  or fragment; rejecting link-local/cloud-metadata IPs `169.254.0.0/16`,
+  `fe80::/10`, `fd00:ec2::254`, IPv4-mapped IPv6 equivalents, `0.0.0.0`, and
+  `::`; logging a startup warning on non-loopback `http`), moves `reqwest` to
+  `[dependencies]` (`features = ["json", "query", "rustls"]`), and adds
+  `ca-certificates` to `[package.metadata.deb] depends`. When configured, mounts
+  `/research`, `/research.json`, `/research/day/{date}`, and
+  `/research/day.json/{date}` in Svelte (`Research.svelte`,
+  `ResearchDay.svelte`, shared `heatmap.ts` helper, `#autobahn-ui` nav toggle
+  in `app::shell`/`Layout.svelte`/`templates/web/base.html`) while leaving the
+  `CSP` (`form-action 'none'`) and existing `.json` schemas unchanged; when
+  unset, `/research*` stays unmounted (`401` unauthenticated / `404`
+  authenticated) and the `Research` nav tab stays hidden. Adds `ResearchClient`
+  (`redirect::Policy::none()`, 2 s connect / 10 s & 5 s request timeouts,
+  16 MiB response body cap, typed URL/query construction, split HTML `ErrorPage`
+  vs JSON `{"error": "..."}` error mapping across
+  `400`/`404`/`501`/`502`/`503`/`504`), extends `Hidden::load` with full
+  `project_key_aliases` rename/merge expansion + existence-probing parity +
+  post-filtering, and adds batched alias-aware `Service::task_states_by_refs`
+  (at most 2 SQLite queries per chunk of 200 refs).
+- researcher 0.9.5: `researcher serve` adds three read-only JSON API v1
+  endpoints (`GET /api/v1/papers/{*id}`, `/api/v1/digest`, and
+  `/api/v1/feedback`; AB-1231 / AB-577a, `docs/research-portal.md` Sections
+  2.1–2.4) and advertises `paper_detail`, `digest`, and `feedback` in
+  `/api/v1/health` `capabilities`. `/api/v1/papers/{*id}` validates unversioned
+  arXiv IDs (including old-style `cs/0701001` and `cs.DC/0701001`, returning
+  `400 bad_request` on invalid syntax and `404 not_found` when absent from
+  `papers`) and returns paper metadata, mirror versions and latest text status,
+  current-prompt and historical verdicts, `posted` rows, and `feedback` rows
+  (omitting `feedback.client`). `/api/v1/digest` supports `date`, `mode=pending`
+  (extending `digest::pending` with `mechanism` and `prompt`, returning `date:
+  null` and `digest_date: null`), `project`, and `exclude_projects`, returning
+  up to 90 newest `available_dates` and items ordered confirmed (`relevant`)
+  first, then unanswered, then rejected (`not-relevant`) last, strong before
+  weak, newest submitted first. `/api/v1/feedback` supports `since`, `until`,
+  `project`, `reasons_limit` (`1..=200`, default `50`), and `exclude_projects`,
+  returning per-profile and aggregate flag/recall counts, strong/weak/overall
+  precision (excluding `none`, with `null` on zero denominator), and capped
+  `not_relevant_reasons`. All three endpoints scope historical tables
+  (`judgements`, `digested`, `posted`, `feedback`) to currently loaded visible
+  profiles, serialize nullable `"project": string | null`, and enforce the
+  4-slot heavy-query cap and `4.5 s` SQLite `progress_handler` deadline.
+
 ### Fixed
 
 - autobahn-client: a dispatched worker that exited normally could be recorded

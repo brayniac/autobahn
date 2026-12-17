@@ -1,0 +1,666 @@
+//! `/research`, `/research.json`, `/research/day/{date}`, and
+//! `/research/day.json/{date}` handlers.
+//!
+//! Every HTML route and its `.json` sibling share one builder returning
+//! `Result<Data, ResearchError>`. HTML handlers render `Err` through
+//! `ErrorPage` (with `research_enabled: true`); `.json` handlers render `Err`
+//! as `application/json` `{ "error": "..." }` with the same status code.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use askama::Template;
+use axum::Extension;
+use axum::extract::{Path, RawQuery, State};
+use axum::http::header;
+use axum::response::{Html, IntoResponse, Response};
+use chrono::{Datelike, Duration};
+
+use super::research_client::{
+    ActivityWire, DaySummaryWire, FlagRowWire, MAX_YEAR, MIN_YEAR, OverviewQuery, ResearchClient,
+    ResearchError, arxiv_abs_url, parse_date,
+};
+use super::{ErrorPage, Hidden, Ui, app, usage, viewer};
+use crate::service::{LiveTaskStatus, LiveTaskTriage, Service};
+
+const MAX_WEEKS: i64 = 156;
+const MAX_SEARCH_BYTES: usize = 200;
+const MAX_PAGE_SIZE: usize = 200;
+
+/// HTML response error for `/research*` pages: renders `ErrorPage` with the
+/// `Research` nav tab kept visible.
+pub(super) struct ResearchHtmlError(pub ResearchError);
+
+/// JSON response error for `/research*.json` endpoints: renders
+/// `application/json` `{ "error": "..." }`.
+pub(super) struct ResearchJsonError(pub ResearchError);
+
+impl From<ResearchError> for ResearchHtmlError {
+    fn from(e: ResearchError) -> Self {
+        Self(e)
+    }
+}
+
+impl From<ResearchError> for ResearchJsonError {
+    fn from(e: ResearchError) -> Self {
+        Self(e)
+    }
+}
+
+impl From<app::ShellError> for ResearchHtmlError {
+    fn from(e: app::ShellError) -> Self {
+        tracing::error!(error = %e, "research web ui shell");
+        Self(ResearchError::Internal(
+            "The page could not be rendered.".into(),
+        ))
+    }
+}
+
+impl IntoResponse for ResearchHtmlError {
+    fn into_response(self) -> Response {
+        let status = self.0.status();
+        let page = ErrorPage {
+            title: status.canonical_reason().unwrap_or("Error").to_string(),
+            message: self.0.message().to_string(),
+            research_enabled: true,
+        };
+        match page.render() {
+            Ok(body) => (status, Html(body)).into_response(),
+            Err(_) => status.into_response(),
+        }
+    }
+}
+
+impl IntoResponse for ResearchJsonError {
+    fn into_response(self) -> Response {
+        let status = self.0.status();
+        let payload = serde_json::json!({ "error": self.0.message() });
+        (
+            status,
+            [(header::CONTENT_TYPE, "application/json")],
+            usage::safe_json(&payload),
+        )
+            .into_response()
+    }
+}
+
+fn map_service_err(err: crate::error::Error) -> ResearchError {
+    tracing::error!(error = %err, "research web ui service");
+    ResearchError::Internal("The server could not read this page.".into())
+}
+
+fn client_from(ui: &Ui) -> Result<&ResearchClient, ResearchError> {
+    ui.research
+        .as_deref()
+        .ok_or_else(|| ResearchError::NotFound("research portal is not enabled".into()))
+}
+
+fn percent_decode(raw: &str) -> Result<String, ResearchError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(ResearchError::BadRequest(
+                        "invalid percent-encoding in query string".into(),
+                    ));
+                }
+                let hi = hex_val(bytes[i + 1]);
+                let lo = hex_val(bytes[i + 2]);
+                match (hi, lo) {
+                    (Some(h), Some(l)) => {
+                        out.push((h << 4) | l);
+                        i += 3;
+                    }
+                    _ => {
+                        return Err(ResearchError::BadRequest(
+                            "invalid percent-encoding in query string".into(),
+                        ));
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| ResearchError::BadRequest("query string is not valid UTF-8".into()))
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_overview_query(raw: Option<&str>) -> Result<OverviewQuery, ResearchError> {
+    let mut q = OverviewQuery::default();
+    let Some(raw) = raw else {
+        return Ok(q);
+    };
+    for pair in raw.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let k = percent_decode(k)?;
+        let v = percent_decode(v)?;
+        let set = (!v.is_empty()).then_some(v.as_str());
+        match k.as_str() {
+            "weeks" => {
+                let w: i64 = v.parse().ok().filter(|w| *w >= 1).ok_or_else(|| {
+                    ResearchError::BadRequest(format!("weeks must be a whole number from 1: {v:?}"))
+                })?;
+                q.weeks = Some(w.min(MAX_WEEKS));
+            }
+            "until" => {
+                q.until = set
+                    .map(|s| parse_date(s).map_err(ResearchError::BadRequest))
+                    .transpose()?;
+            }
+            "sort" => {
+                q.sort = set
+                    .map(|s| match s {
+                        "project" | "verdict" | "title" | "submitted" | "task" => Ok(s.to_string()),
+                        _ => Err(ResearchError::BadRequest(format!(
+                            "sort must be project, verdict, title, submitted or task: {s:?}"
+                        ))),
+                    })
+                    .transpose()?;
+            }
+            "order" => {
+                q.order = set
+                    .map(|s| match s {
+                        "asc" | "desc" => Ok(s.to_string()),
+                        _ => Err(ResearchError::BadRequest(format!(
+                            "order must be asc or desc: {s:?}"
+                        ))),
+                    })
+                    .transpose()?;
+            }
+            "project" => {
+                q.project = set.map(str::to_string);
+            }
+            "verdict" => {
+                q.verdict = set
+                    .map(|s| match s {
+                        "strong" | "weak" => Ok(s.to_string()),
+                        _ => Err(ResearchError::BadRequest(format!(
+                            "verdict must be strong or weak: {s:?}"
+                        ))),
+                    })
+                    .transpose()?;
+            }
+            "task" => {
+                q.task = set
+                    .map(|s| match s {
+                        "posted" | "awaiting" | "none" => Ok(s.to_string()),
+                        _ => Err(ResearchError::BadRequest(format!(
+                            "task must be posted, awaiting or none: {s:?}"
+                        ))),
+                    })
+                    .transpose()?;
+            }
+            "q" => {
+                if v.len() > MAX_SEARCH_BYTES {
+                    return Err(ResearchError::BadRequest(format!(
+                        "q must be at most {MAX_SEARCH_BYTES} bytes"
+                    )));
+                }
+                q.q = set.map(str::to_string);
+            }
+            "page" => {
+                q.page = set
+                    .map(|s| {
+                        s.parse::<usize>().ok().filter(|p| *p >= 1).ok_or_else(|| {
+                            ResearchError::BadRequest(format!(
+                                "page must be a whole number from 1: {s:?}"
+                            ))
+                        })
+                    })
+                    .transpose()?;
+            }
+            "page_size" => {
+                q.page_size = set
+                    .map(|s| {
+                        s.parse::<usize>()
+                            .ok()
+                            .filter(|n| (1..=MAX_PAGE_SIZE).contains(n))
+                            .ok_or_else(|| {
+                                ResearchError::BadRequest(format!(
+                                    "page_size must be a whole number from 1 to {MAX_PAGE_SIZE}: {s:?}"
+                                ))
+                            })
+                    })
+                    .transpose()?;
+            }
+            _ => {
+                return Err(ResearchError::BadRequest(format!(
+                    "unknown parameter {k:?}"
+                )));
+            }
+        }
+    }
+    Ok(q)
+}
+
+fn reject_any_query(raw: Option<&str>) -> Result<(), ResearchError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    if let Some(pair) = raw.split('&').find(|p| !p.is_empty()) {
+        let (k, _) = pair.split_once('=').unwrap_or((pair, ""));
+        let k = percent_decode(k)?;
+        return Err(ResearchError::BadRequest(format!(
+            "unknown parameter {k:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Reject `?project=<hidden>` with the exact `400` status and message format
+/// that `researcher serve` returns for an unknown project (`portal::UnknownProject`),
+/// preventing existence probing (`docs/research-portal.md` Section 4.1).
+fn unknown_project_error(raw: &str) -> ResearchError {
+    ResearchError::BadRequest(format!(
+        "project {raw:?} is not the autobahn key or the name of any profile"
+    ))
+}
+
+fn map_activity(a: ActivityWire) -> app::ResearchActivity {
+    app::ResearchActivity {
+        recent_minutes: a.recent_minutes,
+        recent_judged: a.recent_judged,
+        rate_per_min: a.rate_per_min,
+        latest_judged_at: a.latest_judged_at,
+        remaining_pairs_in_window: a.remaining_pairs_in_window,
+        eta_seconds: a.eta_seconds,
+    }
+}
+
+fn map_day_summary(d: DaySummaryWire) -> app::ResearchDaySummary {
+    app::ResearchDaySummary {
+        papers: d.papers,
+        judged_pairs: d.judged_pairs,
+        expected_pairs: d.expected_pairs,
+        strong: d.strong,
+        weak: d.weak,
+        harvest_state: d.harvest_state,
+        harvest_final_days: d.harvest_final_days,
+        harvest_required_days: d.harvest_required_days,
+    }
+}
+
+fn map_flag_row(
+    f: FlagRowWire,
+    live_map: &HashMap<String, LiveTaskStatus>,
+    hidden: &Hidden,
+) -> Option<app::ResearchFlagRow> {
+    // Defense-in-depth: drop any row whose upstream project OR resolved
+    // canonical project is hidden (covers stale refs after rename/merge or
+    // an older researcher ignoring exclude_projects).
+    if f.project
+        .as_deref()
+        .is_some_and(|p| hidden.has_ignore_case(p))
+    {
+        return None;
+    }
+    let live = f.task_ref.as_deref().and_then(|r| live_map.get(r));
+    if live.is_some_and(|lt| hidden.has_ignore_case(&lt.project)) {
+        return None;
+    }
+    if live.is_none()
+        && f.task_ref
+            .as_deref()
+            .and_then(|r| r.rsplit_once('-'))
+            .is_some_and(|(k, _)| hidden.has_ignore_case(k))
+    {
+        return None;
+    }
+    let live_task = f.task_ref.as_ref().map(|raw_ref| match live {
+        Some(lt) => {
+            let inbox_href = (lt.triage == LiveTaskTriage::Proposed)
+                .then(|| format!("/p/{}?proposed=true", lt.project));
+            app::ResearchLiveTask {
+                status: lt.triage.as_str(),
+                canonical_ref: lt.canonical_ref.clone(),
+                project: Some(lt.project.clone()),
+                project_status: Some(lt.project_status.clone()),
+                state: Some(lt.state.as_str().to_string()),
+                proposed: lt.proposed,
+                href: Some(format!("/t/{}", lt.canonical_ref)),
+                inbox_href,
+            }
+        }
+        None => app::ResearchLiveTask {
+            status: "missing",
+            canonical_ref: raw_ref.clone(),
+            project: None,
+            project_status: None,
+            state: None,
+            proposed: false,
+            href: None,
+            inbox_href: None,
+        },
+    });
+    let arxiv_url = arxiv_abs_url(&f.paper_id);
+    Some(app::ResearchFlagRow {
+        day: f.day,
+        paper_id: f.paper_id,
+        arxiv_url,
+        title: f.title,
+        profile: f.profile,
+        project: f.project,
+        verdict: f.verdict,
+        matches: f.matches,
+        summary: f.summary,
+        judged_at: f.judged_at,
+        task_ref: f.task_ref,
+        task_status: f.task_status,
+        live_task,
+        feedback: f.feedback.map(|fb| app::ResearchFeedback {
+            answer: fb.answer,
+            source: fb.source,
+            reason: fb.reason,
+            answered_at: fb.answered_at,
+        }),
+    })
+}
+
+async fn research_overview_data(
+    svc: &Service,
+    ui: &Ui,
+    raw_query: Option<&str>,
+) -> Result<app::ResearchOverviewData, ResearchError> {
+    let client = client_from(ui)?;
+    let v = viewer();
+    let hidden = Hidden::load(svc, &v, ui).await.map_err(map_service_err)?;
+    let mut query = parse_overview_query(raw_query)?;
+    if let Some(proj) = &query.project
+        && hidden.has_ignore_case(proj)
+    {
+        return Err(unknown_project_error(proj));
+    }
+    query.exclude_projects = hidden.sorted_keys();
+
+    let wire = client.overview(&query).await?;
+
+    let mut refs_seen = HashSet::new();
+    let refs: Vec<String> = wire
+        .flags
+        .items
+        .iter()
+        .filter_map(|f| f.task_ref.as_ref())
+        .filter(|r| refs_seen.insert((*r).clone()))
+        .cloned()
+        .collect();
+    let live_map = svc
+        .task_states_by_refs(&v, &refs)
+        .await
+        .map_err(map_service_err)?;
+
+    let open_flags_map: HashMap<String, i64> = svc
+        .open_flags_by_project(&v)
+        .await
+        .map_err(map_service_err)?
+        .into_iter()
+        .filter(|(k, _, _)| !hidden.has_ignore_case(k))
+        .map(|(k, count, _)| (k, count))
+        .collect();
+
+    let profiles = wire
+        .profiles
+        .into_iter()
+        .filter(|p| {
+            !p.project
+                .as_deref()
+                .is_some_and(|k| hidden.has_ignore_case(k))
+        })
+        .map(|p| {
+            let open_flags = p
+                .project
+                .as_deref()
+                .and_then(|k| open_flags_map.get(&k.to_ascii_uppercase()).copied())
+                .unwrap_or(0);
+            app::ResearchProfile {
+                name: p.name,
+                project: p.project,
+                title: p.title,
+                open_flags,
+            }
+        })
+        .collect();
+
+    let raw_items_len = wire.flags.items.len();
+    let items: Vec<app::ResearchFlagRow> = wire
+        .flags
+        .items
+        .into_iter()
+        .filter_map(|f| map_flag_row(f, &live_map, &hidden))
+        .collect();
+    let dropped_items = raw_items_len.saturating_sub(items.len());
+
+    let sort = if wire.flags.sort.is_empty() {
+        query
+            .sort
+            .clone()
+            .unwrap_or_else(|| "submitted".to_string())
+    } else {
+        wire.flags.sort
+    };
+    let order = if wire.flags.order.is_empty() {
+        query.order.clone().unwrap_or_else(|| {
+            if sort == "submitted" {
+                "desc".to_string()
+            } else {
+                "asc".to_string()
+            }
+        })
+    } else {
+        wire.flags.order
+    };
+    let page = if wire.flags.page == 0 {
+        query.page.unwrap_or(1)
+    } else {
+        wire.flags.page
+    };
+
+    Ok(app::ResearchOverviewData {
+        generated_at: wire.generated_at,
+        model: wire.model,
+        profiles,
+        posting: app::ResearchPosting {
+            enabled: wire.posting.enabled,
+            post_from: wire.posting.post_from,
+            rule: wire.posting.rule,
+        },
+        activity: map_activity(wire.activity),
+        totals: app::ResearchTotals {
+            days_7: app::ResearchWindowTotals {
+                papers: wire.totals.days_7.papers,
+                strong: wire.totals.days_7.strong,
+                weak: wire.totals.days_7.weak,
+                tasks: wire.totals.days_7.tasks,
+            },
+            days_30: app::ResearchWindowTotals {
+                papers: wire.totals.days_30.papers,
+                strong: wire.totals.days_30.strong,
+                weak: wire.totals.days_30.weak,
+                tasks: wire.totals.days_30.tasks,
+            },
+            all_time: app::ResearchAllTimeTotals {
+                papers_stored: wire.totals.all_time.papers_stored,
+                strong: wire.totals.all_time.strong,
+                weak: wire.totals.all_time.weak,
+                tasks: wire.totals.all_time.tasks,
+            },
+        },
+        window: app::ResearchWindow {
+            from: wire.window.from,
+            until: wire.window.until,
+            weeks: wire.window.weeks,
+        },
+        days: wire
+            .days
+            .into_iter()
+            .map(|d| app::ResearchDayCell {
+                day: d.day,
+                summary: map_day_summary(d.summary),
+            })
+            .collect(),
+        flags: app::ResearchFlags {
+            total_matching: wire.flags.total_matching.saturating_sub(dropped_items),
+            page,
+            page_size: wire.flags.page_size,
+            total_pages: wire.flags.total_pages.max(1),
+            sort: sort.clone(),
+            order: order.clone(),
+            items,
+        },
+        query: app::ResearchOverviewQuery {
+            weeks: query.weeks,
+            until: query.until.map(|d| d.format("%Y-%m-%d").to_string()),
+            project: query.project,
+            verdict: query.verdict,
+            task: query.task,
+            q: query.q,
+            sort,
+            order,
+            page,
+            page_size: query.page_size,
+        },
+    })
+}
+
+async fn research_day_data(
+    svc: &Service,
+    ui: &Ui,
+    raw_date: &str,
+    raw_query: Option<&str>,
+) -> Result<app::ResearchDayData, ResearchError> {
+    let client = client_from(ui)?;
+    reject_any_query(raw_query)?;
+    let day = parse_date(raw_date).map_err(ResearchError::BadRequest)?;
+    let v = viewer();
+    let hidden = Hidden::load(svc, &v, ui).await.map_err(map_service_err)?;
+    let exclude = hidden.sorted_keys();
+
+    let wire = client.day(day, &exclude).await?;
+
+    let mut refs_seen = HashSet::new();
+    let refs: Vec<String> = wire
+        .groups
+        .iter()
+        .flat_map(|g| g.flags.iter())
+        .filter_map(|f| f.task_ref.as_ref())
+        .filter(|r| refs_seen.insert((*r).clone()))
+        .cloned()
+        .collect();
+    let live_map = svc
+        .task_states_by_refs(&v, &refs)
+        .await
+        .map_err(map_service_err)?;
+
+    let mut dropped_groups = 0usize;
+    let groups = wire
+        .groups
+        .into_iter()
+        .filter_map(|g| {
+            if g.project
+                .as_deref()
+                .is_some_and(|k| hidden.has_ignore_case(k))
+            {
+                dropped_groups += 1;
+                return None;
+            }
+            let raw_len = g.flags.len();
+            let flags: Vec<app::ResearchFlagRow> = g
+                .flags
+                .into_iter()
+                .filter_map(|f| map_flag_row(f, &live_map, &hidden))
+                .collect();
+            if flags.is_empty() {
+                if raw_len > 0 {
+                    dropped_groups += 1;
+                }
+                None
+            } else {
+                Some(app::ResearchDayGroup {
+                    profile: g.profile,
+                    project: g.project,
+                    flags,
+                })
+            }
+        })
+        .collect();
+
+    let prev_day = day
+        .checked_sub_signed(Duration::days(1))
+        .filter(|d| (MIN_YEAR..=MAX_YEAR).contains(&d.year()))
+        .map(|d| d.format("%Y-%m-%d").to_string());
+    let next_day = day
+        .checked_add_signed(Duration::days(1))
+        .filter(|d| (MIN_YEAR..=MAX_YEAR).contains(&d.year()))
+        .map(|d| d.format("%Y-%m-%d").to_string());
+
+    Ok(app::ResearchDayData {
+        day: wire.day,
+        prev_day,
+        next_day,
+        model: wire.model,
+        profiles_count: wire.profiles_count.saturating_sub(dropped_groups),
+        activity: map_activity(wire.activity),
+        day_summary: map_day_summary(wire.day_summary),
+        groups,
+    })
+}
+
+pub(super) async fn overview(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    RawQuery(raw_query): RawQuery,
+) -> Result<Html<String>, ResearchHtmlError> {
+    let data = research_overview_data(&svc, &ui, raw_query.as_deref()).await?;
+    Ok(app::shell("research.html", &data, ui.research_enabled())?)
+}
+
+pub(super) async fn overview_json(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    RawQuery(raw_query): RawQuery,
+) -> Result<Response, ResearchJsonError> {
+    let data = research_overview_data(&svc, &ui, raw_query.as_deref()).await?;
+    Ok(usage::json_response(&data))
+}
+
+pub(super) async fn day(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    Path(date): Path<String>,
+    RawQuery(raw_query): RawQuery,
+) -> Result<Html<String>, ResearchHtmlError> {
+    let data = research_day_data(&svc, &ui, &date, raw_query.as_deref()).await?;
+    Ok(app::shell(
+        "research-day.html",
+        &data,
+        ui.research_enabled(),
+    )?)
+}
+
+pub(super) async fn day_json(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    Path(date): Path<String>,
+    RawQuery(raw_query): RawQuery,
+) -> Result<Response, ResearchJsonError> {
+    let data = research_day_data(&svc, &ui, &date, raw_query.as_deref()).await?;
+    Ok(usage::json_response(&data))
+}

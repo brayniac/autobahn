@@ -6,6 +6,24 @@
 // `&` in the JSON, so a title cannot close the element.
 
 export const DATA_ID = "autobahn-data";
+export const UI_ID = "autobahn-ui";
+
+export interface UiConfig {
+  research: boolean;
+}
+
+export function uiConfig(doc: Document = document): UiConfig {
+  const el = doc.getElementById(UI_ID);
+  if (el === null || el.textContent === null || el.textContent === "") {
+    return { research: false };
+  }
+  try {
+    const parsed = JSON.parse(el.textContent) as Partial<UiConfig>;
+    return { research: parsed.research === true };
+  } catch {
+    return { research: false };
+  }
+}
 
 export function pageData<T>(doc: Document = document): T {
   const el = doc.getElementById(DATA_ID);
@@ -36,4 +54,9 @@ export function docHref(project: string, path: string): string {
 /** The project page filtered to a workstream (`-` for none). */
 export function wsHref(key: string, slug: string): string {
   return `${projectHref(key)}?ws=${encodeURIComponent(slug)}`;
+}
+
+/** The path of a research day page. */
+export function researchDayHref(day: string): string {
+  return `/research/day/${encodeURIComponent(day)}`;
 }
