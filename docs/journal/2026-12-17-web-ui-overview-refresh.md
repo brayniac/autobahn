@@ -56,7 +56,7 @@ conditional GET/ETag are left out.
 - `web/src/theme.css`: added `.refresh-note` and `.refresh-note button` rules
   using existing spacing/font tokens (no new colours or hex values).
 - `crates/autobahn-server/web-dist/`: rebuilt from source (`npm run build`).
-- `web/test/overview.test.ts`: 6 new vitest tests with fake timers and mocked
+- `web/test/overview.test.ts`: 7 new vitest tests with fake timers and mocked
   `fetch` covering the 30 s interval and `?days=`, pause/resume on visibility
   (including mounted hidden and duplicate `visible` events), in-flight skip,
   failure (500, network error, bad JSON) + `lastUpdated` advance + recovery,
@@ -99,7 +99,7 @@ conditional GET/ETag are left out.
 ## Ruled out
 
 - **Server push (SSE or WebSocket)**: requires a server-side change feed and
-  long-lived connection handling behind Caddy; polling `/overview.json` needs
+  long-lived connection handling behind a reverse proxy; polling `/overview.json` needs
   no server-side state. Reopen if polling load shows up in `/usage` or server
   logs, or if multiple pages need live updates.
 - **ETag / version field on `/overview.json`**: optional and not needed at a
