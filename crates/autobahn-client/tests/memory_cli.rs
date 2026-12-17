@@ -25,6 +25,9 @@ const DAY: i64 = 86_400_000;
 struct World {
     svc: Service,
     clock: Clock,
+    /// Keeps the file-backed database directory alive for the test's
+    /// lifetime (see the note in `world()`).
+    _tmp: tempfile::TempDir,
     base: String,
     alice: Actor,
     alice_token: String,
@@ -37,9 +40,20 @@ struct World {
 
 async fn world() -> World {
     let clock = Clock::manual(START);
-    let svc = Service::open_with_clock("sqlite::memory:", clock.clone())
-        .await
-        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    // A file database: the CLI subprocesses in these tests exit with HTTP
+    // requests in flight, which closes their socket while the server has a
+    // query (or a session cleanup) running. Axum cancels that future, sqlx
+    // drops and closes the pool's single `sqlite::memory:` connection and the
+    // database with it, and the next request opens a brand-new empty
+    // in-memory database ("no such table: actors", surfacing as HTTP 500).
+    // Same reason as in `dispatch.rs`.
+    let svc = Service::open_with_clock(
+        &format!("sqlite://{}", tmp.path().join("db.sqlite").display()),
+        clock.clone(),
+    )
+    .await
+    .unwrap();
     let app = api::router(
         svc.clone(),
         api::Config {
@@ -92,6 +106,7 @@ async fn world() -> World {
         .unwrap();
 
     World {
+        _tmp: tmp,
         human: Tracker::new(&base, &alice_token),
         lead_tracker: Tracker::new(&base, &lead_token),
         svc,
