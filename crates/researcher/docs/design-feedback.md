@@ -7,6 +7,10 @@ running them when `[autobahn] post_from` is set. So does step 3,
 `match labels --from-feedback`, which writes the answers as a labels file for
 `match eval`. Of the web pages, the progress-by-day page and the papers page exist
 ("Web UI" below). The rest of the feedback loop and the other pages do not.
+The 2026-12-16 owner decision moves the later portal views into
+`autobahn-server`'s Svelte web UI over a read-only JSON API in `researcher
+serve` and drops the unauthenticated web feedback form; see
+[docs/research-portal.md](../../../docs/research-portal.md).
 
 ## Goal
 
@@ -287,6 +291,17 @@ and `--instance` implement this.
 
 ## Web UI
 
+> **Superseded for new portal views (2026-12-16):** see
+> [docs/research-portal.md](../../../docs/research-portal.md). Existing
+> standalone HTML pages in `researcher serve` (`/`, `/days`, `/day/<date>`,
+> `/papers`) remain as a minimal frozen fallback for consumer instances and
+> direct inspection, while all unified and new portal views (progress/runs,
+> papers, paper detail, digest, feedback/precision) live in `autobahn-server`'s
+> Svelte UI (`/research/*`) over `researcher serve`'s read-only `/api/v1/*`
+> JSON API. The unauthenticated web feedback form (`source = web`) below is
+> dropped in favour of `autobahn`'s proposed-task inbox (`AB-545`, `AB-566`,
+> `AB-551`).
+
 Pages added to `researcher serve`, which already serves `/stream`. It renders
 server-side HTML from the SQLite database and listens on 127.0.0.1 by default;
 the VM sets a LAN address. Its only write will be the feedback form, which inserts
@@ -381,8 +396,13 @@ with FTS5 if that becomes too slow.
 2. The progress-by-day page: built, from the schema-11 tables.
 3. `match labels --from-feedback`: built.
 4. The papers list and search page: built, with no schema change.
-5. `runs` and the rest of the progress page.
-6. Digest, paper and feedback pages, with the web feedback form.
+5. `runs` and `/api/v1/runs`, plus the Runs/Mirror section on `/research` in
+   `autobahn-server` (updated scope in
+   [docs/research-portal.md](../../../docs/research-portal.md)).
+6. Digest, paper detail, and feedback/precision JSON endpoints in `researcher
+   serve` and Svelte pages in `autobahn-server`, linking to `autobahn`'s
+   proposed-task inbox in place of the web feedback form (updated scope in
+   [docs/research-portal.md](../../../docs/research-portal.md)).
 7. The recall sample, once leads are answering flags.
 8. Serving the pages on the LAN and the move to the VM.
 
