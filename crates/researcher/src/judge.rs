@@ -265,6 +265,13 @@ impl Server {
         self
     }
 
+    /// API root URL without the `/chat/completions` suffix.
+    pub fn base_url(&self) -> &str {
+        self.url
+            .strip_suffix("/chat/completions")
+            .unwrap_or(&self.url)
+    }
+
     /// Judge one paper. Retries network errors, 5xx and 429; a 4xx or a
     /// reply that does not parse is an error at once.
     pub fn judge(&self, prompt: &Prompt, title: &str, abstract_: &str) -> Result<Judgement> {
@@ -547,6 +554,7 @@ pub fn run_judge(
 ) -> Result<JudgeReport> {
     let mut report = JudgeReport::default();
     let mut run = Run {
+        id: None,
         consecutive: 0,
         done: 0,
         total: 0,
@@ -583,27 +591,97 @@ pub fn run_judge(
             }
             jobs.truncate(left);
             run.total = jobs.len();
+            let run_id = crate::runs::start(
+                db,
+                "judge",
+                Some(0),
+                Some(run.total as i64),
+                Some(server.base_url()),
+                Utc::now(),
+            )?;
+            run.id = Some(run_id);
             info!(model = %server.model, profiles = prompts.len(), pairs = run.total, "judging");
-            run_jobs(db, server, prompts, plan.jobs, jobs, &mut report, &mut run)?;
+            if let Err(e) = run_jobs(db, server, prompts, plan.jobs, jobs, &mut report, &mut run) {
+                let _ = crate::runs::finish(
+                    db,
+                    run_id,
+                    Some(run.done as i64),
+                    Some(run.total as i64),
+                    "failed",
+                    Utc::now(),
+                );
+                return Err(e);
+            }
+            let status = judge_run_status(&report);
+            crate::runs::finish(
+                db,
+                run_id,
+                Some(run.done as i64),
+                Some(run.total as i64),
+                status,
+                Utc::now(),
+            )?;
         }
         Scope::Window { since, until } => {
             run.total = window_todo(db, since, until, prompts, &server.model)?.min(left);
+            let run_id = crate::runs::start(
+                db,
+                "judge",
+                Some(0),
+                Some(run.total as i64),
+                Some(server.base_url()),
+                Utc::now(),
+            )?;
+            run.id = Some(run_id);
             info!(model = %server.model, profiles = prompts.len(), pairs = run.total, "judging");
-            let mut after: Option<Position> = None;
-            while left > 0 && !report.stopped {
-                let (papers, last) = window_chunk(db, since, until, after.as_ref())?;
-                if papers.is_empty() {
-                    break;
+            let res: Result<()> = (|| {
+                let mut after: Option<Position> = None;
+                while left > 0 && !report.stopped {
+                    let (papers, last) = window_chunk(db, since, until, after.as_ref())?;
+                    if papers.is_empty() {
+                        break;
+                    }
+                    let mut jobs = pending(db, prompts, &server.model, &papers)?;
+                    jobs.truncate(left);
+                    left -= jobs.len();
+                    run_jobs(db, server, prompts, plan.jobs, jobs, &mut report, &mut run)?;
+                    after = last;
                 }
-                let mut jobs = pending(db, prompts, &server.model, &papers)?;
-                jobs.truncate(left);
-                left -= jobs.len();
-                run_jobs(db, server, prompts, plan.jobs, jobs, &mut report, &mut run)?;
-                after = last;
+                Ok(())
+            })();
+            if let Err(e) = res {
+                let _ = crate::runs::finish(
+                    db,
+                    run_id,
+                    Some(run.done as i64),
+                    Some(run.total as i64),
+                    "failed",
+                    Utc::now(),
+                );
+                return Err(e);
             }
+            let status = judge_run_status(&report);
+            crate::runs::finish(
+                db,
+                run_id,
+                Some(run.done as i64),
+                Some(run.total as i64),
+                status,
+                Utc::now(),
+            )?;
         }
     }
     Ok(report)
+}
+
+fn judge_run_status(report: &JudgeReport) -> &'static str {
+    if report.stopped {
+        "stopped"
+    } else if report.failed > 0 {
+        "failed"
+    } else {
+        "ok"
+    }
 }
 
 /// Pairs in [since, until) with no verdict from this model and prompt.
@@ -643,6 +721,7 @@ fn hours_minutes(secs: f64) -> String {
 
 /// State carried across the rounds of one run.
 struct Run {
+    id: Option<i64>,
     consecutive: usize,
     done: usize,
     /// Pairs the run expects to judge, counted when it starts.
@@ -722,6 +801,9 @@ fn run_jobs(
                 }
             }
             if run.done.is_multiple_of(100) {
+                if let Some(id) = run.id {
+                    crate::runs::update_progress(db, id, Some(run.done as i64), None, Utc::now())?;
+                }
                 let per_s = run.done as f64 / run.started.elapsed().as_secs_f64();
                 let left = run.total.saturating_sub(run.done);
                 info!(
@@ -1751,5 +1833,132 @@ keywords = ["k"]
         // A label for an unknown profile is an error.
         let bad = parse_labels("2611.00001 nosuch yes\n").unwrap();
         assert!(evaluate(&db, &prompts, "test-model", &bad).is_err());
+    }
+
+    #[test]
+    fn judge_run_records_runs_row_with_done_total_and_strips_userinfo() {
+        let (base, _) = serve(|_| {
+            (
+                200,
+                completion(
+                    r#"{"mechanism":"m","verdict":"none","matches":[],"reason":"r"}"#,
+                    "stop",
+                ),
+            )
+        });
+        let base_with_creds = base.replace("http://", "http://alice:hunter2@");
+        let mut db = db_with_papers(&[
+            ("2611.00001", "First"),
+            ("2611.00002", "Second"),
+            ("2611.00003", "Third"),
+        ]);
+        let prompts = vec![Prompt::new(&netstack())];
+        let plan = JudgePlan {
+            scope: Scope::Window {
+                since: "2026-11-01".into(),
+                until: "2026-11-30".into(),
+            },
+            jobs: 1,
+            limit: None,
+        };
+        let r = run_judge(&mut db, &server(&base_with_creds), &prompts, &plan).unwrap();
+        assert_eq!(r.none, 3);
+
+        let data = crate::runs::load_runs_data(&db, Some("judge"), 10, Utc::now()).unwrap();
+        assert_eq!(data.judge.current, None);
+        let last = data.judge.last.expect("judge run row recorded");
+        assert_eq!(last.kind, "judge");
+        assert_eq!(last.done, Some(3));
+        assert_eq!(last.total, Some(3));
+        assert_eq!(last.status, "ok");
+        assert!(last.finished_at.is_some());
+        assert_eq!(last.url.as_deref(), Some(base.as_str()));
+
+        // Verify the raw stored URL in SQLite also has no credentials.
+        let raw = crate::runs::get_raw(&db, last.id).unwrap().unwrap();
+        assert_eq!(raw.url.as_deref(), Some(base.as_str()));
+        assert!(!raw.url.unwrap().contains("hunter2"));
+
+        // A failing judge run records finished_at and status = "failed".
+        let (fail_base, _) = serve(|_| (400, "bad request".into()));
+        let mut db2 = db_with_papers(&[("2611.00009", "Will Fail")]);
+        let r2 = run_judge(&mut db2, &server(&fail_base), &prompts, &plan).unwrap();
+        assert_eq!(r2.failed, 1);
+        let data2 = crate::runs::load_runs_data(&db2, Some("judge"), 10, Utc::now()).unwrap();
+        let failed = data2.judge.last.expect("failed judge run row recorded");
+        assert_eq!(failed.done, Some(1));
+        assert_eq!(failed.total, Some(1));
+        assert_eq!(failed.status, "failed");
+        assert!(failed.finished_at.is_some());
+    }
+
+    #[test]
+    fn judge_run_updates_runs_progress_every_100_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("judge_progress.db");
+        let mut db = Db::open(&db_path).unwrap();
+        let base_time = chrono::DateTime::parse_from_rfc3339("2026-11-10T00:00:00Z").unwrap();
+        for i in 0..105 {
+            let id = format!("2611.{i:05}");
+            let at = (base_time + chrono::Duration::seconds(i as i64))
+                .to_utc()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            db.conn
+                .execute(
+                    "INSERT INTO papers (id, datestamp, submitted, title, abstract, harvested_at)
+                     VALUES (?1, 'x', ?2, ?3, 'An abstract.', 'x')",
+                    params![id, at, format!("Paper {i}")],
+                )
+                .unwrap();
+        }
+        type MidRunSnap = (Option<i64>, Option<String>, String);
+        let observed_mid_run: Arc<Mutex<Option<MidRunSnap>>> = Arc::new(Mutex::new(None));
+        let obs_clone = Arc::clone(&observed_mid_run);
+        let db_path_clone = db_path.clone();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let req_count_clone = Arc::clone(&req_count);
+        let (base, _) = serve(move |_| {
+            let n = req_count_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 101 {
+                let ro = crate::stream::open_read_only(&db_path_clone).unwrap();
+                let snap: (Option<i64>, Option<String>, String) = ro
+                    .query_row(
+                        "SELECT done, finished_at, status FROM runs ORDER BY id DESC LIMIT 1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .unwrap();
+                *obs_clone.lock().unwrap() = Some(snap);
+            }
+            (
+                200,
+                completion(
+                    r#"{"mechanism":"m","verdict":"none","matches":[],"reason":"r"}"#,
+                    "stop",
+                ),
+            )
+        });
+        let prompts = vec![Prompt::new(&netstack())];
+        let plan = JudgePlan {
+            scope: Scope::Window {
+                since: "2026-11-01".into(),
+                until: "2026-11-30".into(),
+            },
+            jobs: 1,
+            limit: None,
+        };
+        let r = run_judge(&mut db, &server(&base), &prompts, &plan).unwrap();
+        assert_eq!(r.none, 105);
+        assert_eq!(
+            *observed_mid_run.lock().unwrap(),
+            Some((Some(100), None, "running".to_string())),
+            "runs.done must be updated at 100 pairs while still running"
+        );
+        let data = crate::runs::load_runs_data(&db, Some("judge"), 10, Utc::now()).unwrap();
+        let last = data.judge.last.unwrap();
+        assert_eq!(last.done, Some(105));
+        assert_eq!(last.total, Some(105));
+        assert_eq!(last.status, "ok");
+        assert!(last.finished_at.is_some());
     }
 }

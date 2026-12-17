@@ -16,6 +16,7 @@ use autobahn_server::service::{ActorSettings, NewTask, Service};
 use autobahn_server::web::research_client::{
     DayWire, DigestQuery, DigestWire, FeedbackQuery, FeedbackWire, HealthWire, OverviewQuery,
     OverviewWire, PaperDetailWire, PapersQuery, PapersWire, ResearchClient, ResearchError,
+    RunsQuery, RunsWire,
 };
 use chrono::NaiveDate;
 use researcher::db::Db;
@@ -180,6 +181,25 @@ fn seed_researcher_db(dir: &Path) -> (PathBuf, PathBuf) {
     )
     .unwrap();
 
+    c.execute(
+        "INSERT INTO runs (kind, started_at, finished_at, updated_at, done, total, url, status)
+         VALUES ('judge', '2026-12-16T02:00:00Z', '2026-12-16T03:00:00Z', '2026-12-16T03:00:00Z', 120, 120, 'http://u:secret@127.0.0.1:8090/v1', 'ok')",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO runs (kind, started_at, finished_at, updated_at, done, total, url, status)
+         VALUES ('daily', '2026-12-16T01:55:00Z', '2026-12-16T03:10:00Z', '2026-12-16T03:10:00Z', NULL, NULL, NULL, 'ok')",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO runs (kind, started_at, finished_at, updated_at, done, total, url, status)
+         VALUES ('mirror', '2026-12-16T04:50:00Z', '2026-12-16T05:00:00Z', '2026-12-16T05:00:00Z', 1, 3, NULL, 'ok')",
+        [],
+    )
+    .unwrap();
+
     (db_path, profiles_dir)
 }
 
@@ -207,6 +227,7 @@ async fn client_and_server_contract_against_in_process_researcher_serve() {
     assert!(health.capabilities.iter().any(|c| c == "overview"));
     assert!(health.capabilities.iter().any(|c| c == "day"));
     assert!(health.capabilities.iter().any(|c| c == "papers"));
+    assert!(health.capabilities.iter().any(|c| c == "runs"));
     assert!(health.capabilities.iter().any(|c| c == "paper_detail"));
     assert!(health.capabilities.iter().any(|c| c == "digest"));
     assert!(health.capabilities.iter().any(|c| c == "feedback"));
@@ -335,6 +356,30 @@ async fn client_and_server_contract_against_in_process_researcher_serve() {
     assert_eq!(fb.totals.answered_not_relevant, 1);
     assert_eq!(fb.totals.overall_precision, Some(0.5));
 
+    let runs = client.runs(&RunsQuery::default()).await.unwrap();
+    assert_eq!(runs.api_version, 1);
+    assert_eq!(runs.judge.current, None);
+    let last_judge = runs.judge.last.as_ref().unwrap();
+    assert_eq!(last_judge.done, Some(120));
+    assert_eq!(last_judge.total, Some(120));
+    assert_eq!(last_judge.url.as_deref(), Some("http://127.0.0.1:8090/v1"));
+    assert_eq!(runs.daily.last.as_ref().unwrap().status, "ok");
+    let mirror = runs.mirror.as_ref().unwrap();
+    assert_eq!(mirror.pdfs_stored, 1);
+    assert_eq!(mirror.pdfs_bytes, 102400);
+    assert_eq!(mirror.texts_ok, 1);
+    assert_eq!(mirror.last_target_wanted, Some(3));
+    assert_eq!(mirror.last_run_at.as_deref(), Some("2026-12-16T05:00:00Z"));
+    let runs_filtered = client
+        .runs(&RunsQuery {
+            limit: Some(1),
+            kind: Some("judge".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(runs_filtered.recent.len(), 1);
+    assert_eq!(runs_filtered.recent[0].kind, "judge");
+
     // 2. End-to-end autobahn-server router wired to in-process researcher::stream::Server
     let svc = Service::open("sqlite::memory:").await.unwrap();
     let lead = svc.create_user("alice", "Alice", true).await.unwrap();
@@ -406,6 +451,16 @@ async fn client_and_server_contract_against_in_process_researcher_serve() {
     assert_eq!(item["live_task"]["status"], "proposed");
     assert_eq!(item["live_task"]["canonical_ref"], "NET-1");
     assert_eq!(item["live_task"]["inbox_href"], "/p/NET?proposed=true");
+    assert!(res["runs_note"].is_null());
+    assert_eq!(res["runs"]["judge"]["last"]["done"], 120);
+    assert_eq!(res["runs"]["judge"]["last"]["total"], 120);
+    assert_eq!(
+        res["runs"]["judge"]["last"]["url"],
+        "http://127.0.0.1:8090/v1"
+    );
+    assert_eq!(res["runs"]["daily"]["last"]["status"], "ok");
+    assert_eq!(res["runs"]["mirror"]["pdfs_stored"], 1);
+    assert_eq!(res["runs"]["mirror"]["last_target_wanted"], 3);
 
     let day_res: Value = http
         .get(format!("{web_base}/research/day.json/2026-12-16"))
@@ -774,6 +829,15 @@ fn wire_deserializers_accept_older_payloads_missing_optional_fields() {
     assert_eq!(feedback.by_profile[0].stats.posted_flags, 0);
     assert_eq!(feedback.by_profile[0].stats.overall_precision, None);
     assert_eq!(feedback.not_relevant_reasons[0].items.len(), 1);
+
+    let runs: RunsWire = serde_json::from_value(json!({
+        "api_version": 1
+    }))
+    .unwrap();
+    assert_eq!(runs.judge.current, None);
+    assert_eq!(runs.judge.last, None);
+    assert!(runs.recent.is_empty());
+    assert_eq!(runs.mirror, None);
 }
 
 #[test]
@@ -916,4 +980,28 @@ fn wire_deserializers_accept_newer_payloads_with_extra_fields_and_novel_vocab() 
         feedback.not_relevant_reasons[0].items[0].verdict,
         "experimental"
     );
+
+    let runs: RunsWire = serde_json::from_value(json!({
+        "api_version": 1,
+        "extra_runs_field": true,
+        "judge": {
+            "current": null,
+            "last": {
+                "id": 99,
+                "kind": "judge_v2",
+                "status": "paused_for_quota",
+                "extra_row_field": 123
+            }
+        },
+        "recent": [{ "id": 99, "kind": "judge_v2", "status": "paused_for_quota" }],
+        "mirror": {
+            "pdfs_stored": 10,
+            "pdfs_bytes": 1000,
+            "extra_mirror_field": "ignored"
+        }
+    }))
+    .unwrap();
+    assert_eq!(runs.judge.last.as_ref().unwrap().status, "paused_for_quota");
+    assert_eq!(runs.judge.last.as_ref().unwrap().kind, "judge_v2");
+    assert_eq!(runs.mirror.as_ref().unwrap().pdfs_stored, 10);
 }

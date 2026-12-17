@@ -556,115 +556,149 @@ pub struct IndexReport {
 pub fn run_index(db: &mut Db, bucket: &Bucket, plan: &IndexPlan) -> Result<IndexReport> {
     let mut report = IndexReport::default();
     let papers = wanted(db, &plan.categories)?;
-    let listed = listed_prefixes(db)?;
-    let now = Utc::now();
-    let stale = |prefix: &str| -> bool {
-        listed
-            .get(prefix)
-            .is_none_or(|t| now - *t >= Days::days(plan.relist_days))
-    };
+    let initial_wanted = papers.len() as i64;
+    let initial_fetched = papers.iter().filter(|w| w.fetched).count() as i64;
+    let run_id = crate::runs::start(
+        db,
+        "mirror",
+        Some(initial_fetched),
+        Some(initial_wanted),
+        None,
+        Utc::now(),
+    )?;
+    let res: Result<(i64, i64)> = (|| {
+        let listed = listed_prefixes(db)?;
+        let now = Utc::now();
+        let stale = |prefix: &str| -> bool {
+            listed
+                .get(prefix)
+                .is_none_or(|t| now - *t >= Days::days(plan.relist_days))
+        };
 
-    let months: BTreeSet<String> = papers
-        .iter()
-        .filter_map(|w| month_prefix(&w.paper_id))
-        .collect();
-    let due: Vec<&String> = months
-        .iter()
-        .filter(|m| {
-            let Some(last) = listed.get(*m) else {
-                return true;
+        let months: BTreeSet<String> = papers
+            .iter()
+            .filter_map(|w| month_prefix(&w.paper_id))
+            .collect();
+        let due: Vec<&String> = months
+            .iter()
+            .filter(|m| {
+                let Some(last) = listed.get(*m) else {
+                    return true;
+                };
+                if plan.all {
+                    return true;
+                }
+                let settled =
+                    month_end(m).is_some_and(|end| last.date_naive() >= end + MONTH_SETTLES);
+                !settled && stale(m)
+            })
+            .collect();
+        info!(
+            months = months.len(),
+            due = due.len(),
+            wanted = papers.len(),
+            "listing month folders"
+        );
+        for prefix in due {
+            match bucket.list(prefix) {
+                Ok(objects) => {
+                    let other = store_listing(db, prefix, &objects, Utc::now())?;
+                    info!(prefix = %prefix, objects = objects.len(), "listed");
+                    report.months_listed += 1;
+                    report.objects += objects.len();
+                    report.other_objects += other;
+                    crate::runs::update_progress(db, run_id, None, None, Utc::now())?;
+                }
+                Err(e) => {
+                    warn!(prefix = %prefix, error = %format!("{e:#}"), "listing failed");
+                    report.failed += 1;
+                }
+            }
+        }
+
+        // Revisions not yet seen in a listing. Re-read: the month pass changed
+        // gcs_objects and gcs_prefixes.
+        let papers = wanted(db, &plan.categories)?;
+        let listed = listed_prefixes(db)?;
+        let stale = |prefix: &str| -> bool {
+            listed
+                .get(prefix)
+                .is_none_or(|t| now - *t >= Days::days(plan.relist_days))
+        };
+        for w in &papers {
+            let Some(month) = month_prefix(&w.paper_id) else {
+                continue;
             };
-            if plan.all {
-                return true;
+            let Some(month_listed) = listed.get(&month) else {
+                continue;
+            };
+            let settled = month_end(&month)
+                .is_some_and(|end| month_listed.date_naive() >= end + MONTH_SETTLES);
+            if !settled {
+                continue;
             }
-            let settled = month_end(m).is_some_and(|end| last.date_naive() >= end + MONTH_SETTLES);
-            !settled && stale(m)
-        })
-        .collect();
-    info!(
-        months = months.len(),
-        due = due.len(),
-        wanted = papers.len(),
-        "listing month folders"
-    );
-    for prefix in due {
-        match bucket.list(prefix) {
-            Ok(objects) => {
-                let other = store_listing(db, prefix, &objects, Utc::now())?;
-                info!(prefix = %prefix, objects = objects.len(), "listed");
-                report.months_listed += 1;
-                report.objects += objects.len();
-                report.other_objects += other;
+            // `<folder><stem>v`: every version of this paper and nothing else.
+            let Some(prefix) = paper_prefix(&w.paper_id) else {
+                continue;
+            };
+            let last = listed
+                .get(&prefix)
+                .map_or(*month_listed, |t| (*t).max(*month_listed));
+            if w.latest_posted
+                .is_none_or(|posted| posted < last - REVISION_LAG)
+            {
+                continue;
             }
-            Err(e) => {
-                warn!(prefix = %prefix, error = %format!("{e:#}"), "listing failed");
-                report.failed += 1;
+            let Some(latest) = w.latest_version else {
+                continue;
+            };
+            let have = w
+                .object
+                .as_ref()
+                .and_then(|o| parse_object_name(&o.name))
+                .map_or(0, |(_, v)| v);
+            if have >= latest {
+                continue;
             }
+            if !stale(&prefix) {
+                continue;
+            }
+            match bucket.list(&prefix) {
+                Ok(objects) => {
+                    debug!(prefix = %prefix, objects = objects.len(), "listed paper");
+                    let other = store_listing(db, &prefix, &objects, Utc::now())?;
+                    report.papers_listed += 1;
+                    report.objects += objects.len();
+                    report.other_objects += other;
+                }
+                Err(e) => {
+                    warn!(prefix = %prefix, error = %format!("{e:#}"), "listing failed");
+                    report.failed += 1;
+                }
+            }
+        }
+        let final_wanted = papers.len() as i64;
+        let final_fetched = papers.iter().filter(|w| w.fetched).count() as i64;
+        Ok((final_fetched, final_wanted))
+    })();
+    match res {
+        Ok((final_fetched, final_wanted)) => {
+            let status = if report.failed > 0 { "failed" } else { "ok" };
+            crate::runs::finish(
+                db,
+                run_id,
+                Some(final_fetched),
+                Some(final_wanted),
+                status,
+                Utc::now(),
+            )?;
+            Ok(report)
+        }
+        Err(e) => {
+            let _ = crate::runs::finish(db, run_id, None, None, "failed", Utc::now());
+            Err(e)
         }
     }
-
-    // Revisions not yet seen in a listing. Re-read: the month pass changed
-    // gcs_objects and gcs_prefixes.
-    let papers = wanted(db, &plan.categories)?;
-    let listed = listed_prefixes(db)?;
-    let stale = |prefix: &str| -> bool {
-        listed
-            .get(prefix)
-            .is_none_or(|t| now - *t >= Days::days(plan.relist_days))
-    };
-    for w in &papers {
-        let Some(month) = month_prefix(&w.paper_id) else {
-            continue;
-        };
-        let Some(month_listed) = listed.get(&month) else {
-            continue;
-        };
-        let settled =
-            month_end(&month).is_some_and(|end| month_listed.date_naive() >= end + MONTH_SETTLES);
-        if !settled {
-            continue;
-        }
-        // `<folder><stem>v`: every version of this paper and nothing else.
-        let Some(prefix) = paper_prefix(&w.paper_id) else {
-            continue;
-        };
-        let last = listed
-            .get(&prefix)
-            .map_or(*month_listed, |t| (*t).max(*month_listed));
-        if w.latest_posted
-            .is_none_or(|posted| posted < last - REVISION_LAG)
-        {
-            continue;
-        }
-        let Some(latest) = w.latest_version else {
-            continue;
-        };
-        let have = w
-            .object
-            .as_ref()
-            .and_then(|o| parse_object_name(&o.name))
-            .map_or(0, |(_, v)| v);
-        if have >= latest {
-            continue;
-        }
-        if !stale(&prefix) {
-            continue;
-        }
-        match bucket.list(&prefix) {
-            Ok(objects) => {
-                debug!(prefix = %prefix, objects = objects.len(), "listed paper");
-                let other = store_listing(db, &prefix, &objects, Utc::now())?;
-                report.papers_listed += 1;
-                report.objects += objects.len();
-                report.other_objects += other;
-            }
-            Err(e) => {
-                warn!(prefix = %prefix, error = %format!("{e:#}"), "listing failed");
-                report.failed += 1;
-            }
-        }
-    }
-    Ok(report)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -762,47 +796,111 @@ pub fn relative_path(name: &str) -> &str {
 pub fn run_fetch(db: &mut Db, bucket: &Bucket, plan: &FetchPlan) -> Result<FetchReport> {
     check_marker(&plan.root)?;
     let mut report = FetchReport::default();
-    let mut todo = Vec::new();
-    for w in wanted(db, &plan.categories)? {
-        let Some(o) = w.object else { continue };
-        if w.fetched {
-            continue;
+    let all_wanted = wanted(db, &plan.categories)?;
+    let total_wanted = all_wanted.len() as i64;
+    let initial_fetched = all_wanted.iter().filter(|w| w.fetched).count() as i64;
+    let run_id = crate::runs::start(
+        db,
+        "mirror",
+        Some(initial_fetched),
+        Some(total_wanted),
+        None,
+        Utc::now(),
+    )?;
+    let res: Result<()> = (|| {
+        let mut todo = Vec::new();
+        for w in all_wanted {
+            let Some(o) = w.object else { continue };
+            if w.fetched {
+                continue;
+            }
+            if plan.max_size.is_some_and(|m| o.size > m) {
+                report.too_large += 1;
+                continue;
+            }
+            todo.push((w.paper_id, o));
         }
-        if plan.max_size.is_some_and(|m| o.size > m) {
-            report.too_large += 1;
-            continue;
+        if let Some(limit) = plan.limit {
+            todo.truncate(limit);
         }
-        todo.push((w.paper_id, o));
+        info!(
+            papers = todo.len(),
+            bytes = todo.iter().map(|(_, o)| o.size).sum::<u64>(),
+            too_large = report.too_large,
+            "fetching"
+        );
+        let relisted = fetch_round(
+            db,
+            bucket,
+            plan,
+            todo,
+            &mut report,
+            true,
+            run_id,
+            initial_fetched,
+        )?;
+        if report.stopped || relisted.is_empty() {
+            return Ok(());
+        }
+        // The newest listed version of each relisted paper, if the mirror does
+        // not hold it.
+        let ids: HashSet<String> = relisted.into_iter().collect();
+        let retry: Vec<(String, Object)> = wanted(db, &plan.categories)?
+            .into_iter()
+            .filter(|w| ids.contains(&w.paper_id) && !w.fetched)
+            .filter_map(|w| w.object.map(|o| (w.paper_id, o)))
+            .filter(|(_, o)| plan.max_size.is_none_or(|m| o.size <= m))
+            .collect();
+        info!(papers = retry.len(), "retrying relisted papers");
+        fetch_round(
+            db,
+            bucket,
+            plan,
+            retry,
+            &mut report,
+            false,
+            run_id,
+            initial_fetched,
+        )?;
+        Ok(())
+    })();
+    let final_done = initial_fetched + report.fetched as i64;
+    match res {
+        Ok(()) => {
+            let status = if report.stopped {
+                "stopped"
+            } else if report.failed > 0 {
+                "failed"
+            } else {
+                "ok"
+            };
+            crate::runs::finish(
+                db,
+                run_id,
+                Some(final_done),
+                Some(total_wanted),
+                status,
+                Utc::now(),
+            )?;
+            Ok(report)
+        }
+        Err(e) => {
+            let _ = crate::runs::finish(
+                db,
+                run_id,
+                Some(final_done),
+                Some(total_wanted),
+                "failed",
+                Utc::now(),
+            );
+            Err(e)
+        }
     }
-    if let Some(limit) = plan.limit {
-        todo.truncate(limit);
-    }
-    info!(
-        papers = todo.len(),
-        bytes = todo.iter().map(|(_, o)| o.size).sum::<u64>(),
-        too_large = report.too_large,
-        "fetching"
-    );
-    let relisted = fetch_round(db, bucket, plan, todo, &mut report, true)?;
-    if report.stopped || relisted.is_empty() {
-        return Ok(report);
-    }
-    // The newest listed version of each relisted paper, if the mirror does
-    // not hold it.
-    let ids: HashSet<String> = relisted.into_iter().collect();
-    let retry: Vec<(String, Object)> = wanted(db, &plan.categories)?
-        .into_iter()
-        .filter(|w| ids.contains(&w.paper_id) && !w.fetched)
-        .filter_map(|w| w.object.map(|o| (w.paper_id, o)))
-        .filter(|(_, o)| plan.max_size.is_none_or(|m| o.size <= m))
-        .collect();
-    info!(papers = retry.len(), "retrying relisted papers");
-    fetch_round(db, bucket, plan, retry, &mut report, false)?;
-    Ok(report)
 }
 
 /// Download `todo`; return the papers listed again because an object was
 /// missing or changed (only when `relist` is set).
+#[allow(clippy::too_many_arguments)]
 fn fetch_round(
     db: &mut Db,
     bucket: &Bucket,
@@ -810,6 +908,8 @@ fn fetch_round(
     todo: Vec<(String, Object)>,
     report: &mut FetchReport,
     relist: bool,
+    run_id: i64,
+    initial_fetched: i64,
 ) -> Result<Vec<String>> {
     let total = todo.len();
     let queue = Mutex::new(todo.into_iter());
@@ -890,6 +990,13 @@ fn fetch_round(
                 consecutive = 0;
             }
             if done % 100 == 0 {
+                crate::runs::update_progress(
+                    db,
+                    run_id,
+                    Some(initial_fetched + report.fetched as i64),
+                    None,
+                    Utc::now(),
+                )?;
                 let secs = started.elapsed().as_secs_f64().max(1e-3);
                 info!(
                     done,
@@ -1800,5 +1907,76 @@ mod tests {
             relative_path("arxiv/cs/pdf/0701/0701001v1.pdf"),
             "cs/pdf/0701/0701001v1.pdf"
         );
+    }
+
+    #[test]
+    fn mirror_index_and_fetch_record_mirror_runs_with_wanted_and_fetched() {
+        let mut db = seeded_db();
+        let mut lists = HashMap::new();
+        lists.insert(
+            ("arxiv/arxiv/pdf/2611/".to_string(), None),
+            page(
+                &[
+                    item("arxiv/arxiv/pdf/2611/2611.00001v1.pdf", A, 1),
+                    item("arxiv/arxiv/pdf/2611/2611.00002v2.pdf", B1, 2),
+                ],
+                None,
+            ),
+        );
+        lists.insert(
+            ("arxiv/cs/pdf/0701/".to_string(), None),
+            page(&[item("arxiv/cs/pdf/0701/0701001v1.pdf", C, 3)], None),
+        );
+        let mut objects = HashMap::new();
+        objects.insert(
+            "arxiv/arxiv/pdf/2611/2611.00001v1.pdf".to_string(),
+            (200, vec![], A.to_vec()),
+        );
+        objects.insert(
+            "arxiv/arxiv/pdf/2611/2611.00002v2.pdf".to_string(),
+            (200, vec![], B1.to_vec()),
+        );
+        objects.insert(
+            "arxiv/cs/pdf/0701/0701001v1.pdf".to_string(),
+            (200, vec![], C.to_vec()),
+        );
+        let (base, _) = serve(lists, objects);
+        let b = bucket(&base);
+
+        // 1. mirror index records total = 3 wanted, done = 0 fetched.
+        run_index(&mut db, &b, &index_plan(false)).unwrap();
+        let after_idx = crate::runs::load_runs_data(&db, Some("mirror"), 10, Utc::now()).unwrap();
+        assert_eq!(after_idx.recent.len(), 1);
+        assert_eq!(after_idx.recent[0].kind, "mirror");
+        assert_eq!(after_idx.recent[0].done, Some(0));
+        assert_eq!(after_idx.recent[0].total, Some(3));
+        assert_eq!(after_idx.recent[0].status, "ok");
+        assert!(after_idx.recent[0].finished_at.is_some());
+
+        // 2. mirror fetch with limit 2 records done = 2, total = 3.
+        let root = marked_root();
+        let mut plan = fetch_plan(root.path());
+        plan.limit = Some(2);
+        let r1 = run_fetch(&mut db, &b, &plan).unwrap();
+        assert_eq!(r1.fetched, 2);
+        let after_f1 = crate::runs::load_runs_data(&db, Some("mirror"), 10, Utc::now()).unwrap();
+        assert_eq!(after_f1.recent.len(), 2);
+        assert_eq!(after_f1.recent[0].done, Some(2));
+        assert_eq!(after_f1.recent[0].total, Some(3));
+        assert_eq!(after_f1.recent[0].status, "ok");
+
+        // 3. Second mirror fetch downloads the remaining 1 paper -> done = 3, total = 3.
+        plan.limit = None;
+        let r2 = run_fetch(&mut db, &b, &plan).unwrap();
+        assert_eq!(r2.fetched, 1);
+        let after_f2 = crate::runs::load_runs_data(&db, Some("mirror"), 10, Utc::now()).unwrap();
+        assert_eq!(after_f2.recent.len(), 3);
+        assert_eq!(after_f2.recent[0].done, Some(3));
+        assert_eq!(after_f2.recent[0].total, Some(3));
+        assert_eq!(after_f2.recent[0].status, "ok");
+        let mirror = after_f2.mirror.unwrap();
+        assert_eq!(mirror.pdfs_stored, 3);
+        assert_eq!(mirror.last_target_wanted, Some(3));
+        assert!(mirror.last_run_at.is_some());
     }
 }

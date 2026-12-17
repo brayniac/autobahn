@@ -17,12 +17,15 @@ import {
   feedbackStateLabel,
   formatBytes,
   formatPrecision,
+  formatRunProgress,
   formatSpan,
+  formatUtc,
   harvestText,
   isIsoDay,
   nextSortOrder,
   overviewHref,
   papersHref,
+  runStatusClass,
 } from "../src/lib/research";
 import type {
   ResearchDayData,
@@ -145,6 +148,80 @@ const OVERVIEW: ResearchOverviewData = {
       },
     ],
   },
+  runs: {
+    judge: {
+      current: {
+        id: 43,
+        kind: "judge",
+        started_at: "2026-12-16T17:50:00Z",
+        finished_at: null,
+        updated_at: "2026-12-16T17:59:00Z",
+        done: 400,
+        total: 1000,
+        url: "http://127.0.0.1:8090/v1",
+        status: "running",
+      },
+      last: {
+        id: 42,
+        kind: "judge",
+        started_at: "2026-12-16T02:30:05Z",
+        finished_at: "2026-12-16T04:48:19Z",
+        updated_at: "2026-12-16T04:48:19Z",
+        done: 13200,
+        total: 13200,
+        url: "http://127.0.0.1:8090/v1",
+        status: "ok",
+      },
+    },
+    daily: {
+      current: null,
+      last: {
+        id: 41,
+        kind: "daily",
+        started_at: "2026-12-16T02:00:00Z",
+        finished_at: "2026-12-16T05:00:00Z",
+        updated_at: "2026-12-16T05:00:00Z",
+        done: null,
+        total: null,
+        url: null,
+        status: "ok",
+      },
+    },
+    recent: [
+      {
+        id: 43,
+        kind: "judge",
+        started_at: "2026-12-16T17:50:00Z",
+        finished_at: null,
+        updated_at: "2026-12-16T17:59:00Z",
+        done: 400,
+        total: 1000,
+        url: "http://127.0.0.1:8090/v1",
+        status: "running",
+      },
+      {
+        id: 41,
+        kind: "daily",
+        started_at: "2026-12-16T02:00:00Z",
+        finished_at: "2026-12-16T05:00:00Z",
+        updated_at: "2026-12-16T05:00:00Z",
+        done: null,
+        total: null,
+        url: null,
+        status: "ok",
+      },
+    ],
+    mirror: {
+      pdfs_stored: 420000,
+      pdfs_bytes: 1_280_000_000_000,
+      texts_ok: 410000,
+      texts_empty: 8500,
+      texts_failed: 1500,
+      last_target_wanted: 430000,
+      last_run_at: "2026-12-15T06:00:00Z",
+    },
+  },
+  runs_note: null,
   query: {
     weeks: 1,
     until: "2026-12-12",
@@ -343,6 +420,70 @@ describe("Research page", () => {
     expect(
       container.querySelector('a[rel="next"]')?.getAttribute("href"),
     ).toContain("page=2");
+  });
+
+  it("renders Runs & Mirror section with active/last runs, mirror summary, recent table, and degrades cleanly when runs is null", () => {
+    expect(formatBytes(2 * 1024 * 1024 * 1024)).toBe("2.0 GiB");
+    expect(formatBytes(1_280_000_000_000)).toBe("1.16 TiB");
+    expect(runStatusClass("ok")).toBe("moving");
+    expect(runStatusClass("running")).toBe("ready");
+    expect(runStatusClass("abandoned")).toBe("waiting");
+    expect(runStatusClass("failed")).toBe("needs-you");
+    expect(runStatusClass("novel_status")).toBe("quiet");
+    expect(formatUtc("2026-12-16T02:30:05Z")).toBe("2026-12-16 02:30:05 UTC");
+    expect(formatUtc(null)).toBe("-");
+    expect(formatRunProgress(400, 1000)).toBe("400 / 1,000 (40%)");
+    expect(formatRunProgress(null, null)).toBe("-");
+
+    const { container } = render(Research, { data: OVERVIEW });
+    expect(container.textContent).toContain("Runs & Mirror");
+    expect(container.textContent).toContain("400 / 1,000 (40%)");
+    expect(container.textContent).toContain("13,200 / 13,200 (100%)");
+    expect(container.textContent).toContain("http://127.0.0.1:8090/v1");
+    expect(container.textContent).toContain("420,000 PDFs (1.16 TiB)");
+    expect(container.textContent).toContain("of 430,000 wanted (98%)");
+    expect(container.textContent).toContain(
+      "410,000 ok, 8,500 empty, 1,500 failed",
+    );
+    expect(container.textContent).toContain("Recent runs (2)");
+    // Run URL is rendered as plain <code>, never as a clickable link.
+    expect(
+      container.querySelector('a[href="http://127.0.0.1:8090/v1"]'),
+    ).toBeNull();
+    expect(container.querySelectorAll("script")).toHaveLength(0);
+
+    // Degraded state when talking to an older researcher serve (runs: null).
+    const { container: degraded } = render(Research, {
+      data: {
+        ...OVERVIEW,
+        runs: null,
+        runs_note: "Run status requires a newer researcher serve.",
+      },
+    });
+    expect(degraded.textContent).toContain("Runs & Mirror");
+    expect(degraded.textContent).toContain(
+      "Run status requires a newer researcher serve.",
+    );
+    expect(degraded.textContent).not.toContain("Recent runs");
+
+    // Empty runs and unconfigured mirror state.
+    const { container: emptyRuns } = render(Research, {
+      data: {
+        ...OVERVIEW,
+        runs: {
+          judge: { current: null, last: null },
+          daily: { current: null, last: null },
+          recent: [],
+          mirror: null,
+        },
+        runs_note: null,
+      },
+    });
+    expect(emptyRuns.textContent).toContain("No judge runs recorded yet.");
+    expect(emptyRuns.textContent).toContain("No daily runs recorded yet.");
+    expect(emptyRuns.textContent).toContain(
+      "PDF mirror not configured or empty.",
+    );
   });
 });
 

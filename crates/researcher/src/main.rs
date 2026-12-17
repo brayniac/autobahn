@@ -21,6 +21,7 @@ use researcher::plan::{
 };
 use researcher::post;
 use researcher::profile;
+use researcher::runs;
 use researcher::stream;
 
 #[derive(Parser)]
@@ -245,6 +246,9 @@ enum Command {
     /// Judge papers against the research profiles with a language model.
     #[command(subcommand)]
     Match(MatchCommand),
+    /// Record the start and finish of a scripted run in the `runs` table.
+    #[command(subcommand)]
+    Run(RunCommand),
 }
 
 #[derive(Subcommand)]
@@ -606,6 +610,56 @@ enum ProfileCommand {
         /// Profile files. Default: every *.toml in the profiles directory.
         files: Vec<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum RunCommand {
+    /// Record the start of a run in `runs` (status `running`) and print its id.
+    Start {
+        /// Run kind (`daily`, `judge`, or `mirror`).
+        #[arg(value_enum)]
+        kind: RunKindArg,
+        /// Initial completed count.
+        #[arg(long)]
+        done: Option<i64>,
+        /// Target total count.
+        #[arg(long)]
+        total: Option<i64>,
+        /// Optional service URL (userinfo is stripped before storing).
+        #[arg(long)]
+        url: Option<String>,
+    },
+    /// Record the end of a run in `runs` (`finished_at`, `updated_at`, and `status`).
+    Finish {
+        /// Row id printed by `run start`.
+        id: i64,
+        /// Final run status (e.g. `ok` or `failed`).
+        #[arg(long, default_value = "ok")]
+        status: String,
+        /// Final completed count.
+        #[arg(long)]
+        done: Option<i64>,
+        /// Final target total count.
+        #[arg(long)]
+        total: Option<i64>,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum RunKindArg {
+    Daily,
+    Judge,
+    Mirror,
+}
+
+impl RunKindArg {
+    fn as_str(self) -> &'static str {
+        match self {
+            RunKindArg::Daily => "daily",
+            RunKindArg::Judge => "judge",
+            RunKindArg::Mirror => "mirror",
+        }
+    }
 }
 
 /// Exit status of `match post --if-free` and `match feedback --if-free`
@@ -1263,6 +1317,23 @@ fn main() -> Result<()> {
                 bail!("{} downloads failed; run mirror fetch again", r.failed);
             }
         }
+        Command::Run(RunCommand::Start {
+            kind,
+            done,
+            total,
+            url,
+        }) => {
+            let id = runs::start(&db, kind.as_str(), done, total, url.as_deref(), Utc::now())?;
+            println!("{id}");
+        }
+        Command::Run(RunCommand::Finish {
+            id,
+            status,
+            done,
+            total,
+        }) => {
+            runs::finish(&db, id, done, total, &status, Utc::now())?;
+        }
     }
     Ok(())
 }
@@ -1574,5 +1645,54 @@ mod tests {
             Ok(FetchFrom::Date(_))
         ));
         assert!(parse_fetch_from("ftp://host").is_err());
+    }
+
+    #[test]
+    fn run_start_and_finish_cli_arguments_parse() {
+        let cli = Cli::try_parse_from([
+            "researcher",
+            "run",
+            "start",
+            "daily",
+            "--url",
+            "http://user:pass@127.0.0.1:8090/v1",
+            "--done",
+            "0",
+            "--total",
+            "10",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Run(RunCommand::Start {
+                kind: RunKindArg::Daily,
+                done: Some(0),
+                total: Some(10),
+                url: Some(_),
+            })
+        ));
+
+        let cli = Cli::try_parse_from([
+            "researcher",
+            "run",
+            "finish",
+            "42",
+            "--status",
+            "failed",
+            "--done",
+            "7",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Run(RunCommand::Finish {
+                id: 42,
+                ref status,
+                done: Some(7),
+                total: None,
+            }) if status == "failed"
+        ));
+
+        assert!(Cli::try_parse_from(["researcher", "run", "start", "bogus"]).is_err());
     }
 }

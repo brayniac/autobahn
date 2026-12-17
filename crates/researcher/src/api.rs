@@ -24,6 +24,9 @@ use crate::portal::{
     sqlite_error_code,
 };
 use crate::profile;
+use crate::runs::{
+    self, DEFAULT_RECENT_LIMIT, MAX_RECENT_LIMIT, MirrorSummary, RunRow, RunSlot, RunsData,
+};
 
 /// Current JSON API version included on every `/api/v1/*` response.
 pub const API_VERSION: u32 = 1;
@@ -33,6 +36,7 @@ pub const CAPABILITIES: &[&str] = &[
     "overview",
     "day",
     "papers",
+    "runs",
     "paper_detail",
     "digest",
     "feedback",
@@ -67,6 +71,7 @@ pub(crate) enum ApiRoute<'a> {
     Day(&'a str),
     Papers,
     PaperDetail(&'a str),
+    Runs,
     Digest,
     Feedback,
     Unknown,
@@ -95,6 +100,8 @@ pub(crate) fn classify(path: &str) -> Option<ApiRoute<'_>> {
         } else {
             Some(ApiRoute::Unknown)
         }
+    } else if path == "/api/v1/runs" {
+        Some(ApiRoute::Runs)
     } else if path == "/api/v1/digest" {
         Some(ApiRoute::Digest)
     } else if path == "/api/v1/feedback" {
@@ -478,6 +485,96 @@ pub struct FeedbackResponse {
     pub not_relevant_reasons: Vec<NotRelevantReasonsGroup>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct RunRowResponse {
+    pub id: i64,
+    pub kind: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub updated_at: String,
+    pub done: Option<i64>,
+    pub total: Option<i64>,
+    pub url: Option<String>,
+    pub status: String,
+}
+
+impl From<RunRow> for RunRowResponse {
+    fn from(r: RunRow) -> Self {
+        Self {
+            id: r.id,
+            kind: r.kind,
+            started_at: r.started_at,
+            finished_at: r.finished_at,
+            updated_at: r.updated_at,
+            done: r.done,
+            total: r.total,
+            url: r.url,
+            status: r.status,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct RunSlotResponse {
+    pub current: Option<RunRowResponse>,
+    pub last: Option<RunRowResponse>,
+}
+
+impl From<RunSlot> for RunSlotResponse {
+    fn from(s: RunSlot) -> Self {
+        Self {
+            current: s.current.map(Into::into),
+            last: s.last.map(Into::into),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct MirrorSummaryResponse {
+    pub pdfs_stored: i64,
+    pub pdfs_bytes: i64,
+    pub texts_ok: i64,
+    pub texts_empty: i64,
+    pub texts_failed: i64,
+    pub last_target_wanted: Option<i64>,
+    pub last_run_at: Option<String>,
+}
+
+impl From<MirrorSummary> for MirrorSummaryResponse {
+    fn from(m: MirrorSummary) -> Self {
+        Self {
+            pdfs_stored: m.pdfs_stored,
+            pdfs_bytes: m.pdfs_bytes,
+            texts_ok: m.texts_ok,
+            texts_empty: m.texts_empty,
+            texts_failed: m.texts_failed,
+            last_target_wanted: m.last_target_wanted,
+            last_run_at: m.last_run_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct RunsResponse {
+    pub api_version: u32,
+    pub judge: RunSlotResponse,
+    pub daily: RunSlotResponse,
+    pub recent: Vec<RunRowResponse>,
+    pub mirror: Option<MirrorSummaryResponse>,
+}
+
+impl From<RunsData> for RunsResponse {
+    fn from(d: RunsData) -> Self {
+        Self {
+            api_version: API_VERSION,
+            judge: d.judge.into(),
+            daily: d.daily.into(),
+            recent: d.recent.into_iter().map(Into::into).collect(),
+            mirror: d.mirror.map(Into::into),
+        }
+    }
+}
+
 fn json_ok<T: Serialize>(value: &T) -> JsonResponse {
     match serde_json::to_vec(value) {
         Ok(body) => JsonResponse {
@@ -603,6 +700,13 @@ pub(crate) fn handle(
             Ok((id, exclude_projects)) => match paper_detail(db, portal, id, &exclude_projects) {
                 Ok(Some(resp)) => json_ok(&resp),
                 Ok(None) => not_found(format!("paper {id:?} not found")),
+                Err(e) => from_error(500, e),
+            },
+        },
+        ApiRoute::Runs => match parse_runs_query(query) {
+            Err(e) => from_error(400, e),
+            Ok(q) => match runs::load_runs_data(db, q.kind.as_deref(), q.limit, now) {
+                Ok(data) => json_ok(&RunsResponse::from(data)),
                 Err(e) => from_error(500, e),
             },
         },
@@ -798,6 +902,47 @@ fn parse_feedback_query(query: &str) -> Result<FeedbackQuery> {
         reasons_limit,
         exclude_projects,
     })
+}
+
+#[derive(Debug, Clone)]
+struct RunsQuery {
+    limit: usize,
+    kind: Option<String>,
+}
+
+fn parse_runs_query(query: &str) -> Result<RunsQuery> {
+    let mut limit = DEFAULT_RECENT_LIMIT;
+    let mut kind = None;
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let k = decode(k)?;
+        let v = decode(v)?;
+        let trimmed = v.trim();
+        let set = (!trimmed.is_empty()).then_some(trimmed);
+        match k.as_str() {
+            "limit" => {
+                limit = trimmed
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=MAX_RECENT_LIMIT).contains(n))
+                    .with_context(|| {
+                        format!(
+                            "limit must be a whole number from 1 to {MAX_RECENT_LIMIT}: {trimmed:?}"
+                        )
+                    })?;
+            }
+            "kind" => {
+                if let Some(val) = set {
+                    match val {
+                        "judge" | "daily" | "mirror" => kind = Some(val.to_string()),
+                        _ => bail!("kind must be judge, daily or mirror: {val:?}"),
+                    }
+                }
+            }
+            _ => bail!("unknown parameter {k:?}"),
+        }
+    }
+    Ok(RunsQuery { limit, kind })
 }
 
 fn select_target_profiles<'a>(
@@ -2059,6 +2204,7 @@ mod tests {
             classify("/api/v1/papers/cs.DC/0701001"),
             Some(ApiRoute::PaperDetail("cs.DC/0701001"))
         );
+        assert_eq!(classify("/api/v1/runs"), Some(ApiRoute::Runs));
         assert_eq!(classify("/api/v1/digest"), Some(ApiRoute::Digest));
         assert_eq!(classify("/api/v1/feedback"), Some(ApiRoute::Feedback));
         assert_eq!(
@@ -2071,7 +2217,8 @@ mod tests {
             "/api/v1/day/",
             "/api/v1/day/2026-12-16/extra",
             "/api/v1/papers/",
-            "/api/v1/runs",
+            "/api/v1/runs/extra",
+            "/api/v1/does-not-exist",
         ] {
             assert_eq!(classify(unknown), Some(ApiRoute::Unknown), "{unknown}");
         }

@@ -1013,10 +1013,16 @@ async fn exclude_projects_expands_rename_and_merge_aliases_probing_parity_and_po
         .await
         .unwrap();
 
-    // Verify exclude_projects sent to upstream contains SECRET + ALL rename & merge aliases
+    // Verify /research.json called /api/v1/overview and /api/v1/runs in parallel,
+    // and exclude_projects sent to /api/v1/overview contains SECRET + ALL rename & merge aliases.
     let seen = state.seen_queries.lock().unwrap().clone();
-    assert_eq!(seen.len(), 1);
-    let q = &seen[0].1;
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert!(seen.iter().any(|(p, _)| p == "/api/v1/runs"), "{seen:?}");
+    let q = &seen
+        .iter()
+        .find(|(p, _)| p == "/api/v1/overview")
+        .expect("missing /api/v1/overview call")
+        .1;
     let exclude_val = q
         .split('&')
         .find_map(|p| p.strip_prefix("exclude_projects="))
@@ -2948,5 +2954,213 @@ async fn feedback_post_filtering_hides_unmapped_hidden_task_profile_and_drops_em
     assert!(
         reasons.is_empty(),
         "empty and hidden reason groups must be omitted: {reasons:?}"
+    );
+}
+
+#[tokio::test]
+async fn research_overview_fetches_runs_in_parallel_and_degrades_cleanly_on_404_and_errors() {
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+
+    let runs_mode: Arc<Mutex<MockMode>> = Arc::new(Mutex::new(MockMode::Ok(json!({
+        "api_version": 1,
+        "judge": {
+            "current": null,
+            "last": {
+                "id": 7,
+                "kind": "judge",
+                "started_at": "2026-12-16T02:00:00Z",
+                "finished_at": "2026-12-16T03:00:00Z",
+                "updated_at": "2026-12-16T03:00:00Z",
+                "done": 500,
+                "total": 500,
+                "url": "http://u:secret@127.0.0.1:8090/v1",
+                "status": "ok"
+            }
+        },
+        "daily": { "current": null, "last": null },
+        "recent": [{
+            "id": 7,
+            "kind": "judge",
+            "started_at": "2026-12-16T02:00:00Z",
+            "finished_at": "2026-12-16T03:00:00Z",
+            "updated_at": "2026-12-16T03:00:00Z",
+            "done": 500,
+            "total": 500,
+            "url": "http://u:secret@127.0.0.1:8090/v1",
+            "status": "ok"
+        }],
+        "mirror": {
+            "pdfs_stored": 420000,
+            "pdfs_bytes": 1280000000000_i64,
+            "texts_ok": 410000,
+            "texts_empty": 8500,
+            "texts_failed": 1500,
+            "last_target_wanted": 430000,
+            "last_run_at": "2026-12-15T06:00:00Z"
+        }
+    }))));
+    // First request uses a 2-party barrier across /api/v1/overview and /api/v1/runs:
+    // if they are fetched sequentially rather than in parallel, the barrier times out.
+    let barrier: Arc<Mutex<Option<Arc<tokio::sync::Barrier>>>> =
+        Arc::new(Mutex::new(Some(Arc::new(tokio::sync::Barrier::new(2)))));
+
+    let b_ov = Arc::clone(&barrier);
+    let b_ru = Arc::clone(&barrier);
+    let m_ru = Arc::clone(&runs_mode);
+    let mock_app = Router::new()
+        .route(
+            "/api/v1/overview",
+            get(move || {
+                let b = Arc::clone(&b_ov);
+                async move {
+                    let bar = b.lock().unwrap().clone();
+                    if let Some(bar) = bar {
+                        tokio::time::timeout(Duration::from_secs(2), bar.wait())
+                            .await
+                            .expect("overview and runs must be fetched in parallel");
+                    }
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+                        sample_overview_json().to_string(),
+                    )
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/v1/runs",
+            get(move || {
+                let b = Arc::clone(&b_ru);
+                let mode = Arc::clone(&m_ru);
+                async move {
+                    let bar = b.lock().unwrap().clone();
+                    if let Some(bar) = bar {
+                        tokio::time::timeout(Duration::from_secs(2), bar.wait())
+                            .await
+                            .expect("overview and runs must be fetched in parallel");
+                    }
+                    let cur = mode.lock().unwrap().clone();
+                    match cur {
+                        MockMode::Ok(v) => (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+                            v.to_string(),
+                        )
+                            .into_response(),
+                        MockMode::StatusJson(st, v) => (
+                            st,
+                            [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+                            v.to_string(),
+                        )
+                            .into_response(),
+                        MockMode::StatusText(st, t) => {
+                            (st, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], t)
+                                .into_response()
+                        }
+                        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    }
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, mock_app).await.unwrap() });
+
+    let base = start_server(&svc, vec![], Some(mock_url)).await;
+    let client = reqwest::Client::new();
+
+    // 1. Parallel fetch succeeds: runs populated, runs_note null, credentials stripped.
+    let resp = client
+        .get(format!("{base}/research.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let data: Value = resp.json().await.unwrap();
+    assert!(data["runs_note"].is_null());
+    assert_eq!(data["runs"]["judge"]["last"]["done"], 500);
+    assert_eq!(
+        data["runs"]["judge"]["last"]["url"],
+        "http://127.0.0.1:8090/v1"
+    );
+    assert!(!data.to_string().contains("u:secret"));
+    assert_eq!(data["runs"]["mirror"]["pdfs_stored"], 420000);
+    assert_eq!(data["runs"]["mirror"]["last_target_wanted"], 430000);
+
+    // Disable barrier for the degradation checks below.
+    *barrier.lock().unwrap() = None;
+
+    // 2. Older researcher returning 404 unknown_route JSON -> 200 OK with runs: null + note.
+    *runs_mode.lock().unwrap() = MockMode::StatusJson(
+        StatusCode::NOT_FOUND,
+        json!({
+            "api_version": 1,
+            "error": { "code": "unknown_route", "message": "unknown API route: /api/v1/runs" }
+        }),
+    );
+    let r_json: Value = client
+        .get(format!("{base}/research.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(r_json["runs"].is_null());
+    assert_eq!(
+        r_json["runs_note"],
+        "Run status requires a newer researcher serve."
+    );
+    let r_html = client.get(format!("{base}/research")).send().await.unwrap();
+    assert_eq!(r_html.status(), StatusCode::OK);
+    assert_eq!(
+        r_html
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some(CSP)
+    );
+    let html_body = r_html.text().await.unwrap();
+    assert!(
+        html_body.contains("Run status requires a newer researcher serve."),
+        "{html_body}"
+    );
+
+    // 3. Pre-P1 non-JSON plain-text 404 -> 200 OK with runs: null + same muted note.
+    *runs_mode.lock().unwrap() = MockMode::StatusText(StatusCode::NOT_FOUND, "not found\n".into());
+    let r_plain = client
+        .get(format!("{base}/research.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_plain.status(), StatusCode::OK);
+    let r_plain_json: Value = r_plain.json().await.unwrap();
+    assert!(r_plain_json["runs"].is_null());
+    assert_eq!(
+        r_plain_json["runs_note"],
+        "Run status requires a newer researcher serve."
+    );
+
+    // 4. Optional /api/v1/runs transient 503 -> 200 OK with runs: null + unavailable note.
+    *runs_mode.lock().unwrap() = MockMode::StatusJson(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({
+            "api_version": 1,
+            "error": { "code": "busy", "message": "database is busy" }
+        }),
+    );
+    let r_busy = client
+        .get(format!("{base}/research.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_busy.status(), StatusCode::OK);
+    let r_busy_json: Value = r_busy.json().await.unwrap();
+    assert!(r_busy_json["runs"].is_null());
+    assert_eq!(
+        r_busy_json["runs_note"],
+        "Run status is temporarily unavailable."
     );
 }

@@ -605,9 +605,17 @@ arxiv_url: string | null, title: string, profile: string, project: string | null
 
 export type ResearchFlags = { total_matching: number, page: number, page_size: number, total_pages: number, sort: string, order: string, items: Array<ResearchFlagRow>, };
 
+export type ResearchRunRow = { id: number, kind: string, started_at: string, finished_at: string | null, updated_at: string, done: number | null, total: number | null, url: string | null, status: string, };
+
+export type ResearchRunSlot = { current: ResearchRunRow | null, last: ResearchRunRow | null, };
+
+export type ResearchMirrorSummary = { pdfs_stored: number, pdfs_bytes: number, texts_ok: number, texts_empty: number, texts_failed: number, last_target_wanted: number | null, last_run_at: string | null, };
+
+export type ResearchRunsData = { judge: ResearchRunSlot, daily: ResearchRunSlot, recent: Array<ResearchRunRow>, mirror: ResearchMirrorSummary | null, };
+
 export type ResearchOverviewQuery = { weeks: number | null, until: string | null, project: string | null, verdict: string | null, task: string | null, q: string | null, sort: string, order: string, page: number, page_size: number | null, };
 
-export type ResearchOverviewData = { generated_at: string, model: string, profiles: Array<ResearchProfile>, posting: ResearchPosting, activity: ResearchActivity, totals: ResearchTotals, window: ResearchWindow, days: Array<ResearchDayCell>, flags: ResearchFlags, query: ResearchOverviewQuery, };
+export type ResearchOverviewData = { generated_at: string, model: string, profiles: Array<ResearchProfile>, posting: ResearchPosting, activity: ResearchActivity, totals: ResearchTotals, window: ResearchWindow, days: Array<ResearchDayCell>, flags: ResearchFlags, runs: ResearchRunsData | null, runs_note: string | null, query: ResearchOverviewQuery, };
 
 export type ResearchDayGroup = { profile: string, project: string | null, flags: Array<ResearchFlagRow>, };
 
