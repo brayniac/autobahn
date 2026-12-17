@@ -1,6 +1,6 @@
 # Shared memory
 
-Status: design (AB-585); Task 1 (schema migration `0024_memories.sql`, shared repository normalization, `MAX_PROMPT_SOURCES = 64`, `project-merge` support) shipped in AB-1080; Task 2 (`Service::write_memory`, `review_memory` with `accept` and `retract`, and `get_memory`, in `crates/autobahn-server/src/service/memories.rs`) shipped in AB-1081; Task 3 (conflict detection, staleness, `verify` and `flag_stale`, in `service/memory_conflicts.rs`, `memory_similarity.rs` and `memories.rs`) shipped in AB-1082; Task 4 (the MCP tools `write_memory`, `review_memory` and `get_memory`, and memories in `search_knowledge`, in `mcp.rs` and `service/memory_search.rs`) shipped in AB-1083; Task 5 (`GET /api/memories/context`, memories in `project_brief` and `attention`, `attempt_memories`, and `suppress_memories` on `claim_task`, in `service/memory_context.rs` and `memory_attention.rs`) shipped in AB-1084; Task 6 (owner approval commands `memory-pending`, `memory-approve` and `memory-verify` in `autobahn-client/src/memory_cli.rs`, server admin commands `memory-approve`, `memory-retract`, `memory-retract-actor` and `memory-impact` in `service/memory_admin.rs` and `main.rs`, and the 14-day `memory_activated` notice in `attention` and on `/` and `/overview.json`) shipped in AB-1085; Task 7 (client delivery in `pickup`, `dispatch`, and `attempt_groups`, off by default behind `[memory] enabled = false`, in `crates/autobahn-client/src/memory.rs`) shipped in AB-1086. Tasks 8–13 are not yet in the tree.
+Status: design (AB-585). Delivery to workers is off. The Stage 1 replay (Task 8) was not run and Tasks 9 to 12 are canceled; `docs/journal/2026-12-17-memory-stage1-replay.md` has the reasons and the condition for reopening them. What has shipped: Task 1 (schema migration `0024_memories.sql`, shared repository normalization, `MAX_PROMPT_SOURCES = 64`, `project-merge` support) shipped in AB-1080; Task 2 (`Service::write_memory`, `review_memory` with `accept` and `retract`, and `get_memory`, in `crates/autobahn-server/src/service/memories.rs`) shipped in AB-1081; Task 3 (conflict detection, staleness, `verify` and `flag_stale`, in `service/memory_conflicts.rs`, `memory_similarity.rs` and `memories.rs`) shipped in AB-1082; Task 4 (the MCP tools `write_memory`, `review_memory` and `get_memory`, and memories in `search_knowledge`, in `mcp.rs` and `service/memory_search.rs`) shipped in AB-1083; Task 5 (`GET /api/memories/context`, memories in `project_brief` and `attention`, `attempt_memories`, and `suppress_memories` on `claim_task`, in `service/memory_context.rs` and `memory_attention.rs`) shipped in AB-1084; Task 6 (owner approval commands `memory-pending`, `memory-approve` and `memory-verify` in `autobahn-client/src/memory_cli.rs`, server admin commands `memory-approve`, `memory-retract`, `memory-retract-actor` and `memory-impact` in `service/memory_admin.rs` and `main.rs`, and the 14-day `memory_activated` notice in `attention` and on `/` and `/overview.json`) shipped in AB-1085; Task 7 (client delivery in `pickup`, `dispatch`, and `attempt_groups`, off by default behind `[memory] enabled = false`, in `crates/autobahn-client/src/memory.rs`) shipped in AB-1086. Task 13 (memories in `autobahn-server export`, AB-1092) is not built; it does not depend on Task 8.
 
 ## Problem and proposal
 
@@ -17,7 +17,7 @@ What is verified in this repository versus what is not yet measured:
 - **Not yet measured or verified in this repository**:
   - The rate of cross-agent or cross-machine memory divergence in daily use has not been measured in autobahn's database.
   - Whether injecting shared memories into headless worker prompts reduces review rejections or retries has not been measured (Section 9 starts with a targeted replay experiment before live rollout).
-  - Claude Code's local memory file layout (`~/.claude/projects/<encoded-path>/memory/MEMORY.md` and per-fact frontmatter with `name`, `description`, `type`) and its disable settings (`CLAUDE_CODE_DISABLE_AUTO_MEMORY`, `autoMemoryEnabled`) are **unverified against the installed Claude Code binary in this repository**.
+  - Claude Code's local memory file layout (`~/.claude/projects/<encoded-path>/memory/MEMORY.md` and per-fact frontmatter with `name`, `description`, `type`) is **unverified against the installed Claude Code binary in this repository**. Its disable settings (`CLAUDE_CODE_DISABLE_AUTO_MEMORY`, `autoMemoryEnabled`) were checked on Claude Code 2.1.351 (`docs/journal/2026-12-17-memory-stage1-replay.md`).
 
 ### Proposal
 
@@ -1139,6 +1139,8 @@ Two quantitative facts rule out a small live trial on overall acceptance rate:
 
 #### Stage 1 (primary go/no-go gate): Targeted replay experiment
 
+Not run; see `docs/journal/2026-12-17-memory-stage1-replay.md`.
+
 Run Stage 1 right after dispatch prompt rendering is implemented (Section 10, Task 8), before migrating local memory files, disabling Claude Code's auto-memory, or rolling out hooks.
 
 - **Corpus and screening**: Before building the harness, count suitable past rejected tasks in `attempts` and `reviews` whose earlier attempt was rejected for violating a specific rule, constraint, or operational fact that a shared memory would state (for example, forgetting a required check, using a wrong config key/port, or violating a project convention) and whose `base_commit` and task text exist in autobahn. Run the first no-memory batch (**A1**, 3 runs per candidate task, with local auto-memory disabled once verified) to select **15 to 20 tasks** whose targeted failure recurs (at least 1 of 3 runs). Do **not** measure against A1, so selection does not bias the baseline. If fewer than 15 suitable past tasks exist — or fewer than 15 recur in A1 — do not shrink the sample below 15 or keep non-recurring tasks; instead expand candidates across additional projects/workers, wait to accumulate more real rejected tasks, or supplement with planted rule-violation tasks built from real past commits (reporting historical and planted subsets separately; if more than half are planted, treat Stage 1 as a framing check only and require Stage 2 before full rollout).
@@ -1192,6 +1194,8 @@ If Stage 1 passes, run Stage 2 on live dispatches as a long-horizon check on cos
 ---
 
 ## 10. Implementation tasks
+
+Task 8 closed without a replay and Tasks 9 to 12 are canceled (`docs/journal/2026-12-17-memory-stage1-replay.md`).
 
 Ordered by dependency; each item is scoped for one pull request with its tests. Note the two ordering constraints: (a) the Stage 1 targeted replay experiment (Task 8) runs as early as dispatch prompt rendering is ready, before migrating local files or changing hooks; (b) `memory-import` (Task 9) runs strictly before disabling Claude Code's local auto-memory (Task 11).
 
