@@ -460,11 +460,14 @@ sudo -u researcher sqlite3 /var/lib/researcher/researcher.db \
 ```
 
 The task is created in state `backlog`, in the profile's project,
-titled `research: <paper title>`, labelled `research-flag` and
-`research-<profile>`, priority 2 for a strong flag and 3 for a weak one. Its
-body is the arXiv link, the title, the abstract, the question and how to
-answer; it leaves out everything the judge wrote (verdict, reason, mechanism
-sentence, matched problems). Each task is recorded in `posted`. The row is
+titled `research: <paper title>` (or `research: [<profile>] <paper title>` when
+more than one profile in the plan posts to that project), labelled
+`research-flag` and `research-<profile>`, priority 2 for a strong flag and 3
+for a weak one. Its body is the arXiv link, the title, the abstract, the
+question (naming ``(profile `<profile>`)`` when the project is shared by more
+than one profile) and how to answer; it leaves out everything the judge wrote
+(verdict, reason, mechanism sentence, matched problems). Each task is recorded
+in `posted`. The row is
 committed with `task_ref` NULL before `create_task`, and a row left with
 `task_ref` NULL (a run that stopped in between, or a call whose result was
 lost) is first looked for in the project: a task titled `research: ...`

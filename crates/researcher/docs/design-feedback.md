@@ -125,7 +125,7 @@ Task shape:
     project's layer, which would mark a recall sample. The same body is
     used for recall samples, which must look like flags.
 - Acceptance: "Labelled `relevant` or `not-relevant` and moved to done, with
-  a one-sentence summary.
+  a one-sentence summary."
 
 The feedback design assumes one profile per project, so that a lead's answer
 labels exactly one profile ("Profiles and autobahn projects"). Two profiles
@@ -137,8 +137,8 @@ names the profile, in the title and in the question
 (`PostPlan::names_profile` in `src/post.rs`). The title keeps its
 `research: ` prefix, with the profile between it and the paper title, so a
 long title is the part cut to fit and `find` still recognises a lost task by
-the prefix. A project one profile posts to gets the title and the question
-as before.
+the prefix. A project one profile posts to omits the profile from its title and
+question.
 
 A new table `posted (paper_id, profile, task_ref, kind, verdict, prompt,
 posted_at)` records each task, with `kind` either `flag` or `sample`, and

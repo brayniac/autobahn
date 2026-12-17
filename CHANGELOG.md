@@ -7,6 +7,14 @@ package when that version is new.
 
 ## Unreleased
 
+### Changed
+
+- researcher 0.9.5: `match post` names the profile in a flag's title
+  (`research: [<profile>] <paper title>`) and question (`Is this paper relevant
+  to KEY (profile `<profile>`), and if so, to which of its problems?`) when the
+  run's plan maps more than one profile to the project; projects with one
+  profile keep the existing title and question (AB-589).
+
 ### Fixed
 
 - autobahn-server: `project-merge` keeps a key merged into the source naming

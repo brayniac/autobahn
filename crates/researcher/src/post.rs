@@ -82,7 +82,7 @@ pub struct PostPlan {
 }
 
 impl PostPlan {
-    /// The profiles of the plan that post to `project`. A flag names its
+    /// How many profiles of the plan post to `project`. A flag names its
     /// profile in its title and its question when there is more than one
     /// ([`task_title`], [`task_body`]); with one profile per project the
     /// project key says it all.

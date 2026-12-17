@@ -807,20 +807,20 @@ fn a_project_two_profiles_post_to_names_the_profile() {
     );
     assert_eq!(
         gpu["body"].as_str().unwrap(),
-        task_body_for_test("2612.00002", "telemetry")
+        task_body_for_test("2612.00002", "GPU")
     );
 }
 
 /// The body `match post` sends for a flag of one profile in a project.
-fn task_body_for_test(paper_id: &str, _profile: &str) -> String {
+fn task_body_for_test(paper_id: &str, project: &str) -> String {
     format!(
         "https://arxiv.org/abs/{paper_id}\n\n**A paper on paging, {paper_id}**\n\n\
          We study offset paging in {paper_id}. It is slow.\n\n\
          ## Question\n\n\
-         Is this paper relevant to GPU, and if so, to which of its problems?\n\n\
+         Is this paper relevant to {project}, and if so, to which of its problems?\n\n\
          ## How to answer\n\n\
          - Relevant: add a one-sentence progress note saying which problem the paper bears on and how, then accept the task.\n\
-         - Not relevant: add a one-sentence progress note saying why not (for example, \"acts at the cluster scheduler, which GPU does not control\"), then decline the task (set its state to canceled).\n"
+         - Not relevant: add a one-sentence progress note saying why not (for example, \"acts at the cluster scheduler, which {project} does not control\"), then decline the task (set its state to canceled).\n"
     )
 }
 
@@ -1322,6 +1322,14 @@ fn recovery_does_not_take_another_pairs_task() {
         .find(|t| t.reference == p_fer)
         .unwrap();
     assert!(t.labels.contains(&"research-gpukern".to_string()), "{t:?}");
+    assert_eq!(t.title, "research: [gpukern] A paper on paging, 2612.00001");
+    assert!(
+        t.body.contains(
+            "Is this paper relevant to SCHED (profile `gpukern`), and if so, to which of its problems?"
+        ),
+        "{}",
+        t.body
+    );
     let mut q: Vec<String> = ["gpukern", "scheduler"]
         .iter()
         .map(|p| s.task_ref("2612.00002", p).unwrap())

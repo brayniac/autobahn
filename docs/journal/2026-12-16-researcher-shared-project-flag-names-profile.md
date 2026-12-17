@@ -57,7 +57,9 @@ research tool's profile.
 
 - Keying the duplicate guard on (paper, project) instead: it would drop one of
   the two flags, and each profile's answer labels only its own profile, which
-  is the point of the per-profile label.
+  is the point of the per-profile label. Reopen only if a shared project stops
+  using per-profile feedback labels and treats all profiles posting to it as
+  one judge target.
 
 ## Left to do
 
@@ -70,8 +72,16 @@ None from this change.
 
 ## How to verify
 
-- `cargo test -p researcher`: the two tests above, and the existing
-  `each_flag_becomes_one_task_in_its_profiles_task` family, pass.
-- Mutation-check: with `names_profile` always returning None, or with
-  `task_body` ignoring the profile, or with `task_title` ignoring it, one of the
-  two new tests fails.
+- `cargo test --locked -p researcher`: all tests pass, including
+  `post::tests::a_shared_project_is_named_in_the_question`,
+  `post::tests::titles_are_cut_to_fit`,
+  `a_project_two_profiles_post_to_names_the_profile`,
+  `recovery_does_not_take_another_pairs_task`, and
+  `each_flag_becomes_one_task_in_its_profiles_project`.
+- Mutation-check: with `names_profile` always returning `None`, `names_profile`
+  using `>= 1`, `task_body` ignoring `named`, or `task_title` ignoring `named`,
+  both `a_shared_project_is_named_in_the_question` and
+  `a_project_two_profiles_post_to_names_the_profile` fail (and
+  `titles_are_cut_to_fit` also fails when `task_title` ignores `named`). Passing
+  `None` instead of `named` on the `Action::Recover` `create` call fails
+  `recovery_does_not_take_another_pairs_task`.
