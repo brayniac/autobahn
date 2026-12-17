@@ -690,7 +690,8 @@ fails and logs `== backfill of <day> failed; <day> is still missing` and
 tries those days again until they are older than `BACKFILL_DAYS`; after
 that, fetch them by hand with `fetch --source oai --from <day> --until
 <day>`. A failed backfill does not make the run fail, and the judge and the
-digest run after it. The failed fetch ends after one request's retry
+digest run after it. A fetch also fails when a category is left
+incomplete; one that finds OAI-PMH down ends after one request's retry
 series: 6 tries, each with a 300 s timeout, and 5 waits of 10 to 50 s, or
 up to 600 s when the server sends `Retry-After`. That is at most 80
 minutes; a run of `503` answers without `Retry-After` takes about 2.5

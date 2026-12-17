@@ -27,9 +27,9 @@
 #     would fill the day with the wrong papers and record it complete. The
 #     loop stops at the first fetch that fails and logs the days it did not
 #     try; they stay missing and each run tries them again until they are
-#     older than BACKFILL_DAYS. A fetch fails at the first request that
-#     still fails after its retries, at most 80 minutes (6 tries that each
-#     time out after 300 s, and 5 waits of at most 600 s). Requests that
+#     older than BACKFILL_DAYS. A fetch ends early at the first request
+#     that still fails after its retries, at most 80 minutes (6 tries that
+#     each time out after 300 s, and 5 waits of at most 600 s). Requests that
 #     succeed only after retries are not limited, so a slow endpoint can
 #     delay the judge longer. With the backfill
 #     on, each SETS entry must be an OAI-PMH set spec (cs, math, cs:cs:DC,

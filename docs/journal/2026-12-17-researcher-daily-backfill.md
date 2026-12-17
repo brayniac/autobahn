@@ -102,8 +102,10 @@ failed days do occur.
   example 503 with `Retry-After: 600` and every sixth try answered) can
   make one day of `cs`, about 42 requests, take about 35 hours, and the
   unit's timeout ends the run before the judge. Other errors (a 4xx other
-  than 401, 403 and 404, an OAI error, a parse error) mark that set
-  incomplete and the fetch goes on. A time limit checked before each day
+  than 401, 403, 404 and 429, an OAI error, a parse error) mark that
+  category, and so the set's day, incomplete and the fetch goes on; the
+  exception is such an error on `ListSets` with no stored answer, which
+  ends the fetch (`harvest.rs`). A time limit checked before each day
   (`$SECONDS`) would bound the loop but not a fetch already running; it
   was not added. The days not tried are logged and left for the next run.
 - Look back 7 days (`BACKFILL_DAYS`), through yesterday. Today is left out
