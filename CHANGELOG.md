@@ -191,6 +191,17 @@ package when that version is new.
 
 ### Changed
 
+- autobahn-server: attempt groups are read in one order everywhere.
+  `list_groups` returns them by insertion order (`rowid DESC`), not by
+  `created_at` then the group id, so a clock step back or two groups created in
+  the same millisecond no longer reorder it away from what `get_task` and
+  `select_attempt` call the newest group (AB-593).
+- autobahn-server: the attempt-group refusals that name a newer group now end
+  with what to do next, wherever they are raised: `select_attempt` on a group
+  that never ran (the one `get_task` shows) names the earlier group that does
+  take a selection, when the task has one, and `add_group_jobs` refuses to
+  reopen an older `finished` group with `select on <id>`, `select on <id> once
+  it ends`, or `start a new group` (AB-593).
 - Attempts that belong to a group no longer go through the task, base and
   prompt pairing in `dpo_attempts.jsonl`, which would have paired replaced
   and failed attempts. Their pairs come from the group's selection (a higher

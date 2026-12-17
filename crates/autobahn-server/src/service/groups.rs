@@ -160,6 +160,53 @@ pub(crate) async fn newer_group(
     }))
 }
 
+/// An earlier group on the same task that takes a selection: `finished`, or
+/// `abandoned` with an attempt. Ordered by `rowid`, as in [`newer_group`],
+/// and used only to point at a selectable group when the one asked about
+/// never ran.
+pub(crate) async fn earlier_selectable_group(
+    conn: &mut SqliteConnection,
+    task_id: &str,
+    group_id: &str,
+) -> Result<Option<(String, GroupState)>> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT g.id, g.state FROM attempt_groups g \
+         WHERE g.task_id = ?1 \
+         AND g.rowid < (SELECT rowid FROM attempt_groups WHERE id = ?2) \
+         AND (g.state = 'finished' \
+              OR (g.state = 'abandoned' AND EXISTS (SELECT 1 FROM attempts a WHERE a.group_id = g.id))) \
+         ORDER BY g.rowid DESC LIMIT 1",
+    )
+    .bind(task_id)
+    .bind(group_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.map(|(id, state)| {
+        (
+            id,
+            GroupState::parse(&state).unwrap_or(GroupState::Abandoned),
+        )
+    }))
+}
+
+/// What to do next when a newer group keeps this one from being selected or
+/// reopened (docs/design.md, "Attempt groups", section 4).
+pub(crate) fn next_step_after_newer_group(newer: &NewerGroup) -> String {
+    match newer.state {
+        GroupState::Finished => format!("select on {}", newer.id),
+        GroupState::Open | GroupState::Abandoning => {
+            format!("select on {} once it ends", newer.id)
+        }
+        GroupState::Abandoned if newer.has_attempt => format!("select on {}", newer.id),
+        GroupState::Abandoned => {
+            format!(
+                "select on {} once its attempt arrives, or start a new group",
+                newer.id
+            )
+        }
+    }
+}
+
 async fn has_selection(conn: &mut SqliteConnection, group_id: &str) -> Result<bool> {
     Ok(
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM group_selections WHERE group_id = ?)")
@@ -789,14 +836,16 @@ impl Service {
             GroupState::Finished => {
                 if let Some(other) = live_group(&mut tx, &task.id).await? {
                     return Err(Error::Conflict(format!(
-                        "{} has another attempt group, {} ({}); group {group} cannot reopen",
-                        task.reference, other.id, other.state
+                        "{} has another attempt group, {} ({}); group {group} cannot reopen; \
+                         select on {} once it is finished or abandoned, or start a new group",
+                        task.reference, other.id, other.state, other.id
                     )));
                 }
                 if let Some(newer) = newer_group(&mut tx, &task.id, &g.id).await? {
+                    let next = next_step_after_newer_group(&newer);
                     return Err(Error::Conflict(format!(
                         "{} has a newer attempt group {} ({}); group {group} cannot reopen \
-                         because its attempts could not be selected",
+                         because its attempts could not be selected; {next}",
                         task.reference,
                         newer.id,
                         newer.state.as_str()

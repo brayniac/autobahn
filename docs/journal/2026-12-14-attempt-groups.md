@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-14
-updated: 2026-12-15
+updated: 2026-12-16
 task: AB-518
 branch: task/ab-518
 prs: []
@@ -362,6 +362,28 @@ the group file's `pending_add` until the server answers. Tests in
 `adding_a_slot_checks_the_prompt_length_first`,
 `a_lost_add_group_jobs_is_repeated_with_the_same_arguments`, and
 `dispatch_refuses_invalid_group_argument_combinations`.
+
+Follow-up AB-593 (branch `task/ab-593`), from the lead's second review of
+AB-557 on 2026-12-15: the group reads agree on one order and the refusals
+say where to go. `list_groups`
+(`selections.rs`) orders by `g.rowid DESC` instead of
+`created_at DESC, g.id DESC`, so it lists in insertion order as
+`task_group` and `newer_group` read them, whatever the clock does and for
+groups created in the same millisecond. `select_attempt` on a group that
+never ran (the one `get_task` shows) now names the earlier group that does
+take a selection, when the task has one (`earlier_selectable_group`,
+`groups.rs`: the newest earlier group that is `finished` or `abandoned`
+with an attempt, named only while the task has no live group), and the
+`add_group_jobs` refusals for an older `finished` group end with the next
+step, as `select_attempt`'s have since AB-557: `select on <id>`,
+`select on <id> once it ends`, or `start a new group`
+(`next_step_after_newer_group`). Tests:
+`a_group_that_never_ran_names_the_earlier_group_that_selects`,
+`list_groups_orders_by_insertion_order` and
+`add_group_jobs_refusing_an_older_finished_group_says_what_to_do_next` in
+`crates/autobahn-server/tests/groups.rs`, each seen red with its own change
+reverted. The tool descriptions in `mcp.rs` and the design text in
+`docs/design.md`, "Attempt groups", carry the same wording.
 
 ## Prior work
 

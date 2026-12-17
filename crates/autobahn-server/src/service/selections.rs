@@ -7,7 +7,10 @@ use std::collections::HashSet;
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
-use super::groups::{GroupRow, fetch_group, group_row, live_group, newer_group, visible_group};
+use super::groups::{
+    GroupRow, earlier_selectable_group, fetch_group, group_row, live_group, newer_group,
+    next_step_after_newer_group, visible_group,
+};
 use super::handoffs::{MAX_HANDOFF_BYTES, check_len, insert_handoff};
 use super::tasks::{fetch_task, scope};
 use super::{Service, new_id, push_visible};
@@ -365,17 +368,7 @@ async fn check_selectable(
     // Its jobs' base predates the newer group, which may build on an earlier
     // selection, so a selection here would not account for that work.
     if let Some(newer) = newer_group(conn, &task.id, &g.id).await? {
-        let next = match newer.state {
-            GroupState::Finished => format!("select on {}", newer.id),
-            GroupState::Open | GroupState::Abandoning => {
-                format!("select on {} once it ends", newer.id)
-            }
-            GroupState::Abandoned if newer.has_attempt => format!("select on {}", newer.id),
-            GroupState::Abandoned => format!(
-                "select on {} once its attempt arrives, or start a new group",
-                newer.id
-            ),
-        };
+        let next = next_step_after_newer_group(&newer);
         return Err(Error::Conflict(format!(
             "{} has a newer attempt group {} ({}); {next}",
             task.reference,
@@ -387,10 +380,27 @@ async fn check_selectable(
         GroupState::Finished => {}
         GroupState::Abandoned if !attempts.is_empty() => {}
         GroupState::Abandoned => {
-            return Err(Error::Conflict(format!(
-                "group {} was abandoned with no attempt; there is nothing to select",
-                g.id
-            )));
+            // The group `get_task` shows: it may be newer than every group
+            // that takes a selection, which `newer_group` ignores. Point at
+            // the earlier one, so the reader has somewhere to go.
+            let earlier = if live_group(conn, &task.id).await?.is_none() {
+                earlier_selectable_group(conn, &task.id, &g.id).await?
+            } else {
+                None
+            };
+            return Err(Error::Conflict(match earlier {
+                Some((id, state)) => format!(
+                    "group {} was abandoned with no attempt; there is nothing to select; group {} \
+                     ({}) takes a selection",
+                    g.id,
+                    id,
+                    state.as_str()
+                ),
+                None => format!(
+                    "group {} was abandoned with no attempt; there is nothing to select",
+                    g.id
+                ),
+            }));
         }
         GroupState::Open | GroupState::Abandoning => {
             return Err(Error::Conflict(format!(
@@ -624,7 +634,10 @@ impl Service {
         if let Some(s) = state {
             qb.push(" AND g.state = ").push_bind(s.as_str());
         }
-        qb.push(" ORDER BY g.created_at DESC, g.id DESC LIMIT ")
+        // Insertion order, as in `newer_group` and `task_group`: a clock step
+        // back or two groups in the same millisecond would reorder the other
+        // way.
+        qb.push(" ORDER BY g.rowid DESC LIMIT ")
             .push_bind(MAX_LISTED_GROUPS);
         let mut tx = self.pool.begin().await?;
         let ids: Vec<String> = qb.build_query_scalar().fetch_all(&mut *tx).await?;

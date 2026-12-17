@@ -1301,7 +1301,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Add planned slots to an attempt group, or re-run one job with replaces. Reopens a finished group. Refused while the task has a lease, once the group has a selection, on an abandoning or abandoned group, and on a finished group while the task has another open or abandoning group or a newer group (ignoring a newer group abandoned with no attempt and every slot canceled). A repeat with the same request id and arguments returns the slots it added."
+        description = "Add planned slots to an attempt group, or re-run one job with replaces. Reopens a finished group. Refused while the task has a lease, once the group has a selection, on an abandoning or abandoned group, and on a finished group while the task has another open or abandoning group or a newer group (ignoring a newer group abandoned with no attempt and every slot canceled); a refusal of the last two says what to do next, such as selecting the newer group or starting a new one. A repeat with the same request id and arguments returns the slots it added."
     )]
     async fn add_group_jobs(
         &self,
@@ -1328,7 +1328,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Record which attempt of a finished (or abandoned) attempt group goes forward. chosen is an attempt id, or null for none. Review every succeeded attempt first (review_attempt); only attempts that succeeded, were not replaced and whose newest review is accept can be chosen or ranked. ranking is tiers of attempt ids, best first, listing every accepted attempt with chosen in the first tier; it is required when three or more are accepted. With a chosen attempt, its commit and handoff become the task's current handoff, so pickup and dispatch start from it; with null the task goes to ready, and if the handoff of this group's earlier selection is still the current one, a handoff at the group's base replaces it. Deletes nothing; calling again records a new selection that replaces the last. Refused while the task has a lease or another open group, on a group older than the task's newest group (ignoring a newer group abandoned with no attempt and every slot canceled), and for an actor that cannot accept or that ran a job of the group."
+        description = "Record which attempt of a finished (or abandoned) attempt group goes forward. chosen is an attempt id, or null for none. Review every succeeded attempt first (review_attempt); only attempts that succeeded, were not replaced and whose newest review is accept can be chosen or ranked. ranking is tiers of attempt ids, best first, listing every accepted attempt with chosen in the first tier; it is required when three or more are accepted. With a chosen attempt, its commit and handoff become the task's current handoff, so pickup and dispatch start from it; with null the task goes to ready, and if the handoff of this group's earlier selection is still the current one, a handoff at the group's base replaces it. Deletes nothing; calling again records a new selection that replaces the last. Refused while the task has a lease or another open group, on a group older than the task's newest group (ignoring a newer group abandoned with no attempt and every slot canceled), and for an actor that cannot accept or that ran a job of the group. A refusal names the group to select on, or what to do next."
     )]
     async fn select_attempt(
         &self,
@@ -1340,7 +1340,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Attempt groups, newest first, with their slots, optionally of one project, task or state. At most 100. get_group adds a group's attempts and selection."
+        description = "Attempt groups, newest inserted first, by insertion order (row id), not by created_at or group id, with their slots, optionally of one project, task or state. At most 100. get_group adds a group's attempts and selection."
     )]
     async fn list_groups(
         &self,
