@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-14
-updated: 2026-12-16
+updated: 2026-12-17
 task: AB-518
 branch: task/ab-518
 prs: []
@@ -516,11 +516,54 @@ owner set the stage 2 limit at 30 minutes (recorded with AB-535).
 
 ## Left to do
 
-- Implementation tasks 5 and 8 (`docs/design.md`, "Attempt groups",
+- Implementation task 8 (`docs/design.md`, "Attempt groups",
   "Implementation tasks"). Implemented: task 1 (AB-535), task 2 (AB-536),
-  task 3 (AB-537), task 4 (AB-538), task 6 (AB-540), task 7 (AB-541).
+  task 3 (AB-537), task 4 (AB-538), task 5 (AB-539), task 6 (AB-540),
+  task 7 (AB-541).
 - Compute the first median saving over the twin pairs and compare it with
   the owner's 30-minute limit.
+
+## Task 5 (AB-539): client `select_attempt` and `complete`'s group branch deletes
+
+`autobahn-client` adds `select_attempt` (`crates/autobahn-client/src/lib.rs`,
+`crates/autobahn-client/src/mcp.rs`), forwarding to the server's
+`select_attempt` with `SelectionAck` shared via `autobahn-types` (re-exported
+from `autobahn_server::model`), defaulting `agent` to the client's `--agent`,
+taking Codex's `_meta["x-codex-turn-metadata"].model` over the `model`
+argument, refusing in a dispatched worker (`refuse_in_worker`), and deleting
+no branches.
+
+`complete` with state `done` (`crates/autobahn-client/src/complete.rs`,
+`Client::cleanup` and `Client::group_plan` in `lib.rs`) reads the task's
+groups via `list_groups` and `get_group`, ignoring newer groups that never ran
+(matching the server's `newer_group` rule in AB-557). Single-task branch
+cleanup excludes `task/<ref>-<group id>-<job id>` branches
+(`is_group_branch` / `is_single_task_branch`) so an unselected or unmerged
+group branch is never deleted by the `task/<ref>-*` pass. When the newest
+counting group has no selection (or group reads fail), all group branches and
+worktrees are kept with warnings. When a selection chooses an attempt, the
+chosen branch is deleted only when in the default branch (ancestor,
+`merge-tree` or merged GitHub PR); not-chosen group branches across all groups
+of the task (deleted remotely with `--force-with-lease=<branch>:<attempt
+commit>`, locally when at or an ancestor of the recorded commit or in the
+default branch, and clean job worktrees including detached HEAD worktrees
+under `state/jobs/<job id>/worktree` left by `forget_group_branch`) are
+deleted only once the chosen branch is in the default branch (or when the
+newest selection chose no attempt, `chosen: null`). Remote group branch
+deletes are reported in `Cleanup.deleted_remote_group_branches`.
+
+Tests are in `crates/autobahn-client/tests/complete.rs`,
+`crates/autobahn-client/tests/worker_guard.rs`,
+`crates/autobahn-client/src/complete.rs` and
+`crates/autobahn-client/src/mcp.rs` (plus the tool-table row in
+`plugins/autobahn-skills/skills/autobahn/SKILL.md` checked by
+`tests/skill.rs`). Nine mutation checks each failed their target test:
+removing `refuse_in_worker("select_attempt")?`, ignoring `codex_model`
+metadata, treating an unselected newest group as `chosen: None`, skipping the
+`!chosen_merged` gate, letting `is_single_task_branch` match group branches,
+deleting a not-chosen remote branch whose tip moved since the attempt,
+disabling `group_never_ran`, skipping detached group worktrees, and deleting
+the chosen remote branch without checking `in_default`.
 
 ## Task 6 (AB-540): export
 
