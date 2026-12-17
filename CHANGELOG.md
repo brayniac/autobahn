@@ -7,6 +7,8 @@ package when that version is new.
 
 ## Unreleased
 
+## 0.1.29 - 2026-12-16
+
 ### Upgrading from 0.1.28
 
 - Back up the server's database first (with the backup snippet under "Upgrading
