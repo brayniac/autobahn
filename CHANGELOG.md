@@ -7,6 +7,44 @@ package when that version is new.
 
 ## Unreleased
 
+## 0.1.30 - 2026-12-17
+
+### Upgrading from 0.1.29
+
+- autobahn-server: no migration. `/research` stays off until
+  `AUTOBAHN_RESEARCHER_URL` (or `--researcher-url`) is set. Point it at a
+  `researcher serve` of 0.9.5: with 0.9.4 the paper, digest and feedback pages
+  answer 501 and run status is missing, and 0.9.3 and older have no `/api/v1`.
+- researcher 0.9.5: the first command that opens the database, other than
+  `serve`, migrates it one way from schema 11 to 12, and 0.9.4 and older refuse
+  a schema 12 database. Before installing, stop researcher's timers and
+  services (`researcher-post.timer` opens the database every 2 minutes) and
+  copy the database with `sqlite3 researcher.db "VACUUM INTO '<copy>'"`. A `cp`
+  of `researcher.db` alone misses writes that are still in `researcher.db-wal`.
+  The package does not stop or restart the timers or services. `serve` does not
+  migrate, so before starting it again run `mirror status`, which does. For the
+  Debian package that is
+  `sudo -u researcher researcher --instance /var/lib/researcher mirror status`.
+  Without `--instance` or `--db`, `researcher` creates and opens
+  `researcher.db` in the current directory.
+- researcher 0.9.5: `scripts/daily.sh` now fetches today's announcement from
+  RSS, where it used to harvest every unfinished day of the last `WINDOW_DAYS`
+  over OAI-PMH.
+  - To keep the old behavior, set `FETCH_SOURCE=oai` in
+    `/etc/researcher/daily.env`. `source = "oai"` in `config.toml` does not
+    keep it. `install-daily.sh` does not pass `FETCH_SOURCE` to the launchd
+    agent, so on macOS set it in the plist's `EnvironmentVariables`, and again
+    after each `install-daily.sh`, which rewrites the plist.
+  - Instances that pull a stream keep pulling it.
+  - An RSS run does not fetch a day that an earlier run missed. To fill one,
+    run `researcher --instance <dir> fetch --from <YYYY-MM-DD>`. If OAI-PMH is
+    unreachable, that command now falls back to the Atom API, which returns no revisions of older
+    papers and no deletions, and marks past days final. Pass `--source oai` to
+    prevent that.
+  - Days fetched only from RSS stay "harvest pending" in the heatmaps, and the
+    default `stats` range does not advance past them, until an OAI-PMH or Atom
+    run covers them.
+
 ### Added
 
 - researcher 0.9.5: Atom API (`https://export.arxiv.org/api/query`) date-window
@@ -17,17 +55,18 @@ package when that version is new.
   remaining unharvested set-days when OAI-PMH `ListSets` or `ListRecords`
   aborts with `Unreachable` (for example during an HTTP 429/503 outage);
   pass `--source oai` or `--no-fallback` to disable automatic fallback, or
-  `--source atom` (`source = "atom"` in `config.toml`, `FETCH_SOURCE=atom` or
-  `FETCH_SOURCE=auto` in `scripts/daily.sh`) to backfill directly over Atom.
+  `--source atom` (`source = "atom"` in `config.toml`, or `FETCH_SOURCE=atom`
+  in `scripts/daily.sh`) to backfill directly over Atom. `FETCH_SOURCE=auto`
+  makes `scripts/daily.sh` use OAI-PMH with the Atom fallback.
   Maps top-level sets (`cs`, `stat`, `math`), single-category archives
   (`quant-ph`, `gr-qc`), OAI colon specs (`cs:cs:DC`, `physics:astro-ph`), and
   the `physics` group to Atom `cat:` clauses, paginates until
   `start + returned >= opensearch:totalResults` (splitting days into narrower
   minute windows if `totalResults` exceeds 10,000), paces requests at least
   `--delay-secs` (enforced `>= 3` s against live `export.arxiv.org`) with
-  retry waits floored at the delay, upserts non-destructively via
-  `Db::upsert_papers` (preserving existing `license`, `submitted`, and
-  `comments`), and updates `harvests` with each feed's UTC `<updated>`
+  retry waits floored at the delay, upserts via `Db::upsert_papers` (a missing
+  value does not overwrite a stored `license`, `submitted` or `comments`), and
+  updates `harvests` with each feed's UTC `<updated>`
   timestamp so past days become `Final` and already-completed OAI-PMH days are
   skipped.
   - Library callers: new public module `researcher::atom_fetch`
@@ -42,16 +81,15 @@ package when that version is new.
   `fetch --source rss` (override with `FETCH_SOURCE=oai` for OAI-PMH
   date-range harvests, and optional space-separated `SETS` for `--set`);
   instances configured with `from = "<URL>"` keep pulling their stream
-  unchanged. Adds `fetch --source <rss|oai>` and `--atom-batch-size <1..=100>`
+  unchanged. Adds `fetch --source rss` and `--atom-batch-size <1..=100>`
   (default `75`), `source = "rss"` in instance `config.toml` (`instance get
   source` prints `rss`), pure RSS 2.0 and Atom 1.0 XML parsers (`rss.rs`,
   `atom.rs`), batched Atom `id_list` enrichment (`rss_fetch.rs`, paced by
   `--delay-secs`, enforced `>= 3` s against live `export.arxiv.org`, with
   429/503 retry waits floored at the delay) that degrades gracefully to RSS
-  metadata when Atom is unreachable, and non-destructive SQLite upserts
-  (`Db::upsert_papers`) preserving existing non-null `license`, `submitted`,
-  `comments`, `latest_version`, and `latest_posted` values via `COALESCE`.
-  `fetch --from <YYYY-MM-DD>` retains its existing OAI-PMH backfill behavior.
+  metadata when Atom is unreachable, and SQLite upserts (`Db::upsert_papers`)
+  in which a missing value does not overwrite a stored `license`, `submitted`,
+  `comments`, `latest_version` or `latest_posted`.
   - Library callers: `researcher::instance::Source` adds the `Rss` variant;
     new public modules `researcher::rss`, `researcher::atom`, and
     `researcher::rss_fetch`, plus `researcher::db::PaperUpsert` and
