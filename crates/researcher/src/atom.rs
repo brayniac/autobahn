@@ -281,7 +281,10 @@ mod tests {
             old_v1.submitted,
             Utc.with_ymd_and_hms(2007, 1, 2, 14, 14, 11).unwrap()
         );
-        assert_eq!(old_v1.datestamp, NaiveDate::from_ymd_opt(2007, 1, 2).unwrap());
+        assert_eq!(
+            old_v1.datestamp,
+            NaiveDate::from_ymd_opt(2007, 1, 2).unwrap()
+        );
         assert_eq!(old_v1.primary_category, "cs.PF");
         assert_eq!(old_v1.categories, ["cs.PF", "cs.NI"]);
         assert_eq!(
@@ -304,7 +307,10 @@ mod tests {
             old_v4.latest_posted,
             Utc.with_ymd_and_hms(2008, 4, 6, 5, 7, 19).unwrap()
         );
-        assert_eq!(old_v4.datestamp, NaiveDate::from_ymd_opt(2008, 4, 6).unwrap());
+        assert_eq!(
+            old_v4.datestamp,
+            NaiveDate::from_ymd_opt(2008, 4, 6).unwrap()
+        );
         assert_eq!(old_v4.primary_category, "cs.CC");
         assert_eq!(old_v4.categories, ["cs.CC"]);
         assert_eq!(old_v4.comments.as_deref(), Some("Revised version"));
@@ -320,7 +326,10 @@ mod tests {
             rep.latest_posted,
             Utc.with_ymd_and_hms(2026, 12, 16, 9, 52, 50).unwrap()
         );
-        assert_eq!(rep.datestamp, NaiveDate::from_ymd_opt(2026, 12, 16).unwrap());
+        assert_eq!(
+            rep.datestamp,
+            NaiveDate::from_ymd_opt(2026, 12, 16).unwrap()
+        );
         assert_eq!(rep.primary_category, "cs.DS");
         assert_eq!(rep.categories, ["cs.DS", "cs.CC"]);
 

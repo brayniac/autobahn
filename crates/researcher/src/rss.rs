@@ -130,10 +130,7 @@ pub fn parse_feed(body: &str) -> Result<Feed, ParseError> {
     let pub_date = plain_text(channel, "pubDate").and_then(|s| parse_rfc2822_utc(&s));
     let last_build_date = plain_text(channel, "lastBuildDate").and_then(|s| parse_rfc2822_utc(&s));
 
-    let item_nodes: Vec<_> = channel
-        .children()
-        .filter(|n| is_plain(n, "item"))
-        .collect();
+    let item_nodes: Vec<_> = channel.children().filter(|n| is_plain(n, "item")).collect();
 
     if item_nodes.is_empty()
         && title
@@ -360,10 +357,7 @@ mod tests {
         assert_eq!(split_version("2612.25151"), ("2612.25151", None));
         assert_eq!(split_version("cs/0701001v2"), ("cs/0701001", Some("v2")));
         assert_eq!(split_version("cs/0701001"), ("cs/0701001", None));
-        assert_eq!(
-            split_version("math.cv/0701001"),
-            ("math.cv/0701001", None)
-        );
+        assert_eq!(split_version("math.cv/0701001"), ("math.cv/0701001", None));
         assert_eq!(split_version("cs/v1"), ("cs/v1", None));
         assert_eq!(split_version("v1"), ("v1", None));
     }

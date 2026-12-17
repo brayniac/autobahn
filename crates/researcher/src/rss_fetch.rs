@@ -131,7 +131,7 @@ impl RssFetcher {
                         .into());
                     }
                     (
-                        retry_after.unwrap_or(backoff).max(self.delay),
+                        retry_after.unwrap_or(backoff),
                         format!("HTTP {}", resp.status()),
                     )
                 }
@@ -154,7 +154,7 @@ impl RssFetcher {
                     }
                     bail!("HTTP {status} from {final_url}");
                 }
-                Err(e) => (backoff.max(self.delay), e.to_string()),
+                Err(e) => (backoff, e.to_string()),
             };
             if attempt > self.max_retries {
                 return Err(Unreachable::Exhausted {
