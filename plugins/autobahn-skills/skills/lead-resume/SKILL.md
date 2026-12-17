@@ -1,6 +1,6 @@
 ---
 name: lead-resume
-description: Start a lead session on an autobahn project from the last lead's handoff — find and read the newest project doc "Lead handoff <date>", check job_status for every job and task it names and every task in review, review each finished job not yet reviewed per the delegate skill (pickup, diff from the job's base, acceptance commands, review_attempt with its attempt id), merge it or send it back, keep running jobs watched, then make the dispatches the doc lists in order. Use when the person asks to resume, continue or take over as lead on a project, points at a lead handoff doc, or starts a session with "read the lead handoff". For resuming one task's work, use the autobahn skill; to end a lead session, use lead-suspend.
+description: Start a lead session on an autobahn project from the last lead's handoff — find and read the newest project doc "Lead handoff <date>", check job_status for every job and task it names and every task in review, check open or unselected attempt groups with list_groups and get_group, review each finished job not yet reviewed per the delegate skill (pickup for single jobs, or detached worktree without pickup for attempt groups, diff from the job's base, acceptance commands, review_attempt with its attempt id), select the winning attempt with select_attempt before merging any group attempt, merge or send back, keep running jobs and groups watched, then make the dispatches the doc lists in order (alternating worker order between groups). Use when the person asks to resume, continue or take over as lead on a project, points at a lead handoff doc, or starts a session with "read the lead handoff". For resuming one task's work, use the autobahn skill; to end a lead session, use lead-suspend.
 ---
 
 # lead-resume
@@ -25,17 +25,23 @@ before acting on it.
 | `search_tasks` | autobahn | tasks in `review` or `in_progress`; open tasks labelled `needs-owner` |
 | `get_task` | autobahn | a task's state, latest handoff and history |
 | `update_task` | autobahn | add or remove the `needs-owner` label; record an owner's answer in a task body |
-| `job_status` | autobahn-client | a job's state, or every job in this client's state directory |
-| `wait_job` | autobahn-client | wait for a job; keep each call under 120 s in Claude Code |
+| `job_status` | autobahn-client | a job's or attempt group's state, or every job in this client's state directory |
+| `wait_job` | autobahn-client | wait for a job or attempt group; keep each call under 120 s in Claude Code |
+| `cancel_job` | autobahn-client | stop a job, or pass a group id to abandon the group and stop its running job |
 | `whoami` | autobahn | your own actor, to tell your leases from others' |
 | `list_attempts` | autobahn | attempt ids, base commits and existing reviews for a task's worker runs |
-| `pickup` | autobahn-client | check out a worker's commit to review it |
+| `list_groups` | autobahn | attempt groups for this project, newest inserted first (by row id), with their slots |
+| `get_group` | autobahn | one attempt group's slots, attempts (`code`, `slot`, `sibling_refs`, newest `verdict`) and newest `selection` |
+| `add_group_jobs` | autobahn | add planned slots or re-run a job with `replaces` (prefer `dispatch` with `group` and `workers`) |
+| `abandon_group` | autobahn | abandon an open or unselected finished group with a `reason` (or use `cancel_job` with the group id) |
+| `pickup` | autobahn-client | check out a worker's commit to review a single-worker job (do not use for attempt-group branches) |
 | `review_tier` | autobahn-client | the review depth (T0, T1, T2) of a worker's run, from its diff |
 | `review_attempt` | autobahn-client | record the verdict on a worker's run, with the reviewer subagent's usage (`reviewer_agent_id`) |
-| `complete` | autobahn-client | finish a task after review and merge, and delete its merged branches |
+| `select_attempt` | autobahn-client | record which attempt of a finished or abandoned attempt group goes forward, with its `ranking` and `reason` |
+| `complete` | autobahn-client | finish a task after review and merge, and delete its merged branches (and selected group's branches) |
 | `complete_task` | autobahn | finish a task with no git repository |
 | `checkpoint` | autobahn-client | send a task back with a handoff listing the findings |
-| `dispatch` | autobahn-client | start the next listed dispatch |
+| `dispatch` | autobahn-client | start the next listed single or attempt-group dispatch, or advance/extend a group |
 | `record_lead_usage` | autobahn-client | start recording this session's token usage for the project |
 
 `search_tasks` and `project_brief` return a brief by default (ref, title,
@@ -111,7 +117,14 @@ Before dispatching anything:
 Collect, without duplicates:
 
 - every job and task in the doc's "Jobs running", "Finished, not
-  reviewed", "Tasks this session holds" and "Reviews in progress";
+  reviewed", "Attempt groups", "Tasks this session holds" and "Reviews in
+  progress";
+- every open, abandoning, unselected, or selected-unmerged attempt group on
+  an open task from `list_groups` with `project: "<KEY>"` (returned newest
+  inserted first, by row id). For each group, call `get_group(group)` and
+  `job_status(job: "<group id>")` to read current per-slot states, jobs,
+  branches, attempts, review verdicts, `sibling_refs`, `needs_lead` and
+  `selection`;
 - every task in `review` or `in_progress` (`search_tasks` with those
   states; `project_brief` can be too large to read whole);
 - every job of this project in `job_status` with no job id: jobs in this
@@ -127,10 +140,55 @@ Collect, without duplicates:
 ## 4. Handle each item
 
 First, for each finished job and each task in `review`: `get_task` and
-`list_attempts`. Skip it if the task is `done` or `canceled`, if a later
-job or attempt exists for the task, or if someone other than you holds its
-lease. Otherwise handle it below, even if its attempt already has a
-review:
+`list_attempts`. Skip it if the task is `done` or `canceled`, or if someone
+other than you holds its lease. If the task has an `open`, `abandoning`,
+unselected, or unmerged attempt group, handle it under the **Attempt group**
+bullets below rather than calling `pickup` (do not skip an earlier slot just
+because a later slot's job or attempt exists on the task). Otherwise, for a
+single-worker job, skip it if a later job or attempt exists for the task;
+if not, handle it below, even if its attempt already has a review:
+
+- **Attempt group `open` or `abandoning`.** Do not call `pickup` and never
+  merge any attempt while the group is open or abandoning. Keep the group
+  watched with `wait_job(job: "<group id>")` (keep `timeout_seconds` under
+  120 in Claude Code) or a background watcher. If `job_status(job: "<group
+  id>")` shows `needs_lead` (a slot had `start_failures`, the resume pass
+  stopped on a refusal, a `claimed` slot stalled, or `[resume]
+  interval_minutes = 0`), fix the cause and advance with `dispatch(task,
+  group: "<group id>")`, re-run a failed or stalled slot with
+  `dispatch(task, group, workers: [w], replaces: "<job id>")`, or abandon
+  the group with `cancel_job(job: "<group id>")` (or `abandon_group` with a
+  custom reason).
+- **Attempt group `finished` (or `abandoned` with attempts), not yet
+  selected.** Never merge a group attempt before `select_attempt`. Read
+  `get_group(group)` for every slot's job, attempt id, `code.branch`
+  (`task/<ref>-<group id>-<job id>`, lowercase `<ref>`), outcome,
+  `sibling_refs` and verdict:
+  - On a `finished` group, if a slot failed for a reason outside the worker
+    and should be re-run before selecting, call `dispatch(task, group,
+    workers: [w], replaces: "<job id>")` (an `abandoned` group refuses new
+    slots).
+  - For each succeeded, non-replaced attempt without a review, review it per
+    the `delegate` skill's `references/attempt-groups.md`, section 3.2:
+    fetch and check out `code.branch` in a detached worktree without
+    `pickup`, diff against `base_commit`, run `review_tier` and acceptance
+    commands, inspect any non-`server` `sibling_refs` trajectory while it is
+    still on disk, and record `review_attempt`.
+  - Once every succeeded, non-replaced attempt has a review (and no lease is
+    held on the task), call `autobahn-client`'s `select_attempt` (per
+    `delegate` `references/attempt-groups.md`, section 3.3). With three or
+    more accepted attempts, pass `ranking` covering all accepted attempts. If
+    `select_attempt` reports a newer counting group, follow its next step; if
+    `get_task` showed a newer group abandoned with no attempt, `select_attempt`
+    names the earlier selectable group (or inspect `list_groups(task: "<ref>")`).
+- **Attempt group selected, chosen attempt not yet merged.** Do not record
+  another selection unless overturning the choice. If `chosen` is an attempt
+  id, open, review and merge the PR from its `code.branch`
+  (`task/<ref>-<group id>-<job id>`, lowercase `<ref>`), then call `complete`
+  (state `done`) so `autobahn-client` deletes the chosen and not-chosen group
+  branches and clean worktrees (check `git.warnings`). If `chosen` is `null`,
+  the task is in `ready`; dispatch a new group (alternating worker order),
+  dispatch a single worker, or `pickup` the task.
 
 - **Running.** Keep it watched until it ends: `wait_job` in the foreground
   with `timeout_seconds` under 120, repeated (the `delegate` skill,
@@ -189,9 +247,12 @@ review:
 
 Take "Next dispatches" in order. For each, check with `get_task` that it is
 still `ready` and that whatever it waits on has merged. Correct a stale
-task body with `update_task` before dispatching it. Keep each new job
-watched as in step 4. Items in "Decided, not filed" become tasks when they
-are next to matter.
+task body with `update_task` before dispatching it. When dispatching a new
+attempt group, alternate the order of `workers` relative to the previous
+group (check the handoff doc's "Attempt groups" / "Next dispatches" or
+`list_groups` for which worker ran in slot 0 last) so neither worker is
+always the earlier slot. Keep each new job or group watched as in step 4.
+Items in "Decided, not filed" become tasks when they are next to matter.
 
 Step 2 asked the person every owner question whose task is not blocked.
 Ask any other question in "Questions for the person" when it next matters,
@@ -201,8 +262,8 @@ task `needs-owner` and ask now.
 
 ## 6. Tell the person
 
-Report what was reviewed, merged, sent back and dispatched, with task
-refs, PR numbers and job ids.
+Report what was reviewed, selected, merged, sent back and dispatched, with
+task refs, PR numbers, group ids and job ids.
 
 A skill cannot rename the session. In Claude Code, give the person the
 command to name it after the project, for example `/rename AB`; it is a

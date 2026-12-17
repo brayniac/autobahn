@@ -93,6 +93,26 @@ package when that version is new.
   profiles, serialize nullable `"project": string | null`, and enforce the
   4-slot heavy-query cap and `4.5 s` SQLite `progress_handler` deadline.
 
+### Changed
+
+- autobahn-skills 0.4.14: `delegate`, `lead-suspend` and `lead-resume` add
+  procedures and handoff fields for stage 1 attempt groups (AB-542).
+  `delegate` adds section 3 and `references/attempt-groups.md` covering
+  group dispatch (`workers`/`samples`),
+  extending or re-running failed slots (`dispatch` with `group` and
+  `workers`/`replaces`, or `add_group_jobs`), canceling or abandoning
+  (`cancel_job` with a group id, or `abandon_group`), reviewing each attempt
+  from its `task/<ref>-<group id>-<job id>` branch without `pickup`,
+  selecting with `autobahn-client`'s `select_attempt` (and handling
+  newer-group and `earlier_selectable_group` refusals), merging only after
+  `select_attempt`, and letting `complete` clean up not-chosen group branches
+  and worktrees; it encodes the owner rules to alternate worker order between
+  groups, never merge a group attempt before `select_attempt`, and rank all
+  accepted attempts when three or more are accepted. `lead-suspend` and
+  `lead-resume` add `list_groups`, `get_group`, an `## Attempt groups`
+  handoff section (per-slot jobs, branches, review verdicts and selection
+  status), and resume steps for open, unselected and unmerged groups.
+
 ### Fixed
 
 - autobahn-client: two job-branch cleanup bugs around removal markers and

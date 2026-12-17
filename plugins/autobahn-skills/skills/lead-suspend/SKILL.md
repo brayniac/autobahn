@@ -1,6 +1,6 @@
 ---
 name: lead-suspend
-description: Stop a lead session on an autobahn project so the next lead session can carry on — start no new dispatch, pickup or merge, do not wait on jobs, and write the project doc "Lead handoff <date>" listing every job still running or finished but unreviewed (job id, task, worker, attempt, base commit, what to check), tasks the session holds, reviews in progress with their findings so far, decisions not yet filed as tasks, the next dispatches in order, and how the lead works on this project. Use when the person running a lead session (the agent that triages, dispatches, reviews and merges a project's tasks) says they are closing, suspending or ending it, asks for a lead handoff, or the session is about to run out of context while jobs are in flight. For handing off one task's work, use the autobahn skill; to start the next lead session, use lead-resume.
+description: Stop a lead session on an autobahn project so the next lead session can carry on — start no new dispatch, pickup, selection or merge, do not wait on jobs, and write the project doc "Lead handoff <date>" listing every job still running or finished but unreviewed (job id, task, worker, attempt, base commit, what to check), every open, unselected or unmerged attempt group (group id, task, state, per-slot jobs/branches/reviews, selection status and worker order), tasks the session holds, reviews in progress with their findings so far, decisions not yet filed as tasks, the next dispatches in order, and how the lead works on this project. Use when the person running a lead session (the agent that triages, dispatches, reviews and merges a project's tasks) says they are closing, suspending or ending it, asks for a lead handoff, or the session is about to run out of context while jobs are in flight. For handing off one task's work, use the autobahn skill; to start the next lead session, use lead-resume.
 ---
 
 # lead-suspend
@@ -20,8 +20,10 @@ is for the lead's view across tasks.
 
 | Tool | Server | Use |
 | --- | --- | --- |
-| `job_status` | autobahn-client | every job in this client's state directory, unfinished or finished in the last 24 hours |
+| `job_status` | autobahn-client | every job in this client's state directory (unfinished or finished in the last 24 hours), or pass a group id for its local group view (`needs_lead`, `last_error`) |
 | `list_attempts` | autobahn | a task's worker runs, their attempt ids and base commits, and their reviews |
+| `list_groups` | autobahn | attempt groups for this project, newest inserted first (by row id), with their slots |
+| `get_group` | autobahn | one attempt group's slots, attempts (ids, branches, outcomes, verdicts, `sibling_refs`) and selection status |
 | `project_brief` | autobahn | open tasks by state, recent activity and the doc index |
 | `search_tasks` | autobahn | tasks in `review` or `in_progress`, `blocked` tasks labelled `experiment`, and open tasks labelled `needs-owner` |
 | `list_handoffs` | autobahn | a parked experiment task's latest handoff, for its park lines |
@@ -43,10 +45,12 @@ quote. `write_doc` returns the doc's path and version, not its body.
 
 From the moment the person asks to suspend:
 
-- Do not call `dispatch` or `pickup`, and do not merge, tag or release.
-  Call `checkpoint` only as step 2 item 5 allows.
-- Do not wait on jobs (`wait_job`). A running job keeps running and the
-  next lead reviews it.
+- Do not call `dispatch`, `pickup`, `select_attempt`, `add_group_jobs` or
+  `abandon_group`, and do not merge, tag or release. Call `checkpoint` only as
+  step 2 item 6 allows.
+- Do not wait on jobs (`wait_job`). A running job keeps running (and for an
+  open attempt group, a running client or service dispatches subsequent
+  planned slots on its `[resume]` interval) and the next lead reviews it.
 - Finish only the step in hand if stopping halfway would leave a mess, such
   as a half-recorded review. Say in the doc which steps you finished.
 - A background agent or task watching jobs for you ends with the session.
@@ -74,7 +78,27 @@ From the moment the person asks to suspend:
    project. A task in `review` with no job above was dispatched from
    another machine or state directory, or finished more than 24 hours ago;
    get its attempt and base commit from `list_attempts`.
-4. Parked experiment tasks: `search_tasks` with `states: ["blocked"]` and
+4. Attempt groups: call `list_groups` with `project: "<KEY>"` (returned
+   newest inserted first, by row id). For every group that is `open` or
+   `abandoning`, and every `finished` (or `abandoned`-with-attempt) group on
+   an open task whose selection is not yet recorded (`selected: false`) or
+   whose chosen attempt is not yet merged and completed, call `get_group`
+   with the group id, plus `job_status` with the group id for local state
+   (`needs_lead`, `last_error`, `warnings`). Record:
+   - the group id, task ref, state (`open`, `abandoning`, `finished`,
+     `abandoned`), `base_commit`, and any `needs_lead`, `last_error` or
+     `abandon_reason`;
+   - each slot: slot index, worker, slot state (`planned`, `claimed`,
+     `ended`, `canceled`, `replaced`), `job_id`, `attempt` id, `code.branch`
+     (`task/<ref>-<group id>-<job id>`, lowercase `<ref>`), outcome, newest
+     review verdict (or `unreviewed`), and any non-`server` `sibling_refs`
+     findings;
+   - selection status: `none` yet, or `chosen` attempt id (or `null`),
+     ranking tiers, and whether the chosen branch is merged and completed;
+   - which worker ran in slot 0 of the latest group (when comparing workers
+     across tasks), so the next lead alternates worker order on the next
+     group dispatch.
+5. Parked experiment tasks: `search_tasks` with `states: ["blocked"]` and
    `label: "experiment"`, then the latest handoff of each (`list_handoffs`
    with `limit: 1`). One whose handoff has `autobahn-park: systemslab <id>`
    lines is waiting on the lab; a running autobahn-client dispatches it
@@ -82,7 +106,7 @@ From the moment the person asks to suspend:
    `[resume.projects]`, and otherwise the next lead does (the `experiment`
    skill, "Reviewing a parked attempt"). List each with its experiment ids, the
    parked attempt, and whether its method review at park time is recorded.
-5. Tasks this session holds: the tasks this session called `pickup` on.
+6. Tasks this session holds: the tasks this session called `pickup` on.
    Confirm each with `get_task`: keep it if `lease_holder` is your own
    actor (`whoami`) and no job from item 1 is running on it. Do not use
    `search_tasks` with `mine: true` for this; it also returns tasks held
@@ -96,20 +120,22 @@ From the moment the person asks to suspend:
    skill allows. Otherwise leave the lease; it expires 30 minutes after
    the last progress and the task returns to the state it was claimed
    from.
-6. For each job or task, write what to check in review: the claims in the
+7. For each job or task, write what to check in review: the claims in the
    worker's handoff you doubt, the acceptance criteria that are hard to
    verify, a file another job also touches.
-7. Reviews in progress: the PR, the head commit the review ran on, each
+8. Reviews in progress: the PR, the head commit the review ran on, each
    finding and whether it is answered, whether `review_attempt` has
    been recorded, and the reviewer subagent's agent id, so the next lead
    passes it as `reviewer_agent_id` if it records the review.
-8. Decisions made in the session and not yet filed as tasks or written
+9. Decisions made in the session and not yet filed as tasks or written
    anywhere else. File nothing new now; list them.
-9. The next dispatches, in order, each with the worker the dispatch policy
-   gives it and the reason for the order (a task it waits on, files it
-   shares with a running job).
-10. Questions that are the person's to decide and are still open.
-11. Tasks labelled `needs-owner`: `search_tasks` with
+10. The next dispatches, in order, each with the worker (or, for an attempt
+    group, the `workers` list in the order to dispatch — alternating from the
+    previous group — and any `samples`, `base` or `handoff`) that the
+    dispatch policy gives it, and the reason for the order (a task it waits
+    on, files it shares with a running job).
+11. Questions that are the person's to decide and are still open.
+12. Tasks labelled `needs-owner`: `search_tasks` with
     `label: "needs-owner"` and no `states` (it then returns only open
     tasks). For each, its state, and the question as the owner should read
     it, with its options and the lead's recommendation, taken from the task
@@ -148,6 +174,11 @@ From <agent, model> to the next lead session. As of <YYYY-MM-DD HH:MM>Z.
 ## Finished, not reviewed
 | Job | Task | Worker | Attempt | Base | End | Check in review |
 
+## Attempt groups
+For each open, abandoning, unselected, or selected-unmerged group:
+- Group `<id>` on TASK (`<state>`, base `<sha>`, selection: none | chosen `<attempt>` / `null`, `needs_lead` / `last_error` if any; latest slot-0 worker for alternating order):
+  | Slot | Worker | Slot state | Job | Attempt | Branch | Outcome | Review verdict | Notes / sibling_refs |
+
 ## Parked experiment tasks
 | Task | Experiment ids | Parked attempt | Method review at park |
 
@@ -164,20 +195,25 @@ Job, task, worker. Leave them alone.
 
 ## Done this session
 Merged PRs with their merge commits, releases and tags, tasks filed,
-reviews recorded (task and attempt id).
+reviews recorded (task and attempt id), attempt-group selections recorded
+(group id and chosen attempt).
 
 ## Decided, not filed
 
 ## Next dispatches, in order
-1. TASK to worker: why it is next; what it waits on.
+1. TASK to worker (or group `workers` in alternating order): why it is next;
+   what it waits on.
 
 ## How the lead works here
 Project practice: how reviews are run and recorded (`review_tier` on each
 attempt, the review at its `use_tier` with that tier's brief, or at T2 if
 `review_tier` fails, and the tier recorded with `review_attempt`'s `tier`;
-whether client.toml's `[review] tiers` is on), merge rules, release steps, what must not appear in the
-repository, inference servers. Carried from the previous handoff and
-corrected.
+whether client.toml's `[review] tiers` is on), attempt-group rules (alternate
+worker order between groups, review each attempt from its branch without
+`pickup`, never merge any group attempt before `select_attempt`, rank all
+accepted attempts when three or more are accepted), merge rules, release
+steps, what must not appear in the repository, inference servers. Carried
+from the previous handoff and corrected.
 
 ## Tasks labelled needs-owner
 | Task | State | Question | Options | Recommendation |
