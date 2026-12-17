@@ -1920,14 +1920,31 @@ keywords = ["k"]
         let (base, _) = serve(move |_| {
             let n = req_count_clone.fetch_add(1, Ordering::SeqCst) + 1;
             if n == 101 {
+                // The HTTP worker thread is decoupled from the DB-writer thread via a
+                // channel, so it can send request #101 before the writer has drained
+                // verdict #100 and executed `runs::update_progress(100)`. Blocking on
+                // request #101 keeps the run mid-flight, so poll (with a bounded
+                // deadline) until the writer's progress row is visible. If
+                // `runs::update_progress` never fires the deadline expires and the
+                // assertion below still fails.
                 let ro = crate::stream::open_read_only(&db_path_clone).unwrap();
-                let snap: (Option<i64>, Option<String>, String) = ro
-                    .query_row(
-                        "SELECT done, finished_at, status FROM runs ORDER BY id DESC LIMIT 1",
-                        [],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let snap: (Option<i64>, Option<String>, String) = loop {
+                    let snap: (Option<i64>, Option<String>, String) = ro
+                        .query_row(
+                            "SELECT done, finished_at, status FROM runs ORDER BY id DESC LIMIT 1",
+                            [],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .unwrap();
+                    if snap == (Some(100), None, "running".to_string()) {
+                        break snap;
+                    }
+                    if Instant::now() >= deadline {
+                        break snap;
+                    }
+                    sleep(Duration::from_millis(10));
+                };
                 *obs_clone.lock().unwrap() = Some(snap);
             }
             (
