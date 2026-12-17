@@ -95,6 +95,21 @@ package when that version is new.
 
 ### Fixed
 
+- autobahn-client: two job-branch cleanup bugs around removal markers and
+  `git show-ref` errors (AB-1108). First, in 0.1.28 and 0.1.29, if one
+  cleanup's `git branch -D` failed (for example on a ref lock) and another
+  cleanup deleted the branch and wrote its removal marker before the first
+  cleanup rolled back, the first cleanup unlinked the second cleanup's marker
+  and a third concurrent job reported autobahn's own cleanup on the
+  informational line; rollback now unlinks the marker only if the file still
+  holds the millisecond this cleanup wrote. Second, two `git show-ref` callers
+  treated a non-1 `show-ref` error (such as exit 128 on a corrupt config or a
+  ref pointing at a missing object) as "branch gone": failed-start cleanup
+  (0.1.14 to 0.1.29) dropped the `autobahn-job-branches` record of a branch
+  that could still exist, and `gc` worktree removal (0.1.11 to 0.1.29) skipped
+  its unpushed-commit check (allowing a later succeeding `show-ref` to delete
+  a branch with unpushed commits). Both now check refs through
+  `Repo::ref_exists` and keep the branch, worktree and record on an error.
 - autobahn-client: a dispatched worker that exited normally could be recorded
   as `timed_out` (`worker timed out: ...; it exited after SIGTERM`), in
   0.1.10 to 0.1.29, when a slow `git rev-parse` progress check overran the

@@ -2515,23 +2515,33 @@ Two marks tell a job that autobahn made a change (AB-193):
   config writes and again immediately after them. The second write covers a
   job whose first snapshot fell between the first stamp and the config writes.
 - A removal marker. The cleanup that deletes a job branch (a job's own
-  cleanup, a group job's after a failure, `complete` or the sweep) writes `<record file name>.removed` holding
-  `removed <millis>` before its `git branch -D` and again after the delete
-  succeeds. The write before covers a job whose last snapshot falls right after
-  `branch -D`; the write after covers a job whose first snapshot fell between
-  the first marker and `branch -D`. When `branch -D` fails, the marker is
-  removed only if the branch still exists; if the branch is gone, another
-  cleanup normally deleted it, and the marker stays. If a worker deleted it
-  just before the failed `branch -D`, that marker hides the worker's deletion
-  from the informational line. A cleanup that finds the branch
-  already gone deletes nothing and writes no marker. Markers older than seven
-  days are deleted the next time a pre-delete marker is written. A process that
-  dies between the first marker and the delete leaves the branch, its config
-  and its record where they are, and the marker with them: a job that starts
-  later ignores that marker, because it predates that job's first snapshot, and
-  one already running keeps the entries, since nothing was removed. If the
-  worker of a job already running deletes that branch later, the marker keeps
-  the deletion off the informational line.
+  cleanup, a group job's when its worktree is kept, `complete` or the sweep)
+  writes `<record file name>.removed` holding `removed <millis>` before its
+  `git branch -D` and again after the delete succeeds. The write before covers
+  a job whose last snapshot falls right after `branch -D`; the write after
+  covers a job whose first snapshot fell between the first marker and
+  `branch -D`. When `branch -D` fails, the marker is removed only if the
+  branch still exists and the marker still holds the millisecond this cleanup
+  wrote; if the branch is gone or another cleanup overwrote the marker,
+  another cleanup normally deleted it, and the marker stays. If a worker
+  deleted it just before the failed `branch -D`, that marker hides the
+  worker's deletion from the informational line. A cleanup that finds the
+  branch already gone deletes nothing and writes no marker. If
+  `git show-ref --verify --quiet` fails with an exit status other than 1 (such
+  as a corrupt config or a ref pointing at a missing object, which exits 128),
+  the branch's state is unknown and `delete_job_branch` returns an error
+  without writing a marker or falling through to `branch -D`: falling through
+  would either risk leaving a false marker if a worker already deleted the
+  branch or omit the marker and make overlapping jobs report autobahn's own
+  deletion, and for a ref pointing at a missing object it would drop a corrupt
+  ref whose push state callers (`gc`, `complete`) cannot verify anyway.
+  Markers older than seven days are deleted the next time a pre-delete marker
+  is written. A process that dies between the first marker and the delete
+  leaves the branch, its config and its record where they are, and the marker
+  with them: a job that starts later ignores that marker, because it predates
+  that job's first snapshot, and one already running keeps the entries, since
+  nothing was removed. If the worker of a job already running deletes that
+  branch later, the marker keeps the deletion off the informational line.
 
 A mark counts for a job when it is no earlier than the millisecond that job's
 first snapshot began. A worker can write records, stamps and markers. With them
@@ -8305,8 +8315,8 @@ The content:
   "antigravity-stream-json"` or `agent = "antigravity"`), no transcript text
   is sent to the server: the client extracts only aggregate token and turn
   counts (`input_tokens`, `output_tokens`, `cache_read_tokens`, `turns`)
-  from `stdout.jsonl` (only when `trajectory_format` is set), leaves
-  `trajectory`, `trajectory_format`,
+  from `stdout.jsonl` (only when `trajectory_format` is set to
+  `antigravity-stream-json`), leaves `trajectory`, `trajectory_format`,
   `cache_write_tokens`, `api_ms` and `cost_usd` unset on the attempt (and the
   server drops any trajectory sent with that format or agent), and builds any
   fallback handoff (when the worker wrote no `.autobahn-handoff.md`) solely

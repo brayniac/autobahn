@@ -1107,7 +1107,7 @@ async fn failed_start_cleanup(repo_root: &Path, worktree: &Path, branch: &str) -
     // branch get the same name). With no such branch, a record is the one
     // `add_job_worktree` wrote before its `worktree add` failed.
     if !dispatch::worktree_present(&repo, worktree).await {
-        if !branch_exists(&repo, branch).await {
+        if !branch_exists(&repo, branch).await? {
             shared_state::forget_job_branch(&repo, branch).await;
         }
         return Ok(());
@@ -2331,15 +2331,8 @@ fn finish_done(s: &mut State, end: End, error: Option<String>) {
     s.slot = None;
 }
 
-async fn branch_exists(repo: &Repo, branch: &str) -> bool {
-    repo.git(&[
-        "show-ref",
-        "--verify",
-        "--quiet",
-        &format!("refs/heads/{branch}"),
-    ])
-    .await
-    .is_ok()
+async fn branch_exists(repo: &Repo, branch: &str) -> Result<bool> {
+    repo.ref_exists(&format!("refs/heads/{branch}")).await
 }
 
 /// Create the job's branch and worktree and set the branch's upstream:
@@ -2355,7 +2348,7 @@ async fn add_job_worktree(
 ) -> Result<()> {
     // A branch made after dispatch chose the name is someone else's; stop
     // before writing a record that would cover it.
-    if branch_exists(repo, branch).await {
+    if branch_exists(repo, branch).await? {
         bail!(
             "branch {branch} was created after dispatch chose the name; dispatch again and it \
              will pick another name"
@@ -6530,6 +6523,78 @@ mod tests {
             .is_err()
         );
         assert!(!shared_state::has_job_branch_record(&repo, "mine").await);
+    }
+
+    /// A `show-ref` error (exit status other than 1) in `failed_start_cleanup`
+    /// must not be treated as "branch gone": it returns an error and keeps both
+    /// the branch and its record (AB-1108).
+    #[tokio::test]
+    async fn failed_start_cleanup_keeps_branch_and_record_when_show_ref_fails() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let git = |args: &[&str]| {
+            let st = crate::hygiene::git_command(&root, args).status().unwrap();
+            assert!(st.success(), "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "i"]);
+        git(&["remote", "add", "origin", "https://example.invalid/x"]);
+        let repo = Repo::open(&root).await.unwrap();
+
+        // Case 1: transient `show-ref` error on a healthy existing branch.
+        let branch = "task/ab-1108-sup";
+        git(&["branch", branch]);
+        shared_state::register_job_branch(&repo, branch, "origin", &format!("refs/heads/{branch}"))
+            .await
+            .unwrap();
+        let missing_wt = t.path().join("no-such-wt");
+        crate::git::fail_next_show_ref(&root);
+        assert!(
+            failed_start_cleanup(&root, &missing_wt, branch)
+                .await
+                .is_err(),
+            "failed_start_cleanup must error when show-ref fails"
+        );
+        assert!(
+            shared_state::has_job_branch_record(&repo, branch).await,
+            "the branch's record must not be dropped when show-ref errors"
+        );
+        assert!(
+            repo.ref_exists(&format!("refs/heads/{branch}"))
+                .await
+                .unwrap(),
+            "the branch must still exist"
+        );
+
+        // Case 2: real git exit 128 — ref pointing at a missing object.
+        let bad_branch = "task/ab-1108-badref";
+        git(&["branch", bad_branch]);
+        shared_state::register_job_branch(
+            &repo,
+            bad_branch,
+            "origin",
+            &format!("refs/heads/{bad_branch}"),
+        )
+        .await
+        .unwrap();
+        let bad_ref = root.join(".git/refs/heads").join(bad_branch);
+        std::fs::write(&bad_ref, "0123456789012345678901234567890123456789\n").unwrap();
+        assert!(
+            failed_start_cleanup(&root, &missing_wt, bad_branch)
+                .await
+                .is_err(),
+            "failed_start_cleanup must error when show-ref exits 128 on a bad ref"
+        );
+        assert!(
+            shared_state::has_job_branch_record(&repo, bad_branch).await,
+            "the bad ref's record must not be dropped"
+        );
+        assert!(bad_ref.is_file(), "the ref file itself must stay");
+        shared_state::forget_job_branch(&repo, branch).await;
+        shared_state::forget_job_branch(&repo, bad_branch).await;
     }
 
     #[test]
