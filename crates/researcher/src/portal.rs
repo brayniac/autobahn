@@ -22,11 +22,11 @@
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Datelike, Duration, NaiveDate, SecondsFormat, Utc};
-use rusqlite::params;
+use rusqlite::{ToSql, params, params_from_iter};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::db::Db;
 use crate::harvest::DEFAULT_REFRESH_DAYS;
@@ -35,6 +35,7 @@ use crate::judge::{self, Prompt};
 use crate::papers;
 use crate::plan::{ANNOUNCE_DAYS, DayState, day_state};
 use crate::post::{self, PostPlan};
+use crate::profile;
 
 /// Weeks the heatmaps cover when the request names no `weeks`.
 pub const DEFAULT_WEEKS: i64 = 26;
@@ -75,7 +76,7 @@ pub enum Column {
 }
 
 impl Column {
-    const ALL: [Column; 5] = [
+    pub(crate) const ALL: [Column; 5] = [
         Column::Project,
         Column::Verdict,
         Column::Title,
@@ -83,7 +84,7 @@ impl Column {
         Column::Task,
     ];
 
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Column::Project => "project",
             Column::Verdict => "verdict",
@@ -95,7 +96,7 @@ impl Column {
 
     /// The order of a first click on the column's header: newest first for
     /// submitted, else ascending.
-    fn first_order(self) -> Order {
+    pub(crate) fn first_order(self) -> Order {
         match self {
             Column::Submitted => Order::Desc,
             _ => Order::Asc,
@@ -110,7 +111,7 @@ pub enum Order {
 }
 
 impl Order {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Order::Asc => "asc",
             Order::Desc => "desc",
@@ -198,11 +199,11 @@ impl DaysQuery {
             || self.page.is_some()
     }
 
-    fn sort_column(&self) -> Column {
+    pub(crate) fn sort_column(&self) -> Column {
         self.sort.unwrap_or(Column::Submitted)
     }
 
-    fn sort_order(&self) -> Order {
+    pub(crate) fn sort_order(&self) -> Order {
         self.order
             .unwrap_or_else(|| self.sort_column().first_order())
     }
@@ -385,9 +386,46 @@ pub struct Page {
     pub html: String,
 }
 
+/// Whether `path` belongs to the standalone HTML portal (`/`, `/days`,
+/// `/day/<date>`, or `/papers`).
+pub(crate) fn is_portal_path(path: &str) -> bool {
+    path == "/" || path == "/days" || path == "/papers" || path.starts_with("/day/")
+}
+
+/// An HTML error page response with the given status and message.
+pub(crate) fn error_page_response(status: u16, msg: &str) -> Page {
+    Page {
+        status,
+        html: error_page(status, msg),
+    }
+}
+
+/// The SQLite error code of the first `rusqlite::Error::SqliteFailure` in `err`.
+pub(crate) fn sqlite_error_code(err: &anyhow::Error) -> Option<rusqlite::ErrorCode> {
+    for cause in err.chain() {
+        if let Some(rusqlite::Error::SqliteFailure(ffi, _)) =
+            cause.downcast_ref::<rusqlite::Error>()
+        {
+            return Some(ffi.code);
+        }
+    }
+    None
+}
+
 /// Answer a GET of `path` with `query`, or None if `path` is not one of
 /// the pages.
 pub fn route(db: &Db, portal: &Portal, path: &str, query: &str) -> Option<Page> {
+    route_with_retry(db, portal, path, query).map(|(page, _)| page)
+}
+
+/// As [`route`], also reporting whether a `503` response is due to SQLite
+/// contention (`Retry-After: 1`) rather than a missing model.
+pub(crate) fn route_with_retry(
+    db: &Db,
+    portal: &Portal,
+    path: &str,
+    query: &str,
+) -> Option<(Page, bool)> {
     let now = Utc::now();
     let result = if path == "/" || path == "/days" {
         parse_days_query(query)
@@ -408,19 +446,33 @@ pub fn route(db: &Db, portal: &Portal, path: &str, query: &str) -> Option<Page> 
         }
     };
     Some(match result {
-        Ok(html) => Page { status: 200, html },
+        Ok(html) => (Page { status: 200, html }, false),
         Err((status, e)) => {
+            let mut busy = false;
             let status = if e.downcast_ref::<NoModel>().is_some() {
                 503
-            } else if e.downcast_ref::<OutOfRange>().is_some() {
+            } else if e.downcast_ref::<OutOfRange>().is_some()
+                || e.downcast_ref::<UnknownProject>().is_some()
+            {
                 400
+            } else if sqlite_error_code(&e) == Some(rusqlite::ErrorCode::OperationInterrupted) {
+                504
+            } else if matches!(
+                sqlite_error_code(&e),
+                Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+            ) {
+                busy = true;
+                503
             } else {
                 status
             };
-            Page {
-                status,
-                html: error_page(status, &format!("{e:#}")),
-            }
+            (
+                Page {
+                    status,
+                    html: error_page(status, &format!("{e:#}")),
+                },
+                busy,
+            )
         }
     })
 }
@@ -430,37 +482,135 @@ pub fn route(db: &Db, portal: &Portal, path: &str, query: &str) -> Option<Page> 
     "no judge model: pass serve --model, set RESEARCHER_LLM_MODEL, or set [judge] model in \
      the instance's config.toml"
 )]
-struct NoModel;
+pub(crate) struct NoModel;
 
 #[derive(Debug, thiserror::Error)]
 #[error("dates must be in years {MIN_YEAR} to {MAX_YEAR}")]
-struct OutOfRange;
+pub(crate) struct OutOfRange;
 
 /// A request naming a project no profile has.
 #[derive(Debug, thiserror::Error)]
 #[error("project {0:?} is not the autobahn key or the name of any profile")]
-struct UnknownProject(String);
+pub(crate) struct UnknownProject(pub(crate) String);
 
 /// The years a request may name.
 const MIN_YEAR: i32 = 1000;
 const MAX_YEAR: i32 = 9999;
 
-/// What a page needs from the portal and the profiles directory.
-pub(crate) struct PageContext<'a> {
-    pub(crate) model: &'a str,
-    pub(crate) prompts: Vec<Prompt>,
-    /// The autobahn project of each profile that has one.
-    projects: BTreeMap<String, String>,
+/// One profile loaded from `profiles/*.toml` in a single pass.
+#[derive(Debug, Clone)]
+pub(crate) struct LoadedProfile {
+    pub(crate) prompt: Prompt,
+    pub(crate) title: String,
+    /// The profile's configured `[autobahn]` key, or `None`.
+    pub(crate) project: Option<String>,
 }
 
-pub(crate) fn context(portal: &Portal) -> Result<PageContext<'_>> {
+/// Public summary of a visible profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProfileInfo {
+    pub(crate) name: String,
+    pub(crate) project: Option<String>,
+    pub(crate) title: String,
+}
+
+/// What a page or API handler needs from the portal and the profiles directory.
+pub(crate) struct PageContext<'a> {
+    pub(crate) model: &'a str,
+    pub(crate) profiles: Vec<LoadedProfile>,
+    /// True when the request supplied at least one `exclude_projects` key.
+    pub(crate) excluded_active: bool,
+}
+
+impl PageContext<'_> {
+    pub(crate) fn profile_infos(&self) -> Vec<ProfileInfo> {
+        self.profiles
+            .iter()
+            .map(|p| ProfileInfo {
+                name: p.prompt.profile.clone(),
+                project: p.project.clone(),
+                title: p.title.clone(),
+            })
+            .collect()
+    }
+
+    pub(crate) fn projects_map(&self) -> BTreeMap<String, String> {
+        self.profiles
+            .iter()
+            .filter_map(|p| {
+                p.project
+                    .as_ref()
+                    .map(|k| (p.prompt.profile.clone(), k.clone()))
+            })
+            .collect()
+    }
+}
+
+/// Load and check every `*.toml` profile in `dir` once, sorted by profile name.
+pub(crate) fn load_profiles(dir: &Path) -> Result<Vec<LoadedProfile>> {
+    let files = judge::toml_files(dir)?;
+    let mut loaded = Vec::with_capacity(files.len());
+    for path in &files {
+        let p = profile::load(path).with_context(|| {
+            format!(
+                "loading profiles from {}; without --instance or --profiles, match commands \
+                 read profiles/ in the current directory; name the profiles directory with \
+                 --profiles or an instance's profiles key",
+                dir.display()
+            )
+        })?;
+        let errors = profile::check(&p, path.file_stem().and_then(|s| s.to_str()));
+        if !errors.is_empty() {
+            bail!(
+                "{} fails profile check: {}",
+                path.display(),
+                errors.join("; ")
+            );
+        }
+        let prompt = Prompt::new(&p);
+        loaded.push(LoadedProfile {
+            prompt,
+            title: p.title,
+            project: p.autobahn,
+        });
+    }
+    if loaded.is_empty() {
+        bail!("no profiles in {}", dir.display());
+    }
+    loaded.sort_by(|a, b| a.prompt.profile.cmp(&b.prompt.profile));
+    Ok(loaded)
+}
+
+/// Parse a comma-separated `exclude_projects` value into uppercased keys.
+pub(crate) fn parse_exclude_projects(raw: &str, out: &mut BTreeSet<String>) {
+    for part in raw.split(',') {
+        let key = part.trim();
+        if !key.is_empty() {
+            out.insert(key.to_ascii_uppercase());
+        }
+    }
+}
+
+pub(crate) fn context<'a>(
+    portal: &'a Portal,
+    exclude_projects: &BTreeSet<String>,
+) -> Result<PageContext<'a>> {
     let model = portal.model.as_deref().ok_or(NoModel)?;
-    let prompts = judge::load_prompts(&portal.profiles, &[])?;
-    let projects = judge::profile_projects(&portal.profiles)?;
+    let mut profiles = load_profiles(&portal.profiles)?;
+    let excluded_active = !exclude_projects.is_empty();
+    if excluded_active {
+        profiles.retain(|p| {
+            !p.project.as_deref().is_some_and(|key| {
+                exclude_projects
+                    .iter()
+                    .any(|ex| ex.eq_ignore_ascii_case(key))
+            })
+        });
+    }
     Ok(PageContext {
         model,
-        prompts,
-        projects,
+        profiles,
+        excluded_active,
     })
 }
 
@@ -515,25 +665,28 @@ fn papers_stored(db: &Db) -> Result<i64> {
         .query_row("SELECT count(*) FROM papers", [], |r| r.get(0))?)
 }
 
-/// The current prompt hash of each profile.
-pub(crate) fn current(prompts: &[Prompt]) -> HashMap<&str, &str> {
-    prompts
+/// The current prompt hash of each loaded profile.
+pub(crate) fn current_prompts(profiles: &[LoadedProfile]) -> HashMap<&str, &str> {
+    profiles
         .iter()
-        .map(|p| (p.profile.as_str(), p.hash.as_str()))
+        .map(|p| (p.prompt.profile.as_str(), p.prompt.hash.as_str()))
         .collect()
 }
 
 /// Pairs judged per day under the current prompts in [since, before). One
 /// query for every profile, so each paper row is read once; verdicts under
-/// other prompts are dropped here.
+/// other prompts or excluded profiles are dropped here.
 fn judged_per_day(
     db: &Db,
     model: &str,
-    prompts: &[Prompt],
+    profiles: &[LoadedProfile],
     since: &str,
     before: &str,
 ) -> Result<BTreeMap<NaiveDate, i64>> {
-    let current = current(prompts);
+    if profiles.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let current = current_prompts(profiles);
     let mut stmt = db.conn.prepare_cached(
         "SELECT substr(p.submitted, 1, 10), j.profile, j.prompt, count(*)
          FROM papers p JOIN judgements j ON j.paper_id = p.id AND j.model = ?3
@@ -559,15 +712,18 @@ fn judged_per_day(
     Ok(out)
 }
 
-/// Strong and weak flags under the current prompts, of papers submitted in
-/// [since, before), or of every day when `range` is None.
+/// Strong and weak flags under the current prompts of `profiles`, of papers
+/// submitted in [since, before), or of every day when `range` is None.
 fn flags(
     db: &Db,
     model: &str,
-    prompts: &[Prompt],
+    profiles: &[LoadedProfile],
     range: Option<(&str, &str)>,
 ) -> Result<Vec<Flag>> {
-    let current = current(prompts);
+    if profiles.is_empty() {
+        return Ok(Vec::new());
+    }
+    let current = current_prompts(profiles);
     // Every day: the judgements_flags index finds the flags, a few
     // thousand rows, and each looks up its paper. A day: the papers of
     // that day come first.
@@ -652,8 +808,8 @@ fn strong_first(a: &Flag, b: &Flag) -> Ordering {
 }
 
 /// The harvest state of a submission day.
-#[derive(Debug, Clone, PartialEq)]
-enum Harvest {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Harvest {
     /// No set has a harvest log (a database filled by pulls).
     NoLog,
     /// Datestamp days D+1 to D+[`ANNOUNCE_DAYS`] are final in every set
@@ -662,6 +818,24 @@ enum Harvest {
     /// `final_days` of those days are final in the covering set with the
     /// fewest (0 when no set covers the day).
     Pending { final_days: i64 },
+}
+
+impl Harvest {
+    pub(crate) fn state_name(self) -> &'static str {
+        match self {
+            Harvest::NoLog => "no_log",
+            Harvest::Final => "final",
+            Harvest::Pending { .. } => "pending",
+        }
+    }
+
+    pub(crate) fn final_days(self) -> i64 {
+        match self {
+            Harvest::NoLog => 0,
+            Harvest::Final => ANNOUNCE_DAYS,
+            Harvest::Pending { final_days } => final_days,
+        }
+    }
 }
 
 /// The harvest log of one set: the datestamp days it has a row for, and
@@ -723,20 +897,147 @@ fn harvest_state(logs: Option<&[SetLog]>, day: NaiveDate) -> Harvest {
 }
 
 /// The judge's recent activity, from `judgements.judged_at`, any model.
+/// When `scope_to_profiles` is true (because `exclude_projects` is active),
+/// rows are restricted to `profiles` so hidden project activity does not leak.
 struct Activity {
     recent: i64,
     latest: Option<String>,
 }
 
-fn activity(db: &Db, now: DateTime<Utc>) -> Result<Activity> {
+fn activity(
+    db: &Db,
+    now: DateTime<Utc>,
+    profiles: &[LoadedProfile],
+    scope_to_profiles: bool,
+) -> Result<Activity> {
     let since =
         (now - Duration::minutes(RECENT_MINUTES)).to_rfc3339_opts(SecondsFormat::Secs, true);
-    let (recent, latest) = db.conn.query_row(
-        "SELECT count(*) FILTER (WHERE judged_at >= ?1), max(judged_at) FROM judgements",
-        params![since],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    if !scope_to_profiles {
+        let (recent, latest) = db.conn.query_row(
+            "SELECT count(*) FILTER (WHERE judged_at >= ?1), max(judged_at) FROM judgements",
+            params![since],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        return Ok(Activity { recent, latest });
+    }
+    if profiles.is_empty() {
+        return Ok(Activity {
+            recent: 0,
+            latest: None,
+        });
+    }
+    let placeholders = (0..profiles.len())
+        .map(|i| format!("?{}", i + 2))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT count(*) FILTER (WHERE judged_at >= ?1), max(judged_at)
+         FROM judgements
+         WHERE profile IN ({placeholders})"
+    );
+    let mut args: Vec<Box<dyn ToSql>> = Vec::with_capacity(profiles.len() + 1);
+    args.push(Box::new(since));
+    for p in profiles {
+        args.push(Box::new(p.prompt.profile.clone()));
+    }
+    let (recent, latest) = db
+        .conn
+        .query_row(&sql, params_from_iter(args), |r| Ok((r.get(0)?, r.get(1)?)))?;
     Ok(Activity { recent, latest })
+}
+
+/// Structured judge activity shared between the HTML header and `/api/v1/*`.
+#[derive(Debug, Clone)]
+pub(crate) struct ActivityData {
+    pub(crate) recent_minutes: i64,
+    pub(crate) recent_judged: i64,
+    pub(crate) rate_per_min: f64,
+    pub(crate) latest_judged_at: Option<String>,
+    pub(crate) remaining_pairs_in_window: i64,
+    pub(crate) eta_seconds: Option<i64>,
+}
+
+impl ActivityData {
+    fn from_activity(a: Activity, remaining_pairs_in_window: i64) -> Self {
+        let remaining = remaining_pairs_in_window.max(0);
+        let rate_per_min = a.recent as f64 / RECENT_MINUTES as f64;
+        let eta_seconds = (remaining > 0 && a.recent > 0)
+            .then(|| (remaining as f64 / rate_per_min * 60.0) as i64);
+        Self {
+            recent_minutes: RECENT_MINUTES,
+            recent_judged: a.recent,
+            rate_per_min,
+            latest_judged_at: a.latest,
+            remaining_pairs_in_window: remaining,
+            eta_seconds,
+        }
+    }
+}
+
+/// Latest feedback row for a `(paper_id, profile)` pair: prefers the newest
+/// non-`none` answer, falling back to the newest `none` row if only `none`
+/// rows exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FeedbackEntry {
+    pub(crate) answer: String,
+    pub(crate) source: String,
+    pub(crate) reason: Option<String>,
+    pub(crate) answered_at: String,
+}
+
+fn latest_feedback(
+    db: &Db,
+    pairs: &[(String, String)],
+) -> Result<HashMap<(String, String), FeedbackEntry>> {
+    if pairs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let wanted: HashSet<(&str, &str)> = pairs
+        .iter()
+        .map(|(p, pr)| (p.as_str(), pr.as_str()))
+        .collect();
+    let mut paper_ids: Vec<&str> = pairs.iter().map(|(p, _)| p.as_str()).collect();
+    paper_ids.sort_unstable();
+    paper_ids.dedup();
+    let mut out = HashMap::new();
+    for chunk in paper_ids.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT paper_id, profile, answer, source, reason, answered_at
+             FROM (
+                 SELECT paper_id, profile, answer, source, reason, answered_at,
+                        row_number() OVER (
+                            PARTITION BY paper_id, profile
+                            ORDER BY CASE WHEN answer <> 'none' THEN 0 ELSE 1 END,
+                                     answered_at DESC,
+                                     rowid DESC
+                        ) AS rn
+                 FROM feedback
+                 WHERE paper_id IN ({placeholders})
+             )
+             WHERE rn = 1"
+        );
+        let mut stmt = db.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                FeedbackEntry {
+                    answer: r.get(2)?,
+                    source: r.get(3)?,
+                    reason: r.get(4)?,
+                    answered_at: r.get(5)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (paper_id, profile, entry) = row?;
+            if wanted.contains(&(paper_id.as_str(), profile.as_str())) {
+                out.insert((paper_id, profile), entry);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// `secs` as `45 s`, `7 min`, `3 h 05 min` or `2 d 4 h`.
@@ -892,37 +1193,148 @@ fn keep(row: &Row, q: &DaysQuery, needle: Option<&str>) -> bool {
     true
 }
 
-/// Counts of one totals window.
-#[derive(Debug, Default)]
-struct Totals {
-    papers: i64,
-    strong: i64,
-    weak: i64,
-    tasks: i64,
+/// Task posting status of a flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TaskStatus {
+    Posted,
+    Awaiting,
+    None,
 }
 
-fn days_page(
+impl TaskStatus {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            TaskStatus::Posted => "posted",
+            TaskStatus::Awaiting => "awaiting",
+            TaskStatus::None => "none",
+        }
+    }
+}
+
+/// One flag entry shared by the HTML pages and `/api/v1/overview` + `/api/v1/day/{date}`.
+#[derive(Debug, Clone)]
+pub(crate) struct FlagEntry {
+    pub(crate) day: NaiveDate,
+    pub(crate) paper_id: String,
+    pub(crate) title: String,
+    pub(crate) profile: String,
+    /// The profile's configured `[autobahn]` key, or `None`.
+    pub(crate) project: Option<String>,
+    pub(crate) verdict: String,
+    pub(crate) matches: Vec<String>,
+    pub(crate) summary: String,
+    pub(crate) judged_at: String,
+    pub(crate) task_ref: Option<String>,
+    pub(crate) task_status: TaskStatus,
+    pub(crate) feedback: Option<FeedbackEntry>,
+}
+
+/// Counts of one totals window.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Totals {
+    pub(crate) papers: i64,
+    pub(crate) strong: i64,
+    pub(crate) weak: i64,
+    pub(crate) tasks: i64,
+}
+
+/// Per-day summary in the overview window and on `/api/v1/day/{date}`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DayRow {
+    pub(crate) day: NaiveDate,
+    pub(crate) papers: i64,
+    pub(crate) judged_pairs: i64,
+    pub(crate) expected_pairs: i64,
+    pub(crate) strong: i64,
+    pub(crate) weak: i64,
+    pub(crate) harvest: Harvest,
+}
+
+/// Options for [`overview_data`].
+#[derive(Debug, Clone)]
+pub(crate) struct OverviewOptions {
+    pub(crate) query: DaysQuery,
+    pub(crate) page_size: usize,
+    pub(crate) exclude_projects: BTreeSet<String>,
+    pub(crate) include_feedback: bool,
+}
+
+/// One page of filtered, sorted flags.
+#[derive(Debug, Clone)]
+pub(crate) struct FlagPage {
+    pub(crate) total_matching: usize,
+    pub(crate) page: usize,
+    pub(crate) page_size: usize,
+    pub(crate) total_pages: usize,
+    pub(crate) start: usize,
+    pub(crate) sort: Column,
+    pub(crate) order: Order,
+    pub(crate) items: Vec<FlagEntry>,
+}
+
+/// Structured overview data consumed by both HTML `/` and `GET /api/v1/overview`.
+#[derive(Debug, Clone)]
+pub(crate) struct OverviewData {
+    pub(crate) generated_at: DateTime<Utc>,
+    pub(crate) model: String,
+    pub(crate) profiles: Vec<ProfileInfo>,
+    pub(crate) posting_enabled: bool,
+    pub(crate) post_from: Option<NaiveDate>,
+    pub(crate) posting_rule: String,
+    pub(crate) activity: ActivityData,
+    pub(crate) totals_7d: Totals,
+    pub(crate) totals_30d: Totals,
+    pub(crate) totals_all_time: Totals,
+    pub(crate) window_from: NaiveDate,
+    pub(crate) window_until: NaiveDate,
+    pub(crate) window_weeks: i64,
+    pub(crate) days: Vec<DayRow>,
+    pub(crate) flags: FlagPage,
+}
+
+fn awaiting_for_context(
     db: &Db,
     portal: &Portal,
-    q: &DaysQuery,
-    now: DateTime<Utc>,
-) -> std::result::Result<String, (u16, anyhow::Error)> {
-    let fail = |e: anyhow::Error| (500, e);
-    let PageContext {
-        model,
-        prompts,
-        projects,
-    } = context(portal).map_err(fail)?;
-    let project_of = |profile: &str| -> String {
-        projects
-            .get(profile)
-            .cloned()
-            .unwrap_or_else(|| profile.to_string())
+    ctx: &PageContext<'_>,
+    today: NaiveDate,
+) -> Result<BTreeSet<(String, String)>> {
+    let Some(post_from) = portal.post_from else {
+        return Ok(BTreeSet::new());
     };
-    if let Some(p) = &q.project
-        && !prompts
+    let projects = ctx.projects_map();
+    if projects.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let plan = PostPlan {
+        post_from,
+        projects,
+        prompts: ctx
+            .profiles
             .iter()
-            .any(|x| x.profile == *p || project_of(&x.profile) == *p)
+            .map(|p| (p.prompt.profile.clone(), p.prompt.hash.clone()))
+            .collect(),
+        model: ctx.model.to_string(),
+        skip_old: false,
+        dry_run: true,
+    };
+    post::awaiting_task(db, &plan, today)
+}
+
+/// Query, filter, sort, and paginate all data for `/` and `/api/v1/overview`.
+pub(crate) fn overview_data(
+    db: &Db,
+    portal: &Portal,
+    opts: &OverviewOptions,
+    now: DateTime<Utc>,
+) -> std::result::Result<OverviewData, (u16, anyhow::Error)> {
+    let fail = |e: anyhow::Error| (500, e);
+    let q = &opts.query;
+    let ctx = context(portal, &opts.exclude_projects).map_err(fail)?;
+    if let Some(p) = &q.project
+        && !ctx
+            .profiles
+            .iter()
+            .any(|x| x.prompt.profile == *p || x.project.as_deref() == Some(p.as_str()))
     {
         return Err((400, UnknownProject(p.clone()).into()));
     }
@@ -935,39 +1347,25 @@ fn days_page(
     let from = day_back(q.weeks * 7 - 1).map_err(|e| (400, e.into()))?;
     let w7 = day_back(6).map_err(|e| (400, e.into()))?;
     let w30 = day_back(29).map_err(|e| (400, e.into()))?;
-    let before = until
+    let _ = until
         .checked_add_signed(Duration::days(1))
         .ok_or(OutOfRange)
         .map_err(|e| (400, e.into()))?;
+    // '~' sorts after 'T' in RFC 3339 timestamps and stays valid even on 9999-12-31.
+    let before = format!("{until}~");
 
     // One range covers the heatmaps and both totals windows.
     let first = from.min(w30).to_string();
-    let papers = papers_per_day(db, &first, &before.to_string()).map_err(fail)?;
+    let papers = papers_per_day(db, &first, &before).map_err(fail)?;
     let stored = papers_stored(db).map_err(fail)?;
-    let judged = judged_per_day(db, model, &prompts, &from.to_string(), &before.to_string())
-        .map_err(fail)?;
-    let all = flags(db, model, &prompts, None).map_err(fail)?;
-    let awaiting = match portal.post_from {
-        Some(post_from) => {
-            let plan = PostPlan {
-                post_from,
-                projects: projects.clone(),
-                prompts: prompts
-                    .iter()
-                    .map(|p| (p.profile.clone(), p.hash.clone()))
-                    .collect(),
-                model: model.to_string(),
-                skip_old: false,
-                dry_run: true,
-            };
-            post::awaiting_task(db, &plan, now.date_naive()).map_err(fail)?
-        }
-        None => BTreeSet::new(),
-    };
+    let judged =
+        judged_per_day(db, ctx.model, &ctx.profiles, &from.to_string(), &before).map_err(fail)?;
+    let all = flags(db, ctx.model, &ctx.profiles, None).map_err(fail)?;
+    let awaiting = awaiting_for_context(db, portal, &ctx, now.date_naive()).map_err(fail)?;
     let logs = set_logs(db).map_err(fail)?;
-    let act = activity(db, now).map_err(fail)?;
+    let act = activity(db, now, &ctx.profiles, ctx.excluded_active).map_err(fail)?;
 
-    // Totals and per-day flag counts, from the one list of flags.
+    // Totals and per-day flag counts, from the one list of visible flags.
     let mut totals: [Totals; 3] = Default::default();
     let mut strong_by_day: BTreeMap<NaiveDate, i64> = BTreeMap::new();
     let mut weak_by_day: BTreeMap<NaiveDate, i64> = BTreeMap::new();
@@ -1003,20 +1401,143 @@ fn days_page(
         }
     }
     totals[2].papers = stored;
-    let flags_by_day: BTreeMap<NaiveDate, i64> = from
-        .iter_days()
-        .take_while(|d| *d <= until)
-        .map(|d| {
-            let n = strong_by_day.get(&d).unwrap_or(&0) + weak_by_day.get(&d).unwrap_or(&0);
-            (d, n)
+
+    let profile_count = ctx.profiles.len() as i64;
+    let mut days = Vec::new();
+    let mut left = 0i64;
+    for d in from.iter_days().take_while(|d| *d <= until) {
+        let day_papers = papers.get(&d).copied().unwrap_or(0);
+        let judged_pairs = judged.get(&d).copied().unwrap_or(0);
+        let expected_pairs = day_papers * profile_count;
+        left += expected_pairs - judged_pairs;
+        days.push(DayRow {
+            day: d,
+            papers: day_papers,
+            judged_pairs,
+            expected_pairs,
+            strong: strong_by_day.get(&d).copied().unwrap_or(0),
+            weak: weak_by_day.get(&d).copied().unwrap_or(0),
+            harvest: harvest_state(logs.as_deref(), d),
+        });
+    }
+
+    let projects = ctx.projects_map();
+    let mut rows: Vec<Row> = all
+        .iter()
+        .map(|f| Row {
+            flag: f,
+            project: projects
+                .get(&f.profile)
+                .map(String::as_str)
+                .unwrap_or(f.profile.as_str()),
+            task: match &f.task_ref {
+                Some(r) => TaskCell::Ref(r),
+                None if awaiting.contains(&(f.paper_id.clone(), f.profile.clone())) => {
+                    TaskCell::Awaiting
+                }
+                None => TaskCell::Blank,
+            },
+        })
+        .collect();
+    let needle = q.q.as_deref().map(str::to_lowercase);
+    rows.retain(|r| keep(r, q, needle.as_deref()));
+    let sort = q.sort_column();
+    let order = q.sort_order();
+    sort_rows(&mut rows, sort, order);
+    let page_size = opts.page_size.max(1);
+    let total_matching = rows.len();
+    let page = q.page.unwrap_or(1);
+    let total_pages = total_matching.div_ceil(page_size).max(1);
+    let start = (page - 1).saturating_mul(page_size).min(total_matching);
+    let shown = &rows[start..(start + page_size).min(total_matching)];
+
+    let fb_map = if opts.include_feedback {
+        let pairs: Vec<(String, String)> = shown
+            .iter()
+            .map(|r| (r.flag.paper_id.clone(), r.flag.profile.clone()))
+            .collect();
+        latest_feedback(db, &pairs).map_err(fail)?
+    } else {
+        HashMap::new()
+    };
+
+    let items = shown
+        .iter()
+        .map(|r| {
+            let f = r.flag;
+            let task_status = match r.task {
+                TaskCell::Ref(_) => TaskStatus::Posted,
+                TaskCell::Awaiting => TaskStatus::Awaiting,
+                TaskCell::Blank => TaskStatus::None,
+            };
+            let feedback = fb_map
+                .get(&(f.paper_id.clone(), f.profile.clone()))
+                .cloned();
+            FlagEntry {
+                day: f.day,
+                paper_id: f.paper_id.clone(),
+                title: f.title.clone(),
+                profile: f.profile.clone(),
+                project: projects.get(&f.profile).cloned(),
+                verdict: f.verdict.clone(),
+                matches: f.matches.clone(),
+                summary: f.summary.clone(),
+                judged_at: f.judged_at.clone(),
+                task_ref: f.task_ref.clone(),
+                task_status,
+                feedback,
+            }
         })
         .collect();
 
-    let profiles = prompts.len() as i64;
-    let mut left = 0;
-    for d in from.iter_days().take_while(|d| *d <= until) {
-        left += papers.get(&d).unwrap_or(&0) * profiles - judged.get(&d).unwrap_or(&0);
-    }
+    Ok(OverviewData {
+        generated_at: now,
+        model: ctx.model.to_string(),
+        profiles: ctx.profile_infos(),
+        posting_enabled: portal.post_from.is_some(),
+        post_from: portal.post_from,
+        posting_rule: posting_rule(portal.post_from),
+        activity: ActivityData::from_activity(act, left),
+        totals_7d: totals[0],
+        totals_30d: totals[1],
+        totals_all_time: totals[2],
+        window_from: from,
+        window_until: until,
+        window_weeks: q.weeks,
+        days,
+        flags: FlagPage {
+            total_matching,
+            page,
+            page_size,
+            total_pages,
+            start,
+            sort,
+            order,
+            items,
+        },
+    })
+}
+
+fn days_page(
+    db: &Db,
+    portal: &Portal,
+    q: &DaysQuery,
+    now: DateTime<Utc>,
+) -> std::result::Result<String, (u16, anyhow::Error)> {
+    let opts = OverviewOptions {
+        query: q.clone(),
+        page_size: PAGE_ROWS,
+        exclude_projects: BTreeSet::new(),
+        include_feedback: false,
+    };
+    let data = overview_data(db, portal, &opts, now)?;
+    let from = data.window_from;
+    let until = data.window_until;
+    let act = Activity {
+        recent: data.activity.recent_judged,
+        latest: data.activity.latest_judged_at.clone(),
+    };
+    let left = data.activity.remaining_pairs_in_window;
 
     let refresh = !q.table_params();
     let mut h = head("researcher: progress", refresh);
@@ -1024,9 +1545,9 @@ fn days_page(
         h,
         "<p><a href=\"/papers\">Papers</a></p>\n<h1>Progress</h1>\n<p class=now>{}</p>\n<p class=meta>Model {}; {} profiles. {}{}</p>\n",
         esc(&now_line(&act, left, now)),
-        esc(model),
-        prompts.len(),
-        esc(&posting_rule(portal.post_from)),
+        esc(&data.model),
+        data.profiles.len(),
+        esc(&data.posting_rule),
         if refresh {
             format!(" Reloads every {REFRESH_SECS} s.")
         } else {
@@ -1036,6 +1557,7 @@ fn days_page(
 
     // Totals.
     h.push_str("<section class=volume>\n<h2>Volume</h2>\n<p class=totals>");
+    let totals = [data.totals_7d, data.totals_30d, data.totals_all_time];
     for (i, (label, key)) in [
         ("Last 7 days", "7d"),
         ("last 30 days", "30d"),
@@ -1068,9 +1590,27 @@ fn days_page(
     );
 
     // Heatmaps.
+    let by_day: BTreeMap<NaiveDate, DayRow> = data.days.iter().map(|d| (d.day, *d)).collect();
+    let papers: BTreeMap<NaiveDate, i64> = data.days.iter().map(|d| (d.day, d.papers)).collect();
+    let flags_by_day: BTreeMap<NaiveDate, i64> = data
+        .days
+        .iter()
+        .map(|d| (d.day, d.strong + d.weak))
+        .collect();
     let title_of = |d: NaiveDate| {
-        let n = papers.get(&d).copied().unwrap_or(0);
-        let harvest = match harvest_state(logs.as_deref(), d) {
+        let row = by_day.get(&d).copied();
+        let (n, judged, expected, strong, weak, harvest) = match row {
+            Some(r) => (
+                r.papers,
+                r.judged_pairs,
+                r.expected_pairs,
+                r.strong,
+                r.weak,
+                r.harvest,
+            ),
+            None => (0, 0, 0, 0, 0, Harvest::NoLog),
+        };
+        let harvest = match harvest {
             Harvest::NoLog => "no harvest log".to_string(),
             Harvest::Final => "harvest final".to_string(),
             Harvest::Pending { final_days } => {
@@ -1078,11 +1618,7 @@ fn days_page(
             }
         };
         format!(
-            "{d}: {n} papers; judged {} of {} pairs; {} strong, {} weak; {harvest}",
-            judged.get(&d).copied().unwrap_or(0),
-            n * profiles,
-            strong_by_day.get(&d).copied().unwrap_or(0),
-            weak_by_day.get(&d).copied().unwrap_or(0),
+            "{d}: {n} papers; judged {judged} of {expected} pairs; {strong} strong, {weak} weak; {harvest}",
         )
     };
     h.push_str("<div class=heatmaps>\n");
@@ -1109,32 +1645,16 @@ fn days_page(
     h.push_str("</div>\n</section>\n");
 
     // The flag table.
-    let mut rows: Vec<Row> = all
-        .iter()
-        .map(|f| Row {
-            flag: f,
-            project: projects
-                .get(&f.profile)
-                .map(String::as_str)
-                .unwrap_or(f.profile.as_str()),
-            task: match &f.task_ref {
-                Some(r) => TaskCell::Ref(r),
-                None if awaiting.contains(&(f.paper_id.clone(), f.profile.clone())) => {
-                    TaskCell::Awaiting
-                }
-                None => TaskCell::Blank,
-            },
-        })
-        .collect();
-    let needle = q.q.as_deref().map(str::to_lowercase);
-    rows.retain(|r| keep(r, q, needle.as_deref()));
-    sort_rows(&mut rows, q.sort_column(), q.sort_order());
-    let page = q.page.unwrap_or(1);
-    let pages = rows.len().div_ceil(PAGE_ROWS).max(1);
-    let start = (page - 1).saturating_mul(PAGE_ROWS).min(rows.len());
-    let shown = &rows[start..(start + PAGE_ROWS).min(rows.len())];
+    let page = data.flags.page;
+    let pages = data.flags.total_pages;
+    let start = data.flags.start;
+    let shown = &data.flags.items;
 
-    let mut options: Vec<String> = prompts.iter().map(|p| project_of(&p.profile)).collect();
+    let mut options: Vec<String> = data
+        .profiles
+        .iter()
+        .map(|p| p.project.clone().unwrap_or_else(|| p.name.clone()))
+        .collect();
     options.sort();
     options.dedup();
     if let Some(p) = &q.project
@@ -1146,8 +1666,8 @@ fn days_page(
     let _ = writeln!(
         h,
         "<p class=count><span class=matching>{}</span> flags match{}.</p>",
-        rows.len(),
-        if rows.is_empty() {
+        data.flags.total_matching,
+        if data.flags.total_matching == 0 {
             String::new()
         } else if shown.is_empty() {
             format!("; page {page} is past the last page, {pages}")
@@ -1187,18 +1707,18 @@ fn days_page(
         .autobahn_url
         .as_deref()
         .map(|u| u.trim_end_matches('/'));
-    for r in shown {
-        let f = r.flag;
-        let task = match (r.task, base) {
-            (TaskCell::Ref(t), Some(base)) => format!(
+    for f in shown {
+        let task = match (&f.task_ref, f.task_status, base) {
+            (Some(t), _, Some(base)) => format!(
                 "<a class=task href=\"{}\">{}</a>",
                 esc(&format!("{base}/t/{}", encode(t))),
                 esc(t)
             ),
-            (TaskCell::Ref(t), None) => format!("<span class=task>{}</span>", esc(t)),
-            (TaskCell::Awaiting, _) => "<span class=awaiting>awaiting</span>".to_string(),
-            (TaskCell::Blank, _) => String::new(),
+            (Some(t), _, None) => format!("<span class=task>{}</span>", esc(t)),
+            (None, TaskStatus::Awaiting, _) => "<span class=awaiting>awaiting</span>".to_string(),
+            (None, _, _) => String::new(),
         };
+        let project_label = f.project.as_deref().unwrap_or(f.profile.as_str());
         let _ = writeln!(
             h,
             "<tr class=\"flag {verdict}\" data-paper=\"{id}\" data-profile=\"{profile}\">\
@@ -1208,7 +1728,7 @@ fn days_page(
             verdict = esc(&f.verdict),
             id = esc(&f.paper_id),
             profile = esc(&f.profile),
-            project = esc(r.project),
+            project = esc(project_label),
             title = esc(&f.title),
             day = f.day,
         );
@@ -1404,21 +1924,164 @@ fn posting_rule(post_from: Option<NaiveDate>) -> String {
     }
 }
 
-fn day_page(db: &Db, portal: &Portal, day: NaiveDate, now: DateTime<Utc>) -> Result<String> {
-    let PageContext { model, prompts, .. } = context(portal)?;
-    let since = day.to_string();
-    let before = day
+/// Options for [`day_data`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DayOptions {
+    pub(crate) exclude_projects: BTreeSet<String>,
+    pub(crate) include_details: bool,
+}
+
+/// One profile's flags on a single day.
+#[derive(Debug, Clone)]
+pub(crate) struct DayGroup {
+    pub(crate) profile: String,
+    /// The profile's configured `[autobahn]` key, or `None`.
+    pub(crate) project: Option<String>,
+    pub(crate) flags: Vec<FlagEntry>,
+}
+
+/// Structured day data consumed by both HTML `/day/<date>` and `GET /api/v1/day/{date}`.
+#[derive(Debug, Clone)]
+pub(crate) struct DayData {
+    pub(crate) day: NaiveDate,
+    pub(crate) model: String,
+    pub(crate) profiles_count: usize,
+    pub(crate) activity: ActivityData,
+    pub(crate) day_summary: DayRow,
+    pub(crate) groups: Vec<DayGroup>,
+}
+
+/// Query and group all flags for one submission day.
+pub(crate) fn day_data(
+    db: &Db,
+    portal: &Portal,
+    day: NaiveDate,
+    opts: &DayOptions,
+    now: DateTime<Utc>,
+) -> Result<DayData> {
+    let ctx = context(portal, &opts.exclude_projects)?;
+    let _ = day
         .checked_add_signed(Duration::days(1))
-        .ok_or(OutOfRange)?
-        .to_string();
-    let mut all = flags(db, model, &prompts, Some((&since, &before)))?;
+        .ok_or(OutOfRange)?;
+    let since = day.to_string();
+    let before = format!("{day}~");
+    let mut all = flags(db, ctx.model, &ctx.profiles, Some((&since, &before)))?;
     all.sort_by(|a, b| {
         a.profile
             .cmp(&b.profile)
-            .then_with(|| (a.verdict != "strong").cmp(&(b.verdict != "strong")))
+            .then_with(|| strong_first(a, b))
             .then_with(|| highlight_order(a, b))
     });
-    let act = activity(db, now)?;
+    let act = activity(db, now, &ctx.profiles, ctx.excluded_active)?;
+    let strong = all.iter().filter(|f| f.verdict == "strong").count() as i64;
+    let weak = all.len() as i64 - strong;
+    let (day_summary, remaining, awaiting, fb_map) = if opts.include_details {
+        let day_papers = papers_per_day(db, &since, &before)?
+            .get(&day)
+            .copied()
+            .unwrap_or(0);
+        let judged_pairs = judged_per_day(db, ctx.model, &ctx.profiles, &since, &before)?
+            .get(&day)
+            .copied()
+            .unwrap_or(0);
+        let expected_pairs = day_papers * ctx.profiles.len() as i64;
+        let logs = set_logs(db)?;
+        let harvest = harvest_state(logs.as_deref(), day);
+        let awaiting = awaiting_for_context(db, portal, &ctx, now.date_naive())?;
+        let pairs: Vec<(String, String)> = all
+            .iter()
+            .map(|f| (f.paper_id.clone(), f.profile.clone()))
+            .collect();
+        let fb = latest_feedback(db, &pairs)?;
+        (
+            DayRow {
+                day,
+                papers: day_papers,
+                judged_pairs,
+                expected_pairs,
+                strong,
+                weak,
+                harvest,
+            },
+            expected_pairs - judged_pairs,
+            awaiting,
+            fb,
+        )
+    } else {
+        (
+            DayRow {
+                day,
+                papers: 0,
+                judged_pairs: 0,
+                expected_pairs: 0,
+                strong,
+                weak,
+                harvest: Harvest::NoLog,
+            },
+            0,
+            BTreeSet::new(),
+            HashMap::new(),
+        )
+    };
+
+    let projects = ctx.projects_map();
+    let mut groups: Vec<DayGroup> = Vec::new();
+    let mut i = 0;
+    while i < all.len() {
+        let profile = all[i].profile.clone();
+        let project = projects.get(&profile).cloned();
+        let mut group_flags = Vec::new();
+        while i < all.len() && all[i].profile == profile {
+            let f = &all[i];
+            let task_status = match &f.task_ref {
+                Some(_) => TaskStatus::Posted,
+                None if awaiting.contains(&(f.paper_id.clone(), f.profile.clone())) => {
+                    TaskStatus::Awaiting
+                }
+                None => TaskStatus::None,
+            };
+            let feedback = fb_map
+                .get(&(f.paper_id.clone(), f.profile.clone()))
+                .cloned();
+            group_flags.push(FlagEntry {
+                day: f.day,
+                paper_id: f.paper_id.clone(),
+                title: f.title.clone(),
+                profile: f.profile.clone(),
+                project: project.clone(),
+                verdict: f.verdict.clone(),
+                matches: f.matches.clone(),
+                summary: f.summary.clone(),
+                judged_at: f.judged_at.clone(),
+                task_ref: f.task_ref.clone(),
+                task_status,
+                feedback,
+            });
+            i += 1;
+        }
+        groups.push(DayGroup {
+            profile,
+            project,
+            flags: group_flags,
+        });
+    }
+
+    Ok(DayData {
+        day,
+        model: ctx.model.to_string(),
+        profiles_count: ctx.profiles.len(),
+        activity: ActivityData::from_activity(act, remaining),
+        day_summary,
+        groups,
+    })
+}
+
+fn day_page(db: &Db, portal: &Portal, day: NaiveDate, now: DateTime<Utc>) -> Result<String> {
+    let data = day_data(db, portal, day, &DayOptions::default(), now)?;
+    let act = Activity {
+        recent: data.activity.recent_judged,
+        latest: data.activity.latest_judged_at.clone(),
+    };
     let mut h = head(&format!("researcher: flags of {day}"), true);
     let _ = write!(
         h,
@@ -1427,23 +2090,20 @@ fn day_page(db: &Db, portal: &Portal, day: NaiveDate, now: DateTime<Utc>) -> Res
          profiles, by profile; strong first, then most matches, then most recently \
          judged.</p>\n",
         esc(&now_line(&act, 0, now)),
-        esc(model),
-        prompts.len(),
+        esc(&data.model),
+        data.profiles_count,
     );
-    if all.is_empty() {
+    if data.groups.is_empty() {
         h.push_str("<p>No strong or weak flags.</p>\n");
     }
-    let mut i = 0;
-    while i < all.len() {
-        let profile = all[i].profile.clone();
+    for group in &data.groups {
         let _ = write!(
             h,
             "<section class=profile data-profile=\"{0}\">\n<h2>{0}</h2>\n<ul>\n",
-            esc(&profile)
+            esc(&group.profile)
         );
-        while i < all.len() && all[i].profile == profile {
-            flag_item(&mut h, &all[i]);
-            i += 1;
+        for f in &group.flags {
+            flag_item(&mut h, f);
         }
         h.push_str("</ul>\n</section>\n");
     }
@@ -1451,7 +2111,7 @@ fn day_page(db: &Db, portal: &Portal, day: NaiveDate, now: DateTime<Utc>) -> Res
     Ok(h)
 }
 
-fn flag_item(h: &mut String, f: &Flag) {
+fn flag_item(h: &mut String, f: &FlagEntry) {
     let task = match &f.task_ref {
         Some(t) => format!(" <span class=task>{}</span>", esc(t)),
         None => String::new(),
@@ -1549,16 +2209,19 @@ mod tests {
     #[test]
     fn flag_item_escapes_every_field() {
         let m = "<x>";
-        let f = Flag {
+        let f = FlagEntry {
             day: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
             paper_id: format!("id{m}"),
             title: format!("title{m}"),
             profile: format!("profile{m}"),
+            project: None,
             verdict: format!("strong{m}"),
             matches: vec![format!("match{m}")],
             summary: format!("summary{m}"),
             judged_at: String::new(),
             task_ref: Some(format!("task{m}")),
+            task_status: TaskStatus::Posted,
+            feedback: None,
         };
         let mut h = String::new();
         flag_item(&mut h, &f);
