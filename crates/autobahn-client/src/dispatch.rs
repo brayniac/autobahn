@@ -1503,15 +1503,16 @@ impl Dispatcher {
         if cfg!(debug_assertions)
             && let Some(p) = &self.dispatch_hooks.dispatch_first_poll_after
         {
-            // No deadline, this waited forever when the process that was to
-            // create the file died or never reached its pause point
-            // (AB-590): a test hung for over two hours on it.
-            let st = jobfiles::read_state(&ctl).ok();
-            let phase = st
-                .as_ref()
-                .map(|s| s.recovering_from.as_ref().unwrap_or(&s.phase).to_string())
-                .unwrap_or_else(|| Phase::Dispatching.to_string());
-            crate::faults::wait_for_release(p, &format!("job {id} in phase {phase}")).await?;
+            // Read state.json lazily on timeout so the error names the job's
+            // phase at the deadline rather than right after spawn.
+            crate::faults::wait_for_file(p, || {
+                let phase = jobfiles::read_state(&ctl)
+                    .ok()
+                    .map(|s| s.recovering_from.as_ref().unwrap_or(&s.phase).to_string())
+                    .unwrap_or_else(|| Phase::Dispatching.to_string());
+                format!("job {id} in phase {phase}")
+            })
+            .await?;
         }
         let limit = match self.dispatch_hooks.dispatch_wait_ms {
             Some(ms) if cfg!(debug_assertions) => Duration::from_millis(ms),

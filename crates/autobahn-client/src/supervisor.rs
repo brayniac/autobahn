@@ -1244,8 +1244,8 @@ impl Sup {
 
     /// The pause point `name`, if a test set one. Errors when a test set
     /// one and never released it ([`crate::faults::HOOK_DEADLINE`]); the
-    /// message names the job and its phase, so the reason a point did not
-    /// end up being held is on the record instead of hanging.
+    /// message names the job and its phase, so an unreleased pause is
+    /// recorded instead of hanging.
     async fn pause_point(&self, name: &str) -> Result<()> {
         if !cfg!(debug_assertions) {
             return Ok(());
