@@ -1,7 +1,9 @@
-// Formatting and URL helpers for /research, /research/day/{date}, and /research/papers.
+// Formatting and URL helpers for /research/* pages.
 import type {
   ResearchActivity,
   ResearchDaySummary,
+  ResearchDigestQuery,
+  ResearchFeedbackQuery,
   ResearchOverviewQuery,
   ResearchPapersQuery,
 } from "./types/api";
@@ -218,4 +220,112 @@ export function fromPapersQuery(q: ResearchPapersQuery): PapersHrefParams {
 /** Whether a string is a `YYYY-MM-DD` date suitable for linking to `/research/day/{day}`. */
 export function isIsoDay(day: string): boolean {
   return /^\d{4}-\d{2}-\d{2}$/.test(day);
+}
+
+export interface DigestHrefParams {
+  mode?: string | null;
+  date?: string | null;
+  project?: string | null;
+}
+
+/** Build a `/research/digest` URL with non-empty query parameters in stable order. */
+export function digestHref(p: DigestHrefParams): string {
+  const qs = new URLSearchParams();
+  if (p.mode === "pending") {
+    qs.set("mode", "pending");
+  } else if (p.date) {
+    qs.set("date", p.date);
+  }
+  if (p.project) qs.set("project", p.project);
+  const str = qs.toString();
+  return str === "" ? "/research/digest" : `/research/digest?${str}`;
+}
+
+/** Convert echoed server query params into `DigestHrefParams`. */
+export function fromDigestQuery(q: ResearchDigestQuery): DigestHrefParams {
+  return {
+    mode: q.mode === "pending" ? "pending" : null,
+    date: q.mode === "pending" ? null : q.date,
+    project: q.project,
+  };
+}
+
+export interface FeedbackHrefParams {
+  since?: string | null;
+  until?: string | null;
+  project?: string | null;
+  reasons_limit?: number | null;
+}
+
+/** Build a `/research/feedback` URL with non-empty query parameters in stable order. */
+export function feedbackHref(p: FeedbackHrefParams): string {
+  const qs = new URLSearchParams();
+  if (p.since) qs.set("since", p.since);
+  if (p.until) qs.set("until", p.until);
+  if (p.project) qs.set("project", p.project);
+  if (p.reasons_limit !== null && p.reasons_limit !== undefined) {
+    qs.set("reasons_limit", String(p.reasons_limit));
+  }
+  const str = qs.toString();
+  return str === "" ? "/research/feedback" : `/research/feedback?${str}`;
+}
+
+/** Convert echoed server query params into `FeedbackHrefParams`. */
+export function fromFeedbackQuery(
+  q: ResearchFeedbackQuery,
+): FeedbackHrefParams {
+  return {
+    since: q.since,
+    until: q.until,
+    project: q.project,
+    reasons_limit: q.reasons_limit,
+  };
+}
+
+/** CSS badge class for a digest item's derived feedback state. */
+export function feedbackStateClass(state: string): string {
+  switch (state) {
+    case "confirmed":
+      return "moving";
+    case "open":
+      return "waiting";
+    case "rejected":
+      return "quiet";
+    default:
+      return "quiet";
+  }
+}
+
+/** Human-readable label for a digest item's derived feedback state. */
+export function feedbackStateLabel(state: string): string {
+  switch (state) {
+    case "confirmed":
+      return "confirmed";
+    case "rejected":
+      return "rejected";
+    case "open":
+      return "open task";
+    case "not_posted":
+      return "not posted";
+    default:
+      return state;
+  }
+}
+
+/** Format a precision fraction with counts: "75% (6/8)", or "-" when denominator is 0. */
+export function formatPrecision(
+  value: number | null,
+  relevant: number,
+  notRelevant: number,
+): string {
+  const denom = relevant + notRelevant;
+  if (value === null || denom === 0) return "-";
+  return `${Math.round(value * 100)}% (${relevant}/${denom})`;
+}
+
+/** Format byte size for mirrored PDFs. */
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }

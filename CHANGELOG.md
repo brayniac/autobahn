@@ -9,6 +9,27 @@ package when that version is new.
 
 ### Added
 
+- autobahn-server: research portal AB-577b (`docs/research-portal.md` Section 6
+  item 5, AB-577). Mounts `/research/papers/{*id}`, `/research/papers.json/{*id}`,
+  `/research/digest`, `/research/digest.json`, `/research/feedback`, and
+  `/research/feedback.json` when `--researcher-url` is configured
+  (`web/research-paper.html`, `ResearchPaper.svelte`, `web/research-digest.html`,
+  `ResearchDigest.svelte`, `web/research-feedback.html`, `ResearchFeedback.svelte`,
+  `Digest` and `Feedback` tabs in `ResearchNav.svelte`, `ts-rs` bindings in
+  `web/src/lib/types/api.ts`, rebuilt `web-dist/`). Links paper titles across
+  `/research`, `/research/day/{date}`, `/research/papers`, `/research/digest`,
+  and `/research/feedback` to Rust-validated `/research/papers/{id}` (supporting
+  old-style arXiv IDs such as `cs/0701001`) alongside external
+  `https://arxiv.org/abs/{id}` (`rel="noopener noreferrer"`). Joins live task
+  triage status (`Service::task_states_by_refs`) on Paper detail, Digest, and
+  Feedback `not_relevant_reasons`, and live open `research-flag` inbox counts
+  (`Service::open_flags_by_project`) on Feedback, linking directly to `/t/{ref}`
+  and `/p/{key}?proposed=true` with no unauthenticated web feedback form. Orders
+  confirmed digest flags first and dims rejected ones, preserves `404 not_found`
+  vs `unknown_route` -> `501` mapping, enforces expanded `--ui-exclude-project`
+  aliases, existence-probing parity, and defense-in-depth post-filtering
+  (including recomputing Feedback `totals` when hidden profiles are dropped),
+  and keeps `CSP` (`form-action 'none'`) unchanged with zero `{@html}`.
 - autobahn-client: `select_attempt` MCP tool calling the server's
   `select_attempt` (defaulting `agent` to the client's `--agent`, preferring
   Codex's `_meta["x-codex-turn-metadata"].model` when present, refused in a

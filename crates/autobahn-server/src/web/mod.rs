@@ -199,7 +199,16 @@ pub fn router(
             .route("/research/day/{date}", get(research::day))
             .route("/research/day.json/{date}", get(research::day_json))
             .route("/research/papers", get(research::papers))
-            .route("/research/papers.json", get(research::papers_json));
+            .route("/research/papers.json", get(research::papers_json))
+            .route("/research/papers/{*id}", get(research::paper_detail))
+            .route(
+                "/research/papers.json/{*id}",
+                get(research::paper_detail_json),
+            )
+            .route("/research/digest", get(research::digest))
+            .route("/research/digest.json", get(research::digest_json))
+            .route("/research/feedback", get(research::feedback))
+            .route("/research/feedback.json", get(research::feedback_json));
     }
     r.layer(Extension(Arc::new(Ui { exclude, research })))
         .layer(middleware::from_fn(move |req: Request, next: Next| {
