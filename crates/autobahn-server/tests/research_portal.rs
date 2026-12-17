@@ -1,5 +1,5 @@
 //! Integration tests for the research portal in `autobahn-server` (AB-1230,
-//! `docs/research-portal.md` P2a):
+//! AB-1232, `docs/research-portal.md` P2a & P2b):
 //! - `Service::task_states_by_refs` (batched <= 2 SQLite queries per 200-ref
 //!   chunk, alias-aware for rename and merge, live triage derivation).
 //! - Router tests: mounted vs unmounted, Host 403, method 405, CSP unchanged,
@@ -677,6 +677,8 @@ async fn unmounted_when_researcher_url_unset_and_mounted_when_set() {
         "/research.json",
         "/research/day/2026-12-16",
         "/research/day.json/2026-12-16",
+        "/research/papers",
+        "/research/papers.json",
     ] {
         let r = client
             .get(format!("{unmounted}{path}"))
@@ -827,6 +829,8 @@ async fn unmounted_when_researcher_url_unset_and_mounted_when_set() {
         "/research.json",
         "/research/day/2026-12-16",
         "/research/day.json/2026-12-16",
+        "/research/papers",
+        "/research/papers.json",
     ] {
         let r = client
             .get(format!("{mounted}{path}"))
@@ -1375,4 +1379,388 @@ async fn error_mapping_splits_html_and_json_across_all_status_codes() {
         .unwrap_err();
     assert_eq!(err.status(), StatusCode::BAD_GATEWAY);
     assert!(err.message().contains("oversized"), "{err}");
+}
+
+#[tokio::test]
+async fn papers_route_joins_live_tasks_forwards_filters_validates_and_enforces_exclude_projects() {
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let alice = svc.create_user("alice", "Alice", true).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+
+    svc.create_project(&alice, "acme", "CACHE", "Cache", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&alice, "acme", "OLDSEC", "Old Secret", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&alice, "acme", "MERGEOLD", "Merge Old", "", None)
+        .await
+        .unwrap();
+
+    let (finder, _) = svc
+        .create_token_with(
+            "alice",
+            Some("finder"),
+            "",
+            ActorSettings {
+                held: true,
+                can_accept: false,
+                can_claim: false,
+            },
+        )
+        .await
+        .unwrap();
+    let visible_flag = svc
+        .create_task(
+            &finder,
+            NewTask {
+                project: "CACHE".into(),
+                title: "Paper: Learned Slab Admission".into(),
+                labels: vec!["research-flag".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(visible_flag.reference, "CACHE-1");
+
+    let secret_moved = svc
+        .create_task(
+            &alice,
+            NewTask {
+                project: "MERGEOLD".into(),
+                title: "Secret moved paper flag".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(secret_moved.reference, "MERGEOLD-1");
+
+    svc.rename_project("OLDSEC", "SECRET", false).await.unwrap();
+    svc.rename_project("MERGEOLD", "MERGESRC", false)
+        .await
+        .unwrap();
+    svc.merge_project("MERGESRC", "SECRET", &MergeOptions::default())
+        .await
+        .unwrap();
+
+    // Mock upstream deliberately ignores exclude_projects to verify
+    // defense-in-depth post-filtering across profiles, verdicts, task links,
+    // none_profiles, and unjudged_profiles while keeping public paper rows.
+    let leaky_papers = json!({
+        "api_version": 1,
+        "model": "test/model-7b",
+        "profiles": [
+            { "name": "cache", "project": "CACHE", "title": "Cache" },
+            { "name": "sec", "project": "OLDSEC", "title": "Old Secret" },
+            { "name": "unmapped", "project": null, "title": "Unmapped" }
+        ],
+        "categories": ["cs.DC", "cs.OS"],
+        "category_matched": true,
+        "page": 2,
+        "page_size": 25,
+        "has_more": true,
+        "items": [
+            {
+                "id": "2612.00001",
+                "submitted": "2026-12-16T01:00:00Z",
+                "submitted_day": "2026-12-16",
+                "title": "Learned Slab Admission",
+                "authors": "A. One, B. Two",
+                "abstract_text": "Synthetic abstract.",
+                "primary_category": "cs.OS",
+                "other_categories": ["cs.DC"],
+                "verdicts": [
+                    {
+                        "profile": "cache",
+                        "project": "CACHE",
+                        "verdict": "strong",
+                        "summary": "Cuts flash writes.",
+                        "task_ref": "CACHE-1"
+                    },
+                    {
+                        "profile": "sec",
+                        "project": "OLDSEC",
+                        "verdict": "strong",
+                        "summary": "Leaked via alias project.",
+                        "task_ref": null
+                    },
+                    {
+                        "profile": "sec",
+                        "project": null,
+                        "verdict": "weak",
+                        "summary": "Leaked via hidden profile name.",
+                        "task_ref": null
+                    },
+                    {
+                        "profile": "cache",
+                        "project": "CACHE",
+                        "verdict": "weak",
+                        "summary": "Leaked via merged task_ref resolving to SECRET.",
+                        "task_ref": "MERGEOLD-1"
+                    },
+                    {
+                        "profile": "unmapped",
+                        "project": null,
+                        "verdict": "weak",
+                        "summary": "Leaked via missing task_ref with SECRET prefix.",
+                        "task_ref": "SECRET-999"
+                    }
+                ],
+                "none_profiles": ["sec", "unmapped"],
+                "unjudged_profiles": ["sec", "SECRET"]
+            },
+            {
+                "id": "cs/0701001",
+                "submitted": "2026-12-15T01:00:00Z",
+                "submitted_day": "2026-12-15",
+                "title": "Classic Old-Style Paper",
+                "authors": "C. Three",
+                "abstract_text": "",
+                "primary_category": "cs.DC",
+                "other_categories": [],
+                "verdicts": [
+                    {
+                        "profile": "unmapped",
+                        "project": null,
+                        "verdict": "weak",
+                        "summary": "Missing task stays visible with missing badge.",
+                        "task_ref": "OTHER-42"
+                    }
+                ],
+                "none_profiles": [],
+                "unjudged_profiles": ["cache"]
+            },
+            {
+                "id": "not-an-arxiv-id/../bad",
+                "submitted": "2026-12-14T01:00:00Z",
+                "submitted_day": "2026-12-14",
+                "title": "Malformed ID Paper",
+                "authors": "D. Four",
+                "abstract_text": "",
+                "primary_category": "cs.OS",
+                "other_categories": [],
+                "verdicts": [],
+                "none_profiles": [],
+                "unjudged_profiles": []
+            }
+        ]
+    });
+
+    let (mock_url, state) = start_mock_researcher(MockMode::Ok(leaky_papers)).await;
+    let base = start_server(&svc, vec!["SECRET".into()], Some(mock_url)).await;
+    let client = reqwest::Client::new();
+
+    // 1. JSON endpoint forwards filters + exclude_projects, joins live tasks, and post-filters
+    let resp = client
+        .get(format!(
+            "{base}/research/papers.json?title=slab&author=One&category=cs.OS&since=2026-12-01&until=2026-12-16&page=2&page_size=25&include_categories=true"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+        CSP
+    );
+    let data: Value = resp.json().await.unwrap();
+
+    // Verify upstream received typed filters and expanded exclude_projects aliases
+    let seen = state.seen_queries.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, "/api/v1/papers");
+    let q = &seen[0].1;
+    assert!(q.contains("title=slab"), "{q}");
+    assert!(q.contains("author=One"), "{q}");
+    assert!(q.contains("category=cs.OS"), "{q}");
+    assert!(q.contains("since=2026-12-01"), "{q}");
+    assert!(q.contains("until=2026-12-16"), "{q}");
+    assert!(q.contains("page=2"), "{q}");
+    assert!(q.contains("page_size=25"), "{q}");
+    assert!(q.contains("include_categories=true"), "{q}");
+    let exclude_val = q
+        .split('&')
+        .find_map(|p| p.strip_prefix("exclude_projects="))
+        .expect("exclude_projects param missing");
+    let excluded: Vec<String> = exclude_val
+        .replace("%2C", ",")
+        .split(',')
+        .map(str::to_string)
+        .collect();
+    for expected in [
+        "MERGEOLD",
+        "MERGESRC",
+        "MERGESRC_MERGED",
+        "OLDSEC",
+        "SECRET",
+    ] {
+        assert!(
+            excluded.iter().any(|k| k == expected),
+            "missing {expected} from exclude_projects={excluded:?}"
+        );
+    }
+
+    // Hidden profile removed from profiles; visible and unmapped kept
+    let profiles = data["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 2);
+    assert!(profiles.iter().all(|p| p["name"] != "sec"));
+
+    // All three public papers remain visible
+    let items = data["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+
+    // Paper 1: only the visible CACHE verdict survives; live task joined; none/unjudged stripped
+    let p0 = &items[0];
+    assert_eq!(p0["arxiv_url"], "https://arxiv.org/abs/2612.00001");
+    let v0 = p0["verdicts"].as_array().unwrap();
+    assert_eq!(v0.len(), 1, "unexpected verdicts: {v0:?}");
+    assert_eq!(v0[0]["profile"], "cache");
+    assert_eq!(v0[0]["live_task"]["status"], "proposed");
+    assert_eq!(v0[0]["live_task"]["canonical_ref"], "CACHE-1");
+    assert_eq!(v0[0]["live_task"]["href"], "/t/CACHE-1");
+    assert_eq!(v0[0]["live_task"]["inbox_href"], "/p/CACHE?proposed=true");
+    assert_eq!(p0["none_profiles"], json!(["unmapped"]));
+    assert_eq!(p0["unjudged_profiles"], json!([]));
+
+    // Paper 2: old-style arXiv URL constructed in Rust; missing task_ref gets status="missing"
+    let p1 = &items[1];
+    assert_eq!(p1["arxiv_url"], "https://arxiv.org/abs/cs/0701001");
+    assert_eq!(p1["verdicts"][0]["live_task"]["status"], "missing");
+    assert_eq!(p1["verdicts"][0]["live_task"]["canonical_ref"], "OTHER-42");
+    assert!(p1["verdicts"][0]["live_task"]["href"].is_null());
+
+    // Paper 3: malformed arXiv ID produces null arxiv_url (never passed through)
+    assert!(items[2]["arxiv_url"].is_null());
+
+    // Query echoed back cleanly
+    assert_eq!(data["query"]["title"], "slab");
+    assert_eq!(data["query"]["author"], "One");
+    assert_eq!(data["query"]["category"], "cs.OS");
+    assert_eq!(data["query"]["since"], "2026-12-01");
+    assert_eq!(data["query"]["until"], "2026-12-16");
+    assert_eq!(data["query"]["page"], 2);
+    assert_eq!(data["query"]["page_size"], 25);
+    assert_eq!(data["has_more"], true);
+
+    // 2. HTML shell serves with CSP, nosniff, no-referrer, #autobahn-data, and #autobahn-ui
+    let html_resp = client
+        .get(format!("{base}/research/papers?title=slab"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(html_resp.status(), StatusCode::OK);
+    assert_eq!(
+        html_resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .unwrap(),
+        CSP
+    );
+    assert_eq!(
+        html_resp
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+    assert_eq!(
+        html_resp.headers().get(header::REFERRER_POLICY).unwrap(),
+        "no-referrer"
+    );
+    let html = html_resp.text().await.unwrap();
+    assert!(html.contains("id=\"autobahn-data\""), "{html}");
+    assert!(html.contains("id=\"autobahn-ui\""), "{html}");
+
+    // 3. Local 400 validation errors split HTML ErrorPage vs JSON {"error"}
+    let long_term = "a".repeat(201);
+    for qs in [
+        format!("title={long_term}"),
+        format!("author={long_term}"),
+        "since=2026-13-01".to_string(),
+        "until=not-a-date".to_string(),
+        "page=0".to_string(),
+        "page=abc".to_string(),
+        "page_size=0".to_string(),
+        "page_size=101".to_string(),
+        "include_categories=maybe".to_string(),
+        "exclude_projects=CACHE".to_string(),
+        "unknown=1".to_string(),
+    ] {
+        let h = client
+            .get(format!("{base}/research/papers?{qs}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(h.status(), StatusCode::BAD_REQUEST, "html {qs}");
+        assert!(
+            h.text()
+                .await
+                .unwrap()
+                .contains("<a href=\"/research\">Research</a>")
+        );
+
+        let j = client
+            .get(format!("{base}/research/papers.json?{qs}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(j.status(), StatusCode::BAD_REQUEST, "json {qs}");
+        assert_eq!(
+            j.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        let body: Value = j.json().await.unwrap();
+        assert!(body["error"].as_str().is_some(), "json {qs}: {body}");
+    }
+
+    // 4. Upstream error mapping on /research/papers and /research/papers.json
+    for (mode, expected) in [
+        (
+            MockMode::StatusJson(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "api_version": 1, "error": { "code": "no_model", "message": "no model" } }),
+            ),
+            StatusCode::SERVICE_UNAVAILABLE,
+        ),
+        (
+            MockMode::StatusJson(
+                StatusCode::GATEWAY_TIMEOUT,
+                json!({ "api_version": 1, "error": { "code": "timeout", "message": "timed out" } }),
+            ),
+            StatusCode::GATEWAY_TIMEOUT,
+        ),
+        (
+            MockMode::StatusJson(
+                StatusCode::NOT_FOUND,
+                json!({ "api_version": 1, "error": { "code": "unknown_route", "message": "unknown" } }),
+            ),
+            StatusCode::NOT_IMPLEMENTED,
+        ),
+        (
+            MockMode::Redirect("http://169.254.169.254/latest/meta-data".into()),
+            StatusCode::BAD_GATEWAY,
+        ),
+        (MockMode::InvalidJson, StatusCode::BAD_GATEWAY),
+    ] {
+        *state.mode.lock().unwrap() = mode;
+        assert_eq!(
+            client
+                .get(format!("{base}/research/papers"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            expected
+        );
+        let j = client
+            .get(format!("{base}/research/papers.json"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(j.status(), expected);
+        assert!(j.json::<Value>().await.unwrap()["error"].is_string());
+    }
 }

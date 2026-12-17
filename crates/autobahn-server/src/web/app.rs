@@ -469,7 +469,7 @@ pub(super) struct DocRow {
     pub updated_by: String,
 }
 
-// ---- Research portal pages (/research, /research/day/{date}) ---------------
+// ---- Research portal pages (/research, /research/day/{date}, /research/papers) -
 
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -671,6 +671,73 @@ pub(super) struct ResearchDayData {
     pub groups: Vec<ResearchDayGroup>,
 }
 
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchPaperProfile {
+    pub name: String,
+    pub project: Option<String>,
+    pub title: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchPaperVerdict {
+    pub profile: String,
+    pub project: Option<String>,
+    pub verdict: String,
+    pub summary: String,
+    pub task_ref: Option<String>,
+    pub live_task: Option<ResearchLiveTask>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchPaperRow {
+    pub id: String,
+    /// Validated `https://arxiv.org/abs/{id}` link constructed in Rust, or `None` if invalid.
+    pub arxiv_url: Option<String>,
+    pub submitted: String,
+    pub submitted_day: String,
+    pub title: String,
+    pub authors: String,
+    pub abstract_text: String,
+    pub primary_category: String,
+    pub other_categories: Vec<String>,
+    pub verdicts: Vec<ResearchPaperVerdict>,
+    pub none_profiles: Vec<String>,
+    pub unjudged_profiles: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchPapersQuery {
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub category: Option<String>,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub page: usize,
+    pub page_size: Option<usize>,
+    pub include_categories: Option<bool>,
+}
+
+/// `/research/papers` and `/research/papers.json`: stored papers newest first
+/// with search/filter controls and flagged verdicts joined with live `autobahn`
+/// task status.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchPapersData {
+    pub model: String,
+    pub profiles: Vec<ResearchPaperProfile>,
+    pub categories: Vec<String>,
+    pub category_matched: bool,
+    pub page: usize,
+    pub page_size: usize,
+    pub has_more: bool,
+    pub items: Vec<ResearchPaperRow>,
+    pub query: ResearchPapersQuery,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -740,6 +807,11 @@ mod tests {
             ResearchOverviewData::decl(&cfg),
             ResearchDayGroup::decl(&cfg),
             ResearchDayData::decl(&cfg),
+            ResearchPaperProfile::decl(&cfg),
+            ResearchPaperVerdict::decl(&cfg),
+            ResearchPaperRow::decl(&cfg),
+            ResearchPapersQuery::decl(&cfg),
+            ResearchPapersData::decl(&cfg),
         ];
         let mut out = String::from(
             "// Generated from crates/autobahn-server/src/web/app.rs by ts-rs. Do not edit.\n\

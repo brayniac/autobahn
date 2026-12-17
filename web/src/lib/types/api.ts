@@ -608,3 +608,17 @@ export type ResearchOverviewData = { generated_at: string, model: string, profil
 export type ResearchDayGroup = { profile: string, project: string | null, flags: Array<ResearchFlagRow>, };
 
 export type ResearchDayData = { day: string, prev_day: string | null, next_day: string | null, model: string, profiles_count: number, activity: ResearchActivity, day_summary: ResearchDaySummary, groups: Array<ResearchDayGroup>, };
+
+export type ResearchPaperProfile = { name: string, project: string | null, title: string, };
+
+export type ResearchPaperVerdict = { profile: string, project: string | null, verdict: string, summary: string, task_ref: string | null, live_task: ResearchLiveTask | null, };
+
+export type ResearchPaperRow = { id: string, 
+/**
+ * Validated `https://arxiv.org/abs/{id}` link constructed in Rust, or `None` if invalid.
+ */
+arxiv_url: string | null, submitted: string, submitted_day: string, title: string, authors: string, abstract_text: string, primary_category: string, other_categories: Array<string>, verdicts: Array<ResearchPaperVerdict>, none_profiles: Array<string>, unjudged_profiles: Array<string>, };
+
+export type ResearchPapersQuery = { title: string | null, author: string | null, category: string | null, since: string | null, until: string | null, page: number, page_size: number | null, include_categories: boolean | null, };
+
+export type ResearchPapersData = { model: string, profiles: Array<ResearchPaperProfile>, categories: Array<string>, category_matched: boolean, page: number, page_size: number, has_more: boolean, items: Array<ResearchPaperRow>, query: ResearchPapersQuery, };

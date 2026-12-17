@@ -1,8 +1,9 @@
-// Formatting and URL helpers for /research and /research/day/{date}.
+// Formatting and URL helpers for /research, /research/day/{date}, and /research/papers.
 import type {
   ResearchActivity,
   ResearchDaySummary,
   ResearchOverviewQuery,
+  ResearchPapersQuery,
 } from "./types/api";
 
 /** Format seconds as "45 s", "7 min", "3 h 05 min", or "2 d 4 h". */
@@ -171,4 +172,50 @@ export function projectFilterOptions(
   }
   if (selected) seen.add(selected);
   return [...seen].sort();
+}
+
+export interface PapersHrefParams {
+  title?: string | null;
+  author?: string | null;
+  category?: string | null;
+  since?: string | null;
+  until?: string | null;
+  page?: number | null;
+  page_size?: number | null;
+}
+
+/** Build a `/research/papers` URL with non-empty query parameters in stable order. */
+export function papersHref(p: PapersHrefParams): string {
+  const qs = new URLSearchParams();
+  if (p.title) qs.set("title", p.title);
+  if (p.author) qs.set("author", p.author);
+  if (p.category) qs.set("category", p.category);
+  if (p.since) qs.set("since", p.since);
+  if (p.until) qs.set("until", p.until);
+  if (p.page !== null && p.page !== undefined && p.page > 1) {
+    qs.set("page", String(p.page));
+  }
+  if (p.page_size !== null && p.page_size !== undefined) {
+    qs.set("page_size", String(p.page_size));
+  }
+  const str = qs.toString();
+  return str === "" ? "/research/papers" : `/research/papers?${str}`;
+}
+
+/** Convert echoed server query params into `PapersHrefParams`. */
+export function fromPapersQuery(q: ResearchPapersQuery): PapersHrefParams {
+  return {
+    title: q.title,
+    author: q.author,
+    category: q.category,
+    since: q.since,
+    until: q.until,
+    page: q.page,
+    page_size: q.page_size,
+  };
+}
+
+/** Whether a string is a `YYYY-MM-DD` date suitable for linking to `/research/day/{day}`. */
+export function isIsoDay(day: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(day);
 }

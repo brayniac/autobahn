@@ -4,10 +4,10 @@
 
   let {
     liveTask,
-    taskStatus,
+    taskStatus = "",
   }: {
     liveTask: ResearchLiveTask | null;
-    taskStatus: string;
+    taskStatus?: string;
   } = $props();
 </script>
 
