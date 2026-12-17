@@ -479,7 +479,7 @@ fn wire_deserializers_accept_older_payloads_missing_optional_fields() {
         }]
     }))
     .unwrap();
-    assert_eq!(papers.category_matched, true);
+    assert!(papers.category_matched);
     assert_eq!(papers.items[0].verdicts[0].task_ref, None);
     assert!(papers.items[0].none_profiles.is_empty());
 }
