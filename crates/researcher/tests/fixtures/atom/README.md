@@ -10,8 +10,56 @@ the Atom 1.0 XML body. Parser tests strip everything before `<?xml`.
 | `atom_id_list_2026-12-17.txt` | `id_list=2612.25151,2612.25159,2612.25519,2612.25560,2010.06356,1407.0950,2409.05706,2612.25184,cs/0701001,cs/0701004&max_results=20`. HTTP 200, 10 `<entry>` elements: the 8 papers from the RSS fixture plus two old-style IDs (`cs/0701001v1` and `cs/0701004v4`). |
 | `atom_empty_2026-12-17.txt` | `id_list=9999.99999&max_results=10`. HTTP 200, `opensearch:totalResults` = `0`, zero `<entry>` elements. |
 | `atom_error_malformed_id_2026-12-17.txt` | `id_list=not-an-id&max_results=10`. HTTP 400, one error `<entry>` whose `<id>` is `https://arxiv.org/api/errors#incorrect_id_format_for_not-an-id` and `<title>` is `Error`. |
+| `atom_search_cs_2026-12-15_page1_2026-12-17.txt` | `search_query=cat%3Acs.*+AND+submittedDate%3A%5B202612150000+TO+202612152359%5D&start=0&max_results=5&sortBy=submittedDate&sortOrder=ascending`. HTTP 200, `totalResults = 885`, `startIndex = 0`, `itemsPerPage = 5`, 5 `<entry>` elements (including cross-listed `2612.23478v1` with `primary_category = stat.ML` and `cs.LG` in `<category>`). |
+| `atom_search_cs_2026-12-15_page2_2026-12-17.txt` | Same query with `start=5&max_results=5`. HTTP 200, `totalResults = 885`, `startIndex = 5`, `itemsPerPage = 5`, 5 non-overlapping `<entry>` elements. |
+| `atom_search_empty_2026-12-17.txt` | `search_query=cat%3Acs.GL+AND+submittedDate%3A%5B202612130000+TO+202612132359%5D&start=0&max_results=10&sortBy=submittedDate&sortOrder=ascending`. HTTP 200, `totalResults = 0`, `startIndex = 0`, `itemsPerPage = 10`, zero `<entry>` elements. |
+| `atom_search_past_end_2026-12-17.txt` | `search_query=cat%3Acs.DC+AND+submittedDate%3A%5B202612150000+TO+202612152359%5D&start=50&max_results=5&sortBy=submittedDate&sortOrder=ascending`. HTTP 200, `totalResults = 26`, `startIndex = 50`, `itemsPerPage = 5`, zero `<entry>` elements. |
+| `atom_search_quant_ph_2026-12-15_2026-12-17.txt` | `search_query=%28cat%3Aquant-ph+OR+cat%3Aquant-ph.*%29+AND+submittedDate%3A%5B202612150000+TO+202612152359%5D&start=0&max_results=5&sortBy=submittedDate&sortOrder=ascending`. HTTP 200, `totalResults = 131`, 5 `<entry>` elements. |
 
 ## What the captures show
+
+### Date-window `search_query` behaviour (probed live 2026-12-17)
+
+- **`lastUpdatedDate:[...]` is rewritten server-side to `submittedDate`:**
+  Probing `cat:cs.DS AND lastUpdatedDate:[202612160000 TO 202612162359]` at
+  `2026-12-17T16:56:14Z` echoed
+  `search_query=cat:cs.DS AND submittedDate:"202612160000 TO 202612162359"` in
+  `<title>` and returned the exact same 33 v1 entries as `submittedDate`
+  (omitting `1407.0950v5`, a `cs.DS` paper revised on `2026-12-16T09:52:50Z`).
+  Date-window queries over Atom therefore use `submittedDate:[YYYYMMDDHHMM TO
+  YYYYMMDDHHMM]` explicitly; they cover v1 submissions (including cross-lists
+  into the queried category) but do not return revisions of older papers or
+  OAI-PMH `status="deleted"` tombstones.
+- **Timestamp precision is 12-digit UTC minutes (`YYYYMMDDHHMM`):**
+  Probing 14-digit `[20261215000000 TO 20261215235959]` echoed
+  `submittedDate:"202612150000 TO 202612152359"` and returned the same 885
+  entries as 12-digit `[202612150000 TO 202612152359]`.
+- **Category wildcard vs exact matching differs by archive:**
+  - Subcategory archives (`cs`, `stat`, `math`, etc.): `cat:cs` returned
+    `totalResults = 0`, whereas `cat:cs.*` and `(cat:cs OR cat:cs.*)` both
+    returned `totalResults = 885`.
+  - Single-category archives without subcategories (`quant-ph`, `gr-qc`,
+    `hep-th`, etc.): `cat:quant-ph.*` returned `totalResults = 0`, whereas
+    `cat:quant-ph` and `(cat:quant-ph OR cat:quant-ph.*)` both returned
+    `totalResults = 131`.
+  - Full OAI `physics` group OR-query across all 13 physics archives returned
+    HTTP 200 with `totalResults = 611` on `2026-12-15`.
+  - Exact categories (`cat:cs.DC`) returned `totalResults = 26` on `2026-12-15`
+    (and `max_results=1000` returned all 26 in one page).
+- **Pagination and empty/past-end termination:**
+  - `start=0&max_results=5` and `start=5&max_results=5` with
+    `sortBy=submittedDate&sortOrder=ascending` returned 5 distinct entries each
+    with zero overlap and `opensearch:totalResults = 885`.
+  - A day with no matching submissions (`cs.GL` on `2026-12-13`) returns HTTP
+    200, `totalResults = 0`, and zero `<entry>` elements.
+  - Requesting `start >= totalResults` (`start=50` when `totalResults = 26`)
+    returns HTTP 200, `totalResults = 26`, `startIndex = 50`, and zero
+    `<entry>` elements (not an error).
+  - Feed `<updated>` is the UTC request generation timestamp (`age: 0`,
+    `x-cache: MISS`), matching the HTTP `Date` header.
+- **URL encoding:** `reqwest::Url::parse_with_params` encoding (`%3A`, `%5B`,
+  `%5D`, `%28`, `%29`, `+` for spaces, unencoded `*`) is accepted directly by
+  `export.arxiv.org` (HTTP 200).
 
 ### Capture checklist
 
