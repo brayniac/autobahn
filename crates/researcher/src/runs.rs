@@ -75,7 +75,9 @@ pub struct RunsData {
 /// never alters `@` characters in the path, query, or fragment.
 pub fn strip_url_userinfo(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Ok(mut parsed) = reqwest::Url::parse(trimmed) {
+    if let Ok(mut parsed) = reqwest::Url::parse(trimmed)
+        && parsed.has_authority()
+    {
         let authority_has_at = trimmed
             .split_once("://")
             .map(|(_, rest)| {
@@ -100,13 +102,22 @@ pub fn strip_url_userinfo(raw: &str) -> String {
         }
         return trimmed.to_string();
     }
-    // Fallback for malformed URLs that fail `Url::parse`: strip everything up
-    // to the last `@` inside the authority segment (before `/`, `?`, or `#`).
+    // Fallback for scheme-less, protocol-relative, or malformed URLs: strip
+    // everything up to the last `@` inside the authority segment (before `/`,
+    // `?`, or `#`).
     if let Some((scheme, rest)) = trimmed.split_once("://") {
         let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let auth = &rest[..auth_end];
         if let Some(at) = auth.rfind('@') {
             return format!("{scheme}://{}{}", &auth[at + 1..], &rest[auth_end..]);
+        }
+        return trimmed.to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("//") {
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let auth = &rest[..auth_end];
+        if let Some(at) = auth.rfind('@') {
+            return format!("//{}{}", &auth[at + 1..], &rest[auth_end..]);
         }
         return trimmed.to_string();
     }
@@ -134,6 +145,9 @@ pub fn start(
     if kind.trim().is_empty() {
         bail!("run kind must not be empty");
     }
+    if done.is_some_and(|v| v < 0) || total.is_some_and(|v| v < 0) {
+        bail!("run counts must be non-negative");
+    }
     let ts = rfc3339(now);
     let clean_url = url.map(strip_url_userinfo);
     db.conn.execute(
@@ -152,6 +166,9 @@ pub fn update_progress(
     total: Option<i64>,
     now: DateTime<Utc>,
 ) -> Result<()> {
+    if done.is_some_and(|v| v < 0) || total.is_some_and(|v| v < 0) {
+        bail!("run counts must be non-negative");
+    }
     let ts = rfc3339(now);
     db.conn.execute(
         "UPDATE runs
@@ -177,6 +194,9 @@ pub fn finish(
     let status = status.trim();
     if status.is_empty() {
         bail!("run status must not be empty");
+    }
+    if done.is_some_and(|v| v < 0) || total.is_some_and(|v| v < 0) {
+        bail!("run counts must be non-negative");
     }
     let ts = rfc3339(now);
     let changed = db.conn.execute(
@@ -277,7 +297,7 @@ fn load_slot(db: &Db, kind: &str, now: DateTime<Utc>) -> Result<RunSlot> {
         let (norm, active) = normalize_row(raw, now);
         if active && current.is_none() && last.is_none() {
             current = Some(norm);
-        } else if last.is_none() {
+        } else if !active && last.is_none() {
             last = Some(norm);
             break;
         }
@@ -446,6 +466,85 @@ mod tests {
             strip_url_userinfo("custom://user:pass@bad host/v1"),
             "custom://bad host/v1"
         );
+        assert_eq!(
+            strip_url_userinfo("alice:hunter2@127.0.0.1:8090/v1"),
+            "127.0.0.1:8090/v1"
+        );
+        assert_eq!(
+            strip_url_userinfo("//alice:hunter2@127.0.0.1:8090/v1"),
+            "//127.0.0.1:8090/v1"
+        );
+        assert_eq!(
+            strip_url_userinfo("http://user:pass@[::1]:8080/v1"),
+            "http://[::1]:8080/v1"
+        );
+        assert_eq!(
+            strip_url_userinfo("http://example.com/v1?email=a@b.com#c@d"),
+            "http://example.com/v1?email=a@b.com#c@d"
+        );
+    }
+
+    #[test]
+    fn start_update_and_finish_reject_negative_counts() {
+        let db = Db::open_in_memory().unwrap();
+        let t0 = ts("2026-12-16T02:00:00Z");
+        assert!(start(&db, "judge", Some(-1), Some(10), None, t0).is_err());
+        assert!(start(&db, "judge", Some(0), Some(-5), None, t0).is_err());
+        let id = start(&db, "judge", Some(0), Some(10), None, t0).unwrap();
+        assert!(update_progress(&db, id, Some(-1), None, t0).is_err());
+        assert!(finish(&db, id, Some(-1), None, "ok", t0).is_err());
+        assert!(finish(&db, id, None, Some(-1), "ok", t0).is_err());
+    }
+
+    #[test]
+    fn two_active_running_rows_do_not_place_an_active_run_in_last() {
+        let db = Db::open_in_memory().unwrap();
+        let j1 = start(
+            &db,
+            "judge",
+            Some(0),
+            Some(10),
+            None,
+            ts("2026-12-16T08:00:00Z"),
+        )
+        .unwrap();
+        finish(
+            &db,
+            j1,
+            Some(10),
+            Some(10),
+            "ok",
+            ts("2026-12-16T08:05:00Z"),
+        )
+        .unwrap();
+        // Run #2 killed recently (within 30 min staleness window).
+        let _j2 = start(
+            &db,
+            "judge",
+            Some(3),
+            Some(20),
+            None,
+            ts("2026-12-16T12:00:00Z"),
+        )
+        .unwrap();
+        // Run #3 restarted one minute later.
+        let j3 = start(
+            &db,
+            "judge",
+            Some(1),
+            Some(20),
+            None,
+            ts("2026-12-16T12:01:00Z"),
+        )
+        .unwrap();
+
+        let data = load_runs_data(&db, None, 20, ts("2026-12-16T12:02:00Z")).unwrap();
+        let cur = data.judge.current.unwrap();
+        assert_eq!(cur.id, j3);
+        assert_eq!(cur.status, "running");
+        let last = data.judge.last.unwrap();
+        assert_eq!(last.id, j1, "last must skip the older active running row");
+        assert_eq!(last.status, "ok");
     }
 
     #[test]

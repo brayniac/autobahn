@@ -198,7 +198,9 @@ pub fn research_paper_url(paper_id: &str) -> Option<String> {
 /// depth before rendering or re-serializing it in `/research` / `/research.json`.
 pub fn strip_url_userinfo(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Ok(mut parsed) = Url::parse(trimmed) {
+    if let Ok(mut parsed) = Url::parse(trimmed)
+        && parsed.has_authority()
+    {
         let authority_has_at = trimmed
             .split_once("://")
             .map(|(_, rest)| {
@@ -227,6 +229,14 @@ pub fn strip_url_userinfo(raw: &str) -> String {
         let auth = &rest[..auth_end];
         if let Some(at) = auth.rfind('@') {
             return format!("{scheme}://{}{}", &auth[at + 1..], &rest[auth_end..]);
+        }
+        return trimmed.to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("//") {
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let auth = &rest[..auth_end];
+        if let Some(at) = auth.rfind('@') {
+            return format!("//{}{}", &auth[at + 1..], &rest[auth_end..]);
         }
         return trimmed.to_string();
     }
@@ -1500,5 +1510,29 @@ mod tests {
         ] {
             assert!(parse_date(bad).is_err(), "expected err for {bad:?}");
         }
+    }
+
+    #[test]
+    fn strip_url_userinfo_handles_schemeless_protocol_relative_ipv6_and_query_at() {
+        assert_eq!(
+            strip_url_userinfo("http://alice:hunter2@127.0.0.1:8090/v1"),
+            "http://127.0.0.1:8090/v1"
+        );
+        assert_eq!(
+            strip_url_userinfo("alice:hunter2@127.0.0.1:8090/v1"),
+            "127.0.0.1:8090/v1"
+        );
+        assert_eq!(
+            strip_url_userinfo("//alice:hunter2@127.0.0.1:8090/v1"),
+            "//127.0.0.1:8090/v1"
+        );
+        assert_eq!(
+            strip_url_userinfo("http://user:pass@[::1]:8080/v1"),
+            "http://[::1]:8080/v1"
+        );
+        assert_eq!(
+            strip_url_userinfo("http://example.com/v1?email=a@b.com#c@d"),
+            "http://example.com/v1?email=a@b.com#c@d"
+        );
     }
 }
