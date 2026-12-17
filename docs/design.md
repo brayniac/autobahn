@@ -28,10 +28,12 @@ same audit record whichever interface it came through.
 - `autobahn-types` holds the types both serialize.
 - `researcher` (`crates/researcher`) is a separate program, the research
   tool: it harvests arXiv metadata, judges new papers against research
-  profiles with a local model, and files the ones it flags as tasks. It
-  talks to the server only through `/mcp`, with its own agent token, and has
-  its own version, `.deb`, database and upgrade steps
-  (`crates/researcher/README.md`). See "Research flags".
+  profiles with a local model, files the ones it flags as tasks, and exposes a
+  read-only JSON API (`/api/v1/*`) in `researcher serve` for the unified
+  research portal (`docs/research-portal.md`). It talks to the server only
+  through `/mcp`, with its own agent token, and has its own version, `.deb`,
+  database and upgrade steps (`crates/researcher/README.md`). See "Research
+  flags".
 
 ## Data model
 

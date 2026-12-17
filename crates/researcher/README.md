@@ -904,6 +904,40 @@ medians of 10 requests:
 Four no-match title searches at once took 1.38 s each. A cold page cache was
 not measured.
 
+### JSON API (`/api/v1/*`)
+
+`serve` also exposes a read-only versioned JSON API (`Content-Type:
+application/json; charset=utf-8`, every response carrying `"api_version": 1`)
+sharing the same query, filter, and sort layer as the HTML pages
+(`docs/research-portal.md` Sections 2.1–2.4):
+
+- `GET /api/v1/health`: always `200 OK` (reporting `version`, `schema_version`,
+  `model`, `profiles_count`, `profiles_error`, `posting_enabled`, `post_from`,
+  and `capabilities: ["overview", "day", "papers"]`), even when no model is set
+  or the profiles directory has an error.
+- `GET /api/v1/overview`: structured progress data (profiles with nullable
+  `project`, posting state, recent judge activity, 7d/30d/all-time totals,
+  per-day heatmap rows, and sortable/filterable/paginated flags with latest
+  `feedback`). Accepts `weeks`, `until`, `sort`, `order`, `project`, `verdict`,
+  `task`, `q` (max 200 bytes), `page`, `page_size` (`1..=200`), and
+  `exclude_projects`.
+- `GET /api/v1/day/<YYYY-MM-DD>`: day summary, activity, and flags grouped by
+  profile (with `task_status` and `feedback`). Accepts `exclude_projects`.
+- `GET /api/v1/papers`: stored papers newest first with flagged verdicts
+  (including batched `posted.task_ref`), `none_profiles`, and
+  `unjudged_profiles`. Accepts `title`, `author`, `category`, `since`, `until`,
+  `page`, `page_size` (`1..=100`), `include_categories` (`true|false`), and
+  `exclude_projects`.
+
+Non-2xx `/api/v1/*` responses return `{ "api_version": 1, "error": { "code",
+"message" } }` (`400 bad_request`, `404 not_found` vs `unknown_route`,
+`405 method_not_allowed`, `503 no_model` or `busy` with `Retry-After: 1`,
+`504 timeout`, `500 internal`). `serve` runs 8 worker threads and caps
+concurrent heavy portal/API queries at 4 so `/stream` and `/api/v1/health`
+remain responsive; heavy queries enforce SQLite `progress_handler` deadlines
+(`9 s` for overview/papers, `4.5 s` for day) and a `5 s` `busy_timeout`, both
+unconditionally cleared and restored to `30 s` after each request or panic.
+
 ## Pulling from another instance
 
 `fetch --from <URL>`, with the base URL of a `serve`, pulls its stream
