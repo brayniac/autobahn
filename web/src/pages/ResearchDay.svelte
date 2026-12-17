@@ -81,7 +81,7 @@
                     <div class="muted">{f.paper_id}</div>
                   </td>
                   <td>
-                    {#each f.matches as m (m)}
+                    {#each f.matches as m, i (`${i}:${m}`)}
                       <span class="tag">{m}</span>
                     {/each}
                   </td>

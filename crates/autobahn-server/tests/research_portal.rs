@@ -909,7 +909,7 @@ async fn exclude_projects_expands_rename_and_merge_aliases_probing_parity_and_po
         "window": { "from": "2026-12-16", "until": "2026-12-16", "weeks": 1 },
         "days": [],
         "flags": {
-            "total_matching": 3,
+            "total_matching": 4,
             "page": 1,
             "page_size": 200,
             "total_pages": 1,
@@ -957,6 +957,20 @@ async fn exclude_projects_expands_rename_and_merge_aliases_probing_parity_and_po
                     "task_ref": "MERGEOLD-1",
                     "task_status": "posted",
                     "feedback": null
+                },
+                {
+                    "day": "2026-12-16",
+                    "paper_id": "2612.00004",
+                    "title": "Leaked by missing task_ref with hidden project prefix",
+                    "profile": "unmapped",
+                    "project": null,
+                    "verdict": "weak",
+                    "matches": [],
+                    "summary": "",
+                    "judged_at": "2026-12-16T01:00:00Z",
+                    "task_ref": "SECRET-999",
+                    "task_status": "posted",
+                    "feedback": null
                 }
             ]
         }
@@ -1001,12 +1015,13 @@ async fn exclude_projects_expands_rename_and_merge_aliases_probing_parity_and_po
         );
     }
 
-    // Defense-in-depth dropped BOTH leaked rows and the hidden profile
+    // Defense-in-depth dropped all three leaked rows (and adjusted total_matching) and the hidden profile
     assert_eq!(data["profiles"].as_array().unwrap().len(), 1);
     assert_eq!(data["profiles"][0]["project"], "CACHE");
     let items = data["flags"]["items"].as_array().unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["paper_id"], "2612.00001");
+    assert_eq!(data["flags"]["total_matching"], 1);
 
     // Existence-probing parity: ?project=<hidden or alias> matches upstream's unknown project 400!
     *state.mode.lock().unwrap() = MockMode::StatusJson(

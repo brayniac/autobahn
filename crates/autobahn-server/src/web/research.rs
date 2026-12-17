@@ -317,6 +317,14 @@ fn map_flag_row(
     if live.is_some_and(|lt| hidden.has_ignore_case(&lt.project)) {
         return None;
     }
+    if live.is_none()
+        && f.task_ref
+            .as_deref()
+            .and_then(|r| r.rsplit_once('-'))
+            .is_some_and(|(k, _)| hidden.has_ignore_case(k))
+    {
+        return None;
+    }
     let live_task = f.task_ref.as_ref().map(|raw_ref| match live {
         Some(lt) => {
             let inbox_href = (lt.triage == LiveTaskTriage::Proposed)
@@ -431,12 +439,14 @@ async fn research_overview_data(
         })
         .collect();
 
+    let raw_items_len = wire.flags.items.len();
     let items: Vec<app::ResearchFlagRow> = wire
         .flags
         .items
         .into_iter()
         .filter_map(|f| map_flag_row(f, &live_map, &hidden))
         .collect();
+    let dropped_items = raw_items_len.saturating_sub(items.len());
 
     let sort = if wire.flags.sort.is_empty() {
         query
@@ -507,7 +517,7 @@ async fn research_overview_data(
             })
             .collect(),
         flags: app::ResearchFlags {
-            total_matching: wire.flags.total_matching,
+            total_matching: wire.flags.total_matching.saturating_sub(dropped_items),
             page,
             page_size: wire.flags.page_size,
             total_pages: wire.flags.total_pages.max(1),
@@ -559,25 +569,36 @@ async fn research_day_data(
         .await
         .map_err(map_service_err)?;
 
+    let mut dropped_groups = 0usize;
     let groups = wire
         .groups
         .into_iter()
-        .filter(|g| {
-            !g.project
+        .filter_map(|g| {
+            if g.project
                 .as_deref()
                 .is_some_and(|k| hidden.has_ignore_case(k))
-        })
-        .filter_map(|g| {
+            {
+                dropped_groups += 1;
+                return None;
+            }
+            let raw_len = g.flags.len();
             let flags: Vec<app::ResearchFlagRow> = g
                 .flags
                 .into_iter()
                 .filter_map(|f| map_flag_row(f, &live_map, &hidden))
                 .collect();
-            (!flags.is_empty()).then_some(app::ResearchDayGroup {
-                profile: g.profile,
-                project: g.project,
-                flags,
-            })
+            if flags.is_empty() {
+                if raw_len > 0 {
+                    dropped_groups += 1;
+                }
+                None
+            } else {
+                Some(app::ResearchDayGroup {
+                    profile: g.profile,
+                    project: g.project,
+                    flags,
+                })
+            }
         })
         .collect();
 
@@ -595,7 +616,7 @@ async fn research_day_data(
         prev_day,
         next_day,
         model: wire.model,
-        profiles_count: wire.profiles_count,
+        profiles_count: wire.profiles_count.saturating_sub(dropped_groups),
         activity: map_activity(wire.activity),
         day_summary: map_day_summary(wire.day_summary),
         groups,

@@ -338,4 +338,23 @@ describe("ResearchDay page", () => {
     });
     expect(container.textContent).toContain("No flags for 2026-12-10.");
   });
+
+  it("renders duplicate match labels without throwing each_key_duplicate", () => {
+    const dupGroup = {
+      ...DAY_DATA.groups[0],
+      flags: [
+        {
+          ...DAY_DATA.groups[0].flags[0],
+          matches: ["Framing", "Framing"],
+        },
+      ],
+    };
+    const { container } = render(ResearchDay, {
+      data: { ...DAY_DATA, groups: [dupGroup] },
+    });
+    const tags = Array.from(container.querySelectorAll("td span.tag")).filter(
+      (el) => el.textContent === "Framing",
+    );
+    expect(tags).toHaveLength(2);
+  });
 });
