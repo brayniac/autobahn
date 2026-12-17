@@ -932,6 +932,35 @@ describe("ResearchDigest page", () => {
     expect(submitEvent.defaultPrevented).toBe(true);
     expect(navigated).toEqual(["/research/digest?mode=pending&project=NET"]);
   });
+
+  it("preserves a queried date outside available_dates when filtering by project", async () => {
+    const navigated: string[] = [];
+    const { container } = render(ResearchDigest, {
+      data: {
+        ...DIGEST_DATA,
+        date: "2025-01-01",
+        query: { mode: "date", date: "2025-01-01", project: null },
+      },
+      navigate: (url) => navigated.push(url),
+    });
+
+    const form = container.querySelector("form.filters") as HTMLFormElement;
+    const dateSel = form.querySelector(
+      'select[name="date"]',
+    ) as HTMLSelectElement;
+    const projSel = form.querySelector(
+      'select[name="project"]',
+    ) as HTMLSelectElement;
+    expect(dateSel.value).toBe("2025-01-01");
+    await fireEvent.change(projSel, { target: { value: "NET" } });
+    const submitEvent = new Event("submit", {
+      bubbles: true,
+      cancelable: true,
+    });
+    form.dispatchEvent(submitEvent);
+    expect(submitEvent.defaultPrevented).toBe(true);
+    expect(navigated).toEqual(["/research/digest?date=2025-01-01&project=NET"]);
+  });
 });
 
 const FEEDBACK_DATA: ResearchFeedbackData = {

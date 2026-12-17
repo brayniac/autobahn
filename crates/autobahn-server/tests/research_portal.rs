@@ -2736,3 +2736,217 @@ async fn feedback_route_joins_live_open_flags_and_tasks_validates_and_enforces_e
         StatusCode::NOT_IMPLEMENTED
     );
 }
+
+#[tokio::test]
+async fn digest_live_triage_overrides_stale_feedback_and_preserves_within_bucket_order() {
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let alice = svc.create_user("alice", "Alice", true).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "CACHE", "Cache", "", None)
+        .await
+        .unwrap();
+
+    let (finder, _) = svc
+        .create_token_with(
+            "alice",
+            Some("finder"),
+            "",
+            ActorSettings {
+                held: true,
+                can_accept: false,
+                can_claim: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    // CACHE-1: declined first (so researcher recorded stale feedback "not-relevant"),
+    // then reopened via accept_task so live_task.status is now "accepted".
+    let t1 = svc
+        .create_task(
+            &finder,
+            NewTask {
+                project: "CACHE".into(),
+                title: "Reopened strong paper".into(),
+                labels: vec!["research-flag".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let t1_canceled = svc
+        .update_task(
+            &alice,
+            &t1.reference,
+            TaskPatch {
+                state: Some(TaskState::Canceled),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    svc.accept_task(
+        &alice,
+        &t1.reference,
+        &autobahn_server::model::ts::fmt(t1_canceled.updated_at),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Upstream returns older weak confirmed item BEFORE newer strong item with stale
+    // "not-relevant" feedback. Live acceptance must override the stale feedback AND
+    // sort strong (newer) before weak (older) inside the confirmed bucket.
+    let digest = json!({
+        "api_version": 1,
+        "model": "test/model-7b",
+        "mode": "date",
+        "date": "2026-12-16",
+        "available_dates": ["2026-12-16"],
+        "profiles": [{ "name": "cache", "project": "CACHE", "title": "Cache" }],
+        "items": [
+            {
+                "paper_id": "2612.00001", "title": "Older Weak Confirmed",
+                "authors": "A. One", "submitted_day": "2026-12-10", "primary_category": "cs.OS",
+                "profile": "cache", "project": "CACHE", "verdict": "weak", "current_prompt": true,
+                "matches": ["Eviction"], "mechanism": "Old weak.", "reason": "Weak.",
+                "digest_date": "2026-12-16", "task_ref": null,
+                "feedback": { "answer": "relevant", "source": "cli", "reason": "ok", "answered_at": "2026-12-11T00:00:00Z" }
+            },
+            {
+                "paper_id": "2612.00002", "title": "Newer Strong Reopened",
+                "authors": "B. Two", "submitted_day": "2026-12-16", "primary_category": "cs.OS",
+                "profile": "cache", "project": "CACHE", "verdict": "strong", "current_prompt": true,
+                "matches": ["Eviction"], "mechanism": "Reopened strong.", "reason": "Strong.",
+                "digest_date": "2026-12-16", "task_ref": "CACHE-1",
+                "feedback": { "answer": "not-relevant", "source": "autobahn", "reason": "declined earlier", "answered_at": "2026-12-16T01:00:00Z" }
+            }
+        ]
+    });
+
+    let (mock_url, _) = start_mock_researcher(MockMode::Ok(digest)).await;
+    let base = start_server(&svc, vec![], Some(mock_url)).await;
+    let client = reqwest::Client::new();
+
+    let data: Value = client
+        .get(format!("{base}/research/digest.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items = data["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert_eq!(items[0]["paper_id"], "2612.00002");
+    assert_eq!(items[0]["feedback_state"], "confirmed");
+    assert_eq!(items[0]["live_task"]["status"], "accepted");
+    assert_eq!(items[1]["paper_id"], "2612.00001");
+    assert_eq!(items[1]["feedback_state"], "confirmed");
+}
+
+#[tokio::test]
+async fn feedback_post_filtering_hides_unmapped_hidden_task_profile_and_drops_empty_reason_groups()
+{
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let alice = svc.create_user("alice", "Alice", true).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "CACHE", "Cache", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&alice, "acme", "SECRET", "Secret", "", None)
+        .await
+        .unwrap();
+
+    svc.create_task(
+        &alice,
+        NewTask {
+            project: "SECRET".into(),
+            title: "Hidden task".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Upstream leaks an unmapped profile ("sneaky", project: null) whose reason item
+    // points to SECRET-1, and a visible profile ("cache") whose sole reason item points
+    // to SECRET-1 (so after dropping that item, the group must be omitted instead of
+    // emitting total: 0, items: []).
+    let leaky = json!({
+        "api_version": 1,
+        "model": "test/model-7b",
+        "by_profile": [
+            {
+                "profile": "cache", "project": "CACHE",
+                "posted_flags": 4, "answered_relevant": 3, "answered_not_relevant": 1,
+                "answered_none": 0, "awaiting_feedback": 0,
+                "strong_relevant": 2, "strong_not_relevant": 0, "strong_precision": 1.0,
+                "weak_relevant": 1, "weak_not_relevant": 1, "weak_precision": 0.5,
+                "overall_precision": 0.75,
+                "recall_samples_posted": 0, "recall_samples_relevant": 0, "recall_samples_not_relevant": 0
+            },
+            {
+                "profile": "sneaky", "project": null,
+                "posted_flags": 5, "answered_relevant": 0, "answered_not_relevant": 5,
+                "answered_none": 0, "awaiting_feedback": 0,
+                "strong_relevant": 0, "strong_not_relevant": 5, "strong_precision": 0.0,
+                "weak_relevant": 0, "weak_not_relevant": 0, "weak_precision": null,
+                "overall_precision": 0.0,
+                "recall_samples_posted": 0, "recall_samples_relevant": 0, "recall_samples_not_relevant": 0
+            }
+        ],
+        "totals": {
+            "posted_flags": 9, "answered_relevant": 3, "answered_not_relevant": 6,
+            "answered_none": 0, "awaiting_feedback": 0,
+            "strong_relevant": 2, "strong_not_relevant": 5, "strong_precision": 0.2857,
+            "weak_relevant": 1, "weak_not_relevant": 1, "weak_precision": 0.5,
+            "overall_precision": 0.3333,
+            "recall_samples_posted": 0, "recall_samples_relevant": 0, "recall_samples_not_relevant": 0
+        },
+        "not_relevant_reasons": [
+            {
+                "profile": "sneaky", "project": null, "total": 1,
+                "items": [{
+                    "paper_id": "2612.00010", "title": "Leaky Secret Paper",
+                    "verdict": "strong", "reason": "Hidden.", "source": "autobahn",
+                    "task_ref": "SECRET-1", "answered_at": "2026-12-16T01:00:00Z"
+                }]
+            },
+            {
+                "profile": "cache", "project": "CACHE", "total": 1,
+                "items": [{
+                    "paper_id": "2612.00011", "title": "Stray Hidden Task Paper",
+                    "verdict": "weak", "reason": "Merged away.", "source": "autobahn",
+                    "task_ref": "SECRET-1", "answered_at": "2026-12-16T02:00:00Z"
+                }]
+            }
+        ]
+    });
+
+    let (mock_url, _) = start_mock_researcher(MockMode::Ok(leaky)).await;
+    let base = start_server(&svc, vec!["SECRET".into()], Some(mock_url)).await;
+    let client = reqwest::Client::new();
+
+    let data: Value = client
+        .get(format!("{base}/research/feedback.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let by_profile = data["by_profile"].as_array().unwrap();
+    assert_eq!(by_profile.len(), 1, "{by_profile:?}");
+    assert_eq!(by_profile[0]["profile"], "cache");
+    assert_eq!(data["totals"]["posted_flags"], 4);
+    assert_eq!(data["totals"]["answered_not_relevant"], 1);
+    let reasons = data["not_relevant_reasons"].as_array().unwrap();
+    assert!(
+        reasons.is_empty(),
+        "empty and hidden reason groups must be omitted: {reasons:?}"
+    );
+}

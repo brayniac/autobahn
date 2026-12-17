@@ -1004,22 +1004,33 @@ fn digest_feedback_state(
     live_task: Option<&app::ResearchLiveTask>,
     has_task_ref: bool,
 ) -> (&'static str, u8) {
-    match feedback.map(|f| f.answer.as_str()) {
-        Some("relevant") => return ("confirmed", 0),
-        Some("not-relevant") => return ("rejected", 2),
+    // Prefer live autobahn triage decisions over researcher.db's hourly-synced
+    // (and insert-once) feedback row so reopening a declined task immediately
+    // moves it to confirmed.
+    match live_task.map(|lt| lt.status) {
+        Some("accepted") => return ("confirmed", 0),
+        Some("declined") => return ("rejected", 2),
         _ => {}
     }
-    match live_task.map(|lt| lt.status) {
-        Some("accepted") => ("confirmed", 0),
-        Some("declined") => ("rejected", 2),
-        Some(_) => ("open", 1),
-        None => {
+    match feedback.map(|f| f.answer.as_str()) {
+        Some("relevant") => ("confirmed", 0),
+        Some("not-relevant") => ("rejected", 2),
+        _ => {
             if has_task_ref {
                 ("open", 1)
             } else {
                 ("not_posted", 1)
             }
         }
+    }
+}
+
+fn verdict_rank(verdict: &str) -> u8 {
+    match verdict {
+        "strong" => 0,
+        "weak" => 1,
+        "none" => 2,
+        _ => 3,
     }
 }
 
@@ -1391,9 +1402,14 @@ async fn research_digest_data(
         })
         .collect();
 
-    // Confirmed flags first (bucket 0), open/unanswered second (1), rejected last (2).
-    // Stable sort preserves upstream's strong-before-weak and newest-submitted ordering.
-    bucketed.sort_by_key(|(bucket, _)| *bucket);
+    // Confirmed flags first (bucket 0), open/unanswered second (1), rejected last (2),
+    // with strong before weak and newest submitted_day first inside each bucket
+    // (stable sort preserves upstream sub-day ordering on ties).
+    bucketed.sort_by(|(ab, a), (bb, b)| {
+        ab.cmp(bb)
+            .then_with(|| verdict_rank(&a.verdict).cmp(&verdict_rank(&b.verdict)))
+            .then_with(|| b.submitted_day.cmp(&a.submitted_day))
+    });
     let items = bucketed.into_iter().map(|(_, item)| item).collect();
 
     let mode = if wire.mode.is_empty() {
@@ -1473,6 +1489,11 @@ async fn research_feedback_data(
         if g.project
             .as_deref()
             .is_some_and(|k| hidden.has_ignore_case(k))
+            || (g.project.is_none()
+                && g.items.iter().any(|item| {
+                    let live = item.task_ref.as_deref().and_then(|r| live_map.get(r));
+                    task_ref_is_hidden(item.task_ref.as_deref(), live, &hidden)
+                }))
         {
             hidden_profile_names.insert(g.profile.clone());
         }
@@ -1562,6 +1583,9 @@ async fn research_feedback_data(
                 .collect();
             let dropped = raw_items_len.saturating_sub(items.len());
             let total = g.total.saturating_sub(dropped);
+            if items.is_empty() && (total == 0 || raw_items_len > 0) {
+                return None;
+            }
             Some(app::ResearchNotRelevantReasonsGroup {
                 profile: g.profile,
                 project: g.project,

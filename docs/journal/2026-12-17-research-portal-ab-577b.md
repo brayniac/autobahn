@@ -113,22 +113,26 @@ vitest/`dist.test.ts` tests.
   `validate_arxiv_id` syntax (supporting old-style `cs/0701001`), and guarantees
   malformed upstream IDs produce `null` instead of broken or unsafe internal
   links.
-- **Derive `feedback_state` and stable-sort digest items in `autobahn-server`**:
-  upstream `researcher.db` only syncs `feedback` hourly, so checking
-  `feedback.answer` and falling back to live `live_task.status` (`accepted` /
-  `declined`) ensures freshly triaged flags immediately move into the confirmed
-  (first) or rejected (last, dimmed) bucket while preserving upstream's
-  within-bucket ordering.
+- **Derive `feedback_state` live-first and sort digest items in `autobahn-server`**:
+  upstream `researcher.db` syncs `feedback` hourly and inserts once per
+  `task_ref`, so checking live `live_task.status` (`accepted` / `declined`)
+  first before falling back to `feedback.answer` ensures freshly triaged and
+  reopened flags immediately move into the confirmed (first) or rejected (last,
+  dimmed) bucket. Sorting by `(bucket, verdict_rank, Reverse(submitted_day))`
+  with Rust's stable sort preserves strong-before-weak and newest-submitted
+  ordering even when live triage promotes or demotes an item across buckets.
 - **Deduplicate visible project keys when summing `total_open_flags` and
   recompute `totals` when post-filtering drops hidden profiles**: prevents
   double-counting when two profiles map to one autobahn project and prevents
   hidden profile counts from leaking through upstream `totals` if an older
   `researcher` ignores `exclude_projects`.
 - **Keep `hidden_profile_names` task-ref inference scoped to unmapped profiles
-  (`project.is_none()`) in `research_paper_detail_data`**: if a visible profile
-  has a stray `posted`/`feedback` row whose `task_ref` merged into a hidden
-  project, only that row is dropped rather than hiding the visible profile's
-  other verdicts and rows.
+  (`project.is_none()`) in `research_paper_detail_data` and
+  `research_feedback_data`**: if a visible profile has a stray row whose
+  `task_ref` merged into a hidden project, only that row is dropped (omitting a
+  `not_relevant_reasons` group if all its items are dropped) rather than hiding
+  the visible profile's other verdicts and stats, while an unmapped hidden
+  profile inferred from its `task_ref` is stripped everywhere.
 
 ## Ruled out
 
@@ -148,11 +152,12 @@ vitest/`dist.test.ts` tests.
   - `cargo clippy --locked --workspace --all-targets -- -D warnings`: pass
   - `cargo test --locked -p autobahn-server`: pass
   - `cargo test --locked -p researcher`: pass
-  - `./scripts/ci-web.sh`: pass (eslint, prettier, svelte-check, 204 vitest
+  - `./scripts/ci-web.sh`: pass (eslint, prettier, svelte-check, 205 vitest
     tests, vite build diff against `web-dist/`)
 - Mutation checks (15 targeted mutations applied individually, each observed
   red before restoration):
-  - Bypassing `validate_arxiv_id` on the paper-detail path failed
+  - Bypassing `validate_arxiv_id` on both the route handler and
+    `ResearchClient::paper_detail` failed
     `paper_detail_route_joins_live_tasks_supports_old_style_ids_enforces_exclude_projects_and_maps_404_vs_501`.
   - Mapping `404 not_found` to `NotImplemented` in `map_error_response` failed
     `paper_detail_route_...`.

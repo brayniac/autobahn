@@ -95,6 +95,9 @@
       <select name="date" value={selectedDateValue}>
         <option value="">latest</option>
         <option value="pending">pending (undigested)</option>
+        {#if data.mode !== "pending" && data.query.date !== null && !data.available_dates.includes(data.query.date)}
+          <option value={data.query.date}>{data.query.date}</option>
+        {/if}
         {#each data.available_dates as d (d)}
           <option value={d}>{d}</option>
         {/each}
