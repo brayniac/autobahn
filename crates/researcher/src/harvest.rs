@@ -539,7 +539,7 @@ pub fn first_page_query(
 }
 
 /// `Retry-After` as delay-seconds or an HTTP-date.
-fn parse_retry_after(v: &str) -> Option<Duration> {
+pub(crate) fn parse_retry_after(v: &str) -> Option<Duration> {
     let v = v.trim();
     if let Ok(secs) = v.parse::<u64>() {
         return Some(Duration::from_secs(secs));

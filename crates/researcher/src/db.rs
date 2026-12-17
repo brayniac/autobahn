@@ -357,6 +357,29 @@ fn create_flags_index(conn: &Connection) {
     }
 }
 
+/// A live paper record to insert or update in `papers`, from RSS, Atom, or
+/// another non-OAI source.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaperUpsert {
+    pub id: String,
+    pub datestamp: NaiveDate,
+    pub submitted: Option<DateTime<Utc>>,
+    /// When true, `submitted` is an approximation (such as an RSS `pubDate`
+    /// used when Atom enrichment is unavailable). On conflict with an existing
+    /// row, a non-null stored `submitted` is preserved instead of replaced.
+    pub submitted_is_fallback: bool,
+    pub latest_version: Option<String>,
+    pub latest_posted: Option<DateTime<Utc>>,
+    /// Categories in order; the first is stored as `primary_category` and
+    /// marked `is_primary = 1` in `paper_categories`.
+    pub categories: Vec<String>,
+    pub title: String,
+    pub authors: String,
+    pub abstract_text: String,
+    pub comments: Option<String>,
+    pub license: Option<String>,
+}
+
 /// Where one harvest of a datestamp day is recorded: a set harvested whole
 /// (a row in `harvests`), or one subset of a set harvested as its subsets
 /// (a row in `harvest_subsets`).
@@ -568,6 +591,109 @@ impl Db {
                                  deleted = 1, harvested_at = excluded.harvested_at",
                             params![r.id, datestamp, now],
                         )?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Insert or update non-OAI paper records (RSS, Atom) in one transaction.
+    ///
+    /// Non-destructive on conflict: existing non-null `license`, `submitted`,
+    /// `comments`, `latest_version`, `latest_posted`, and `primary_category`
+    /// values are preserved via `COALESCE` so a richer OAI-PMH row is never
+    /// downgraded to `NULL`. When `submitted_is_fallback` is set, an existing
+    /// non-null `submitted` or `latest_posted` wins over the fallback value so
+    /// an RSS-only fallback never clobbers an authoritative timestamp while
+    /// still populating `submitted` on a newly inserted paper.
+    ///
+    /// A record whose datestamp is older than the stored one is ignored, so a
+    /// stale feed cannot overwrite newer metadata.
+    pub fn upsert_papers(&mut self, papers: &[PaperUpsert], now: DateTime<Utc>) -> Result<()> {
+        let now = rfc3339(now);
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            let mut put_authoritative = tx.prepare_cached(
+                "INSERT INTO papers (id, datestamp, submitted, latest_version, latest_posted,
+                     primary_category, title, authors, abstract, comments, license, deleted, harvested_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12)
+                 ON CONFLICT (id) DO UPDATE SET
+                     datestamp = excluded.datestamp,
+                     submitted = COALESCE(excluded.submitted, papers.submitted),
+                     latest_version = COALESCE(excluded.latest_version, papers.latest_version),
+                     latest_posted = COALESCE(excluded.latest_posted, papers.latest_posted),
+                     primary_category = COALESCE(excluded.primary_category, papers.primary_category),
+                     title = excluded.title,
+                     authors = excluded.authors,
+                     abstract = excluded.abstract,
+                     comments = COALESCE(excluded.comments, papers.comments),
+                     license = COALESCE(excluded.license, papers.license),
+                     deleted = 0,
+                     harvested_at = excluded.harvested_at",
+            )?;
+            let mut put_fallback = tx.prepare_cached(
+                "INSERT INTO papers (id, datestamp, submitted, latest_version, latest_posted,
+                     primary_category, title, authors, abstract, comments, license, deleted, harvested_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12)
+                 ON CONFLICT (id) DO UPDATE SET
+                     datestamp = excluded.datestamp,
+                     submitted = COALESCE(papers.submitted, excluded.submitted),
+                     latest_version = COALESCE(excluded.latest_version, papers.latest_version),
+                     latest_posted = COALESCE(papers.latest_posted, excluded.latest_posted),
+                     primary_category = COALESCE(excluded.primary_category, papers.primary_category),
+                     title = excluded.title,
+                     authors = excluded.authors,
+                     abstract = excluded.abstract,
+                     comments = COALESCE(excluded.comments, papers.comments),
+                     license = COALESCE(excluded.license, papers.license),
+                     deleted = 0,
+                     harvested_at = excluded.harvested_at",
+            )?;
+            let mut stored = tx.prepare_cached("SELECT datestamp FROM papers WHERE id = ?1")?;
+            let mut clear =
+                tx.prepare_cached("DELETE FROM paper_categories WHERE paper_id = ?1")?;
+            let mut cat = tx.prepare_cached(
+                "INSERT OR IGNORE INTO paper_categories (paper_id, category, is_primary) VALUES (?1, ?2, ?3)",
+            )?;
+            for p in papers {
+                let datestamp = p.datestamp.to_string();
+                let existing: Option<String> = stored
+                    .query_row(params![p.id], |row| row.get(0))
+                    .optional()?;
+                if existing.is_some_and(|e| e > datestamp) {
+                    continue;
+                }
+                let primary = p.categories.first().map(String::as_str);
+                let stmt = if p.submitted_is_fallback {
+                    &mut put_fallback
+                } else {
+                    &mut put_authoritative
+                };
+                stmt.execute(params![
+                    p.id,
+                    datestamp,
+                    p.submitted.map(rfc3339),
+                    p.latest_version.as_deref(),
+                    p.latest_posted.map(rfc3339),
+                    primary,
+                    p.title,
+                    p.authors,
+                    p.abstract_text,
+                    p.comments.as_deref(),
+                    p.license.as_deref(),
+                    now,
+                ])?;
+                if !p.categories.is_empty() {
+                    clear.execute(params![p.id])?;
+                    for (i, c) in p.categories.iter().enumerate() {
+                        cat.execute(params![p.id, c, i == 0])?;
+                        if let Some(a) = alias(c) {
+                            cat.execute(params![p.id, a, i == 0])?;
+                        }
                     }
                 }
             }
@@ -1537,5 +1663,169 @@ mod tests {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn upsert_papers_preserves_existing_non_null_license_submitted_and_comments() {
+        use crate::oai::{Metadata, Version};
+        use chrono::TimeZone;
+
+        let mut db = Db::open_in_memory().unwrap();
+        let now = Utc::now();
+        let real_submitted = Utc.with_ymd_and_hms(2026, 12, 10, 14, 30, 0).unwrap();
+        let oai = Record {
+            id: "2612.10001".into(),
+            datestamp: NaiveDate::from_ymd_opt(2026, 12, 15).unwrap(),
+            sets: vec!["cs:cs:DC".into()],
+            metadata: Some(Metadata {
+                title: "Original OAI Title".into(),
+                authors: "Alice".into(),
+                abstract_text: "Original abstract.".into(),
+                categories: vec!["cs.DC".into()],
+                comments: Some("14 pages, 6 figures".into()),
+                license: Some("http://creativecommons.org/licenses/by/4.0/".into()),
+                versions: vec![Version {
+                    label: "v1".into(),
+                    date: real_submitted,
+                }],
+            }),
+        };
+        db.upsert_records(&[oai], now).unwrap();
+        let seq_after_oai = seq_of(&db, "2612.10001");
+
+        // An Atom-enriched update with license=None and comments=None must not
+        // downgrade the OAI row's license, submitted, or comments to NULL.
+        let atom_update = PaperUpsert {
+            id: "2612.10001".into(),
+            datestamp: NaiveDate::from_ymd_opt(2026, 12, 17).unwrap(),
+            submitted: None,
+            submitted_is_fallback: false,
+            latest_version: Some("v2".into()),
+            latest_posted: Some(Utc.with_ymd_and_hms(2026, 12, 16, 9, 0, 0).unwrap()),
+            categories: vec!["cs.DC".into(), "cs.SY".into()],
+            title: "Updated Title".into(),
+            authors: "Alice, Bob".into(),
+            abstract_text: "Updated abstract.".into(),
+            comments: None,
+            license: None,
+        };
+        db.upsert_papers(&[atom_update], now).unwrap();
+
+        let (submitted, latest_ver, comments, license, title): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = db
+            .conn
+            .query_row(
+                "SELECT submitted, latest_version, comments, license, title FROM papers WHERE id = '2612.10001'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(submitted.as_deref(), Some("2026-12-10T14:30:00Z"));
+        assert_eq!(latest_ver.as_deref(), Some("v2"));
+        assert_eq!(comments.as_deref(), Some("14 pages, 6 figures"));
+        assert_eq!(
+            license.as_deref(),
+            Some("http://creativecommons.org/licenses/by/4.0/")
+        );
+        assert_eq!(title, "Updated Title");
+        assert!(seq_of(&db, "2612.10001") > seq_after_oai);
+
+        // Aliased category cs.SY must also be stored under eess.SY.
+        let mut cats: Vec<(String, i64)> = db
+            .conn
+            .prepare("SELECT category, is_primary FROM paper_categories WHERE paper_id = '2612.10001' ORDER BY category")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        cats.sort();
+        assert_eq!(
+            cats,
+            vec![
+                ("cs.DC".into(), 1),
+                ("cs.SY".into(), 0),
+                ("eess.SY".into(), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn upsert_papers_fallback_submitted_populates_new_rows_without_clobbering_existing() {
+        use chrono::TimeZone;
+
+        let mut db = Db::open_in_memory().unwrap();
+        let now = Utc::now();
+        let approx = Utc.with_ymd_and_hms(2026, 12, 17, 5, 0, 0).unwrap();
+        let exact = Utc.with_ymd_and_hms(2026, 12, 15, 22, 15, 26).unwrap();
+
+        // New paper inserted under RSS-only fallback gets the fallback submitted
+        // timestamp so daily judging can still pick it up.
+        let fallback_new = PaperUpsert {
+            id: "2612.25560".into(),
+            datestamp: NaiveDate::from_ymd_opt(2026, 12, 17).unwrap(),
+            submitted: Some(approx),
+            submitted_is_fallback: true,
+            latest_version: Some("v1".into()),
+            latest_posted: None,
+            categories: vec!["cs.CE".into()],
+            title: "T".into(),
+            authors: "A".into(),
+            abstract_text: "Abs".into(),
+            comments: None,
+            license: Some("http://arxiv.org/licenses/nonexclusive-distrib/1.0/".into()),
+        };
+        db.upsert_papers(std::slice::from_ref(&fallback_new), now)
+            .unwrap();
+        let sub1: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT submitted FROM papers WHERE id = '2612.25560'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sub1.as_deref(), Some("2026-12-17T05:00:00Z"));
+
+        // Later authoritative Atom upsert upgrades submitted to the exact time.
+        let authoritative = PaperUpsert {
+            submitted: Some(exact),
+            submitted_is_fallback: false,
+            comments: Some("115 pages".into()),
+            ..fallback_new.clone()
+        };
+        db.upsert_papers(&[authoritative], now).unwrap();
+        let sub2: Option<String> = db
+            .conn
+            .query_row(
+                "SELECT submitted FROM papers WHERE id = '2612.25560'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sub2.as_deref(), Some("2026-12-15T22:15:26Z"));
+
+        // A subsequent RSS-only fallback on the same or later day does NOT
+        // overwrite the authoritative submitted timestamp back to approx.
+        let later_fallback = PaperUpsert {
+            datestamp: NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+            ..fallback_new
+        };
+        db.upsert_papers(&[later_fallback], now).unwrap();
+        let (sub3, comments): (Option<String>, Option<String>) = db
+            .conn
+            .query_row(
+                "SELECT submitted, comments FROM papers WHERE id = '2612.25560'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(sub3.as_deref(), Some("2026-12-15T22:15:26Z"));
+        assert_eq!(comments.as_deref(), Some("115 pages"));
     }
 }

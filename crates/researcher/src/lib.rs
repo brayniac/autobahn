@@ -20,5 +20,6 @@ pub mod portal;
 pub mod post;
 pub mod profile;
 pub mod rss;
+pub mod rss_fetch;
 pub mod runs;
 pub mod stream;
