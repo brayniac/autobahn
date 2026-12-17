@@ -2767,14 +2767,16 @@ async fn worker_stage(
         .as_millis() as u64;
     let child = gate.child.as_mut().context("no worker process")?;
     let (worker_end, exit_code, error, stop_note) = loop {
+        // Reap an already-exited worker before `select!` can pick a ready
+        // timer (`check.tick()`, `deadline`, `poll.tick()`, `result_timer`):
+        // an overrunning `probe.check()` leaves those timers ready alongside
+        // `child.wait()`, and `select!` polls without priority.
+        if let Some(status) = child.try_wait().transpose() {
+            break worker_exited(pgid, child, status).await;
+        }
         tokio::select! {
             status = child.wait() => {
-                dispatch::kill_group(pgid, child).await;
-                break match status {
-                    Ok(s) if s.success() => (End::Succeeded, s.code(), None, None),
-                    Ok(s) => (End::Failed, s.code(), Some(format!("worker exited with {s}")), None),
-                    Err(e) => (End::Failed, None, Some(format!("waiting for worker: {e}")), None),
-                };
+                break worker_exited(pgid, child, status).await;
             }
             _ = &mut deadline => {
                 if tokio::time::Instant::now() < dl.at() {
@@ -2785,10 +2787,16 @@ async fn worker_stage(
                 // check: `extend_job` accepts a request until the deadline,
                 // and the poll reads requests only once a second.
                 let extends = apply_extends(sup, &mut dl, " at the deadline");
-                if let Some(k) = probe.check().await {
+                let kind = tokio::select! {
+                    biased;
+                    status = child.wait() => break worker_exited(pgid, child, status).await,
+                    k = probe.check() => k,
+                };
+                if let Some(k) = kind {
                     dl.progress(tokio::time::Instant::now());
                     last_kind = k;
                 }
+                check.reset();
                 if tokio::time::Instant::now() < dl.at() {
                     deadline.as_mut().reset(dl.at());
                     let now = Recorded::of(&dl, last_kind);
@@ -2800,6 +2808,9 @@ async fn worker_stage(
                         }
                     }
                     continue;
+                }
+                if let Some(status) = child.try_wait().transpose() {
+                    break worker_exited(pgid, child, status).await;
                 }
                 // Test hook: a suspend just before the deadline.
                 if let Some(ms) = sup.hooks.stale_deadline_ms.filter(|_| cfg!(debug_assertions)) {
@@ -2836,6 +2847,9 @@ async fn worker_stage(
                 let g = result_grace.unwrap_or_default();
                 match results.as_mut().and_then(|w| w.poll(now)) {
                     Some(seen) if seen.1 + g <= now => {
+                        if let Some(status) = child.try_wait().transpose() {
+                            break worker_exited(pgid, child, status).await;
+                        }
                         let seen = seen.clone();
                         write_before_stop(sup, &dl, last_kind, &recorded, drift);
                         break stop_after_result(sup, pgid, child, grace, seen, StopBy::Grace)
@@ -2848,10 +2862,16 @@ async fn worker_stage(
                 }
             }
             _ = check.tick() => {
-                if let Some(k) = probe.check().await {
+                let kind = tokio::select! {
+                    biased;
+                    status = child.wait() => break worker_exited(pgid, child, status).await,
+                    k = probe.check() => k,
+                };
+                if let Some(k) = kind {
                     dl.progress(tokio::time::Instant::now());
                     last_kind = k;
                 }
+                check.reset();
                 if let (Some(w), Some(g)) = (results.as_mut(), result_grace) {
                     let at = w.poll(tokio::time::Instant::now()).map(|(_, seen)| *seen + g);
                     if at != result_at {
@@ -2870,6 +2890,9 @@ async fn worker_stage(
             }
             _ = poll.tick() => {
                 if sup.cancel_requested() {
+                    if let Some(status) = child.try_wait().transpose() {
+                        break worker_exited(pgid, child, status).await;
+                    }
                     dispatch::kill_group(pgid, child).await;
                     break (End::Canceled, None, Some("canceled".to_string()), None);
                 }
@@ -2912,6 +2935,31 @@ async fn worker_stage(
         duration: started.elapsed(),
         stop_note,
     }))
+}
+
+/// Clean up the worker's process group after it exited and turn its wait
+/// result into the loop's end tuple.
+async fn worker_exited(
+    pgid: Option<u32>,
+    child: &mut tokio::process::Child,
+    status: std::io::Result<std::process::ExitStatus>,
+) -> (End, Option<i32>, Option<String>, Option<String>) {
+    dispatch::kill_group(pgid, child).await;
+    match status {
+        Ok(s) if s.success() => (End::Succeeded, s.code(), None, None),
+        Ok(s) => (
+            End::Failed,
+            s.code(),
+            Some(format!("worker exited with {s}")),
+            None,
+        ),
+        Err(e) => (
+            End::Failed,
+            None,
+            Some(format!("waiting for worker: {e}")),
+            None,
+        ),
+    }
 }
 
 /// The inference engines the running worker started that were sent SIGTERM.
@@ -5615,6 +5663,15 @@ async fn watch_worker(sup: &mut Sup, w: &WorkerProc) -> Result<Option<Observed>>
             }
         }
         if tokio::time::Instant::now() >= dl.at() {
+            // Re-check liveness after `probe.check().await`: a worker that
+            // exited during a slow git check was not timed out.
+            let w_check = w.clone();
+            if !tokio::task::spawn_blocking(move || same_process(&w_check))
+                .await
+                .unwrap_or(true)
+            {
+                break;
+            }
             let why = timeout_reason(&dl, last_kind);
             sup.save(|s| {
                 s.kill_reason = Some("timed_out".into());
