@@ -11,14 +11,26 @@ package when that version is new.
 
 - researcher 0.9.6: after its RSS fetch, `scripts/daily.sh` fetches each day
   from `BACKFILL_DAYS` (default 7) days ago through yesterday that has no
-  completed harvest, with `fetch --source auto --from <day> --until <day>`.
+  completed harvest, with `fetch --source oai --from <day> --until <day>`.
   Since 0.9.5 the RSS default fetched only the current announcement, so a day
-  whose daily run failed or did not run was never fetched. A day with nothing
-  missing sends no extra request. A backfill that fails is logged with the day
-  and does not fail the run; `BACKFILL_DAYS=0` turns it off (AB-1241).
+  whose daily run failed or did not run was never fetched. On a day with
+  nothing missing the backfill sends no request; a missed weekday of `cs` costs
+  about 42 OAI-PMH requests. The backfill does not fall back to Atom, which
+  would store the papers submitted on that day rather than those announced on
+  it; while OAI-PMH is down the day stays missing. The backfill stops at the
+  first fetch that fails, logs the days still missing, and does not fail the
+  run; the judge waits at most one OAI-PMH retry series, 80 minutes in the
+  worst case. `BACKFILL_DAYS=0` turns it off (AB-1241).
 - researcher 0.9.6: `researcher missing --from <day> [--until <day>] [--set
   <set>]...` prints the days on which a set has no completed harvest, one per
   line, reading only the database (AB-1241).
+
+### Changed
+
+- researcher 0.9.6: with the backfill on, `scripts/daily.sh` exits 1 when a
+  `SETS` entry is an RSS name (`cs.DC`, `quant-ph`) instead of an OAI-PMH set
+  spec (`cs:cs:DC`, `physics:quant-ph`). The RSS fetch takes either form. Set
+  `BACKFILL_DAYS=0` to keep using RSS names (AB-1241).
 
 ### Fixed
 

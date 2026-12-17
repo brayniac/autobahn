@@ -676,22 +676,50 @@ The RSS feed holds only the current announcement, so after an RSS fetch
 which reads only the database and prints each day on which a set has no
 completed harvest: no row in `harvests`, or a last attempt that failed
 (including an RSS fetch whose Atom enrichment failed). Each day it prints
-is fetched with `fetch --source auto --from <day> --until <day>`, over
-OAI-PMH with the Atom fallback. `BACKFILL_DAYS` defaults to 7;
-`BACKFILL_DAYS=0` turns the backfill off. A day with a completed harvest,
-final or not, is not listed again: a day fetched only from RSS stays
-`harvest pending` until a date-range fetch covers it, and a weekend or
-arXiv holiday costs one OAI-PMH request (the whole set's first page, which
-is empty) the first time and none after. On a day with nothing missing the
-backfill sends no request. A missed weekday of `cs` costs about 40
-requests, one per category, about 2.5 minutes at the 3 s delay. A day the
-backfill cannot fill is logged as `== backfill of <day> failed; <day> is
-still missing` and does not make the run fail; the next run tries it again
-until it is older than `BACKFILL_DAYS`, after which it must be fetched by
-hand with `fetch --from <day> --until <day>`. A day filled over the Atom
-fallback at least 3 days after it becomes final, as with any Atom fetch:
-it has the v1 submissions of that day but no revisions of older papers and
-no deletions, and a later OAI-PMH fetch skips it.
+is fetched with `fetch --source oai --from <day> --until <day>`, oldest
+first. `BACKFILL_DAYS` defaults to 7; `BACKFILL_DAYS=0` turns the backfill
+off.
+
+The backfill uses OAI-PMH only, without the Atom fallback. Atom selects
+papers by the day they were submitted, while the papers announced on a day
+were submitted on earlier days, so an Atom fetch of a missed day would
+store the wrong papers and record the day complete. When OAI-PMH is down
+the day stays missing instead. The backfill stops at the first fetch that
+fails and logs `== backfill of <day> failed; <day> is still missing` and
+`== backfill stopped; not tried, still missing: <days>`. Each later run
+tries those days again until they are older than `BACKFILL_DAYS`; after
+that, fetch them by hand with `fetch --source oai --from <day> --until
+<day>`. A failed backfill does not make the run fail, and the judge and the
+digest run after it. The failed fetch delays the judge by one OAI-PMH retry
+series: 6 tries, each with a 300 s timeout, and 5 waits of 10 to 50 s, or
+up to 600 s when the server sends `Retry-After`. That is at most 80
+minutes; a run of `503` answers without `Retry-After` takes about 2.5
+minutes. Days fetched before the failure add about 2.5 minutes each for
+`cs`.
+
+A day with a completed harvest, final or not, is not listed. On a normal
+day every recent day has a row, so `missing` lists nothing and the
+backfill sends no request. A day fetched only from RSS therefore stays
+`harvest pending` until a date-range fetch covers it. The daily timer runs
+on weekends too, and an RSS feed with no items is recorded as a complete
+day with no records, on the day of the feed's `pubDate` (else its
+`lastBuildDate`, else the day of the run). For a listed weekday of
+`cs`, the backfill sends a `ListSets` request (the stored answer is used
+for 24 hours, and RSS runs do not refresh it, so it is usually stale), the
+whole set's first page, and one request per category, about 42 requests.
+A listed weekend day or holiday costs the `ListSets` request and the first
+page, which has no records (up to 3 more if that empty answer is a cached
+one more than 15 minutes old); the day is then complete and not listed
+again.
+
+With the backfill on, each `SETS` entry must be an OAI-PMH set spec: `cs`,
+`econ`, `eess`, `math`, `physics`, `q-bio`, `q-fin` or `stat`, or one with
+`:` under them, such as `cs:cs:DC` or `physics:quant-ph`. The RSS fetch
+translates those to its own names (`cs.DC`, `quant-ph`). An RSS name such
+as `cs.DC` or `quant-ph` makes `daily.sh` exit 1 before any command, since
+OAI-PMH has no set by that name; with `BACKFILL_DAYS=0` it is accepted.
+`physics` means the whole physics group to OAI-PMH but only the `physics.*`
+archive to RSS.
 
 The judge
 takes papers first posted from 60 days ago, or from `START` if that is
