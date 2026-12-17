@@ -125,7 +125,7 @@ async fn project_rename_through_the_binary() {
 
 #[tokio::test]
 async fn project_merge_through_the_binary() {
-    use autobahn_server::service::{NewTask, Service};
+    use autobahn_server::service::{NewTask, NewWorkstream, Service};
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("autobahn.db");
     let url = format!("sqlite://{}", db.display());
@@ -146,6 +146,21 @@ async fn project_merge_through_the_binary() {
                 svc.create_task(&admin, new).await.unwrap();
             }
         }
+        // OLD has `core`, which AB has too, so the merge renames it, and
+        // `extra`, which only OLD has.
+        for (project, slug) in [("OLD", "core"), ("AB", "core"), ("OLD", "extra")] {
+            svc.create_workstream(
+                &admin,
+                NewWorkstream {
+                    project: project.into(),
+                    slug: slug.into(),
+                    name: format!("{project} {slug}"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
         svc.pool().close().await;
     }
     let dry = stdout(&run(&db, &["project-merge", "old", "ab", "--dry-run"]));
@@ -154,12 +169,15 @@ async fn project_merge_through_the_binary() {
         "refs: OLD-1..OLD-2 are AB-3..AB-4",
         "  tasks: 2",
         "  task_ref_aliases: 2",
+        "  workstream_slug_aliases: 2",
+        "  project_key_aliases: 1",
         "note: OLD's repository is https://example.com/old.git and AB's is not set",
     ] {
         assert!(dry.contains(line), "{line}: {dry}");
     }
     let out = stdout(&run(&db, &["project-merge", "old", "ab"]));
     assert!(out.starts_with("merged project OLD into AB"), "{out}");
+    assert!(out.contains("  workstream_slug_aliases: 2"), "{out}");
     let again = run(&db, &["project-merge", "old", "ab"]);
     assert!(!again.status.success());
     let err = String::from_utf8_lossy(&again.stderr);

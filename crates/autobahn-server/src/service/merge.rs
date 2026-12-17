@@ -198,7 +198,9 @@ impl Service {
         }
 
         // Former refs, before the numbers change. A key merged into the
-        // source earlier has its rows already.
+        // source earlier needs no row for the source's present tasks: a ref
+        // names a number that project had, and its own merge wrote the rows
+        // for the numbers it had.
         let renamed_from: Vec<String> = sqlx::query_scalar(
             "SELECT key FROM project_key_aliases WHERE project_id = ? AND merged = 0 ORDER BY key",
         )
@@ -220,17 +222,36 @@ impl Service {
 
         // Former workstream slugs, before any colliding slug is renamed.
         // Every workstream that moves gets a row, renamed or not, because a
-        // later merge can rename a slug that did not collide here. Keys
-        // merged into the source earlier have their rows already.
-        for key in std::iter::once(&src.key).chain(&renamed_from) {
-            sqlx::query(
-                "INSERT INTO workstream_slug_aliases (key, slug, workstream_id) \
+        // later merge can rename a slug that did not collide here.
+        //
+        // Every key the source's projects had, those merged into it earlier
+        // included. Their merges wrote rows for the workstreams they had then,
+        // but not for a slug the source has since: without a row here the key
+        // names the destination's own workstream of that slug, which is a
+        // different one. A key whose row for a slug already exists keeps it:
+        // that row already names the key's original workstream (moved by id
+        // here), whereas the source's own workstream of that slug can be a
+        // different one after an earlier collision.
+        let merged_from: Vec<String> = sqlx::query_scalar(
+            "SELECT key FROM project_key_aliases WHERE project_id = ? AND merged = 1 ORDER BY key",
+        )
+        .bind(&src.id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut workstream_slug_aliases = 0;
+        for key in std::iter::once(&src.key)
+            .chain(&renamed_from)
+            .chain(&merged_from)
+        {
+            workstream_slug_aliases += sqlx::query(
+                "INSERT OR IGNORE INTO workstream_slug_aliases (key, slug, workstream_id) \
                  SELECT ?, slug, id FROM workstreams WHERE project_id = ?",
             )
             .bind(key)
             .bind(&src.id)
             .execute(&mut *tx)
-            .await?;
+            .await?
+            .rows_affected();
         }
 
         // Workstreams before tasks: a trigger refuses a task whose
@@ -382,6 +403,7 @@ impl Service {
             refs,
             tasks: moves.len() as u64,
             ref_aliases,
+            workstream_slug_aliases,
             docs,
             doc_prefix: prefix,
             workstreams,
@@ -414,6 +436,7 @@ impl Service {
                 "source_key": report.source_key,
                 "refs": report.refs,
                 "tasks": report.tasks,
+                "workstream_slug_aliases": report.workstream_slug_aliases,
                 "docs": report.docs,
                 "doc_prefix": report.doc_prefix,
                 "events": report.events,
