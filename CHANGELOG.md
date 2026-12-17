@@ -58,6 +58,29 @@ package when that version is new.
 
 ### Added
 
+- autobahn-server: research portal P2a (`docs/research-portal.md` Section 6
+  item 2, AB-1230). Adds optional `--researcher-url <URL>` /
+  `AUTOBAHN_RESEARCHER_URL` to `serve` with startup URL/SSRF validation
+  (requiring `http`/`https`, host, empty or `/` path, and no userinfo, query,
+  or fragment; rejecting link-local/cloud-metadata IPs `169.254.0.0/16`,
+  `fe80::/10`, `fd00:ec2::254`, IPv4-mapped IPv6 equivalents, `0.0.0.0`, and
+  `::`; logging a startup warning on non-loopback `http`), moves `reqwest` to
+  `[dependencies]` (`features = ["json", "query", "rustls"]`), and adds
+  `ca-certificates` to `[package.metadata.deb] depends`. When configured, mounts
+  `/research`, `/research.json`, `/research/day/{date}`, and
+  `/research/day.json/{date}` in Svelte (`Research.svelte`,
+  `ResearchDay.svelte`, shared `heatmap.ts` helper, `#autobahn-ui` nav toggle
+  in `app::shell`/`Layout.svelte`/`templates/web/base.html`) while leaving the
+  `CSP` (`form-action 'none'`) and existing `.json` schemas unchanged; when
+  unset, `/research*` stays unmounted (`401` unauthenticated / `404`
+  authenticated) and the `Research` nav tab stays hidden. Adds `ResearchClient`
+  (`redirect::Policy::none()`, 2 s connect / 10 s & 5 s request timeouts,
+  16 MiB response body cap, typed URL/query construction, split HTML `ErrorPage`
+  vs JSON `{"error": "..."}` error mapping across
+  `400`/`404`/`501`/`502`/`503`/`504`), extends `Hidden::load` with full
+  `project_key_aliases` rename/merge expansion + existence-probing parity +
+  post-filtering, and adds batched alias-aware `Service::task_states_by_refs`
+  (at most 2 SQLite queries per chunk of 200 refs).
 - researcher 0.9.4: `researcher serve` adds a read-only versioned JSON API
   (`GET /api/v1/health`, `/api/v1/overview`, `/api/v1/day/{date}`, and
   `/api/v1/papers`; AB-1229, `docs/research-portal.md` Sections 2.1–2.4)

@@ -1319,12 +1319,16 @@ async fn error_mapping_splits_html_and_json_across_all_status_codes() {
     let err = rc.overview(&OverviewQuery::default()).await.unwrap_err();
     assert_eq!(err.status(), StatusCode::GATEWAY_TIMEOUT);
 
-    // Oversized Content-Length body -> 502 Bad Gateway
-    *state.mode.lock().unwrap() = MockMode::Ok(json!({ "pad": "x".repeat(8192) }));
+    // Oversized Content-Length body (valid OverviewWire JSON) -> 502 Bad Gateway
+    *state.mode.lock().unwrap() = MockMode::Ok(json!({
+        "api_version": 1,
+        "pad": "x".repeat(8192)
+    }));
     let err = rc.overview(&OverviewQuery::default()).await.unwrap_err();
     assert_eq!(err.status(), StatusCode::BAD_GATEWAY);
+    assert!(err.message().contains("oversized"), "{err}");
 
-    // Oversized chunked stream (no Content-Length header) -> 502 Bad Gateway
+    // Oversized chunked stream (valid OverviewWire JSON, no Content-Length) -> 502 Bad Gateway
     let chunked_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let chunked_url = format!("http://{}", chunked_listener.local_addr().unwrap());
     tokio::spawn(async move {
@@ -1337,10 +1341,11 @@ async fn error_mapping_splits_html_and_json_across_all_status_codes() {
                     b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
                 )
                 .await;
-            let chunk = vec![b'a'; 1024];
-            for _ in 0..8 {
-                let _ = sock.write_all(b"400\r\n").await;
-                let _ = sock.write_all(&chunk).await;
+            let payload = format!(r#"{{"api_version":1,"pad":"{}"}}"#, "x".repeat(8192));
+            for part in payload.as_bytes().chunks(1024) {
+                let hdr = format!("{:x}\r\n", part.len());
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(part).await;
                 let _ = sock.write_all(b"\r\n").await;
             }
             let _ = sock.write_all(b"0\r\n\r\n").await;
@@ -1354,4 +1359,5 @@ async fn error_mapping_splits_html_and_json_across_all_status_codes() {
         .await
         .unwrap_err();
     assert_eq!(err.status(), StatusCode::BAD_GATEWAY);
+    assert!(err.message().contains("oversized"), "{err}");
 }
