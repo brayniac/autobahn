@@ -9,7 +9,7 @@
 //! digest = "digest"
 //! logs = "logs"
 //! # Paper source: OAI-PMH harvests (the default; `source = "oai"` says so
-//! # explicitly), or another instance's `serve`:
+//! # explicitly), RSS daily ingest (`source = "rss"`), or another instance's `serve`:
 //! from = "http://producer.example:8095"
 //!
 //! [judge]
@@ -70,6 +70,8 @@ struct AutobahnConfig {
 pub enum Source {
     /// Harvest arXiv over OAI-PMH.
     Oai,
+    /// Ingest daily arXiv announcements from RSS with Atom API enrichment.
+    Rss,
     /// Pull the `/stream` of the `serve` at this base URL.
     Stream(String),
 }
@@ -141,8 +143,9 @@ pub fn resolve(instance: Option<&Path>, o: Overrides) -> Result<Settings> {
     let source = match (c.source.as_deref(), c.from) {
         (Some(_), Some(_)) => bail!("{}: set source or from, not both", path.display()),
         (Some("oai") | None, None) => Source::Oai,
+        (Some("rss"), None) => Source::Rss,
         (Some(other), None) => bail!(
-            "{}: source must be \"oai\" (or set from = \"<URL>\" instead): {other:?}",
+            "{}: source must be \"oai\" or \"rss\" (or set from = \"<URL>\" instead): {other:?}",
             path.display()
         ),
         (None, Some(url)) => Source::Stream(
@@ -299,10 +302,18 @@ post_from = "2026-12-15"
     }
 
     #[test]
+    fn rss_source_config_resolves_to_rss() {
+        let d = instance("source = \"rss\"\n");
+        let s = resolve(Some(d.path()), Overrides::default()).unwrap();
+        assert_eq!(s.source, Source::Rss);
+    }
+
+    #[test]
     fn bad_configs_are_rejected() {
         for bad in [
             "typo = 1",
             "source = \"oai\"\nfrom = \"http://x\"",
+            "source = \"rss\"\nfrom = \"http://x\"",
             "source = \"arxiv\"",
             "from = \"ftp://x\"",
             "[autobahn]\nurl = \"http://x\"",

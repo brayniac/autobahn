@@ -1,0 +1,32 @@
+# received 2026-12-17T16:02:37Z
+# url https://rss.arxiv.org/rss/bogus_set_xyz
+HTTP/2 400 
+content-type: application/rss+xml
+etag: 4d6d2687f18b8e7915b3d1fff7fb2e272157ad021cf86a56aa289fbd803a73cd
+cache-control: max-age=46642
+x-cloud-trace-context: f980bf4f95842894a8f8c2b61f214e46
+server: Google Frontend
+via: 1.1 google, 1.1 varnish, 1.1 varnish
+accept-ranges: bytes
+date: Thu, 17 Dec 2026 16:02:37 GMT
+x-served-by: cache-lga-kjfk8660077-LGA, cache-bfi-kbfi7400084-BFI
+x-cache: MISS, MISS
+x-cache-hits: 0, 0
+x-timer: S1797523357.180559,VS0,VE777
+strict-transport-security: max-age=300
+content-length: 1027
+
+<?xml version='1.0' encoding='UTF-8'?>
+<rss xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:content="http://purl.org/rss/1.0/modules/content/" version="2.0">
+  <channel>
+    <title>Feed error for query: http://rss.arxiv.org/rss/bogus_set_xyz</title>
+    <link>http://rss.arxiv.org/rss/bogus_set_xyz</link>
+    <description>Bad archive 'bogus_set_xyz'. Valid archive names are: astro-ph, cond-mat, cs, econ, eess, gr-qc, hep-ex, hep-lat, hep-ph, hep-th, math, math-ph, nlin, nucl-ex, nucl-th, physics, q-bio, q-fin, quant-ph, stat, test.</description>
+    <atom:link href="http://rss.arxiv.org/rss/bogus_set_xyz" rel="self" type="application/rss+xml"/>
+    <docs>http://www.rssboard.org/rss-specification</docs>
+    <language>en-us</language>
+    <lastBuildDate>Thu, 17 Dec 2026 16:02:37 +0000</lastBuildDate>
+    <managingEditor>rss-help.arxiv.org</managingEditor>
+    <pubDate>Thu, 17 Dec 2026 00:00:00 -0500</pubDate>
+  </channel>
+</rss>

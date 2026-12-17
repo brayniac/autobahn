@@ -2,6 +2,7 @@
 //! chosen categories from arXiv's GCS bucket.
 
 pub mod api;
+pub mod atom;
 pub mod autobahn;
 pub mod db;
 pub mod digest;
@@ -18,5 +19,7 @@ pub mod plan;
 pub mod portal;
 pub mod post;
 pub mod profile;
+pub mod rss;
+pub mod rss_fetch;
 pub mod runs;
 pub mod stream;

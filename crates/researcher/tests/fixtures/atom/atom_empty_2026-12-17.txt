@@ -1,0 +1,27 @@
+# received 2026-12-17T16:01:27Z
+# url https://export.arxiv.org/api/query?id_list=9999.99999&max_results=10
+HTTP/2 200 
+content-type: application/atom+xml; charset=utf-8
+via: 1.1 google, 1.1 varnish, 1.1 varnish, 1.1 varnish
+x-cloud-trace-context: 1ff7a3782a2d051142f6179a44c3568c
+server: Google Frontend
+accept-ranges: bytes
+age: 0
+date: Thu, 17 Dec 2026 16:01:28 GMT
+x-served-by: cache-lga-kjfk8660043-LGA, cache-lga-kjfk8660043-LGA, cache-lga-kjfk8660043-LGA, cache-bfi-kbfi7400047-BFI
+x-cache: MISS, MISS, MISS
+x-cache-hits: 0, 0, 0
+x-timer: S1797523288.721109,VS0,VE784
+strict-transport-security: max-age=300
+content-length: 694
+
+<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns="http://www.w3.org/2005/Atom">
+  <id>https://arxiv.org/api/1lIon7zuEVy1/SVAukuOybHhGM8</id>
+  <title>arXiv Query: search_query=&amp;id_list=9999.99999&amp;start=0&amp;max_results=10</title>
+  <updated>2026-12-17T16:01:28Z</updated>
+  <link href="https://arxiv.org/api/query?search_query=&amp;start=0&amp;max_results=10&amp;id_list=9999.99999" type="application/atom+xml"/>
+  <opensearch:itemsPerPage>10</opensearch:itemsPerPage>
+  <opensearch:totalResults>0</opensearch:totalResults>
+  <opensearch:startIndex>0</opensearch:startIndex>
+</feed>

@@ -21,6 +21,10 @@ use researcher::plan::{
 };
 use researcher::post;
 use researcher::profile;
+use researcher::rss_fetch::{
+    DEFAULT_ATOM_BASE_URL, DEFAULT_ATOM_BATCH_SIZE, DEFAULT_RSS_BASE_URL, MIN_ATOM_DELAY,
+    RssFetchPlan, RssFetcher, run_rss_fetch,
+};
 use researcher::runs;
 use researcher::stream;
 
@@ -61,9 +65,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Harvest paper metadata from arXiv's OAI-PMH endpoint into the
-    /// database, or, with --from <URL> or an instance whose config.toml sets
-    /// `from`, pull it from another researcher's `serve`.
+    /// Harvest paper metadata from arXiv (over OAI-PMH or RSS + Atom API) into
+    /// the database, or, with --from <URL> or an instance whose config.toml
+    /// sets `from`, pull it from another researcher's `serve`.
+    ///
+    /// RSS daily ingest (`--source rss`, or `source = "rss"` in config.toml):
+    /// Fetches `https://rss.arxiv.org/rss/<set>` for each `--set`, deduplicates
+    /// paper IDs across sets, and enriches them in batches through arXiv's Atom
+    /// API (`https://export.arxiv.org/api/query?id_list=...`) paced at least
+    /// `--delay-secs` (minimum 3 s against live arXiv) between requests. If the
+    /// Atom API fails or times out, RSS metadata is still persisted (with a
+    /// warning) so daily judging continues to run. Existing non-null `license`,
+    /// `submitted`, and `comments` columns are preserved on upsert.
     ///
     /// Pulling: requests <URL>/stream after the cursor stored for that URL
     /// until the producer reports no more rows. Each page is applied in one
@@ -71,7 +84,7 @@ enum Command {
     /// resumes where it stopped. The harvest options below (--set, --until,
     /// a date --from, ...) do not apply to a pull.
     ///
-    /// Harvesting:
+    /// Harvesting (OAI-PMH, `--source oai` or default):
     /// Works one datestamp day at a time (the day a record last changed, which
     /// includes revisions of old papers). A set with category sets under it
     /// in arXiv's ListSets answer is harvested one category at a time: for
@@ -106,9 +119,15 @@ enum Command {
     /// with the same --from.
     /// Takes a lock on <db>.fetch-lock: one fetch at a time per database.
     Fetch {
-        /// OAI-PMH set, e.g. `cs` or `cs:cs:DC`. Repeat for several. A set
-        /// with sets under it is harvested as the ones with none under them
-        /// (`cs`: `cs:cs:AI` ... `cs:cs:SY`).
+        /// Metadata source: `oai` (OAI-PMH date-range harvest) or `rss` (daily
+        /// RSS announcement with Atom API enrichment). Default: the instance's
+        /// `source` (or `oai` when unset).
+        #[arg(long, value_enum)]
+        source: Option<FetchSource>,
+        /// arXiv set, e.g. `cs` or `cs:cs:DC` (or `cs.DC` / `stat` for RSS).
+        /// Repeat for several. Under OAI-PMH, a set with sets under it is
+        /// harvested as the ones with none under them (`cs`: `cs:cs:AI` ...
+        /// `cs:cs:SY`).
         #[arg(long = "set", default_value = "cs")]
         sets: Vec<String>,
         /// First datestamp day (YYYY-MM-DD). Default: 7 days before --until,
@@ -129,15 +148,20 @@ enum Command {
         /// again on every run.
         #[arg(long)]
         accept_skipped: bool,
-        /// Seconds to wait between requests. A set harvested as its categories
-        /// takes one request per category per day (40 for cs). A day whose later
-        /// page is generated more than 300 s after an earlier one is recorded
-        /// as incomplete, so a delay near 300 s fails a multi-page day
-        /// whenever its later pages are generated fresh.
+        /// Seconds to wait between requests (OAI-PMH requests and Atom API
+        /// enrichment batches; minimum 3 s against live `export.arxiv.org`).
         #[arg(long, default_value_t = 3)]
         delay_secs: u64,
+        /// Number of paper IDs to enrich per Atom API `id_list` request when
+        /// fetching from RSS (`1..=100`).
+        #[arg(long, default_value_t = DEFAULT_ATOM_BATCH_SIZE)]
+        atom_batch_size: usize,
         #[arg(long, default_value = DEFAULT_BASE_URL, hide = true)]
         base_url: String,
+        #[arg(long, default_value = DEFAULT_RSS_BASE_URL, hide = true)]
+        rss_url: String,
+        #[arg(long, default_value = DEFAULT_ATOM_BASE_URL, hide = true)]
+        atom_url: String,
         /// Rows to request per page when pulling (the server caps it at
         /// 10000).
         #[arg(long, default_value_t = stream::MAX_LIMIT)]
@@ -273,6 +297,12 @@ enum InstanceKey {
     Logs,
     Source,
     PostFrom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum FetchSource {
+    Rss,
+    Oai,
 }
 
 #[derive(Clone, Debug)]
@@ -738,21 +768,32 @@ fn main() -> Result<()> {
     match cli.command {
         Command::Serve { .. } | Command::Instance(_) => unreachable!("handled above"),
         Command::Fetch {
+            source: cli_source,
             sets,
             from,
             until,
             refresh_days,
             accept_skipped,
             delay_secs,
+            atom_batch_size,
             base_url,
+            rss_url,
+            atom_url,
             page_size,
             restart,
         } => {
             let _lock = mirror::lock_runs(&db_path, "fetch")?;
-            let (source, from) = match from {
-                Some(FetchFrom::Url(u)) => (Source::Stream(u), None),
-                Some(FetchFrom::Date(d)) => (settings.source.clone(), Some(d)),
-                None => (settings.source.clone(), None),
+            let (source, from) = match (cli_source, from) {
+                (Some(_), Some(FetchFrom::Url(_))) => {
+                    bail!("cannot combine --source with a stream URL in --from");
+                }
+                (None, Some(FetchFrom::Url(u))) => (Source::Stream(u), None),
+                (Some(FetchSource::Rss), Some(FetchFrom::Date(d))) => (Source::Rss, Some(d)),
+                (Some(FetchSource::Rss), None) => (Source::Rss, None),
+                (Some(FetchSource::Oai), Some(FetchFrom::Date(d))) => (Source::Oai, Some(d)),
+                (Some(FetchSource::Oai), None) => (Source::Oai, None),
+                (None, Some(FetchFrom::Date(d))) => (settings.source.clone(), Some(d)),
+                (None, None) => (settings.source.clone(), None),
             };
             if let Source::Stream(url) = source {
                 if from.is_some() || until.is_some() {
@@ -786,6 +827,58 @@ fn main() -> Result<()> {
             }
             if restart {
                 bail!("--restart applies only to a pull from another instance's serve");
+            }
+            if matches!(source, Source::Rss) {
+                if from.is_some() || until.is_some() {
+                    bail!(
+                        "RSS fetch serves today's announcement only; pass --source oai for a \
+                         date range"
+                    );
+                }
+                let delay = Duration::from_secs(delay_secs);
+                if atom_url == DEFAULT_ATOM_BASE_URL && delay < MIN_ATOM_DELAY {
+                    bail!(
+                        "--delay-secs must be at least {} when querying {DEFAULT_ATOM_BASE_URL}",
+                        MIN_ATOM_DELAY.as_secs()
+                    );
+                }
+                let fetcher = RssFetcher::new(&rss_url, &atom_url, delay)?;
+                let plan = RssFetchPlan {
+                    sets: sets.clone(),
+                    atom_batch_size,
+                    accept_skipped,
+                };
+                let report = run_rss_fetch(&mut db, &fetcher, &plan, Utc::now())?;
+                println!(
+                    "ingested {} unique papers ({} enriched via Atom, {} from RSS fallback) from \
+                     {} RSS item(s) across {} set(s); database holds {} papers",
+                    report.unique_papers,
+                    report.enriched,
+                    report.fallback,
+                    report.rss_items,
+                    sets.len(),
+                    db.paper_count()?
+                );
+                if report.fallback > 0 {
+                    eprintln!(
+                        "warning: Atom enrichment unavailable for {} paper(s) ({} of {} batch(es) \
+                         failed); persisted RSS metadata",
+                        report.fallback, report.atom_failed_batches, report.atom_batches
+                    );
+                }
+                for f in &report.failed_sets {
+                    eprintln!("failed set: {f}");
+                }
+                if !report.failed_sets.is_empty() {
+                    bail!("{} RSS set(s) failed", report.failed_sets.len());
+                }
+                if report.skipped > 0 && !accept_skipped {
+                    bail!(
+                        "{} RSS item(s) could not be parsed; pass --accept-skipped to accept",
+                        report.skipped
+                    );
+                }
+                return Ok(());
             }
             let harvester = Harvester::new(&base_url, Duration::from_secs(delay_secs))?;
             let plan = FetchPlan {
@@ -1438,6 +1531,7 @@ fn instance_get(settings: &Settings, key: InstanceKey) -> Result<()> {
         InstanceKey::Logs => path(&settings.logs, "log", "--log-dir")?,
         InstanceKey::Source => match &settings.source {
             Source::Oai => "oai".to_string(),
+            Source::Rss => "rss".to_string(),
             Source::Stream(url) => url.clone(),
         },
         InstanceKey::PostFrom => settings
@@ -1645,6 +1739,52 @@ mod tests {
             Ok(FetchFrom::Date(_))
         ));
         assert!(parse_fetch_from("ftp://host").is_err());
+    }
+
+    #[test]
+    fn fetch_source_flag_parses_rss_and_oai() {
+        let cli = Cli::try_parse_from([
+            "researcher",
+            "fetch",
+            "--source",
+            "rss",
+            "--set",
+            "cs",
+            "--set",
+            "stat",
+            "--atom-batch-size",
+            "50",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Fetch {
+                source: Some(FetchSource::Rss),
+                ref sets,
+                atom_batch_size: 50,
+                ..
+            } if sets == &["cs", "stat"]
+        ));
+
+        let cli = Cli::try_parse_from([
+            "researcher",
+            "fetch",
+            "--source",
+            "oai",
+            "--from",
+            "2026-12-01",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Fetch {
+                source: Some(FetchSource::Oai),
+                from: Some(FetchFrom::Date(_)),
+                ..
+            }
+        ));
+
+        assert!(Cli::try_parse_from(["researcher", "fetch", "--source", "bogus"]).is_err());
     }
 
     #[test]

@@ -461,6 +461,19 @@ fn profiles_come_from_the_configured_checkout() {
     assert_eq!(prompts.len(), 2);
 }
 
+#[test]
+fn instance_with_rss_source_prints_rss_on_get_source() {
+    let (_dir, root) = instance("source = \"rss\"\n");
+    let inst = root.to_str().unwrap();
+    assert_eq!(
+        stdout(&run(
+            &root,
+            &["--instance", inst, "instance", "get", "source"]
+        )),
+        "rss"
+    );
+}
+
 /// Every profile in a real profiles checkout passes `profile check` with
 /// this build. The checkout is not in this repository, so the test is
 /// ignored by default; run it with
