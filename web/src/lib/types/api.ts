@@ -595,6 +595,10 @@ inbox_href: string | null, };
 
 export type ResearchFlagRow = { day: string, paper_id: string, 
 /**
+ * Validated `/research/papers/{paper_id}` link constructed in Rust, or `None` if invalid.
+ */
+paper_href: string | null, 
+/**
  * Validated `https://arxiv.org/abs/{paper_id}` link constructed in Rust, or `None` if invalid.
  */
 arxiv_url: string | null, title: string, profile: string, project: string | null, verdict: string, matches: Array<string>, summary: string, judged_at: string, task_ref: string | null, task_status: string, live_task: ResearchLiveTask | null, feedback: ResearchFeedback | null, };
@@ -615,6 +619,10 @@ export type ResearchPaperVerdict = { profile: string, project: string | null, ve
 
 export type ResearchPaperRow = { id: string, 
 /**
+ * Validated `/research/papers/{id}` link constructed in Rust, or `None` if invalid.
+ */
+paper_href: string | null, 
+/**
  * Validated `https://arxiv.org/abs/{id}` link constructed in Rust, or `None` if invalid.
  */
 arxiv_url: string | null, submitted: string, submitted_day: string, title: string, authors: string, abstract_text: string, primary_category: string, other_categories: Array<string>, verdicts: Array<ResearchPaperVerdict>, none_profiles: Array<string>, unjudged_profiles: Array<string>, };
@@ -622,3 +630,67 @@ arxiv_url: string | null, submitted: string, submitted_day: string, title: strin
 export type ResearchPapersQuery = { title: string | null, author: string | null, category: string | null, since: string | null, until: string | null, page: number, page_size: number | null, include_categories: boolean | null, };
 
 export type ResearchPapersData = { model: string, profiles: Array<ResearchPaperProfile>, categories: Array<string>, category_matched: boolean, page: number, page_size: number, has_more: boolean, items: Array<ResearchPaperRow>, query: ResearchPapersQuery, };
+
+export type ResearchPaperDetailMeta = { id: string, 
+/**
+ * Validated `/research/papers/{id}` link constructed in Rust, or `None` if invalid.
+ */
+paper_href: string | null, 
+/**
+ * Validated `https://arxiv.org/abs/{id}` link constructed in Rust, or `None` if invalid.
+ */
+arxiv_url: string | null, datestamp: string, submitted: string | null, submitted_day: string | null, latest_version: string | null, latest_posted: string | null, primary_category: string | null, categories: Array<string>, title: string | null, authors: string | null, abstract_text: string | null, comments: string | null, license: string | null, deleted: boolean, harvested_at: string, };
+
+export type ResearchPaperMirrorVersion = { version: number, size: number, fetched_at: string, };
+
+export type ResearchPaperMirror = { versions: Array<ResearchPaperMirrorVersion>, text_status: string | null, };
+
+export type ResearchPaperDetailVerdict = { profile: string, project: string | null, model: string, prompt: string, is_current_prompt: boolean, verdict: string, matches: Array<string>, mechanism: string | null, reason: string, secs: number, judged_at: string, };
+
+export type ResearchPaperPostedRow = { profile: string, project: string | null, task_ref: string | null, live_task: ResearchLiveTask | null, kind: string, verdict: string, prompt: string, posted_at: string, };
+
+export type ResearchPaperFeedbackRow = { profile: string, project: string | null, source: string, answer: string, reason: string | null, task_ref: string | null, live_task: ResearchLiveTask | null, answered_at: string, };
+
+export type ResearchPaperDetailData = { model: string, paper: ResearchPaperDetailMeta, mirror: ResearchPaperMirror, verdicts: Array<ResearchPaperDetailVerdict>, posted: Array<ResearchPaperPostedRow>, feedback: Array<ResearchPaperFeedbackRow>, };
+
+export type ResearchDigestItem = { paper_id: string, 
+/**
+ * Validated `/research/papers/{paper_id}` link constructed in Rust, or `None` if invalid.
+ */
+paper_href: string | null, 
+/**
+ * Validated `https://arxiv.org/abs/{paper_id}` link constructed in Rust, or `None` if invalid.
+ */
+arxiv_url: string | null, title: string, authors: string, submitted_day: string, primary_category: string, profile: string, project: string | null, verdict: string, current_prompt: boolean, matches: Array<string>, mechanism: string | null, reason: string, digest_date: string | null, task_ref: string | null, live_task: ResearchLiveTask | null, feedback: ResearchFeedback | null, 
+/**
+ * Derived triage display state: "confirmed", "rejected", "open", or "not_posted".
+ */
+feedback_state: string, };
+
+export type ResearchDigestQuery = { mode: string, date: string | null, project: string | null, };
+
+export type ResearchDigestData = { model: string, mode: string, date: string | null, available_dates: Array<string>, profiles: Array<ResearchPaperProfile>, items: Array<ResearchDigestItem>, query: ResearchDigestQuery, };
+
+export type ResearchFeedbackStats = { posted_flags: number, answered_relevant: number, answered_not_relevant: number, answered_none: number, awaiting_feedback: number, strong_relevant: number, strong_not_relevant: number, strong_precision: number | null, weak_relevant: number, weak_not_relevant: number, weak_precision: number | null, overall_precision: number | null, recall_samples_posted: number, recall_samples_relevant: number, recall_samples_not_relevant: number, };
+
+export type ResearchProfileFeedbackStats = { profile: string, project: string | null, open_flags: number, 
+/**
+ * `/p/{project}?proposed=true` when the profile maps to an autobahn project.
+ */
+inbox_href: string | null, posted_flags: number, answered_relevant: number, answered_not_relevant: number, answered_none: number, awaiting_feedback: number, strong_relevant: number, strong_not_relevant: number, strong_precision: number | null, weak_relevant: number, weak_not_relevant: number, weak_precision: number | null, overall_precision: number | null, recall_samples_posted: number, recall_samples_relevant: number, recall_samples_not_relevant: number, };
+
+export type ResearchNotRelevantReasonItem = { paper_id: string, 
+/**
+ * Validated `/research/papers/{paper_id}` link constructed in Rust, or `None` if invalid.
+ */
+paper_href: string | null, 
+/**
+ * Validated `https://arxiv.org/abs/{paper_id}` link constructed in Rust, or `None` if invalid.
+ */
+arxiv_url: string | null, title: string, verdict: string, reason: string | null, source: string, task_ref: string | null, live_task: ResearchLiveTask | null, answered_at: string, };
+
+export type ResearchNotRelevantReasonsGroup = { profile: string, project: string | null, total: number, items: Array<ResearchNotRelevantReasonItem>, };
+
+export type ResearchFeedbackQuery = { since: string | null, until: string | null, project: string | null, reasons_limit: number | null, };
+
+export type ResearchFeedbackData = { model: string | null, by_profile: Array<ResearchProfileFeedbackStats>, totals: ResearchFeedbackStats, total_open_flags: number, not_relevant_reasons: Array<ResearchNotRelevantReasonsGroup>, query: ResearchFeedbackQuery, };

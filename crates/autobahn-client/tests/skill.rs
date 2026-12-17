@@ -233,3 +233,171 @@ fn the_experiment_skill_states_its_rules() {
         assert!(METHOD_REVIEW.contains(must), "method review lacks {must:?}");
     }
 }
+
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+const DELEGATE_ATTEMPT_GROUPS: &str =
+    include_str!("../../../plugins/autobahn-skills/skills/delegate/references/attempt-groups.md");
+
+/// Antigravity truncates any skill body past 24,000 bytes (`agy plugin
+/// validate`). Keep every skill's SKILL.md body within that limit, moving
+/// detailed procedures into `references/*.md` when needed.
+#[test]
+fn every_skill_body_fits_antigravity_limit() {
+    const MAX_BODY_BYTES: usize = 24_000;
+    for (name, skill) in SKILLS
+        .iter()
+        .map(|(n, s, _)| (*n, *s))
+        .chain(std::iter::once(("experiment", EXPERIMENT)))
+    {
+        let body = skill
+            .strip_prefix("---\n")
+            .and_then(|s| s.split_once("\n---\n"))
+            .map(|(_, b)| b)
+            .unwrap_or_else(|| panic!("{name}: SKILL.md starts with a frontmatter block"));
+        assert!(
+            body.len() <= MAX_BODY_BYTES,
+            "{name}/SKILL.md body is {} bytes (limit {MAX_BODY_BYTES}); move detail to references/",
+            body.len()
+        );
+    }
+}
+
+/// The delegate and lead skills state the attempt-group tools, procedure
+/// (without `pickup`, client `select_attempt` wrapper, `earlier_selectable_group`,
+/// `complete` cleanup) and all three owner rules (AB-542).
+#[test]
+fn attempt_group_skills_state_their_tools_and_rules() {
+    for (name, skill, required_tools) in [
+        (
+            "delegate",
+            DELEGATE,
+            &[
+                ("list_groups", "autobahn"),
+                ("get_group", "autobahn"),
+                ("add_group_jobs", "autobahn"),
+                ("abandon_group", "autobahn"),
+                ("select_attempt", "autobahn-client"),
+            ][..],
+        ),
+        (
+            "lead-suspend",
+            LEAD_SUSPEND,
+            &[("list_groups", "autobahn"), ("get_group", "autobahn")][..],
+        ),
+        (
+            "lead-resume",
+            LEAD_RESUME,
+            &[
+                ("list_groups", "autobahn"),
+                ("get_group", "autobahn"),
+                ("add_group_jobs", "autobahn"),
+                ("abandon_group", "autobahn"),
+                ("select_attempt", "autobahn-client"),
+                ("cancel_job", "autobahn-client"),
+            ][..],
+        ),
+    ] {
+        let rows: BTreeSet<(String, String)> = table_rows(skill).into_iter().collect();
+        for &(tool, srv) in required_tools {
+            assert!(
+                rows.contains(&(tool.to_string(), srv.to_string())),
+                "{name} tool table lacks ({tool}, {srv})"
+            );
+        }
+    }
+
+    let group_section = DELEGATE
+        .split("## 3. Attempt groups")
+        .nth(1)
+        .expect("delegate skill has an Attempt groups section");
+    let group_norm = collapse_ws(group_section);
+    for must in [
+        "references/attempt-groups.md",
+        "Alternate worker order between groups",
+        "Never merge a group attempt before `select_attempt`",
+        "With three or more accepted attempts, rank all of them",
+        "task/<ref>-<group id>-<job id>",
+        "Do not call `pickup` to review a group's attempts",
+    ] {
+        assert!(
+            group_norm.contains(must),
+            "delegate Attempt groups section lacks {must:?}"
+        );
+    }
+
+    let ref_norm = collapse_ws(DELEGATE_ATTEMPT_GROUPS);
+    for must in [
+        "task/<ref>-<group id>-<job id>",
+        "`workers`",
+        "`samples`",
+        "`replaces`",
+        "`add_group_jobs`",
+        "`abandon_group`",
+        "`dispatch(task, group)` alone is refused",
+        "on a `finished` group, it is refused while the task has a lease",
+        "Do not call `pickup` to review a group's attempts",
+        "defaults `agent` to the client's configured `--agent`",
+        "x-codex-turn-metadata",
+        "AUTOBAHN_WORKER",
+        "deletes no branches",
+        "earlier_selectable_group",
+        "takes a selection",
+        "deleted_remote_group_branches",
+        "--force-with-lease",
+    ] {
+        assert!(
+            ref_norm.contains(must),
+            "delegate references/attempt-groups.md lacks {must:?}"
+        );
+    }
+
+    let suspend_norm = collapse_ws(LEAD_SUSPEND);
+    for must in [
+        "## Attempt groups",
+        "list_groups",
+        "get_group",
+        "Slot state",
+        "Review verdict",
+        "sibling_refs",
+        "selection:",
+        "alternate worker order between groups",
+        "never merge any group attempt before `select_attempt`",
+        "rank all accepted attempts when three or more are accepted",
+    ] {
+        assert!(
+            suspend_norm.contains(must),
+            "lead-suspend skill lacks {must:?}"
+        );
+    }
+
+    let resume_norm = collapse_ws(LEAD_RESUME);
+    for must in [
+        "list_groups",
+        "get_group",
+        "select_attempt",
+        "without `pickup`",
+        "Never merge a group attempt before `select_attempt`",
+        "With three or more accepted attempts, pass `ranking` covering all accepted attempts",
+        "alternate the order of `workers` relative to the previous group",
+        "On a `finished` group, if a slot failed for a reason outside the worker",
+        "references/attempt-groups.md",
+    ] {
+        assert!(
+            resume_norm.contains(must),
+            "lead-resume skill lacks {must:?}"
+        );
+    }
+    let group_redirect_pos = resume_norm
+        .find("handle it under the **Attempt group** bullets below")
+        .expect("lead-resume redirects attempt groups");
+    let later_job_skip_pos = resume_norm
+        .find("for a single-worker job, skip it if a later job or attempt exists")
+        .expect("lead-resume scopes later-job skip to single-worker jobs");
+    assert!(
+        group_redirect_pos < later_job_skip_pos,
+        "lead-resume must redirect attempt groups before skipping on a later job/attempt"
+    );
+}

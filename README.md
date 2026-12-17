@@ -113,11 +113,11 @@ no `.autobahn-handoff.md`, the fallback handoff includes only the last
 or any tail of `stdout.jsonl` or `worker.log`), the exit status and the local
 log path(s). `gc` keeps `trajectory/stdout.jsonl` for
 `job_dir_retention_days` rather than `uploaded_retention_days`. Counts are
-extracted only when `trajectory_format` is set. Without
-`trajectory_format = "antigravity-stream-json"`, `agent` must be `antigravity`
-(any case); another name is handled as a standard worker, and its log tail can
-reach the server. See "Antigravity headless" in `docs/agents.md` for running
-`agy` without a terminal.
+extracted only when `trajectory_format` is set to `antigravity-stream-json`.
+Without `trajectory_format = "antigravity-stream-json"`, `agent` must be
+`antigravity` (any case); another name is handled as a standard worker, and its
+log tail can reach the server. See "Antigravity headless" in `docs/agents.md`
+for running `agy` without a terminal.
 
 Without the `--no-*` flags, pi's system prompt lists the skills,
 extensions and prompt templates installed on the machine, with their

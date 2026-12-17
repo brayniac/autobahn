@@ -71,14 +71,19 @@
                     </span>
                   </td>
                   <td>
-                    {#if f.arxiv_url !== null}
-                      <a href={f.arxiv_url} rel="noopener noreferrer">
-                        {f.title}
-                      </a>
+                    {#if f.paper_href !== null}
+                      <a href={f.paper_href}>{f.title}</a>
                     {:else}
                       {f.title}
                     {/if}
-                    <div class="muted">{f.paper_id}</div>
+                    <div class="muted">
+                      {f.paper_id}{#if f.arxiv_url !== null}
+                        ·
+                        <a href={f.arxiv_url} rel="noopener noreferrer">
+                          arXiv
+                        </a>
+                      {/if}
+                    </div>
                   </td>
                   <td>
                     {#each f.matches as m, i (`${i}:${m}`)}

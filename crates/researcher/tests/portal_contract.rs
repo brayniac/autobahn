@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use autobahn_server::api;
 use autobahn_server::service::{ActorSettings, NewTask, Service};
 use autobahn_server::web::research_client::{
-    DayWire, HealthWire, OverviewQuery, OverviewWire, PapersQuery, PapersWire, ResearchClient,
+    DayWire, DigestQuery, DigestWire, FeedbackQuery, FeedbackWire, HealthWire, OverviewQuery,
+    OverviewWire, PaperDetailWire, PapersQuery, PapersWire, ResearchClient, ResearchError,
 };
 use chrono::NaiveDate;
 use researcher::db::Db;
@@ -113,10 +114,51 @@ fn seed_researcher_db(dir: &Path) -> (PathBuf, PathBuf) {
         .unwrap();
     }
 
+    // Historical verdict (older prompt) on 2612.00001 and mirror metadata for paper detail
+    c.execute(
+        "INSERT INTO judgements (paper_id, profile, model, prompt, verdict, matches, reason, mechanism, secs, judged_at)
+         VALUES ('2612.00001', 'netstack', ?1, 'oldprompt0000000', 'weak', '[\"Legacy\"]', 'Older prompt reason.', 'Older mech.', 0.8, '2026-12-15T03:00:00Z')",
+        params![MODEL],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO pdfs (paper_id, version, path, size, generation, fetched_at)
+         VALUES ('2612.00001', 1, 'pdf/2612/2612.00001v1.pdf', 102400, 1, '2026-12-16T05:00:00Z')",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO texts (paper_id, version, generation, status, path, bytes, pages, extractor, extracted_at)
+         VALUES ('2612.00001', 1, 1, 'ok', 'txt/2612/2612.00001v1.txt', 4200, 10, 'pdftotext', '2026-12-16T05:05:00Z')",
+        [],
+    )
+    .unwrap();
+
+    // Digested rows for 2026-12-16 (2612.00001 confirmed, cs/0701001 left pending undigested,
+    // 2612.00002 hidden secretproj)
+    c.execute(
+        "INSERT INTO digested (paper_id, profile, verdict, digest)
+         VALUES ('2612.00001', 'netstack', 'strong', '2026-12-16')",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO digested (paper_id, profile, verdict, digest)
+         VALUES ('2612.00002', 'secretproj', 'strong', '2026-12-16')",
+        [],
+    )
+    .unwrap();
+
     c.execute(
         "INSERT INTO posted (paper_id, profile, task_ref, kind, verdict, prompt, posted_at)
          VALUES ('2612.00001', 'netstack', 'NET-1', 'flag', 'strong', ?1, '2026-12-16T03:05:00Z')",
         params![hash_of("netstack")],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO posted (paper_id, profile, task_ref, kind, verdict, prompt, posted_at)
+         VALUES ('cs/0701001', 'valuecache', 'NET-2', 'flag', 'weak', ?1, '2026-12-16T03:06:00Z')",
+        params![hash_of("valuecache")],
     )
     .unwrap();
     c.execute(
@@ -128,6 +170,12 @@ fn seed_researcher_db(dir: &Path) -> (PathBuf, PathBuf) {
     c.execute(
         "INSERT INTO feedback (paper_id, profile, source, answer, reason, task_ref, client, answered_at)
          VALUES ('2612.00001', 'netstack', 'alice/lead', 'relevant', 'Matches our stack.', 'NET-1', 'mcp', '2026-12-16T09:00:00Z')",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO feedback (paper_id, profile, source, answer, reason, task_ref, client, answered_at)
+         VALUES ('cs/0701001', 'valuecache', 'alice/lead', 'not-relevant', 'Outside scope.', 'NET-2', 'mcp', '2026-12-16T09:10:00Z')",
         [],
     )
     .unwrap();
@@ -159,6 +207,9 @@ async fn client_and_server_contract_against_in_process_researcher_serve() {
     assert!(health.capabilities.iter().any(|c| c == "overview"));
     assert!(health.capabilities.iter().any(|c| c == "day"));
     assert!(health.capabilities.iter().any(|c| c == "papers"));
+    assert!(health.capabilities.iter().any(|c| c == "paper_detail"));
+    assert!(health.capabilities.iter().any(|c| c == "digest"));
+    assert!(health.capabilities.iter().any(|c| c == "feedback"));
 
     let overview = client
         .overview(&OverviewQuery {
@@ -222,6 +273,68 @@ async fn client_and_server_contract_against_in_process_researcher_serve() {
     let sec_paper = papers.items.iter().find(|p| p.id == "2612.00002").unwrap();
     assert!(sec_paper.verdicts.is_empty());
 
+    let detail = client
+        .paper_detail("2612.00001", &["SECRET".into()])
+        .await
+        .unwrap();
+    assert_eq!(detail.api_version, 1);
+    assert_eq!(detail.paper.id, "2612.00001");
+    assert_eq!(detail.mirror.versions.len(), 1);
+    assert_eq!(detail.mirror.text_status.as_deref(), Some("ok"));
+    assert!(detail.verdicts.iter().all(|v| v.profile != "secretproj"));
+    assert!(detail.verdicts.iter().any(|v| v.is_current_prompt));
+    assert!(detail.verdicts.iter().any(|v| !v.is_current_prompt));
+
+    let old_detail = client
+        .paper_detail("cs/0701001", &["SECRET".into()])
+        .await
+        .unwrap();
+    assert_eq!(old_detail.paper.id, "cs/0701001");
+
+    let missing_err = client.paper_detail("2612.99999", &[]).await.unwrap_err();
+    assert!(
+        matches!(missing_err, ResearchError::NotFound(_)),
+        "{missing_err}"
+    );
+
+    let digest_date = client
+        .digest(&DigestQuery {
+            exclude_projects: vec!["SECRET".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(digest_date.mode, "date");
+    assert_eq!(digest_date.date.as_deref(), Some("2026-12-16"));
+    assert_eq!(digest_date.items.len(), 1);
+    assert_eq!(digest_date.items[0].paper_id, "2612.00001");
+
+    let digest_pending = client
+        .digest(&DigestQuery {
+            mode: Some("pending".into()),
+            exclude_projects: vec!["SECRET".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(digest_pending.mode, "pending");
+    assert_eq!(digest_pending.date, None);
+    assert_eq!(digest_pending.items.len(), 1);
+    assert_eq!(digest_pending.items[0].paper_id, "cs/0701001");
+
+    let fb = client
+        .feedback(&FeedbackQuery {
+            exclude_projects: vec!["SECRET".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(fb.by_profile.len(), 2);
+    assert!(fb.by_profile.iter().all(|p| p.profile != "secretproj"));
+    assert_eq!(fb.totals.answered_relevant, 1);
+    assert_eq!(fb.totals.answered_not_relevant, 1);
+    assert_eq!(fb.totals.overall_precision, Some(0.5));
+
     // 2. End-to-end autobahn-server router wired to in-process researcher::stream::Server
     let svc = Service::open("sqlite::memory:").await.unwrap();
     let lead = svc.create_user("alice", "Alice", true).await.unwrap();
@@ -244,6 +357,9 @@ async fn client_and_server_contract_against_in_process_researcher_serve() {
                 can_claim: false,
             },
         )
+        .await
+        .unwrap();
+    svc.set_actor_files_flags("alice", Some("finder"), true)
         .await
         .unwrap();
     svc.create_task(
@@ -429,6 +545,144 @@ async fn client_and_server_contract_against_in_process_researcher_serve() {
     assert!(papers_html.contains("id=\"autobahn-data\""));
     assert!(papers_html.contains("id=\"autobahn-ui\""));
 
+    // Paper detail (/research/papers.json/{*id}, HTML, old-style cs/0701001, and 404 not_found)
+    let pd_json: Value = http
+        .get(format!("{web_base}/research/papers.json/2612.00001"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pd_json["paper"]["id"], "2612.00001");
+    assert_eq!(
+        pd_json["paper"]["paper_href"],
+        "/research/papers/2612.00001"
+    );
+    assert_eq!(
+        pd_json["paper"]["arxiv_url"],
+        "https://arxiv.org/abs/2612.00001"
+    );
+    assert_eq!(pd_json["posted"][0]["live_task"]["status"], "proposed");
+    assert_eq!(pd_json["posted"][0]["live_task"]["href"], "/t/NET-1");
+    assert_eq!(
+        pd_json["posted"][0]["live_task"]["inbox_href"],
+        "/p/NET?proposed=true"
+    );
+    assert!(
+        pd_json["verdicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["profile"] != "secretproj")
+    );
+
+    let pd_old: Value = http
+        .get(format!("{web_base}/research/papers.json/cs/0701001"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pd_old["paper"]["id"], "cs/0701001");
+    assert_eq!(pd_old["paper"]["paper_href"], "/research/papers/cs/0701001");
+
+    let pd_missing = http
+        .get(format!("{web_base}/research/papers.json/2612.99999"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pd_missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let pd_html = http
+        .get(format!("{web_base}/research/papers/cs/0701001"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(pd_html.contains("id=\"autobahn-data\""));
+    assert!(pd_html.contains("id=\"autobahn-ui\""));
+
+    // Digest (/research/digest.json date & pending + HTML)
+    let digest_json: Value = http
+        .get(format!("{web_base}/research/digest.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(digest_json["date"], "2026-12-16");
+    assert_eq!(digest_json["items"].as_array().unwrap().len(), 1);
+    assert_eq!(digest_json["items"][0]["feedback_state"], "confirmed");
+    assert_eq!(
+        digest_json["items"][0]["paper_href"],
+        "/research/papers/2612.00001"
+    );
+    assert_eq!(digest_json["items"][0]["live_task"]["href"], "/t/NET-1");
+
+    let pending_json: Value = http
+        .get(format!("{web_base}/research/digest.json?mode=pending"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pending_json["mode"], "pending");
+    assert_eq!(pending_json["items"].as_array().unwrap().len(), 1);
+    assert_eq!(pending_json["items"][0]["paper_id"], "cs/0701001");
+    assert_eq!(pending_json["items"][0]["feedback_state"], "rejected");
+    assert_eq!(
+        pending_json["items"][0]["paper_href"],
+        "/research/papers/cs/0701001"
+    );
+
+    let digest_html = http
+        .get(format!("{web_base}/research/digest"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(digest_html.contains("id=\"autobahn-data\""));
+    assert!(digest_html.contains("id=\"autobahn-ui\""));
+
+    // Feedback (/research/feedback.json + live open_flags_by_project + HTML)
+    let fb_json: Value = http
+        .get(format!("{web_base}/research/feedback.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let fb_profiles = fb_json["by_profile"].as_array().unwrap();
+    assert_eq!(fb_profiles.len(), 2);
+    let net_fb = fb_profiles
+        .iter()
+        .find(|p| p["profile"] == "netstack")
+        .unwrap();
+    assert_eq!(net_fb["open_flags"], 1);
+    assert_eq!(net_fb["inbox_href"], "/p/NET?proposed=true");
+    assert_eq!(fb_json["total_open_flags"], 1);
+    assert_eq!(fb_json["totals"]["overall_precision"], 0.5);
+
+    let fb_html = http
+        .get(format!("{web_base}/research/feedback"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(fb_html.contains("id=\"autobahn-data\""));
+    assert!(fb_html.contains("id=\"autobahn-ui\""));
+
     server.stop();
 }
 
@@ -482,6 +736,44 @@ fn wire_deserializers_accept_older_payloads_missing_optional_fields() {
     assert!(papers.category_matched);
     assert_eq!(papers.items[0].verdicts[0].task_ref, None);
     assert!(papers.items[0].none_profiles.is_empty());
+
+    let detail: PaperDetailWire = serde_json::from_value(json!({
+        "api_version": 1,
+        "paper": { "id": "cs/0701001" }
+    }))
+    .unwrap();
+    assert_eq!(detail.paper.id, "cs/0701001");
+    assert!(!detail.paper.deleted);
+    assert!(detail.mirror.versions.is_empty());
+    assert!(detail.verdicts.is_empty());
+
+    let digest: DigestWire = serde_json::from_value(json!({
+        "api_version": 1,
+        "items": [{
+            "paper_id": "2612.00001",
+            "title": "Minimal Digest",
+            "profile": "netstack",
+            "verdict": "strong"
+        }]
+    }))
+    .unwrap();
+    assert_eq!(digest.items.len(), 1);
+    assert!(digest.items[0].current_prompt);
+    assert_eq!(digest.items[0].feedback, None);
+
+    let feedback: FeedbackWire = serde_json::from_value(json!({
+        "api_version": 1,
+        "by_profile": [{ "profile": "netstack" }],
+        "not_relevant_reasons": [{
+            "profile": "netstack",
+            "items": [{ "paper_id": "2612.00001" }]
+        }]
+    }))
+    .unwrap();
+    assert_eq!(feedback.model, None);
+    assert_eq!(feedback.by_profile[0].stats.posted_flags, 0);
+    assert_eq!(feedback.by_profile[0].stats.overall_precision, None);
+    assert_eq!(feedback.not_relevant_reasons[0].items.len(), 1);
 }
 
 #[test]
@@ -574,4 +866,54 @@ fn wire_deserializers_accept_newer_payloads_with_extra_fields_and_novel_vocab() 
     }))
     .unwrap();
     assert_eq!(papers.items[0].verdicts[0].verdict, "maybe");
+
+    let detail: PaperDetailWire = serde_json::from_value(json!({
+        "api_version": 1,
+        "future_field": true,
+        "paper": { "id": "cs/0701001", "extra": 1 },
+        "mirror": { "text_status": "ocr_v2", "extra": true },
+        "verdicts": [{ "profile": "p1", "verdict": "maybe", "confidence": 0.9 }],
+        "posted": [{ "profile": "p1", "kind": "novel_kind", "extra": 2 }],
+        "feedback": [{ "profile": "p1", "answer": "deferred", "extra": 3 }]
+    }))
+    .unwrap();
+    assert_eq!(detail.mirror.text_status.as_deref(), Some("ocr_v2"));
+    assert_eq!(detail.verdicts[0].verdict, "maybe");
+    assert_eq!(detail.posted[0].kind, "novel_kind");
+    assert_eq!(detail.feedback[0].answer, "deferred");
+
+    let digest: DigestWire = serde_json::from_value(json!({
+        "api_version": 1,
+        "mode": "weekly_v2",
+        "extra": 1,
+        "items": [{
+            "paper_id": "2612.00001",
+            "title": "Future Digest",
+            "profile": "p1",
+            "verdict": "experimental",
+            "extra_item": true
+        }]
+    }))
+    .unwrap();
+    assert_eq!(digest.mode, "weekly_v2");
+    assert_eq!(digest.items[0].verdict, "experimental");
+
+    let feedback: FeedbackWire = serde_json::from_value(json!({
+        "api_version": 1,
+        "extra_top": 1,
+        "by_profile": [{ "profile": "p1", "posted_flags": 3, "future_metric": 0.42 }],
+        "totals": { "posted_flags": 3, "future_metric": 0.42 },
+        "not_relevant_reasons": [{
+            "profile": "p1",
+            "total": 1,
+            "extra_group": true,
+            "items": [{ "paper_id": "2612.00001", "verdict": "experimental", "extra_reason": 1 }]
+        }]
+    }))
+    .unwrap();
+    assert_eq!(feedback.totals.posted_flags, 3);
+    assert_eq!(
+        feedback.not_relevant_reasons[0].items[0].verdict,
+        "experimental"
+    );
 }

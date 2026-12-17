@@ -589,6 +589,8 @@ pub(super) struct ResearchLiveTask {
 pub(super) struct ResearchFlagRow {
     pub day: String,
     pub paper_id: String,
+    /// Validated `/research/papers/{paper_id}` link constructed in Rust, or `None` if invalid.
+    pub paper_href: Option<String>,
     /// Validated `https://arxiv.org/abs/{paper_id}` link constructed in Rust, or `None` if invalid.
     pub arxiv_url: Option<String>,
     pub title: String,
@@ -694,6 +696,8 @@ pub(super) struct ResearchPaperVerdict {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct ResearchPaperRow {
     pub id: String,
+    /// Validated `/research/papers/{id}` link constructed in Rust, or `None` if invalid.
+    pub paper_href: Option<String>,
     /// Validated `https://arxiv.org/abs/{id}` link constructed in Rust, or `None` if invalid.
     pub arxiv_url: Option<String>,
     pub submitted: String,
@@ -736,6 +740,232 @@ pub(super) struct ResearchPapersData {
     pub has_more: bool,
     pub items: Vec<ResearchPaperRow>,
     pub query: ResearchPapersQuery,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchPaperDetailMeta {
+    pub id: String,
+    /// Validated `/research/papers/{id}` link constructed in Rust, or `None` if invalid.
+    pub paper_href: Option<String>,
+    /// Validated `https://arxiv.org/abs/{id}` link constructed in Rust, or `None` if invalid.
+    pub arxiv_url: Option<String>,
+    pub datestamp: String,
+    pub submitted: Option<String>,
+    pub submitted_day: Option<String>,
+    pub latest_version: Option<String>,
+    pub latest_posted: Option<String>,
+    pub primary_category: Option<String>,
+    pub categories: Vec<String>,
+    pub title: Option<String>,
+    pub authors: Option<String>,
+    pub abstract_text: Option<String>,
+    pub comments: Option<String>,
+    pub license: Option<String>,
+    pub deleted: bool,
+    pub harvested_at: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchPaperMirrorVersion {
+    pub version: i64,
+    pub size: i64,
+    pub fetched_at: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchPaperMirror {
+    pub versions: Vec<ResearchPaperMirrorVersion>,
+    pub text_status: Option<String>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchPaperDetailVerdict {
+    pub profile: String,
+    pub project: Option<String>,
+    pub model: String,
+    pub prompt: String,
+    pub is_current_prompt: bool,
+    pub verdict: String,
+    pub matches: Vec<String>,
+    pub mechanism: Option<String>,
+    pub reason: String,
+    pub secs: f64,
+    pub judged_at: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchPaperPostedRow {
+    pub profile: String,
+    pub project: Option<String>,
+    pub task_ref: Option<String>,
+    pub live_task: Option<ResearchLiveTask>,
+    pub kind: String,
+    pub verdict: String,
+    pub prompt: String,
+    pub posted_at: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchPaperFeedbackRow {
+    pub profile: String,
+    pub project: Option<String>,
+    pub source: String,
+    pub answer: String,
+    pub reason: Option<String>,
+    pub task_ref: Option<String>,
+    pub live_task: Option<ResearchLiveTask>,
+    pub answered_at: String,
+}
+
+/// `/research/papers/{*id}` and `/research/papers.json/{*id}`: full paper
+/// metadata, mirror status, current and historical verdicts, posted tasks
+/// joined with live `autobahn` task status, and recorded feedback.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchPaperDetailData {
+    pub model: String,
+    pub paper: ResearchPaperDetailMeta,
+    pub mirror: ResearchPaperMirror,
+    pub verdicts: Vec<ResearchPaperDetailVerdict>,
+    pub posted: Vec<ResearchPaperPostedRow>,
+    pub feedback: Vec<ResearchPaperFeedbackRow>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchDigestItem {
+    pub paper_id: String,
+    /// Validated `/research/papers/{paper_id}` link constructed in Rust, or `None` if invalid.
+    pub paper_href: Option<String>,
+    /// Validated `https://arxiv.org/abs/{paper_id}` link constructed in Rust, or `None` if invalid.
+    pub arxiv_url: Option<String>,
+    pub title: String,
+    pub authors: String,
+    pub submitted_day: String,
+    pub primary_category: String,
+    pub profile: String,
+    pub project: Option<String>,
+    pub verdict: String,
+    pub current_prompt: bool,
+    pub matches: Vec<String>,
+    pub mechanism: Option<String>,
+    pub reason: String,
+    pub digest_date: Option<String>,
+    pub task_ref: Option<String>,
+    pub live_task: Option<ResearchLiveTask>,
+    pub feedback: Option<ResearchFeedback>,
+    /// Derived triage display state: "confirmed", "rejected", "open", or "not_posted".
+    pub feedback_state: &'static str,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchDigestQuery {
+    pub mode: String,
+    pub date: Option<String>,
+    pub project: Option<String>,
+}
+
+/// `/research/digest` and `/research/digest.json`: digested or pending flags
+/// ordered confirmed first and rejected last, joined with live `autobahn` task
+/// status.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchDigestData {
+    pub model: String,
+    pub mode: String,
+    pub date: Option<String>,
+    pub available_dates: Vec<String>,
+    pub profiles: Vec<ResearchPaperProfile>,
+    pub items: Vec<ResearchDigestItem>,
+    pub query: ResearchDigestQuery,
+}
+
+#[derive(Serialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchFeedbackStats {
+    pub posted_flags: i64,
+    pub answered_relevant: i64,
+    pub answered_not_relevant: i64,
+    pub answered_none: i64,
+    pub awaiting_feedback: i64,
+    pub strong_relevant: i64,
+    pub strong_not_relevant: i64,
+    pub strong_precision: Option<f64>,
+    pub weak_relevant: i64,
+    pub weak_not_relevant: i64,
+    pub weak_precision: Option<f64>,
+    pub overall_precision: Option<f64>,
+    pub recall_samples_posted: i64,
+    pub recall_samples_relevant: i64,
+    pub recall_samples_not_relevant: i64,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchProfileFeedbackStats {
+    pub profile: String,
+    pub project: Option<String>,
+    pub open_flags: i64,
+    /// `/p/{project}?proposed=true` when the profile maps to an autobahn project.
+    pub inbox_href: Option<String>,
+    #[serde(flatten)]
+    pub stats: ResearchFeedbackStats,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchNotRelevantReasonItem {
+    pub paper_id: String,
+    /// Validated `/research/papers/{paper_id}` link constructed in Rust, or `None` if invalid.
+    pub paper_href: Option<String>,
+    /// Validated `https://arxiv.org/abs/{paper_id}` link constructed in Rust, or `None` if invalid.
+    pub arxiv_url: Option<String>,
+    pub title: String,
+    pub verdict: String,
+    pub reason: Option<String>,
+    pub source: String,
+    pub task_ref: Option<String>,
+    pub live_task: Option<ResearchLiveTask>,
+    pub answered_at: String,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchNotRelevantReasonsGroup {
+    pub profile: String,
+    pub project: Option<String>,
+    pub total: usize,
+    pub items: Vec<ResearchNotRelevantReasonItem>,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchFeedbackQuery {
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub project: Option<String>,
+    pub reasons_limit: Option<usize>,
+}
+
+/// `/research/feedback` and `/research/feedback.json`: per-profile precision
+/// statistics joined with live open `research-flag` inbox counts and capped
+/// not-relevant reasons.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ResearchFeedbackData {
+    pub model: Option<String>,
+    pub by_profile: Vec<ResearchProfileFeedbackStats>,
+    pub totals: ResearchFeedbackStats,
+    pub total_open_flags: i64,
+    pub not_relevant_reasons: Vec<ResearchNotRelevantReasonsGroup>,
+    pub query: ResearchFeedbackQuery,
 }
 
 #[cfg(test)]
@@ -812,6 +1042,22 @@ mod tests {
             ResearchPaperRow::decl(&cfg),
             ResearchPapersQuery::decl(&cfg),
             ResearchPapersData::decl(&cfg),
+            ResearchPaperDetailMeta::decl(&cfg),
+            ResearchPaperMirrorVersion::decl(&cfg),
+            ResearchPaperMirror::decl(&cfg),
+            ResearchPaperDetailVerdict::decl(&cfg),
+            ResearchPaperPostedRow::decl(&cfg),
+            ResearchPaperFeedbackRow::decl(&cfg),
+            ResearchPaperDetailData::decl(&cfg),
+            ResearchDigestItem::decl(&cfg),
+            ResearchDigestQuery::decl(&cfg),
+            ResearchDigestData::decl(&cfg),
+            ResearchFeedbackStats::decl(&cfg),
+            ResearchProfileFeedbackStats::decl(&cfg),
+            ResearchNotRelevantReasonItem::decl(&cfg),
+            ResearchNotRelevantReasonsGroup::decl(&cfg),
+            ResearchFeedbackQuery::decl(&cfg),
+            ResearchFeedbackData::decl(&cfg),
         ];
         let mut out = String::from(
             "// Generated from crates/autobahn-server/src/web/app.rs by ts-rs. Do not edit.\n\

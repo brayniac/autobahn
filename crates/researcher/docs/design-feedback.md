@@ -104,7 +104,9 @@ proposed task as open.
 
 Task shape:
 
-- Title: `research: <paper title>` (truncated to fit).
+- Title: `research: <paper title>` (truncated to fit), or
+  `research: [<profile>] <paper title>` when more than one profile posts to
+  the project (below).
 - State `backlog`; priority 2 for a strong flag and 3 for a weak one, so a
   task's priority is the same whether it was strong when posted or raised
   later (below).
@@ -112,7 +114,9 @@ Task shape:
 - Body:
   - the arXiv link and the abstract;
   - the question: is this paper relevant to the project, and if so, to
-    which problem?
+    which problem? When more than one profile posts to the project the
+    question names the profile: "Is this paper relevant to KEY (profile
+    `paging`), and if so, to which of its problems?"
   - how to answer (below).
   - The body leaves out everything the judge wrote (mechanism sentence,
     verdict, reason, matched problems), so the lead's answer is not
@@ -122,6 +126,19 @@ Task shape:
     used for recall samples, which must look like flags.
 - Acceptance: "Labelled `relevant` or `not-relevant` and moved to done, with
   a one-sentence summary."
+
+The feedback design assumes one profile per project, so that a lead's answer
+labels exactly one profile ("Profiles and autobahn projects"). Two profiles
+posting to one project breaks that: the pair key is (paper, profile), so a
+paper both profiles flag gets two tasks, and a question about "the project"
+asks the lead about every problem in it, which weakens the profile's label.
+So when the run's plan maps more than one profile to the project, the task
+names the profile, in the title and in the question
+(`PostPlan::names_profile` in `src/post.rs`). The title keeps its
+`research: ` prefix, with the profile between it and the paper title, so a
+long title is the part cut to fit and `find` still recognises a lost task by
+the prefix. A project one profile posts to omits the profile from its title and
+question.
 
 A new table `posted (paper_id, profile, task_ref, kind, verdict, prompt,
 posted_at)` records each task, with `kind` either `flag` or `sample`, and

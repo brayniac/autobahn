@@ -1031,6 +1031,19 @@ fn summarize(paths: &[String]) -> String {
     }
 }
 
+#[cfg(test)]
+static FAIL_NEXT_SHOW_REF: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Make the next `git show-ref` invocation in `dir` fail with exit status 128,
+/// so tests can exercise a transient `show-ref` error without breaking
+/// `Repo::open` or a subsequent `show-ref` call.
+#[cfg(test)]
+pub(crate) fn fail_next_show_ref(dir: &Path) {
+    let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    FAIL_NEXT_SHOW_REF.lock().unwrap().insert(key);
+}
+
 async fn run_output(
     dir: &Path,
     args: &[&str],
@@ -1040,6 +1053,18 @@ async fn run_output(
     hooks_path: Option<&Path>,
     input: Option<&str>,
 ) -> Result<std::process::Output> {
+    #[cfg(test)]
+    if args.first() == Some(&"show-ref") {
+        let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if FAIL_NEXT_SHOW_REF.lock().unwrap().remove(&key) {
+            use std::os::unix::process::ExitStatusExt;
+            return Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(128 << 8),
+                stdout: Vec::new(),
+                stderr: b"fatal: injected show-ref failure\n".to_vec(),
+            });
+        }
+    }
     let mut cmd = Command::new("git");
     if let Some(h) = hooks_path {
         let mut kv = std::ffi::OsString::from("core.hooksPath=");
