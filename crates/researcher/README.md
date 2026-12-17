@@ -912,9 +912,14 @@ researcher --instance /var/lib/researcher serve
   and 200 at a time, with `?page=N`. Sort and page links keep every other
   parameter; a new sort or filter starts again at page 1. An unknown
   parameter, or a bad value of any of them, answers 400 saying why; so
-  does a `project` that is no profile's key or name, a `q` whose
-  `%XX` is not exactly two ASCII hex digits or decodes to a NUL, and an
-  `until` past 9998-12-31.
+  does a `project` that is no profile's key or name, and a name or value
+  with a `%` not followed by exactly two ASCII hex digits or one that
+  decodes to a NUL.
+- A judgement row whose `matches` is not a JSON array of strings is left
+  out of the page, the totals and the table. `/` and `/day/<date>` say
+  "N flags left out: unreadable `matches`", and the log names the first
+  such row; `/api/v1/overview` and `/api/v1/day/{date}` leave it out
+  without saying so.
 - A flag awaits a task when `match post` would create one for it (see
   Posting flags to autobahn): its profile has an `autobahn` key, it has no
   task yet, and no digest dated before `[autobahn] post_from` reported the
@@ -942,8 +947,7 @@ The pages reload every 30 seconds (a meta refresh), except `/` with a
 filter, sort or page parameter, so a filtered view stays put. Without a
 model, they answer 503 saying how to set one; without the profiles
 directory, 500. A date outside the years 1000 to 9999, or one that is not
-`YYYY-MM-DD`, answers 400; on `/`, an `until` past 9998-12-31 also
-answers 400. A panic while answering one request answers
+`YYYY-MM-DD`, answers 400. A panic while answering one request answers
 that request with 500 and leaves the worker thread serving. `/stream`
 works either way.
 

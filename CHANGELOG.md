@@ -9,19 +9,20 @@ package when that version is new.
 
 ### Fixed
 
-- researcher 0.9.6: `researcher serve` query decoding and the progress
-  pages' `until` parameter (AB-567). A `%` in a query name or value must
-  now be followed by exactly two ASCII hex digits: before, `u8::from_str_radix`
-  accepted a leading sign, so `%+1` decoded to a NUL byte and answered 200,
-  and `%00` put a NUL into the `q` input. A decoded NUL byte is now
-  refused; `%+1`, `%0`, `%zz` and `%00` each answer 400. `until` is capped
-  at 9998-12-31: on 9999-12-31 the exclusive upper bound formatted as
-  `+10000-01-01`, which sorts below every stored `submitted` and zeroed
-  every count; an `until` past the cap answers 400. A judgement row whose
-  `matches` is not a JSON array of strings no longer makes `/` answer 500:
-  the row is skipped, counted and logged as a warning. The papers heatmap
-  heading is now "Papers per submission day" (it counts papers by v1
-  submission day, not by ingest).
+- researcher 0.9.6: `researcher serve` answers 400 for a `%` in a query name
+  or value that is not followed by exactly two ASCII hex digits, on `/`,
+  `/papers` and `/api/v1`. `%+1` used to decode to the byte 0x01 and
+  answer 200 (AB-567).
+- researcher 0.9.6: `researcher serve` answers 400 for a query value that
+  decodes to a NUL byte (`%00`) on `/`, `/papers` and `/api/v1` (AB-567).
+- researcher 0.9.6: a judgement row whose `matches` is not a JSON array of
+  strings no longer makes `/`, `/day/<date>`, `/api/v1/overview` and
+  `/api/v1/day/{date}` answer 500. The row is left out and a warning names
+  the first such row. `/` and `/day/<date>` say how many flags were left
+  out; the two API routes leave the row out without saying so (AB-567).
+- researcher 0.9.6: the papers heatmap on `/` is headed "Papers per
+  submission day", since it counts papers by v1 submission day, not by
+  ingest. The web UI's `/research` heading says the same (AB-567).
 
 ## 0.1.30 - 2026-12-17
 

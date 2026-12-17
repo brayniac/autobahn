@@ -978,8 +978,6 @@ fn bad_table_parameters_answer_400() {
         ("q=%+1", "bad percent-encoding"),
         ("q=%0", "bad percent-encoding"),
         ("q=%00", "NUL byte"),
-        // `until` is capped at 9998-12-31.
-        ("until=9999-12-31", "until must be at most 9998-12-31"),
         ("days=14", "unknown parameter"),
     ] {
         let (status, html) = get(&server, &format!("/?{query}"));
@@ -1029,6 +1027,65 @@ fn a_malformed_matches_row_is_skipped() {
             .any(|r| r.paper == "2612.00003" && r.profile == "netstack"),
         "{html}"
     );
+    // The page says one flag was left out; the good baseline does not.
+    assert!(
+        html.contains("1 flag left out: unreadable <code>matches</code>"),
+        "{html}"
+    );
+    // The day page answers 200 and says so too.
+    let (status, day) = get(&server, "/day/2026-12-01");
+    assert_eq!(status, 200, "{day}");
+    assert!(
+        day.contains("1 flag left out: unreadable <code>matches</code>"),
+        "{day}"
+    );
+    assert!(!day.contains("2612.00003"), "{day}");
+}
+
+/// The last day of year 9999 is accepted: the upper bound is `{until}~`,
+/// so a paper and a flag of 9999-12-30 are counted.
+#[test]
+fn until_the_last_day_counts_the_day_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path());
+    let db = dir.path().join("r.db");
+    let prompts_dir = dir.path().join("profiles");
+    let pk = judge::load_prompts(&prompts_dir, &[])
+        .unwrap()
+        .into_iter()
+        .find(|p| p.profile == "netstack")
+        .unwrap()
+        .hash;
+    let c = Connection::open(&db).unwrap();
+    paper(&c, "9912.00001", "9999-12-30", "Far future", false, true);
+    judgement(
+        &c,
+        "9912.00001",
+        "netstack",
+        MODEL,
+        &pk,
+        "strong",
+        &["x"],
+        "2026-12-05T00:00:00Z",
+    );
+    drop(c);
+    let (status, html) = get(&server, "/?until=9999-12-31&weeks=1");
+    assert_eq!(status, 200, "{html}");
+    let (_, papers, _) = cell(&html, "papers", "9999-12-30");
+    assert_eq!(papers, 1, "{html}");
+    let (_, flags, _) = cell(&html, "flags", "9999-12-30");
+    assert_eq!(flags, 1, "{html}");
+    assert!(html.contains("9912.00001"), "{html}");
+}
+
+/// The papers heatmap heading counts by submission day, not by ingest.
+#[test]
+fn papers_heading_says_submission_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path());
+    let html = page(&server, "/");
+    assert!(html.contains("Papers per submission day"), "{html}");
+    assert!(!html.contains("ingested"), "{html}");
 }
 
 #[test]

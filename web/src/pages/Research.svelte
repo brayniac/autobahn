@@ -98,7 +98,7 @@
   }
 
   const papersMap: ResearchHeatmapSpec = {
-    title: "Papers ingested per day",
+    title: "Papers per submission day",
     unit: "papers",
     metric: (d) => d.papers,
   };

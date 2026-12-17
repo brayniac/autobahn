@@ -81,7 +81,7 @@ against the tree on 2026-12-16.
       papers` for an index scan instead of scanning the full table).
     - Two inline SVG calendar heatmaps via `heatmap::grid`
       (`crates/researcher/src/heatmap.rs`, ported from `web/src/lib/heatmap.ts`):
-      papers ingested per day and flags per day over `weeks` (`DEFAULT_WEEKS =
+      papers per submission day and flags per day over `weeks` (`DEFAULT_WEEKS =
       26`, `MAX_WEEKS = 156`) ending at `until` (default today UTC). Squares
       link to `/day/<YYYY-MM-DD>` with tooltips showing papers, judged/expected
       pairs, strong/weak counts, and harvest state (`Final`, `Pending`,

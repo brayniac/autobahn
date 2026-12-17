@@ -267,17 +267,7 @@ pub fn parse_days_query(query: &str) -> Result<DaysQuery> {
                     .with_context(|| format!("weeks must be a whole number from 1: {v:?}"))?;
                 q.weeks_given = true;
             }
-            "until" => {
-                let d = parse_day(&v)?;
-                // `before` is `{until}~`, a string compared against the
-                // stored `submitted` timestamps: on 9999-12-31 it formats
-                // as `+10000-01-01~`, which sorts below every stored
-                // timestamp and zeroes every count, so it is refused.
-                if d > NaiveDate::from_ymd_opt(9998, 12, 31).expect("valid date") {
-                    bail!("until must be at most 9998-12-31: {v:?}");
-                }
-                q.until = Some(d);
-            }
+            "until" => q.until = Some(parse_day(&v)?),
             "sort" => {
                 q.sort = set
                     .map(|s| {
@@ -746,9 +736,9 @@ fn flags(
     model: &str,
     profiles: &[LoadedProfile],
     range: Option<(&str, &str)>,
-) -> Result<Vec<Flag>> {
+) -> Result<(Vec<Flag>, usize)> {
     if profiles.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let current = current_prompts(profiles);
     // Every day: the judgements_flags index finds the flags, a few
@@ -786,6 +776,7 @@ fn flags(
     })?;
     let mut out = Vec::new();
     let mut bad_matches = 0usize;
+    let mut first_bad: Option<String> = None;
     for row in rows {
         let (
             submitted,
@@ -805,9 +796,15 @@ fn flags(
         // A row whose `matches` is not a JSON array of strings is skipped
         // and counted, so one bad row does not fail the whole page; the
         // count is logged as a warning.
-        let Ok(matches) = serde_json::from_str::<Vec<String>>(&matches) else {
-            bad_matches += 1;
-            continue;
+        let matches = match serde_json::from_str::<Vec<String>>(&matches) {
+            Ok(m) => m,
+            Err(e) => {
+                bad_matches += 1;
+                if first_bad.is_none() {
+                    first_bad = Some(format!("{paper_id} {profile}: {e}"));
+                }
+                continue;
+            }
         };
         out.push(Flag {
             day: day_of(&submitted)?,
@@ -821,13 +818,14 @@ fn flags(
             task_ref,
         });
     }
-    if bad_matches > 0 {
+    if let Some(first) = first_bad {
         tracing::warn!(
             bad_matches,
-            "judgement rows with unparseable matches skipped"
+            first,
+            "judgement rows with unparseable matches skipped (paper, profile, error of the first)"
         );
     }
-    Ok(out)
+    Ok((out, bad_matches))
 }
 
 /// Highlight order: most matches first, then most recently judged, then
@@ -1329,6 +1327,9 @@ pub(crate) struct OverviewData {
     pub(crate) window_weeks: i64,
     pub(crate) days: Vec<DayRow>,
     pub(crate) flags: FlagPage,
+    /// Flags left out because their `matches` could not be read. Shown on
+    /// the HTML page only; the JSON API leaves such rows out silently.
+    pub(crate) skipped_flags: usize,
 }
 
 fn awaiting_for_context(
@@ -1399,7 +1400,7 @@ pub(crate) fn overview_data(
     let stored = papers_stored(db).map_err(fail)?;
     let judged =
         judged_per_day(db, ctx.model, &ctx.profiles, &from.to_string(), &before).map_err(fail)?;
-    let all = flags(db, ctx.model, &ctx.profiles, None).map_err(fail)?;
+    let (all, skipped_flags) = flags(db, ctx.model, &ctx.profiles, None).map_err(fail)?;
     let awaiting = awaiting_for_context(db, portal, &ctx, now.date_naive()).map_err(fail)?;
     let logs = set_logs(db).map_err(fail)?;
     let act = activity(db, now, &ctx.profiles, ctx.excluded_active).map_err(fail)?;
@@ -1554,6 +1555,7 @@ pub(crate) fn overview_data(
             order,
             items,
         },
+        skipped_flags,
     })
 }
 
@@ -1593,6 +1595,7 @@ fn days_page(
             " Does not reload while the table is filtered, sorted or paged.".to_string()
         },
     );
+    skipped_line(&mut h, data.skipped_flags);
 
     // Totals.
     h.push_str("<section class=volume>\n<h2>Volume</h2>\n<p class=totals>");
@@ -1988,6 +1991,8 @@ pub(crate) struct DayData {
     pub(crate) activity: ActivityData,
     pub(crate) day_summary: DayRow,
     pub(crate) groups: Vec<DayGroup>,
+    /// As `OverviewData::skipped_flags`.
+    pub(crate) skipped_flags: usize,
 }
 
 /// Query and group all flags for one submission day.
@@ -2004,7 +2009,7 @@ pub(crate) fn day_data(
         .ok_or(OutOfRange)?;
     let since = day.to_string();
     let before = format!("{day}~");
-    let mut all = flags(db, ctx.model, &ctx.profiles, Some((&since, &before)))?;
+    let (mut all, skipped_flags) = flags(db, ctx.model, &ctx.profiles, Some((&since, &before)))?;
     all.sort_by(|a, b| {
         a.profile
             .cmp(&b.profile)
@@ -2112,6 +2117,7 @@ pub(crate) fn day_data(
         activity: ActivityData::from_activity(act, remaining),
         day_summary,
         groups,
+        skipped_flags,
     })
 }
 
@@ -2132,6 +2138,7 @@ fn day_page(db: &Db, portal: &Portal, day: NaiveDate, now: DateTime<Utc>) -> Res
         esc(&data.model),
         data.profiles_count,
     );
+    skipped_line(&mut h, data.skipped_flags);
     if data.groups.is_empty() {
         h.push_str("<p>No strong or weak flags.</p>\n");
     }
@@ -2148,6 +2155,17 @@ fn day_page(db: &Db, portal: &Portal, day: NaiveDate, now: DateTime<Utc>) -> Res
     }
     h.push_str("</body>\n</html>\n");
     Ok(h)
+}
+
+/// A line saying how many flags were left out of the page, when any were.
+fn skipped_line(h: &mut String, n: usize) {
+    if n > 0 {
+        let _ = writeln!(
+            h,
+            "<p class=skipped>{n} {} left out: unreadable <code>matches</code></p>",
+            if n == 1 { "flag" } else { "flags" }
+        );
+    }
 }
 
 fn flag_item(h: &mut String, f: &FlagEntry) {
@@ -2316,17 +2334,13 @@ mod tests {
             "q=%g1",
             "q=%4",
             "q=%",
-            // `until` is capped at 9998-12-31: on 9999-12-31 the exclusive
-            // upper bound formats as `+10000-01-01`, which sorts below every
-            // stored `submitted` and zeroes every count.
-            "until=9999-12-31",
             "until=10000-01-01",
         ] {
             assert!(parse_days_query(bad).is_err(), "{bad}");
         }
-        // The cap's edge: 9998-12-31 is the last accepted `until`.
-        let q = parse_days_query("until=9998-12-31").unwrap();
-        assert_eq!(q.until, NaiveDate::from_ymd_opt(9998, 12, 31));
+        // The last day is accepted: the upper bound is `{until}~`.
+        let q = parse_days_query("until=9999-12-31").unwrap();
+        assert_eq!(q.until, NaiveDate::from_ymd_opt(9999, 12, 31));
     }
 
     #[test]
