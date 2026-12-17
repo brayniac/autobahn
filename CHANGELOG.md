@@ -57,6 +57,15 @@ package when that version is new.
 
 ### Fixed
 
+- autobahn-client: a dispatched worker that exited normally could be recorded
+  as `timed_out` (`worker timed out: ...; it exited after SIGTERM`), in
+  0.1.10 to 0.1.29, when a slow `git rev-parse` progress check overran the
+  check interval or the worker exited during the deadline's final progress
+  check (and during recovery's worker watch in 0.1.27 to 0.1.29). The
+  supervisor now reaps an exited worker before ready timers or stop actions,
+  races each progress check against worker exit, resets the check interval
+  after a probe completes, and re-checks worker liveness before recording a
+  recovery timeout (AB-1235).
 - autobahn-server: `project-merge` keeps a key merged into the source naming
   its workstream when the source is itself merged (0.1.27–0.1.29). Merging OLD
   into NEW wrote `workstream_slug_aliases` rows for OLD's workstreams; merging
