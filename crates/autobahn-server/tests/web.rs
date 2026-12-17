@@ -2703,7 +2703,7 @@ const SECRET_TOKENS: &str = "7777777";
 /// The CSP every UI response carries, written out so a change to the
 /// constant in `src/web/mod.rs` fails the test.
 const WANT_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+    connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// The new pages and JSON endpoints.
 const USAGE_PAGES: [&str; 3] = ["/usage", "/", "/p/WEB"];
@@ -4858,4 +4858,94 @@ async fn overview_shows_memory_activations_without_user_description_and_outside_
     clock.advance(14 * DAY + 10_000);
     let after = json(&w, "/overview.json").await;
     assert!(after["memory_activations"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn overview_json_reflects_task_claim_and_move_to_review_with_connect_src_csp() {
+    let clock = Clock::manual(1_800_000_000_000);
+    let svc = Service::open_with_clock("sqlite::memory:", clock.clone())
+        .await
+        .unwrap();
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    let (worker, _) = svc.create_token("alice", Some("pi"), "").await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "WEB", "Website", "", None)
+        .await
+        .unwrap();
+    let ref_id = task(
+        &svc,
+        &alice,
+        NewTask {
+            project: "WEB".into(),
+            title: "Live overview check".into(),
+            state: Some(TaskState::Ready),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let app = api::router(
+        svc.clone(),
+        api::Config {
+            allowed_hosts: vec![],
+            metrics_exclude_projects: vec![],
+            ui_exclude_projects: vec![],
+            researcher_url: None,
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let w = World {
+        base,
+        svc: svc.clone(),
+        token: String::new(),
+    };
+
+    // Initial state: Ready, and both `/` and `/overview.json` carry exact WANT_CSP.
+    for path in ["/", "/overview.json?days=30"] {
+        let (status, headers, _) = fetch(&w, path).await;
+        assert_eq!(status, 200, "{path}");
+        assert_eq!(
+            headers
+                .get("content-security-policy")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            WANT_CSP,
+            "{path}"
+        );
+    }
+    let before = json(&w, "/overview.json?days=30").await;
+    let row = &before["projects"][0];
+    assert_eq!(row["badge"]["label"], "Ready");
+    assert_eq!(row["badge"]["class"], "ready");
+    assert_eq!(row["ready"], 1);
+    assert_eq!(row["in_progress"], 0);
+    assert_eq!(row["review"], 0);
+
+    // Claiming the task updates `/overview.json` to Moving / in_progress = 1.
+    clock.advance(120_000);
+    svc.claim_task(&worker, &ref_id, None, None).await.unwrap();
+    let claimed = json(&w, "/overview.json?days=30").await;
+    let row = &claimed["projects"][0];
+    assert_eq!(row["badge"]["label"], "Moving");
+    assert_eq!(row["badge"]["class"], "moving");
+    assert_eq!(row["ready"], 0);
+    assert_eq!(row["in_progress"], 1);
+    assert_eq!(row["review"], 0);
+
+    // Releasing the task to review updates `/overview.json` to With lead / review = 1.
+    clock.advance(120_000);
+    svc.release_task(&worker, &ref_id, Some(TaskState::Review), None, None, false)
+        .await
+        .unwrap();
+    let in_review = json(&w, "/overview.json?days=30").await;
+    let row = &in_review["projects"][0];
+    assert_eq!(row["badge"]["label"], "With lead");
+    assert_eq!(row["badge"]["class"], "with-lead");
+    assert_eq!(row["in_progress"], 0);
+    assert_eq!(row["review"], 1);
+    assert_eq!(row["attention"], 1);
 }

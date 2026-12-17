@@ -3,12 +3,128 @@
   import Heatmap from "../lib/Heatmap.svelte";
   import { projectHref } from "../lib/data";
   import { costSummary } from "../lib/format";
+  import {
+    OVERVIEW_REFRESH_MS,
+    formatUpdatedUtc,
+    isOverviewData,
+  } from "../lib/overviewRefresh";
   import type { OverviewData } from "../lib/types/api";
 
   let { data }: { data: OverviewData } = $props();
 
   // The periods the page offers; the server clamps any ?days= to 1..=365.
   const OFFERED_DAYS = [7, 30, 90, 365];
+
+  // Current snapshot rendered on the page: follows the initial prop and
+  // updates in place on each successful poll of `/overview.json`.
+  let current = $derived(data);
+  let lastUpdated = $state<Date>(new Date());
+  let refreshState = $state<"ok" | "stale" | "expired">("ok");
+  let retryRefresh: (() => void) | null = null;
+
+  $effect(() => {
+    const days = data.period.days;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    let inFlight = false;
+    let disposed = false;
+    let wasHidden = document.visibilityState === "hidden";
+    let controller: AbortController | null = null;
+
+    function stopTimer() {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    }
+
+    function startTimer() {
+      if (disposed || timer !== null || document.visibilityState === "hidden") {
+        return;
+      }
+      timer = setInterval(() => {
+        void poll();
+      }, OVERVIEW_REFRESH_MS);
+    }
+
+    async function poll() {
+      if (disposed || inFlight) {
+        return;
+      }
+      inFlight = true;
+      const abort = new AbortController();
+      controller = abort;
+      try {
+        const res = await fetch(`/overview.json?days=${days}`, {
+          cache: "no-store",
+          credentials: "same-origin",
+          headers: { Accept: "application/json" },
+          signal: abort.signal,
+        });
+        if (disposed) return;
+        if (res.status === 401) {
+          stopTimer();
+          refreshState = "expired";
+          return;
+        }
+        if (!res.ok) {
+          refreshState = "stale";
+          startTimer();
+          return;
+        }
+        const parsed: unknown = await res.json();
+        if (disposed) return;
+        if (!isOverviewData(parsed)) {
+          refreshState = "stale";
+          startTimer();
+          return;
+        }
+        current = parsed;
+        lastUpdated = new Date();
+        refreshState = "ok";
+        startTimer();
+      } catch {
+        if (disposed) return;
+        refreshState = "stale";
+        startTimer();
+      } finally {
+        if (controller === abort) {
+          controller = null;
+        }
+        inFlight = false;
+      }
+    }
+
+    function onVisibilityChange() {
+      if (document.visibilityState === "hidden") {
+        wasHidden = true;
+        stopTimer();
+        return;
+      }
+      if (!wasHidden) {
+        return;
+      }
+      wasHidden = false;
+      if (refreshState !== "expired") {
+        startTimer();
+      }
+      void poll();
+    }
+
+    retryRefresh = () => {
+      void poll();
+    };
+
+    startTimer();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    return () => {
+      disposed = true;
+      retryRefresh = null;
+      stopTimer();
+      controller?.abort();
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  });
 </script>
 
 <svelte:head>
@@ -17,7 +133,17 @@
 
 <Layout>
   <h1>Projects</h1>
-  {#if data.projects.length === 0}
+  {#if refreshState === "stale"}
+    <p class="refresh-note muted" role="status">
+      Update failed — last updated {formatUpdatedUtc(lastUpdated)} (stale).
+    </p>
+  {:else if refreshState === "expired"}
+    <p class="refresh-note muted" role="alert">
+      Session expired — last updated {formatUpdatedUtc(lastUpdated)}.
+      <button type="button" onclick={() => retryRefresh?.()}>Retry</button>
+    </p>
+  {/if}
+  {#if current.projects.length === 0}
     <p class="muted">No projects.</p>
   {:else}
     <div class="scroll-x">
@@ -37,12 +163,12 @@
             >
               Attention
             </th><th> Last activity </th><th class="n">
-              Spend {data.period.days} d (USD)
+              Spend {current.period.days} d (USD)
             </th>
           </tr>
         </thead>
         <tbody>
-          {#each data.projects as r (r.key)}
+          {#each current.projects as r (r.key)}
             <tr>
               <td>
                 <a href={projectHref(r.key)} title={r.customer}>{r.key}</a>
@@ -75,18 +201,18 @@
     <p class="period muted">
       Spend period:
       {#each OFFERED_DAYS as d (d)}
-        {#if d === data.period.days}
+        {#if d === current.period.days}
           <strong>{d} days</strong>
         {:else}
           <a href="/?days={d}">{d} days</a>
         {/if}
       {/each}
-      {data.period.from} to {data.period.to} (UTC). Breakdown on
-      <a href="/usage?days={data.period.days}">Usage</a>.
+      {current.period.from} to {current.period.to} (UTC). Breakdown on
+      <a href="/usage?days={current.period.days}">Usage</a>.
     </p>
   {/if}
 
-  {#if data.memory_activations.length > 0}
+  {#if current.memory_activations.length > 0}
     <section class="activations">
       <h2>Recent memory activations</h2>
       <p class="muted">
@@ -103,7 +229,7 @@
             </tr>
           </thead>
           <tbody>
-            {#each data.memory_activations as a (a.memory_ids.join(",") + ":" + a.at + ":" + a.route)}
+            {#each current.memory_activations as a (a.memory_ids.join(",") + ":" + a.at + ":" + a.route)}
               <tr>
                 <td title={a.at}>{a.age}</td>
                 <td>
@@ -139,7 +265,7 @@
 
   <section>
     <h2>Activity, completions and spend</h2>
-    <Heatmap data={data.heatmaps} />
+    <Heatmap data={current.heatmaps} />
     <p class="muted">
       Each square is one UTC day over the last 365 days. Activity: events
       recorded about the project, its tasks or its docs. Completed: events that
@@ -147,13 +273,15 @@
       attempts, reviews and lead windows on the day they were recorded (a lead
       window on the day of its last message).
     </p>
-    <p class="muted">Across every project listed above. {data.heatmaps.note}</p>
-    <p class="muted">{data.heatmaps.not_covered}</p>
+    <p class="muted">
+      Across every project listed above. {current.heatmaps.note}
+    </p>
+    <p class="muted">{current.heatmaps.not_covered}</p>
   </section>
 
   <p class="muted">
-    Data as JSON: <a href="/overview.json?days={data.period.days}">
-      /overview.json?days={data.period.days}
+    Data as JSON: <a href="/overview.json?days={current.period.days}">
+      /overview.json?days={current.period.days}
     </a>.
   </p>
 </Layout>
