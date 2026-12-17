@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Tests for .autobahn/pre-handoff: each check has a passing and a failing case
-# in a temporary repository. Each check is also mutation-checked: with the
-# check's call removed from a copy of the script, its failing case must stop
-# reporting, which shows the case fails for the right reason.
+# in a temporary repository. Each check is also mutation-checked: a copy of
+# the script with the check removed or weakened must make a named case fail,
+# which shows the case fails for the right reason. A mutation whose pattern
+# matches nothing stops the test with an error.
 #
 # Run: bash scripts/test-pre-handoff
 # The cargo cases are skipped when cargo is not installed.
@@ -66,6 +67,16 @@ run() { # runs the script under test; sets OUT and RC
   OUT=$(PRE_HANDOFF_SKIP_CARGO=${SKIP_CARGO-1} CARGO_TARGET_DIR=$T/target bash "$SCRIPT" "$@" 2>&1)
   RC=$?
 }
+in_base() { # <function> [message...]: run the function in a new base commit
+  git checkout -q main
+  "$1"
+  git add -A
+  shift
+  git commit -q -m "${1:-base 2}" ${2:+-m "$2"}
+  git update-ref refs/remotes/origin/main HEAD
+  git checkout -q -B work
+}
+base_bad_fmt() { printf 'pub fn bad()   {  }\n' >>crates/a/src/lib.rs; }
 commit() { git add -A && git commit -q -m "${1:-work}"; }
 reports() { printf '%s\n' "$OUT" | grep -q -- "$1"; }
 
@@ -112,8 +123,8 @@ case_docs_waived() { # prints the reason and passes
   git commit -q -m 'Tidy a comment' -m 'Journal: not needed, because it is a single-file mechanical change' \
     -m 'Changelog: not needed, because no behaviour changes'
   run
-  reports 'journal: not needed, because it is a single-file mechanical change' &&
-    reports 'changelog: not needed, because no behaviour changes' && [ "$RC" -eq 0 ]
+  reports 'journal: not needed (commit [0-9a-f]*), because it is a single-file mechanical change' &&
+    reports 'changelog: not needed (commit [0-9a-f]*), because no behaviour changes' && [ "$RC" -eq 0 ]
 }
 case_docs_waiver_without_reason() {
   new_repo
@@ -198,13 +209,13 @@ case_cargo_pass() {
   SKIP_CARGO= run
   ! reports 'fmt:' && ! reports 'clippy:' && [ "$RC" -eq 0 ]
 }
-case_cargo_not_run_without_rs() {
+case_cargo_not_run_without_rs() { # the base has badly formatted Rust
   new_repo
+  in_base base_bad_fmt
   echo more >>wrap.md
   commit
-  # A broken crate is not checked when no Rust file changed.
   SKIP_CARGO= run
-  [ "$RC" -eq 0 ]
+  [ "$RC" -eq 0 ] && ! reports 'fmt:'
 }
 case_all_reported() { # every problem is reported, not only the first
   new_repo
@@ -223,19 +234,199 @@ case_base_arg() { # a base given as an argument
   [ "$RC" -eq 0 ]
 }
 
+# More cases: where the change is, and how it is made.
+case_docs_untracked_src() {
+  new_repo
+  printf 'pub fn z() {}\n' >crates/a/src/extra.rs
+  run
+  reports 'journal: crates/\*/src changed' && [ "$RC" -eq 1 ]
+}
+case_docs_unstaged_src() {
+  new_repo
+  src_change
+  run
+  reports 'journal: crates/\*/src changed' && [ "$RC" -eq 1 ]
+}
+case_docs_deleted_src() {
+  new_repo
+  in_base add_extra
+  git rm -q crates/a/src/extra.rs
+  commit
+  run
+  reports 'journal: crates/\*/src changed' && reports 'changelog: crates/\*/src changed'
+}
+add_extra() { printf 'pub fn z() {}\n' >crates/a/src/extra.rs; }
+case_docs_symlinked_src() { # a file replaced by a symlink is a type change
+  new_repo
+  rm crates/a/src/lib.rs
+  ln -s ../../../wrap.md crates/a/src/lib.rs
+  commit
+  run
+  reports 'journal: crates/\*/src changed' && [ "$RC" -eq 1 ]
+}
+case_docs_other_crate_file() {
+  new_repo
+  mkdir -p crates/b/src
+  printf 'pub fn u() {}\n' >crates/b/src/util.rs
+  commit
+  run
+  reports 'journal: crates/\*/src changed' && [ "$RC" -eq 1 ]
+}
+case_docs_deleted_journal() { # deleting an entry is a journal change
+  new_repo
+  src_change
+  echo '- c' >>CHANGELOG.md
+  git rm -q docs/journal/2026-01-01-old.md
+  commit
+  run
+  ! reports 'journal:'
+}
+case_docs_subdir() {
+  new_repo
+  add_entry open
+  commit
+  cd crates/a/src || return 1
+  run
+  reports 'journal-index: docs/journal/2026-02-02-new.md has no row' && [ "$RC" -eq 1 ]
+}
+case_docs_subdir_untracked() { # untracked files outside the current directory
+  new_repo
+  printf 'pub fn z() {}\n' >crates/a/src/extra.rs
+  cd docs || return 1
+  run
+  reports 'journal: crates/\*/src changed'
+}
+case_docs_nonascii() {
+  new_repo
+  printf -- '---\nstatus: open\n---\n\n# New\n' >"docs/journal/2026-02-02-café.md"
+  commit
+  run
+  reports 'journal-index: docs/journal/2026-02-02-café.md has no row' && [ "$RC" -eq 1 ]
+}
+case_base_moved() { # the base branch moved ahead of the merge base
+  new_repo
+  git checkout -q main
+  add_extra
+  git add -A
+  git commit -q -m 'main moves'
+  git update-ref refs/remotes/origin/main HEAD
+  git checkout -q work
+  echo more >>wrap.md
+  commit
+  run
+  ! reports 'journal:' && [ "$RC" -eq 0 ]
+}
+case_no_base() {
+  new_repo
+  run nosuchbase
+  [ "$RC" -eq 2 ] && reports 'pass a base'
+}
+case_waiver_in_base_history() { # a waiver before the merge base does not count
+  new_repo
+  in_base base_nothing 'Old' 'Journal: not needed, because it was old
+Changelog: not needed, because it was old'
+  src_change
+  commit
+  run
+  reports 'journal: crates/\*/src changed' && reports 'changelog: crates/\*/src changed'
+}
+base_nothing() { echo x >>wrap.md; }
+case_waiver_older_commit() { # a waiver in an older commit of the branch counts
+  new_repo
+  src_change
+  git add -A
+  git commit -q -m 'Tidy' -m 'Journal: not needed, because tidy
+Changelog: not needed, because tidy'
+  echo more >>wrap.md
+  commit 'wrap'
+  run
+  reports 'journal: not needed (commit [0-9a-f]*), because tidy' && [ "$RC" -eq 0 ]
+}
+
+# journal index, more
+case_index_no_front_matter() {
+  new_repo
+  printf '# New\n' >docs/journal/2026-02-02-new.md
+  echo '| 2026-02-02 | [New](2026-02-02-new.md) | shipped | none |' >>docs/journal/README.md
+  commit
+  run
+  reports "has status '' but" && [ "$RC" -eq 1 ]
+}
+case_index_first_letter() {
+  new_repo
+  add_entry shipped
+  echo '| 2026-02-02 | [New](2026-02-02-new.md) | superseded | none |' >>docs/journal/README.md
+  commit
+  run
+  reports "has status 'shipped' but its row.*shows 'superseded'"
+}
+case_index_prefix() {
+  new_repo
+  add_entry open
+  echo '| 2026-02-02 | [New](2026-02-02-new.md) | opened | none |' >>docs/journal/README.md
+  commit
+  run
+  reports "has status 'open' but its row.*shows 'opened'"
+}
+case_index_row_without_link() {
+  new_repo
+  add_entry open
+  echo '| 2026-02-02 | Other | open | see 2026-02-02-new.md |' >>docs/journal/README.md
+  commit
+  run
+  reports 'journal-index: docs/journal/2026-02-02-new.md has no row' && [ "$RC" -eq 1 ]
+}
+
+# cargo, more
+case_cargo_deleted_rs() { # deleting a .rs file runs cargo
+  new_repo
+  in_base add_example
+  in_base base_bad_fmt
+  git rm -q crates/a/examples/e.rs
+  commit
+  SKIP_CARGO= run
+  reports 'fmt:' && [ "$RC" -eq 1 ]
+}
+add_example() { mkdir -p crates/a/examples; printf 'fn main() {}\n' >crates/a/examples/e.rs; }
+# A path dependency outside the workspace is formatted only by `cargo fmt --all`.
+add_outside_dep() {
+  mkdir -p src "$T/dep-fmt/src"
+  printf '[package]\nname = "root"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\ndep-fmt = { path = "../dep-fmt" }\n\n[workspace]\nmembers = ["crates/a"]\nresolver = "2"\n' >Cargo.toml
+  printf 'pub fn r() -> bool {\n    true\n}\n' >src/lib.rs
+  printf '[package]\nname = "dep-fmt"\nversion = "0.1.0"\nedition = "2021"\n' >"$T/dep-fmt/Cargo.toml"
+  printf 'pub fn bad()   {  }\n' >"$T/dep-fmt/src/lib.rs"
+  cargo generate-lockfile --offline -q 2>/dev/null
+}
+case_fmt_path_dep() { # needs fmt --all
+  new_repo
+  in_base add_outside_dep
+  rs_change 'pub fn h() -> bool {
+    false
+}'
+  doc_files
+  commit
+  SKIP_CARGO= run
+  reports 'fmt:' && [ "$RC" -eq 1 ]
+}
+case_clippy_test_code() { # needs --all-targets
+  new_repo
+  printf '\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        let v: Vec<u8> = Vec::new();\n        assert!(v.len() == 0);\n    }\n}\n' >>crates/a/src/lib.rs
+  doc_files
+  commit
+  SKIP_CARGO= run
+  reports 'clippy:' && ! reports 'fmt:' && [ "$RC" -eq 1 ]
+}
+
 t() { # <name> <case function>
   if "$2"; then report PASS "$1"; else report FAIL "$1"; echo "$OUT" | sed 's/^/    /'; fi
 }
 
-# A mutated copy of the script with the call to check $1 removed.
-mutant() {
-  sed "s/^$1\$/true/" "$REAL" >"$T/mutant"
-  if cmp -s "$REAL" "$T/mutant"; then echo "mutant of $1 is identical to the script"; exit 2; fi
+# mut <name> <sed script> <case>: the case must fail on the mutated script.
+mut() {
+  sed -e "$2" "$REAL" >"$T/mutant"
+  if cmp -s "$REAL" "$T/mutant"; then echo "mutation '$1' matches nothing in the script"; exit 2; fi
   SCRIPT=$T/mutant
-}
-m() { # <name> <check function name> <case function>: the case must fail on the mutant
-  mutant "$2"
-  if "$3"; then report FAIL "mutation: $1 (case still passes without the check)"; else report PASS "mutation: $1"; fi
+  if "$3"; then report FAIL "mutation: $1 (case $3 still passes)"; else report PASS "mutation: $1"; fi
   SCRIPT=$REAL
 }
 
@@ -249,26 +440,67 @@ t 'docs: CHANGELOG change alone leaves the journal reported' case_docs_changelog
 t 'docs: "not needed, because" waiver is printed and passes' case_docs_waived
 t 'docs: waiver without a reason is reported' case_docs_waiver_without_reason
 t 'docs: no src change requires nothing' case_docs_no_src
+t 'docs: untracked source' case_docs_untracked_src
+t 'docs: unstaged source' case_docs_unstaged_src
+t 'docs: deleted source' case_docs_deleted_src
+t 'docs: source replaced by a symlink' case_docs_symlinked_src
+t 'docs: source in another crate and file' case_docs_other_crate_file
+t 'docs: deleted journal entry counts as a journal change' case_docs_deleted_journal
+t 'docs: run from a subdirectory' case_docs_subdir
+t 'docs: untracked file outside the current directory' case_docs_subdir_untracked
+t 'docs: non-ASCII path' case_docs_nonascii
+t 'docs: base moved ahead of the merge base' case_base_moved
+t 'docs: waiver only in the base history does not count' case_waiver_in_base_history
+t 'docs: waiver in an older commit of the branch counts' case_waiver_older_commit
+t 'base: missing base exits 2 with advice' case_no_base
 t 'index: entry with no row is reported' case_index_missing
 t 'index: status mismatch is reported' case_index_mismatch
 t 'index: matching status passes' case_index_pass
 t 'index: front matter comment is ignored' case_index_status_comment
+t 'index: no front matter, row has a status' case_index_no_front_matter
+t 'index: statuses with the same first letter' case_index_first_letter
+t 'index: status that is a prefix of the row status' case_index_prefix
+t 'index: row names the file without a link' case_index_row_without_link
 t 'base argument' case_base_arg
 if [ "$HAVE_CARGO" = 1 ]; then
   t 'cargo: fmt failure is reported' case_fmt_fail
   t 'cargo: clippy failure is reported' case_clippy_fail
   t 'cargo: clean change passes' case_cargo_pass
   t 'cargo: not run when no Rust file changed' case_cargo_not_run_without_rs
+  t 'cargo: run when a Rust file is deleted' case_cargo_deleted_rs
+  t 'cargo: fmt failure in a path dependency' case_fmt_path_dep
+  t 'cargo: clippy failure in test code' case_clippy_test_code
   t 'every problem is reported' case_all_reported
 else
   echo 'SKIP cargo cases: cargo is not installed'
 fi
 
-m 'docs' check_docs case_docs_fail
-m 'index' check_index case_index_missing
+mut 'check_docs removed' 's/^check_docs$/true/' case_docs_fail
+mut 'check_index removed' 's/^check_index$/true/' case_index_missing
+mut 'only committed files are read' 's#--diff-filter=AMT "[$]MB"#--diff-filter=AMT "$MB" HEAD#' case_docs_unstaged_src
+mut 'untracked files dropped' 's#^git -c core.quotePath=false ls-files -o.*$#true#' case_docs_untracked_src
+mut 'untracked files of the current directory only' 's/^cd "[$](git rev-parse --show-toplevel)" || exit 2$/true/' case_docs_subdir_untracked
+mut 'no cd to the top level' 's/^cd "[$](git rev-parse --show-toplevel)" || exit 2$/true/' case_docs_subdir
+mut 'type changes ignored' 's/--diff-filter=AMT/--diff-filter=AM/' case_docs_symlinked_src
+mut 'quoted paths' 's/ -c core.quotePath=false//' case_docs_nonascii
+mut 'base tip instead of merge base' 's#git merge-base "[$]BASE" HEAD#git rev-parse "$BASE"#' case_base_moved
+mut 'waiver read from all history' 's#rev-list "[$]MB..HEAD"#rev-list HEAD#' case_waiver_in_base_history
+mut 'waiver read from the newest commit only' 's#rev-list "[$]MB..HEAD"#rev-list -n 1 "$MB..HEAD"#' case_waiver_older_commit
+mut 'no merge base exits 0' 's/^  exit 2$/  exit 0/' case_no_base
+mut 'src pattern limited to crates/a/src/lib.rs' 's#crates/\[^/\]\*/src/#crates/a/src/lib.rs#' case_docs_other_crate_file
+mut 'deleted list ignored for source in check_docs' 's#\(src/.\) "[$]TMP/all"#\1 "$TMP/changed"#' case_docs_deleted_src
+mut 'deleted list ignored for journal in check_docs' 's#\(journal/.\) "[$]TMP/all"#\1 "$TMP/changed"#' case_docs_deleted_journal
+mut 'status compared by first letter' 's@\[ "[$]shown" != "[$]status" \]@[ "${shown%${shown#?}}" != "${status%${status#?}}" ]@' case_index_first_letter
+mut 'status compared by prefix' 's@\[ "[$]shown" != "[$]status" \]@[ "${shown#"$status"}" = "$shown" ]@' case_index_prefix
+mut 'empty status accepted' 's@if \[ "[$]shown" != "[$]status" \]; then@if [ -n "$status" ] \&\& [ "$shown" != "$status" ]; then@' case_index_no_front_matter
+mut 'row matched without ](' 's@"]([$]base)"@"$base"@' case_index_row_without_link
 if [ "$HAVE_CARGO" = 1 ]; then
-  m 'fmt' check_cargo case_fmt_fail
-  m 'clippy' check_cargo case_clippy_fail
+  mut 'check_cargo removed (fmt)' 's/^check_cargo$/true/' case_fmt_fail
+  mut 'check_cargo removed (clippy)' 's/^check_cargo$/true/' case_clippy_fail
+  mut 'cargo always run' 's#^  grep -q .\\.rs[$]. "[$]TMP/all" || return 0$#true#' case_cargo_not_run_without_rs
+  mut 'deleted list ignored in check_cargo' 's#\(rs[$].\) "[$]TMP/all"#\1 "$TMP/changed"#' case_cargo_deleted_rs
+  mut 'fmt without --all' 's/cargo fmt --all --/cargo fmt --/' case_fmt_path_dep
+  mut 'clippy without --all-targets' 's/--workspace --all-targets/--workspace/' case_clippy_test_code
 fi
 
 if [ "$FAILS" -gt 0 ]; then

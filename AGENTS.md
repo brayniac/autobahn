@@ -23,14 +23,14 @@ This repository keeps an engineering journal in `docs/journal/`. Read
 ## Line width
 
 Markdown prose wraps at 80 characters: `AGENTS.md`, `CHANGELOG.md`, the
-journal entries and the `docs/` files that already wrap. Rust comments (`//`, `///`, `//!`) wrap at
-80 as well; `rustfmt` does not wrap them, so wrap them by hand. Code follows
-`rustfmt`.
+journal entries and the `docs/` files that already wrap. Rust comments (`//`,
+`///`, `//!`) wrap at 80 as well; `rustfmt` does not wrap them, so wrap them by
+hand. Code follows `rustfmt`.
 
 These lines may run past 80: table rows, headings, fenced code, link
 definitions, a line with a URL, and a list item that is one link or one code
 span. A file that does not wrap now stays as it is, and an added line follows
-the file around it; `docs/memory.md` and `docs/review-panel.md` are examples. Look at the file before
+the file around it; `docs/memory.md` is an example. Look at the file before
 adding to it.
 
 ## Pre-handoff check
@@ -43,8 +43,9 @@ as an argument) and reports every problem it finds:
   no `CHANGELOG.md` change;
 - a changed journal entry whose row in `docs/journal/README.md` is missing or
   shows a different status;
-- `cargo fmt --all -- --check` and the clippy command in `.rack-ci.toml`, when
-  Rust files changed.
+- `cargo fmt --all -- --check` and
+  `cargo clippy --locked --workspace --all-targets -- -D warnings`, when Rust
+  files changed or were deleted.
 
 It does not check line width. A width check reported accepted lines over 80 in
 10 of the last 20 merged PRs, so it was left out; see
@@ -54,7 +55,8 @@ A test-only or mechanical change under `crates/*/src` can skip the journal or
 the CHANGELOG. Say so in a commit message of the branch with a line
 `Journal: not needed, because <reason>` or
 `Changelog: not needed, because <reason>`. The script prints the reason, and
-the reviewer reads it. A line with no reason does not count.
+the reviewer reads it. A line with no reason does not count. A waiver counts
+only once it is committed, so commit it and then run the script again.
 
 Only the worker runs the script; the supervisor does not, because a worker can
 edit it. `scripts/test-pre-handoff` tests it and runs in rack-ci.

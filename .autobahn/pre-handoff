@@ -28,31 +28,41 @@ problem() {
 }
 
 if ! MB=$(git merge-base "$BASE" HEAD 2>/dev/null); then
-  echo "pre-handoff: no merge base between $BASE and HEAD" >&2
+  echo "pre-handoff: no merge base between $BASE and HEAD; pass a base as the argument, or fetch origin/main" >&2
   exit 2
 fi
+cd "$(git rev-parse --show-toplevel)" || exit 2
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/pre-handoff.XXXXXX") || exit 2
 trap 'rm -rf "$TMP"' EXIT
 
-# Files added or modified since the merge base, plus untracked files, one path
-# per line; deleted files are listed separately.
-git diff --name-only --no-renames --diff-filter=AM "$MB" >"$TMP/changed"
-git ls-files -o --exclude-standard >>"$TMP/changed"
-git diff --name-only --no-renames --diff-filter=D "$MB" >"$TMP/deleted"
+# Files added, modified or changed in type since the merge base, plus untracked
+# files, one path per line; deleted files are listed separately, and both
+# together in "all". core.quotePath=false keeps non-ASCII paths unquoted.
+git -c core.quotePath=false diff --name-only --no-renames --diff-filter=AMT "$MB" >"$TMP/changed"
+git -c core.quotePath=false ls-files -o --exclude-standard >>"$TMP/changed"
+git -c core.quotePath=false diff --name-only --no-renames --diff-filter=D "$MB" >"$TMP/deleted"
+cat "$TMP/changed" "$TMP/deleted" >"$TMP/all"
 
-# waiver <Journal|Changelog>: print the reason from a commit message line
-# `<Key>: not needed, because <reason>` between the base and HEAD, if any.
+# waiver <Journal|Changelog>: print "<short sha>: <reason>" from a commit
+# message line `<Key>: not needed, because <reason>` in a commit between the
+# merge base and HEAD, newest commit first, if any.
 waiver() {
-  git log --format=%B "$MB..HEAD" |
-    sed -n "s/^$1: not needed, because[ ]*\\(..*\\)\$/\\1/p" | head -n 1
+  for c in $(git rev-list "$MB..HEAD"); do
+    r=$(git log -1 --format=%B "$c" |
+      sed -n "s/^$1: not needed, because[ ]*\\(..*\\)\$/\\1/p" | head -n 1)
+    if [ -n "$r" ]; then
+      echo "$(git rev-parse --short "$c"): $r"
+      return 0
+    fi
+  done
 }
 
 check_docs() {
-  grep -q '^crates/[^/]*/src/' "$TMP/changed" || return 0
-  if ! grep -q '^docs/journal/' "$TMP/changed" && ! grep -q '^docs/journal/' "$TMP/deleted"; then
+  grep -q '^crates/[^/]*/src/' "$TMP/all" || return 0
+  if ! grep -q '^docs/journal/' "$TMP/all"; then
     reason=$(waiver Journal)
     if [ -n "$reason" ]; then
-      echo "pre-handoff: journal: not needed, because $reason"
+      echo "pre-handoff: journal: not needed (commit ${reason%%: *}), because ${reason#*: }"
     else
       problem "journal: crates/*/src changed but nothing under docs/journal/ did; add or update the entry, or add a commit message line 'Journal: not needed, because <reason>'"
     fi
@@ -60,7 +70,7 @@ check_docs() {
   if ! grep -qx 'CHANGELOG.md' "$TMP/changed"; then
     reason=$(waiver Changelog)
     if [ -n "$reason" ]; then
-      echo "pre-handoff: changelog: not needed, because $reason"
+      echo "pre-handoff: changelog: not needed (commit ${reason%%: *}), because ${reason#*: }"
     else
       problem "changelog: crates/*/src changed but CHANGELOG.md did not; add an entry, or add a commit message line 'Changelog: not needed, because <reason>'"
     fi
@@ -96,7 +106,7 @@ check_index() {
 
 check_cargo() {
   [ -n "${PRE_HANDOFF_SKIP_CARGO:-}" ] && return 0
-  grep -q '\.rs$' "$TMP/changed" || grep -q '\.rs$' "$TMP/deleted" || return 0
+  grep -q '\.rs$' "$TMP/all" || return 0
   if ! command -v cargo >/dev/null 2>&1; then
     problem "cargo: Rust files changed but cargo is not installed"
     return 0
@@ -106,13 +116,9 @@ check_cargo() {
     head -n 40 "$TMP/fmt.out"
     problem "fmt: cargo fmt --all -- --check failed; run cargo fmt --all"
   fi
-  # The clippy flags are the ones .rack-ci.toml uses.
-  clippy=$(sed -n 's/^[ \t]*\(cargo clippy .*\) || bad=1[ \t]*$/\1/p; s/^[ \t]*\(cargo clippy [^|]*\)$/\1/p' .rack-ci.toml 2>/dev/null | head -n 1)
-  [ -n "$clippy" ] || clippy='cargo clippy --locked --workspace --all-targets -- -D warnings'
-  # shellcheck disable=SC2086
-  if ! $clippy >"$TMP/clippy.out" 2>&1; then
+  if ! cargo clippy --locked --workspace --all-targets -- -D warnings >"$TMP/clippy.out" 2>&1; then
     tail -n 60 "$TMP/clippy.out"
-    problem "clippy: '$clippy' failed"
+    problem "clippy: cargo clippy --locked --workspace --all-targets -- -D warnings failed"
   fi
 }
 

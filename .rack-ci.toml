@@ -24,7 +24,7 @@ exit $bad
 """
 
 # Tests for .autobahn/pre-handoff (scripts/test-pre-handoff). Only a change to
-# the script or its test can change the result, so every other path is ignored.
+# the script or its test can change the result, so the paths below are ignored.
 # The test builds a one-crate workspace in a temporary directory, runs cargo fmt
 # and clippy on it, and needs no network.
 [checks.pre-handoff]
