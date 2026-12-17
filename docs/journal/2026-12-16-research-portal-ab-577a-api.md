@@ -116,8 +116,8 @@ feedback form.
     ignored `tests/instance` + 3 `tests/labels` + 65 `tests/oai` + 7
     `tests/papers` + 25 `tests/portal` + 1 `tests/stats` + 8 `tests/stream`)
   - `bash crates/researcher/tests/scripts.sh`: pass
-- Mutation checks (14 mutations applied individually against external backups in
-  `/tmp/ab-1231-mut-bak`, each observed red with `exit=101`, then restored):
+- Mutation checks (14 targeted mutations applied individually, each observed red
+  with `exit=101`, then restored):
   - Allowing `vN` suffix in `is_unversioned_arxiv_id`, forbidding `/` in
     `PaperDetail` classification, returning `unknown_route` instead of
     `not_found`, dropping `profile IN` scoping on `paper_detail` judgements, and
@@ -139,8 +139,6 @@ feedback form.
 
 ## Left to do
 
-- Lead bumps `crates/researcher/Cargo.toml` to `0.9.5` after `v0.1.29` (with
-  `researcher 0.9.4`) merges.
 - `AB-577b`: `autobahn-server` Svelte views (`/research/papers/{*id}`,
   `/research/digest`, `/research/feedback` and `.json` siblings) plus cross-crate
   contract tests.
