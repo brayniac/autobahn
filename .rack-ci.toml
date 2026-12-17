@@ -8,7 +8,8 @@
 # pull request that cannot affect a check's program skips it (paths_ignore,
 # applied to pull requests only; tags run every check). CHANGELOG.md and
 # docs/journal/ are read by no test, and most pull requests change them, so
-# every check ignores them; Cargo.lock and Cargo.toml are ignored by none.
+# every check ignores them; Cargo.lock and Cargo.toml are ignored by none but
+# pre-handoff, which builds workspaces of its own.
 #
 # fmt and clippy run in one check, and clippy runs even when fmt fails.
 # `cargo fmt` has no --exclude; --all checks the research tool too.
@@ -22,6 +23,29 @@ cargo fmt --all -- --check || bad=1
 cargo clippy --locked --workspace --exclude researcher --all-targets -- -D warnings || bad=1
 exit $bad
 """
+
+# Tests for .autobahn/pre-handoff (scripts/test-pre-handoff). Only a change to
+# the script or its test can change the result, so the paths below are ignored.
+# The test builds small workspaces in a temporary directory, runs cargo fmt and
+# clippy on them, and needs no network.
+[checks.pre-handoff]
+target = "pi"
+paths_ignore = [
+    "crates/**",
+    "web/**",
+    "plugins/**",
+    ".claude-plugin/**",
+    "experiments/**",
+    "prompts/**",
+    "docs/**",
+    "README.md",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "CHANGELOG.md",
+    "Cargo.toml",
+    "Cargo.lock",
+]
+run = "bash scripts/test-pre-handoff"
 
 # The simulator's default of 200 seeds is slow in CI, so CI runs 50.
 # `cargo test -p autobahn-server --test sim -- --ignored` runs 5000. See

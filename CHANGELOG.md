@@ -27,6 +27,12 @@ package when that version is new.
 
 ### Changed
 
+- autobahn-client: the worker prompt tells a worker to run the repository's
+  `.autobahn/pre-handoff`, if it has one, and fix what it reports before
+  writing the handoff. The prompt template version changes, so attempts record
+  a new `prompt_template_version`. This repository's script checks the journal,
+  the CHANGELOG, the journal index, `cargo fmt` and workspace clippy
+  (`--all-targets`); it does not check line width. (AB-1242)
 - researcher 0.9.6: with the backfill on, `scripts/daily.sh` exits 1 when a
   `SETS` entry is an RSS name (`cs.DC`, `quant-ph`) instead of an OAI-PMH set
   spec (`cs:cs:DC`, `physics:quant-ph`). The RSS fetch takes either form. Set
