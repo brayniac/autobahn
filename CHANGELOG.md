@@ -13,8 +13,9 @@ package when that version is new.
   `conversation_id` as `agent_session_id` (new `attempts` column, migration
   0026; the id only, no transcript), so `agy --conversation <id>` can resume
   the run. Attempts recorded before this, and from other workers, have none.
-  To go back to the previous version, first run `ALTER TABLE attempts DROP COLUMN
-  agent_session_id;` and `DELETE FROM _sqlx_migrations WHERE version = 26;`.
+  To go back to the previous version, first run
+  `ALTER TABLE attempts DROP COLUMN agent_session_id;` and
+  `DELETE FROM _sqlx_migrations WHERE version = 26;`.
 - researcher 0.9.6: `researcher serve` takes the judge's verdicts on a Unix
   socket, `<db>.write.sock` (mode 0600, not reachable from the LAN), and
   writes each batch in one transaction. `match judge` sends its verdicts there
