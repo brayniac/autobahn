@@ -76,6 +76,13 @@ into the scope closure and setting the stop flag on the error;
 review found `Listener::stop` could hang when the socket file was gone
 (fixed by a polled accept, M12).
 
+A second review, of 270f6a8e, found that `receive` read the batch size
+once, so after a fallback the judge kept buffering 64 rows until
+`run_jobs` returned, contrary to the docs. The size is now read for each
+verdict, and `JudgeReport::direct_writes` lets
+`a_judge_run_whose_serve_stops_partway_keeps_every_verdict` check it
+(M13).
+
 ## Ruled out
 
 - Batching in the judge with direct writes and no `serve`. It gives the same
@@ -124,6 +131,7 @@ Mutations, each run against `tests/write.rs` and each seen failing:
 | M10 | `rx` borrowed, not moved, in the receive loop | `a_failed_write_ends_the_run_with_an_error` (hangs, times out at 20 s) |
 | M11 | a stop does not shut open connections | `stop_closes_idle_connections_without_the_socket_file` |
 | M12 | a blocking accept loop | same |
+| M13 | the batch size fixed at 64 after a fallback | `a_judge_run_whose_serve_stops_partway_keeps_every_verdict` |
 
 ## Left to do
 

@@ -444,6 +444,9 @@ pub struct JudgeReport {
     pub via_serve: usize,
     /// Verdicts written on the judge's own connection.
     pub direct: usize,
+    /// Writes on the judge's own connection: one per verdict, except the
+    /// batch a fallback writes.
+    pub direct_writes: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -568,6 +571,7 @@ pub fn run_judge(
     let result = judge_scope(db, server, prompts, plan, &mut report, &mut run, &mut left);
     report.via_serve = run.writer.via_serve;
     report.direct = run.writer.direct;
+    report.direct_writes = run.writer.direct_writes;
     result?;
     Ok(report)
 }
@@ -785,7 +789,6 @@ fn receive(
     report: &mut JudgeReport,
     run: &mut Run,
 ) -> Result<()> {
-    let batch = run.writer.batch_rows();
     let mut oldest: Option<Instant> = None;
     let queue = Mutex::new(jobs.into_iter());
     let stop = AtomicBool::new(false);
@@ -855,7 +858,8 @@ fn receive(
                         verdict_row(&job, p, &server.model, &j, secs).map_err(stop_on_error)?;
                     run.buffer.push(row);
                     oldest.get_or_insert_with(Instant::now);
-                    if run.buffer.len() >= batch {
+                    // Read each time: it drops to 1 after a fallback.
+                    if run.buffer.len() >= run.writer.batch_rows() {
                         run.writer.write(db, &run.buffer).map_err(stop_on_error)?;
                         run.buffer.clear();
                         oldest = None;

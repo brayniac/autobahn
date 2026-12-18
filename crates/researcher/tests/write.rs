@@ -268,6 +268,9 @@ fn a_judge_run_whose_serve_stops_partway_keeps_every_verdict() {
     assert!(r.via_serve > 0, "{r:?}");
     assert!(r.direct > 0, "{r:?}");
     assert_eq!(r.via_serve + r.direct, n);
+    // After the batch that fell back (at most 64 rows), each verdict is
+    // written as it arrives.
+    assert!(r.direct_writes + 63 >= r.direct, "{r:?}");
     assert_eq!(verdicts(&db), n);
     assert!(
         !socket_of(&db).exists(),

@@ -184,6 +184,9 @@ pub struct Writer {
     pub via_serve: usize,
     /// Verdicts written on the judge's connection.
     pub direct: usize,
+    /// Writes on the judge's connection, each one statement or one
+    /// transaction.
+    pub direct_writes: usize,
 }
 
 impl Writer {
@@ -193,6 +196,7 @@ impl Writer {
             fell_back: false,
             via_serve: 0,
             direct: 0,
+            direct_writes: 0,
         }
     }
 
@@ -239,6 +243,7 @@ impl Writer {
         }
         write_direct(db, rows)?;
         self.direct += rows.len();
+        self.direct_writes += 1;
         Ok(())
     }
 }
@@ -417,8 +422,10 @@ fn accept(
                 continue;
             }
             Err(e) => {
+                // Such as EMFILE: wait longer, so the warning repeats at
+                // most once a second.
                 warn!("accepting a write connection: {e}");
-                std::thread::sleep(ACCEPT_POLL);
+                std::thread::sleep(Duration::from_secs(1));
                 continue;
             }
         };
