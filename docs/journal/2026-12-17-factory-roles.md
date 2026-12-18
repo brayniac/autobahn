@@ -311,11 +311,11 @@ supervisor-side merge through the `cs` hook script with the canary
   deliverable now state the three forms; the test
   `an_experiment_task_gets_the_experiment_prompt` checks them.
 - Ledger (items 4, 9): stage 10 ships an empty marker migration, because
-  `sqlx::migrate!` starts against a database whose applied migrations it
-  all knows, so without it an older binary would start and undercount
-  usage. `set_attempt_model`
-  (`service/training.rs`) is a writer. `model` holds the model id on every
-  row that has one; `resource` holds the host class on `host` rows only.
+  `sqlx::migrate!` starts against a database whose applied migrations it all
+  knows, so without it an older binary would start and undercount usage.
+  `set_attempt_model` (`service/training.rs`) is a writer. `model` holds the
+  model id on every row that has one; `resource` holds the host class on `host`
+  rows only.
 - Flag labels (items 6, 13): the server refuses a `flag.` label on a task
   without `research-flag`; on `research-flag` tasks the `researcher` role may
   change `priority` on any not done or canceled (the research tool raises it,
@@ -328,24 +328,24 @@ supervisor-side merge through the `cs` hook script with the canary
   prompt until AB-87. The after-job check compares the remote branch with a
   `git ls-remote` read at dispatch, not with `base_commit`.
 - Stage 6 depends on 2, 3 and 7 (item 10); dates are UTC (item 14).
-- Review of 7b4d86ef (a fresh agent, "fix first", five blocking findings,
-  all taken). Recovery, pending releases and pending attempt uploads resolve
-  the worker's own token (`recover_dead_jobs_with_tokens` and
-  `complete_pending_release`, `crates/autobahn-client/src/dispatch.rs`), so
-  the supervisor keeps the job's tokens in the job's control directory and
-  the client re-mints with the role token when they have expired. A fixed
-  expiry from mint time would lapse while a job waits in its worker's queue,
-  so the expiry slides with the lease. `release_task` has no `agent`
-  argument (`ReleaseArgs`, `crates/autobahn-server/src/mcp.rs`), so its
+- Review of 7b4d86ef (a fresh agent, "fix first", five blocking findings, all
+  taken). Recovery, pending releases and pending attempt uploads resolve the
+  worker's own token (`recover_dead_jobs_with_tokens`,
+  `crates/autobahn-client/src/dispatch.rs`, and `complete_pending_release`,
+  `supervisor.rs`), so the supervisor keeps the job's tokens in the job's
+  control directory and the client re-mints with the role token when they have
+  expired. A fixed expiry from mint time would lapse while a job waits in its
+  worker's queue, so the expiry slides with the lease. `release_task` has no
+  `agent` argument (`ReleaseArgs`, `crates/autobahn-server/src/mcp.rs`), so its
   session id is its `job` argument. A successful job releases to `review`
-  (`success_state`), where a held edit is refused, so a Planner job releases
-  to the state it was dispatched from. The `researcher` role may change
-  `priority` on any open `research-flag` task, because the research tool
+  (`success_state`), where a held edit is refused, so a Planner job releases to
+  the state it was dispatched from. The `researcher` role may change `priority`
+  on any `research-flag` task not done or canceled, because the research tool
   raises it on unproposed backlog flags (`raise`,
-  `crates/researcher/src/post.rs`). Also taken: separate supervisor and
-  worker tokens, so a worker cannot revoke its supervisor's; `write_memory`
-  and the `job` and session id arguments bound to the token; the ledger
-  copies `reviews.model`; a `github` host class; the `sqlx` claim cites
+  `crates/researcher/src/post.rs`). Also taken: separate supervisor and worker
+  tokens, so a worker cannot revoke its supervisor's; `write_memory` and the
+  `job` and session id arguments bound to the token; the ledger copies
+  `reviews.model`; a `github` host class; the `sqlx` claim cites
   `ignore_missing`; stage 7 merges before stage 6; the no-role refusal of a
   named role moves to stage 2; corrected code locations.
 - Review of 3bf77af1 (a fresh agent, "fix first", two blocking findings,
@@ -362,6 +362,22 @@ supervisor-side merge through the `cs` hook script with the canary
   `log_progress` takes no session id, `write_memory`'s `source_ref` is
   bound, group dispatch takes no role in stage 1, role jobs are drained
   before a rollback of stage 1.
+- Review of 49d86b38 (a fresh agent, "fix first", four blocking findings,
+  all taken). A token minted with no live lease (before the claim, or after
+  the sweeper cleared it) would have expired at once, so minting sets the
+  later of 30 minutes and the job's lease. `check_worker_mcp_isolation`
+  (`crates/autobahn-client/src/memory.rs`) accepts only one autobahn HTTP
+  server with the configured worker's token, and `--strict-mcp-config`
+  drops the profile's other servers (SystemsLab for `worktree_lab`), so a
+  role worker must already be configured with `--strict-mcp-config
+  --mcp-config <file>` naming every server it needs; dispatch copies that
+  file with the job's worker token and runs the isolation check on the
+  rewritten command. AB-1284 and AB-1295 still described the earlier design
+  and are refreshed. Also taken: a re-mint replaces only the supervisor
+  token, an unauthorized reply triggers the re-mint on every stored-token
+  call, `whoami` returns the job, the per-job files stay outside the
+  worktree, and the risk list names the supervisor token a worker can read
+  through `AUTOBAHN_STATE_DIR`.
 
 ## Left to do
 
