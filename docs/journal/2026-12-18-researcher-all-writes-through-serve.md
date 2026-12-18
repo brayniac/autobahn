@@ -19,8 +19,8 @@ entry, [writes through serve](2026-12-17-researcher-writes-through-serve.md),
 which moved only the judge's verdicts.
 
 Outcome open: the design is written
-(`crates/researcher/docs/design-serve-writes.md`); none of its tasks is
-implemented.
+(`crates/researcher/docs/design-serve-writes.md`); task 1 is implemented
+(AB-1624, below) and tasks 2 to 6 are not.
 
 ## Evidence
 
@@ -303,8 +303,40 @@ revision:
   a newer finished row; the second passage of `design-realtime.md` that
   describes the judge lock.
 
+## Task 1: `serve` speaks protocol 2 (AB-1624)
+
+Branch `task/ab-1624`. `src/write.rs` answers version 2 requests
+(`judgements.upsert`, `runs.start`, `runs.progress`, `runs.finish`) and
+still answers version 1 batches as before. Each operation runs the function
+the direct path calls: `write::upsert`, and `runs::start_on`,
+`update_progress_on` and `finish_on`, which `runs::start`, `update_progress`
+and `finish` now wrap. Errors map by SQLite primary result code
+(`write::error_kind`); an error an operation raises that is not a SQLite
+error is a refused argument, so `invalid`. The request-id cache marks an id
+in progress and looks it up under one lock (`Replays::begin`); a mark
+dropped without an answer, as in a panic, clears the id. `MAX_CONNECTIONS`
+is 32. `restart-after-upgrade = true` for `researcher-serve` only.
+
+Decisions:
+
+- `match judge`'s `Writer` keeps sending version 1 (`PROTOCOL_V1`) until
+  task 2, so the judge works through `serve` at every commit between the two
+  tasks. The design doc's task 1 now says so.
+- Tests reach `serve`'s internals through `write::Settings`: `busy_timeout`
+  for the `database` test, and a `before_commit` hook that holds a write (the
+  `pending` test) or returns `SQLITE_FULL` (the `storage` test). Task 3's
+  `IDLE_TIMEOUT` setting belongs there too.
+- A line with no readable `v` is answered as version 1 answered it, since
+  version 1 parsed every line first; an unknown `v` is `protocol`.
+- Two README sentences said the package never restarts a unit; they are
+  corrected here rather than in task 6, because this change made them false.
+
+Verification: `cargo test -p researcher --test write` (seven new tests) and
+`cargo test -p researcher --lib write` (three new tests) pass; each new test
+was seen to fail with the code it covers broken (handoff of AB-1624).
+
 ## Left to do
 
-- Implementation tasks 1 to 6 in the design; tasks 1 and 2 in one release.
+- Implementation tasks 2 to 6 in the design; tasks 1 and 2 in one release.
 - After task 1 ships, count `database is locked` over 7 days before and
   after, as the design's "Showing it works" says.

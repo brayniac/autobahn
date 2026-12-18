@@ -892,7 +892,17 @@ entry (or an update to this design's entry) and passes
   per-write log line.
 - `Cargo.toml`: `restart-after-upgrade = true` for `researcher-serve`
   only, and the comment above `systemd-units`, which says no unit is
-  started or restarted by the package.
+  started or restarted by the package. Two README sentences said the same
+  (the package section and the `researcher-serve` section) and are
+  corrected with it.
+- The judge's `Writer` keeps sending version 1 requests (`PROTOCOL_V1`)
+  until task 2 moves it to version 2, so the judge keeps writing through
+  `serve` between the two tasks.
+- Tests reach `serve` through `write::Settings`, passed to
+  `Listener::start_with`: `busy_timeout`, and a `before_commit` hook called
+  inside each write's transaction before the commit, which can hold the
+  write or return an injected SQLite error. Task 3's `IDLE_TIMEOUT` setting
+  goes in the same struct.
 
 Acceptance: `cargo test -p researcher --test write` passes, with new tests
 that send raw lines (`send_raw`) and each fail without the code they cover:
