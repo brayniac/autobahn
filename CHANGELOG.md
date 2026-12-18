@@ -7,6 +7,26 @@ package when that version is new.
 
 ## Unreleased
 
+### Added
+
+- researcher 0.9.6: after its RSS fetch, `scripts/daily.sh` fetches each day
+  from `BACKFILL_DAYS` (default 7) days ago through yesterday that has no
+  completed harvest, with `fetch --source oai --from <day> --until <day>`.
+  Since 0.9.5 the RSS default fetched only the current announcement, so a day
+  whose daily run failed or did not run was never fetched. On a day with
+  nothing missing the backfill sends no request; a missed weekday of `cs` costs
+  about 42 OAI-PMH requests. The backfill does not fall back to Atom, which
+  would store the papers submitted on that day rather than those announced on
+  it; while OAI-PMH is down the day stays missing. The backfill stops at the
+  first day whose fetch fails, logs the days still missing, and does not fail
+  the run. A fetch ends early at the first request that still fails after its
+  retries, which takes at most 80 minutes. Requests
+  that succeed only after retries are not limited, so a slow OAI-PMH endpoint
+  can delay the judge longer. `BACKFILL_DAYS=0` turns it off (AB-1241).
+- researcher 0.9.6: `researcher missing --from <day> [--until <day>] [--set
+  <set>]...` prints the days on which a set has no completed harvest, one per
+  line, reading only the database (AB-1241).
+
 ### Changed
 
 - autobahn-client: the worker prompt tells a worker to run the repository's
@@ -15,6 +35,10 @@ package when that version is new.
   a new `prompt_template_version`. This repository's script checks the journal,
   the CHANGELOG, the journal index, `cargo fmt` and workspace clippy
   (`--all-targets`); it does not check line width. (AB-1242)
+- researcher 0.9.6: with the backfill on, `scripts/daily.sh` exits 1 when a
+  `SETS` entry is an RSS name (`cs.DC`, `quant-ph`) instead of an OAI-PMH set
+  spec (`cs:cs:DC`, `physics:quant-ph`). The RSS fetch takes either form. Set
+  `BACKFILL_DAYS=0` to keep using RSS names (AB-1241).
 
 ### Fixed
 
