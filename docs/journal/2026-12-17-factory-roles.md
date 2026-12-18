@@ -10,7 +10,7 @@ prs: []
 # Factory roles: taxonomy, role-attributed accounting, Integrator
 
 Status: outcome open. The design is written ("Factory roles" in
-`docs/design.md`) and revised after six adversarial reviews (below); it waits
+`docs/design.md`) and revised after seven adversarial reviews (below); it waits
 for the owner's answers to its questions. No implementation task is filed
 yet.
 
@@ -206,6 +206,28 @@ findings. All were taken:
   profile, a held actor's state changes refused rather than proposed,
   `[resume.projects]` for stage B, and `Cargo.lock` counted as mechanical
   only when it resolves no new version.
+
+A seventh review, a fresh agent on ad415be5, returned "fix first" with 10
+findings. All were taken:
+
+- A GitHub Actions rerun keeps its run id, so a `ci` park id is
+  `<run id>/<run attempt>`; whether rack-ci posts a new status on a rerun
+  is unchecked.
+- Echoing `role` and `scope` from `review_attempt` would catch a dropped
+  field only after the wrong row was stored, and no code path changes a
+  stored review. Sync and security reviews now go through a new tool,
+  `record_review`, which an older client or server refuses as unknown.
+- `Cargo.lock` with a new version is now T2 in step 4's check and in the
+  unassisted KPI, not only in step 2.
+- `record_merge`: one path rule per kind of merge, fields that
+  `gh pr view` returns (`headRefOid`; `method` from the parent count), the
+  newest review at the head must accept, and no merged PR means no record.
+- `can_review`'s migration is in stage 8 and also covers worker tokens
+  that have recorded no attempt (`can_accept = 0`).
+- A held actor's edits on a task in `review`, `blocked` or leased are
+  refused, not proposed.
+- The draw also leaves out flags with a deep-read note, and names how it
+  reads both.
 
 ## Left to do
 
