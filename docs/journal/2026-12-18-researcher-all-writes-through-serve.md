@@ -4,7 +4,7 @@ opened: 2026-12-18
 updated: 2026-12-18
 task: AB-1530
 branch: task/ab-1530
-prs: [242]
+prs: [242, 243]
 ---
 
 # researcher: every timer writer writes through `serve` (design)
