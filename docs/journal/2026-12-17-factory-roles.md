@@ -10,7 +10,7 @@ prs: []
 # Factory roles: taxonomy, role-attributed accounting, Integrator
 
 Status: outcome open. The design is written ("Factory roles" in
-`docs/design.md`) and revised after eleven adversarial reviews (below); it
+`docs/design.md`) and revised after twelve adversarial reviews (below); it
 waits for the owner's answers to its questions. No implementation task is
 filed yet.
 
@@ -77,9 +77,10 @@ is not recorded in autobahn at all.
   server allows a held lease holder to complete, and a later flow may use it.
 - The sync review's tier comes from a lead-side client tool, `sync_tier`, so
   the Integrator cannot lower the tier of its own sync's review.
-- Deep reads on open flags wait for the agreement draw (task 7 of "Research
-  flags"), so the draw's sample of strong flags is not biased toward older
-  ones. Reopen if task 7 is closed without a draw.
+- Deep reads on open flags wait until the agreement measurement (task 7 of
+  "Research flags") ends, because it draws more than once and each draw must
+  find no deep-read flag; `[researcher].deep_read_after` names the task.
+  Reopen if task 7 is dropped from the plan.
 
 ## Ruled out
 
@@ -114,17 +115,18 @@ is not recorded in autobahn at all.
 
 ## Review findings
 
-Eleven fresh-agent reviews (of 66aaef9c, 7e213eba, 99f6a08f, 779a6062,
-3d696e67, 4a3a334a, ad415be5, 46ca7d21, 2a61046e, 81e095f2 and cad05fc3;
-those of 779a6062 and 81e095f2 were the lead's) each returned "fix first";
-every finding was taken.
+Twelve reviews, ten by fresh agents and two by the lead (of 779a6062 and
+81e095f2), read 66aaef9c, 7e213eba, 99f6a08f, 779a6062, 3d696e67, 4a3a334a,
+ad415be5, 46ca7d21, 2a61046e, 81e095f2, cad05fc3 and d6cdc6e1. Each returned
+"fix first"; every finding was taken.
 What they changed in the design:
 
 - Deep read: a unit on the flag task run by the client with `no_tools`, not a
   dispatched job (proposed tasks cannot be claimed, and `write_doc` has no
   held check, so `tracker` is not read-only). It skips open
-  `agreement-sample` flags, and on open flags it waits for the agreement
-  draw, so the draw's strong flags are not biased toward older ones.
+  `agreement-sample` flags, and on open flags it waits until the agreement
+  measurement (task 7) ends, so no draw's strong flags are biased toward
+  older ones.
 - Accounting: an Integrator subagent's spend carries an explicit `task_id`;
   `external_usage` rows that collide in a project merge are summed; sync and
   security reviews go through a new `record_review`, which older clients and
@@ -137,19 +139,18 @@ What they changed in the design:
   `merged_sha`, needs an accepting review at the PR head, keeps the branch
   when `gh` fails, and skips with a warning when there is no PR.
 - Stage B limits, which an earlier revision wrongly said the worker guard
-  provided (it covers only autobahn-client's own tools): a GitHub token
-  without Contents: write, with the supervisor pushing only a fast-forward of
-  the branch; a new
-  `can_review` flag off; a held actor; and a new `can_complete` flag off,
-  because a held actor holding the lease may otherwise call `complete_task`.
-  The `can_review` migration covers actors in `attempts` only, as migration
-  0014 did, so held reviewers keep it.
+  provided (it covers only autobahn-client's own tools): a GitHub token without
+  Contents: write, with the supervisor pushing only a fast-forward of the
+  branch; a new `can_review` flag off; a held actor; and a new `can_complete`
+  flag off, because a held actor holding the lease may otherwise call
+  `complete_task`. The `can_review` migration covers actors in `attempts` only,
+  as migration 0014 did, so held reviewers keep it.
 - CI parks: a GitHub Actions id is `<run id>/<run attempt>`, a commit status
   park names the context and resumes on its newest status, a job that has
   just synced parks with `new` and the supervisor fills in the pushed sha,
   every park has a deadline, and the supervisor and resume pass read `ci`
   lines from integrator jobs. On rack-ci the job cannot rerun and reports to
-  the lead.
+  the lead. Every unsuccessful end of an integrator job releases to `review`.
 - The release tag is pushed by the lead after the merge, not by the job.
 - Security gate: advisory phase holds triggered changes at T2, then blocking.
 - Stage A criterion: all `lead_usage` rows plus `scope: sync` reviews, with
