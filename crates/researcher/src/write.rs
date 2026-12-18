@@ -654,22 +654,31 @@ const SEND_PIECE: usize = 4096;
 fn attempt(socket: &Path, line: &[u8], timeout: Duration) -> Attempt {
     match connect(socket) {
         Ok(stream) => exchange(&stream, line, timeout),
-        Err(a) => a,
+        Err(Unreached::NoServe(e)) => Attempt::NoServe(e),
+        Err(Unreached::Broken(e)) => Attempt::Broken(e),
     }
 }
 
-/// Connect to `socket`: [`Attempt::NoServe`] when no `serve` listens, and
-/// [`Attempt::Broken`] for any other error.
-pub(crate) fn connect(socket: &Path) -> std::result::Result<UnixStream, Attempt> {
+/// Why [`connect`] failed.
+pub(crate) enum Unreached {
+    /// No `serve` listens: no socket file, a socket file left by a killed
+    /// `serve`, or a path too long for a socket.
+    NoServe(std::io::Error),
+    /// Another error, such as `EACCES`.
+    Broken(String),
+}
+
+/// Connect to `socket`.
+pub(crate) fn connect(socket: &Path) -> std::result::Result<UnixStream, Unreached> {
     use std::io::ErrorKind;
     UnixStream::connect(socket).map_err(|e| {
         if matches!(
             e.kind(),
             ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::InvalidInput
         ) {
-            Attempt::NoServe(e)
+            Unreached::NoServe(e)
         } else {
-            Attempt::Broken(format!("connecting to {}: {e}", socket.display()))
+            Unreached::Broken(format!("connecting to {}: {e}", socket.display()))
         }
     })
 }

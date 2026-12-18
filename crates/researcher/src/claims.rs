@@ -11,7 +11,7 @@
 //! primary key.
 
 use crate::db::SCHEMA_VERSION;
-use crate::write::{self, Attempt, Kind, PROTOCOL, Request, Retry};
+use crate::write::{self, Attempt, Kind, PROTOCOL, Request, Retry, Unreached};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -188,7 +188,7 @@ pub fn probe(socket: &Path, model: &str, retry: &Retry, refused_for: Duration) -
     loop {
         let stream = match write::connect(socket) {
             Ok(s) => s,
-            Err(Attempt::NoServe(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            Err(Unreached::NoServe(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
                 if give_up(String::new(), refused_for).is_err() {
                     return Ok(Probe::None(format!(
                         "connecting to {} was refused for {} s: {e}",
@@ -198,14 +198,13 @@ pub fn probe(socket: &Path, model: &str, retry: &Retry, refused_for: Duration) -
                 }
                 continue;
             }
-            Err(Attempt::NoServe(e)) => {
+            Err(Unreached::NoServe(e)) => {
                 return Ok(Probe::None(format!(
                     "connecting to {}: {e}",
                     socket.display()
                 )));
             }
-            Err(Attempt::Broken(e)) => bail!("the judge's claims connection: {e}"),
-            Err(_) => unreachable!("connect answers NoServe or Broken"),
+            Err(Unreached::Broken(e)) => bail!("the judge's claims connection: {e}"),
         };
         let error = match write::exchange(&stream, &line, retry.reply_timeout) {
             Attempt::Reply(r) if r.ok => {
@@ -301,11 +300,10 @@ impl ClaimsConn {
         if self.stream.is_none() {
             match write::connect(&self.socket) {
                 Ok(s) => self.stream = Some(s),
-                Err(Attempt::NoServe(e)) => {
+                Err(Unreached::NoServe(e)) => {
                     return Err(format!("connecting to {}: {e}", self.socket.display()));
                 }
-                Err(Attempt::Broken(e)) => return Err(e),
-                Err(_) => unreachable!("connect answers NoServe or Broken"),
+                Err(Unreached::Broken(e)) => return Err(e),
             }
         }
         let stream = self.stream.as_ref().expect("opened above");
