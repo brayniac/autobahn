@@ -1051,6 +1051,7 @@ async fn recording_an_attempt_turns_off_can_accept() {
             &NewAttempt {
                 job_id: None,
                 served_models: None,
+                agent_session_id: None,
                 task: work.clone(),
                 agent: AgentInfo {
                     agent: "claude".into(),

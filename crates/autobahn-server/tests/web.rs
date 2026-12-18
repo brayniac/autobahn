@@ -169,6 +169,7 @@ async fn world(ui_exclude: &[&str]) -> World {
             &NewAttempt {
                 job_id: None,
                 served_models: None,
+                agent_session_id: None,
                 task: "WEB-1".into(),
                 agent: AgentInfo {
                     agent: "pi".into(),
@@ -1439,6 +1440,7 @@ fn failed_attempt(task: &str) -> NewAttempt {
     NewAttempt {
         job_id: None,
         served_models: None,
+        agent_session_id: None,
         task: task.into(),
         agent: AgentInfo {
             agent: "pi".into(),
@@ -2738,6 +2740,7 @@ async fn usage_attempt(
             &NewAttempt {
                 job_id: None,
                 served_models: None,
+                agent_session_id: None,
                 task: task.into(),
                 agent: AgentInfo {
                     agent: "pi".into(),
@@ -3181,6 +3184,7 @@ async fn usage_pages_and_scorecard_show_tokens_for_an_attempt_without_cost() {
                 }),
                 job_id: None,
                 served_models: None,
+                agent_session_id: None,
                 sibling_refs: None,
                 default_branch_commit: None,
                 delivered_memories: vec![],
@@ -3371,6 +3375,7 @@ async fn usage_pages_and_scorecard_show_tokens_for_an_attempt_without_cost() {
                 }),
                 job_id: None,
                 served_models: None,
+                agent_session_id: None,
                 sibling_refs: None,
                 default_branch_commit: None,
                 delivered_memories: vec![],
@@ -3415,6 +3420,7 @@ async fn usage_pages_and_scorecard_show_tokens_for_an_attempt_without_cost() {
                 }),
                 job_id: None,
                 served_models: None,
+                agent_session_id: None,
                 sibling_refs: None,
                 default_branch_commit: None,
                 delivered_memories: vec![],
@@ -4270,6 +4276,7 @@ async fn task_page_shows_the_attempt_group_and_its_selection() {
                 usage: None,
                 job_id: Some(job.into()),
                 served_models: None,
+                agent_session_id: None,
                 sibling_refs: None,
                 default_branch_commit: None,
                 delivered_memories: vec![],

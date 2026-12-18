@@ -467,6 +467,7 @@ async fn attempt(w: &World, t: &str, input: i64) -> String {
     let a = NewAttempt {
         job_id: None,
         served_models: None,
+        agent_session_id: None,
         task: t.into(),
         agent: AgentInfo {
             agent: "pi".into(),

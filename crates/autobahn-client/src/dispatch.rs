@@ -3576,6 +3576,7 @@ pub(crate) fn attach_trajectory(
     if is_antigravity_worker(&attempt.agent.agent, attempt.trajectory_format.as_deref()) {
         if attempt.trajectory_format.as_deref() == Some(autobahn_types::ANTIGRAVITY_STREAM) {
             attempt.usage = usage_of_files(&dir, only, attempt.trajectory_format.as_deref());
+            attempt.agent_session_id = conversation_id_of_files(&dir, only);
         }
         attempt.trajectory = None;
         attempt.trajectory_format = None;
@@ -3625,6 +3626,19 @@ pub(crate) fn attach_trajectory(
 fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Option<usage::Usage> {
     let mut ex = usage::LineExtractor::new(format?)?;
     feed_trajectory_files(dir, only, &mut |l| ex.feed(l)).and_then(|_| ex.finish())
+}
+
+/// The first `conversation_id` of an Antigravity stream's `init` event in the
+/// trajectory files, read with the same line guards as [`usage_of_files`].
+/// The id is all that is kept of the stream.
+fn conversation_id_of_files(dir: &Path, only: Option<&str>) -> Option<String> {
+    let mut id = None;
+    feed_trajectory_files(dir, only, &mut |l| {
+        if id.is_none() {
+            id = usage::agy_conversation_id(l);
+        }
+    })?;
+    id
 }
 
 /// The distinct served models read from the trajectory files, one line at a
@@ -5014,6 +5028,13 @@ mod tests {
         assert!(notes.is_empty(), "{notes:?}");
         assert!(attempt.trajectory.is_none());
         assert!(attempt.trajectory_format.is_none());
+        // The conversation id is kept, as the id only.
+        assert_eq!(attempt.agent_session_id.as_deref(), Some("conv-1"));
+        assert!(
+            !serde_json::to_string(&attempt)
+                .unwrap()
+                .contains("gemini-synth")
+        );
         let u = attempt.usage.unwrap();
         assert_eq!(u.input_tokens, Some(150));
         assert_eq!(u.output_tokens, Some(50));

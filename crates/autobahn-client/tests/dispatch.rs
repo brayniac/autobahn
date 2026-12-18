@@ -2913,6 +2913,7 @@ async fn a_served_model_that_differs_is_recorded_and_flagged() {
                 usage: None,
                 job_id: None,
                 served_models: Some(vec![]),
+                agent_session_id: None,
                 sibling_refs: None,
                 default_branch_commit: None,
                 delivered_memories: vec![],

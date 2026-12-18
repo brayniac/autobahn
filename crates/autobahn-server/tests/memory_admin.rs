@@ -555,6 +555,7 @@ async fn memory_impact_reports_attempts_and_second_order_memories_across_all_sta
                 usage: None,
                 job_id: None,
                 served_models: None,
+                agent_session_id: None,
                 sibling_refs: None,
                 default_branch_commit: None,
                 delivered_memories: vec![DeliveredMemory {
@@ -629,6 +630,7 @@ async fn memory_impact_reports_attempts_and_second_order_memories_across_all_sta
                 usage: None,
                 job_id: None,
                 served_models: None,
+                agent_session_id: None,
                 sibling_refs: None,
                 default_branch_commit: None,
                 delivered_memories: vec![DeliveredMemory {

@@ -330,6 +330,12 @@ pub struct NewAttempt {
     /// model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_models: Option<Vec<String>>,
+    /// The agent's own conversation id (for `agy`, the stream's
+    /// `conversation_id`), which `agy --conversation <id>` resumes. The id
+    /// alone: no transcript content. Distinct from `agent.session_id`, which
+    /// carries the dispatch job id. None when the worker reports none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_id: Option<String>,
     /// For an attempt of a group's job: the other jobs of its group whose ids
     /// its trajectory holds, and where (docs/design.md, "Attempts are not
     /// independent"). An empty list means the search ran and found none; None
@@ -397,6 +403,12 @@ pub struct Attempt {
     /// the endpoint returned them; None when they were not recorded.
     #[serde(default)]
     pub served_models: Option<Vec<String>>,
+    /// The agent's own conversation id (for `agy`, the stream's
+    /// `conversation_id`), which `agy --conversation <id>` resumes. The id
+    /// alone: no transcript content. Distinct from `agent.session_id`, which
+    /// carries the dispatch job id. None when the worker reports none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_session_id: Option<String>,
     /// The attempt group the job belonged to, from the job id; None outside
     /// a group.
     #[serde(default, skip_serializing_if = "Option::is_none")]

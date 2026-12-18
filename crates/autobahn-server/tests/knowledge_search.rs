@@ -145,6 +145,7 @@ fn sample_attempt(
         usage: None,
         job_id,
         served_models: None,
+        agent_session_id: None,
         default_branch_commit: None,
         sibling_refs: None,
     }

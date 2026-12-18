@@ -190,6 +190,7 @@ async fn review_attempt_returns_the_verdict_and_counts() {
             &NewAttempt {
                 job_id: None,
                 served_models: None,
+                agent_session_id: None,
                 task: "WEB-1".into(),
                 agent: AgentInfo {
                     agent: "pi".into(),
@@ -535,6 +536,7 @@ async fn measure_result_sizes() {
             &NewAttempt {
                 job_id: None,
                 served_models: None,
+                agent_session_id: None,
                 task: "WEB-1".into(),
                 agent: AgentInfo {
                     agent: "pi".into(),

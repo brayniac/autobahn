@@ -116,6 +116,7 @@ async fn attempt(w: &World, task: &str, model: &str, r: Run, verdicts: &[Verdict
             &NewAttempt {
                 job_id: None,
                 served_models: None,
+                agent_session_id: None,
                 task: task.into(),
                 agent: AgentInfo {
                     agent: "pi".into(),
@@ -540,6 +541,7 @@ async fn tokens_without_cost_are_shown_and_cost_stays_absent() {
                 }),
                 job_id: None,
                 served_models: None,
+                agent_session_id: None,
                 sibling_refs: None,
                 default_branch_commit: None,
                 delivered_memories: vec![],

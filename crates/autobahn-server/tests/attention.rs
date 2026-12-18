@@ -98,6 +98,7 @@ fn failed_attempt(task: &str, outcome: AttemptOutcome, error: Option<&str>) -> N
     NewAttempt {
         job_id: None,
         served_models: None,
+        agent_session_id: None,
         task: task.into(),
         agent: AgentInfo {
             agent: "pi".into(),

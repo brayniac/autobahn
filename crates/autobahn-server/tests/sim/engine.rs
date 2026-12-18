@@ -674,6 +674,7 @@ impl Sim {
                 let new = NewAttempt {
                     job_id: None,
                     served_models: None,
+                    agent_session_id: None,
                     task: t.reference.clone(),
                     agent: AgentInfo {
                         agent: "pi".into(),
