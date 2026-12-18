@@ -442,6 +442,14 @@ supervisor-side merge through the `cs` hook script with the canary
   (`is_billing_var`, `crates/autobahn-client/src/config.rs`), which now
   applies to them. Also: no name may start with `AUTOBAHN_` or appear in two
   of the three keys, and neither key is written to `spec.json`.
+- Review of fa1fbe79 (a fresh agent, "fix first", one blocking finding,
+  taken): the design did not say where the new values sit in the worker's
+  environment, and the spawn keeps the last value of a duplicate name; they
+  now go directly after the `env` pass-through, before the git isolation and
+  job variables, and `GIT_CONFIG_` names are refused. Also: the billing rule
+  runs in `WorkerConfig::check`, a group- or world-readable client.toml with
+  `set_env` is refused, and the values live only in the supervisor's
+  payload, memory and the worker's environment.
 
 ## Left to do
 

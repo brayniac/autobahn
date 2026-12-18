@@ -8581,23 +8581,39 @@ unchanged when a file is missing, unreadable or not UTF-8; it passes the values
 to the supervisor in its payload, which sets them at spawn. Rules on the two
 keys:
 
+- Order: dispatch appends the values directly after the allowlist and the
+  `env` pass-through (`worker_env`, `dispatch.rs`), before the isolation and
+  job variables. Every variable dispatch sets later (the git isolation
+  variables, `AUTOBAHN_WORKER`, `AUTOBAHN_TASK`, the job paths, the gateway
+  variables) replaces a value of the same name, because the spawn takes the
+  last value of a duplicate name (`supervisor.rs`); a `set_env` value
+  replaces a base-allowlist pass-through such as `HOME`; and dispatch's
+  default `CARGO_TARGET_DIR` is added only when no earlier entry has that
+  name, so a `CARGO_TARGET_DIR` in `set_env` wins, as an `env` pass-through
+  does today.
 - A name may appear in only one of `env`, `set_env` and
-  `set_env_from_file`, and no name may start with `AUTOBAHN_`, because
-  dispatch sets `AUTOBAHN_WORKER`, `AUTOBAHN_TASK` and the other job
-  variables after the allowlist (`dispatch.rs`), and the spawn takes the
-  last value of a duplicate name (`supervisor.rs`), so `AUTOBAHN_WORKER=""`
-  would turn off the worker guard and `AUTOBAHN_URL` could point the worker's
-  client at another server. A `CARGO_TARGET_DIR` given in `set_env` wins, as
-  an `env` pass-through does today.
-- A name that `is_billing_var` (`config.rs`) matches is refused at load
-  unless the worker's billing is `api`, as for `env`.
-  `CLAUDE_CODE_OAUTH_TOKEN` does not match it.
+  `set_env_from_file`. No name may start with `AUTOBAHN_` or `GIT_CONFIG_`:
+  names dispatch does not set (`AUTOBAHN_URL`, `AUTOBAHN_TOKEN`,
+  `AUTOBAHN_CONFIG`) would reach the worker's client unchanged, and the
+  `GIT_CONFIG_` names carry the job's shared-state git configuration
+  (`shared_state.rs`).
+- A name that `is_billing_var` (`config.rs`) matches is refused by
+  `WorkerConfig::check`, which marks the worker not dispatchable, unless the
+  worker's billing is `api`, as for `env`. `CLAUDE_CODE_OAUTH_TOKEN` does not
+  match it.
 - For a role, dispatch refuses when a `set_env` value or a value read for
   `set_env_from_file` contains the value of a tracker token the client holds
   (the list above).
+- `Config::parse` refuses a client.toml readable by group or others when any
+  worker has a non-empty `set_env`, as it does for `token`
+  (`config.rs`).
 - Neither key is written to a job's `spec.json`: the job's `WorkerConfig` is
   stored there whole (`jobfiles.rs`), it refuses unknown fields
-  (`config.rs`), and the values may be credentials.
+  (`config.rs`), and the values may be credentials. The values travel only
+  in the supervisor's stdin payload, the supervisor's memory and the
+  worker's environment; no job file holds them. Recovery does not need them,
+  because it does not start the worker (`supervisor.rs`). A queued job uses
+  the values read at dispatch.
 
 A role worker then runs `claude` directly with these keys in place of the
 wrapper.
@@ -10407,24 +10423,26 @@ it decided whether the Integrator went first, and the owner has decided that
    whose supervisor was killed is recovered on the next client start, and a
    pending release completes after its stored token expired or was revoked,
    through a re-mint; `set_env` and `set_env_from_file` reach the worker; a name
-   naming a tracker token variable, starting with `AUTOBAHN_`, matching
-   `is_billing_var` on a subscription worker, or appearing in two of `env`,
-   `set_env` and `set_env_from_file` is refused; a `set_env_from_file` file
-   holding a worker's token is refused, and a missing one refuses before the
-   claim; neither key appears in `spec.json`; an empty or short held token value
-   refuses the role; a renamed autobahn entry is still rewritten; a listed entry
-   with an `AUTOBAHN_TOKEN` env key, and a file holding the value of a worker's
-   configured token in any field, are refused; dispatch refuses a role for each
-   refusal shape listed in "How the worker gets its token", including an
-   unlisted entry, a listed entry running `sh -c` with `autobahn-client` in its
-   arguments, a `headersHelper` on any entry, an autobahn-client entry passing
-   `--token` or an `AUTOBAHN_URL` for another server, and a worker `env` naming
-   a tracker token variable; a lower-case `authorization` header is replaced,
-   leaving one; dispatch revokes the tokens after a failed claim; `service
-   install` writes every `[roles.<role>].token_env`; recovery with the token
-   files gone re-mints and revokes; a `tracker`-profile role worker whose
-   `--mcp-config` names only the autobahn HTTP server gets memories; one job's
-   suppressing lease does not hide memories from another job of the same role.
+   starting with `AUTOBAHN_` or `GIT_CONFIG_`, matching `is_billing_var` on a
+   subscription worker, or appearing in two of `env`, `set_env` and
+   `set_env_from_file` is refused; a `set_env_from_file` file holding a worker's
+   token is refused, and a missing one refuses before the claim; neither key
+   appears in `spec.json`; a client.toml readable by others with a `set_env` is
+   refused; a `set_env` `GIT_CONFIG_COUNT` cannot reach the worker; an empty or
+   short held token value refuses the role; a renamed autobahn entry is still
+   rewritten; a listed entry with an `AUTOBAHN_TOKEN` env key, and a file
+   holding the value of a worker's configured token in any field, are refused;
+   dispatch refuses a role for each refusal shape listed in "How the worker gets
+   its token", including an unlisted entry, a listed entry running `sh -c` with
+   `autobahn-client` in its arguments, a `headersHelper` on any entry, an
+   autobahn-client entry passing `--token` or an `AUTOBAHN_URL` for another
+   server, and a worker `env` naming a tracker token variable; a lower-case
+   `authorization` header is replaced, leaving one; dispatch revokes the tokens
+   after a failed claim; `service install` writes every
+   `[roles.<role>].token_env`; recovery with the token files gone re-mints and
+   revokes; a `tracker`-profile role worker whose `--mcp-config` names only the
+   autobahn HTTP server gets memories; one job's suppressing lease does not hide
+   memories from another job of the same role.
 2. Ledger: `usage_ledger`, the copy with the backfill (migration step 1, one
    `attempt` row per attempt), every writer writing it beside its old columns
    (both usage backfills and `set_attempt_model` included), `attempts.role`,
