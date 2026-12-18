@@ -10,7 +10,7 @@ prs: []
 # Factory roles: taxonomy, role-attributed accounting, Integrator
 
 Status: outcome open. The design is written ("Factory roles" in
-`docs/design.md`) and revised after one adversarial review (below); it waits
+`docs/design.md`) and revised after four adversarial reviews (below); it waits
 for the owner's answers to its questions. No implementation task is filed
 yet.
 
@@ -105,15 +105,60 @@ design:
   `autobahn_reviews_total`) must filter sync and security reviews.
 - No Claude Code built-in subagent type is read-only, so `read_only` needs a
   custom agent definition.
-- Stage B cannot record reviews or merge: the worker guard refuses
-  `review_attempt`, `complete`, `checkpoint` and `dispatch`
-  (`crates/autobahn-client/src/mcp.rs`).
+- Corrected: an earlier revision said stage B cannot record reviews or
+  merge because of the worker guard. That was wrong. The guard
+  (`refuse_in_worker`, `crates/autobahn-client/src/mcp.rs`) covers only
+  autobahn-client's own tools in the worker's process. The server's
+  `review_attempt` refuses only the attempt's own actor
+  (`crates/autobahn-server/src/service/training.rs`), and `gh pr merge` is
+  not guarded; until AB-87 a job has the user's `gh` credentials. Stage B's
+  limit is a prompt rule until the `integrate` profile exists, which now
+  has to refuse both (a GitHub token that cannot merge, and a new
+  `can_review` flag off).
+
+The lead's review of 779a6062 (a fresh agent) returned "fix first" with 11
+items. All were taken. Besides the correction above, these changed the
+design:
+
+- Project merge would fail on `external_usage`: a researcher run with rows
+  in both projects violates the unique index under the plain
+  `UPDATE ... SET project_id` that `service/merge.rs` uses for
+  `lead_usage`, and the merge rolls back. Colliding rows are now summed
+  into the target and the source row deleted, with a stage 1 test.
+- `review_tier`'s earlier-reject rule now skips only sync reviews. Skipping
+  `security_reviewer` rejects too would have let a doc-only or test-only
+  change to a task a security review rejected get T1.
+- More verdict readers: `task_usage.accepted`, the `review_templates`
+  counts in `project_usage` (now keyed by role and scope too), and the
+  `attempt_reviewed` event in `attention` and `catch_up`. The
+  `lead-resume` skip of a job with a later job would skip a worker's job
+  once an integrator job exists; that change is rollout stage 10.
+- The sync review's T1 condition is now a named check (`git merge-tree`
+  against each pushed merge), with T2 when it cannot be computed.
+- The security gate has two stated phases: advisory, where `review_tier`
+  holds every triggered change at T2 so T2's security mandate still
+  applies, and blocking.
+- Stage A Integrator keeps the session model: it has the lead's
+  permissions and reads untrusted CI logs and conflict text.
+- The merge step needs the owner's merge-hook record of a `cs:review` of
+  the head, besides the autobahn review; replacing it is owner question
+  11.
+- Stage 5 depends on stage 1. The deep read has a selection rule for when
+  the flag pass is a NO-GO (strong flags, capped, plus the agreement
+  sample).
+- The draw's `agreement-sample` labels move sampled flags out of the flags
+  inbox and into `attention`'s `proposed` list, as `judged-*` labels do;
+  owner question 10 now covers both and recommends an `OPEN_FLAG` rule.
 
 ## Left to do
 
 - Owner answers to "Questions for the owner" in the section.
-- File the rollout stages 0 to 9 in "Rollout" as tasks after the owner
+- File the rollout stages 0 to 10 in "Rollout" as tasks after the owner
   answers.
 - Unchecked facts the implementation must confirm: which fields SystemsLab's
-  experiment API returns (start, end, hosts), and whether rack-ci exposes
-  per-run host time.
+  experiment API returns (start, end, hosts); whether rack-ci exposes
+  per-run host time; whether a subagent's own subagents write transcripts
+  that `subagent_usage` and `record_lead_usage` find (stage A has the lead
+  start the sync reviewer for this reason); and whether repositories other
+  than this one have branch protection or rulesets that change the
+  Integrator's merge-after-base-moved rule.

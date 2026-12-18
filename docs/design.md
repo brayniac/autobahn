@@ -8371,7 +8371,7 @@ what holds now; where it says "prompt", the profile is an instruction.
 | `tracker` | The autobahn server only. | None. | No shell, no file tools. | `triage_worker_problems` (`crates/autobahn-client/src/maintain/mod.rs`), for a `claude-code` maintain worker only. Dispatch does not run that check, and a pi or local-model worker cannot be checked. |
 | `worktree` | autobahn-client (worker guard on), autobahn server. | Commits in its worktree; the supervisor pushes the task branch after exit. No `gh` writes. | Its worktree, `CARGO_TARGET_DIR`, temp. Cloud, ssh and `gh` credentials removed (AB-87). Own git config and stash; signals only to its own processes (AB-1127). | Prompt. |
 | `worktree_lab` | As `worktree`, plus SystemsLab. | As `worktree`. | As `worktree`, plus the SystemsLab login. | Prompt. |
-| `integrate` | As `worktree`. | Non-force push to `task/<ref>` only. `gh` read, `gh pr create`, `gh run rerun`. | As `worktree`, plus a GitHub token scoped to those calls on the owner's merge list. | Not built. |
+| `integrate` | As `worktree`, with an autobahn token the server's `review_attempt` refuses (`can_review` off). | Non-force push to `task/<ref>` only. `gh` read, `gh pr create`, `gh run rerun`; no merge. | As `worktree`, plus a GitHub token scoped to those calls on the owner's merge list. | Not built. |
 
 The `tracker` profile is not read-only: the autobahn server's `write_doc` has
 no held-actor check (`crates/autobahn-server/src/service/docs.rs`), so an
@@ -8393,7 +8393,7 @@ disposable rack guest with no credentials, never on a live host.
 | `worker` | `worktree` | Handoff via the supervisor | per task kind |
 | `reviewer` | `worktree`, in a scratch checkout, no push and no MCP writes (prompt until AB-87): T1 and T2 run tests, a mutation check and the gates (`review_tier`) | Nothing; the lead records the review | session model |
 | `security_reviewer` | as `reviewer` | Nothing; the lead records the review | session model |
-| `integrator` | stage A: `interactive` (the lead's); stage B: `integrate` | Stage A: notes and tasks with the lead's trusted token. Stage B: held tasks | smaller model first (owner question 3) |
+| `integrator` | stage A: `interactive` (the lead's); stage B: `integrate` | Stage A: notes and tasks with the lead's trusted token. Stage B: held tasks | session model in stage A; a smaller model tried in stage B (owner question 3) |
 | `experimenter` | `worktree_lab` | Handoff, experiment doc | per task |
 | `perf_engineer` | `worktree_lab` | Handoff; held experiment tasks | per task |
 | `planner` | `tracker` | Edits task text with a held token, so the edit is proposed until accepted ("Intake gate") | session model |
@@ -8461,19 +8461,20 @@ session runs reviewer and integrator subagents), and not from the model.
   and `head_sha`, the commit the reviewer read.
 - `record_lead_usage` sets `role` and, optionally, `task_id` per window. The
   main thread is `lead` with no task. A subagent window takes the role and task
-  named in its Agent `description`, which the client already reads from
-  `agent-<id>.meta.json` beside the transcript
-  (`crates/autobahn-client/src/review_usage.rs`): a description starting
-  `[role:<value>]` gives that role, and `[role:<value> <REF>]` also gives the
-  task. Any other description gives `lead`. The server resolves REF; a window
-  whose REF is not a task of the project it is recorded under is stored with
-  `task_id` NULL and the call returns a warning, so one bad tag does not stop a
-  session's usage from being recorded. One subagent works on one task: a
-  subagent continued for another task keeps its first description. A review
-  recorded with `subagent_usage` already removes the agent's lead windows
-  (migration 0016). The tag is needed for every other subagent, including
-  reviewers whose review is never recorded against an attempt, such as a
-  `cs:review` of the lead's own commits.
+  named in its Agent `description`, stored in `agent-<id>.meta.json` beside
+  the transcript. Today only `subagent_usage` reads that file
+  (`crates/autobahn-client/src/review_usage.rs`); `lead_usage.rs` does not,
+  so stage 1 adds the read there, per subagent transcript. A description
+  starting `[role:<value>]` gives that role, and `[role:<value> <REF>]` also
+  gives the task. Any other description gives `lead`. The server resolves
+  REF; a window whose REF is not a task of the project it is recorded under
+  is stored with `task_id` NULL and the call returns a warning, so one bad
+  tag does not stop a session's usage from being recorded. One subagent
+  works on one task: a subagent continued for another task keeps its first
+  description. A review recorded with `subagent_usage` already removes the
+  agent's lead windows (migration 0016). The tag is needed for every other
+  subagent, including reviewers whose review is never recorded against an
+  attempt, such as a `cs:review` of the lead's own commits.
 - `record_external_usage` (below) takes the role from its caller.
 
 When a caller sends no role, the server derives it at write time with the
@@ -8518,22 +8519,60 @@ working without the new columns.
 3. `reviews.scope` (`attempt` or `sync`; NULL reads as `attempt`) and
    `reviews.head_sha` (nullable). A sync review is recorded against the
    accepted attempt, because `review_attempt` needs an attempt id
-   (`service/training.rs`), but it is not a judgement of the attempt. Every
-   reader of an attempt's verdict reads only reviews with `role = 'reviewer'`
-   (or NULL) and `scope = 'attempt'`: the scorecard's latest-review verdict
-   (`scorecard.rs`), `review_tier`'s earlier-reject rule
-   (`crates/autobahn-client/src/review_tier.rs`, which reads
-   `list_attempts`), `project_usage`'s accept counts, the training export,
-   `select_attempt`'s accept check (`service/selections.rs`), the memory-arm
-   report (`service/memory_admin.rs`), the web attempt view and
-   `autobahn_reviews_total{verdict}` (`metrics.rs`). Without this, a sync or
-   security reject would flip the worker's accept, force T2 on the task's
-   later attempts, change the exported label and make a group's chosen
-   attempt unselectable. `list_attempts` keeps returning every review, with
-   `role` and `scope`; a client older than this change does not filter
-   them, so until it is upgraded a sync reject still makes its
-   `review_tier` give T2. That is accepted: the error is a deeper review,
-   not a shallower one.
+   (`service/training.rs`), but it is not a judgement of the attempt.
+
+   Readers of an attempt's verdict as a judgement of the worker's change
+   read only reviews with `role = 'reviewer'` (or NULL) and
+   `scope = 'attempt'`:
+
+   - the scorecard's latest-review verdict (`scorecard.rs`);
+   - `task_usage.accepted` (`service/accounting.rs`, any accept review of
+     the task's attempts);
+   - `project_usage`'s accept counts per attempt;
+   - the training export;
+   - `select_attempt`'s accept check (`service/selections.rs`);
+   - the memory-arm report (`service/memory_admin.rs`);
+   - the web attempt view;
+   - `autobahn_reviews_total{verdict}` (`metrics.rs`).
+
+   Two readers filter differently:
+
+   - `review_tier`'s earlier-reject rule
+     (`crates/autobahn-client/src/review_tier.rs`, `rejections`, which reads
+     `list_attempts`) skips only `scope = 'sync'`. A `security_reviewer`
+     reject keeps making the task's next review T2. Filtering it out would
+     let a later doc-only or test-only change to a task that a security
+     review rejected go through at T1.
+   - `project_usage`'s `review_templates` (accept and reject counts and
+     usage per `prompt_template`, `accounting.rs`) gains `role` and `scope`
+     in its grouping key, so a sync review and a security review are counted
+     in their own rows, not in the row of the template they share with a
+     code review.
+
+   Readers of review events, not verdicts: the `attempt_reviewed` event
+   (`service/training.rs`) feeds `attention` and `catch_up` (it is in the
+   event list in `service/attention.rs`). Its data gains `role` and `scope`,
+   and `catch_up` shows them beside the verdict, so a sync reject does not
+   read as a reject of the worker's change. No item is hidden: a sync or
+   security reject needs the lead as much as a code reject does.
+
+   Without the filters, a sync or security reject would flip the worker's
+   accept, change the exported label and make a group's chosen attempt
+   unselectable, and a sync reject would force T2 on the task's later
+   attempts. `list_attempts` keeps returning every review, with `role` and
+   `scope`; a client older than this change does not filter them, so until
+   it is upgraded a sync reject still makes its `review_tier` give T2. That
+   is accepted: the error is a deeper review, not a shallower one.
+
+   The `lead-resume` skill's step 4 skips a single-worker job "if a later
+   job or attempt exists for the task"
+   (`plugins/autobahn-skills/skills/lead-resume/SKILL.md`). With stage B, an
+   `integrator` job on a task is such a later job, so the worker's job would
+   be skipped before it was reviewed or merged. The step changes to count
+   only jobs and attempts whose role is `worker` (or NULL), and handles a
+   finished `integrator` job as its own item: record the sync review it
+   asked for, or merge after a green report. This is its own rollout item
+   (stage 10), released before stage B dispatches its first job.
 4. `external_usage`, for spend that is not a Claude Code or pi transcript:
 
    ```sql
@@ -8578,10 +8617,21 @@ working without the new columns.
    under the same `source_ref`. The tool needs no lease, so the researcher's
    actor (`can_claim` off) can call it. A held actor may call it: a wrong row
    here cannot move another session's mark, as one in `lead_usage` could. It
-   refuses a merged project as `record_lead_usage` does (`refuse_merged` in
-   `accounting.rs`), and project merge moves `external_usage` with
-   `lead_usage` ("Merging a project into another" and `service/merge.rs` gain
-   the table).
+   refuses a merged project as `record_lead_usage` does (`refuse_merged`,
+   defined in `service/projects.rs` and called from `accounting.rs`), and
+   project merge moves `external_usage` with `lead_usage` ("Merging a project
+   into another" and `service/merge.rs` gain the table). It cannot use the
+   plain `UPDATE ... SET project_id` that `merge.rs` uses for `lead_usage`:
+   a researcher run that covered both projects has a row in each with the
+   same `actor_id`, `kind` and `source_ref`, so the update violates the
+   unique index and the merge's transaction rolls back. For each source row
+   whose key exists in the target, the merge adds its `resource_secs`,
+   `calls`, token columns and `cost_usd` into the target row (NULL plus a
+   value is the value; NULL plus NULL stays NULL), widens the target's
+   `started_at` and `ended_at` to cover both, sets the target's `task_id` to
+   NULL when the two differ, and deletes the source row; then it moves the
+   remaining source rows with the plain update. The merge's response counts
+   moved and summed rows apart.
 5. A view, `usage_ledger`, unions the four sources into one shape:
    `source` (`attempt`, `review`, `lead`, `external`), `source_id`,
    `project_id`, `task_id` (an attempt's task; a review's attempt's task; a
@@ -8723,7 +8773,9 @@ Reviewer and Security Reviewer:
   revert commits that name a merged task; each is charged to the last
   accepting review of that task. New data: the line, and the maintain and
   delegate skills telling agents to write it.
-- Cost by tier: `review_templates`, unchanged.
+- Cost by tier: `review_templates`, with `role` and `scope` added to its
+  key ("Accounting schema"), read for `role = 'reviewer'` and
+  `scope = 'attempt'`.
 
 Security (both cadences):
 
@@ -8850,8 +8902,19 @@ What it owns, for one task whose attempt has an accepted review:
 4. Have the sync reviewed: a commit pushed after the review is unreviewed. A
    fresh reviewer, not the Integrator, reads the diff from the reviewed head
    to the synced head, and the lead records it with `role: reviewer`,
-   `scope: sync` and its `head_sha`. A sync whose only changes beyond a clean
-   merge are in the mechanical files is reviewed at T1.
+   `scope: sync` and its `head_sha`. The tier comes from a check the
+   Integrator runs and reports, the same comparison `record_merge` uses for
+   `commits`: for each merge of the base between the reviewed head and the
+   synced head, redo the merge of its parents with `git merge-tree
+   --write-tree`, and list the paths where the pushed merge's tree differs
+   from that result; for each other commit in the range, list the paths it
+   changed. A conflicted file is in the list, because `merge-tree` writes
+   it with conflict markers. If every listed path is a mechanical file
+   (above), the sync review is T1. If the check cannot be computed (a
+   parent is missing from the clone, or `merge-tree` fails), or
+   `review_tier` gives T2 for the range, the review is T2. A
+   clean merge, where the list is empty, is still reviewed at T1, because
+   the base's changes can break the branch without conflicting.
 5. Watch CI, following `cs:merge`: one snapshot per poll, a deadline, at
    most one rerun per infrastructure failure per commit.
 6. Classify each failure as branch bug, flake or infrastructure, with the
@@ -8862,14 +8925,35 @@ What it owns, for one task whose attempt has an accepted review:
    name and log, and no rerun until another check needs it. Infrastructure:
    a task labelled `infra` and one rerun.
 7. Merge, when all hold: the newest `reviewer` review whose head (below)
-   is the PR head has verdict `accept`; when `review_tier` set
-   `security`, a `security_reviewer` review with verdict `accept` exists at
-   a head from which the PR head's changes beyond a clean merge with the
-   base are only in the mechanical files; CI
-   green on the PR head; the repository is on the owner's list for
-   unattended merges; the task is not in a client repository. Squash-merge
-   with `--match-head-commit <head_sha>`, then the client's `complete`
-   (which calls `record_merge`).
+   is the PR head has verdict `accept`; that review was also recorded for
+   the PR head with the `cs:review` skill's review-recording command, which
+   the owner's merge hook checks before it lets `gh pr merge` run; the
+   security condition below holds; CI green on the PR head; the repository
+   is on the owner's list for unattended merges; the task is not in a client
+   repository. Squash-merge with `--match-head-commit <head_sha>`, then the
+   client's `complete` (which calls `record_merge`). The lead records the
+   review in both places when it records the review in autobahn (step 4, or
+   its accept review when there was no sync). An Integrator that finds no
+   hook record for the PR head returns the task to the lead as "ready to
+   merge" and does not record one itself, because the record states that a
+   review ran and the Integrator did not run it. Whether autobahn's recorded
+   review should replace the hook's record is owner question 11.
+
+   Security condition, when `review_tier` set `security` (see "Security"):
+   - Advisory phase (the first 20 triggered changes, if the owner chooses
+     owner question 5's (a)): a `security_reviewer` review at the PR head,
+     or at a head from which the PR head's changes beyond a clean merge are
+     only in the mechanical files, must exist, with any verdict. A reject
+     does not stop the merge; the Integrator returns the task to the lead
+     with the findings, and the lead decides. In this phase `review_tier`
+     gives T2 whenever it sets `security` (an always-full rule), so the
+     functional review keeps T2's mandate, every `cs:review` mandate
+     ("Review tiers"), security included, and the change is reviewed for
+     security at least as deeply as it is today.
+   - Blocking phase: the same review must have verdict `accept`. From this
+     phase, a change with `security` set gets the tier its other rules
+     give, possibly T1, because the security mandate has moved to the
+     `security_reviewer` review.
 
 Each step reads its state from the PR and the tracker, not from memory, so
 a stopped Integrator can be started again on the same task:
@@ -8912,10 +8996,22 @@ Where it runs, in stages:
   in a transcript `subagent_usage` finds; I have not checked whether a
   subagent's own subagents write one. Built from a skill (`integrate`) that
   wraps `cs:sync` and `cs:merge` with the boundaries above.
-- Stage B: a headless job with `role: integrator` and profile `integrate`. The
-  worker guard refuses `dispatch`, `review_attempt`, `checkpoint` and `complete`
-  to a dispatched worker (`crates/autobahn-client/src/mcp.rs`), so a headless
-  Integrator does steps 1 to 3, 5 and 6 only. It parks on CI the way an
+- Stage B: a headless job with `role: integrator` and profile `integrate`. It
+  does steps 1 to 3, 5 and 6 only. Nothing enforces that limit today. The
+  worker guard refuses `dispatch`, `review_attempt`, `checkpoint` and
+  `complete` only among autobahn-client's own tools in the worker's process
+  (`refuse_in_worker`, `crates/autobahn-client/src/mcp.rs`, whose comment
+  says the worker can still call the HTTP server's tools). The server's
+  `review_attempt` refuses only the actor that made the attempt
+  (`service/training.rs`), so a job whose actor differs from the worker
+  attempt's can record a review of it. `gh pr merge` is not guarded at all,
+  and until AB-87 a job runs with the user's `gh` credentials. Until the
+  `integrate` profile exists, the limit is a rule in the prompt. The profile
+  has to enforce it in two places: its GitHub token cannot merge (the profile
+  table lists the calls it allows), and its autobahn token is refused by the
+  server's `review_attempt` (a new per-actor flag, `can_review`, off for the
+  profile's token). Stage B does not start before both hold. It parks on CI
+  the way an
   experiment parks on SystemsLab, with a handoff line `autobahn-park: ci
   <owner/name>@<sha>`, and the client's resume pass re-dispatches it when the
   commit's combined status is final. That pass today lists only tasks labelled
@@ -8978,13 +9074,37 @@ The deep read writes a note and no label. A text or label edit by an actor
 other than the flag's creator takes a task out of the flags inbox
 (`OPEN_FLAG` in `crates/autobahn-server/src/service/mod.rs`), and a held
 actor's label edit is refused while the task is leased
-(`service/tasks.rs`). The flag pass's `judged-*` labels under decision 8
-("Research flags") have the same effect on the inbox; that is a defect of
-the flag-pass design to settle in its own task, and this design does not
-depend on it.
+(`service/tasks.rs`). Two label edits in the "Research flags" design have
+that effect on the inbox: the flag pass's `judged-*` labels (decision 8),
+and the `agreement-sample` label the agreement draw adds to each sampled
+flag ("Cadence", step 1). `OPEN_FLAG` excludes a flag with any
+`task_updated` event by another actor that sets `labels`, and neither
+the flag pass's actor nor the draw's is the research tool's actor that
+created the flag. So when the sample is drawn, every sampled flag leaves
+the flags count of the brief's `inbox` and the web Inbox page
+(`service/projects.rs`), and `attention` lists it as an ordinary
+`proposed` task, one item per flag, because its `proposed` list excludes
+only `OPEN_FLAG` tasks (`service/attention.rs`). The lead step still lists
+the sampled flags, because it searches by the label with
+`proposed: true`, but it runs only when the inbox has open flags, so an
+inbox holding only sampled flags reads as empty. These are
+defects of the research-flags design; owner question 10 settles them, and
+this design does not depend on the answer.
 
-Which flags get a deep read: those the flag pass judged relevant, plus a
-sample of those it judged not relevant, for the agreement measure. The lead
+Which flags get a deep read depends on whether the flag pass exists. It
+runs only if the agreement measurement (task 7 of "Implementation tasks to
+file" under "Research flags") meets its bar; task 9 builds it then.
+
+- With the flag pass: the flags it judged relevant, plus a sample of those
+  it judged not relevant, for the agreement measure.
+- Without it (task 7 a NO-GO, or not yet run): the open flags the research
+  tool's judge posted as strong (priority 2), newest first, up to a per-run
+  cap set in client.toml (`[researcher].deep_read_max`, default 10), plus
+  every open `agreement-sample` flag, so the deep read's agreement with the
+  lead's answers is measured on the same set as the flag pass would be. Weak
+  flags (priority 3) are not deep-read in this case, because the judge's
+  priority is the only screen left and the deep read costs more per flag
+  than the judge. The lead
 answers as today; the intake gate keeps a trusted reader on every accept.
 The lead step reads flags with `search_tasks` and `detail: "full"`, which
 returns no history, so the `lead-resume` change adds a `get_task` call per
@@ -9042,8 +9162,16 @@ When `security` is set, the change needs a `security_reviewer` review in
 addition to the functional review, run with a threat-model brief (new
 reference file in the delegate skill): what an attacker controls, what
 crosses the boundary, and the blast radius of a compromised or
-prompt-injected worker. The Integrator's merge gate checks both reviews.
-First as advisory (owner question 5).
+prompt-injected worker. The Integrator's merge gate checks both reviews,
+in two phases (step 7 of "Integrator"). In the advisory phase a security
+review must exist but its reject does not stop the merge, and
+`review_tier` gives T2 to every change with `security` set, so T2's
+security mandate still applies. In the blocking phase the security review
+must accept, and the functional review's tier is decided by the tier rules
+alone. The
+phase is a setting in `.autobahn/review-tiers.toml`, `security_gate =
+"advisory"` or `"blocking"`, which `review_tier` reports with `security`.
+Owner question 5 decides when the second phase starts.
 
 Security Auditor, periodic. Tasks labelled `security-audit`, one subsystem
 or exposure surface each: the blast radius of a prompt-injected worker under
@@ -9100,9 +9228,13 @@ where noted.
    of each source with each role appears once in the view; a NULL role reads
    as the table default; an old client's experiment attempt gets
    `experimenter`; a repeated external row is a no-op and a second project's
-   row with the same `source_ref` is kept; a sync review does not change the
-   scorecard verdict, `select_attempt` or `review_tier`'s earlier-reject
-   rule.
+   row with the same `source_ref` is kept; merging a project into one that
+   holds an `external_usage` row with the same key succeeds, leaves one row
+   whose columns are the sums, and moves the rows with no collision; a sync
+   review does not change the scorecard verdict, `select_attempt`,
+   `task_usage.accepted`, the `project_usage` template counts or
+   `review_tier`'s earlier-reject rule; a `security_reviewer` reject still
+   makes `review_tier` give T2.
 2. Rollups: `by_role` in `task_usage`, `project_usage`, `usage_by_day`; the
    scorecard's role filter; `role_report`; the appended kind labels and the
    changed `kind_of` test; the `/usage` breakdown; the `/metrics` labels;
@@ -9115,20 +9247,33 @@ where noted.
 4. `finding_details` and `answer_findings`; the `Regressed-by`, `From:`,
    `Verifies:` and `Prediction held:` conventions in the delegate, maintain
    and experiment skills. Independent of 3.
-5. Security Reviewer: `security` in `review_tier`, the threat-model brief,
-   the merge gate check (advisory first). Independent of 3 and 4.
-6. Researcher: external usage from the judge and the flag pass; the text
-   route in `researcher serve`; the deep-read client command. Depends on 1;
-   the flag pass itself is task 9 of "Implementation tasks to file" under
-   "Research flags".
+5. Security Reviewer: `security` and `security_gate` in `review_tier`,
+   the T2 hold in the advisory phase, the threat-model brief, the merge gate
+   check. Depends on 1: the review is recorded with
+   `role: security_reviewer`, and the verdict readers' filters keep it from
+   changing the worker's accept. Independent of 3 and 4.
+6. Researcher: external usage from the judge; the text
+   route in `researcher serve`; the deep-read client command, with both
+   selection rules in "Researcher". Depends on 1. The flag pass itself is
+   task 9 of "Implementation tasks to file" under "Research flags", which
+   runs only if task 7 there meets its bar. This stage does not wait for
+   it: the deep read starts with the rule for no flag pass, and switches
+   when the flag pass ships. The flag pass's external usage is added to
+   task 9 if that runs.
 7. Experimenter host time in the resume pass, after confirming which fields
    SystemsLab's experiment API returns. Depends on 1.
 8. Integrator stage B (headless, CI park, and the resume pass extended to
-   `ci` park lines). Depends on 3, its criterion, and AB-87.
+   `ci` park lines), and the `integrate` profile's two refusals: a GitHub
+   token that cannot merge and `can_review` off. Depends on 3, its
+   criterion, 10 and AB-87.
 9. Planner, Release Operator, Auditor, Blind Reader, Performance Engineer
    and Security Auditor: a prompt template and a `[roles.*]` default each;
    one task per role, in the order the owner chooses. Depend on 1 for
    accounting only.
+10. `lead-resume` skill: step 4's "later job or attempt" skip counts only
+    `worker` jobs and attempts, and a finished `integrator` job is handled
+    as its own item ("Accounting schema", item 3). Depends on 1 (the role
+    in `list_attempts`). Released before stage 8's first dispatch.
 
 These tasks are not filed by this design. They are filed after the owner has
 answered the questions below.
@@ -9148,10 +9293,19 @@ answered the questions below.
 3. Integrator first form. (a) Lead subagent (stage A), then headless; (b)
    headless from the start. Recommend (a): it needs no new permission, does
    not wait on AB-87, and measures the share before the larger build. A
-   headless Integrator cannot record reviews or merge in any case (worker
-   guard). Model: try a smaller model in stage A, since `cs:sync` and
-   `cs:merge` script the steps, and compare classification outcomes against
-   the session model on the same tasks.
+   headless Integrator started now would hold the user's `gh` credentials
+   and an autobahn token the server lets review another actor's attempt, so
+   its limits would be prompt rules only (see stage B in "Integrator"); a
+   subagent has the same permissions but stays under the lead's watch.
+   Model: keep the session model in stage A. A stage A Integrator has the
+   lead's permissions (`interactive`) and reads untrusted text, CI logs and
+   conflict hunks, and "Permission profiles" gives untrusted input to
+   `no_tools` where the work allows it. A smaller model is more likely to
+   follow an instruction planted in that text, and here that instruction
+   would run with the lead's credentials. Try a smaller model once stage B's
+   `integrate` profile exists, comparing classification outcomes with the
+   session model's on the same tasks. The alternative, a smaller model in
+   stage A for a lower cost, accepts that risk; the owner may choose it.
 4. Integrator merge authority. (a) It merges on its own when the gates
    hold, in repositories on the owner's unattended-merge list; (b) it
    always stops at "ready to merge" for the lead. Recommend (a) for that
@@ -9160,7 +9314,10 @@ answered the questions below.
 5. Security review: (a) advisory for the first 20 triggered changes, then
    blocking; (b) blocking at once. Recommend (a): the trigger list's yield
    has not been measured, and a blocking review slows every change the list
-   matches.
+   matches. Under (a), a triggered change is held at T2 during the advisory
+   phase, so no change gets less security review than today; the cost of
+   (a) is a T2 review plus a security review on each of those 20 changes.
+   The gate in each phase is in step 7 of "Integrator".
 6. Deep-read model, called with no tools through the gateway: (a) a local
    model; (b) a hosted model; (c) measure both on the `agreement-sample`
    flags first. Recommend (c): the cost difference is large and the quality
@@ -9172,15 +9329,43 @@ answered the questions below.
    `integrate`), shared by the roles that use it; (b) one per role.
    Recommend (a): a token is a permission, and the role is recorded on the
    row (and on `task_updated` events), so (b) adds tokens that can do the
-   same things.
+   same things. (a) does not merge today's per-worker tokens (each worker
+   in client.toml names its own `token_env`, `crates/autobahn-client/src/
+   config.rs`): a profile's token is one per worker and profile. One actor
+   per profile shared by all workers would make every job with that
+   profile the same actor. The server's self-review check in
+   `review_attempt` compares actors only, so it could no longer tell the
+   job that made an attempt from any other job: it would refuse every
+   review by a job of that profile, and an attempt's `actor_id` would no
+   longer say which worker made it. The scorecard groups by
+   `attempts.worker`, not by actor, so it is not affected either way.
 9. Lead main thread: (a) stays `lead`, and work is moved out to be
    measured; (b) the lead marks role spans. Recommend (a), for the reason
    in "Recording the role".
-10. The flag pass's `judged-*` labels take a flag out of the inbox
-    (`OPEN_FLAG`). (a) Change `OPEN_FLAG` to ignore label edits that only
-    add a `judged-` label; (b) have the flag pass write a note instead of a
-    label, as the deep read does. Recommend (b): it needs no change to the
-    inbox query and the lead reads the note when it reads the flag.
+10. Label edits by an actor other than the flag's creator take a flag out
+    of the inbox (`OPEN_FLAG`, `crates/autobahn-server/src/service/mod.rs`):
+    the flag pass's `judged-*` labels and the draw's `agreement-sample`
+    label (see "Researcher"). (a) Change `OPEN_FLAG` to ignore a
+    `task_updated` event whose only change is a `labels` change (the event
+    stores `from` and `to`) that adds labels from a fixed list,
+    `agreement-sample` and any `judged-` label; (b) have the flag pass write
+    a note instead of a label, as the deep read does, and mark the sample
+    some other way. Recommend (a): the `agreement-sample` label is how the
+    lead step finds the sample (`search_tasks` by label), so (b) would need
+    a second change for it, while (a) covers both with one rule in one
+    query. (a) needs a test that a text edit with an added
+    `agreement-sample` label still removes the flag from the inbox.
+11. The merge hook's review record. The owner's `cs` plugin hook refuses
+    `gh pr merge` unless a `cs:review` of that head was recorded with the
+    skill's review-recording command, and autobahn records the same review
+    separately with `review_attempt`. (a) Keep both: the lead records each
+    review in both places, and the Integrator merges only when both exist
+    (step 7 of "Integrator"); (b) let the hook accept an autobahn review
+    record (an `accept` review with `head_sha` equal to the merged head) in
+    place of its own, so the lead records once. Recommend (a) until stage B:
+    the hook is the owner's control outside autobahn, and (b) would make a
+    record any actor allowed to call `review_attempt` enough to merge. (b)
+    is worth revisiting once `can_review` limits who can record a review.
 
 ## Training data
 
