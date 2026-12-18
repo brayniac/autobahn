@@ -194,7 +194,7 @@ The rule: `serve` writes a batch only when the request's `schema`, its own
 | --- | --- |
 | New judge, old `serve` (not restarted) | `schema` differs: direct writes, one warning naming `researcher-serve` |
 | Old judge, new `serve` | same |
-| `serve` started on a database at an older schema version | `serve` exits before it reaches the write socket ("serve does not migrate"); systemd restarts it every 5 s and the socket and pages come up once the database is migrated. The judge finds no socket file and writes directly |
+| `serve` started on a database at an older schema version | `serve` exits before it reaches the write socket ("serve does not migrate"); systemd restarts it every 5 s and the socket and pages come up once the database is migrated. The judge finds no socket, or a stale one, and writes directly |
 | `serve` killed, socket file left behind | the judge gets `ECONNREFUSED`, treats it as no serve (info level) and writes directly |
 | Database migrated under a running `serve` | `user_version` differs: direct writes |
 | `serve` from before this change | no socket file: direct writes |

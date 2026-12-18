@@ -351,11 +351,18 @@ database up with `VACUUM INTO`, checking the copy's integrity, and
 installing the new package while no researcher unit is running
 (`researcher-daily`, `researcher-post`, `researcher-feedback` and
 `researcher-serve`). The first command the new binary runs migrates the
-database, so run a cheap one before starting `researcher-serve`:
-`researcher --db <db> missing --from <day> --until <day>` opens the database
-read-write, migrates it, reads the harvest log and sends no request. Each
-migration is one-way: an older binary then refuses the database. For any other instance, rebuild every binary that opens
-its database at the same time.
+database, so run a cheap one, as `researcher`, before starting
+`researcher-serve`:
+
+```
+sudo -u researcher /usr/bin/researcher --instance /var/lib/researcher \
+    missing --from <day> --until <day>
+```
+
+This opens the database read-write, migrates it, reads the harvest log and
+sends no request. Each migration is one-way: an older binary then refuses the
+database. For any other instance, rebuild every binary that opens its
+database at the same time.
 
 `tests/fixtures/gcs/README.md` lists what the captured bucket responses showed.
 
