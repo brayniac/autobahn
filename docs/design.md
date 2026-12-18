@@ -8784,14 +8784,19 @@ repeated `complete` (the client's tools are safe to call again after an
 interrupt) records one merge. `complete` treats an unknown-tool error from an
 older server as a warning and completes the task. `pr`, `merged_sha` and the PR
 head come from `gh pr view --json number,mergeCommit,headRefOid`, because the
-merge commit is not in the clone. When the PR is not merged, `complete` skips
-`record_merge` with a warning. When `gh` or `record_merge` fails for another
-reason, `complete` keeps the task branch and returns the error, so calling it
-again records the merge; `commits` is read from that branch. If `git merge-base
---is-ancestor` of the accepted attempt's `commit_sha` and the PR head fails (the
-branch was rebased or squashed after the accept), `commits` is NULL and the task
-is left out of the unassisted accept rate. A merge of the base is a merge commit
-on the first-parent walk whose second parent is an ancestor of `origin/<base>`.
+merge commit is not in the clone. When the task has no PR (`gh pr view` reports
+none for the branch), the PR is not merged, or the remote is not on GitHub,
+`complete` skips `record_merge` with a warning. When `gh` or `record_merge`
+fails for another reason (network, authentication, a server error), the task is
+already complete (`complete` calls `complete_task` before its cleanup,
+`crates/autobahn-client/src/lib.rs`); `complete` keeps the task branch, skips
+the rest of the cleanup and returns the error, so calling it again, which passes
+`complete_task` on its already-done branch, records the merge and deletes the
+branch. `commits` is read from that branch. If `git merge-base --is-ancestor` of
+the accepted attempt's `commit_sha` and the PR head fails (the branch was
+rebased or squashed after the accept), `commits` is NULL and the task is left
+out of the unassisted accept rate. A merge of the base is a merge commit on the
+first-parent walk whose second parent is an ancestor of `origin/<base>`.
 
 Worker:
 
@@ -9101,28 +9106,32 @@ Where it runs, in stages:
   check in `experiment.rs`), and a rerun keeps the sha, so the id has to change
   on a rerun. For a GitHub Actions run the id is `<run id>/<run attempt>`: `gh
   run rerun` keeps the run id and increments the attempt. For a commit status
-  (rack-ci), it is the status's id, which changes only if rack-ci posts a new
-  status for a rerun; I have not checked that, and the implementation must.
-  Today the supervisor reads park lines only from a job dispatched with the
-  experiment prompt template; any other job's park lines are text
-  (`release_after_finish`, `crates/autobahn-client/src/dispatch.rs`). Stage B
-  makes it read `ci` lines from a `role: integrator` job and release the task to
-  `blocked`, as an experiment park does. The resume pass lists only `blocked`
-  tasks labelled `experiment` (`experiment.rs`); stage B extends it to `blocked`
-  tasks whose latest handoff has `ci` lines, and re-dispatches them with `role:
-  integrator` and the `[roles.integrator]` worker when every parked run is
-  complete: for a GitHub Actions id, `gh api
-  repos/<owner/name>/actions/runs/<run id>/attempts/<attempt>` reports `status:
-  completed`; for a commit status, it is no longer `pending`. Steps 4 and 7 stay
-  with the lead's client: the lead records the sync review when the stage B job
-  that pushed the sync ends (the task is then `blocked` with a `ci` park, and
-  the `lead-resume` change in stage 10 lists it as an Integrator item), and
-  merges after the resumed job reports green. Each stage B attempt is an
-  `integrator` attempt, and its sync review is recorded on that attempt with
-  `scope: sync`, so the worker attempt's reviews do not change. The resume pass
-  runs only for projects in client.toml's `[resume.projects]`; in any other
-  project the lead dispatches the resumed job, and stage B is enabled per
-  project by that list. Stage B waits on AB-87 for the profile.
+  (rack-ci), the line names the status's `context` and the id of the newest
+  status for that context at park time. A GitHub commit status cannot be
+  changed: each state change is a new status with a new id, so the newest id
+  differs after the run finishes or reruns. Today the supervisor reads park
+  lines only from a job dispatched with the experiment prompt template; any
+  other job's park lines are text (`release_after_finish`,
+  `crates/autobahn-client/src/dispatch.rs`). Stage B makes it read `ci` lines
+  from a `role: integrator` job and release the task to `blocked`, as an
+  experiment park does. The resume pass lists only `blocked` tasks labelled
+  `experiment` (`experiment.rs`); stage B extends it to `blocked` tasks whose
+  latest handoff has `ci` lines, and re-dispatches them with `role: integrator`
+  and the `[roles.integrator]` worker when every parked run is complete: for a
+  GitHub Actions id, `gh api repos/<owner/name>/actions/runs/<run
+  id>/attempts/<attempt>` reports `status: completed`; for a commit status, the
+  newest status for that context on the sha (`gh api
+  repos/<owner/name>/commits/<sha>/statuses`, first entry with that `context`)
+  is not `pending`. Steps 4 and 7 stay with the lead's client: the lead records
+  the sync review when the stage B job that pushed the sync ends (the task is
+  then `blocked` with a `ci` park, and the `lead-resume` change in stage 10
+  lists it as an Integrator item), and merges after the resumed job reports
+  green. Each stage B attempt is an `integrator` attempt, and its sync review is
+  recorded on that attempt with `scope: sync`, so the worker attempt's reviews
+  do not change. The resume pass runs only for projects in client.toml's
+  `[resume.projects]`; in any other project the lead dispatches the resumed job,
+  and stage B is enabled per project by that list. Stage B waits on AB-87 for
+  the profile.
 
 Stage A succeeds if, over two weeks against the four weeks before it, the
 combined cost per merged task does not rise by more than the week-to-week

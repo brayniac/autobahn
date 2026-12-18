@@ -10,7 +10,7 @@ prs: []
 # Factory roles: taxonomy, role-attributed accounting, Integrator
 
 Status: outcome open. The design is written ("Factory roles" in
-`docs/design.md`) and revised after eight adversarial reviews (below); it waits
+`docs/design.md`) and revised after nine adversarial reviews (below); it waits
 for the owner's answers to its questions. No implementation task is filed
 yet.
 
@@ -42,9 +42,11 @@ is not recorded in autobahn at all.
   reads as its table's default, and the migration date marks the start of
   clean role data.
 - Add `reviews.scope` (`attempt` or `sync`) and `reviews.head_sha`. A sync
-  review must be recorded on the accepted attempt (`review_attempt` needs an
-  attempt id), and without the scope it would flip the scorecard verdict and
-  `review_tier`'s earlier-reject rule.
+  review must be recorded on an attempt (`record_review`, like
+  `review_attempt`, takes an attempt id), and without the scope it would
+  flip the scorecard verdict and `review_tier`'s earlier-reject rule. Sync
+  and security reviews use the new `record_review` tool, so an older
+  client or server cannot drop the scope.
 - The Researcher's deep read is a client command with no tools, like the
   flag pass, not a dispatched job: `claim_task` refuses a proposed task
   (`crates/autobahn-server/src/service/tasks.rs`), and a flag is one.
@@ -239,6 +241,13 @@ retry can record the merge; the stage B resume waits on each parked run
 and the remaining references to `review_attempt` for sync and security
 reviews, the `integrate` refusal and owner question 11 name
 `record_review`.
+
+A ninth review, a fresh agent on 2a61046e, found three issues, all taken:
+`complete` returned an error for a task with no PR or a remote not on
+GitHub, which a retry could not clear (those now skip with a warning); a
+commit status cannot change, so a park on a status id would never resume
+(a park now names the status context and resumes on the newest status for
+it); and the decision above still named `review_attempt` for sync reviews.
 
 ## Left to do
 
