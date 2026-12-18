@@ -13,8 +13,8 @@ Status: outcome open. The design is written ("Factory roles" in
 `docs/design.md`), revised after thirteen adversarial reviews (below), and
 revised again in AB-1282 (branch `task/ab-1282`) to the owner's answers of
 2026-12-18 ("Owner answers and the AB-1282 revision", below). The rollout
-stages are filed as tasks after the revision's review; the entry stays open
-until they ship.
+stages are filed as tasks (AB-1284 to AB-1306, "Left to do"); the entry stays
+open until they ship.
 
 ## Problem
 
@@ -256,8 +256,15 @@ What changed in `docs/design.md`, by answer:
 
 ## Left to do
 
-- File the rollout stages 1 to 18 in "Rollout" as tasks after the AB-1282
-  revision's review.
+- Build the rollout stages, filed on 2026-12-17 as AB tasks in order: stage
+  1 AB-1284, 2 AB-1285, 3 AB-1286, 4 AB-1287, 5 AB-1288, 6 AB-1289, 7
+  AB-1290, 8 AB-1291, 9 AB-1292 (in the `cs` plugin's repository), 10
+  AB-1293, 11 AB-1294, 12 AB-1295, 13 AB-1296, 14 AB-1297, 15 AB-1298, 16
+  AB-1299, 17 AB-1300, and stage 18 one per role: AB-1301 (Planner), AB-1302
+  (Release Operator), AB-1303 (Auditor), AB-1304 (Blind Reader), AB-1305
+  (Performance Engineer), AB-1306 (Security Auditor).
+- AB-547 and AB-548 (Research flags 6 and 7) still name the unprefixed
+  labels; stage 12 (AB-1295) updates them, and AB-548's draw waits for it.
 - Unchecked facts the implementation must confirm: which fields SystemsLab's
   experiment API returns (start, end, hosts); whether rack-ci exposes
   per-run host time; whether a dispatched Claude Code worker loads the
