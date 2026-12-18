@@ -558,8 +558,8 @@ Findings:
   one hyphen dropped (`6b206d92-766314-3509c121` for
   `6b206d92-76631-14-3509c121`), so existing files were reported missing,
   while relative-path shell commands worked. It did not recur in the AB-534
-  run that succeeded, so it is intermittent and has not been reproduced. Reopen it if a worker reports
-  missing files that exist.
+  run that succeeded, so it is intermittent and has not been reproduced.
+  Reopen it if a worker reports missing files that exist.
 - The interactive MCP round trip (AB-533) recorded the model as the display
   name ("Gemini 4 Hydrogen (High)"). Headless attempts record the id; AB-544's
   attempt has `gemini-4-neon-high`. Recording the id on the interactive path
