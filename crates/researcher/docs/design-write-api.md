@@ -1,6 +1,7 @@
 # Design: the judge writes its verdicts through `serve`
 
-Status: proposed, 2026-12-17 (AB-565).
+Status: reviewed, 2026-12-17 (AB-565); the review's findings are answered
+below, and three questions for the owner are under "Open questions".
 
 ## Goal
 
@@ -21,13 +22,13 @@ cannot take a batch, the judge writes it directly, as it does today.
 | --- | --- | --- | --- |
 | `match judge` verdicts | daily run, retry run, backfill, by hand | `judgements` | yes |
 | `match judge` run row | same; start, every 100 pairs, finish | `runs` | no |
-| `fetch` (OAI-PMH, RSS, Atom, stream pull) | daily run, backfill | `papers`, `paper_categories`, `harvests`, `harvest_subsets`, `oai_sets`, `stream_cursors`, `runs` | no |
+| `fetch` (OAI-PMH, RSS, Atom, stream pull) | daily run, backfill | `papers` (and `papers_seq` through its triggers), `paper_categories`, `harvests`, `harvest_subsets`, `oai_sets`, `stream_cursors`, `runs` | no |
 | `match digest` | daily run | `digested` | no |
 | `match post` | every 2 minutes (`researcher-post.timer`), daily run | `posted` | no |
 | `match feedback` | hourly (`researcher-feedback.timer`), daily run | `feedback`, `posted` | no |
 | `run start`, `run finish` | daily run (`daily.sh`) | `runs` | no |
 | `mirror index`, `mirror fetch`, `mirror extract` | by hand | `gcs_objects`, `gcs_prefixes`, `pdfs`, `texts`, `papers`, `runs` | no |
-| `Db::open` | every command but `serve` | schema migration, `judgements_flags` index | no |
+| `Db::open` | every command that opens the database, except `serve` | schema migration, `judgements_flags` index | no |
 | `serve` | always | nothing today | becomes the writer of the judge's verdicts |
 
 Why only the verdicts move:
@@ -52,15 +53,20 @@ Why only the verdicts move:
 
 `serve` listens on a Unix socket at `<db>.write.sock`, beside the database,
 as the judge's lock file is at `<db>.judge-lock`. Both sides derive the path
-from the database path, so it needs no configuration.
+from the database path with symlinks resolved (`mirror::lock_path`), so it
+needs no configuration. The judge logs the socket path it tried when it
+falls back, since `daily.sh` passes `--db` when `DB` is set and the `serve`
+unit does not: a different database gets a different socket.
 
 The socket is not reachable from the LAN: it is a file, not a port. `serve`
-sets its mode to 0600 after binding, so only the user `serve` runs as can
-connect; on the VM that is `researcher`, the user every unit runs as. The
-instance directory is 0750 as well (debian/postinst).
+binds it at a temporary name, sets its mode to 0600 and renames it to
+`<db>.write.sock`, so the socket is never at that path with another mode.
+Only the user `serve` runs as can connect; on the VM that is `researcher`,
+the user every unit runs as. debian/postinst creates the instance directory
+0750; it does not change an existing one.
 
-The LAN listener (tiny_http) gets no write route. It already answers 405 to
-any method but GET, and that stays.
+The LAN listener (tiny_http) gets no write route. It answers 405 to any
+method but GET, as it does today.
 
 Ruled out:
 
@@ -72,6 +78,12 @@ Ruled out:
   another host.
 - A token on a LAN route. It needs a secret to provision and rotate, and a
   mistake in the check exposes writes to the LAN. Same reopen condition.
+- Batching in the judge with direct writes and no `serve`: commit every 64
+  rows or 5 seconds in the judge's own `BEGIN IMMEDIATE`. It gives the same
+  number of transactions with no socket, no fallback and no unit change.
+  Ruled out by the task: the owner decided on 2026-12-15 that the writes go
+  through `serve`. The batching below is the same either way. Reopen
+  condition: see "Open questions".
 
 ### Protocol
 
@@ -114,39 +126,44 @@ being down. One write connection, behind a mutex, serves every thread.
 
 The judge's main thread already receives every verdict from its worker
 threads (`run_jobs`). It buffers verdicts and sends the buffer when it holds
-64 rows, when its oldest row is 5 seconds old, and at the end of each chunk
-of up to 500 papers, before the next chunk's pending pairs are read. At the
-judge's measured rate of 1.4 to 1.9 pairs a second the 5-second limit
-decides, so a daily run sends about 2,000 batches instead of 13,000
-transactions. The end-of-chunk flush keeps a pair from being judged twice
-in one run: the next chunk's `pending` reads `judgements`.
+64 rows or its oldest row is 5 seconds old. The receive loop waits with
+`recv_timeout` until the oldest row's 5 seconds are up, so a slow model
+server does not hold a row past them. The buffer is also flushed whenever
+`run_jobs` returns, on success, on a stop after 10 consecutive failures and
+on an error, so no verdict outlives the call that produced it. At the
+judge's rate of 1.4 to 1.9 pairs a second (design-realtime.md) the 5-second
+limit decides, so a daily run sends about 1,500 to 1,900 batches instead of
+13,000 transactions.
 
-A judge killed with SIGKILL loses its unsent buffer: at most 64 verdicts or
-5 seconds of them. Those pairs have no verdict, so the next run judges them
-again. Today it loses only the requests in flight.
+A judge ended by a signal (SIGTERM from `TimeoutStartSec`, or SIGKILL)
+loses its unsent buffer: at most 64 verdicts or 5 seconds of them. Those
+pairs have no verdict, so the next run judges them again. Today it loses
+only the requests in flight.
 
 ## When `serve` is down
 
 The judge never drops a verdict. For each batch:
 
-1. If `serve` is marked unavailable and its retry time has not come, write
-   the batch directly.
+1. If an earlier batch of this run fell back, write the batch directly.
 2. Otherwise connect, if not connected, send the batch and wait up to 60
    seconds for the reply (`serve` waits up to 30 seconds for the lock).
 3. On `ok`, the batch is written.
 4. On anything else (no socket file, connection refused or closed, a
    timeout, a malformed reply, `ok: false`), write the batch directly with
-   the code path used today, drop the connection, and mark `serve`
-   unavailable for 60 seconds. On `kind: schema` mark it unavailable for the
-   rest of the run.
+   the code path used today, drop the connection, and write directly for
+   the rest of the run.
 
-The judge logs one warning the first time it falls back in a run, with the
-reason, and at the end of the run prints how many verdicts went each way.
-A direct write that fails is an error that ends the run, as today.
+The judge logs one warning when it falls back, with the reason and the
+socket path, and at the end of the run prints how many verdicts went each
+way. When the run asked for `serve` and wrote nothing through it, that
+line is a warning. A direct write that fails is an error that ends the
+run, as today.
 
-With `serve` hanging (accepting connections but not answering), the judge
-loses 60 seconds once a minute at most; its HTTP workers keep judging while
-the main thread waits, up to the bounded channel's size.
+A `serve` that accepts a connection and never answers costs the run one
+60-second wait. While the main thread waits, each worker finishes at most
+one more request and then blocks on the bounded channel.
+
+A `serve` restarted during a run is not used again until the next run.
 
 ### The flag
 
@@ -202,38 +219,72 @@ runs as the same user, so it can connect.
 `serve --read-only` keeps the old behaviour: no write connection and no
 socket, for an instance whose database `serve` must not write.
 
-At start, if `<db>.write.sock` exists, `serve` connects to it. If that
-succeeds another `serve` owns it and this one fails to start; otherwise the
-file is left from a stopped `serve` and is removed before binding.
+At start, `serve` takes a lock on `<db>.serve-lock`
+(`mirror::try_lock_runs`) and holds it until it exits. With the lock, it
+removes any `<db>.write.sock` left by a stopped `serve` and binds a new
+one. Without it, another `serve` owns the socket: this one starts without a
+write socket and logs a warning, so a second `serve` started by hand on
+another port runs as it does today.
 
 ## Showing the contention is gone
 
 With a 30-second busy timeout, contention shows as waits, and as an error
-only when a wait passes 30 seconds. SQLite's message for that error is
-`database is locked`; rusqlite prints it with the code name `DatabaseBusy`.
+only when a wait passes 30 seconds. rusqlite renders that error as
+`database is locked`.
 
 Before and after, count over the same number of days:
 
 ```sh
-grep -c -e 'database is locked' -e DatabaseBusy -e SQLITE_BUSY \
-    /var/lib/researcher/logs/daily/*.log
+grep -c 'database is locked' /var/lib/researcher/logs/daily/*.log
 journalctl -u researcher-post -u researcher-feedback -u researcher-serve \
-    --since <day> | grep -c -e 'database is locked' -e DatabaseBusy
+    --since <day> | grep -c 'database is locked'
 ```
+
+Prediction: the judge holds the lock for milliseconds per row today, so it
+cannot by itself make another writer wait 30 seconds. The "before" count
+is expected to be 0, or to come from writers that hold the lock longer
+(a fetch page, a migration). A count of 0 before and after then says
+nothing about this change. A nonzero "before" count in `match post` or
+`match feedback` during the judge's hours, gone "after", would show an
+effect.
 
 `serve` logs each batch with its row count, the time it waited for the lock
 and the time to commit, so the waits are visible below the error threshold.
-The judge's end-of-run line says how many verdicts went through `serve`.
+That log exists only after the change; there is no "before" figure for
+waits. The judge's end-of-run line says how many verdicts went through
+`serve`.
 
 ## Tests
 
 - A judge run against the fake model server, with a write listener on the
   same database, stores every verdict, and the listener reports writing all
   of them.
-- The LAN listener refuses a write request (any method but GET), and the
-  socket file's mode is 0600.
-- A judge run with no listener, and one whose listener stops partway,
-  stores every verdict.
+- A write request sent to the LAN listener of a `serve` that has its write
+  socket open is refused and writes nothing, and the socket file's mode is
+  0600 when it appears at its path.
+- A judge run with no listener, one whose listener stops partway, and one
+  that stops after 10 consecutive failures, store every verdict they
+  received.
 - A batch with another `schema` is refused and written directly.
 
+Tests bind their sockets under a short directory: macOS limits a socket
+path to 104 bytes, and its temporary directory paths are long.
+
 Each is mutation-checked: break the code it covers and see it fail.
+
+## Open questions
+
+For the owner; the build goes ahead as designed meanwhile.
+
+1. Busy errors may be 0 before and after (see "Showing the contention is
+   gone"). Should `match post` and `match feedback` log how long they wait
+   for the write lock, so there is a "before" figure for waits? It needs a
+   release before this change reaches the VM to give a "before".
+2. Batching alone, without `serve`, gives the same transaction count with
+   less to operate (see "Ruled out"). Is there a reason beyond contention
+   for `serve` to be the writer, such as later moving `match post`'s writes?
+   If not, the reopen condition is the owner preferring the simpler option.
+3. Each `SCHEMA_VERSION` raise turns the `serve` path off until
+   `researcher-serve` is restarted, because units are not restarted on
+   upgrade. The judge's end-of-run line warns when that happens. Should
+   postinst try-restart `researcher-serve` instead?
