@@ -8380,23 +8380,24 @@ which the sandbox (AB-87, AB-1127) has to enforce.
 
 #### Tokens and authorization by role
 
-Each role has one actor. Its tokens authenticate the role, and the role
-confers authorization for the server's actions. `actors` gains a nullable
-`role` column. The server holds a fixed table, in its code, of what each role
-may do (below). Setting an actor's role, with `token-create --role <role>` or
-a new admin command `actor-role`, writes that table's values into the actor's
-stored columns (`intake`, `can_accept`, `can_claim`, `files_flags`;
-`crates/autobahn-server/src/model.rs` and `service/auth.rs`), so every reader
-of those columns reads the role's values: `ACTOR_SELECT` and `whoami`
-(`service/auth.rs`), `OPEN_FLAG`'s `files_flags = 1` (`service/mod.rs`),
-`select_propose_candidates` (`service/tasks.rs`) and `held_actor_names`
-(`service/auth.rs`). The admin commands that set those columns one at a time
-(`actor-intake`, `actor-accept`, `actor-claim`, the `files_flags` command)
-refuse a role actor, and a test checks that every role actor's stored columns
-equal the table. The two authorizations that have no column today, recording
-reviews and `complete_task`, are checked from the role. An actor with no role
-(the owner's own actor, and every actor that exists when the migration runs)
-keeps its stored flags and today's behaviour.
+A role may have several actors (for example one per lead token: stage 1 moves
+each of the owner's lead tokens to `lead`). An actor's tokens authenticate its
+role, and the role confers authorization for the server's actions. `actors`
+gains a nullable `role` column. The server holds a fixed table, in its code, of
+what each role may do (below). Setting an actor's role, with `token-create
+--role <role>` or a new admin command `actor-role`, writes that table's values
+into the actor's stored columns (`intake`, `can_accept`, `can_claim`,
+`files_flags`; `crates/autobahn-server/src/model.rs` and `service/auth.rs`), so
+every reader of those columns reads the role's values: `ACTOR_SELECT` and
+`whoami` (`service/auth.rs`), `OPEN_FLAG`'s `files_flags = 1`
+(`service/mod.rs`), `select_propose_candidates` (`service/tasks.rs`) and
+`held_actor_names` (`service/auth.rs`). The admin commands that set those
+columns one at a time (`actor-intake`, `actor-accept`, `actor-claim`, the
+`files_flags` command) refuse a role actor, and a test checks that every role
+actor's stored columns equal the table. The two authorizations that have no
+column today, recording reviews and `complete_task`, are checked from the role.
+An actor with no role (the owner's own actor, and every actor that exists when
+the migration runs) keeps its stored flags and today's behaviour.
 
 | Role | Intake | Claim a lease | Accept or decline proposed tasks | Record reviews | `complete_task` | File flags | `flag.` labels |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -8431,10 +8432,11 @@ that token stays an actor with no role, trusted, as today.
 Role tokens and job tokens (owner answers 8 and B). A token authenticates a
 role, and a job's token also authenticates that job. There are two kinds:
 
-- A role token is long-lived and one per role, shared by every client and
-  worker of that role: the actor of role `integrator` is `<user>/integrator`
-  (an agent name of `a-z`, `0-9`, `-` and `_`, `validate_name` in
-  `service/auth.rs`). client.toml, which names one token per worker today
+- A role token is long-lived and one per role other than `lead` (the owner
+  has several `lead` tokens), shared by every client and worker of that
+  role: the actor of role `integrator` is `<user>/integrator` (an agent name
+  of `a-z`, `0-9`, `-` and `_`, `validate_name` in `service/auth.rs`).
+  client.toml, which names one token per worker today
   (`token` or `token_env` in the worker table,
   `crates/autobahn-client/src/config.rs`), gains
   `[roles.<role>].token_env`.
@@ -8702,9 +8704,10 @@ refused unless the task is the token's task: `claim_task`, `log_progress`,
 session id (below) from the token, not from the call's `agent.session_id`, and a
 call with a job token whose `agent.session_id` or `job` argument names another
 job is refused, so a group slot and a lease cannot name different jobs. The
-other task-naming writes are already refused to a held actor (`create_group`,
-`select_attempt`, and `abandon_group` unless the caller created the group). So
-one job cannot release, hand off, edit or record an attempt on another job's
+other task-naming writes are already refused to a held actor
+(`create_group` and `select_attempt` always; `add_group_jobs` and
+`abandon_group` unless the caller created the group, through `may_manage`).
+So one job cannot release, hand off, edit or record an attempt on another job's
 task, even when both jobs have the same role and actor and the other job's id is
 readable from the task's history (`claim_event_id`,
 `crates/autobahn-client/src/supervisor.rs`).
@@ -8716,9 +8719,10 @@ the actor: `release_task` (`mine` compares `lease_actor_id`,
 `service/tasks.rs`), `write_handoff` and its fallback
 `last_claimant_without_successor` (`service/handoffs.rs`), and
 `foreign_lease` (`service/tasks.rs`), which returns nothing for the same
-actor. With one actor per role, two jobs of a role on two tasks are the same
-actor to each of these. So `tasks` gains `lease_session_id`, returned in the
-task's responses: the job token's job id for a claim with a job token, else
+actor. Each role other than `lead` has one actor, so two jobs of a role on
+two tasks are the same actor to each of these. So `tasks` gains
+`lease_session_id`, returned in the task's responses: the job token's job id
+for a claim with a job token, else
 the claim's `agent.session_id` (dispatch with no role sends the job id there
 on its first claim, `dispatch.rs`, and on a re-claim, `Secure::claim` in
 `crates/autobahn-client/src/lease.rs`; a lead's `pickup` sends its Claude
@@ -8762,10 +8766,10 @@ job id.
 Memory suppression. Memories are hidden from an actor that holds a live lease
 taken with `suppress_memories` (`suppressed` in `service/memories.rs`), and a
 claim by the actor that holds or last claimed a suppressing lease stays
-suppressed (`memories_stay_suppressed`, `service/tasks.rs`). With one actor
-per role, one job's suppression would hide memories from every other job of
-the role, and a new job on a task would inherit the previous job's
-suppression. So for a caller with a job
+suppressed (`memories_stay_suppressed`, `service/tasks.rs`). Each role other
+than `lead` has one actor, so one job's suppression would hide memories
+from every other job of the role, and a new job on a task would inherit the
+previous job's suppression. So for a caller with a job
 token both are keyed by job: `suppressed` looks for a suppressing lease whose
 `lease_session_id` is the token's job id, and `memories_stay_suppressed`
 compares the session id of the lease or of the newest claim with the job id.
@@ -10627,9 +10631,10 @@ design now carries it.
 8. Tokens. The first design recommended one token per permission profile.
    Answer: one per role; "The token authenticates the role. The role confers
    authorization for various actions." Carried in "Roles, tokens and
-   permissions": tracker actions are authorized by role, and each role has one
-   long-lived role token. Refined by answer B below: each dispatched job gets
-   its own short-lived token for its role, bound to its task.
+   permissions": tracker actions are authorized by role, and each role other
+   than `lead` has one long-lived role token. Refined by answer B below: each
+   dispatched job gets its own short-lived token for its role, bound to its
+   task.
 9. Lead main thread. Answer, as recommended: it stays `lead`, and work is
    moved out to be measured ("Recording the role").
 10. Flag labels and the inbox. The first design recommended exempting label
