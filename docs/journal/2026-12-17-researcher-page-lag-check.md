@@ -57,10 +57,10 @@ runs researcher 0.9.5.
   These counts are lower bounds on the list a daily run sees: a record
   revised later has moved to its new datestamp. Recent subsets stored more
   than the current count (`cs:cs:LG` 2026-12-15: 868 stored, 857 now). For
-  `cs.LG` 2026-09-29, 164 papers submitted 2026-09-26 to 2026-09-28 now carry
-  later datestamps, so that list was probably near 1400 records, two pages,
-  when it was a day old. Per-category lists of two pages are therefore rare
-  but not limited to bulk days.
+  `cs.LG` 2026-09-29, 164 papers submitted from 2026-09-26T00:00 to
+  2026-09-28T12:00 UTC now carry datestamps after 2026-10-01, so that list was
+  probably near 1400 records, two pages, when it was a day old. Per-category
+  lists of two pages are therefore rare but not limited to bulk days.
 
 First pages are often stale. On 2026-12-13, 72 of 80 stored pages warned
 "generated more than 6 hours before the request" (pages for 2026-12-10 dated
