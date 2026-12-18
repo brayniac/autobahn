@@ -8371,7 +8371,7 @@ what holds now; where it says "prompt", the profile is an instruction.
 | `tracker` | The autobahn server only. | None. | No shell, no file tools. | `triage_worker_problems` (`crates/autobahn-client/src/maintain/mod.rs`), for a `claude-code` maintain worker only. Dispatch does not run that check, and a pi or local-model worker cannot be checked. |
 | `worktree` | autobahn-client (worker guard on), autobahn server. | Commits in its worktree; the supervisor pushes the task branch after exit. No `gh` writes. | Its worktree, `CARGO_TARGET_DIR`, temp. Cloud, ssh and `gh` credentials removed (AB-87). Own git config and stash; signals only to its own processes (AB-1127). | Prompt. |
 | `worktree_lab` | As `worktree`, plus SystemsLab. | As `worktree`. | As `worktree`, plus the SystemsLab login. | Prompt. |
-| `integrate` | As `worktree`, with a held autobahn token the server's `review_attempt` refuses (`can_review` off). | Non-force push to `task/<ref>` only. `gh` read, `gh pr create`, `gh run rerun`; no merge. | As `worktree`, plus a GitHub token scoped to those calls on the owner's merge list. | Not built. |
+| `integrate` | As `worktree`, with a held autobahn token the server's `review_attempt` and `record_review` refuse (`can_review` off). | Non-force push to `task/<ref>` only. `gh` read, `gh pr create`, `gh run rerun`; no merge. | As `worktree`, plus a GitHub token scoped to those calls on the owner's merge list. | Not built. |
 
 The `tracker` profile is not read-only: the autobahn server's `write_doc` has
 no held-actor check (`crates/autobahn-server/src/service/docs.rs`), so an
@@ -8526,10 +8526,11 @@ working without the new columns.
 2. `lead_usage.task_id`: nullable, set from the subagent tag ("Recording the
    role").
 3. `reviews.scope` (`attempt` or `sync`; NULL reads as `attempt`) and
-   `reviews.head_sha` (nullable). A sync review is recorded against the
-   accepted attempt in stage A, and against the `integrator` attempt that
-   pushed the sync in stage B, because `review_attempt` needs an attempt id
-   (`service/training.rs`); it is not a judgement of either attempt.
+   `reviews.head_sha` (nullable). A sync review is recorded against the accepted
+   attempt in stage A, and against the `integrator` attempt that pushed the sync
+   in stage B, because `record_review`, like `review_attempt`
+   (`service/training.rs`), takes an attempt id; it is not a judgement of either
+   attempt.
 
    Readers of an attempt's verdict as a judgement of the worker's change
    read only reviews with `role = 'reviewer'` (or NULL) and
@@ -8622,8 +8623,7 @@ working without the new columns.
        -- 'deep-read/<run id>/<flag ref>', 'experiment/<experiment id>',
        -- 'deep-read-sample/<run id>/<flag ref>',
        -- 'ci/<owner/name>@<sha>/<check>/<id>' (the park line's id).
-       -- Reports read the step
-       -- from the prefix.
+       -- Reports read the step from the prefix.
        source_ref    TEXT NOT NULL,
        started_at    INTEGER NOT NULL,
        ended_at      INTEGER NOT NULL,
@@ -8763,31 +8763,31 @@ design adds. A KPI with fewer than 10 units is marked `small_sample`, as the
 scorecard does.
 
 The merge record several KPIs use is a new event, `task_merged`, written by a
-new MCP tool `record_merge(task, repo, pr, merged_sha, reviewed_sha, method,
-commits)`. The client's `complete` calls it before it deletes the task branch,
-so a lead that merges by hand also records it. `commits` lists, for each commit
-in `git rev-list --first-parent <accepted attempt's commit_sha>..<PR head>` (so
-the base's own commits are left out), its sha, its `Autobahn-Role` trailer if
-any, whether it is a merge of the base, whether it changed `Cargo.lock` to a
-version absent from both parents' lockfiles, and the paths it changed (for a
-merge of the base, the paths where its tree differs from a clean merge of its
-parents, as in step 4 of "Integrator"; for any other merge commit, the paths it
-changed against its first parent). The client reads these from git before the
-branch is deleted; the server has no git access. The server checks that the
-newest `role = 'reviewer'` review of the task whose head (as defined in step 7
-of "Integrator") is `reviewed_sha` has verdict `accept`, and stores a mismatch
-as a flag on the event, not a refusal, so a merge done by hand is still
-recorded. It is an event, not a table, because events are append-only and
-indexed by task already. `record_merge` is a no-op when the task already has a
-`task_merged` event with the same `merged_sha`, so a repeated `complete` (the
-client's tools are safe to call again after an interrupt) records one merge.
-`complete` treats an unknown-tool error from an older server as a warning and
-completes the task. `pr`, `merged_sha` and the PR head come from `gh pr view
---json number,mergeCommit,headRefOid`, because the merge commit is not in the
-clone. `method` is `merge` when the merge commit has two parents (`gh api
-repos/<owner/name>/commits/<sha>`), else `squash` when it has one parent and the
-PR had more than one commit, else `unknown`. When the PR is not merged or `gh`
-fails, `complete` skips `record_merge` with a warning. If `git merge-base
+new MCP tool `record_merge(task, repo, pr, merged_sha, reviewed_sha, commits)`.
+The client's `complete` calls it before it deletes the task branch, so a lead
+that merges by hand also records it. `commits` lists, for each commit in `git
+rev-list --first-parent <accepted attempt's commit_sha>..<PR head>` (so the
+base's own commits are left out), its sha, its `Autobahn-Role` trailer if any,
+whether it is a merge of the base, whether it changed `Cargo.lock` to a version
+absent from its parents' lockfiles (its one parent's, for a commit that is not a
+merge), and the paths it changed (for a merge of the base, the paths where its
+tree differs from a clean merge of its parents, as in step 4 of "Integrator";
+for any other merge commit, the paths it changed against its first parent). The
+client reads these from git before the branch is deleted; the server has no git
+access. The server checks that the newest `role = 'reviewer'` review of the task
+whose head (as defined in step 7 of "Integrator") is `reviewed_sha` has verdict
+`accept`, and stores a mismatch as a flag on the event, not a refusal, so a
+merge done by hand is still recorded. It is an event, not a table, because
+events are append-only and indexed by task already. `record_merge` is a no-op
+when the task already has a `task_merged` event with the same `merged_sha`, so a
+repeated `complete` (the client's tools are safe to call again after an
+interrupt) records one merge. `complete` treats an unknown-tool error from an
+older server as a warning and completes the task. `pr`, `merged_sha` and the PR
+head come from `gh pr view --json number,mergeCommit,headRefOid`, because the
+merge commit is not in the clone. When the PR is not merged, `complete` skips
+`record_merge` with a warning. When `gh` or `record_merge` fails for another
+reason, `complete` keeps the task branch and returns the error, so calling it
+again records the merge; `commits` is read from that branch. If `git merge-base
 --is-ancestor` of the accepted attempt's `commit_sha` and the PR head fails (the
 branch was rebased or squashed after the accept), `commits` is NULL and the task
 is left out of the unassisted accept rate. A merge of the base is a merge commit
@@ -8810,16 +8810,16 @@ Worker:
 
 Reviewer and Security Reviewer:
 
-- Blocking findings caught pre-merge: findings marked `blocking` on reviews
-  of attempts that later merged after a change. New data: `review_attempt`
-  gains `finding_details`, a list of `{index, severity}` over the existing
-  `findings` strings, `severity` one of `blocking`, `minor`, `nit`. A new
-  call `answer_findings(review_id, [{index, disposition}])` records the
+- Blocking findings caught pre-merge: findings marked `blocking` on reviews of
+  attempts that later merged after a change. New data: `review_attempt` and
+  `record_review` gain `finding_details`, a list of `{index, severity}` over the
+  existing `findings` strings, `severity` one of `blocking`, `minor`, `nit`. A
+  new call `answer_findings(review_id, [{index, disposition}])` records the
   lead's answer, `disposition` one of `fixed`, `not_a_defect`, `deferred`.
   `findings` stays `Vec<String>`: `Review.findings`
   (`crates/autobahn-types/src/lib.rs`) is decoded by every client's
-  `list_attempts` (including `review_tier`), so changing its element type
-  would break an older client on any task with a structured finding.
+  `list_attempts` (including `review_tier`), so changing its element type would
+  break an older client on any task with a structured finding.
 - False-positive rate: `not_a_defect` over findings with a disposition.
 - Escaped bugs: tasks labelled `bug` whose body has a first line
   `Regressed-by: <ref>` (the form of the maintainer's `Item:` line), and
@@ -8967,15 +8967,15 @@ What it owns, for one task whose attempt has an accepted review:
    --write-tree` of its parents; a conflicted file is in that list, because
    `merge-tree` writes it with conflict markers (and exits 1). For any other
    commit, list the paths it changed. If every listed path is a mechanical file
-   (above), and a listed `Cargo.lock` resolves no version absent from both
-   parents' lockfiles, the sync review is T1; a clean merge, whose list is
-   empty, is T1 too, because the base's changes can break the branch without
-   conflicting. If a listed path is not mechanical, or the check cannot be
-   computed (a parent is missing from the clone, or `merge-tree` exits with a
-   status other than 0 or 1), the review is T2. `review_tier` is not run over
-   the sync range: it diffs trees, so it would classify the base's incoming
-   changes, and any `src/` file there (or, in a repository with `light_docs =
-   false`, any doc) would give T2.
+   (above), and a listed `Cargo.lock` resolves no version absent from its
+   commit's parents' lockfiles (its one parent's, for a commit that is not a
+   merge), the sync review is T1; a clean merge, whose list is empty, is T1 too,
+   because the base's changes can break the branch without conflicting. If a
+   listed path is not mechanical, or the check cannot be computed (a parent is
+   missing from the clone, or `merge-tree` exits with a status other than 0 or
+   1), the review is T2. `review_tier` is not run over the sync range: it diffs
+   trees, so it would classify the base's incoming changes, and any `src/` file
+   there (or, in a repository with `light_docs = false`, any doc) would give T2.
 5. Watch CI, following `cs:merge`: one snapshot per poll, a deadline, at
    most one rerun per infrastructure failure per commit.
 6. Classify each failure as branch bug, flake or infrastructure, with the
@@ -9003,16 +9003,17 @@ What it owns, for one task whose attempt has an accepted review:
    Security condition, when `review_tier` set `security` over the
    accepted attempt's diff (the job's `base_commit` to its `commit_sha`),
    not over the synced range (see "Security"):
-   - Advisory phase (the first 20 triggered changes, if the owner chooses
-     owner question 5's (a)): a `security_reviewer` review at the PR head,
-     or at a head from which the PR head's changes beyond a clean merge are
-     only in the mechanical files, must exist, with any verdict. A reject
-     does not stop the merge; the Integrator returns the task to the lead
-     with the findings, and the lead decides. In this phase `review_tier`
-     gives T2 whenever it sets `security` (an always-full rule), so the
-     functional review keeps T2's mandate, every `cs:review` mandate
-     ("Review tiers"), security included, and the change is reviewed for
-     security at least as deeply as it is today.
+   - Advisory phase (the first 20 triggered changes, if the owner chooses owner
+     question 5's (a)): a `security_reviewer` review at the PR head, or at a
+     head from which the PR head's changes beyond a clean merge are only in the
+     mechanical files and resolve no `Cargo.lock` version absent from the
+     parents' lockfiles (step 4), must exist, with any verdict. A reject does
+     not stop the merge; the Integrator returns the task to the lead with the
+     findings, and the lead decides. In this phase `review_tier` gives T2
+     whenever it sets `security` (an always-full rule), so the functional review
+     keeps T2's mandate, every `cs:review` mandate ("Review tiers"), security
+     included, and the change is reviewed for security at least as deeply as it
+     is today.
    - Blocking phase: the same review must have verdict `accept`. From this
      phase, a change with `security` set gets the tier its other rules
      give, possibly T1, because the security mandate has moved to the
@@ -9060,26 +9061,24 @@ Where it runs, in stages:
   in a transcript `subagent_usage` finds; I have not checked whether a
   subagent's own subagents write one. Built from a skill (`integrate`) that
   wraps `cs:sync` and `cs:merge` with the boundaries above.
-- Stage B: a headless job with `role: integrator` and profile `integrate`.
-  It does steps 1 to 3, 5 and 6 only. Nothing enforces that limit today.
-  The worker guard (`refuse_in_worker`, `crates/autobahn-client/src/mcp.rs`)
-  refuses the lease, dispatch, review and selection tools only among
-  autobahn-client's own tools in the worker's process; its comment says the
-  worker can still call the HTTP server's tools. The server's
-  `review_attempt` refuses only the actor that made the attempt
-  (`service/training.rs`), so a job whose actor differs from the worker
-  attempt's can record a review of it, and the server's `complete_task` and
-  `update_task` accept any actor that can edit the task. `gh pr merge` is
-  not guarded at all, and until AB-87 a job runs with the user's `gh`
-  credentials. Until the `integrate` profile exists, the limit is a rule in
-  the prompt. The profile has to enforce it in three places: its GitHub
-  token cannot merge (the profile table lists the calls it allows); the
-  server refuses `review_attempt` to its autobahn actor; and that actor is
-  held, so `update_task` refuses its state changes
-  (`service/tasks.rs`), and its text and label edits are refused while the
-  task is in `review` or `blocked` or leased, which covers every task it
-  works on. Releasing its own lease to `blocked` or
-  `review` is still allowed, which the CI park below uses.
+- Stage B: a headless job with `role: integrator` and profile `integrate`. It
+  does steps 1 to 3, 5 and 6 only. Nothing enforces that limit today. The worker
+  guard (`refuse_in_worker`, `crates/autobahn-client/src/mcp.rs`) refuses the
+  lease, dispatch, review and selection tools only among autobahn-client's own
+  tools in the worker's process; its comment says the worker can still call the
+  HTTP server's tools. The server's `review_attempt` refuses only the actor that
+  made the attempt (`service/training.rs`), so a job whose actor differs from
+  the worker attempt's can record a review of it, and the server's
+  `complete_task` and `update_task` accept any actor that can edit the task. `gh
+  pr merge` is not guarded at all, and until AB-87 a job runs with the user's
+  `gh` credentials. Until the `integrate` profile exists, the limit is a rule in
+  the prompt. The profile has to enforce it in three places: its GitHub token
+  cannot merge (the profile table lists the calls it allows); the server refuses
+  `review_attempt` and `record_review` to its autobahn actor; and that actor is
+  held, so `update_task` refuses its state changes (`service/tasks.rs`), and its
+  text and label edits are refused while the task is in `review` or `blocked` or
+  leased, which covers every task it works on. Releasing its own lease to
+  `blocked` or `review` is still allowed, which the CI park below uses.
 
   The `review_attempt` and `record_review` refusal is a new per-actor flag,
   `can_review`, handled as `can_accept` is (AB-155, migration 0014). A new
@@ -9096,33 +9095,34 @@ Where it runs, in stages:
   that record no attempts (the Planner's, the flag pass's, the Security
   Auditor's) keep it too; the flag removes worker actors only.
 
-  It parks on CI the way an experiment parks on SystemsLab, with a handoff
-  line `autobahn-park: ci <owner/name>@<sha> <id>`, one per run it waits
-  on. The resume pass refuses a park whose ids were all resumed on before
-  (the `stale` check in `experiment.rs`), and a rerun keeps the sha, so
-  the id has to change on a rerun. For a GitHub Actions run the id is
-  `<run id>/<run attempt>`: `gh run rerun` keeps the run id and increments
-  the attempt. For a commit status (rack-ci), it is the status's id, which
-  changes only if rack-ci posts a new status for a rerun; I have not
-  checked that, and the implementation must. Today the supervisor reads
-  park lines only from a job dispatched with the experiment prompt
-  template; any other job's park lines are text (`release_after_finish`,
-  `crates/autobahn-client/src/dispatch.rs`). Stage B makes it read `ci`
-  lines from a `role: integrator` job and release the task to `blocked`, as
-  an experiment park does. The resume pass lists only `blocked` tasks
-  labelled `experiment` (`experiment.rs`); stage B extends it to `blocked`
-  tasks whose latest handoff has `ci` lines, and re-dispatches them with
-  `role: integrator` and the `[roles.integrator]` worker when the commit's
-  combined status is final. Steps 4 and 7 stay with the lead's client: the
-  lead records the sync review when the stage B job that pushed the sync
-  ends (the task is then `blocked` with a `ci` park, and the `lead-resume`
-  change in stage 10 lists it as an Integrator item), and merges after the
-  resumed job reports green. Each stage B attempt is an `integrator`
-  attempt, and its sync review is recorded on that attempt with
-  `scope: sync`, so the worker attempt's reviews do not change. The resume
-  pass runs only for projects in client.toml's `[resume.projects]`; in any
-  other project the lead dispatches the resumed job, and stage B is enabled
-  per project by that list. Stage B waits on AB-87 for the profile.
+  It parks on CI the way an experiment parks on SystemsLab, with a handoff line
+  `autobahn-park: ci <owner/name>@<sha> <id>`, one per run it waits on. The
+  resume pass refuses a park whose ids were all resumed on before (the `stale`
+  check in `experiment.rs`), and a rerun keeps the sha, so the id has to change
+  on a rerun. For a GitHub Actions run the id is `<run id>/<run attempt>`: `gh
+  run rerun` keeps the run id and increments the attempt. For a commit status
+  (rack-ci), it is the status's id, which changes only if rack-ci posts a new
+  status for a rerun; I have not checked that, and the implementation must.
+  Today the supervisor reads park lines only from a job dispatched with the
+  experiment prompt template; any other job's park lines are text
+  (`release_after_finish`, `crates/autobahn-client/src/dispatch.rs`). Stage B
+  makes it read `ci` lines from a `role: integrator` job and release the task to
+  `blocked`, as an experiment park does. The resume pass lists only `blocked`
+  tasks labelled `experiment` (`experiment.rs`); stage B extends it to `blocked`
+  tasks whose latest handoff has `ci` lines, and re-dispatches them with `role:
+  integrator` and the `[roles.integrator]` worker when every parked run is
+  complete: for a GitHub Actions id, `gh api
+  repos/<owner/name>/actions/runs/<run id>/attempts/<attempt>` reports `status:
+  completed`; for a commit status, it is no longer `pending`. Steps 4 and 7 stay
+  with the lead's client: the lead records the sync review when the stage B job
+  that pushed the sync ends (the task is then `blocked` with a `ci` park, and
+  the `lead-resume` change in stage 10 lists it as an Integrator item), and
+  merges after the resumed job reports green. Each stage B attempt is an
+  `integrator` attempt, and its sync review is recorded on that attempt with
+  `scope: sync`, so the worker attempt's reviews do not change. The resume pass
+  runs only for projects in client.toml's `[resume.projects]`; in any other
+  project the lead dispatches the resumed job, and stage B is enabled per
+  project by that list. Stage B waits on AB-87 for the profile.
 
 Stage A succeeds if, over two weeks against the four weeks before it, the
 combined cost per merged task does not rise by more than the week-to-week
@@ -9378,7 +9378,7 @@ where noted.
    and experiment skills. Independent of 3.
 5. Security Reviewer: `security` and `security_gate` in `review_tier`,
    the T2 hold in the advisory phase, the threat-model brief, the merge gate
-   check. Depends on 1: the review is recorded with
+   check. Depends on 1: the review is recorded with `record_review` and
    `role: security_reviewer`, and the verdict readers' filters keep it from
    changing the worker's accept. Independent of 3 and 4.
 6. Researcher: external usage from the judge; the text route in `researcher
@@ -9486,19 +9486,19 @@ answered the questions below.
     (b) would need a second change for it, while (a) covers both with one rule
     in one query. (a) needs a test that a text edit with an added
     `agreement-sample` label still removes the flag from the inbox.
-11. The merge hook's review record. The owner's `cs` plugin hook refuses
-    `gh pr merge` unless a `cs:review` of that head was recorded with the
-    skill's review-recording command, and autobahn records the same review
-    separately with `review_attempt`. (a) Keep both: the lead records each
-    review in both places, and the Integrator merges only when both exist
-    (step 7 of "Integrator"); (b) let the hook accept an autobahn review
-    record (an `accept` review with `head_sha` equal to the merged head) in
-    place of its own, so the lead records once. Recommend (a) until stage B:
-    the hook is the owner's control outside autobahn, and (b) would make a
-    record by any actor allowed to call `review_attempt` enough to merge.
-    `can_review` removes worker actors only; held actors such as the
-    Planner's keep it. So (b) would need the hook to accept only a review
-    whose actor is trusted and has `can_accept` on.
+11. The merge hook's review record. The owner's `cs` plugin hook refuses `gh pr
+    merge` unless a `cs:review` of that head was recorded with the skill's
+    review-recording command, and autobahn records the same review separately
+    with `review_attempt` or, for a sync review, `record_review`. (a) Keep both:
+    the lead records each review in both places, and the Integrator merges only
+    when both exist (step 7 of "Integrator"); (b) let the hook accept an
+    autobahn review record (an `accept` review with `head_sha` equal to the
+    merged head) in place of its own, so the lead records once. Recommend (a)
+    until stage B: the hook is the owner's control outside autobahn, and (b)
+    would make a record by any actor allowed to call `review_attempt` or
+    `record_review` enough to merge. `can_review` removes worker actors only;
+    held actors such as the Planner's keep it. So (b) would need the hook to
+    accept only a review whose actor is trusted and has `can_accept` on.
 
 ## Training data
 

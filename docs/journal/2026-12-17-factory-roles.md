@@ -10,7 +10,7 @@ prs: []
 # Factory roles: taxonomy, role-attributed accounting, Integrator
 
 Status: outcome open. The design is written ("Factory roles" in
-`docs/design.md`) and revised after seven adversarial reviews (below); it waits
+`docs/design.md`) and revised after eight adversarial reviews (below); it waits
 for the owner's answers to its questions. No implementation task is filed
 yet.
 
@@ -228,6 +228,17 @@ findings. All were taken:
   refused, not proposed.
 - The draw also leaves out flags with a deep-read note, and names how it
   reads both.
+
+An eighth review, a fresh agent on 46ca7d21, returned "fix first" with 9
+findings. All were taken: the security gate's mechanical-files rule now
+also excludes a `Cargo.lock` with a new version; `record_merge` drops
+`method` (no KPI read it, and a parent count cannot tell squash from
+rebase) and keeps the branch and returns an error when `gh` fails, so a
+retry can record the merge; the stage B resume waits on each parked run
+(GitHub Actions run attempts are check runs, not the combined status);
+and the remaining references to `review_attempt` for sync and security
+reviews, the `integrate` refusal and owner question 11 name
+`record_review`.
 
 ## Left to do
 
