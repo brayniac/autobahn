@@ -83,8 +83,11 @@ is not recorded in autobahn at all.
 ## Review findings
 
 A fresh reviewer read 66aaef9c and returned "fix first" with 15 findings, and
-read the revision 7e213eba and returned "fix first" with 10 more. All were
-taken. These changed the design:
+read the revision 7e213eba and returned "fix first" with 10 more, then 99f6a08f
+with 5 more (wording: reviewer profile, the security-review head rule, a NULL
+`head_sha`, a mistagged window, where a stage B sync review is recorded). All
+were taken; the last five were applied without a fourth round. These changed the
+design:
 
 - The deep read as a dispatched job on a flag could not run (proposed tasks
   cannot be claimed) and its `tracker` profile is not enforced for dispatch;

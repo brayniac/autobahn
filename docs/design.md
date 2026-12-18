@@ -8391,8 +8391,8 @@ disposable rack guest with no credentials, never on a live host.
 | `maintainer` | `tracker` | Create tasks, notes, one summary doc | as configured today |
 | `security_auditor` | `tracker`, plus a disposable guest | Held tasks, one audit doc | session model |
 | `worker` | `worktree` | Handoff via the supervisor | per task kind |
-| `reviewer` | `read_only` | Nothing; the lead records the review | session model |
-| `security_reviewer` | `read_only` | Nothing; the lead records the review | session model |
+| `reviewer` | `worktree`, in a scratch checkout, no push and no MCP writes (prompt until AB-87): T1 and T2 run tests, a mutation check and the gates (`review_tier`) | Nothing; the lead records the review | session model |
+| `security_reviewer` | as `reviewer` | Nothing; the lead records the review | session model |
 | `integrator` | stage A: `interactive` (the lead's); stage B: `integrate` | Stage A: notes and tasks with the lead's trusted token. Stage B: held tasks | smaller model first (owner question 3) |
 | `experimenter` | `worktree_lab` | Handoff, experiment doc | per task |
 | `perf_engineer` | `worktree_lab` | Handoff; held experiment tasks | per task |
@@ -8460,19 +8460,20 @@ session runs reviewer and integrator subagents), and not from the model.
   `security_reviewer`) and `scope` (`attempt`, the default, or `sync`, below),
   and `head_sha`, the commit the reviewer read.
 - `record_lead_usage` sets `role` and, optionally, `task_id` per window. The
-  main thread is `lead` with no task. A subagent window takes the role and
-  task named in its Agent `description`, which the client already reads from
+  main thread is `lead` with no task. A subagent window takes the role and task
+  named in its Agent `description`, which the client already reads from
   `agent-<id>.meta.json` beside the transcript
   (`crates/autobahn-client/src/review_usage.rs`): a description starting
   `[role:<value>]` gives that role, and `[role:<value> <REF>]` also gives the
-  task. Any other description gives `lead`. The server resolves REF and
-  refuses a window whose REF is not a task of the project it is recorded
-  under. One subagent works on one task: a subagent continued for another
-  task keeps its first description. A review recorded with
-  `subagent_usage` already removes the agent's lead windows (migration 0016).
-  The tag is needed for every other subagent, including reviewers whose
-  review is never recorded against an attempt, such as a `cs:review` of the
-  lead's own commits.
+  task. Any other description gives `lead`. The server resolves REF; a window
+  whose REF is not a task of the project it is recorded under is stored with
+  `task_id` NULL and the call returns a warning, so one bad tag does not stop a
+  session's usage from being recorded. One subagent works on one task: a
+  subagent continued for another task keeps its first description. A review
+  recorded with `subagent_usage` already removes the agent's lead windows
+  (migration 0016). The tag is needed for every other subagent, including
+  reviewers whose review is never recorded against an attempt, such as a
+  `cs:review` of the lead's own commits.
 - `record_external_usage` (below) takes the role from its caller.
 
 When a caller sends no role, the server derives it at write time with the
@@ -8860,10 +8861,11 @@ What it owns, for one task whose attempt has an accepted review:
    and dispatches the repair. Flake: a task labelled `flake` with the test
    name and log, and no rerun until another check needs it. Infrastructure:
    a task labelled `infra` and one rerun.
-7. Merge, when all hold: the newest `reviewer` review with `head_sha`
-   equal to the PR head has verdict `accept`; when `review_tier` set
+7. Merge, when all hold: the newest `reviewer` review whose head (below)
+   is the PR head has verdict `accept`; when `review_tier` set
    `security`, a `security_reviewer` review with verdict `accept` exists at
-   a head whose diff to the PR head touches only the mechanical files; CI
+   a head from which the PR head's changes beyond a clean merge with the
+   base are only in the mechanical files; CI
    green on the PR head; the repository is on the owner's list for
    unattended merges; the task is not in a client repository. Squash-merge
    with `--match-head-commit <head_sha>`, then the client's `complete`
@@ -8872,9 +8874,10 @@ What it owns, for one task whose attempt has an accepted review:
 Each step reads its state from the PR and the tracker, not from memory, so
 a stopped Integrator can be started again on the same task:
 
-- The PR head differs from the `head_sha` of the newest `reviewer` review
-  with verdict `accept`: go to step 4. A reject at the PR head goes to the
-  lead.
+- The PR head differs from the head of the newest `reviewer` review with verdict
+  `accept`: go to step 4. A review's head is its `head_sha`, or, when that is
+  NULL and its scope is `attempt`, the attempt's `commit_sha`. A reject at the
+  PR head goes to the lead.
 - The base moved while CI ran: re-sync only if the PR now conflicts or the
   repository requires an up-to-date branch; otherwise merge. A merge then
   lands a combination of base and change that CI did not run. That is
@@ -8909,20 +8912,20 @@ Where it runs, in stages:
   in a transcript `subagent_usage` finds; I have not checked whether a
   subagent's own subagents write one. Built from a skill (`integrate`) that
   wraps `cs:sync` and `cs:merge` with the boundaries above.
-- Stage B: a headless job with `role: integrator` and profile `integrate`.
-  The worker guard refuses `dispatch`, `review_attempt`, `checkpoint` and
-  `complete` to a dispatched worker (`crates/autobahn-client/src/mcp.rs`),
-  so a headless Integrator does steps 1 to 3, 5 and 6 only. It parks on CI
-  the way an experiment parks on SystemsLab, with a handoff line
-  `autobahn-park: ci <owner/name>@<sha>`, and the client's resume pass
-  re-dispatches it when the commit's combined status is final. That pass
-  today lists only tasks labelled `experiment` (`experiment.rs`), so stage B
-  extends it to tasks whose parked handoff has `ci` lines. Steps 4 and 7
-  stay with the lead's client: the lead records the sync review when the
-  stage B job that pushed the sync ends, before CI is final, and merges
-  after the resumed job reports green. Each stage B attempt is an
-  `integrator` attempt; it is reviewed as a sync (step 4), not as a worker
-  attempt. Stage B waits on AB-87 for the profile.
+- Stage B: a headless job with `role: integrator` and profile `integrate`. The
+  worker guard refuses `dispatch`, `review_attempt`, `checkpoint` and `complete`
+  to a dispatched worker (`crates/autobahn-client/src/mcp.rs`), so a headless
+  Integrator does steps 1 to 3, 5 and 6 only. It parks on CI the way an
+  experiment parks on SystemsLab, with a handoff line `autobahn-park: ci
+  <owner/name>@<sha>`, and the client's resume pass re-dispatches it when the
+  commit's combined status is final. That pass today lists only tasks labelled
+  `experiment` (`experiment.rs`), so stage B extends it to tasks whose parked
+  handoff has `ci` lines. Steps 4 and 7 stay with the lead's client: the lead
+  records the sync review when the stage B job that pushed the sync ends, before
+  CI is final, and merges after the resumed job reports green. Each stage B
+  attempt is an `integrator` attempt, and its sync review is recorded on that
+  attempt with `scope: sync`, so the worker attempt's reviews do not change.
+  Stage B waits on AB-87 for the profile.
 
 Stage A succeeds if, over two weeks against the four weeks before it, lead
 plus integrator cost per merged task does not rise by more than the
