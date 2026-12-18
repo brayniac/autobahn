@@ -6445,9 +6445,7 @@ mod tests {
         let hook = root.join(".git/hooks/post-checkout");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
         let lock = root.join(".git/config.lock");
-        std::fs::write(&hook, format!("#!/bin/sh\n: > '{}'\n", lock.display())).unwrap();
-        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        crate::write_exe::write_exe(&hook, &format!("#!/bin/sh\n: > '{}'\n", lock.display()));
         let err = add_job_worktree(&repo, "task/ab-2", "origin", "task/ab-2", wts, "HEAD")
             .await
             .unwrap_err();

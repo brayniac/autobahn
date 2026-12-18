@@ -662,19 +662,14 @@ async fn a_git_commit_outlives_a_client_that_exits_mid_call() {
     let started = s.tmp.path().join("hook.started");
     let go = s.tmp.path().join("hook.go");
     let hook = s.repo.join(".git/hooks/pre-commit");
-    std::fs::write(
+    write_exe::write_exe(
         &hook,
-        format!(
+        &format!(
             "#!/bin/sh\ntouch '{}'\nwhile [ ! -f '{}' ]; do sleep 0.1; done\nexit 0\n",
             started.display(),
             go.display()
         ),
-    )
-    .unwrap();
-    std::process::Command::new("chmod")
-        .args(["+x", hook.to_str().unwrap()])
-        .status()
-        .unwrap();
+    );
     let args = json!({ "task": "WEB-3", "body": "## Goal\ncommitted\n", "repo_path": s.repo });
     let mut first = McpProc::start(&s, &cfg, None).await;
     first.start_call("checkpoint", args.clone()).await;
@@ -1000,3 +995,6 @@ async fn the_shared_state_report_does_not_need_the_dispatching_client() {
 
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
+
+#[path = "../../../test-support/write_exe.rs"]
+mod write_exe;
