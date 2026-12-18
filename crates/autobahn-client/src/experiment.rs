@@ -1078,19 +1078,16 @@ mod tests {
     /// project's lock is free again, and the CLI's child is killed with it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_hung_systemslab_times_out_and_frees_the_lock() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let pidfile = dir.path().join("child.pid");
         let stub = dir.path().join("systemslab");
-        std::fs::write(
+        crate::write_exe::write_exe(
             &stub,
-            format!(
+            &format!(
                 "#!/bin/sh\nsleep 300 &\necho $! > {}\nwait\n",
                 pidfile.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let lab = SystemslabCli {
             program: stub,
             url: None,

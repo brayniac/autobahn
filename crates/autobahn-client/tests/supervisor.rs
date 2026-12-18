@@ -233,7 +233,7 @@ async fn setup() -> Setup {
 
 fn script(s: &Setup, name: &str, body: &str) -> PathBuf {
     let p = s.tmp.path().join(name);
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    write_exe::write_exe(&p, &format!("#!/bin/sh\n{body}\n"));
     p
 }
 
@@ -5182,6 +5182,9 @@ mod proxy;
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
 
+#[path = "../../../test-support/write_exe.rs"]
+mod write_exe;
+
 /// A supervisor that dies after stopping a claude-stream-json worker past
 /// its final result, before the handoff body is saved, has recovery say in
 /// the handoff that the worker was stopped after its result (AB-110).
@@ -7308,7 +7311,6 @@ async fn parked_experiment_task(s: &Setup, title: &str, id: &str) -> String {
 /// and a stand-in `systemslab` CLI: the state of experiment <id> is the file
 /// `<lab>/<id>`.
 fn resume_config(s: &Setup, lab: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let stub = script(
         s,
         "systemslab",
@@ -7318,7 +7320,6 @@ fn resume_config(s: &Setup, lab: &Path) -> PathBuf {
             lab.display()
         ),
     );
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
     // `pi-local` (the gated worker) is not the configured one; `writeup` is.
     let writeup = script(
         s,

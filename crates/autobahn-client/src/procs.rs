@@ -2174,10 +2174,10 @@ mod sender_tests {
         }
         std::fs::create_dir_all(&long).unwrap();
         let bin = long.join("sleeper");
-        // Copied by a `cp` child: `std::fs::copy` would leave a write
-        // descriptor open in this multi-threaded test process, where a child
-        // forked by another test thread can inherit it and make the exec
-        // below fail with ETXTBSY (AB-1281, AB-1307).
+        // Copied by a `cp` child: during `std::fs::copy`, a child forked by
+        // another test thread inherits the write descriptor until its own
+        // exec, and the exec below fails with ETXTBSY while it does
+        // (AB-1281, AB-1307).
         let st = std::process::Command::new("cp")
             .arg("/bin/sleep")
             .arg(&bin)

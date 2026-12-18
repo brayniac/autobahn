@@ -869,16 +869,13 @@ fn gh_cli_sends_get_only() {
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("log");
     let stub = dir.path().join("gh");
-    std::fs::write(
+    crate::write_exe::write_exe(
         &stub,
-        format!(
+        &format!(
             "#!/bin/sh\necho \"$@\" >> {}\ncase \"$*\" in *'--method GET'*) echo '{{\"ok\":1}}';; *) echo 'gh: write refused (HTTP 405)' >&2; exit 1;; esac\n",
             log.display()
         ),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let gh = GhCli {
         program: stub.clone(),
     };

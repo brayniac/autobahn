@@ -893,3 +893,7 @@ pub(crate) async fn project_repo(tracker: &Tracker, key: &str) -> Result<Option<
 #[cfg(test)]
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
+
+#[cfg(test)]
+#[path = "../../../test-support/write_exe.rs"]
+mod write_exe;

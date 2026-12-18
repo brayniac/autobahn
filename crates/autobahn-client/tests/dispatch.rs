@@ -163,8 +163,7 @@ async fn setup_inner(record_requests: bool) -> Setup {
 
 fn script(s: &Setup, name: &str, body: &str) -> PathBuf {
     let p = s.tmp.path().join(name);
-    // AB-1307: exec comes long after this write; left as `fs::write`.
-    std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+    write_exe::write_exe(&p, &format!("#!/bin/sh\n{body}\n"));
     p
 }
 
@@ -988,14 +987,10 @@ async fn a_failed_backup_push_sends_the_head_to_the_side_branch() {
     advance_main(&s);
     let hook = s.remote.join("hooks/update");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    // AB-1307: exec comes long after this write; left as `fs::write`.
-    std::fs::write(
+    write_exe::write_exe(
         &hook,
         "#!/bin/sh\ncase \"$1\" in *-replaced) echo refused >&2; exit 1;; esac\n",
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     send_back(&s).await;
     let reset = script(
@@ -4053,11 +4048,7 @@ async fn the_repositorys_hooks_run_on_the_workers_commits_from_the_copy() {
     let s = setup().await;
     let marker = s.tmp.path().join("user-hook-ran");
     let hook = s.repo.join(".git/hooks/pre-commit");
-    std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_exe::write_exe(&hook, &format!("#!/bin/sh\ntouch {}\n", marker.display()));
     let w = script(
         &s,
         "commit.sh",
@@ -4291,12 +4282,10 @@ async fn default_trailer_is_co_authored_by_model() {
 async fn repository_prepare_commit_msg_hook_still_runs() {
     let s = setup().await;
     let hook = s.repo.join(".git/hooks/prepare-commit-msg");
-    std::fs::write(
+    write_exe::write_exe(
         &hook,
         "#!/bin/sh\necho 'Reviewed-By: repo hook' >> \"$1\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    );
     let body = format!("echo f > f.txt\ngit add f.txt && git commit -q -m 'one'\n{HANDOFF}");
     let (d, _) = with_attribution(&s, "a.sh", &body, Some("Co-Authored-By: X <x@example.com>"));
     let job = run(&d, &s).await;
@@ -4314,8 +4303,7 @@ async fn repository_prepare_commit_msg_hook_still_runs() {
 async fn failing_repository_prepare_commit_msg_hook_fails_the_workers_commit() {
     let s = setup().await;
     let hook = s.repo.join(".git/hooks/prepare-commit-msg");
-    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
-    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    write_exe::write_exe(&hook, "#!/bin/sh\nexit 1\n");
     let body = format!(
         "echo f > f.txt\ngit add f.txt\ngit commit -q -m one\necho $? > \"{}/status\"\ngit reset -q --hard\ngit clean -fdq\n{HANDOFF}",
         s.tmp.path().display()
@@ -4383,8 +4371,7 @@ async fn client_commit_carries_the_trailer_when_the_worker_deletes_the_hook() {
 
 fn install_hook(s: &Setup, name: &str, body: &str) {
     let hook = s.repo.join(".git/hooks").join(name);
-    std::fs::write(&hook, body).unwrap();
-    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    write_exe::write_exe(&hook, body);
 }
 
 #[tokio::test]
@@ -4494,9 +4481,7 @@ fn install_husky(s: &Setup, user_hook: &str) {
     let husky = s.repo.join(".husky");
     std::fs::create_dir_all(husky.join("_")).unwrap();
     let write = |p: std::path::PathBuf, body: &str| {
-        // AB-1307: exec comes long after this write; left as `fs::write`.
-        std::fs::write(&p, body).unwrap();
-        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        write_exe::write_exe(&p, body);
     };
     write(
         husky.join("_/h"),
@@ -4534,8 +4519,7 @@ async fn husky_v9_user_pre_commit_runs_for_the_workers_commit() {
     let husky = s.repo.join(".husky");
     let mark = s.repo.parent().unwrap().join("pre-commit-ran");
     let write = |p: std::path::PathBuf, body: &str| {
-        std::fs::write(&p, body).unwrap();
-        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        write_exe::write_exe(&p, body);
     };
     write(
         husky.join("_/pre-commit"),
@@ -5053,8 +5037,7 @@ async fn a_refused_push_records_the_workers_handoff_with_the_failure() {
     let s = setup().await;
     let hook = s.remote.join("hooks/pre-receive");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(&hook, "#!/bin/sh\necho refused-by-remote >&2\nexit 1\n").unwrap();
-    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    write_exe::write_exe(&hook, "#!/bin/sh\necho refused-by-remote >&2\nexit 1\n");
     let good = script(&s, "good.sh", GOOD);
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
@@ -5933,6 +5916,9 @@ wait $!"#,
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
 
+#[path = "../../../test-support/write_exe.rs"]
+mod write_exe;
+
 /// A dispatcher whose worker "claude" runs `script` as a
 /// `claude-stream-json` worker with `trajectory_stdout`, checked every
 /// 200 ms.
@@ -6157,8 +6143,7 @@ async fn a_refused_push_keeps_the_stop_note_in_the_handoff() {
     let s = setup().await;
     let hook = s.remote.join("hooks/pre-receive");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(&hook, "#!/bin/sh\necho refused-by-remote >&2\nexit 1\n").unwrap();
-    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    write_exe::write_exe(&hook, "#!/bin/sh\necho refused-by-remote >&2\nexit 1\n");
     let w = finished_but_alive(
         &s,
         r#"{"type":"result","subtype":"success","is_error":false}"#,
@@ -6752,8 +6737,7 @@ async fn an_experiment_task_gets_the_experiment_prompt() {
 /// A stand-in `systemslab` CLI: `systemslab api api/v1/experiment/<id>`
 /// prints the experiment with the state written in `state_file`.
 fn stub_systemslab(s: &Setup, state_file: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let p = script(
+    script(
         s,
         "systemslab",
         &format!(
@@ -6762,9 +6746,7 @@ fn stub_systemslab(s: &Setup, state_file: &Path) -> PathBuf {
              printf '{{\"id\":\"%s\",\"state\":\"%s\"}}\\n' \"$id\" \"$(cat '{}')\"",
             state_file.display()
         ),
-    );
-    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    p
+    )
 }
 
 /// The park and resume cycle with a stubbed SystemsLab. The first job's

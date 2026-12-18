@@ -595,9 +595,7 @@ async fn failed_commit_hook_unstages_untracked_files() {
     let d = &s.alice_dir;
     git(d, &["switch", "--quiet", "-c", "login"]);
     let hook = d.join(".git/hooks/pre-commit");
-    std::fs::write(&hook, "#!/bin/sh\necho 'hook says no'\nexit 1\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_exe::write_exe(&hook, "#!/bin/sh\necho 'hook says no'\nexit 1\n");
     std::fs::write(d.join("new.rs"), "x\n").unwrap();
     let err = s.alice.checkpoint(cp("x")).await.unwrap_err();
     assert!(format!("{err:#}").contains("hook says no"), "{err:#}");
@@ -1262,3 +1260,6 @@ async fn pickup_without_a_handoff_uses_the_remote_of_the_projects_repository() {
 
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
+
+#[path = "../../../test-support/write_exe.rs"]
+mod write_exe;
