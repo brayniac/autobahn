@@ -448,6 +448,13 @@ sudo systemctl start researcher-serve.service || fail "start researcher-serve.se
 body=$(curl -s --max-time 10 --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:7440/stream)
 check "GET /stream answers ($body)" grep -q '"end"' <<<"$body"
 check "serve is active" [ "$(systemctl is-active researcher-serve.service)" = active ]
+# Without User= serve runs as root and makes root-owned -shm and -wal files
+# that the daily run, as researcher, cannot open.
+check "the unit's User is researcher" \
+    [ "$(systemctl show -p User --value researcher-serve.service)" = researcher ]
+serve_pid=$(systemctl show -p MainPID --value researcher-serve.service)
+check "serve's process (pid $serve_pid) runs as researcher" \
+    [ "$(ps -o user= -p "$serve_pid" | tr -d ' ')" = researcher ]
 sudo journalctl -u researcher-serve.service --no-pager | tail -10 | sed 's/^/  journal: /'
 
 sudo systemctl stop keep-results.target
