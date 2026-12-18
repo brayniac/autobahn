@@ -317,12 +317,12 @@ supervisor-side merge through the `cs` hook script with the canary
   (`service/training.rs`) is a writer. `model` holds the model id on every
   row that has one; `resource` holds the host class on `host` rows only.
 - Flag labels (items 6, 13): the server refuses a `flag.` label on a task
-  without `research-flag`; on `research-flag` tasks the `researcher` role
-  may change `priority` on any not done or canceled (the research tool
-  raises it, `crates/researcher/src/post.rs`) and `flag.` labels only on
-  open flags; `flag-label` checks its refs. The research tool's actor moves to `researcher` as a deploy step of
-  stage 12, so `[roles.researcher].token_env` holds its token from the first
-  stage that uses the role.
+  without `research-flag`; on `research-flag` tasks the `researcher` role may
+  change `priority` on any not done or canceled (the research tool raises it,
+  `crates/researcher/src/post.rs`) and `flag.` labels only on open flags;
+  `flag-label` checks its refs. The research tool's actor moves to `researcher`
+  as a deploy step of stage 12, so `[roles.researcher].token_env` holds its
+  token from the first stage that uses the role.
 - Integrator (items 7, 12): the merge settings in client.toml and the hook
   script are in the risk list, and answer 4 holds for a job that follows its
   prompt until AB-87. The after-job check compares the remote branch with a
