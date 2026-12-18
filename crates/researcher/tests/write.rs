@@ -2063,8 +2063,11 @@ fn a_claims_run_whose_serve_stops_judges_every_pair_with_one_warning() {
     let db = judge_db(dir.path(), n);
     let listener = Listener::start(&db).unwrap().unwrap();
     let (base, asked) = counting_model(|_| "none");
+    // Bounded, so a serve that never writes fails the test rather than
+    // hanging it.
     let stopper = std::thread::spawn(move || {
-        while listener.written() == 0 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while listener.written() == 0 && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
         listener.stop();

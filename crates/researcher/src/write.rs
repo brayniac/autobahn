@@ -1905,6 +1905,44 @@ mod tests {
     }
 
     #[test]
+    fn a_second_verdict_for_a_pair_keeps_the_first() {
+        let mut db = Db::open_in_memory().unwrap();
+        let row = |verdict: &str, judged_at: &str| VerdictRow {
+            paper_id: "2611.00001".into(),
+            profile: "p".into(),
+            model: "m".into(),
+            prompt: "h".into(),
+            verdict: verdict.into(),
+            matches: "[]".into(),
+            reason: "r".into(),
+            mechanism: None,
+            secs: 1.0,
+            judged_at: judged_at.into(),
+        };
+        upsert(&db.conn, &[row("strong", "2026-12-18T00:00:00Z")]).unwrap();
+        // Again, one row and a batch, as serve and the direct path write.
+        upsert(&db.conn, &[row("none", "2026-12-18T01:00:00Z")]).unwrap();
+        write_direct(
+            &mut db,
+            &[
+                row("weak", "2026-12-18T02:00:00Z"),
+                row("none", "2026-12-18T03:00:00Z"),
+            ],
+        )
+        .unwrap();
+        let stored: (String, String) = db
+            .conn
+            .query_row("SELECT verdict, judged_at FROM judgements", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(
+            stored,
+            ("strong".to_string(), "2026-12-18T00:00:00Z".to_string())
+        );
+    }
+
+    #[test]
     fn a_command_switch_wins_over_researcher_writes() {
         use Writes::{Direct, Serve};
         assert_eq!(Writes::choose(None, None).unwrap(), Serve);
