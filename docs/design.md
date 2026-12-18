@@ -8318,10 +8318,11 @@ baseline. Reopen if the owner wants the share measured before the build.
   external usage (below).
 - Role-typed task: a task whose whole purpose is one role's work, marked by
   a kind label (`experiment`, `research-flag`, and the new ones below).
-- Role actor: an autobahn actor created for one role, with a token. The
-  token authenticates the role; the server authorizes tracker actions by the
-  role ("Roles, tokens and permissions"). Every worker dispatched in a role
-  uses that role's actor.
+- Role actor: an autobahn actor created for one role, with a long-lived role
+  token and a short-lived job token per dispatched job. A token
+  authenticates the role (and a job token, the job); the server authorizes
+  tracker actions by the role ("Roles, tokens and permissions"). Every
+  worker dispatched in a role uses that role's actor.
 - Permission profile: what an execution unit can reach outside the tracker:
   MCP servers, git and GitHub writes, credentials, file system and
   processes. Tracker actions are authorized by role, not by profile.
@@ -8379,7 +8380,7 @@ which the sandbox (AB-87, AB-1127) has to enforce.
 
 #### Tokens and authorization by role
 
-Each role has one token. The token authenticates the role, and the role
+Each role has one actor. Its tokens authenticate the role, and the role
 confers authorization for the server's actions. `actors` gains a nullable
 `role` column. The server holds a fixed table, in its code, of what each role
 may do (below). Setting an actor's role, with `token-create --role <role>` or
@@ -8438,26 +8439,53 @@ role, and a job's token also authenticates that job. There are two kinds:
   `crates/autobahn-client/src/config.rs`), gains
   `[roles.<role>].token_env`.
 - A job token is short-lived and minted for one dispatched job. `tokens`
-  (migration 0001) gains nullable `job_id`, `task_id` and `expires_at`
-  columns. A new server tool, `mint_job_token`, called with a role token,
-  takes a task and a job id (`is_job_id`, `crates/autobahn-types/src/lib.rs`)
-  and returns a token for the same actor and role, bound to that task and
-  job, expiring at the job's time cap plus the lease length. `authenticate`
-  (`service/auth.rs`) refuses an expired token, and the actor it returns
-  carries the token's job id and task id.
+  (migration 0001) gains nullable `job_id`, `task_id`, `job_side`
+  (`supervisor` or `worker`) and `expires_at` columns, with a unique index on
+  `(job_id, job_side)` over unrevoked tokens. A new server tool,
+  `mint_job_token`, takes a task and a job id (`is_job_id`,
+  `crates/autobahn-types/src/lib.rs`) and returns two tokens for the same
+  actor and role, one per side, bound to that task and job. Only a role
+  token may call it; a job token is refused. It refuses a job id that has
+  unrevoked tokens on another task, and for a job id that already has tokens
+  on the same task it revokes them and returns new ones (the re-mint, below).
+  `authenticate` (`service/auth.rs`) refuses an expired or revoked token, and
+  the actor it returns carries the token's job id, task id and side.
+
+Job token lifetime. A job token's `expires_at` starts at the lease length
+(30 minutes) after minting and moves to the lease length after each call
+with the supervisor token that renews the task's lease (`claim_task`,
+`log_progress`, `write_handoff`), so it expires when the job's lease would.
+The clock therefore does not depend on the job's time cap, which starts at
+spawn (`gate.spawned_at`, `crates/autobahn-client/src/supervisor.rs`), while
+a job can wait unboundedly in its worker's queue, renewing as it waits. The
+supervisor keeps both tokens in the job's control directory, mode 0600, and
+the worker gets only the worker token, in its environment. Everything that
+acts for a job after the supervisor uses the supervisor token from that
+directory: the recovery of a dead job (`recover_dead_jobs_with_tokens`,
+`crates/autobahn-client/src/dispatch.rs`), a pending release
+(`complete_pending_release`) and a pending attempt upload; today each
+resolves the worker's own token from client.toml, which for a role job
+would be another actor and be refused. When the stored token has expired
+(the supervisor died more than 30 minutes before the client next ran), the
+client re-mints for the same job id and task with the role token from
+client.toml and uses the new supervisor token. After the job's last call,
+the supervisor revokes both tokens with `revoke_job_token`, which a
+supervisor token or the role token may call and a worker token may not, so
+a worker cannot cut off its own supervisor. A worker token is also refused
+`release_task` and `write_handoff`, which only the supervisor makes for a
+dispatched job. If the server does not know `mint_job_token` (a server
+older than stage 1), `dispatch` with a role refuses before claiming, rather
+than run the job under the role token, which such a server does not limit.
 
 Which token each caller holds:
 
 - A job of any role that can claim (every role in the table but `lead` and
-  `researcher`): `dispatch` with a role mints a job token with the role's
-  token from client.toml before spawning, and both the supervisor and the
-  worker use only the job token. `dispatch` refuses when the role has no
-  token configured, so a job never runs under another role's token, and the
-  pre-spawn `whoami` check (`check_worker_can_accept`,
+  `researcher`): `dispatch` with a role mints the job's tokens with the
+  role's token from client.toml before claiming. `dispatch` refuses when the
+  role has no token configured, so a job never runs under another role's
+  token, and the pre-spawn `whoami` check (`check_worker_can_accept`,
   `crates/autobahn-client/src/memory.rs`) also refuses a job whose actor's
-  role differs from the dispatched role. The supervisor revokes the job token
-  after its last call for the job (a new `revoke_job_token`, allowed to the
-  job token itself and to its role token). A role token of a role that can
+  role differs from the dispatched role. A role token of a role that can
   claim, other than `lead`, may call only `mint_job_token`,
   `revoke_job_token` and `whoami`: no job uses it directly.
 - A lead session: the owner's lead tokens, which are long-lived role tokens
@@ -8470,17 +8498,24 @@ Which token each caller holds:
   None of them takes a lease, because the role cannot claim, so they need no
   job token.
 - A dispatch with no role uses the worker's own token, as today, and gets no
-  job token. Such a job is bound to its lease by the session id rule below.
+  job token. The session id rule below binds such a job to its lease only
+  while it follows its prompt: its worker supplies its own session id and
+  can copy another job's id from the task's history.
 
 What the job binding enforces. A call with a job token that names a task is
 refused unless the task is the token's task: `claim_task`, `log_progress`,
-`release_task`, `write_handoff`, `update_task`, `record_attempt` and
-`complete_task`. A claim with a job token sets the lease's session id
-(below) from the token, not from the call's `agent.session_id`. So one job
-cannot release, hand off, edit or record an attempt on another job's task,
-even when both jobs have the same role and actor and the other job's id is
-readable from the task's history (`claim_event_id`,
-`crates/autobahn-client/src/lease.rs`).
+`release_task`, `write_handoff`, `update_task`, `record_attempt`,
+`complete_task` and `write_memory` (whose `task` names a task). A claim
+with a job token sets the lease's session id (below) from the token, not
+from the call's `agent.session_id`, and a call with a job token whose
+`agent.session_id` or `job` argument names another job is refused, so a
+group slot and a lease cannot name different jobs. The other task-naming
+writes are already refused to a held actor (`create_group`,
+`select_attempt`, and `abandon_group` unless the caller created the group).
+So one job cannot release, hand off, edit or record an attempt on another
+job's task, even when both jobs have the same role and actor and the other
+job's id is readable from the task's history (`claim_event_id`,
+`crates/autobahn-client/src/supervisor.rs`).
 
 The lease records the job. Today a claim by the actor that already holds a
 live lease succeeds and renews it (`claim_task_with`, `service/tasks.rs`: the
@@ -8490,20 +8525,26 @@ the actor: `release_task` (`mine` compares `lease_actor_id`,
 `last_claimant_without_successor` (`service/handoffs.rs`), and
 `foreign_lease` (`service/tasks.rs`), which returns nothing for the same
 actor. With one actor per role, two jobs of a role on two tasks are the same
-actor to each of these. So `tasks` gains `lease_session_id`: the job token's
-job id for a claim with a job token, else the claim's `agent.session_id`
-(dispatch with no role sends the job id there, `Secure::claim` in
+actor to each of these. So `tasks` gains `lease_session_id`, returned in the
+task's responses: the job token's job id for a claim with a job token, else
+the claim's `agent.session_id` (dispatch with no role sends the job id there
+on its first claim, `dispatch.rs`, and on a re-claim, `Secure::claim` in
 `crates/autobahn-client/src/lease.rs`; a lead's `pickup` sends its Claude
-session id). A lease whose session id is a job id is a job lease. Against a
-job lease:
+session id). A lease whose session id is a job id is a job lease. A call's
+session id is the job token's job id; without a job token, it is the call's
+`agent.session_id`, or for `release_task`, which has no `agent` argument
+(`ReleaseArgs`, `crates/autobahn-server/src/mcp.rs`), its `job` argument,
+else its handoff's `agent.session_id`. Dispatch's `release_prior` and the
+supervisor's release before the worker runs (a cancel while queued) send
+the job id only in `job`. Against a job lease:
 
 - a claim by the same actor is refused while the lease is live when its
   session id differs or is missing;
-- `release_task` and `write_handoff` are refused when the caller's session
-  id (the job token's job id, else the call's `agent.session_id`) differs
-  from the lease's or is missing, and `last_claimant_without_successor`
-  compares the session id of the last `task_claimed` event as well as its
-  actor; `release_task` with `force` by a trusted actor is unchanged;
+- `release_task` and `write_handoff` are refused when the call's session id
+  differs from the lease's or is missing, and
+  `last_claimant_without_successor` compares the session id of the last
+  `task_claimed` event as well as its actor; `release_task` with `force` by a
+  trusted actor is unchanged;
 - `log_progress` with a different session id is refused; with none it
   behaves as today, so a no-role worker's own notes need no session id;
 - `record_attempt` checks that its `job_id` matches the lease's session id or
@@ -8514,13 +8555,14 @@ A lease taken by `pickup`, or with no session id, renews for the same actor as
 today, so a lead that resumes in a new session can take its task back.
 
 The supervisor. Today it already treats another job's claim or renewal as a
-lost lease: `lease_check_on` (`crates/autobahn-client/src/lease.rs`) finds the
-job's own claim by actor and job id and fails on any later `task_claimed` or
-`lease_renewed`, and `LeaseCheck::of`'s `is_claim` keys on the job id. Two
-checks compare `lease_holder` with the worker's actor alone: the periodic
-renewal's lost-lease test and the check when the job leaves the queue
-(`crates/autobahn-client/src/supervisor.rs`). Both also compare the
-returned task's `lease_session_id` with the job id.
+lost lease: `lease_check_on` (`crates/autobahn-client/src/supervisor.rs`)
+finds the job's own claim by actor and job id and fails on any later
+`task_claimed` or `lease_renewed`, and `Who::is_claim`
+(`crates/autobahn-client/src/lease.rs`) keys on the job id. The check when
+the job leaves the queue and `Secure::run` compare `lease_holder` only after
+a classification keyed on the job id. The periodic renewal's lost-lease test
+(`supervisor.rs`) compares `lease_holder` with the worker's actor alone; it
+also compares the returned task's `lease_session_id` with the job id.
 
 Memory suppression. Memories are hidden from an actor that holds a live lease
 taken with `suppress_memories` (`suppressed` in `service/memories.rs`), and a
@@ -8786,9 +8828,11 @@ old columns, so every unmoved reader keeps working ("Migration order", below).
        source_ref         TEXT,
        -- The model id, on every row that has one: an attempt's model
        -- (attempts.model), a lead window's (lead_usage.model), an
-       -- external 'model' row's. NULL on a review row and a 'host' row.
+       -- review's (reviews.model), an external 'model' row's. NULL on a
+       -- 'host' row.
        model              TEXT,
-       -- The host class ('x86', 'gpu', 'pi'), on 'host' rows only.
+       -- The host class ('x86', 'gpu', 'pi', or 'github' for a
+       -- GitHub-hosted runner), on 'host' rows only.
        resource           TEXT,
        started_at         INTEGER,
        ended_at           INTEGER,
@@ -8851,8 +8895,8 @@ old columns, so every unmoved reader keeps working ("Migration order", below).
      (the scorecard and the training export read it as a property of the
      attempt); the ledger's copy is what spend rollups group by.
    - `review_attempt` and `record_review`: one `review` row with the review's
-     usage and transcript window. A review recorded with a window still deletes
-     the agent's `lead` windows inside it (migration 0016), now from the
+     model, usage and transcript window. A review recorded with a window still
+     deletes the agent's `lead` windows inside it (migration 0016), now from the
      ledger as well as from `lead_usage`.
    - `record_lead_usage`: one `lead` row per window, with `role` and
      `task_id` from the subagent tag ("Recording the role"). `lead_usage_mark`
@@ -8951,7 +8995,8 @@ old columns, so every unmoved reader keeps working ("Migration order", below).
    `deep-read-sample/<run id>/<flag ref>`, `ci/<owner/name>@<sha>/<check>/<id>`
    (the park line's id). Reports read the step from the prefix. A `model` row
    names its model in `model`; a `host` row names its host class (`x86`,
-   `gpu`, `pi`) in `resource` and has no `model`.
+   `gpu`, `pi`, or `github` for a GitHub-hosted runner) in `resource` and has
+   no `model`.
 
    A new MCP tool `record_external_usage` writes them; a repeated call with the
    same key is a no-op, as `record_lead_usage` skips windows it has. One
@@ -9006,13 +9051,15 @@ them.
    the ledger; and project merge with its report (`service/merge.rs` and the
    `lead_usage` count it prints in `main.rs`).
 3. Writers stop writing the old columns, once a `grep` over the workspace for
-   the old column names in SQL finds no reader outside the migrations. The
-   same release adds an empty migration as a marker. `sqlx::migrate!`
-   (`service/mod.rs`) refuses to start against a database that has a
-   migration the binary does not know, and refuses nothing else; without the
-   marker, an older binary would start against a database whose old columns
-   are no longer written and report usage written after the upgrade as
-   missing, with no error.
+   the old column names in SQL finds no reader outside the migrations. The same
+   release adds an empty migration as a marker. `sqlx::migrate!`
+   (`service/mod.rs`) refuses to start against a database that has an applied
+   migration the binary does not know (`ignore_missing` defaults to false,
+   `migrator.rs` in sqlx-core 0.9.1, the version in `Cargo.lock`); a binary that
+   knows every applied migration starts, whatever columns it reads. Without the
+   marker, an older binary would start against a database whose old columns are
+   no longer written and report usage written after the upgrade as missing, with
+   no error.
 4. A migration drops `lead_usage` and the usage columns of `attempts`
    (`input_tokens`, `output_tokens`, `cache_read_tokens`,
    `cache_write_tokens`, `turns`, `api_ms`, `cost_usd`; migration 0005) and of
@@ -9024,9 +9071,8 @@ them.
 
 Every migration step is taken after a backup, and the backup is its rollback:
 an older server binary refuses to start against a database with a migration
-it does not know (`sqlx::migrate!` in `service/mod.rs`, whose default refuses
-an applied migration missing from the binary; I have not run this to
-confirm), which is why step 3 adds a marker migration. A restore loses the
+it does not know (`sqlx::migrate!` in `service/mod.rs`; step 3), which is why
+step 3 adds a marker migration. A restore loses the
 `external` rows and every other write made after the backup.
 
 Kept outside the ledger, with the condition for moving them:
@@ -9580,16 +9626,17 @@ Risks that remain prompt rules until AB-87's `integrate` profile:
   itself with the user's credentials, or a push by a process the job started
   outside its process group (with `setsid`) after the supervisor's checks.
 - The client's config and the merge hook. client.toml's
-  `[integrator].merge_repos`, `refuse_owners`, `required_contexts`,
-  `merge_hook` and `merge_hook_env`, and the hook script they name, are files
-  of the user's that a job running as the user can write. A job that adds a
-  repository to `merge_repos`, points `merge_hook` at a script that always
-  exits 0 (the canary would then pass as well, since the script decides
-  both), or sets `merge_hook_env` to a record directory it has written, turns
-  the supervisor's merge conditions off for every later merge, its own
-  included. The same holds for the role tokens in client.toml: a job can mint
-  a job token for any task its role can see. Nothing in this design detects
-  a write to these files. Until AB-87 these are prompt rules.
+  `[integrator].merge_repos`, `refuse_owners`, `required_contexts`, `merge_hook`
+  and `merge_hook_env`, and the hook script they name, are files of the user's
+  that a job running as the user can write. A job that adds a repository to
+  `merge_repos`, points `merge_hook` at a script that always exits 0 (the canary
+  would then pass as well, since the script decides both), or sets
+  `merge_hook_env` to a record directory it has written, turns the supervisor's
+  merge conditions off for every later merge, its own included. The same holds
+  for the role tokens in client.toml: a job can mint a job token for any task
+  its role can see, or re-mint the tokens of another job of its role, which
+  revokes that job's. Nothing in this design detects a write to these files.
+  Until AB-87 these are prompt rules.
 - The `integrator` role's own tracker writes. Its job token can still
   change the priority, assignee and workstream of its own task, create
   proposed tasks, write progress notes, and call `write_doc`, which names no
@@ -9805,33 +9852,35 @@ Owner answer 10 asked for namespaced labels with optional notes. The design:
   `flag.` labels in the role table ("Roles, tokens and permissions":
   `researcher` and `lead`), or the actor has no role and is trusted. So a held
   actor in any other role, or a held actor with no role, cannot add
-  `flag.judged-relevant` or `flag.agreement-sample` at all, seen or unseen.
-  The server also refuses a `flag.` label on a task whose labels after the
-  change do not include `research-flag`, whoever adds it. A `researcher` role
-  actor's `update_task` is further limited to a task that is proposed and
-  labelled `research-flag` (an open flag), and on it to adding or removing
-  `flag.` labels and to `priority`, which the research tool raises on a flag
-  a stronger paper matches (`crates/researcher/src/post.rs`); any other field
-  or task is refused to it. Without that, a held
-  `researcher` label edit on an accepted task would make it proposed again
-  (`update_task`, `service/tasks.rs`), and `flag-label` given a file of
-  arbitrary refs could do that to any task the role can see.
-  The flag pass is a client command and uses the `researcher` token; the
-  model returns text and the client writes the label, so no model chooses
-  which label is written beyond the verdict the pass asked for. The draw is
-  part of a dispatched job (task 7 of "Research flags"), and a dispatched job
-  runs under a role that can claim, which `researcher` cannot and no such
-  role may write `flag.` labels. So the draw's job does not label: it writes
-  the sampled refs into the draw's files under the client's state directory,
-  and the lead then runs a new client command, `autobahn-client flag-label
-  --label flag.agreement-sample --refs <file>`, which adds the label with the
-  `researcher` token from client.toml (`[roles.researcher].token_env`).
-  `flag-label` reads each ref with `get_task` first and refuses the whole
-  file, writing nothing, when a ref is not an open flag; the server's rule
-  above holds whatever the client checks. Task
-  7 therefore depends on rollout stages 1 and 12 ("Rollout"): without them
-  the draw would write an unprefixed label and every sampled flag would leave
-  the inbox.
+  `flag.judged-relevant` or `flag.agreement-sample` at all, seen or unseen. The
+  server also refuses a `flag.` label on a task whose labels after the change do
+  not include `research-flag`, whoever adds it. A `researcher` role actor's
+  `update_task` is further limited to tasks labelled `research-flag`: it may
+  change `priority` on any such task that is not `done` or `canceled`, because
+  the research tool raises the priority of an unanswered flag a stronger paper
+  matches (`raise`, `crates/researcher/src/post.rs`), including the weak flags
+  filed before the tool's actor was held, which sit in `backlog` and are not
+  proposed ("Effect on the brief, the board, activity and maintain"); and it may
+  add or remove `flag.` labels only on a proposed one (an open flag). Any other
+  field or task is refused to it. A priority change does not make a task
+  proposed (`update_task`). Without that, a held `researcher` label edit on an
+  accepted task would make it proposed again (`update_task`,
+  `service/tasks.rs`), and `flag-label` given a file of arbitrary refs could do
+  that to any task the role can see. The flag pass is a client command and uses
+  the `researcher` token; the model returns text and the client writes the
+  label, so no model chooses which label is written beyond the verdict the pass
+  asked for. The draw is part of a dispatched job (task 7 of "Research flags"),
+  and a dispatched job runs under a role that can claim, which `researcher`
+  cannot and no such role may write `flag.` labels. So the draw's job does not
+  label: it writes the sampled refs into the draw's files under the client's
+  state directory, and the lead then runs a new client command, `autobahn-client
+  flag-label --label flag.agreement-sample --refs <file>`, which adds the label
+  with the `researcher` token from client.toml (`[roles.researcher].token_env`).
+  `flag-label` reads each ref with `get_task` first and refuses the whole file,
+  writing nothing, when a ref is not an open flag; the server's rule above holds
+  whatever the client checks. Task 7 therefore depends on rollout stages 1 and
+  12 ("Rollout"): without them the draw would write an unprefixed label and
+  every sampled flag would leave the inbox.
 - The inbox. `OPEN_FLAG` ignores a `task_updated` event by another actor
   when its data has no `title`, `body` or `acceptance`, and the labels in its
   `labels.from` and `labels.to` lists (both stored sorted, `update_task` in
@@ -9866,9 +9915,10 @@ Owner answer 10 asked for namespaced labels with optional notes. The design:
   call takes it out; a held `worker` role, and a held actor with no role, are
   refused the label; removing a `flag.` label by the lead leaves the flag in
   the inbox; a `flag.` label on a task without `research-flag` is refused to
-  every actor; the `researcher` role is refused any edit of an accepted task
-  and any field other than `flag.` labels and `priority`, and the task stays
-  as it was; `flag-label` given
+  every actor; the `researcher` role is refused a `flag.` label on an
+  accepted task and any field other than `flag.` labels and `priority`, and
+  the task stays as it was; its priority raise on an unproposed `backlog`
+  flag succeeds; `flag-label` given
   a file with one ref that is not an open flag writes no label.
 
 Compared with the first design's option, which exempted label-only edits from
@@ -10071,27 +10121,35 @@ spend on its own line.
 
 - Planner: a headless unit on a task in `backlog` or `ready`, dispatched with
   role `planner` (a job token), profile `worktree` so it can read the code it
-  names. It rewrites the title, body and acceptance so a worker with no
-  context can do the task: the files, the command that proves it, what is
-  out of scope. It does not call `update_task`: the server refuses a held
-  actor's text or label edit while any live lease on the task exists,
-  including the editor's own (`update_task`, `service/tasks.rs`), and a
-  dispatched job holds the task's lease. The job writes the new text to
-  `.autobahn-plan.json` in its worktree (`title`, `body`, `acceptance`, each
-  optional) and makes no commit; the supervisor leaves the file out of the
-  commit as it does the handoff file. After the job exits, the supervisor
-  releases the lease, then calls `update_task` with the job token and the
-  file's fields. The job token is bound to the task, so the edit is allowed
-  once the lease has ended, and because `planner` is held, the edit makes the
-  task proposed in `backlog` until the lead accepts it ("Intake gate"). If
-  the edit is refused (another lease was taken in between, or the task moved
-  to `review` or `blocked`), the supervisor writes the proposed text as a
-  progress note for the lead. Dispatch refuses role `planner` on a task in
-  `review` or `blocked`, where a held edit is refused (`update_task`). It does
-  not dispatch. Rejected: running it as a lead subagent with the `planner`
-  token and no lease, because a subagent uses the lead session's MCP servers
-  and token, so its edit would be the lead's trusted edit with no proposal.
-  KPI as above.
+  names. It rewrites the title, body and acceptance so a worker with no context
+  can do the task: the files, the command that proves it, what is out of scope.
+  It does not call `update_task`: the server refuses a held actor's text or
+  label edit while any live lease on the task exists, including the editor's own
+  (`update_task`, `service/tasks.rs`), and a dispatched job holds the task's
+  lease. The job writes the new text to `.autobahn-plan.json` in its worktree
+  (`title`, `body`, `acceptance`, each optional) and makes no commit; the
+  supervisor leaves the file out of the commit as it does the handoff file.
+  After the job exits, the supervisor releases the lease to the state the task
+  was dispatched from (`backlog` or `ready`), not to `review` as it does for a
+  successful job today (`success_state`,
+  `crates/autobahn-client/src/experiment.rs`), where a held edit is refused;
+  then it calls `update_task` with the job's supervisor token and the file's
+  fields. The job token is bound to the task, so the edit is allowed once the
+  lease has ended, and because `planner` is held, the edit makes the task
+  proposed in `backlog` until the lead accepts it ("Intake gate"). If the edit
+  is refused (another lease was taken in between, or the task moved to `review`
+  or `blocked`), the supervisor writes the proposed text as a progress note for
+  the lead. Dispatch refuses role `planner` on a task in `review` or `blocked`,
+  where a held edit is refused (`update_task`). It does not dispatch. Rejected:
+  running it as a lead subagent with the `planner` token and no lease, because a
+  subagent uses the lead session's MCP servers and token, so its edit would be
+  the lead's trusted edit with no proposal; reopen if a subagent can be given
+  its own MCP server and token. Rejected for now: a server rule that accepts a
+  held edit under the caller's own job lease (the job token's job id equal to
+  `lease_session_id`), which would remove the window between release and edit;
+  it changes a server rule every held actor is subject to, and the window only
+  sends the text to a note. Reopen if Planner edits land as notes because of
+  that window. KPI as above.
 - Release Operator: works a `release` task with `cs:release` and `cs:changelog`:
   bump, changelog audit, the release PR, package verification, the upgrade
   runbook (backup first), fleet pin PRs (filed as tasks in the fleet repository,
@@ -10117,50 +10175,61 @@ stage 0, a transcript estimate of the lead's integration share, is not filed:
 it decided whether the Integrator went first, and the owner has decided that
 (answer 3).
 
-1. Role tokens: `actors.role`, the role table in "Roles, tokens and permissions"
-   (intake, claim, accept, review, complete, files flags, `flag.` labels)
-   written into the stored columns when a role is set, `token-create --role`,
-   `actor-role`, the single-flag commands refusing a role actor; the server's
-   refusals by role (`review_attempt`, `accept_task` and decline,
-   `complete_task`); job tokens: `tokens.job_id`, `task_id` and `expires_at`,
-   `mint_job_token` and `revoke_job_token`, the binding of a job token to its
-   task, and a role token of a claiming role limited to minting;
-   `[roles.<role>].token_env` in client.toml, dispatch minting a job token
-   for a role and the supervisor revoking it, and the pre-spawn `whoami` role
-   check; `tasks.lease_session_id`, set from the job token, the claim,
-   renewal, release and handoff checks by session id (a missing session id
-   refused against a job lease), memory suppression keyed by job, and the
-   supervisor's session checks at renewal and when leaving the queue ("Roles,
-   tokens and permissions"); a held no-role actor refused a named role.
-   Deploy step: after the release, move the owner's lead tokens to role
-   `lead` with `actor-role`; stage 17 records external usage with one of
-   them. Tests: each refusal for each role; a role actor's stored columns
-   equal the table; an actor with no role behaves as today; dispatch with a
-   role that has no token is refused before spawning; a job token is refused
-   every call naming another task, including `release_task`,
-   `write_handoff`, `update_task` and `record_attempt` on a task leased by
-   another job of the same role; an expired or revoked job token is refused;
-   a role token of a claiming role is refused `claim_task`; a second claim by
-   the same actor with another session id, or with none, is refused while a
-   job lease is live, and a `pickup` with session B renews a lease taken by
-   `pickup` with session A; `release_task` and `write_handoff` with no
-   session id are refused against a job lease; one job's suppressing lease
-   does not hide memories from another job of the same role.
+1. Role tokens and job tokens: `actors.role`, the role table in "Roles, tokens
+   and permissions" (intake, claim, accept, review, complete, files flags,
+   `flag.` labels) written into the stored columns when a role is set,
+   `token-create --role`, `actor-role`, the single-flag commands refusing a
+   role actor; the server's refusals by role (`review_attempt`, `accept_task`
+   and decline, `complete_task`); job tokens: `tokens.job_id`, `task_id`,
+   `job_side` and `expires_at`, `mint_job_token` (role tokens only, with the
+   re-mint) and `revoke_job_token` (not to a worker token), the sliding
+   expiry, the binding of a job token to its task and job, a worker token
+   refused `release_task` and `write_handoff`, and a role token of a claiming
+   role limited to minting; `[roles.<role>].token_env` in client.toml,
+   dispatch minting the job's tokens for a role (and refusing against a
+   server without `mint_job_token`), the supervisor keeping them in the job's
+   control directory, recovery, pending releases and pending attempt uploads
+   using the stored supervisor token or a re-mint, the supervisor revoking
+   them, and the pre-spawn `whoami` role check; `tasks.lease_session_id`, set
+   from the job token, a call's session id as defined in "The lease records
+   the job" (`release_task`'s from its `job` argument), the claim, renewal,
+   release and handoff checks by session id, memory suppression keyed by job,
+   and the supervisor's session check at renewal. Deploy step: after the
+   release, move the owner's lead tokens to role `lead` with `actor-role`;
+   stage 17 records external usage with one of them. Tests: each refusal for
+   each role; a role actor's stored columns equal the table; an actor with no
+   role behaves as today; dispatch with a role that has no token is refused
+   before spawning; a job token is refused every call naming another task or
+   job, including `release_task`, `write_handoff`, `update_task`,
+   `write_memory` and `record_attempt` on a task leased by another job of the
+   same role; an expired or revoked job token is refused, and a job queued
+   for longer than 30 minutes keeps its token by renewing; a worker token is
+   refused `revoke_job_token`, `release_task` and `write_handoff`; a job
+   token is refused `mint_job_token`; a role token of a claiming role is
+   refused `claim_task`; a second claim by the same actor with another
+   session id, or with none, is refused while a job lease is live, and a
+   `pickup` with session B renews a lease taken by `pickup` with session A;
+   `release_task` and `write_handoff` with no session id are refused against
+   a job lease; a no-role job canceled while queued releases (its `job`
+   argument is its session id); a role job whose supervisor was killed is
+   recovered on the next client start, and a pending release completes
+   after the stored token expired, through a re-mint; one job's suppressing
+   lease does not hide memories from another job of the same role.
 2. Ledger: `usage_ledger`, the copy with the backfill (migration step 1, one
    `attempt` row per attempt), every writer writing it beside its old columns
    (both usage backfills and `set_attempt_model` included), `attempts.role`,
-   `role` on `dispatch`, `record_lead_usage` and `update_task`, the row's role
-   taken from a role actor, write-time derivation, the `[role:...]` subagent
-   tag, `record_external_usage` limited to `researcher`, `integrator` and
-   `lead`, and project merge of ledger rows. Tests: the per-project sums of
-   every usage column match between the old tables and the ledger after the
-   copy, after each writer and after each backfill; a NULL role reads as its
-   source's default; an old client's experiment attempt gets `experimenter`; a
-   role actor naming another role is refused; a repeated external row is a no-op
-   and a second project's row with the same `source_ref` is kept; merging a
-   project into one that holds an `external` row with the same key succeeds,
-   leaves one row whose columns are the sums,
-   and moves the rows with no collision. Depends on 1.
+   `role` on `dispatch`, `record_lead_usage` and `update_task`, a held no-role
+   actor refused a named role, the row's role taken from a role actor,
+   write-time derivation, the `[role:...]` subagent tag, `record_external_usage`
+   limited to `researcher`, `integrator` and `lead`, and project merge of ledger
+   rows. Tests: the per-project sums of every usage column match between the old
+   tables and the ledger after the copy, after each writer and after each
+   backfill; a NULL role reads as its source's default; an old client's
+   experiment attempt gets `experimenter`; a role actor naming another role is
+   refused; a repeated external row is a no-op and a second project's row with
+   the same `source_ref` is kept; merging a project into one that holds an
+   `external` row with the same key succeeds, leaves one row whose columns are
+   the sums, and moves the rows with no collision. Depends on 1.
 3. Review scope: `reviews.role`, `reviews.scope`, `reviews.head_sha`,
    `head_sha` on `review_attempt`, the `record_review` tool, the verdict
    readers' filters, the attempt-count filters and the two readers that
@@ -10184,11 +10253,12 @@ it decided whether the Integrator went first, and the owner has decided that
    breakdown), and the `read_only` agent definition. Depends on 2 and 3.
 6. `lead-resume` skill: step 4's "later job or attempt" skip counts only
    `worker` jobs and attempts, and finished `integrator` jobs and the notes
-   `Sync review needed`, `Ready to merge`, `Merged` and `Integrator job
-   changed the remote` are handled as their own items. Depends on 2 (the role
-   in `list_attempts`), 3 (the review's role and scope, to tell a sync review
-   from a code review) and 7 (the `Merged` note follows `complete`'s
-   `record_merge`). Released before stage 8's first dispatch.
+   `Sync review needed`, `Ready to merge`, `Merged` and `Integrator job changed
+   the remote` are handled as their own items. Depends on 2 (the role in
+   `list_attempts`), 3 (the review's role and scope, to tell a sync review from
+   a code review) and 7 (the `Merged` note follows `complete`'s `record_merge`).
+   The exception to one stage at a time: stage 7 is built and merged before this
+   one, which is filed first. Released before stage 8's first dispatch.
 7. Merge record and sync tier: `record_merge` and the `task_merged` event
    with `merged_at`, `complete` calling it, the client's `sync_tier` tool, and
    the `Autobahn-Role` trailer added by the supervisor. Depends on 3.

@@ -113,6 +113,23 @@ is not recorded in autobahn at all.
 - A deterministic, model-free Integrator: failure classification needs log
   reading. Reopen for the watch-and-merge half if stage A shows most Integrator
   cost is polling.
+- One token per worker and role (the reopen condition of 98837984's shared
+  role token): superseded by job tokens (owner answer B), which also tell two
+  jobs of one worker apart. Reopen if minting at dispatch proves
+  unreliable and jobs need a token that does not depend on the server at
+  dispatch.
+- The Planner as a lead subagent with the `planner` token: a subagent uses
+  the lead session's MCP servers and token, so its edit would not be
+  proposed. Reopen if a subagent can be given its own MCP server and token.
+- A server rule accepting a held edit under the caller's own job lease, for
+  the Planner: it changes a rule every held actor is subject to. Reopen if
+  Planner edits land as notes because of the window between release and
+  edit.
+- Instead of a marker migration at the end of dual writes: relying on the
+  backup alone, or making old binaries check a version row. The first lets
+  an old binary start and undercount usage with no error; the second needs a
+  change shipped in every older binary. Reopen if `sqlx` changes its default
+  for an unknown applied migration.
 - A holdout of flags that deep reads skip, so the draw could run after deep
   reads: in a count recorded on 2026-12-18 UTC (d3bf0771), 8 of 55 strong flags
   fell in a one-in-four holdout, too few for the draw. Reopen if strong flags
@@ -311,6 +328,26 @@ supervisor-side merge through the `cs` hook script with the canary
   prompt until AB-87. The after-job check compares the remote branch with a
   `git ls-remote` read at dispatch, not with `base_commit`.
 - Stage 6 depends on 2, 3 and 7 (item 10); dates are UTC (item 14).
+- Review of 7b4d86ef (a fresh agent, "fix first", five blocking findings,
+  all taken). Recovery, pending releases and pending attempt uploads resolve
+  the worker's own token (`recover_dead_jobs_with_tokens` and
+  `complete_pending_release`, `crates/autobahn-client/src/dispatch.rs`), so
+  the supervisor keeps the job's tokens in the job's control directory and
+  the client re-mints with the role token when they have expired. A fixed
+  expiry from mint time would lapse while a job waits in its worker's queue,
+  so the expiry slides with the lease. `release_task` has no `agent`
+  argument (`ReleaseArgs`, `crates/autobahn-server/src/mcp.rs`), so its
+  session id is its `job` argument. A successful job releases to `review`
+  (`success_state`), where a held edit is refused, so a Planner job releases
+  to the state it was dispatched from. The `researcher` role may change
+  `priority` on any open `research-flag` task, because the research tool
+  raises it on unproposed backlog flags (`raise`,
+  `crates/researcher/src/post.rs`). Also taken: separate supervisor and
+  worker tokens, so a worker cannot revoke its supervisor's; `write_memory`
+  and the `job` and session id arguments bound to the token; the ledger
+  copies `reviews.model`; a `github` host class; the `sqlx` claim cites
+  `ignore_missing`; stage 7 merges before stage 6; the no-role refusal of a
+  named role moves to stage 2; corrected code locations.
 
 ## Left to do
 
