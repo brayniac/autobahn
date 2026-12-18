@@ -450,6 +450,15 @@ supervisor-side merge through the `cs` hook script with the canary
   runs in `WorkerConfig::check`, a group- or world-readable client.toml with
   `set_env` is refused, and the values live only in the supervisor's
   payload, memory and the worker's environment.
+- Review of 95675e75 (a fresh agent, "merge", three non-blocking findings,
+  all taken): the stage 1 test for `GIT_CONFIG_COUNT` could only pass
+  through the load refusal, so it now builds the environment without the
+  load check; the prefix rule names `WorkerConfig::check`; `GIT_DIR`,
+  `GIT_COMMON_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE` are refused,
+  because they make the `includeIf` entries
+  (`crates/autobahn-client/src/shared_state.rs`) miss; and checks that read
+  the worker's profile resolve it from the worker's environment, because a
+  `set_env` `CLAUDE_CONFIG_DIR` or `HOME` can differ from the client's.
 
 ## Left to do
 

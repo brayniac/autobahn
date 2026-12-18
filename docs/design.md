@@ -8590,13 +8590,19 @@ keys:
   replaces a base-allowlist pass-through such as `HOME`; and dispatch's
   default `CARGO_TARGET_DIR` is added only when no earlier entry has that
   name, so a `CARGO_TARGET_DIR` in `set_env` wins, as an `env` pass-through
-  does today.
+  does today. Checks that read the worker's Claude Code profile (the
+  plugin check below) resolve it from the worker's assembled environment:
+  `CLAUDE_CONFIG_DIR`, else `$HOME/.claude`.
 - A name may appear in only one of `env`, `set_env` and
-  `set_env_from_file`. No name may start with `AUTOBAHN_` or `GIT_CONFIG_`:
+  `set_env_from_file`. `WorkerConfig::check` refuses a name starting with
+  `AUTOBAHN_` or `GIT_CONFIG_`, which marks the worker not dispatchable:
   names dispatch does not set (`AUTOBAHN_URL`, `AUTOBAHN_TOKEN`,
   `AUTOBAHN_CONFIG`) would reach the worker's client unchanged, and the
   `GIT_CONFIG_` names carry the job's shared-state git configuration
-  (`shared_state.rs`).
+  (`shared_state.rs`). It refuses `GIT_DIR`, `GIT_COMMON_DIR`,
+  `GIT_WORK_TREE` and `GIT_INDEX_FILE` too, because a git directory outside
+  the repository's common directory matches neither `includeIf` entry of
+  that configuration.
 - A name that `is_billing_var` (`config.rs`) matches is refused by
   `WorkerConfig::check`, which marks the worker not dispatchable, unless the
   worker's billing is `api`, as for `env`. `CLAUDE_CODE_OAUTH_TOKEN` does not
@@ -8622,7 +8628,7 @@ These checks read the configuration only. A listed entry whose executable
 reads a token from its own files, or a wrapper script that does, cannot be
 seen from the file; the tokens a job can read from files and the environment
 are listed under "What holds before AB-87". I have not checked whether
-plugins installed in the user's profile load MCP servers under
+plugins installed in the worker's profile load MCP servers under
 `--strict-mcp-config`; stage 1 checks it and, if they do, refuses a role
 while one of them names an autobahn server.
 
@@ -10428,7 +10434,11 @@ it decided whether the Integrator went first, and the owner has decided that
    `set_env_from_file` is refused; a `set_env_from_file` file holding a worker's
    token is refused, and a missing one refuses before the claim; neither key
    appears in `spec.json`; a client.toml readable by others with a `set_env` is
-   refused; a `set_env` `GIT_CONFIG_COUNT` cannot reach the worker; an empty or
+   refused; the environment built for a worker whose `set_env` holds
+   `GIT_CONFIG_COUNT` and `AUTOBAHN_WORKER` (assembled without the load
+   check) carries dispatch's values for both, and a `set_env` `HOME` replaces
+   the client's; a `set_env` `GIT_DIR` is refused; a `set_env`
+   `CLAUDE_CONFIG_DIR` moves the plugin check to that profile; an empty or
    short held token value refuses the role; a renamed autobahn entry is still
    rewritten; a listed entry with an `AUTOBAHN_TOKEN` env key, and a file
    holding the value of a worker's configured token in any field, are refused;
