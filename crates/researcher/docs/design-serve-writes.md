@@ -1,6 +1,6 @@
 # Design: every timer writer writes through `serve`
 
-Status: proposed, 2026-12-18 (AB-1530), revised after five reviews. Design
+Status: proposed, 2026-12-18 (AB-1530), revised after review. Design
 only; the code is split into the tasks under "Implementation tasks". It
 extends [design-write-api.md](design-write-api.md) (AB-565), which moved
 only the judge's verdicts, and replaces that doc's fallback rule ("When
@@ -318,10 +318,12 @@ no write socket, and clients find `NotFound`. For a path too long to
 connect, `UnixStream::connect` returns `InvalidInput`, which today's
 `Writer::write` already treats as a reason to write directly.
 
-`REPLY_TIMEOUT` bounds the send and the reply together. The connect is a
-plain `UnixStream::connect`: `serve` accepts within 50 ms (`ACCEPT_POLL`)
-and hands each connection to its own thread, so the listen backlog does not
-fill.
+`REPLY_TIMEOUT` bounds the send and the reply together. The connect is a plain
+`UnixStream::connect`: `serve` accepts within 50 ms (`ACCEPT_POLL`) and hands
+each connection to its own thread, so the listen backlog does not fill while
+`serve` runs. If `serve` is frozen long enough to fill it, a connect blocks
+until `serve` resumes or is killed; the units' `TimeoutStartSec` bounds the
+timer commands.
 
 The wait: 0.5 s before the first retry, doubling to at most 30 s. No attempt
 starts once `RETRY_FOR` has passed since the first, and the write fails with
@@ -362,7 +364,9 @@ recovery path in a later run finds it by title and link or, if it was
 retitled or relabelled, creates a duplicate. It keeps today's 180 s of its
 own (`REF_RETRY_FOR` in `post.rs`, used by `set_task_ref` through
 `retry_busy`), counted from its first attempt, even past the deadline. On
-the direct path (no `serve`) `set_task_ref` keeps `retry_busy` as it is.
+the direct path (no `serve`) `set_task_ref` keeps `retry_busy`. The 180 s is
+one allowance: a write that turns direct partway gives `retry_busy` only
+what is left of it.
 
 The unit's `TimeoutStartSec` is 10 min (`researcher-post.service`). The
 bound, with each attempt at most 60 s and each autobahn call at most 60 s
@@ -384,10 +388,13 @@ So no run can be cut by the unit between `create_task` and
 including its `instance get post-from`, whose own database open can wait
 up to the 30 s busy timeout.
 
-Reaching the deadline is not a failure: the run prints how many pairs it
-left, does not set `stopped`, and exits 0 unless a pair failed. The next
-timer run posts them 2 minutes later, or the next daily run if they are over
-7 days old, which the timer skips (`--skip-old`).
+Reaching the deadline is not a failure: the run prints how many pairs it left,
+does not set `stopped`, and exits 0 unless a pair failed. A pair whose next
+write the deadline stopped counts as left, not failed. The next timer run
+posts the pairs not started, 2 minutes later, or the next daily run if they
+are over 7 days old, which the timer skips (`--skip-old`). A pair already
+inserted or stamped is tried again once its row is 30 minutes old
+(`RETRY_AFTER`).
 
 `match feedback` needs no deadline: each task's answer is one write, and a
 run the unit stops leaves its unread tasks to the next run.
@@ -443,8 +450,9 @@ A retry can reach `serve` while the first attempt is still being written, or
 after it was written, when the reply was lost or came after
 `REPLY_TIMEOUT`. `serve` keeps the `id` of each write request in memory:
 
-- The `id` is marked in progress before its thread waits for the write
-  connection. A retry that finds the mark is answered `pending` at once.
+- The `id` is looked up and marked in progress in one step, under one lock,
+  before its thread waits for the write connection. A retry that finds the
+  mark is answered `pending` at once.
 - An `id` answered `ok` or `conflict` keeps its reply for 15 minutes. A retry
   gets that reply and nothing is written again.
 - Any other answer clears the `id`, and so does a write that panics: nothing
@@ -1020,8 +1028,8 @@ that each fail without the code they cover:
 - `serve` stopped for the rest of a claims run: every pair is judged and the
   run succeeds, with one warning;
 - a fake `serve` that accepts a take and never answers: after a shortened
-  `REPLY_TIMEOUT` the judge opens a new connection, and its own pairs do not
-  come back as `held`;
+  `REPLY_TIMEOUT` the fake reads end of file on the old connection, and the
+  judge sends the take on a new one;
 - a start probe answered `protocol version 2, not 1` (a fake version 1
   listener): the judge takes the lock exclusive and judges;
 - no `serve`: a judge takes the lock exclusive, and a second judge started
