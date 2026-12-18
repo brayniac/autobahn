@@ -130,11 +130,12 @@ is not recorded in autobahn at all.
   an old binary start and undercount usage with no error; the second needs a
   change shipped in every older binary. Reopen if `sqlx` changes its default
   for an unknown applied migration.
-- Refusing a role worker's other MCP entries by a list of token-bearing
-  shapes: two review rounds each found a shape the list missed (an `args`
-  token, a `sh -c` wrapper, a `headersHelper`). Other entries are allowed
-  by name per role instead. Reopen if listing servers per role proves too
-  restrictive for a role's work.
+- Refusing a role worker's other MCP entries by a list of token-bearing shapes:
+  the review of 19079c11 found two shapes the list missed (a `sh -c` wrapper, a
+  `headersHelper`), after the review of 6e8932fb found an `args` token in the
+  matched autobahn-client entry. Other entries are allowed by name per role
+  instead. Reopen if listing servers per role proves too restrictive for a
+  role's work.
 - A holdout of flags that deep reads skip, so the draw could run after deep
   reads: in a count recorded on 2026-12-18 UTC (d3bf0771), 8 of 55 strong flags
   fell in a one-in-four holdout, too few for the draw. Reopen if strong flags
@@ -416,6 +417,15 @@ supervisor-side merge through the `cs` hook script with the canary
   own files cannot be seen from the configuration; it is in the risk list
   under "What holds before AB-87". Also: `AUTOBAHN_URL` must equal the
   server, and an entry with no `type` counts as stdio.
+- Review of 95fa5b54 (a fresh agent, "fix first", one blocking finding,
+  taken): the substring check read `env` values and not keys, so a listed
+  entry with an `AUTOBAHN_TOKEN` key whose command is a renamed
+  autobahn-client passed. Keys are checked, and `${` in `command` is
+  refused. Also: dispatch refuses a copy containing the value of any tracker
+  token the client holds; the role key is `extra_mcp_servers`, distinct from
+  `autobahn_mcp_servers` (`crates/autobahn-client/src/config.rs`), and the
+  owner writes it; stage 1's deploy step reconfigures the workers that will
+  run roles, since today's workers load their profile's servers.
 
 ## Left to do
 

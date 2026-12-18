@@ -8531,29 +8531,36 @@ The copy holds three kinds of entry:
   takes `--token` on its command line ahead of `AUTOBAHN_TOKEN`
   (`crates/autobahn-client/src/main.rs`), so its `args` may hold only
   `--agent` and its value, and its `env` only `AUTOBAHN_TOKEN` and
-  `AUTOBAHN_URL`, the latter equal to `<server>` without a trailing slash if
-  present.
+  `AUTOBAHN_URL`; `AUTOBAHN_URL`, when present, must equal `<server>`, both
+  compared without a trailing slash.
 - Other entries, copied only when their name is listed in the role's
-  `[roles.<role>].mcp_servers` in client.toml (`["systemslab"]` for the
-  `worktree_lab` roles). The list is the owner's statement that the entry
-  carries no tracker token; an unlisted entry is refused. A listed entry is
-  still refused when its `command`, an `args` element or an `env` value
-  contains `autobahn-client`, `AUTOBAHN_TOKEN` or `--token`, when it has a
-  header named `Authorization` in any case, or when its `url` has the
-  autobahn server's scheme, host and port.
+  `[roles.<role>].extra_mcp_servers` in client.toml. The owner writes that list
+  (`["systemslab"]` for the `worktree_lab` roles); no shipped `[roles.*]`
+  default includes it, so a `worktree_lab` role is refused until the owner lists
+  SystemsLab. The name differs from the existing `autobahn_mcp_servers`
+  (`crates/autobahn-client/src/config.rs`), which names the autobahn servers.
+  The list is the owner's statement that the entry carries no tracker token; an
+  unlisted entry is refused. A listed entry is still refused when its `command`,
+  an `args` element, or an `env` key or value contains `autobahn-client`,
+  `AUTOBAHN_TOKEN` or `--token`, when it has a header named `Authorization` in
+  any case, or when its `url` has the autobahn server's scheme, host and port.
 
-No entry may have a `headersHelper`, which produces headers at run time, or
-`${` in its `headers`, `env`, `args` or `url`, because Claude Code's MCP
-configuration supports `${VAR}` expansion (documented, not tested here).
-Dispatch refuses a role for a Claude Code worker when its command has
-another program, no `--strict-mcp-config`, a `--mcp-config` given inline as
-JSON, by a relative path, or with more than one value, or passes
-`--plugin-dir` or `--plugin-url`, which can load further MCP servers; when an
-entry breaks a rule above; and when the worker's `env` list names
-`AUTOBAHN_TOKEN`, any `[roles.<role>].token_env` or any
-`[workers.<name>].token_env` (`crates/autobahn-client/src/config.rs`): that
-variable holds a no-role worker token, which has today's full
-authorization.
+No entry may have a `headersHelper`, which produces headers at run time, or `${`
+in its `command`, `headers`, `env` (keys and values), `args` or `url`, because
+Claude Code's MCP configuration supports `${VAR}` expansion (documented, not
+tested here). Dispatch refuses a role for a Claude Code worker when its command
+has another program, no `--strict-mcp-config`, a `--mcp-config` given inline as
+JSON, by a relative path, or with more than one value, or passes `--plugin-dir`
+or `--plugin-url`, which can load further MCP servers; when an entry breaks a
+rule above; and when the worker's `env` list names `AUTOBAHN_TOKEN`, any
+`[roles.<role>].token_env` or any `[workers.<name>].token_env`
+(`crates/autobahn-client/src/config.rs`): that variable holds a no-role worker
+token, which has today's full authorization. Dispatch also refuses a role when
+any string in the copy, other than the worker token it wrote, contains the value
+of a tracker token the client holds: every `[workers.<name>].token`, the values
+of every `token_env` and `[roles.<role>].token_env`, and its own
+`AUTOBAHN_TOKEN`. That catches a known token in any field or header name,
+including one meant for a forwarding proxy.
 
 These checks read the configuration only. A listed entry whose executable
 reads a token from its own files, or a wrapper script that does, cannot be
@@ -10320,9 +10327,9 @@ it decided whether the Integrator went first, and the owner has decided that
    `lease_check_task`'s `get_task`), the supervisor revoking them once nothing
    is pending; for a Claude Code worker, the per-job copy of its `--mcp-config`
    file with the job's worker token in the entries found by URL and command,
-   other entries copied only when listed in `[roles.<role>].mcp_servers`, a role
-   refused for the shapes listed in "How the worker gets its token", and a check
-   whether profile plugins load MCP servers under `--strict-mcp-config`;
+   other entries copied only when listed in `[roles.<role>].extra_mcp_servers`,
+   a role refused for the shapes listed in "How the worker gets its token", and
+   a check whether profile plugins load MCP servers under `--strict-mcp-config`;
    `check_worker_mcp_isolation` run on the rewritten command with the job's
    worker token; a role refused for other worker kinds and for group dispatch;
    `service install` capturing the role token variables; dispatch revoking the
@@ -10331,29 +10338,34 @@ it decided whether the Integrator went first, and the owner has decided that
    defined in "The lease records the job" (`release_task`'s from its `job`
    argument), the claim, renewal, release and handoff checks by session id,
    memory suppression keyed by job, and the supervisor's session check at
-   renewal. Deploy step: after the release, move the owner's lead tokens to role
-   `lead` with `actor-role`; stage 17 records external usage with one of them.
-   Rollback: drain role jobs first. Tests: the worker agent's own `whoami`
-   reports the worker token's job id; each refusal for each role; a role actor's
-   stored columns equal the table; an actor with no role behaves as today;
-   dispatch with a role that has no token is refused before spawning; a job
-   token is refused every call naming another task or job, including
-   `release_task`, `write_handoff`, `update_task`, `write_memory` and
-   `record_attempt` on a task leased by another job of the same role; an expired
-   or revoked job token is refused, a token minted before the claim or after the
-   lease was swept is valid for the claim, a job queued for longer than 30
-   minutes keeps its tokens by renewing, and a worker's token stays valid while
-   only the supervisor renews; a worker token is refused `revoke_job_token`,
-   `claim_task`, `release_task`, `write_handoff` and `record_attempt`; a job
-   token is refused `mint_job_token`; a role token of a claiming role is refused
-   `claim_task`; a second claim by the same actor with another session id, or
-   with none, is refused while a job lease is live, and a `pickup` with session
-   B renews a lease taken by `pickup` with session A; `release_task` and
-   `write_handoff` with no session id are refused against a job lease; a no-role
-   job canceled while queued releases (its `job` argument is its session id); a
-   role job whose supervisor was killed is recovered on the next client start,
-   and a pending release completes after its stored token expired or was
-   revoked, through a re-mint; a renamed autobahn entry is still rewritten;
+   renewal. Deploy step: configure each Claude Code worker that will run a role
+   with `--strict-mcp-config --mcp-config <file>` as "How the worker gets its
+   token" requires, and list each role's extra MCP servers; a worker that loads
+   its profile's servers, as today's do, is refused a role. after the release,
+   move the owner's lead tokens to role `lead` with `actor-role`; stage 17
+   records external usage with one of them. Rollback: drain role jobs first.
+   Tests: the worker agent's own `whoami` reports the worker token's job id;
+   each refusal for each role; a role actor's stored columns equal the table; an
+   actor with no role behaves as today; dispatch with a role that has no token
+   is refused before spawning; a job token is refused every call naming another
+   task or job, including `release_task`, `write_handoff`, `update_task`,
+   `write_memory` and `record_attempt` on a task leased by another job of the
+   same role; an expired or revoked job token is refused, a token minted before
+   the claim or after the lease was swept is valid for the claim, a job queued
+   for longer than 30 minutes keeps its tokens by renewing, and a worker's token
+   stays valid while only the supervisor renews; a worker token is refused
+   `revoke_job_token`, `claim_task`, `release_task`, `write_handoff` and
+   `record_attempt`; a job token is refused `mint_job_token`; a role token of a
+   claiming role is refused `claim_task`; a second claim by the same actor with
+   another session id, or with none, is refused while a job lease is live, and a
+   `pickup` with session B renews a lease taken by `pickup` with session A;
+   `release_task` and `write_handoff` with no session id are refused against a
+   job lease; a no-role job canceled while queued releases (its `job` argument
+   is its session id); a role job whose supervisor was killed is recovered on
+   the next client start, and a pending release completes after its stored token
+   expired or was revoked, through a re-mint; a renamed autobahn entry is still
+   rewritten; a listed entry with an `AUTOBAHN_TOKEN` env key, and a file
+   holding the value of a worker's configured token in any field, are refused;
    dispatch refuses a role for each refusal shape listed in "How the worker gets
    its token", including an unlisted entry, a listed entry running `sh -c` with
    `autobahn-client` in its arguments, a `headersHelper` on any entry, an
