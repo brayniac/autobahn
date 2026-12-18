@@ -8394,13 +8394,14 @@ requests: write (for `gh pr create`), Actions: write (for `gh run rerun`), and
 read access to metadata, contents, commit statuses and checks. Actions: write
 also allows `workflow_dispatch` and a rerun of any past run, including a release
 or push-to-`main` run whose `GITHUB_TOKEN` can write, so on a repository on the
-merge list with any workflow that has `contents: write` (or another write scope)
-the token gets no Actions: write. Unchecked: I have not confirmed these
-permission names, that `gh pr create` works with a fine-grained token without
-Contents: write, or that merging is refused to such a token; stage B checks them
-with a throwaway repository before the profile ships. If one fails, the
-alternative is a ruleset on the target branch that restricts updates to the
-owner, made part of the profile.
+merge list with any workflow whose `GITHUB_TOKEN` can write, by its own
+`permissions:` key or by the repository's default workflow permissions (`gh api
+repos/<owner/name>/actions/permissions/workflow`), the token gets no Actions:
+write. Unchecked: I have not confirmed these permission names, that `gh pr
+create` works with a fine-grained token without Contents: write, or that merging
+is refused to such a token; stage B checks them with a throwaway repository
+before the profile ships. If one fails, the alternative is a ruleset on the
+target branch that restricts updates to the owner, made part of the profile.
 
 `release_operator` is used only on a release task whose approval is recorded
 (below). It uses `integrate`, so its job cannot push a tag either. The lead
@@ -9018,7 +9019,7 @@ What it owns, for one task whose attempt has an accepted review:
    and dispatches the repair. Flake: a task labelled `flake` with the test
    name and log, and no rerun until another check needs it. Infrastructure:
    a task labelled `infra` and one rerun; on a repository whose CI is rack-ci
-   it cannot rerun (stage B, below) and reports to the lead instead.
+   it cannot rerun (see stage B below) and reports to the lead instead.
 7. Merge, when all hold: the newest `reviewer` review whose head (below)
    is the PR head has verdict `accept`; that review was also recorded for
    the PR head with the `cs:review` skill's review-recording command, which
@@ -9183,9 +9184,10 @@ Where it runs, in stages:
   failed push, a push to the side branch) releases to `review` with a note,
   whatever state the job was dispatched from; today such an end returns a job
   dispatched from `blocked` to `blocked` (`lost_state` in
-  `crates/autobahn-client/src/supervisor.rs`), where neither the resume pass nor
-  `lead-resume` would list it. The resume pass ignores a `ci` line with no sha.
-  The resume pass treats a `new` line as complete once at least one check run or
+  `crates/autobahn-client/src/supervisor.rs`), where the resume pass does not
+  list it and `lead-resume` lists it only through `job_status` for 24 hours
+  after the job ends. The resume pass ignores a `ci` line with no sha. The
+  resume pass treats a `new` line as complete once at least one check run or
   commit status exists on the sha, the newest status for each context is not
   `pending` (older statuses stay on the commit), and no check run is queued or
   in progress. A check that registers later than the others is seen by the
@@ -9303,13 +9305,12 @@ file" under "Research flags") meets its bar; task 9 builds it then.
 
 - With the flag pass: the open flags it judged relevant, up to the same
   cap as below.
-- Without it (task 7 a NO-GO, or ended with the flag pass not yet built):
-  the open flags the research
-  tool's judge posted as strong (priority 2), newest first, up to a per-run
-  cap set in client.toml (`[researcher].deep_read_max`, default 10). Weak
-  flags (priority 3) are not deep-read in this case, because the judge's
-  priority is the only screen left and the deep read costs more per flag
-  than the judge.
+- Without it (task 7 a NO-GO, or ended with the flag pass not yet built): the
+  open flags the research tool's judge posted as strong (priority 2), newest
+  first, up to a per-run cap set in client.toml (`[researcher].deep_read_max`,
+  default 10). Weak flags (priority 3) are not deep-read in this case, because
+  the judge's priority is the only screen left and the deep read costs more per
+  flag than the judge.
 
 In both cases an open flag labelled `agreement-sample` is not deep-read.
 The lead's answers to the sample are the reference that task 7 measures
@@ -9330,23 +9331,25 @@ reports how many it left out. It reads both per flag: the note from
 `get_task`'s history, the rows from `task_usage`, whose `by_role` gains,
 for `researcher`, the `source_ref` of each external row.
 
-Leaving out deep-read flags alone would bias the sample: without the flag
-pass the deep read takes the newest strong flags, so the strong flags left
-for the draw would be the older ones and those past the cap, and task 7's
-result decides whether the flag pass ships. Task 7 draws more than once (it
-starts at 150 flags and adds draws of 50, "Sample size" above), so deep reads
-on open flags do not start until its sample is complete. The deep-read
-command refuses to run on open flags until client.toml's
-`[researcher].deep_read_after` names a task that is `done` or `canceled`; the
-lead sets it to task 7's ref when filing task 7, whose last step comes after
-its last draw. Each draw then finds no deep-read flag, and reports that count
-as a check. A holdout of flags that deep reads skip was considered and
-dropped: on 2026-12-17, 55 of the 500 proposed `research-flag` tasks that
-`search_tasks` returned at its maximum `limit` were strong (the result may be
-truncated, so the strong share may differ), and 8 of the 55 fell in a
-one-in-four holdout by hash of the ref, too few for the draw's strong share.
-The cost of the wait is that no open flag gets a deep read until task 7
-ends.
+Leaving out deep-read flags alone would bias the sample: without the flag pass
+the deep read takes the newest strong flags, so the strong flags left for the
+draw would be the older ones and those past the cap, and task 7's result decides
+whether the flag pass ships. Task 7 draws more than once (it starts at 150 flags
+and adds draws of 50, "Sample size" in task 7's description under "Research
+flags"), so deep reads on open flags do not start until its sample is complete.
+The deep-read command refuses to run on open flags until client.toml's
+`[researcher].deep_read_after` names a task that is `done` or `canceled`, and
+refuses with that reason while the key is unset. The lead sets it to task 7's
+ref when filing task 7, whose last step comes after its last draw; if task 7 is
+canceled and filed again, the lead moves the key to the new ref. If task 7 is
+dropped from the plan, the owner sets it to `none`, which allows deep reads.
+Each draw then finds no deep-read flag, and reports that count as a check. A
+holdout of flags that deep reads skip was considered and dropped: on 2026-12-17,
+55 of the 500 proposed `research-flag` tasks that `search_tasks` returned at its
+maximum `limit` were strong (not paged with `cursor`, so the full count and the
+strong share may differ), and 8 of the 55 fell in a one-in-four holdout by hash
+of the ref, too few for the draw's strong share. The cost of the wait is that no
+open flag gets a deep read until task 7 ends.
 
 The lead answers as today; the intake gate keeps a trusted reader on every
 accept. The lead step reads flags with `search_tasks` and
@@ -9434,13 +9437,14 @@ spend on its own line.
   task: the files, the command that proves it, what is out of scope. Its
   edit makes the task proposed until the lead accepts it. It does not
   dispatch. KPI as above.
-- Release Operator: works a `release` task with `cs:release` and
-  `cs:changelog`: bump, changelog audit, the release PR, package
-  verification, the upgrade runbook (backup first), fleet pin PRs,
+- Release Operator: works a `release` task with `cs:release` and `cs:changelog`:
+  bump, changelog audit, the release PR, package verification, the upgrade
+  runbook (backup first), fleet pin PRs (filed as tasks in the fleet repository,
+  or opened by the lead, because the job can push only its own task branch),
   post-deploy smoke checks. It does not tag: the lead pushes the tag at the
   merged commit after the merge, where the owner's standing approvals cover
-  tagging. Every host or VM upgrade, and any deploy, needs the owner's
-  approval recorded on the task for that release.
+  tagging. Every host or VM upgrade, and any deploy, needs the owner's approval
+  recorded on the task for that release.
 - Auditor: works an `audit` task with `cs:audit`: invariants first, one
   reviewer per concern, every finding reproduced, bugs filed as tasks one
   root cause each. Package and rollback drills run in a disposable guest.

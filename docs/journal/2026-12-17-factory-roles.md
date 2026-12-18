@@ -68,7 +68,8 @@ is not recorded in autobahn at all.
 - Stage B's job does not push: a GitHub token that can push needs Contents:
   write, which can also push to `main` and merge, and this repository's `main`
   has no protection or ruleset. The supervisor pushes only a fast-forward;
-  the job's token has Pull requests and Actions write. Reopen if a ruleset
+  the job's token has Pull requests: write, and Actions: write only where
+  no workflow's `GITHUB_TOKEN` can write. Reopen if a ruleset
   restricting `main` to the owner is put on every repository on the merge
   list.
 - A new `can_complete` flag off for the `integrate` actor: a held actor with
@@ -98,7 +99,6 @@ is not recorded in autobahn at all.
 - A deterministic, model-free Integrator: failure classification needs log
   reading. Reopen for the watch-and-merge half if stage A shows most Integrator
   cost is polling.
-
 - A holdout of flags that deep reads skip, so the draw could run after deep
   reads: on 2026-12-17, 8 of 55 strong flags fell in a one-in-four holdout,
   too few for the draw. Reopen if strong flags grow several-fold.
@@ -170,4 +170,5 @@ What they changed in the design:
   Integrator's merge-after-base-moved rule; whether a rack-ci rerun posts a
   new commit status for the same sha and context; and whether a fine-grained
   GitHub token with Pull requests: write and no Contents: write can run `gh pr
-  create` and is refused a merge.
+  create` and is refused a merge, and which workflows' `GITHUB_TOKEN` can
+  write on each repository on the merge list.
