@@ -519,7 +519,10 @@ fn start_args(kind: &str) -> Value {
            "url": "http://127.0.0.1:8090/v1", "at": "2026-12-18T12:00:00Z"})
 }
 
-fn runs(db_path: &Path) -> Vec<(i64, String, Option<i64>, String, Option<String>)> {
+/// A `runs` row: id, kind, done, status, finished_at.
+type RunRow = (i64, String, Option<i64>, String, Option<String>);
+
+fn runs(db_path: &Path) -> Vec<RunRow> {
     let c = Connection::open(db_path).unwrap();
     let mut stmt = c
         .prepare("SELECT id, kind, done, status, finished_at FROM runs ORDER BY id")

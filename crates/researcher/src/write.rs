@@ -287,23 +287,23 @@ enum Op {
 
 impl Op {
     /// Parse and check `args` for `op`. `Err` is the refusal.
-    fn parse(op: &str, args: Value) -> std::result::Result<Self, Reply> {
+    fn parse(op: &str, args: Value) -> std::result::Result<Self, (Kind, String)> {
         fn args_of<T: serde::de::DeserializeOwned>(
             op: &str,
             args: Value,
-        ) -> std::result::Result<T, Reply> {
+        ) -> std::result::Result<T, (Kind, String)> {
             serde_json::from_value(args)
-                .map_err(|e| Reply::refused(Kind::Invalid, format!("{op} arguments: {e}")))
+                .map_err(|e| (Kind::Invalid, format!("{op} arguments: {e}")))
         }
-        fn time(at: &str) -> std::result::Result<DateTime<Utc>, Reply> {
+        fn time(at: &str) -> std::result::Result<DateTime<Utc>, (Kind, String)> {
             DateTime::parse_from_rfc3339(at)
                 .map(|t| t.with_timezone(&Utc))
-                .map_err(|e| Reply::refused(Kind::Invalid, format!("at {at:?}: {e}")))
+                .map_err(|e| (Kind::Invalid, format!("at {at:?}: {e}")))
         }
         match op {
             "judgements.upsert" => {
                 let a: UpsertArgs = args_of(op, args)?;
-                check_rows(&a.rows).map_err(|e| Reply::refused(Kind::Invalid, e))?;
+                check_rows(&a.rows).map_err(|e| (Kind::Invalid, e))?;
                 Ok(Op::Upsert(a.rows))
             }
             "runs.start" => {
@@ -321,7 +321,7 @@ impl Op {
                 let at = time(&a.at)?;
                 Ok(Op::RunsFinish(a, at))
             }
-            _ => Err(Reply::refused(
+            _ => Err((
                 Kind::Protocol,
                 format!("unknown operation {op:?} in protocol version {PROTOCOL}"),
             )),
@@ -989,7 +989,7 @@ fn answer_v2(line: &[u8], shared: &Shared) -> Reply {
     }
     let op = match Op::parse(&req.op, req.args) {
         Ok(op) => op,
-        Err(reply) => return reply,
+        Err((kind, error)) => return Reply::refused(kind, error),
     };
     if !req.judgements.is_empty() {
         return Reply::refused(
