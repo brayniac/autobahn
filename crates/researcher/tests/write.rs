@@ -1168,7 +1168,9 @@ fn start_then(
 #[test]
 fn a_serve_that_never_answers_fails_the_write_after_retry_for() {
     let dir = short_dir();
-    let db = judge_db(dir.path(), 50);
+    // 80 pairs: the batch of 64 fails in the run, and the 16 after it are
+    // not sent.
+    let db = judge_db(dir.path(), 80);
     let fake = fake_serve(&socket_of(&db), start_then(|_| None));
     let retry = Retry {
         retry_for: Duration::from_secs(1),
@@ -1357,8 +1359,11 @@ fn researcher_writes_direct_reaches_the_judge_and_writes_serve_wins_over_it() {
         c
     };
 
-    // RESEARCHER_WRITES=direct: no connect at all.
-    let fake = fake_serve(&socket_of(&db), |_| None);
+    // RESEARCHER_WRITES=direct: no connect at all. A write sent to this
+    // serve would fail the run.
+    let fake = fake_serve(&socket_of(&db), |_| {
+        Some(r#"{"ok":false,"kind":"storage","error":"not here"}"#.into())
+    });
     let out = succeeded(&judge_cmd(&[]).output().unwrap());
     assert!(
         out.contains("verdicts written: 0 through serve, 20 directly"),
