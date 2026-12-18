@@ -1140,13 +1140,14 @@ the SystemsLab experiment prompt, `LABEL` in
      other projects' keys and summaries; not the job's directory, because
      steps 2 and 3 run in later dispatches and the control session reads the
      same files. The branch holds the script and the aggregate figures only.
-     Then add the label `flag.agreement-sample` to each flag. The flags are
-     proposed already, so the edit cannot re-propose them, whoever makes it
-     (`update_task` re-proposes only a task that is not proposed). It moves
-     `updated_at`, so a lead that read a sampled flag just before the draw
-     is refused by `accept_task` and reads it again, and a decline built
-     from that earlier read drops the label. The script reads answers by
-     ref, so neither affects the measurement.
+     Then add the label `flag.agreement-sample` to each flag (the lead runs this
+     step with a client command after the job; "Factory roles", "Flag labels").
+     The flags are proposed already, so the edit cannot re-propose them, whoever
+     makes it (`update_task` re-proposes only a task that is not proposed). It
+     moves `updated_at`, so a lead that read a sampled flag just before the draw
+     is refused by `accept_task` and reads it again, and a decline built from
+     that earlier read drops the label. The script reads answers by ref, so
+     neither affects the measurement.
   2. Model: after the leads have answered, run the model on each file
      through the inference gateway, with the prompt the flag pass would
      use.
@@ -8287,13 +8288,12 @@ experiments is not recorded anywhere in autobahn.
 segments by task kind, worker and model, over attempts only. It cannot say
 how a model does as a reviewer, a sync job or a paper reader.
 
-How much lead spend is integration or flag answering has not been measured.
-The first design planned a stage 0 that estimated it from transcripts, to
-decide whether the Integrator went first. The owner has since decided the
-Integrator goes first, headless (answer 3), so the estimate decides nothing
-and is not filed; the Integrator's criterion ("Integrator") uses its own
-four-week baseline. Reopen if the owner wants the share measured before the
-build.
+How much lead spend is integration or flag answering has not been measured. The
+first design planned a stage 0 that estimated it from transcripts, to decide
+whether the Integrator went first. The owner has since decided the Integrator
+goes first, headless (answer 3), so the estimate would change no decision and is
+not filed; the Integrator's criterion ("Integrator") uses its own four-week
+baseline. Reopen if the owner wants the share measured before the build.
 
 ### Non-goals
 
@@ -8316,8 +8316,8 @@ build.
   a kind label (`experiment`, `research-flag`, and the new ones below).
 - Role actor: an autobahn actor created for one role, with a token. The
   token authenticates the role; the server authorizes tracker actions by the
-  role ("Roles, tokens and permissions"). A dispatched worker has one role
-  actor per role it runs in.
+  role ("Roles, tokens and permissions"). Every worker dispatched in a role
+  uses that role's actor.
 - Permission profile: what an execution unit can reach outside the tracker:
   MCP servers, git and GitHub writes, credentials, file system and
   processes. Tracker actions are authorized by role, not by profile.
@@ -8375,19 +8375,24 @@ which the sandbox (AB-87, AB-1127) has to enforce.
 
 #### Tokens and authorization by role
 
-Each role actor has one token. The token authenticates the role, and the role
+Each role has one token. The token authenticates the role, and the role
 confers authorization for the server's actions. `actors` gains a nullable
-`role` column. For an actor with a role, the server derives the existing
-per-actor values (`intake`, `can_accept`, `can_claim`, `files_flags`,
-`crates/autobahn-server/src/model.rs` and `service/auth.rs`) from a fixed table
-in the server's code, and the two new authorizations below from the same
-table; the stored flags of a role actor are ignored, and the admin commands
-that set them (`actor-intake`, `actor-accept`, `actor-claim`, the
-`files_flags` command) refuse a role actor. An actor with no role (the owner's
-own actor, and every actor that exists when the migration runs) keeps its
-stored flags and today's behaviour. `token-create --role <role>` creates a role
-actor, and a new admin command `actor-role` sets the role of an existing actor
-(the owner's lead tokens are moved to `lead` this way).
+`role` column. The server holds a fixed table, in its code, of what each role
+may do (below). Setting an actor's role, with `token-create --role <role>` or
+a new admin command `actor-role`, writes that table's values into the actor's
+stored columns (`intake`, `can_accept`, `can_claim`, `files_flags`;
+`crates/autobahn-server/src/model.rs` and `service/auth.rs`), so every reader
+of those columns sees the role's values: `ACTOR_SELECT` and `whoami`
+(`service/auth.rs`), `OPEN_FLAG`'s `files_flags = 1` (`service/mod.rs`),
+`select_propose_candidates` (`service/tasks.rs`) and `held_actor_names`
+(`service/auth.rs`). The admin commands that set those columns one at a time
+(`actor-intake`, `actor-accept`, `actor-claim`, the `files_flags` command)
+refuse a role actor, and a test checks that every role actor's stored columns
+equal the table. The two authorizations that have no column today, recording
+reviews and `complete_task`, are checked from the role. An actor with no role
+(the owner's own actor, and every actor that exists when the migration runs)
+keeps its stored flags and today's behaviour. The owner's lead tokens are
+moved to `lead` with `actor-role`.
 
 | Role | Intake | Claim a lease | Accept or decline proposed tasks | Record reviews | `complete_task` | File flags | `flag.` labels |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -8413,26 +8418,36 @@ first design proposed: the role carries them. A `reviewer` role actor exists
 for a headless review job's lease; the review it produced is recorded by the
 lead, as today.
 
-Per-worker identity. A token is one per worker and role, not one per role:
-client.toml's worker table, which names one token today (`token_env`,
-`crates/autobahn-client/src/config.rs`), gains `role_tokens`, a map from role
-to the environment variable holding that worker's token for it. `token_env`
-stays the worker's `worker` token. The actor of worker `claude-worker` in role
-`integrator` is `<user>/claude-worker.integrator`. `dispatch` with a role uses
-that role's token and refuses when the worker has none, so a job never runs
-under another role's token. The pre-spawn `whoami` check
-(`check_worker_can_accept`, `crates/autobahn-client/src/memory.rs`) also
-refuses a job whose actor's role differs from the dispatched role. One actor
-per role shared by every worker was ruled out: `attempts.actor_id` would no
-longer say which worker made an attempt, and the server's self-review check in
-`review_attempt` (`service/training.rs`), which compares actors only, could not
-tell the job that made an attempt from any other job of that role if a role
-other than `lead` is ever given review.
+`maintainer` is the role of the maintain triage worker. The `autobahn-client
+maintain` command's own token creates sweep tasks in `ready` and sets a
+failed sweep to `blocked` (`create_sweep` and `give_up`,
+`crates/autobahn-client/src/maintain/mod.rs`), which a held role cannot do, so
+that token stays an actor with no role, trusted, as today.
+
+Per-worker identity. A token is one per role, shared by every worker: the
+actor of role `integrator` is `<user>/integrator` (an agent name of `a-z`,
+`0-9`, `-` and `_`, `validate_name` in `service/auth.rs`). client.toml, which
+names one token per worker today (`token` or `token_env` in the worker table,
+`crates/autobahn-client/src/config.rs`), gains `[roles.<role>].token_env`, and
+`dispatch` with a role uses that role's token whatever the worker. It refuses
+when the role has no token configured, so a job never runs under another
+role's token, and the pre-spawn `whoami` check (`check_worker_can_accept`,
+`crates/autobahn-client/src/memory.rs`) also refuses a job whose actor's role
+differs from the dispatched role. A shared actor keeps what the server's
+self-review check needs: `review_attempt` (`service/training.rs`) refuses only
+the attempt's own actor, and only `lead` may record a review, so the check
+compares the lead's actor with a role actor either way. Which worker made an
+attempt is in `attempts.worker` (migration 0003), not in its actor. Reopen
+per-worker role actors (one token per worker and role) if a role other than
+`lead` is given review authorization, because two jobs of that role would
+then share an actor and the self-review check could not tell them apart.
 
 The role on a usage row. A row written by a role actor other than `lead` takes
 the actor's role; a call that names another role is refused. A `lead` actor
 names the role per row, because a lead session records its subagents' work
-("Recording the role").
+("Recording the role"). An actor with no role may name a role during the
+transition, as a client that dispatches with a role but still has per-worker
+tokens does; the row stores it.
 
 #### Permission profiles
 
@@ -8715,9 +8730,12 @@ old columns, so every unmoved reader keeps working ("Migration order", below).
 
 2. Writers. Each writer inserts its ledger row in the same transaction as the
    row it writes today:
-   - `record_attempt` (`service/training.rs`): one `attempt` row; the attempt
-     usage backfill in the same file (`backfill_usage`) updates that row as
-     well as the attempt's columns.
+   - `record_attempt` (`service/training.rs`): one `attempt` row for every
+     attempt, with its usage columns NULL when the attempt has no usage.
+     The two usage backfills in the same file, `backfill_usage` (from a
+     stored trajectory) and `backfill_attempt_usage` (the admin command that
+     fills usage given later), update that row in the same transaction as
+     the attempt's columns, so a backfill after the copy is not lost.
    - `review_attempt` and `record_review`: one `review` row with the review's
      usage and transcript window. A review recorded with a window still deletes
      the agent's `lead` windows inside it (migration 0016), now from the
@@ -8820,15 +8838,17 @@ old columns, so every unmoved reader keeps working ("Migration order", below).
    (the park line's id). Reports read the step from the prefix. `resource` is
    the model id or the host class (`x86`, `gpu`, `pi`).
 
-   A new MCP tool `record_external_usage` writes them; a repeated call with
-   the same key is a no-op, as `record_lead_usage` skips windows it has. One
-   researcher run that covers several projects writes one row per project
-   under the same `source_ref`. The tool needs no lease, so the `researcher`
-   role (which cannot claim) can call it, and so can any held role: a wrong
-   external row cannot move another session's mark, as a wrong `lead` row
-   could. It refuses a merged project as `record_lead_usage` does
-   (`refuse_merged`, defined in `service/projects.rs` and called from
-   `accounting.rs`).
+   A new MCP tool `record_external_usage` writes them; a repeated call with the
+   same key is a no-op, as `record_lead_usage` skips windows it has. One
+   researcher run that covers several projects writes one row per project under
+   the same `source_ref`. The tool needs no lease, so the `researcher` role
+   (which cannot claim) can call it. It is open to the roles that have external
+   spend to record, `researcher`, `integrator` and `lead` (the experiment resume
+   pass records with the client's own token, which then needs one of these
+   roles), and refused to every other role and to an actor with no role, so a
+   held actor cannot add arbitrary cost to a project it can see. It refuses a
+   merged project as `record_lead_usage` does (`refuse_merged`, defined in
+   `service/projects.rs` and called from `accounting.rs`).
 
 5. Project merge. "Merging a project into another" and `service/merge.rs` move
    `usage_ledger` rows with the project, as they move `lead_usage` today
@@ -8849,24 +8869,27 @@ old columns, so every unmoved reader keeps working ("Migration order", below).
 Each step is one rollout task, merged before the next starts; "Rollout" names
 them.
 
-1. Create `usage_ledger`; copy every existing row into it: one `attempt` row
-   per attempt with any usage column set, one `review` row per review with any
+1. Create `usage_ledger`; copy every existing row into it: one `attempt` row per
+   attempt, whether or not it has usage, one `review` row per review with any
    usage column set, one `lead` row per `lead_usage` row. The backfill (below)
-   sets `role` on the copies. Every writer starts writing the ledger as in
-   item 2, and keeps writing its old columns. The migration reports the
-   copied counts per source; a test checks that the sums of every token and
-   cost column per project match between the old tables and the ledger.
-   `external` rows exist only in the ledger from the start.
-2. Readers move, one task each, each checked by a test that its output is the
-   same before and after on a fixture with every source:
-   `task_usage`, `project_usage`, `usage_by_day` and `lead_usage_mark`
-   (`service/accounting.rs`), with the lease-interval attribution of lead
-   windows with no `task_id` kept in Rust; `model_scorecard`'s cost
-   (`scorecard.rs`); the `/metrics` attempt and review usage series
-   (`metrics.rs`); `/usage` and the web pages that show spend (`web/usage.rs`,
-   `web/mod.rs`); the usage fields of `list_attempts` and `get_task`, whose
-   response shape stays and whose values are read from the ledger; project
-   merge; the admin summary in `main.rs` that counts `lead_usage`.
+   sets `role` on the copies. Every writer starts writing the ledger as in item
+   2, and keeps writing its old columns. The migration reports the copied counts
+   per source; a test checks that the sums of every token and cost column per
+   project match between the old tables and the ledger. `external` rows exist
+   only in the ledger from the start.
+2. Readers move, in three rollout tasks, each reader checked by a test that
+   its output is the same before and after on a fixture with every source:
+   `task_usage`, `project_usage`, `usage_by_day`, `lead_usage_mark`, and
+   `stream_mark` and `session_owner` (`service/accounting.rs`), with the
+   lease-interval attribution of lead windows with no `task_id` kept in Rust;
+   the window queries in `review_attempt` that find, check and delete the
+   agent's lead windows inside a review's window (`service/training.rs`);
+   `model_scorecard`'s cost (`scorecard.rs`); the `/metrics` attempt and
+   review usage series (`metrics.rs`); `/usage` and the web pages that show
+   spend (`web/usage.rs`, `web/mod.rs`); the usage fields of `list_attempts`
+   and `get_task`, whose response shape stays and whose values are read from
+   the ledger; and project merge with its report (`service/merge.rs` and the
+   `lead_usage` count it prints in `main.rs`).
 3. Writers stop writing the old columns, once a `grep` over the workspace for
    the old column names in SQL finds no reader outside the migrations.
 4. A migration drops `lead_usage` and the usage columns of `attempts`
@@ -8876,8 +8899,13 @@ them.
    `usage_agent_id`, `usage_started_at`, `usage_ended_at`, migration 0016).
    SQLite has `ALTER TABLE ... DROP COLUMN` since 3.35, except for a column
    that is indexed: `reviews_usage_agent` (migration 0016) is dropped first.
-   Taken after a backup, because the drop cannot be undone; the backup is the
-   rollback.
+   The drop cannot be undone.
+
+Every migration step is taken after a backup, and the backup is its rollback:
+an older server binary refuses to start against a database with a migration
+it does not know (`sqlx::migrate!` in `service/mod.rs`; I have not run this
+to confirm). A restore loses the `external` rows and every other write made
+after the backup.
 
 Kept outside the ledger, with the condition for moving them:
 
@@ -9235,24 +9263,45 @@ What it owns, for one task whose attempt has an accepted review:
    condition below holds, each checked by its own code, not taken from the
    job's report:
    - the repository is on the owner's unattended-merge list (owner answer 4),
-     client.toml's `[integrator].merge_repos`, and the task is not in a client
-     repository;
-   - the PR's head (from `gh pr view --json headRefOid`) is the line's sha;
-   - autobahn has a `role = 'reviewer'` review with verdict `accept` whose head
-     (below) is that sha, recorded by an actor that is trusted and has
-     `can_accept` on, and no newer `reviewer` review at that head rejects;
+     client.toml's `[integrator].merge_repos`. That list is the only source:
+     a repository not on it is not merged unattended, and the supervisor
+     refuses an entry whose owner is a client's organisation, listed in
+     `[integrator].refuse_owners`;
+   - the PR is the task's: its `headRefName` is `task/<ref>` and its
+     `baseRefName` is the repository's default branch (from `gh pr view --json
+     headRefName,baseRefName,headRefOid`), and the line's repository is the
+     repository of the task's attempts (`attempts.repo`, a clone URL,
+     normalised to `<owner/name>`);
+   - the PR's head is the line's sha;
+   - autobahn has a `role = 'reviewer'` review with verdict `accept` on an
+     attempt of this task, whose head (below) is that sha, recorded by an
+     actor that is trusted and has `can_accept` on, and no newer `reviewer`
+     review at that head rejects;
    - the security condition below holds;
-   - every check run and the newest commit status of each context on the sha
-     is successful (read by the supervisor with `gh api`).
+   - at least one check run or commit status exists on the sha, every
+     context in `[integrator].required_contexts` for the repository is among
+     them, and every check run and the newest commit status of each context
+     is successful (read by the supervisor with `gh api`). Without the first
+     two parts, a sha whose CI had not yet posted would pass.
 
-   It then merges with `gh pr merge <pr> --repo <owner/name> --squash
-   --match-head-commit <sha>`. The supervisor runs `gh` itself, not through
-   Claude Code, so the owner's merge hook (the `cs` plugin's
-   `hooks/review_gate.py`) does not see the command. So that the owner's hook
-   stays the control on merges, the supervisor passes the command to the hook
-   script as a PreToolUse payload before running it, and merges only when the
-   script exits 0; client.toml's `[integrator].merge_hook` names the script,
-   and with it unset the supervisor does not merge. The hook change in owner
+   It then merges with `gh pr merge <pr> --repo <owner/name>
+   --match-head-commit <sha>` and the merge method the repository allows
+   (`gh api repos/<owner/name>`, squash when several are allowed). The
+   supervisor runs `gh` itself, not through Claude Code, so the owner's merge
+   hook (the `cs` plugin's `hooks/review_gate.py`) is not run for the
+   command. So that the owner's hook stays the control on merges, the
+   supervisor passes the command to the hook script as a PreToolUse payload
+   before running it, and merges only when the script exits 0;
+   client.toml's `[integrator].merge_hook` names the script, and with it
+   unset the supervisor does not merge. The script exits 0 when its input
+   does not parse, when the tool is not `Bash`, and on an internal error, so
+   a wrong payload would read as consent. Before each merge the supervisor
+   therefore first passes a canary, the same command with a sha that has no
+   record, and merges only if the script refuses the canary (exit 2) and
+   accepts the real command. The script reads its records from
+   `$CS_REVIEW_DIR`, else `~/.claude/cs-reviews`; the supervisor runs it
+   with the environment in `[integrator].merge_hook_env`, so it reads the
+   directory the lead's sessions write. The hook change in owner
    answer 11 ("The merge hook change", below) makes the script accept the
    autobahn review the third condition finds; until it ships, the script needs
    its own record, which the lead writes with the `cs:review` skill's
@@ -9304,7 +9353,11 @@ a stopped Integrator can be started again on the same task:
 - Two Integrators on one repository would race at the merge and re-sync each
   other's base. At most one runs per repository: the client takes a
   per-repository lock in its state directory, as the experiment resume pass
-  does per project, and the supervisor holds it through its merge.
+  does per project, and the supervisor holds it through its merge. The lock
+  covers one state directory; clients with other config files or on other
+  machines must not have the repository in their `merge_repos`, and the
+  merge's `--match-head-commit` refuses a merge whose head moved in any
+  case.
 
 Authority boundaries:
 
@@ -9364,8 +9417,7 @@ Limits this design adds without AB-87, each enforced by code outside the job:
   credentials; the supervisor pushes nothing, does not merge, and releases the
   task to `review` with the note `Integrator job changed the remote`. This
   detects a push or merge of the task's own PR after it happened; it does not
-  prevent one, and it does not see a change to any other branch or
-  repository.
+  prevent one, and it checks no other branch or repository.
 
 Risks that remain prompt rules until AB-87's `integrate` profile:
 
@@ -9379,6 +9431,25 @@ Risks that remain prompt rules until AB-87's `integrate` profile:
 - The job editing only the mechanical files. The sync review reads every
   change, and `sync_tier` gives T2 when a non-mechanical path changed, so an
   edit outside the list is reviewed in depth, not prevented.
+- The job not reading the user's other tokens and records. It runs as the
+  user, so it can read the lead's autobahn bearer token (in the Claude Code
+  configuration that the lead session's MCP servers use), the tokens in the
+  client's config file, and the cs-review record directory. With them it can
+  record an accept review as the lead, write the hook's own record for any
+  sha, and make any change the lead can. Until AB-87, the role refusals above
+  and both review records can therefore be forged. What still holds then is
+  what the supervisor checks against GitHub: the PR-to-task binding in step 7
+  (the PR's head branch is `task/<ref>` and its base the default branch), the
+  fast-forward-only push, and the after-job check. An injected job could
+  still push a commit to `task/<ref>` itself, forge an accept at that head,
+  and have the supervisor merge it; the after-job check finds the remote
+  branch moved and stops that merge, but not a merge the job runs itself.
+- The `integrator` role's own tracker writes. As a held actor it can still
+  change the priority, assignee and workstream of any task it can see, and a
+  label or text edit of an unleased task in `backlog` or `ready` makes that
+  task proposed again (`update_task`, `service/tasks.rs`). The edits are
+  recorded as `task_updated` events with its actor, so they can be found
+  afterwards, not prevented.
 
 CI logs and conflict hunks are text a worker's change or the base can
 influence, and the job reads them with the user's credentials. A smaller model
@@ -9462,26 +9533,26 @@ record in place of its own. The hook lives in the owner's `cs` plugin
 change it; the change is filed as its own task ("Rollout"). What it must do:
 
 - For `gh pr merge <pr> --repo <owner/name> --match-head-commit <sha>` with no
-  record of its own for `<sha>`, ask autobahn for reviews at that head and
-  pass when one is a `role = 'reviewer'` review with verdict `accept` and
-  `head_sha` (or, for an attempt-scope review with no `head_sha`, the
-  attempt's `commit_sha`) equal to `<sha>`, recorded by an actor that is
-  trusted and has `can_accept` on, and no newer `reviewer` review at that
-  head rejects. A review by any other actor does not pass, because an actor
-  with no role may record a review while held ("Roles, tokens and
-  permissions").
+  record of its own for `<sha>`, ask autobahn for reviews at that head in
+  `<owner/name>` and pass when one is a `role = 'reviewer'` review with verdict
+  `accept` and `head_sha` (or, for an attempt-scope review with no `head_sha`,
+  the attempt's `commit_sha`) equal to `<sha>`, recorded by an actor that is
+  trusted and has `can_accept` on, and no newer `reviewer` review at that head
+  rejects. A review by any other actor does not pass, because an actor with no
+  role may record a review while held ("Roles, tokens and permissions").
 - Keep everything else it checks: the pinned form, `--match-head-commit`, the
   refusals of `--auto` and of the merge API calls.
 - When autobahn cannot be reached, fall back to its own record only. The hook
   today needs no network (its docstring); this adds one call, made only when
   its own record is missing.
 
-autobahn needs a read for it: `review_at_head(head_sha)`, on the server's
+autobahn needs a read for it: `review_at_head(repo, head_sha)`, on the server's
 HTTP API and as an autobahn-client command the hook can run, returning the
-reviews whose head is that sha among tasks the caller can see, each with its
-verdict, role, scope, recording actor's `intake` and `can_accept`, and the
-task ref. It is part of the recording stage ("Rollout"), so the hook change
-can follow it.
+reviews whose head is that sha on attempts whose `repo` (`attempts.repo`,
+migration 0003, a clone URL) names that repository once normalised to
+`<owner/name>`, among tasks the caller can see, each with its verdict, role,
+scope, recording actor's `intake` and `can_accept`, and the task ref. It is part
+of the review-scope stage ("Rollout"), so the hook change can follow it.
 
 #### Criterion
 
@@ -9586,9 +9657,19 @@ Owner answer 10 asked for namespaced labels with optional notes. The design:
   `researcher` and `lead`), or the actor has no role and is trusted. So a held
   actor in any other role, or a held actor with no role, cannot add
   `flag.judged-relevant` or `flag.agreement-sample` at all, seen or unseen.
-  The flag pass and the draw use the `researcher` token; in both the model
-  returns text and the client writes the label, so no model chooses which
-  label is written beyond the verdict the pass asked for.
+  The flag pass is a client command and uses the `researcher` token; the
+  model returns text and the client writes the label, so no model chooses
+  which label is written beyond the verdict the pass asked for. The draw is
+  part of a dispatched job (task 7 of "Research flags"), and a dispatched job
+  runs under a role that can claim, which `researcher` cannot and no such
+  role may write `flag.` labels. So the draw's job does not label: it writes
+  the sampled refs into the draw's files under the client's state directory,
+  and the lead then runs a new client command, `autobahn-client flag-label
+  --label flag.agreement-sample --refs <file>`, which adds the label with the
+  `researcher` token from client.toml (`[roles.researcher].token_env`). Task
+  7 therefore depends on rollout stages 1 and 12 ("Rollout"): without them
+  the draw would write an unprefixed label and every sampled flag would leave
+  the inbox.
 - The inbox. `OPEN_FLAG` ignores a `task_updated` event by another actor
   when its data has no `title`, `body` or `acceptance`, and the labels in its
   `labels.from` and `labels.to` lists (both stored sorted, `update_task` in
@@ -9678,6 +9759,12 @@ a deep read then would bias the next draw. The lead sets the key to task 7's
 ref when filing task 7, whose last step comes after its last draw; if task 7 is
 canceled and filed again, the lead moves the key to the new ref. If task 7 is
 dropped from the plan, the owner sets it to `none`, which allows deep reads.
+The command also refuses to run on open flags while
+`[researcher].deep_read_model` is unset. That key is set from the result of
+the deep-read model measurement (owner answer 6, "Rollout"), which compares a
+local and a hosted model on answered sample flags; until then the command
+runs only on those, in the sample mode above, writing to the state
+directory.
 Each draw then finds no deep-read flag, and reports that count as a check. A
 holdout of flags that deep reads skip was considered and dropped: on 2026-12-17,
 55 of the 500 proposed `research-flag` tasks that `search_tasks` returned at its
@@ -9711,8 +9798,9 @@ The split keeps the claim and its measurement in different execution units.
   Performance Engineer.
 
 Result claims (owner answer 7). Repeatability stays a claim in the method
-review, not a `noise_floor` field, and the claim takes one of these forms. The
-experiment doc's conclusion states one per compared metric, and the method
+review, not a `noise_floor` field, and the claim takes one of these forms
+where it fits. The experiment doc's conclusion states one per compared
+metric, and the method
 reviewer records each as a claim in its review (`claims`, with `supported`
 and the evidence), so the KPI in "Role KPIs" can read them by prefix. The
 method review's brief has them, item 7 of
@@ -9726,18 +9814,18 @@ method review's brief has them, item 7 of
 - `Valid for <metric> comparison: <condition>.` A precondition that makes a
   comparison meaningful, for example `Valid for latency comparison: both
   servers sustained the open-loop throughput of <X>.` It is always paired
-  with a `Significant` or `Indeterminate` claim about the same metric; alone
-  it says nothing about the difference.
+  with a `Significant` or `Indeterminate` claim about the same metric; on
+  its own it makes no claim about the difference.
 
 `<X>` and `<Y>` carry their units and the statistic (p50, p99, mean), and the
 claim names the experiment ids it rests on. A reviewer marks a `Significant`
 claim unsupported when `<Y>` is within `<X>`, and a `Valid for` claim
-unsupported when a run fell short of the condition (an open-loop client that
-did not sustain its rate, for example). The forms are a minimum, not a
-template: a doc may state more, and a claim in another form is reviewed as
-before but not counted by the KPI. Reopen a `noise_floor` field if the
-reviews show the prefixes are not used consistently after the first 10
-experiments with the role.
+unsupported when a run fell short of the condition (an open-loop client that did
+not sustain its rate, for example). A doc states each result in one of these
+forms where it fits, and may state more; a result claim in another form is
+reviewed on its evidence and is not counted by the KPI. Reopen a `noise_floor`
+field if the reviews show the prefixes are not used consistently after the first
+10 experiments with the role.
 
 Host time: when the resume pass sees every experiment of a parked handoff
 finished, it records one `external` ledger row per experiment (`kind:
@@ -9822,27 +9910,31 @@ spend on its own line.
 ### Rollout
 
 Each stage is one task, reviewed and merged before the next starts, except
-where noted. The stages are numbered in filing order. The first design's stage
-0, a transcript estimate of the lead's integration share, is not filed: it
-decided whether the Integrator went first, and the owner has decided that
+where noted. The stages are numbered in filing order. Every stage with a
+migration is deployed after a backup ("Migration order"). The first design's
+stage 0, a transcript estimate of the lead's integration share, is not filed:
+it decided whether the Integrator went first, and the owner has decided that
 (answer 3).
 
 1. Role tokens: `actors.role`, the role table in "Roles, tokens and
    permissions" (intake, claim, accept, review, complete, files flags,
-   `flag.` labels), `token-create --role`, `actor-role`, the flag commands
-   refusing a role actor; the server's refusals by role (`review_attempt`,
-   `accept_task` and decline, `complete_task`); `role_tokens` in client.toml's
-   worker table, dispatch choosing the token by role, and the pre-spawn
-   `whoami` role check. Tests: each refusal for each role; an actor with no
-   role behaves as today; dispatch with a role a worker has no token for is
-   refused before spawning.
-2. Ledger: `usage_ledger`, the copy with the backfill (migration step 1),
-   every writer writing it beside its old columns, `attempts.role`, `role` on
-   `dispatch`, `record_lead_usage` and `update_task`, the row's role taken
-   from a role actor, write-time derivation, the `[role:...]` subagent tag,
-   `record_external_usage`, and project merge of ledger rows. Tests: the
-   per-project sums of every usage column match between the old tables and
-   the ledger after the copy and after each writer; a NULL role reads as its
+   `flag.` labels) written into the stored columns when a role is set,
+   `token-create --role`, `actor-role`, the single-flag commands refusing a
+   role actor; the server's refusals by role (`review_attempt`, `accept_task`
+   and decline, `complete_task`); `[roles.<role>].token_env` in client.toml,
+   dispatch choosing the token by role, and the pre-spawn `whoami` role
+   check. Tests: each refusal for each role; a role actor's stored columns
+   equal the table; an actor with no role behaves as today; dispatch with a
+   role that has no token is refused before spawning.
+2. Ledger: `usage_ledger`, the copy with the backfill (migration step 1, one
+   `attempt` row per attempt), every writer writing it beside its old columns
+   (both usage backfills included), `attempts.role`, `role` on `dispatch`,
+   `record_lead_usage` and `update_task`, the row's role taken from a role
+   actor, write-time derivation, the `[role:...]` subagent tag,
+   `record_external_usage` limited to `researcher`, `integrator` and `lead`,
+   and project merge of ledger rows. Tests: the per-project sums of every
+   usage column match between the old tables and the ledger after the copy,
+   after each writer and after each backfill; a NULL role reads as its
    source's default; an old client's experiment attempt gets
    `experimenter`; a role actor naming another role is refused; a repeated
    external row is a no-op and a second project's row with the same
@@ -9851,75 +9943,87 @@ decided whether the Integrator went first, and the owner has decided that
    and moves the rows with no collision. Depends on 1.
 3. Review scope: `reviews.role`, `reviews.scope`, `reviews.head_sha`,
    `head_sha` on `review_attempt`, the `record_review` tool, the verdict
-   readers' filters and the two readers that filter differently ("Accounting
-   schema", item 3), `role` and `scope` on the `attempt_reviewed` event and
-   in `catch_up`, and the `review_at_head` read. Tests: a sync review does not
-   change the scorecard verdict, `select_attempt`, `task_usage.accepted`, the
-   `project_usage` template counts or `review_tier`'s earlier-reject rule; a
-   `security_reviewer` reject still makes `review_tier` give T2;
-   `review_at_head` returns the actor's intake and `can_accept`. Depends on 1
-   (review refused by role) and 2 (the review's ledger row).
-4. `lead-resume` skill: step 4's "later job or attempt" skip counts only
-   `worker` jobs and attempts, and finished `integrator` jobs and the notes
-   `Sync review needed`, `Ready to merge`, `Merged` and `Integrator job
-   changed the remote` are handled as their own items. Depends on 2 (the role
-   in `list_attempts`). Released before stage 6's first dispatch.
-5. Merge record and sync tier: `record_merge` and the `task_merged` event,
-   `complete` calling it, the client's `sync_tier` tool, and the
-   `Autobahn-Role` trailer added by the supervisor. Depends on 3.
-6. Integrator: the prompt template and `[roles.integrator]`; in the
-   supervisor, the fast-forward-only push, the after-job remote check, `ci`
-   park lines and the `autobahn-merge` line, the merge conditions of step 7
-   checked in code, the merge through the owner's hook script
-   (`[integrator].merge_hook`, `[integrator].merge_repos`), and every other
-   end released to `review`; the per-repository lock; the resume pass
-   extended to `ci` parks with run ids and attempts, `new` lines and the park
-   deadline. Depends on 1, 3, 4 and 5. Not on AB-87: until it lands, "What
-   holds before AB-87" applies. Measured for two weeks against the criterion
-   in "Integrator".
-7. Merge hook change, in the owner's `cs` plugin, not this repository: the
-   hook accepts an autobahn review at the merged head ("The merge hook
-   change"). Depends on 3 (`review_at_head`). Until it ships, the lead
-   records each review in both places.
-8. Ledger readers, accounting: `task_usage`, `project_usage`, `usage_by_day`
-   and `lead_usage_mark` read the ledger, with `by_role` and `role_report`.
-   Depends on 2.
-9. Ledger readers, reports: `model_scorecard` (its cost from the ledger, the
+   readers' filters, the attempt-count filters and the two readers that
+   filter differently ("Accounting schema", item 3), `role` and `scope` on
+   the `attempt_reviewed` event and in `catch_up`, and the `review_at_head`
+   read. Tests: a sync review does not change the scorecard verdict,
+   `select_attempt`, `task_usage.accepted`, the `project_usage` template
+   counts or `review_tier`'s earlier-reject rule; an `integrator` attempt
+   adds no round to `task_usage` and no attempt to `project_usage`'s worker
+   rows; a `security_reviewer` reject still makes `review_tier` give T2;
+   `review_at_head` returns the actor's intake and `can_accept` and only
+   reviews on attempts in the named repository. Depends on 1 and 2.
+4. Ledger readers, accounting: `task_usage`, `project_usage`, `usage_by_day`,
+   `lead_usage_mark`, `stream_mark` and `session_owner` read the ledger, with
+   `by_role` and `role_report`; the window queries in `review_attempt`.
+   Depends on 2 and 3.
+5. Ledger readers, reports: `model_scorecard` (its cost from the ledger, the
    role filter, the role in the row key, the appended kind labels and the
    changed `kind_of` test), `/metrics` (usage series from the ledger, the
    role labels, the external series), `/usage` and the web pages (the role
-   breakdown), and the `read_only` agent definition. Depends on 2.
+   breakdown), and the `read_only` agent definition. Depends on 2 and 3.
+6. `lead-resume` skill: step 4's "later job or attempt" skip counts only
+   `worker` jobs and attempts, and finished `integrator` jobs and the notes
+   `Sync review needed`, `Ready to merge`, `Merged` and `Integrator job
+   changed the remote` are handled as their own items. Depends on 2 (the role
+   in `list_attempts`). Released before stage 8's first dispatch.
+7. Merge record and sync tier: `record_merge` and the `task_merged` event
+   with `merged_at`, `complete` calling it, the client's `sync_tier` tool, and
+   the `Autobahn-Role` trailer added by the supervisor. Depends on 3.
+8. Integrator: the prompt template and `[roles.integrator]`; in the
+   supervisor, the fast-forward-only push, the after-job remote check, `ci`
+   park lines and the `autobahn-merge` line, the merge conditions of step 7
+   checked in code (the PR-to-task binding, non-empty and required checks,
+   the repository's merge method), the merge through the owner's hook script
+   with the canary (`[integrator].merge_hook`, `merge_hook_env`,
+   `merge_repos`, `refuse_owners`, `required_contexts`), and every other end
+   released to `review`; the per-repository lock; the resume pass extended to
+   `ci` parks with run ids and attempts, `new` lines and the park deadline.
+   Depends on 1, 3, 4, 5, 6 and 7 (4 and 5 so that the criterion's figures
+   and the worker rows leave `integrator` attempts out during the
+   measurement). Not on AB-87: until it lands, "What holds before AB-87"
+   applies. Not on stage 14 either: until the Security Reviewer ships, no
+   merge has a security gate, as no merge by the lead has one today.
+   Measured for two weeks against the criterion in "Integrator".
+9. Merge hook change, in the owner's `cs` plugin, not this repository: the
+   hook accepts an autobahn review at the merged head in the named
+   repository ("The merge hook change"). Depends on 3 (`review_at_head`).
+   Until it ships, the lead records each review in both places.
 10. Ledger readers, the rest, and the end of dual writes: the usage fields of
-    `list_attempts` and `get_task` read from the ledger, the admin summary in
-    `main.rs`, and the writers stop writing the old columns (migration step
-    3). Depends on 8 and 9.
+    `list_attempts` and `get_task` read from the ledger, project merge and its
+    report in `main.rs`, and the writers stop writing the old columns
+    (migration step 3). Depends on 4 and 5.
 11. Drop the old usage columns and `lead_usage` (migration step 4), after a
-    release with stage 10 deployed and a backup. Depends on 10.
-12. Findings and conventions: `finding_details` and `answer_findings`; the
+    release with stage 10 deployed. Depends on 10.
+12. Flag labels: the `flag.` namespace, its refusal by role, the `OPEN_FLAG`
+    change, the `flag-label` client command, and the renamed labels in
+    "Research flags" and its skills. Depends on 1. Task 7 of "Research
+    flags" (the agreement measurement) depends on it.
+13. Findings and conventions: `finding_details` and `answer_findings`; the
     `Regressed-by`, `From:`, `Verifies:` and `Prediction held:` conventions in
-    the delegate, maintain and experiment skills. Independent of the others
-    but 3.
-13. Security Reviewer: `security` and `security_gate` in `review_tier`, the
+    the delegate, maintain and experiment skills. Depends on 3.
+14. Security Reviewer: `security` and `security_gate` in `review_tier`, the
     T2 hold in the advisory phase, the threat-model brief, the security
     condition in the supervisor's merge check, and the count of triggered
-    changes in `role_report`. Depends on 3 and 6.
-14. Flag labels: the `flag.` namespace, its refusal by role, the `OPEN_FLAG`
-    change, and the renamed labels in "Research flags" and its skills. Depends
-    on 1.
+    changes in `role_report`. Depends on 3 and 8.
 15. Researcher: external usage from the judge; the text route in `researcher
     serve`; the deep-read client command, with both selection rules in
-    "Researcher", its wait for task 7 (`[researcher].deep_read_after`, opened
-    by `done` or `none` only), and the draw's exclusion of deep-read flags.
-    Depends on 2 and 14. The flag pass itself is task 9 of "Implementation
+    "Researcher", its sample mode, its wait for task 7
+    (`[researcher].deep_read_after`, opened by `done` or `none` only) and for
+    `[researcher].deep_read_model`; the draw's exclusion of deep-read flags.
+    Depends on 2 and 12. The flag pass itself is task 9 of "Implementation
     tasks to file" under "Research flags", which runs only if task 7 there
     meets its bar. This stage does not wait for the flag pass: once task 7
-    ends, the deep read starts with the rule for no flag pass, and switches
-    when the flag pass ships. The flag pass's external usage is added to task
-    9 if that runs.
+    ends and the model is chosen, the deep read starts with the rule for no
+    flag pass, and switches when the flag pass ships. The flag pass's
+    external usage is added to task 9 if that runs.
 16. Deep-read model measurement (owner answer 6): a local and a hosted model,
-    each run with no tools on the answered `flag.agreement-sample` flags,
-    compared on agreement with the lead's answers and on cost per flag. Its
-    result sets the deep read's model. Depends on 15 and task 7's answers.
+    each run in the command's sample mode with no tools on the sample flags
+    the leads answered, compared on agreement with the lead's answers and on
+    cost per flag. The sample is read from task 7's files under the client's
+    state directory, not by label, because a decline built from a read
+    before the draw drops the label. Its result sets
+    `[researcher].deep_read_model`. Depends on 15 and on task 7's answers.
 17. Experimenter host time in the resume pass, after confirming which fields
     SystemsLab's experiment API returns. Depends on 2.
 18. Planner, Release Operator, Auditor, Blind Reader, Performance Engineer
@@ -9946,7 +10050,7 @@ design now carries it.
    ("Backfill").
 3. Integrator first form. The first design recommended a lead subagent, then
    headless after AB-87. Answer: headless from the start. Carried in
-   "Integrator" ("What holds before AB-87") and "Rollout" (stage 6 does not
+   "Integrator" ("What holds before AB-87") and "Rollout" (stage 8 does not
    wait for AB-87).
 4. Integrator merge authority. Answer, as recommended: it merges on its own
    only in repositories on the owner's unattended-merge list, and stops at
@@ -9956,7 +10060,8 @@ design now carries it.
    triggered changes, then blocking ("Security", and step 7 of
    "Integrator").
 6. Deep-read model. Answer, as recommended: measure a local and a hosted
-   model on the answered agreement-sample flags first ("Rollout", stage 16).
+   model on the answered agreement-sample flags first ("Rollout", stage 16;
+   open-flag deep reads wait for its result).
 7. Experiment repeatability. Answer, as recommended: a claim in the method
    review, not a `noise_floor` field, with the claim flexible in forms such
    as "significant because the noise floor is X and the difference is Y",
@@ -9969,7 +10074,9 @@ design now carries it.
    Answer: one per role; "The token authenticates the role. The role confers
    authorization for various actions." Carried in "Roles, tokens and
    permissions": tracker actions are authorized by role, and tokens are one
-   per worker and role so an attempt's actor still names the worker.
+   per role, shared by the workers, with `attempts.worker` naming the worker.
+   Per-worker role actors are the reopen condition if a role other than
+   `lead` is given review.
 9. Lead main thread. Answer, as recommended: it stays `lead`, and work is
    moved out to be measured ("Recording the role").
 10. Flag labels and the inbox. The first design recommended exempting label
@@ -9983,7 +10090,7 @@ design now carries it.
     in place of its own, only for a review by an actor that is trusted and has
     `can_accept` on. The hook is outside this repository; the change is
     specified in "The merge hook change" and filed as its own task ("Rollout",
-    stage 7).
+    stage 9).
 
 Also changed in AB-1282, from a review note on the first design: the deep-read
 gate opens only when `[researcher].deep_read_after` names a `done` task or is

@@ -200,9 +200,10 @@ What changed in `docs/design.md`, by answer:
   of `plugins/autobahn-skills/skills/experiment/references/method-review.md`.
 - 8, tokens: "Roles, tokens and permissions" replaces "Permission profiles".
   `actors.role`, a role table in the server's code that authorizes tracker
-  actions, and one token per worker and role (`role_tokens` in client.toml),
-  so `attempts.actor_id` still names the worker. The `can_review` and
-  `can_complete` flags of the first design are dropped.
+  actions and is written into the actor's stored flag columns when a role is
+  set, and one token per role shared by every worker
+  (`[roles.<role>].token_env`); `attempts.worker` already names the worker.
+  The `can_review` and `can_complete` flags of the first design are dropped.
 - 10, flag labels: a `flag.` label namespace (not `flag:`, because label names
   cannot contain `:`, `normalize_labels` in
   `crates/autobahn-server/src/service/workstreams.rs`), writable only by the
@@ -218,8 +219,24 @@ What changed in `docs/design.md`, by answer:
 - 2, 4, 5, 6, 9: as recommended; text updated to cite the answers.
 - Review note from PR #232: the deep-read gate opens only on a `done` task or
   `none`, not on `canceled`.
+- Review of the revision (a fresh agent on 4ce569f7, verdict "fix first",
+  six blocking findings, all taken): the role table is written into the
+  stored flag columns, which `OPEN_FLAG`, `select_propose_candidates` and
+  `whoami` read directly; tokens are one per role, not per worker and role,
+  because only `lead` records reviews and `attempts.worker` names the worker;
+  the merge conditions bind the PR to `task/<ref>` and the task's attempts,
+  require non-empty CI, and pass a canary through the hook script, which
+  exits 0 on bad input; the risk list states that until AB-87 a job can read
+  the lead's token and the cs-review records; the draw's `flag.` labelling
+  is a lead-run client command with the `researcher` token, and the
+  agreement measurement depends on the flag-label stage; open-flag deep reads
+  wait for the model measurement; the ledger copies every attempt so the two
+  usage backfills are not lost; every migration stage is taken after a
+  backup.
 - Rollout: stage 0 is not filed, because the owner's answer 3 decided what it
-  was to decide. The stages are renumbered 1 to 18 in filing order.
+  was to decide. The stages are renumbered 1 to 18 in filing order; the
+  Integrator (stage 8) follows the ledger reader stages so its measurement
+  leaves `integrator` attempts out of the worker figures.
 
 ## Left to do
 

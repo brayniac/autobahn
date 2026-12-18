@@ -41,7 +41,8 @@ experiment id, a log line, a doc section, a timestamp.
 7. Conclusion. The conclusion follows from the measured numbers and the
    floor. Check it against the prediction: if the refuting result occurred,
    the doc says so. The conclusion states, for each compared metric, a result
-   claim in one of these forms, naming the experiment ids it rests on:
+   claim naming the experiment ids it rests on, in one of these forms where
+   it fits:
    - `Significant: <metric> differs by <Y>; the noise floor is <X>.`
    - `Indeterminate: <metric> differs by <Y>, within the noise floor of
      <X>.`
@@ -52,8 +53,9 @@ experiment id, a log line, a doc section, a timestamp.
 
    `<X>` and `<Y>` carry units and the statistic (p50, p99, mean). A
    `Significant` claim whose difference is within the floor fails, as does a
-   `Valid for` claim whose condition a run did not meet. A doc may state more
-   than these; it may not omit them.
+   `Valid for` claim whose condition a run did not meet. A result claim in
+   another form is reviewed on its evidence; a compared metric with no result
+   claim at all fails.
 8. Comparison. If the task names an earlier measurement, the doc compares
    with it and each difference is explained or listed as open.
 9. Scope. If the result calls for a code change, it was filed as a new task
