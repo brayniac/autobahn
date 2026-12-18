@@ -10,8 +10,9 @@ prs: []
 # Factory roles: taxonomy, role-attributed accounting, Integrator
 
 Status: outcome open. The design is written ("Factory roles" in
-`docs/design.md`); it waits for the owner's answers to its questions. No
-implementation task is filed yet.
+`docs/design.md`) and revised after one adversarial review (below); it waits
+for the owner's answers to its questions. No implementation task is filed
+yet.
 
 ## Problem
 
@@ -36,7 +37,15 @@ is not recorded in autobahn at all.
   view over all four. No `CHECK` on `role`, so adding a role needs no table
   rebuild.
 - Backfill only what a stored field proves (`prompt_template =
-  'autobahn-experiment'`, the `research-flag` and `maintain-sweep` labels).
+  'autobahn-experiment'`, the `maintain-sweep` label), and apply the same
+  rules at write time so an older client's rows are placed.
+- Add `reviews.scope` (`attempt` or `sync`) and `reviews.head_sha`. A sync
+  review must be recorded on the accepted attempt (`review_attempt` needs an
+  attempt id), and without the scope it would flip the scorecard verdict and
+  `review_tier`'s earlier-reject rule.
+- The Researcher's deep read is a client command with no tools, like the
+  flag pass, not a dispatched job: `claim_task` refuses a proposed task
+  (`crates/autobahn-server/src/service/tasks.rs`), and a flag is one.
   Everything else reads as its table's default, and the migration date marks
   the start of clean role data.
 - Separate a task kind from an execution unit by three rules: an own
@@ -47,7 +56,12 @@ is not recorded in autobahn at all.
   then headless once AB-87 gives it a narrower profile. The ordering is not
   measured: integration spend is not separable in today's data, which is what
   stage A is for.
-- Kind labels are appended to `KIND_LABELS`, so no existing task changes kind.
+- Kind labels are appended to `KIND_LABELS`. Tasks with one of the existing
+  five keep their kind; a task whose only kind label is new changes kind
+  (AB-184 goes from `other` to `perf`).
+- Integrator stage A has a criterion: lead plus integrator cost per merged
+  task, against the spread of the four weeks before. A share under 10% is a
+  NO-GO for the headless stage B.
 
 ## Ruled out
 
@@ -66,9 +80,27 @@ is not recorded in autobahn at all.
   reading. Reopen for the watch-and-merge half if stage A shows most Integrator
   cost is polling.
 
+## Review findings
+
+A fresh reviewer read 66aaef9c and returned "fix first" with 15 findings. All
+were taken, with these the ones that changed the design:
+
+- The deep read as a dispatched job on a flag could not run (proposed tasks
+  cannot be claimed) and its `tracker` profile is not enforced for dispatch;
+  `write_doc` has no held check, so the profile is not read-only.
+- An Integrator subagent's spend on a task in `review` (no lease) would be
+  credited to another task by the lease-interval rule; fixed with an explicit
+  `task_id` from the subagent tag.
+- `external_usage`'s unique index dropped every project after the first for
+  one researcher run, and every rerun on one sha.
+- Object-shaped `findings` would break older clients decoding
+  `Review.findings`; replaced by a separate `finding_details`.
+- Stage B cannot record reviews or merge: the worker guard refuses
+  `review_attempt`, `complete`, `checkpoint` and `dispatch`
+  (`crates/autobahn-client/src/mcp.rs`).
+
 ## Left to do
 
-- Adversarial review of the design section by a fresh reviewer.
 - Owner answers to "Questions for the owner" in the section.
 - File the nine rollout tasks in "Rollout" after both.
 - Unchecked facts the implementation must confirm: which fields SystemsLab's
