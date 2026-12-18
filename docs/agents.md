@@ -518,6 +518,60 @@ returns `{}` immediately without reading or consuming notices when
 startup or plugins, so the configured servers still connect and list their tool
 names in the prompt even though calls to them are denied.
 
+### Antigravity as a worker: what was tried
+
+From the AB-79 progress notes of 2026-12-14. Account: the owner's personal
+Google account, signed in with `agy login`; no API key is set or passed, and
+`billing = "subscription"` in client.toml.
+
+- Interactive-equivalent round trip (AB-533): `agy -p` on Gemini 4 Hydrogen
+  (High), with the `autobahn` and `autobahn-client` MCP servers registered,
+  picked up a test task, committed and checkpointed with a handoff as
+  `<user>/antigravity`. A Claude Code pickup received that commit and handoff.
+  The agy MCP config was emptied afterwards and the test token revoked.
+- Headless workers: agy-neon, agy-carbon and agy-hydrogen, each at the `-high`
+  tier, with the agy binary given by absolute path and a worker token
+  (`<user>/agy-worker`). On 2026-12-14 the agy MCP config was empty, so a
+  headless agy worker had no autobahn tools and wrote `.autobahn-handoff.md`,
+  which the supervisor records. A profile connected with
+  `scripts/connect-agent agy` has the servers registered, and headless
+  workers then need the deny rule in "Antigravity headless".
+- First headless task (AB-534, PR #155) on agy-hydrogen: succeeded in 806 s
+  with 228k input, 25.6k output and 16k thinking tokens and 2.05M cache reads.
+  The Gemini weekly and five-hour quotas each went from 100% to 99%. A fresh
+  review accepted it. The first dispatch of AB-534 was canceled by the lead
+  after about 50 s because the base was wrong (#153 not merged); the cancel
+  path recorded the attempt, a handoff with the stream tail and released the
+  task.
+
+Findings:
+
+- `-p` takes the prompt as its value, so `-p "{prompt}"` must be the last two
+  arguments in `command`.
+- agy runs commands in zsh under a PTY. A supervisor test that failed under a
+  PTY was fixed in AB-544 (PR #181).
+- In always-proceed mode (`--dangerously-skip-permissions`) agy gives the
+  model browser control, web search, image generation, scheduling and subagent
+  tools. The deny rule above covers only autobahn's MCP tools; nothing here
+  restricts those built-in tools.
+- In the canceled run, agy's `read_file` calls used the job directory path with
+  one hyphen dropped (`6b206d92-766314-3509c121` for
+  `6b206d92-76631-14-3509c121`), so existing files were reported missing,
+  while relative-path shell commands worked. It did not recur in the AB-534
+  run that succeeded, so it is intermittent and has not been reproduced.
+  Reopen it if a worker reports missing files that exist.
+- The interactive MCP round trip (AB-533) recorded the model as the display
+  name ("Gemini 4 Hydrogen (High)"). Headless attempts record the id; AB-544's
+  attempt has `gemini-4-neon-high`. Recording the id on the interactive path
+  is AB-1393. No session id is recorded; stream-json has a `conversation_id`
+  (AB-1394).
+- agy also routes to Claude models: `agy models` lists
+  `claude-opus-5-5-{low,medium,high}` and `claude-sonnet-5-5-{low,medium,high}`,
+  on a separate "Claude and GPT models" quota in `agy usage`. `model` may be
+  one of those ids (the owner, 2026-12-18).
+- Not checked: the exit code after a failed turn and whether the job timeout
+  stops a hung run (AB-1396); a transcript trajectory upload (AB-1395).
+
 ## Notices of failed jobs
 
 Nothing reports a failed or timed-out job, or one whose supervisor died,
