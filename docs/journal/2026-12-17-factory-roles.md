@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-17
-updated: 2026-12-17
+updated: 2026-12-18
 task: AB-1237
 branch: task/ab-1237
 prs: []
@@ -114,8 +114,9 @@ is not recorded in autobahn at all.
   reading. Reopen for the watch-and-merge half if stage A shows most Integrator
   cost is polling.
 - A holdout of flags that deep reads skip, so the draw could run after deep
-  reads: on 2026-12-17, 8 of 55 strong flags fell in a one-in-four holdout,
-  too few for the draw. Reopen if strong flags grow several-fold.
+  reads: in a count recorded on 2026-12-18 UTC (d3bf0771), 8 of 55 strong flags
+  fell in a one-in-four holdout, too few for the draw. Reopen if strong flags
+  grow several-fold.
 - Echoing `role` and `scope` from `review_attempt` so a client could detect a
   server that dropped them: the wrong row would already be stored and no
   call changes a stored review; `record_review` is refused as unknown
@@ -203,6 +204,7 @@ What changed in `docs/design.md`, by answer:
   actions and is written into the actor's stored flag columns when a role is
   set, and one token per role shared by every worker
   (`[roles.<role>].token_env`); `attempts.worker` already names the worker.
+  Refined by answer B (below): a job runs with its own job token.
   The `can_review` and `can_complete` flags of the first design are dropped.
 - 10, flag labels: a `flag.` label namespace (not `flag:`, because label names
   cannot contain `:`, `normalize_labels` in
@@ -254,9 +256,65 @@ What changed in `docs/design.md`, by answer:
   Integrator (stage 8) follows the ledger reader stages so its measurement
   leaves `integrator` attempts out of the worker figures.
 
+### Lead review of 98837984 and answers A and B
+
+The lead's fresh-agent review of 98837984 found fourteen items, and the owner
+answered two more questions on 2026-12-18 (UTC, as every date here):
+supervisor-side merge through the `cs` hook script with the canary
+(approved, answer A), and per-job tokens (answer B). What changed:
+
+- Tokens (answer B; items 3, 8, 11): each role has a long-lived role token,
+  and each dispatched job gets a job token minted at dispatch
+  (`mint_job_token`, `tokens.job_id`, `task_id`, `expires_at`), bound to its
+  role and task. Every call naming another task is refused to it, so one job
+  of a role cannot release, hand off, edit or record an attempt on another
+  job's task. Before this, `release_task` (`mine`), `write_handoff` and
+  `last_claimant_without_successor` (`service/handoffs.rs`) and
+  `foreign_lease` (`service/tasks.rs`) compared actors only, and job ids are
+  readable from task history. `lease_session_id` is set from the job token;
+  `release_task` and `write_handoff` with no session id are refused against a
+  job lease. Memory suppression (`suppressed`, `service/memories.rs`;
+  `memories_stay_suppressed`, `service/tasks.rs`) is keyed by job for a job
+  token, because with one actor per role one job's suppression would hide
+  memories from the role's other jobs. The lead keeps long-lived `lead`
+  tokens, moved to the role as a deploy step of stage 1; the researcher
+  keeps one long-lived `researcher` token, since it takes no lease. A role
+  token of a claiming role may only mint. Corrected: today's supervisor
+  already treats another job's claim or renewal as a lost lease, keyed by job
+  id (`lease_check_on`, `crates/autobahn-client/src/lease.rs`); only the
+  periodic renewal and the leave-the-queue check compare `lease_holder`
+  alone.
+- Planner (item 2): a held actor's text or label edit is refused while any
+  live lease exists, its own included (`update_task`). The Planner job writes
+  `.autobahn-plan.json`; the supervisor releases the lease and then applies
+  the edit with the job token, which proposes the task. A lead subagent was
+  rejected because it would use the lead's token, so its edit would not be
+  proposed.
+- Experiment claim forms (item 1): `TPL_EXPERIMENT`
+  (`crates/autobahn-client/src/dispatch.rs`) and the experiment skill's
+  deliverable now state the three forms; the test
+  `an_experiment_task_gets_the_experiment_prompt` checks them.
+- Ledger (items 4, 9): stage 10 ships an empty marker migration, because
+  `sqlx::migrate!` refuses only unknown applied migrations, so without it an
+  older binary would start and undercount usage. `set_attempt_model`
+  (`service/training.rs`) is a writer. `model` holds the model id on every
+  row that has one; `resource` holds the host class on `host` rows only.
+- Flag labels (items 6, 13): the server refuses a `flag.` label on a task
+  without `research-flag`, the `researcher` role may change only `flag.`
+  labels and `priority` (the research tool raises priority,
+  `crates/researcher/src/post.rs`) on open flags, and `flag-label` checks its
+  refs. The research tool's actor moves to `researcher` as a deploy step of
+  stage 12, so `[roles.researcher].token_env` holds its token from the first
+  stage that uses the role.
+- Integrator (items 7, 12): the merge settings in client.toml and the hook
+  script are in the risk list, and answer 4 holds for a job that follows its
+  prompt until AB-87. The after-job check compares the remote branch with a
+  `git ls-remote` read at dispatch, not with `base_commit`.
+- Stage 6 depends on 2, 3 and 7 (item 10); dates are UTC (item 14).
+
 ## Left to do
 
-- Build the rollout stages, filed on 2026-12-17 as AB tasks in order: stage
+- Build the rollout stages, filed on 2026-12-18 UTC as AB tasks in order: stage
   1 AB-1284, 2 AB-1285, 3 AB-1286, 4 AB-1287, 5 AB-1288, 6 AB-1289, 7
   AB-1290, 8 AB-1291, 9 AB-1292 (in the `cs` plugin's repository), 10
   AB-1293, 11 AB-1294, 12 AB-1295, 13 AB-1296, 14 AB-1297, 15 AB-1298, 16
