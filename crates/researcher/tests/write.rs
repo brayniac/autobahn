@@ -956,3 +956,482 @@ fn a_connection_over_the_limit_is_closed() {
     assert_eq!(connect().read(&mut byte).unwrap(), 0, "the 33rd is closed");
     drop(open);
 }
+
+/// A hook that fails `op` with `code` while `fail(n)` is true for the
+/// `n`th call (from 0), and counts the calls.
+fn failing_hook(
+    op: &'static str,
+    code: std::os::raw::c_int,
+    fail: impl Fn(usize) -> bool + Send + Sync + 'static,
+) -> (
+    researcher::write::Hook,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook: researcher::write::Hook = {
+        let calls = calls.clone();
+        Arc::new(move |o| {
+            if o != op {
+                return Ok(());
+            }
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            if fail(n) {
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(code),
+                    Some("refused by the test".into()),
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    };
+    (hook, calls)
+}
+
+fn listener_with(db: &Path, hook: researcher::write::Hook) -> Listener {
+    Listener::start_with(
+        db,
+        Settings {
+            before_commit: Some(hook),
+            ..Settings::default()
+        },
+    )
+    .unwrap()
+    .unwrap()
+}
+
+#[test]
+fn a_serve_that_answers_database_twice_takes_every_verdict() {
+    use std::sync::atomic::Ordering;
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 100);
+    let (hook, calls) = failing_hook("judgements.upsert", rusqlite::ffi::SQLITE_BUSY, |n| n < 2);
+    let listener = listener_with(&db, hook);
+    let base = fake_model(Duration::ZERO, 0);
+    let r = judge(&db, &base, &plan(via(socket_of(&db)), 4));
+    assert_eq!((r.via_serve, r.direct, r.direct_writes), (100, 0, 0), "{r:?}");
+    assert_eq!(r.retries, 2, "{r:?}");
+    assert_eq!(listener.written(), 100);
+    // Two refused, then two batches of 64 and 36.
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(verdicts(&db), 100);
+    assert_eq!(runs(&db)[0].3, "ok");
+}
+
+#[test]
+fn a_serve_that_stops_and_starts_again_takes_the_batches_after_the_gap() {
+    use std::sync::{Arc, Mutex};
+    let dir = short_dir();
+    let n = 600;
+    let db = judge_db(dir.path(), n);
+    let first = Listener::start(&db).unwrap().unwrap();
+    // A batch of 64 every 320 ms.
+    let base = fake_model(Duration::from_millis(10), 0);
+    let second: Arc<Mutex<Option<Listener>>> = Arc::default();
+    let restarter = {
+        let (db, second) = (db.clone(), second.clone());
+        std::thread::spawn(move || {
+            while first.written() == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let before = first.written();
+            first.stop();
+            // Wait for a batch written directly, then start serve again.
+            while verdicts(&db) == before {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            *second.lock().unwrap() = Some(Listener::start(&db).unwrap().unwrap());
+            before
+        })
+    };
+    let r = judge(&db, &base, &plan(via(socket_of(&db)), 2));
+    let before = restarter.join().unwrap();
+    let after = second.lock().unwrap().take().unwrap().written();
+    assert!(r.direct > 0, "the gap's batches are written directly: {r:?}");
+    assert!(after > 0, "the batches after the gap go through serve: {r:?}");
+    assert_eq!(r.via_serve, before + after, "{r:?}");
+    assert_eq!(r.via_serve + r.direct, n);
+    assert_eq!(verdicts(&db), n);
+    assert_eq!(runs(&db)[0].3, "ok");
+}
+
+#[test]
+fn a_reply_after_the_reply_timeout_is_answered_from_memory_on_the_retry() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 10);
+    // The first runs.start is held past the client's reply timeout.
+    let held = Arc::new(AtomicUsize::new(0));
+    let hook: researcher::write::Hook = {
+        let held = held.clone();
+        Arc::new(move |op| {
+            if op == "runs.start" && held.fetch_add(1, Ordering::SeqCst) == 0 {
+                std::thread::sleep(Duration::from_millis(1500));
+            }
+            Ok(())
+        })
+    };
+    let _listener = listener_with(&db, hook);
+    let retry = Retry {
+        reply_timeout: Duration::from_millis(300),
+        ..short_retry()
+    };
+    let base = fake_model(Duration::ZERO, 0);
+    let r = judge(&db, &base, &plan(via_with(socket_of(&db), retry), 2));
+    assert!(r.retries > 0, "{r:?}");
+    assert_eq!(held.load(Ordering::SeqCst), 1, "written once");
+    let rows = runs(&db);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].3, "ok");
+    assert_eq!((r.via_serve, r.direct), (10, 0), "{r:?}");
+}
+
+/// A fake `serve` on `socket`: each request's `op` is recorded, and
+/// `answer` gives its reply line, or `None` to hold the connection open
+/// with no reply until the client closes it.
+struct FakeServe {
+    ops: std::sync::Arc<std::sync::Mutex<Vec<(String, std::time::Instant)>>>,
+    connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl FakeServe {
+    fn count(&self, op: &str) -> usize {
+        self.ops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(o, _)| o == op)
+            .count()
+    }
+}
+
+fn fake_serve(
+    socket: &Path,
+    answer: impl Fn(&Value) -> Option<String> + Send + Sync + 'static,
+) -> FakeServe {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    let _ = std::fs::remove_file(socket);
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    let fake = FakeServe {
+        ops: Arc::default(),
+        connections: Arc::default(),
+    };
+    let (ops, connections) = (fake.ops.clone(), fake.connections.clone());
+    let answer = Arc::new(answer);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            connections.fetch_add(1, Ordering::SeqCst);
+            let (ops, answer) = (ops.clone(), answer.clone());
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let op = req["op"].as_str().unwrap_or("").to_string();
+                ops.lock().unwrap().push((op, std::time::Instant::now()));
+                match answer(&req) {
+                    Some(reply) => {
+                        let _ = stream.write_all(format!("{reply}\n").as_bytes());
+                    }
+                    // Read until the client gives up and closes.
+                    None => {
+                        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+                    }
+                }
+            });
+        }
+    });
+    fake
+}
+
+/// `runs.start` answered with id 1; everything else answered by `rest`.
+fn start_then(
+    rest: impl Fn(&Value) -> Option<String> + Send + Sync + 'static,
+) -> impl Fn(&Value) -> Option<String> + Send + Sync + 'static {
+    move |req| {
+        if req["op"] == "runs.start" {
+            Some(r#"{"ok":true,"result":{"id":1}}"#.to_string())
+        } else {
+            rest(req)
+        }
+    }
+}
+
+#[test]
+fn a_serve_that_never_answers_fails_the_write_after_retry_for() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 50);
+    let fake = fake_serve(&socket_of(&db), start_then(|_| None));
+    let retry = Retry {
+        retry_for: Duration::from_secs(1),
+        reply_timeout: Duration::from_millis(300),
+        ..short_retry()
+    };
+    let base = fake_model(Duration::ZERO, 0);
+    let t = std::time::Instant::now();
+    let r = judge_within(&db, &base, plan(via_with(socket_of(&db), retry), 2))
+        .expect("run_judge returned");
+    let took = t.elapsed();
+    let e = format!("{:#}", r.expect_err("the write fails"));
+    assert!(e.contains("no reply within 300 ms"), "{e}");
+    // The verdict write: no attempt starts after retry_for, and the last
+    // takes at most one reply_timeout. Then one runs.finish attempt of at
+    // most one reply_timeout.
+    let ops = fake.ops.lock().unwrap().clone();
+    let upserts: Vec<_> = ops
+        .iter()
+        .filter(|(o, _)| o == "judgements.upsert")
+        .map(|(_, t)| *t)
+        .collect();
+    assert!(upserts.len() > 1, "retried: {ops:?}");
+    assert!(
+        *upserts.last().unwrap() - upserts[0] <= retry.retry_for,
+        "{ops:?}"
+    );
+    assert!(
+        took < retry.retry_for + retry.reply_timeout * 2 + Duration::from_millis(700),
+        "took {took:?}"
+    );
+    assert_eq!(fake.count("runs.finish"), 1, "{ops:?}");
+    assert_eq!(fake.count("judgements.upsert"), upserts.len());
+    // Nothing written directly.
+    assert_eq!(verdicts(&db), 0);
+    assert!(runs(&db).is_empty());
+}
+
+#[test]
+fn a_serve_that_cannot_take_a_write_gets_it_written_directly_with_one_warning() {
+    let refusals = [
+        r#"{"ok":false,"kind":"schema","error":"the writer has schema version 99"}"#,
+        r#"{"ok":false,"kind":"protocol","error":"protocol version 2; serve speaks 3"}"#,
+        // A version 1 serve, in its own reply shape.
+        r#"{"ok":false,"written":0,"kind":"invalid","error":"protocol version 2, not 1"}"#,
+    ];
+    for refusal in refusals {
+        let dir = short_dir();
+        let db = judge_db(dir.path(), 150);
+        let fake = fake_serve(&socket_of(&db), move |_| Some(refusal.to_string()));
+        let base = fake_model(Duration::ZERO, 0);
+        let (r, text) = logged(|| judge(&db, &base, &plan(via(socket_of(&db)), 2)));
+        assert_eq!((r.via_serve, r.direct), (0, 150), "{refusal}: {r:?}");
+        assert_eq!(r.retries, 0, "{refusal}: {r:?}");
+        assert_eq!(verdicts(&db), 150);
+        // Every write asked serve: runs.start, three batches, one progress
+        // update and runs.finish.
+        assert_eq!(fake.ops.lock().unwrap().len(), 6, "{refusal}");
+        let warnings: Vec<_> = text.lines().filter(|l| l.contains("WARN")).collect();
+        assert_eq!(warnings.len(), 1, "{refusal}: {text}");
+        assert!(warnings[0].contains("researcher-serve"), "{text}");
+        assert_eq!(runs(&db)[0].3, "ok");
+    }
+}
+
+#[test]
+fn an_invalid_or_storage_refusal_fails_the_write_and_nothing_is_written_directly() {
+    for refusal in [
+        r#"{"ok":false,"kind":"invalid","error":"unknown verdict"}"#,
+        r#"{"ok":false,"kind":"storage","error":"database or disk is full"}"#,
+        r#"{"ok":false,"kind":"frobnicated","error":"a kind from a later serve"}"#,
+    ] {
+        let dir = short_dir();
+        let db = judge_db(dir.path(), 20);
+        let fake = fake_serve(
+            &socket_of(&db),
+            start_then(move |_| Some(refusal.to_string())),
+        );
+        let base = fake_model(Duration::ZERO, 0);
+        let r = judge_within(&db, &base, plan(via(socket_of(&db)), 2)).expect("returned");
+        let e = format!("{:#}", r.expect_err("the write fails"));
+        assert!(e.contains("judgements.upsert through serve"), "{e}");
+        assert_eq!(fake.count("judgements.upsert"), 1, "not retried");
+        assert_eq!(verdicts(&db), 0);
+        assert!(runs(&db).is_empty());
+    }
+}
+
+#[test]
+fn a_socket_path_too_long_for_a_socket_is_written_directly_at_info_level() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 20);
+    let socket = dir.path().join(format!("{}.write.sock", "x".repeat(200)));
+    let base = fake_model(Duration::ZERO, 0);
+    let (r, text) = logged(|| judge(&db, &base, &plan(via(socket), 2)));
+    assert_eq!((r.via_serve, r.direct), (0, 20), "{r:?}");
+    // runs.start, the batch and runs.finish.
+    assert_eq!(r.no_serve, 3, "{r:?}");
+    assert_eq!(verdicts(&db), 20);
+    assert!(
+        text.lines()
+            .any(|l| l.contains("INFO") && l.contains("no serve listening")),
+        "{text}"
+    );
+    assert!(!text.contains("WARN"), "{text}");
+}
+
+#[test]
+fn a_failed_progress_update_is_sent_once_and_the_run_goes_on() {
+    use std::sync::atomic::Ordering;
+    let dir = short_dir();
+    // One progress update, at 100 pairs.
+    let db = judge_db(dir.path(), 150);
+    let (hook, calls) = failing_hook("runs.progress", rusqlite::ffi::SQLITE_BUSY, |_| true);
+    let _listener = listener_with(&db, hook);
+    let base = fake_model(Duration::ZERO, 0);
+    let (r, text) = logged(|| judge(&db, &base, &plan(via(socket_of(&db)), 2)));
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "sent once: {r:?}");
+    assert_eq!(r.retries, 0, "{r:?}");
+    assert_eq!((r.via_serve, r.direct), (150, 0), "{r:?}");
+    assert!(
+        text.lines()
+            .any(|l| l.contains("WARN") && l.contains("updating the run's progress")),
+        "{text}"
+    );
+    let rows = runs(&db);
+    assert_eq!((rows[0].2, rows[0].3.as_str()), (Some(150), "ok"));
+}
+
+/// The binary, with none of the environment variables that choose where it
+/// writes set.
+fn researcher(db: &Path) -> std::process::Command {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_researcher"));
+    for v in [
+        "RESEARCHER_INSTANCE",
+        "RESEARCHER_DB",
+        "RESEARCHER_LLM_MODEL",
+        "RESEARCHER_LLM_URL",
+        "RESEARCHER_LLM_TOKEN",
+        "RESEARCHER_WRITES",
+        "RESEARCHER_JUDGE_WRITES",
+    ] {
+        c.env_remove(v);
+    }
+    c.arg("--db").arg(db);
+    c
+}
+
+fn succeeded(o: &std::process::Output) -> String {
+    assert!(
+        o.status.success(),
+        "failed: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8(o.stdout.clone()).unwrap()
+}
+
+#[test]
+fn researcher_writes_direct_reaches_the_judge_and_writes_serve_wins_over_it() {
+    use std::sync::atomic::Ordering;
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 20);
+    let profiles = dir.path().join("profiles");
+    std::fs::create_dir(&profiles).unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/examples/valuecache.toml"),
+        profiles.join("valuecache.toml"),
+    )
+    .unwrap();
+    let base = fake_model(Duration::ZERO, 0);
+    let judge_cmd = |extra: &[&str]| {
+        let mut c = researcher(&db);
+        c.arg("--profiles").arg(&profiles).args([
+            "match",
+            "judge",
+            "--url",
+            &base,
+            "--model",
+            "judge-model",
+            "--since",
+            "2026-11-01",
+            "--until",
+            "2026-12-01",
+        ]);
+        c.args(extra).env(researcher::write::WRITES_ENV, "direct");
+        c
+    };
+
+    // RESEARCHER_WRITES=direct: no connect at all.
+    let fake = fake_serve(&socket_of(&db), |_| None);
+    let out = succeeded(&judge_cmd(&[]).output().unwrap());
+    assert!(
+        out.contains("verdicts written: 0 through serve, 20 directly"),
+        "{out}"
+    );
+    assert_eq!(fake.connections.load(Ordering::SeqCst), 0);
+    assert_eq!(verdicts(&db), 20);
+
+    // --writes serve wins over it.
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("DELETE FROM judgements")
+        .unwrap();
+    let listener = Listener::start(&db).unwrap().unwrap();
+    let out = succeeded(&judge_cmd(&["--writes", "serve"]).output().unwrap());
+    assert!(
+        out.contains("verdicts written: 20 through serve, 0 directly"),
+        "{out}"
+    );
+    assert_eq!(listener.written(), 20);
+}
+
+#[test]
+fn run_start_through_serve_prints_the_id_serve_wrote() {
+    use std::sync::atomic::Ordering;
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 0);
+    // Rows before serve's, so its id is not 1.
+    let c = Connection::open(&db).unwrap();
+    for _ in 0..3 {
+        c.execute(
+            "INSERT INTO runs (kind, started_at, updated_at, status)
+             VALUES ('mirror', 'x', 'x', 'ok')",
+            [],
+        )
+        .unwrap();
+    }
+    let (hook, starts) = failing_hook("runs.start", rusqlite::ffi::SQLITE_BUSY, |_| false);
+    let (finish_hook, finishes) =
+        failing_hook("runs.finish", rusqlite::ffi::SQLITE_BUSY, |_| false);
+    let listener = listener_with(
+        &db,
+        std::sync::Arc::new(move |op| {
+            hook(op)?;
+            finish_hook(op)
+        }),
+    );
+    let out = succeeded(
+        &researcher(&db)
+            .args(["run", "start", "daily"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(starts.load(Ordering::SeqCst), 1, "serve wrote it");
+    let id: i64 = out.trim().parse().unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    assert_eq!(id, 4);
+    let rows = runs(&db);
+    assert_eq!(
+        rows.last().unwrap(),
+        &(id, "daily".into(), None, "running".into(), None)
+    );
+
+    let o = researcher(&db)
+        .args(["run", "finish", &id.to_string(), "--status", "ok"])
+        .output()
+        .unwrap();
+    succeeded(&o);
+    assert_eq!(finishes.load(Ordering::SeqCst), 1, "serve wrote it");
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        stderr.contains("writes: 1 through serve, 0 directly, 0 retries"),
+        "{stderr}"
+    );
+    assert_eq!(runs(&db).last().unwrap().3, "ok");
+    drop(listener);
+}
