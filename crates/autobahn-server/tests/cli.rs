@@ -485,6 +485,7 @@ async fn attempt_backfill_usage_through_the_binary() {
             usage,
             job_id: Some(job_id.into()),
             served_models: None,
+            agent_session_id: None,
             sibling_refs: None,
             default_branch_commit: None,
             delivered_memories: vec![],

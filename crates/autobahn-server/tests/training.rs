@@ -118,6 +118,7 @@ async fn attempt_with(
     let mut a = NewAttempt {
         job_id: None,
         served_models: None,
+        agent_session_id: None,
         task: reference.into(),
         agent: AgentInfo {
             agent: "pi".into(),
@@ -443,6 +444,7 @@ async fn prompt_sources_are_limited_to_64() {
     let mut a = NewAttempt {
         job_id: None,
         served_models: None,
+        agent_session_id: None,
         task: t.clone(),
         agent: AgentInfo {
             agent: "pi".into(),
@@ -487,6 +489,7 @@ async fn attempt_validation() {
     let mut a = NewAttempt {
         job_id: None,
         served_models: None,
+        agent_session_id: None,
         task: t.clone(),
         agent: AgentInfo {
             agent: "pi".into(),
@@ -631,6 +634,30 @@ async fn oversized_content_is_dropped_not_rejected() {
     let a = &w.svc.list_attempts(&w.reviewer, &t2).await.unwrap()[0];
     assert!(!a.content_stored);
     assert_eq!(a.content_notes.len(), 2, "{:?}", a.content_notes);
+}
+
+/// The agent's conversation id is stored with the attempt for every project
+/// (an id, not content), and one that is not a plausible id is dropped
+/// without refusing the attempt (AB-1394).
+#[tokio::test]
+async fn agent_session_id_is_stored_and_implausible_ones_dropped() {
+    let w = world().await;
+    let t = task(&w, "One").await;
+    attempt_with(&w, &t, "p", "a", "## Done\n- f", |a| {
+        a.agent_session_id = Some("3f2a-conv_1".into());
+    })
+    .await;
+    let list = w.svc.list_attempts(&w.reviewer, &t).await.unwrap();
+    assert_eq!(list[0].agent_session_id.as_deref(), Some("3f2a-conv_1"));
+    assert!(!list[0].content_stored);
+
+    let t2 = task(&w, "Two").await;
+    attempt_with(&w, &t2, "p", "a", "## Done\n- f", |a| {
+        a.agent_session_id = Some("not an id\n{\"transcript\":1}".into());
+    })
+    .await;
+    let list = w.svc.list_attempts(&w.reviewer, &t2).await.unwrap();
+    assert_eq!(list[0].agent_session_id, None);
 }
 
 /// SFT needs the handoff's claims checked; a review needs a model.
@@ -834,6 +861,7 @@ fn new_attempt(task: &str) -> NewAttempt {
     NewAttempt {
         job_id: None,
         served_models: None,
+        agent_session_id: None,
         task: task.into(),
         agent: AgentInfo {
             agent: "claude-code".into(),

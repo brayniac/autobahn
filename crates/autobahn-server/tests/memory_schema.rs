@@ -725,8 +725,10 @@ async fn snapshot(pool: &SqlitePool) -> Vec<String> {
     out
 }
 
-/// The steps for 0025, then those for 0024, as CHANGELOG.md gives them.
+/// The steps for 0026, then 0025, then 0024, as CHANGELOG.md gives them.
 const ROLLBACK: &[&str] = &[
+    "ALTER TABLE attempts DROP COLUMN agent_session_id",
+    "DELETE FROM _sqlx_migrations WHERE version = 26",
     "DELETE FROM doc_sections_fts WHERE source = 'journal'",
     "DELETE FROM knowledge_fts_rowids WHERE source = 'journal'",
     "DROP TABLE journal_entries",
@@ -847,7 +849,11 @@ async fn documented_rollback_leaves_a_database_the_previous_version_accepts() {
         .unwrap();
     // Control: before the documented steps, the previous version refuses.
     let err = previous_migrator().run(&pool).await.unwrap_err();
-    assert!(err.to_string().contains("24"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("migration 24 was previously applied"),
+        "{err}"
+    );
 
     // The steps, as a single connection with foreign keys on.
     let mut conn = pool.acquire().await.unwrap();

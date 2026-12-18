@@ -1522,6 +1522,7 @@ impl Sup {
             usage: None,
             job_id: Some(job.id.clone()),
             served_models: None,
+            agent_session_id: None,
             sibling_refs: self.sibling_refs(),
             default_branch_commit: self.st().default_branch_commit,
             delivered_memories: self.spec.delivered_memories.clone(),

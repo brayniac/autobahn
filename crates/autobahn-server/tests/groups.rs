@@ -234,6 +234,7 @@ fn attempt(reference: &str, job: Option<&str>, outcome: AttemptOutcome) -> NewAt
         usage: None,
         job_id: job.map(String::from),
         served_models: None,
+        agent_session_id: None,
         sibling_refs: None,
         default_branch_commit: None,
         delivered_memories: vec![],

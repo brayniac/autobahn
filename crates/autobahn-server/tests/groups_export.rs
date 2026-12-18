@@ -165,6 +165,7 @@ fn attempt(reference: &str, n: u32, outcome: AttemptOutcome) -> NewAttempt {
         usage: None,
         job_id: Some(job(n)),
         served_models: None,
+        agent_session_id: None,
         sibling_refs: None,
         default_branch_commit: Some(BASE.into()),
         delivered_memories: vec![],

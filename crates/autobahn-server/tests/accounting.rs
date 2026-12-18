@@ -95,6 +95,7 @@ async fn attempt(w: &World, t: &str, trajectory: String, format: &str, model: &s
     let a = NewAttempt {
         job_id: None,
         served_models: None,
+        agent_session_id: None,
         task: t.into(),
         agent: AgentInfo {
             agent: "pi".into(),
@@ -467,6 +468,7 @@ async fn uncosted_and_partially_costed_groups_never_show_as_free() {
             let a = NewAttempt {
                 job_id: None,
                 served_models: None,
+                agent_session_id: None,
                 task: task_ref,
                 agent: AgentInfo {
                     agent: "antigravity".into(),

@@ -563,8 +563,9 @@ Findings:
 - The interactive MCP round trip (AB-533) recorded the model as the display
   name ("Gemini 4 Hydrogen (High)"). Headless attempts record the id; AB-544's
   attempt has `gemini-4-neon-high`. Recording the id on the interactive path
-  is AB-1393. No session id is recorded; stream-json has a `conversation_id`
-  (AB-1394).
+  is AB-1393. A headless agy attempt records the stream-json
+  `conversation_id` as its `agent_session_id` (AB-1394); `agy --conversation
+  <id>` resumes it.
 - agy also routes to Claude models: `agy models` lists
   `claude-opus-5-5-{low,medium,high}` and `claude-sonnet-5-5-{low,medium,high}`,
   on a separate "Claude and GPT models" quota in `agy usage`. `model` may be

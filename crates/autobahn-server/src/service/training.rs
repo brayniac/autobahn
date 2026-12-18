@@ -44,7 +44,7 @@ const MAX_CLAIMS: usize = 200;
 const ATTEMPT_SELECT: &str = "SELECT a.id, p.key || '-' || t.number AS task, an.display AS recorded_by, \
     a.agent, a.model, a.machine, a.worker, a.outcome, a.error, a.base_commit, a.repo, a.branch, \
     a.commit_sha, a.handoff_id, a.duration_ms, a.prompt_template, a.prompt_template_version, (a.prompt IS NOT NULL OR a.trajectory IS NOT NULL OR a.diff IS NOT NULL) AS content_stored, \
-    a.content_notes, a.job_id, a.served_models, a.group_id, a.created_at, \
+    a.content_notes, a.job_id, a.served_models, a.agent_session_id, a.group_id, a.created_at, \
     (SELECT json_group_array(memory_id) FROM (SELECT am.memory_id FROM attempt_memories am \
      WHERE am.attempt_id = a.id AND am.delivered = 1 ORDER BY am.position, am.memory_id)) \
     AS delivered_memories, a.memory_arm, a.memory_fetch_status \
@@ -80,6 +80,7 @@ struct AttemptRow {
     content_notes: String,
     job_id: Option<String>,
     served_models: Option<String>,
+    agent_session_id: Option<String>,
     group_id: Option<String>,
     created_at: i64,
     delivered_memories: String,
@@ -119,6 +120,7 @@ impl AttemptRow {
             content_stored: self.content_stored,
             content_notes: serde_json::from_str(&self.content_notes).unwrap_or_default(),
             job_id: self.job_id,
+            agent_session_id: self.agent_session_id,
             served_models: self
                 .served_models
                 .map(|s| serde_json::from_str(&s).unwrap_or_default()),
@@ -594,6 +596,13 @@ impl Service {
             .map(serde_json::to_string)
             .transpose()
             .map_err(anyhow::Error::from)?;
+        // An id, not content: stored for every project. A value that is not
+        // a plausible id is dropped, not refused, as with
+        // default_branch_commit.
+        let agent_session_id = a
+            .agent_session_id
+            .as_deref()
+            .filter(|id| autobahn_types::usage::is_conversation_id(id));
         sqlx::query(
             "INSERT INTO attempts (id, task_id, actor_id, agent, model, machine, worker, outcome, \
              error, base_commit, repo, branch, commit_sha, handoff_id, duration_ms, prompt, \
@@ -601,9 +610,9 @@ impl Service {
              created_at, idempotency_key, input_tokens, output_tokens, cache_read_tokens, \
              cache_write_tokens, turns, api_ms, cost_usd, prompt_template, prompt_template_version, \
              job_id, served_models, group_id, sibling_refs, default_branch_commit, memory_arm, \
-             memory_fetch_status) \
+             memory_fetch_status, agent_session_id) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&task.id)
@@ -645,6 +654,7 @@ impl Service {
         .bind(default_branch_commit)
         .bind(a.memory_arm.map(MemoryArm::as_str))
         .bind(a.memory_fetch_status.map(MemoryFetchStatus::as_str))
+        .bind(agent_session_id)
         .execute(&mut *tx)
         .await?;
         // Ids and sizes, no text: kept for every project, opted in or not.

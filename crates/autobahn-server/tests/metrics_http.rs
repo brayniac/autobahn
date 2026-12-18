@@ -32,6 +32,7 @@ async fn serve(exclude: Vec<String>, allowed_hosts: Vec<String>) -> String {
             &NewAttempt {
                 job_id: None,
                 served_models: None,
+                agent_session_id: None,
                 task: t,
                 agent: AgentInfo {
                     agent: "pi".into(),

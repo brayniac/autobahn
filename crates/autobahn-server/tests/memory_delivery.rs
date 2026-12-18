@@ -145,6 +145,7 @@ fn attempt(task: &str, delivered: Vec<DeliveredMemory>) -> NewAttempt {
     NewAttempt {
         job_id: None,
         served_models: None,
+        agent_session_id: None,
         task: task.into(),
         agent: AgentInfo {
             agent: "pi".into(),

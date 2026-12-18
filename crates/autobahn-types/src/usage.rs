@@ -303,6 +303,34 @@ fn agy_usage(u: &Value) -> Option<Usage> {
     (!out.is_empty()).then_some(out)
 }
 
+/// Longest `conversation_id` kept; real ids are UUIDs.
+pub const MAX_CONVERSATION_ID: usize = 128;
+
+/// The `conversation_id` of an Antigravity stream's `init` event, if `line`
+/// is one with a plausible id ([`is_conversation_id`]). The id only: nothing
+/// else of the line is returned.
+pub fn agy_conversation_id(line: &str) -> Option<String> {
+    if !line.contains("\"init\"") {
+        return None;
+    }
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v["event"] != "init" {
+        return None;
+    }
+    let id = v["conversation_id"].as_str()?;
+    is_conversation_id(id).then(|| id.to_string())
+}
+
+/// Whether `id` is a plausible conversation id: 1 to [`MAX_CONVERSATION_ID`]
+/// ASCII letters, digits, `-` or `_`.
+pub fn is_conversation_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_CONVERSATION_ID
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn agy_line(step_sum: &mut Usage, result_usage: &mut Option<Usage>, v: &Value) {
     fn add(acc: &mut Option<i64>, v: Option<i64>) {
         if let Some(v) = v {
@@ -456,6 +484,23 @@ mod tests {
         assert_eq!(u.output_tokens, Some(MAX_COUNT));
         assert_eq!(u.cost_usd, Some(MAX_COST_USD));
         assert_eq!(u.turns, Some(3));
+    }
+
+    #[test]
+    fn agy_conversation_id_is_read_from_init_only() {
+        let init = r#"{"event":"init","conversation_id":"conv-1_A","init":{"model":"m"}}"#;
+        assert_eq!(agy_conversation_id(init).as_deref(), Some("conv-1_A"));
+        // Only the init event carries the id the run can be resumed by.
+        let other = r#"{"event":"result","conversation_id":"conv-2","init":{}}"#;
+        assert_eq!(agy_conversation_id(other), None);
+        assert_eq!(agy_conversation_id("not json \"init\""), None);
+        for bad in ["", "has space", "a/b", "é"] {
+            let l = format!(r#"{{"event":"init","conversation_id":"{bad}"}}"#);
+            assert_eq!(agy_conversation_id(&l), None, "{bad:?}");
+        }
+        let long = "x".repeat(MAX_CONVERSATION_ID + 1);
+        let l = format!(r#"{{"event":"init","conversation_id":"{long}"}}"#);
+        assert_eq!(agy_conversation_id(&l), None);
     }
 
     #[test]

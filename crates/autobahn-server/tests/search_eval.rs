@@ -932,6 +932,7 @@ async fn search_eval_restricts_to_doc_source_so_handoffs_and_reviews_do_not_disp
                     usage: None,
                     job_id: None,
                     served_models: None,
+                    agent_session_id: None,
                     default_branch_commit: None,
                     sibling_refs: None,
                 },

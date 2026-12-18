@@ -796,6 +796,7 @@ async fn search_knowledge_sources_work_over_mcp_and_http_api() {
                 usage: None,
                 job_id: None,
                 served_models: None,
+                agent_session_id: None,
                 default_branch_commit: None,
                 sibling_refs: None,
             },

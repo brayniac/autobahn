@@ -9,6 +9,14 @@ package when that version is new.
 
 ### Added
 
+- An attempt from an `antigravity-stream-json` worker records the stream's
+  `conversation_id` as `agent_session_id` (new `attempts` column, migration
+  0026; the id only, no transcript), so `agy --conversation <id>` can resume
+  the run. Attempts recorded before this, and from other workers, have none.
+  To go back to 0.1.30, stop `autobahn-server`, run
+  `ALTER TABLE attempts DROP COLUMN agent_session_id;` and
+  `DELETE FROM _sqlx_migrations WHERE version = 26;` in `sqlite3` on the
+  database, then start 0.1.30.
 - researcher 0.9.6: `researcher serve` takes the judge's verdicts on a Unix
   socket, `<db>.write.sock` (mode 0600, not reachable from the LAN), and
   writes each batch in one transaction. `match judge` sends its verdicts there
