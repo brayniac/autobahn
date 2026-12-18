@@ -8,9 +8,10 @@ Extended 2026-12-18 by [design-serve-writes.md](design-serve-writes.md)
 hourly feedback, the owner decided that every writer a timer runs goes
 through `serve`. That doc replaces "When `serve` is down" (the fallback to
 direct writes for the rest of a run) with a retry rule, replaces the
-"Upgrades" table for protocol version 2, and answers open questions 1 to 3
-below. The table here is updated to match; the rest of this doc describes
-the AB-565 change as shipped.
+"Upgrades" table for protocol version 2, replaces `<db>.judge-lock` with
+claims per pair, and answers open questions 1 to 3 below. The table here is
+updated to match; the rest of this doc describes the AB-565 change as
+shipped.
 
 ## Goal
 
@@ -40,8 +41,9 @@ cannot take a batch, the judge writes it directly, as it does today.
 | `Db::open` | every command that opens the database, except `serve` | schema migration, `judgements_flags` index | no |
 | `serve` | always | nothing today | becomes the writer of the judge's verdicts |
 
-Why only the verdicts moved in AB-565 (the reopen conditions below were met
-on 2026-12-18; see design-serve-writes.md, "Why"):
+Why only the verdicts moved in AB-565. The reopen conditions below are not
+what moved the rest: the 2026-12-18 failures came from processes without
+this change. The owner's decision did (design-serve-writes.md, "Why"):
 
 - They are most of the write transactions: one per pair, against about 130
   progress updates and two other `runs` writes per run. The judge runs for
