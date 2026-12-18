@@ -903,7 +903,8 @@ When `serve` does not take a batch (no socket, a refused connection, no
 reply within 60 s, or a refusal), the judge writes that batch on its own
 connection and, for the rest of the run, writes each verdict directly as it
 arrives. It logs the reason once: at info level when there is no socket
-file, as on a host with no `serve`, and as a warning otherwise. Its last
+file or nothing listens on it, as on a host with no `serve` or after one
+was killed, and as a warning otherwise. Its last
 lines report how many verdicts went each way. A judge ended by a signal
 loses the verdicts it has not yet sent: at most 64, or 5 seconds of them.
 The next run judges those pairs again. `serve`
