@@ -8686,9 +8686,9 @@ and the paths it changed (for a merge commit, the paths where its tree
 differs from a clean merge of its parents). The client reads these from git
 before the branch is deleted; the server has no git access. The server
 checks that `reviewed_sha` equals the `head_sha` of a recorded review of the
-task with verdict `accept`, and stores a mismatch as a flag on the event, not a refusal, so a merge
-done by hand is still recorded. It is an event, not a table, because events
-are append-only and indexed by task already.
+task with verdict `accept`, and stores a mismatch as a flag on the event,
+not a refusal, so a merge done by hand is still recorded. It is an event,
+not a table, because events are append-only and indexed by task already.
 
 Worker:
 
@@ -8764,8 +8764,9 @@ Researcher:
 - Funnel: harvested (`papers`, global, not per profile), then per profile
   and project: judged (`judgements`), flagged (`posted`), judged by the flag
   pass, deep-read (flags with an `external_usage` row whose `source_ref`
-  starts `deep-read/`), answered relevant (`relevant` label), and actionable (tasks or
-  design changes whose first line is `From: <flag ref>`; new convention).
+  starts `deep-read/`), answered relevant (`relevant` label), and
+  actionable (tasks or design changes whose first line is `From: <flag
+  ref>`; new convention).
   The researcher-side counts come through its `/api/v1/overview`; the rest
   are tracker reads.
 - Flag acceptance rate: answered relevant over answered.
@@ -8930,10 +8931,11 @@ latency does not rise. The earlier weeks have no `task_merged` record, so
 both periods use the same proxy: a merged task is a `task_completed` event
 on a task with an accepted attempt, and merge latency runs from that accept
 review to the `task_completed` event. Four weekly values give a weak noise
-floor; a result inside it is reported as no measured change. Lead cost alone is not the criterion: it falls by
-construction once spend moves to the subagent. Stage A is a NO-GO for stage
-B if the integrator share of lead plus integrator cost is under 10%, or
-combined cost per merged task rises beyond that spread.
+floor; a result inside it is reported as no measured change. Lead cost
+alone is not the criterion: it falls by construction once spend moves to
+the subagent. Stage A is a NO-GO for stage B if the integrator share of lead
+plus integrator cost is under 10%, or combined cost per merged task rises
+beyond that spread.
 
 Ruled out: making the merge step deterministic client code with no model.
 Classifying a failure needs reading logs, and the conflicts the Integrator
@@ -8983,8 +8985,8 @@ sample of those it judged not relevant, for the agreement measure. The lead
 answers as today; the intake gate keeps a trusted reader on every accept.
 The lead step reads flags with `search_tasks` and `detail: "full"`, which
 returns no history, so the `lead-resume` change adds a `get_task` call per
-flag to read the note. Flags answered relevant go to the Planner, who files tasks with `From:
-<flag ref>`.
+flag to read the note. Flags answered relevant go to the Planner, who files
+tasks with `From: <flag ref>`.
 
 ### Experimenter and Performance Engineer
 
