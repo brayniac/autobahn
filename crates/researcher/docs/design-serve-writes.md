@@ -1,11 +1,15 @@
 # Design: every timer writer writes through `serve`
 
-Status: proposed, 2026-12-18 (AB-1530), revised after review. Design only;
-the code is split into the tasks under "Implementation tasks". It extends
-[design-write-api.md](design-write-api.md) (AB-565), which moved only the
-judge's verdicts, and replaces that doc's fallback rule ("When `serve` is
-down") and its "Upgrades" table. The socket, its path, its mode, the
-`serve` lock and `serve --read-only` stay as that doc describes them.
+Status: proposed, 2026-12-18 (AB-1530), revised after two reviews. Design
+only; the code is split into the tasks under "Implementation tasks". It
+extends [design-write-api.md](design-write-api.md) (AB-565), which moved
+only the judge's verdicts, and replaces that doc's fallback rule ("When
+`serve` is down") and its "Upgrades" table. The socket, its path, its mode,
+the `serve` lock and `serve --read-only` stay as that doc describes them.
+
+This work ships in a researcher version after 0.9.6. 0.9.6, with protocol
+version 1 and the AB-565 judge, ships in the autobahn 0.1.31 release, so
+version 1 judges and a version 1 `serve` will be deployed when this lands.
 
 ## Why
 
@@ -17,12 +21,11 @@ research VM stalled at once for 8 to 32 s (15:02:40 to 15:04:33 UTC). Every
 writer waits at most 30 s for the lock (`Db::open` sets `busy_timeout`), so
 a stall over 30 s is an error in whichever process was waiting.
 
-The VM ran a judge without the AB-565 change (0.9.6 is not released), so
-each verdict was its own transaction, and the judge also updates its `runs`
-row every 100 pairs (`judge.rs`, `update_progress(...)
-.map_err(stop_on_error)?`). 10,800 is a multiple of 100, so the failing
-write may have been that progress update or the verdict before it; the log
-line does not say which.
+The VM ran a judge without the AB-565 change, so each verdict was its own
+transaction, and the judge also updates its `runs` row every 100 pairs
+(`judge.rs`, `update_progress(...).map_err(stop_on_error)?`). 10,800 is a
+multiple of 100, so the failing write may have been that progress update or
+the verdict before it; the log line does not say which.
 
 These failures do not meet the reopen conditions of the AB-565 doc ("the
 busy-error counts ... show errors from one of them"): those are about
@@ -88,11 +91,11 @@ Judge (`judge.rs`, `write.rs`):
 
 | Operation | Arguments | Reply | Today |
 | --- | --- | --- | --- |
-| `judgements.upsert` | `rows`: up to 1,000 `VerdictRow` | `written` | `write::upsert` |
+| `judgements.upsert` | `rows`: up to 1,000 `VerdictRow` | `written`: rows sent; `kept`: of those, rows whose pair already had a verdict, which is kept (see "Two verdicts for one pair") | `write::upsert` |
 | `runs.start` | `kind`, `done`, `total`, `url`, `at` | `id`: the new `runs` row id | `runs::start` |
 | `runs.progress` | `id`, `done`, `total`, `at` | `changed`: 0 or 1 | `runs::update_progress` |
 | `runs.finish` | `id`, `done`, `total`, `status`, `at` | `changed`: 1; no such row is `invalid` | `runs::finish` |
-| `claims.take`, `claims.renew`, `claims.release` | see "Judge claims" | see there | `mirror::lock_runs(.., "judge")` |
+| `claims.take`, `claims.release` | see "Judge claims" | see there | `mirror::lock_runs(.., "judge")` |
 
 `run start` and `run finish` (`main.rs`, called by `daily.sh`) use
 `runs.start` and `runs.finish`; `run start` prints the `id` from the reply,
@@ -115,24 +118,7 @@ Digest (`digest.rs`):
 
 | Operation | Arguments | Reply | Today |
 | --- | --- | --- | --- |
-| `digested.record` | `digest`: its name, `rows`: `paper_id`, `profile`, `verdict`; `part`, `parts`, `batch` when split | `written` (0 for a part before the last) | `digest::insert` |
-
-`digested.record` is the one write whose rows must land all or none,
-because a digest's files and its rows must agree. Today the digest inserts
-in a `BEGIN IMMEDIATE` transaction, writes its files, then commits, and
-removes the files if anything fails (`digest::run`). Through `serve` it
-writes its files, then sends the rows (split into parts only above 20,000
-rows; see "Limits"):
-
-- `ok`: done.
-- A definite refusal (`invalid` or `storage`, or a direct write after
-  `schema`, `protocol` or no `serve`, that fails): nothing was recorded, so
-  the files are removed, as today.
-- Retries used up: the outcome is unknown, since the request may still be
-  in `serve`'s writer and commit later. The files are kept and `match
-  digest` exits with an error that says so. If the rows did not land, the
-  next digest reports those flags again; a flag reported twice is better
-  than a flag recorded as reported that is in no file.
+| `digested.record` | `digest`: its name, `rows`: `paper_id`, `profile`, `verdict`, at most 20,000 | `written` | `digest::insert` |
 
 Post (`post.rs`, `run_post`):
 
@@ -166,10 +152,38 @@ this request written before, its reply lost, and `serve` answers `ok` with
 both hold `<db>.post-lock`. `feedback.record` treats the unique
 `feedback_task` index the same way.
 
+### The digest's rows and files
+
+`digested.record` is the one write whose rows must land all or none,
+because a digest's files and its rows must agree. Today the digest inserts
+in a `BEGIN IMMEDIATE` transaction, writes its files, then commits, and
+removes the files if anything fails (`digest::run`). Through `serve` it
+writes its files, then sends the rows in one request:
+
+- `ok`: done.
+- A definite refusal (`invalid`, `storage`, or a direct write after
+  `schema`, `protocol` or no `serve` that fails): the files are removed,
+  but only if no earlier attempt of the same request had an unknown
+  outcome (a reply timeout, or the connection closed after the request was
+  sent). Such an attempt may still commit in `serve`'s writer, so its
+  files are kept.
+- Retries used up: the outcome is unknown. The files are kept and
+  `match digest` exits with an error that says so. If the rows did not
+  land, the next digest reports those flags again; a flag reported twice is
+  better than a flag recorded as reported that is in no file.
+
+A digest of more than 20,000 rows (about 2 MiB of JSON, under `MAX_LINE`)
+fails before it writes any file, with an error that says to run that one
+digest with `RESEARCHER_WRITES=direct`. A digest that large means weeks of
+flags unreported; it is rare enough to handle by hand.
+
 ## Protocol
 
-Protocol version 2. One JSON object per line in each direction, one request
-per connection, as in version 1.
+Protocol version 2. One JSON object per line in each direction. A write
+connection carries one request, as in version 1; a claims connection
+carries the judge's `claims.*` requests for its whole run (see "Judge
+claims"). `handle` in `write.rs` already reads requests in a loop until the
+connection closes.
 
 Request:
 
@@ -199,7 +213,7 @@ Reply: `{"ok": true, "result": {...}}`, or
 
 | `kind` | Meaning | Client |
 | --- | --- | --- |
-| `database` | `serve` did not write, and a later try may: busy or locked past its busy timeout, a request queued too long, or `serve` stopping | retry |
+| `database` | `serve` did not write, and a later try may: busy or locked past its busy timeout, a request withdrawn after 45 s in the queue, or `serve` stopping | retry |
 | `schema` | the request's, `serve`'s or the database's schema version differ | write directly |
 | `protocol` | `serve` does not know `v` or `op` | write directly |
 | `invalid` | the request is malformed, a row fails a check or a constraint, or `runs.finish` names a missing id | fail the write |
@@ -207,17 +221,22 @@ Reply: `{"ok": true, "result": {...}}`, or
 | `storage` | the database cannot be written until someone acts: disk full, I/O error, corrupt, read-only | fail the write |
 | any other | a kind a later `serve` added | fail the write |
 
+A version 2 `serve` still answers a version 1 request, a `judgements` batch
+from a 0.9.6 judge, as version 1 does, with the version 1 reply
+(`{"ok": true, "written": n}`) and version 1's error kinds.
+
 ### How `serve` maps errors
 
 Version 1 answers every write error `database` (`answer` in `write.rs`,
-the `Err(e)` arm after the write), so an error that always
-recurs would be retried for 10 minutes. Version 2 maps by the SQLite
-primary result code of the failed statement or commit:
+the `Err(e)` arm after the write), so an error that always recurs would be
+retried for 10 minutes. Version 2 maps by the SQLite primary result code of
+the failed statement or commit:
 
 | Error | `kind` | Why |
 | --- | --- | --- |
 | `SQLITE_BUSY`, `SQLITE_LOCKED` | `database` | another connection holds the lock; it passes |
-| queued over 45 s, `serve` stopping | `database` | nothing was written; a retry can be |
+| `SQLITE_PROTOCOL` | `database` | SQLite gave up retrying a WAL lock race; a later try takes it |
+| withdrawn after 45 s in the queue, `serve` stopping | `database` | nothing was written; a retry can be |
 | `SQLITE_CONSTRAINT` | `conflict` for the three operations above when it is their own unique index, else `invalid` | the same rows fail the same way every time |
 | `SQLITE_MISMATCH`, `SQLITE_TOOBIG`, `SQLITE_RANGE`, a row that fails `serve`'s checks | `invalid` | as above |
 | `SQLITE_FULL` | `storage` | recurs until space is freed; retrying holds the client for 10 minutes and writes nothing |
@@ -231,14 +250,6 @@ fixed, without a restart. The client does not write directly after
 `storage`: its own connection is on the same disk. Reopen the
 `SQLITE_IOERR` row if `serve`'s log shows I/O errors that cleared within a
 minute.
-
-A version 2 `serve` still answers a version 1 request, a `judgements` batch
-from a 0.9.6 judge, exactly as version 1 does, with the version 1 reply
-(`{"ok": true, "written": n}`). This matters only if 0.9.6 is released
-before this change: `Cargo.toml` is at 0.9.6 and the CHANGELOG lists the
-version 1 socket under Unreleased. If both ship in one release, no version 1
-peer is ever deployed, task 1 drops version 1, and the "0.9.6" rows under
-"Upgrades" do not arise.
 
 ### Limits
 
@@ -256,23 +267,19 @@ peer is ever deployed, task 1 drops version 1, and the "0.9.6" rows under
   to 10,000 papers (`stream::MAX_LIMIT`); an RSS day goes in one
   `upsert_papers` call today. A fetch killed between chunks leaves papers
   with no harvest row or cursor, which the next fetch writes again.
-- `digested.record` is not split into transactions. Its rows are about
-  100 bytes, so one request takes up to 20,000 of them. A larger digest is
-  sent in parts of 20,000 rows, each its own request with its own `id`,
-  carrying the same random `batch` id and its `part` and `parts`. `serve`
-  holds the parts in memory and writes them all in one transaction when the
-  last part arrives; the last part's reply is the write's outcome. Parts
-  not completed within 15 minutes are dropped. A digest over 200,000 rows
-  (20 MiB held in `serve`) is `invalid` before its files are written, and
-  the error says to run that one digest with `RESEARCHER_WRITES=direct`.
-  `skip_empty` and the rest of the digest are unchanged.
-- `MAX_CONNECTIONS` goes from 8 to 32. Connections are short-lived, but
-  during a stall each waiting client holds one: the daily judge's writer
-  and its claims renewal, a backfill judge's two, a digest, post and
-  feedback come to about 8. A connection over the limit is closed, which
-  the client retries.
-- `claims.take` takes up to 50,000 pairs (see "Judge claims"); its JSON is
-  well under `MAX_LINE`.
+- `digested.record` is never split; see "The digest's rows and files".
+- `MAX_CONNECTIONS` goes from 8 to 32. A write connection is short-lived,
+  but during a stall each waiting client holds one. A claims connection
+  lasts a judge run and counts against the 32; at most 16 connections may
+  hold claims, so 16 always remain for writes. A connection over the limit
+  is closed, which the client retries.
+- A `claims.take` carries one slice, at most 512 pairs (see "Judge
+  claims"); `serve` refuses one over 512 with `invalid`. Its request is
+  under 64 KiB. Its reply lists indexes into the slice, at most 512 of
+  them, about 2 KiB, well inside the 64 KiB the client reads
+  (`.take(64 * 1024)` in `send`). The slice, not the number of profiles,
+  bounds it: a take for a whole 500-paper chunk would have passed 64 KiB at
+  about 26 profiles.
 
 ## The retry rule
 
@@ -288,6 +295,7 @@ the next, so a `serve` that comes back during a run takes the next write.
 | --- | --- | --- |
 | reply `ok` | done | |
 | connect: `NotFound` (no socket file), `ConnectionRefused` (a socket left by a killed `serve`), or a socket path too long for `sockaddr_un` | no `serve` listening | write this request directly |
+| connect: `WouldBlock` (`EAGAIN`: the listen backlog is full, on Linux) | transient | wait, retry with the same `id` |
 | reply `database` | transient | wait, retry with the same `id` |
 | the attempt not done within `REPLY_TIMEOUT` (60 s), the connection closed or reset before a reply | transient | wait, retry with the same `id` |
 | reply `schema` or `protocol`, or `invalid` whose `error` starts `protocol version` (a version 1 `serve`) | `serve` cannot take it | write this request directly; warn once per run, naming `researcher-serve` |
@@ -304,9 +312,13 @@ error kind.
 
 `REPLY_TIMEOUT` bounds the whole attempt, connect included:
 `UnixStream::connect` takes no timeout, and a blocking connect to a full
-listen backlog blocks, so the client connects without blocking (or on a
-helper thread) and sets each read and write timeout to what is left of the
-60 s.
+listen backlog blocks, so the client connects without blocking and sets
+each read and write timeout to what is left of the 60 s. A non-blocking
+connect to a full backlog fails with `EAGAIN` on Linux, which is transient
+above. On macOS it fails with `ECONNREFUSED` (seen with a backlog of 1 on
+macOS during this design), which reads as no `serve` and gives a direct
+write; the research VM is Linux, and `serve` accepts within 50 ms
+(`ACCEPT_POLL`), so a full backlog means an accept loop that is stuck.
 
 The wait: 0.5 s before the first retry, doubling to at most 30 s, each wait
 scaled by a random factor from 0.75 to 1.25 so clients that failed together
@@ -324,16 +336,16 @@ before that can take `REPLY_TIMEOUT` more, so one write takes at most
 | judge `claims.*` | see "Judge claims" | |
 | `fetch`, `digest`, `run start`, `run finish` | 10 min | the daily service allows 23 h |
 | `match feedback` | 10 min for the run | the unit allows 30 min |
-| `match post`, all writes but `posted.set_task_ref` | 2 min for the run | the unit allows 10 min and the timer starts a run every 2 min |
+| `match post`, all writes but `posted.set_task_ref` | 2 min for the run, and no attempt after 3 min | the unit allows 10 min and the timer starts a run every 2 min |
 | `match post`, `posted.set_task_ref` | 180 s for each write (`REF_RETRY_FOR`), whatever the run has left | `create_task` has already run |
 
 In `match post` and `match feedback`, `RETRY_FOR` is a budget for the whole
-run, not for each write: the retry time of every write in the run adds up,
-and once the budget is spent, the next write that is refused fails at once
-and the run stops, as it stops after 3 pairs with autobahn unreachable
-(`stopped` in its report). Otherwise a `serve` that never answers would
-cost a post run minutes for each of its writes per pair and systemd would
-kill it at `TimeoutStartSec`.
+run, not for each write. All time spent in writes counts against it: every
+attempt, including writes that succeed, and every wait between attempts.
+Once the budget is spent, the next write is not attempted; it fails at
+once and the run stops, as it stops after 3 pairs with autobahn
+unreachable (`stopped` in its report). Otherwise a `serve` that never
+answers would cost a run minutes for each of its writes per pair.
 
 `posted.set_task_ref` is the exception. It is written after `create_task`
 has made the task, so a refusal there leaves a task with no ref, and the
@@ -345,14 +357,32 @@ spent; its time counts against the budget, so the run stops after it if
 the budget is gone. On the direct path (no `serve`) `set_task_ref` keeps
 `retry_busy` as it is.
 
-The bound for a post run against a `serve` that accepts and never answers:
-the budget's writes end by 2 min plus one attempt (60 s); the last pair's
-`create_task` is one autobahn request of at most 60 s (`TIMEOUT` in
-`autobahn.rs`); its `set_task_ref` takes at most 180 s plus one attempt.
-That is 8 min, inside the unit's 10 min `TimeoutStartSec` with 2 min for
-the reads, the autobahn connect and opening the database. A pair whose
-`posted.prepare` fails never calls `create_task`, so no pair can be cut
-between `create_task` and `set_task_ref` by the budget.
+A budget alone does not keep a post run inside the unit's 10 min
+`TimeoutStartSec` (`researcher-post.service`): a run of fast writes and slow
+autobahn calls could still start a pair late. So `run_post` also has a
+deadline, `POST_DEADLINE`, 3 min after it starts: no pair starts after it,
+and no write but `posted.set_task_ref` starts an attempt after it. The
+bound, with each attempt at most 60 s and each autobahn call at most 60 s
+(`TIMEOUT` in `autobahn.rs`):
+
+- A pair that creates a task: its `posted.insert` and `posted.prepare`
+  attempts start by 3:00 and end by 4:00; `create_task` ends by 5:00;
+  `posted.set_task_ref` ends by 5:00 + 180 s + 60 s = 9:00.
+- A pair recovered by `find`: `posted.stamp` ends by 4:00, `search_tasks`
+  by 5:00, `posted.set_task_ref` by 9:00. If nothing is found, the
+  `posted.prepare` before a new `create_task` cannot start after 3:00, so a
+  late pair does not reach `create_task`.
+- A raise: `posted.stamp` by 4:00, at most three autobahn calls by 7:00;
+  `posted.raise` cannot start after 3:00, so a late raise leaves the row
+  unchanged and the next run finds the task already at priority 2.
+
+So no run can be cut by the unit between `create_task` and
+`set_task_ref`. The 1 min left covers opening the database and reading the
+candidates, before `run_post` starts its clock. A pair not started by the
+deadline is posted by the next run, 2 minutes later.
+
+`match feedback` needs no deadline: each task's answer is one write, and a
+run the unit stops leaves its unread tasks to the next run.
 
 Direct writes remain only when no `serve` is listening, as the owner
 decided, with one exception the lead decided on 2026-12-18: a `serve` that
@@ -381,7 +411,7 @@ What a failed write does is what a failed direct write does today:
 | judge `runs.finish` | the run ends with the error |
 | `run start daily` | `daily.sh` goes on without a run row, as today |
 | `fetch` | `fetch` fails; `daily.sh` logs it and goes on to the judge, as today. An OAI-PMH page write that retries more than 5 min also trips `MAX_PAGE_LAG` (`harvest.rs`): the day is recorded incomplete and fetched again by the next run |
-| `digest` | after a definite refusal, the files the run wrote are removed and nothing is recorded, as today; after retries ran out, the files are kept (see "Operations each writer needs") |
+| `digest` | see "The digest's rows and files" |
 | `match post` | the pair counts as failed and is tried again by a later run |
 | `match feedback` | the task counts as failed and is read again next run |
 
@@ -407,17 +437,20 @@ Each command prints at the end of a run how many writes went through
 
 A retry can reach `serve` after the first attempt was written, when the
 reply was lost or came after `REPLY_TIMEOUT`. `serve` keeps the `id` of each
-request it wrote for 15 minutes, up to 100,000 ids, with a hash of the
+write request for 15 minutes, up to 100,000 ids, with a hash of the
 request:
 
 - An `id` it answered `ok` or `conflict` gets the stored reply and nothing
   is written again. Only those two are stored: a `database` refusal wrote
   nothing, so its `id` is forgotten and a retry is written as new.
   Storing refusals would answer every retry with the same refusal.
-- An `id` still being written makes the retry wait for that write's reply.
+- An `id` still queued or being written: the retry's connection becomes
+  the one that gets that write's reply, in place of the earlier
+  connection, whose client has given up on it.
 - An `id` with a different request hash is `invalid`.
-- `claims.*` requests are not cached: each is idempotent for its holder
-  (see "Judge claims").
+
+`claims.*` requests carry no `id` and are not cached; each is idempotent
+for its connection (see "Judge claims").
 
 The cache is in memory, so a `serve` restarted between writing a request
 and the client's retry writes it again; so does a direct write after an
@@ -433,10 +466,6 @@ operation:
 | `harvests.put` | `attempts` counts one more; it chooses the parameter order of the next cached-empty retry (`harvest.rs`), so one order is skipped |
 | `runs.start` | a second `running` row that is never finished; the runs page shows it stale once its kind's threshold passes (`runs::is_stale`) |
 
-A digest part sent again after a restart finds no staged parts for its
-`batch`; if it is the last part, `serve` answers `invalid`
-(`parts missing`), a definite refusal, and the digest removes its files.
-
 Ruled out: a durable request log, a table written in the same transaction as
 each request. It closes the two gaps above but raises `SCHEMA_VERSION`,
 which turns the `serve` path off for any `serve` not restarted after the
@@ -448,15 +477,20 @@ practice.
 - No `serve` on the host (a laptop, `serve --read-only`, the unit stopped):
   every write finds no socket and is written directly, at the cost of one
   failed `connect` per write. The first is logged at info level with the
-  socket path, once per run. A judge then takes the exclusive judge lock
-  (see "Judge claims").
+  socket path, once per run. A judge started then takes the exclusive judge
+  lock (see "No `serve` listening").
 - `serve` restarting: `serve` handles no signal, so `systemctl stop` or
   `restart` kills it and its socket file stays. Writes in the gap get
   `ConnectionRefused` and go directly; a write in flight when it stopped
   gets a closed connection and is retried. Once the new `serve` has placed
   its socket, the next write uses it. `Restart=on-failure` with
-  `RestartSec=5` makes the gap about 5 s after a crash. The judge claims
-  held in the old `serve` are lost; see "Judge claims".
+  `RestartSec=5` makes the gap about 5 s after a crash. Judges lose their
+  claims connection and take their claims again from the new `serve`; see
+  "The claims connection closes".
+- A judge that starts during that gap does not decide its lock mode on one
+  refused connect: its start probe retries `ConnectionRefused` for 60 s
+  (see "No `serve` listening"). `NotFound` is immediate: no socket file
+  means no `serve` has run on this database since it was last removed.
 - A request queued in a `serve` that is killed is not written; its client
   sees the connection close, retries, and writes directly if the socket is
   refused by then. If `serve` gains a clean stop, it must answer or drop
@@ -465,12 +499,13 @@ practice.
   still queued, and they would then land after it. (`Listener::shut`
   removes the socket without joining the connection threads today.)
 - `serve` crashing in a loop: writes alternate between direct (no socket)
-  and retries (closed connections); none is lost.
+  and retries (closed connections); none is lost. Judges stop sending model
+  requests while they cannot hold claims, and fail after 10 minutes of it.
 - `serve` up but stalled: writes wait and retry up to `RETRY_FOR`, then fail
-  as in the table above.
+  as in the table above. Claims are answered from memory and keep working.
 
-The timer commands never wait for a `serve` to appear: with no socket, they
-write directly at once.
+Apart from the judge's start probe, the timer commands never wait for a
+`serve` to appear: with no socket, they write directly at once.
 
 ## How `serve` writes
 
@@ -479,18 +514,29 @@ writer thread that owns the write connection and takes requests from a
 queue:
 
 - Connection threads parse and check a request, look up its `id`, and put
-  it on the queue. Each connection carries one request and its thread waits
-  for the reply, so the queue never holds more than `MAX_CONNECTIONS`
+  it on the queue. Each write connection carries one request and its thread
+  waits for the reply, so the queue never holds more than `MAX_CONNECTIONS`
   requests; it has no limit of its own, and there is no "queue full"
   refusal. `claims.*` requests touch no table and are answered by the
   connection thread from memory, never queued, so a stalled commit does
-  not hold up claims or their renewal.
+  not hold up claims.
 - The writer thread takes requests in order and writes each in one
   `BEGIN IMMEDIATE` transaction, after the schema checks of version 1.
-- A request that waited in the queue more than 45 s is answered `database`
-  without being written. 45 s is under the client's 60 s `REPLY_TIMEOUT`,
-  so a client usually hears the refusal instead of timing out, and the
-  writer does not spend time on requests whose clients have given up.
+- Each queued request is in one of three states: queued, taken (the writer
+  has started it) or withdrawn. The writer takes a request by moving it
+  from queued to taken and skips a withdrawn one.
+- The 45 s refusal is enforced by the connection thread, not the writer:
+  during a stalled commit the writer cannot answer anyone. The connection
+  thread waits for its reply at most 45 s from when it queued the request.
+  If the request is still queued, it moves it to withdrawn and answers
+  `database`; the request was not written, and its `id` is forgotten. If
+  the writer has taken it, the outcome is not known yet, so the connection
+  thread keeps waiting. The client times out at 60 s and retries with the
+  same `id`; the retry becomes the request's waiter (see "Replays") and
+  gets the reply when the write ends. 45 s is under the client's 60 s
+  `REPLY_TIMEOUT`, so a client usually hears the refusal instead of timing
+  out, and the writer does not spend time on requests whose clients have
+  given up.
 - `BEGIN IMMEDIATE` waits up to the busy timeout, 30 s as now, for another
   process's lock. Once all timer writers move, the only other writers are
   `mirror` runs by hand, a migration, and a direct write when no `serve` was
@@ -502,12 +548,12 @@ queue:
   `serve`'s own connection. The writer thread waits for the stalled
   statement or commit; it is not cancelled, because cancelling a commit
   mid-way gains nothing (the data is already on its way to the disk) and
-  the rows would be written again. Requests behind it age in the queue and
-  are refused at 45 s, and clients retry within their `RETRY_FOR`. If the
-  stall ends in an error, that error is mapped as in "How `serve` maps
+  the rows would be written again. Requests behind it are withdrawn at 45 s
+  and answered `database`, and clients retry within their `RETRY_FOR`. If
+  the stall ends in an error, that error is mapped as in "How `serve` maps
   errors" (`SQLITE_IOERR` is `storage`, which fails the write); if it ends
-  in success, the waiting client gets `ok`. A stall longer than a client's
-  `RETRY_FOR` fails that write.
+  in success, the request's current waiter gets `ok`. A stall longer than a
+  client's `RETRY_FOR` fails that write.
 - `serve` logs each write with its operation, row count, queue wait, lock
   wait and commit time, at warn level when the total passes 5 s. That gives
   the figure for waits below the error threshold that AB-565's open
@@ -566,7 +612,7 @@ The owner asked on 2026-12-18 for a lock per paper instead of the one
 judge lock; the lead's decision was claims handed out by `serve` and held
 in its memory. Many judges can then run on one database, with overlapping
 ranges, without judging a pair twice. No table and no schema raise: a
-claim lives only as long as the `serve` that granted it.
+claim lives only as long as the connection that took it.
 
 ### Key
 
@@ -578,107 +624,152 @@ write different rows and do not duplicate each other's model requests, so
 they must not wait on each other. Two judges whose key matches would write
 the same row, and only one of them should ask the model.
 
-### Operations
+### The claims connection
 
-All three carry `holder`: 128 random bits in hex, made once per judge run.
+A judge opens one connection to `serve` at its start and keeps it open for
+the run: its claims connection. Every `claims.*` request goes on it, and
+`serve` drops all of a connection's claims when the connection closes.
+The kernel closes a process's sockets when it exits, so the claims of a
+judge that is killed, crashes or is stopped by `timeout` in `backfill.sh`
+are free at once. There is no expiry, no renewal and no holder id.
+
+- A connection whose first request is `claims.take` is a claims connection.
+  `serve` does not apply `IDLE_TIMEOUT` (60 s, `write.rs`) to it: a judge
+  can go minutes between takes, and a judge blocked in a write retry sends
+  nothing. A write request on it is `invalid`.
+- It counts against `MAX_CONNECTIONS` (32), and at most 16 connections may
+  be claims connections. A `claims.take` that would make a 17th is
+  `invalid`, `16 judges hold claims`.
+- Verdict and `runs.*` writes keep using a new connection per request, as
+  in "The retry rule"; they do not wait behind claims.
+- A paused judge (`SIGSTOP`, `Ctrl-Z`) keeps its connection and so its
+  claims, and no other judge can judge those pairs until it resumes or
+  exits. The others defer them and fail after `CLAIM_WAIT` if it stays
+  paused (see "Pairs another judge holds").
+
+### Operations
 
 | Operation | Arguments | Reply |
 | --- | --- | --- |
-| `claims.take` | `holder`, `model`, `prompts`: list of {`profile`, `prompt`}, `papers`: list of paper ids, `pairs`: list of [paper index, prompt index], up to 50,000 | `granted`: the indexes into `pairs` now held by `holder` (already held by it counts); `held`: the rest, held by another live holder |
-| `claims.renew` | `holder` | `claims`: how many pairs `holder` holds after the renewal |
-| `claims.release` | `holder`, `pairs` as in `claims.take`, or none for all | `released` |
+| `claims.take` | `model`, `prompts`: list of {`profile`, `prompt`}, `papers`: list of paper ids, `pairs`: list of [paper index, prompt index], at most 512 | `granted`: indexes into `pairs` now held by this connection (already held by it counts); `held`: the rest, held by another connection |
+| `claims.release` | `pairs` as in `claims.take` | `released` |
 
-Each claim expires `CLAIM_TTL` (10 min) after it was taken or last renewed.
-`serve` drops expired claims when it next looks at their keys. A claim held
-by an expired holder counts as free in `claims.take`. `serve` refuses a
-take that would give one holder over 200,000 claims with `invalid`.
+Both are idempotent for their connection: a `claims.take` sent twice
+grants the same pairs, and a `claims.release` of pairs not held releases
+nothing. `serve` refuses a take that would leave one connection holding
+over 1,024 claims with `invalid`; a judge holds at most one slice. The
+start probe is a `claims.take` with no pairs.
 
-All three are idempotent for their holder, so they skip the request-id
-cache and are retried with the retry rule. A `claims.take` that comes
-twice grants the same pairs; a `claims.release` of pairs not held releases
-nothing.
-
-### The claim batch
+### Slices
 
 The window path reads `CHUNK_PAPERS` (500) papers at a time
 (`window_chunk`) and turns them into jobs with `pending`, which drops
-pairs already judged; the `--labels` path builds its jobs from the file.
-Claims fit between the two:
+pairs already judged; the `--labels` path builds its jobs from the file and
+drops judged pairs with `done`. Claims are taken in slices of at most 512
+of those pending pairs, in `pending`'s order:
 
 1. Read the chunk and compute `pending`, then apply `--limit` as today.
-2. Send `claims.take` for the chunk's pending pairs: at most 500 papers
-   times the number of profiles. With 100 profiles that is 50,000 pairs,
-   the request's limit; a chunk with more is sent as several takes.
+2. Send `claims.take` for the next slice.
 3. Check `done` again for the granted pairs: another judge may have
    written and released a pair between step 1 and step 2. Release those.
 4. Judge the granted pairs (`run_jobs`). Keep the `held` pairs as
    deferred.
-5. When `run_jobs` returns and its final flush is written, release the
-   chunk's claims: a written verdict makes `done` true for everyone, and a
-   pair whose request failed is free for another judge to try.
+5. Flush the buffer, so the slice's verdicts are committed, then send
+   `claims.release` for the slice: a written verdict makes `done` true for
+   everyone, and a pair whose request failed is free for another judge to
+   try.
 
-A `--labels` run takes claims for its pairs in slices of 500, in file
-order, and goes through the same steps. Labels runs no longer take the
-exclusive lock as the first version of this doc recommended: claims cover
-them, and a labels run beside the daily run is a normal case.
+A slice, not a chunk, because a chunk over 17 profiles is 8,500 pairs:
+about 75 min at 1.9 pairs/s (the daily rate in design-realtime.md) and up
+to 3.8 h at the 0.62 pairs/s that the README's 60-day estimate implies
+(535,000 pairs in about 10 days). Another judge that wants those pairs
+waits that long. A slice of 512 takes 4.5 to 6 min at 1.4 to 1.9 pairs/s
+and about 14 min at 0.62 pairs/s. The judge's workers drain at the end of each
+slice, which costs at most one request per worker per slice.
 
-### Renewal
+A `--labels` run takes claims for its pairs the same way, in file order.
+Labels runs share the lock with claims judges: claims cover them, and a
+labels run beside the daily run is a normal case.
 
-A connection carries one request, so a claim cannot end with a
-connection. While a judge holds claims, a renewal thread sends
-`claims.renew` every 2 minutes, each a new connection, independent of the
-main thread, which may be blocked in a write retry. The renewal is retried
-with the retry rule for at most 2 minutes, so the next one starts on time.
-With `CLAIM_TTL` 10 minutes, a judge's claims survive 4 failed renewals,
-about 8 minutes of `serve` not answering; claims are answered from memory,
-outside the writer thread, so a stalled commit does not stop them.
+A failed `claims.release` is one attempt and is not retried: the claims
+stay with the connection, and the judge closes the connection at the end
+of its run, which frees them.
 
-`CLAIM_TTL` sets how long a dead judge's pairs stay blocked. 10 minutes is
-5 renewal intervals, and short beside a judge run of hours.
+### The claims connection closes
 
-### Release and a killed judge
+When the claims connection closes or resets during a run, or a take on it
+gets no reply within `REPLY_TIMEOUT`, the judge's claims are gone (a
+`serve` restart, a killed `serve`). The judge stops sending model requests:
+its main thread waits, and its workers finish their current request and
+block. It opens a new claims connection and sends `claims.take` for the
+current slice's pairs not yet in the buffer or written, then resumes with
+what is granted; pairs now `held` by another judge move to the deferred
+list. Requests already in flight finish and are written, so a pair may be
+judged by two judges here (see "Two verdicts for one pair").
 
-The judge releases a chunk's claims after step 5, and all of its claims
-(`claims.release` with no `pairs`) when the run ends, whether it succeeded,
-stopped or failed. A judge killed by a signal or a crash releases nothing;
-its renewals stop and its claims expire `CLAIM_TTL` after the last one.
+What each outcome of a `claims.take` during the run does, the reconnect's
+included:
+
+| Outcome | Action |
+| --- | --- |
+| `ok` | carry on with `granted`; `held` pairs are deferred |
+| connection closed or reset, no reply within `REPLY_TIMEOUT`, `database`, connect `WouldBlock` | reconnect and take again, with the retry rule's backoff, for up to 10 min |
+| connect `NotFound` or `ConnectionRefused` | the same: retried for up to 10 min, which covers a restart's 5 s and a crash loop |
+| `schema`, `protocol` or a version 1 `invalid` (a `serve` of another version started during the run) | the run stops: no claims can be had from this `serve` |
+| `invalid` (`16 judges hold claims` included), `storage`, unknown kind, malformed reply | the run stops |
+| 10 min of retries used up | the run stops |
+
+A run that stops here ends as a failed write does: its buffered verdicts
+are flushed with the retry rule (a `serve` that went away gets them
+directly), `runs.finish` records `failed`, and the command exits with the
+error. It does not go on judging without claims beside a shared lock,
+which would let it judge pairs another judge holds.
 
 ### Pairs another judge holds
 
 A judge must not report success while pairs in its range are unjudged
-because the judge that held them died. So:
+because the judge that held them stopped without judging them. So:
 
 1. It skips `held` pairs and goes on with the rest of its range.
 2. After its range, it goes back over the deferred pairs, at most once a
-   minute: drop those now `done`, send `claims.take` for the rest, and
-   judge what is granted, through the same steps.
-3. It waits while some deferred pair is still held. A live holder renews
-   its claims, so it will judge or release them; a dead holder's claims
-   expire within `CLAIM_TTL`, and the next take grants them.
-4. The wait is capped at `CLAIM_WAIT` (2 hours from the end of the range,
-   a constant, settable for tests). Pairs still held then are counted as
-   `held` in the report. The run finishes with status `failed` and the
-   command exits with an error that names the count and says another judge
-   holds them, as it does today for failed requests (`r.failed > 0` in
-   `main.rs`). It does not report success.
-
-A judge waits on a live holder only when ranges overlap, and then for at
-most the rest of the other judge's chunk. The cap exists for a holder that
-renews but makes no progress.
+   minute: drop those now `done`, send `claims.take` for the rest in
+   slices, and judge what is granted, through the same steps.
+3. It waits while some deferred pair is still held. A live holder judges
+   and releases them slice by slice; a dead holder's claims are freed when
+   its connection closes, and the next take grants them.
+4. The wait ends with an error after `CLAIM_WAIT` (1 h, a constant,
+   settable for tests) in which the number of deferred pairs did not fall.
+   The clock restarts whenever the number falls, so a slow holder that
+   finishes a slice every 14 min never fails the other run; a paused or
+   hung holder does. Pairs still held then are counted as `held` in the
+   report. The run finishes with status `failed` and the command exits with
+   an error that names the count and says another judge holds them, as it
+   does today for failed requests (`r.failed > 0` in `main.rs`).
+5. A run that stopped after `MAX_CONSECUTIVE_FAILURES` (10) failed requests
+   (`report.stopped`) skips the wait: its model is failing, and judging the
+   deferred pairs would fail too. It reports them as `held`.
 
 The judge logs, once a minute while it waits, how many pairs it is waiting
 for. The runs row's `total` still counts held pairs, so the runs page shows
 the run unfinished while it waits.
 
-### A `serve` restart
+### Two verdicts for one pair
 
-A restart loses every claim. Duplicate model requests are acceptable then:
-the verdict upsert is idempotent (`write::upsert`, `ON CONFLICT ... DO
-UPDATE`). A judge learns of it when `claims.renew` answers a count of 0
-while it holds claims; it then sends `claims.take` for its current chunk's
-unjudged pairs to restore them, and goes on judging every pair it had,
-whatever the take answers. Deferred pairs are taken again in their next
-pass, which the new `serve` grants.
+The verdict upsert today is last write wins, not idempotent between judges:
+`write::upsert` ends `ON CONFLICT ... DO UPDATE`, so a second judge's
+verdict for the same pair replaces the first. Under the judge lock no
+second verdict could arrive, since `pending` skips judged pairs and no path
+judges a judged pair again (the `--labels` path checks `done` too). With
+claims, a second verdict arrives only when two judges judged one pair
+around a lost claims connection.
+
+The first verdict is kept: the upsert becomes `ON CONFLICT ... DO NOTHING`,
+on the direct path and in `serve`, and the reply counts the rows kept in
+`kept`. The first verdict may already be in a digest or behind a posted
+task; a second answer from the same model and prompt is noise from the
+model, not new information, and replacing it would change the verdict
+`match post` raises on. A replay of the same judge's own batch stores the
+same values either way.
 
 ### No `serve` listening
 
@@ -686,14 +777,18 @@ Without `serve` there are no claims, and a judge needs the exclusive file
 lock as today. Both kinds of judge use the same file, `<db>.judge-lock`,
 with two lock modes:
 
-- At its start, a judge sends `claims.take` with no pairs. `ok` means
-  claims work: it takes the lock shared (`File::try_lock_shared`) for the
-  whole run. Shared holders do not exclude each other.
-- No `serve` listening (as in "The retry rule"), or `schema` or `protocol`:
-  it takes the lock exclusive (`File::try_lock`), as today, and judges
-  without claims.
-- A transient outcome is retried with the retry rule for 10 minutes; then
-  the run fails before its first request.
+- At its start, a judge opens its claims connection and sends the start
+  probe. `ok` means claims work: it takes the lock shared
+  (`File::try_lock_shared`) for the whole run. Shared holders do not
+  exclude each other.
+- `NotFound`, or `schema` or `protocol`: it takes the lock exclusive
+  (`File::try_lock`), as today, and judges without claims.
+- `ConnectionRefused`: retried with the retry rule's backoff for 60 s
+  before it counts as no `serve`, so a judge that starts while `serve`
+  restarts does not hold the exclusive lock for its whole run. Then it
+  takes the lock exclusive.
+- Another transient outcome is retried for 10 minutes; then the run fails
+  before its first request. `invalid` or `storage` fails it at once.
 - Either lock already held in a conflicting mode is an error at once, as
   today: `another judge run is using this database`.
 
@@ -703,11 +798,8 @@ A judge never changes its lock mode during a run:
   lock, so no claims judge can start until it ends. Its writes go through
   the new `serve`; it takes no claims, since nothing can contend with it.
 - `serve` stops during a claims run: the shared lock still excludes any
-  judge that would take it exclusive. Claims judges already running get no
-  socket for `claims.take` and `claims.renew`; they go on judging without
-  claims, log a warning once, and take claims again when `serve` answers.
-  Two claims judges may then ask the model for the same pair, the same
-  accepted cost as a restart.
+  judge that would take it exclusive. Claims judges wait for `serve` as in
+  "The claims connection closes" and stop after 10 minutes without it.
 - A judge from before this change takes the lock exclusive, so it and a
   claims judge exclude each other during an upgrade.
 
@@ -724,7 +816,7 @@ This change raises `PROTOCOL` to 2 and does not raise `SCHEMA_VERSION`.
 | New client, `serve` older than 0.9.6 | no socket: written directly; a new judge takes the exclusive lock |
 | Later, a `SCHEMA_VERSION` raise with `serve` not restarted | `schema`: written directly, one warning |
 | `serve` started on a database at an older schema | exits; systemd starts it every 5 s until a command migrates the database (design-write-api.md, "Upgrades"); writes go directly until then |
-| Downgrade to 0.9.6 | the old `serve` and clients speak version 1; old judges take the lock exclusive |
+| Downgrade to 0.9.6 | the old `serve` and clients speak version 1; old judges take the lock exclusive. A new claims judge still running gets `protocol version 2, not 1` on its reconnect and stops |
 
 Units are not restarted on upgrade today: `Cargo.toml` sets
 `restart-after-upgrade = false` for every unit, `researcher-serve`
@@ -739,11 +831,11 @@ reboot, which answers AB-565's open question 3.
 
 A run in flight during the upgrade keeps its old binary; if it is a 0.9.6
 judge, its batches go to the new `serve` as version 1. A claims judge in
-flight loses its claims in the restart (see "A `serve` restart"). If a
-release raises `SCHEMA_VERSION`, the restarted `serve` exits until a
-command migrates the database; the post timer runs every 2 minutes, so
-`serve` is back within about 2 minutes and the writes in between go
-directly.
+flight loses its claims in the restart and takes them again (see "The
+claims connection closes"). If a release raises `SCHEMA_VERSION`, the
+restarted `serve` exits until a command migrates the database; the post
+timer runs every 2 minutes, so `serve` is back within about 2 minutes and
+the writes in between go directly.
 
 Order: install the package; its postinst restarts `serve`. Nothing else is
 needed, and the order of the timers does not matter.
@@ -791,8 +883,8 @@ Each is one worker's task. Task 1 comes first; task 2 depends on it; tasks
 3, 4 and 5 depend on task 2 and not on each other; task 6 goes last.
 Tasks 1 and 2 ship in one release (task 1's restart without task 2's
 client changes nothing, and task 2 without task 1's restart writes
-directly until a reboot). Every task runs the gates:
-`cargo fmt --all -- --check`,
+directly until a reboot), a researcher version after 0.9.6. Every task
+runs the gates: `cargo fmt --all -- --check`,
 `cargo clippy --locked --workspace --all-targets -- -D warnings` and
 `cargo test -p researcher`, and mutation-checks each new test (break the
 code it covers, see it fail, restore).
@@ -801,11 +893,11 @@ code it covers, see it fail, restore).
 
 - `write.rs`, `serve` side: the version 2 request and reply, the `op`
   dispatch with `judgements.upsert`, `runs.start`, `runs.progress` and
-  `runs.finish` (each one function shared with the direct path), the error
-  mapping table, the writer thread and its queue with the 45 s refusal,
-  the request-id cache, `MAX_CONNECTIONS` 32, the per-write log line.
-  Version 1 requests still answered, only if 0.9.6 has been released (see
-  "Protocol").
+  `runs.finish` (each one function shared with the direct path), version 1
+  requests answered as before, the error mapping table, the writer thread
+  and its queue with the 45 s withdrawal by the connection thread, the
+  request-id cache with a retry taking over as waiter, `MAX_CONNECTIONS`
+  32, the per-write log line.
 - `Cargo.toml`: `restart-after-upgrade = true` for `researcher-serve`
   only, and the comment above the units and the package's extended
   description, which both say no unit is restarted by the package.
@@ -814,12 +906,18 @@ Acceptance: `cargo test -p researcher --test write` passes, with new tests
 that send raw lines (`send_raw`) and each fail without the code they cover:
 
 - each operation of this task written and answered with its `result`;
+- a version 1 request (`v: 1`, a `judgements` batch) to the version 2
+  `serve` is written and answered in the version 1 shape;
 - the same `id` sent twice: one row in `runs`, the second reply equal to
   the first; a different request under that `id` is `invalid`;
 - a `database` refusal (a second connection holding `BEGIN IMMEDIATE`
   past a shortened busy timeout) is not cached: the retry is written;
-- a request held in the queue past a shortened 45 s is answered `database`
-  and not written;
+- a request held in the queue behind a write blocked by a test hook, past
+  a shortened 45 s, is answered `database` and never written once the hook
+  lets go;
+- a request the writer has taken, held by a test hook past the shortened
+  45 s: no refusal; a second connection with the same `id` gets the `ok`
+  when the hook lets go, and the row is written once;
 - a constraint failure is `invalid` and a `failing_inserts`-style trigger
   is not `database`; a full-disk error injected through a test hook is
   `storage`;
@@ -842,8 +940,9 @@ before release, not the worker.
 
 - `write.rs`, client side: one function that sends an operation and
   applies the retry rule, with `RETRY_FOR`, `REPLY_TIMEOUT` and the backoff
-  parameters settable by tests; the attempt bounded as a whole; the socket
-  path length checked before connecting.
+  parameters settable by tests; a non-blocking connect with `WouldBlock`
+  classed transient; the attempt bounded as a whole; the socket path length
+  checked before connecting.
 - Judge: verdicts and `runs.start`/`progress`/`finish` through it; the
   `fell_back` state removed; a failed progress update is a warning; no
   retry after a write has used up its retries (see "The retry rule").
@@ -868,8 +967,6 @@ that each fail without the code they cover:
   directly;
 - a socket path longer than `sockaddr_un` allows: written directly, info
   level;
-- if version 1 is kept, a version 1 request to a version 2 `serve` is
-  written and answered in the version 1 shape;
 - a progress update that fails does not end the run;
 - `run start` through `serve` prints the id of the row `serve` wrote.
 
@@ -888,13 +985,18 @@ parses the id `run start` prints).
 
 ### 3. Judge claims
 
-- `serve`: `claims.take`, `claims.renew` and `claims.release`, answered by
-  the connection thread from an in-memory map, with `CLAIM_TTL` settable
-  by tests.
-- Judge: the start probe and the shared or exclusive `<db>.judge-lock`;
-  the claim batch per chunk and per 500 labels; the renewal thread;
-  deferred pairs and `CLAIM_WAIT`; the `held` count in the report and the
-  error; the re-take after a renewal reports 0 claims.
+- `serve`: `claims.take` and `claims.release`, answered by the connection
+  thread from an in-memory map keyed by pair, each claim owned by a
+  connection and dropped when it closes; claims connections exempt from
+  `IDLE_TIMEOUT` and capped at 16; the 512-pair and 1,024-claim limits.
+- Judge: the claims connection and its start probe, with
+  `ConnectionRefused` retried for 60 s; the shared or exclusive
+  `<db>.judge-lock`; slices of 512 per chunk and per labels file, released
+  after their flush; the reconnect and re-take with the outcomes table;
+  deferred pairs and `CLAIM_WAIT` restarting when the deferred count
+  falls, skipped after `report.stopped`; the `held` count in the report
+  and the error.
+- `write::upsert`: `ON CONFLICT ... DO NOTHING`, with `kept` in the reply.
 
 Acceptance: `cargo test -p researcher --test write` passes with new tests
 that each fail without the code they cover:
@@ -904,33 +1006,45 @@ that each fail without the code they cover:
   pair requested twice;
 - the same with two different models: both judge every pair and neither
   waits;
-- a judge killed (its holder's renewals stopped) holding claims: a second
-  judge over the same range waits, takes the pairs after a shortened
-  `CLAIM_TTL`, judges them and reports success;
-- a holder that renews and never judges: the second judge ends after a
-  shortened `CLAIM_WAIT` with an error naming the held count, and its runs
-  row is `failed`;
-- `serve` restarted while two judges run: both finish, every pair judged;
+- a judge killed while holding a slice (its process ends, so its claims
+  connection closes): a second judge over the same range takes those pairs
+  at its next pass, judges them and reports success;
+- a holder that keeps its connection open and never judges: the second
+  judge ends after a shortened `CLAIM_WAIT` with an error naming the held
+  count, and its runs row is `failed`; a holder that releases a slice
+  within each shortened `CLAIM_WAIT` does not fail it;
+- a claims connection left idle past a shortened `IDLE_TIMEOUT` keeps its
+  claims;
+- `serve` restarted while two judges run: both reconnect, finish, and
+  every pair is judged; a pair judged by both keeps the first verdict;
+- `serve` stopped for longer than a shortened 10 min while a claims judge
+  runs: the judge sends no model request after the stop, and its run ends
+  `failed`;
 - no `serve`: a judge takes the lock exclusive, and a second judge started
   while it runs fails with `another judge run is using this database`; a
   claims judge running makes a no-`serve` judge fail the same way;
+- a judge started against a socket that refuses for less than the
+  shortened 60 s, then a `serve`: it takes the lock shared;
 - a `--labels` run beside a window run over the same papers: no pair
   requested twice.
 
 Existing tests that change: none expected; `mirror::lock_runs` keeps its
-exclusive behaviour for its other callers.
+exclusive behaviour for its other callers. A test that writes one pair
+twice through `write::upsert` and expects the second verdict, if any is
+found, now expects the first.
 
 ### 4. `match post`, `match feedback` and `match digest`
 
 - The `posted.*`, `feedback.record` and `digested.record` operations, with
-  `same: true`, `conflict` and the digest parts as above. `create_task` is
-  still never called when `posted.insert` answers `conflict`.
-- `match digest` writes its files, then sends `digested.record`, removes
-  the files after a definite refusal and keeps them after retries ran out;
-  it waits up to 10 minutes for `<db>.digest-lock`.
-- The run budgets: 2 min for post, 10 min for feedback;
-  `posted.set_task_ref` with its own 180 s through `serve`, and
-  `retry_busy` kept on the direct path.
+  `same: true` and `conflict` as above. `create_task` is still never
+  called when `posted.insert` answers `conflict`.
+- `match digest` refuses over 20,000 rows before writing a file, writes its
+  files, then sends `digested.record`, removes the files after a definite
+  refusal only when no attempt had an unknown outcome, and keeps them
+  otherwise; it waits up to 10 minutes for `<db>.digest-lock`.
+- The run budgets, counting all time in writes: 2 min for post, 10 min for
+  feedback; post's `POST_DEADLINE` of 3 min; `posted.set_task_ref` with its
+  own 180 s through `serve`, and `retry_busy` kept on the direct path.
 
 Acceptance: `cargo test -p researcher --test autobahn` and
 `cargo test -p researcher --lib digest` pass, with new tests (in
@@ -942,13 +1056,18 @@ Acceptance: `cargo test -p researcher --test autobahn` and
 - run `match post` against a listener that never answers, with a shortened
   run budget: the run stops once the budget is spent, and a pair whose
   `create_task` ran still gets its full `set_task_ref` retry;
+- run `match post` with a fake clock past a shortened `POST_DEADLINE`: no
+  pair starts after it, no `posted.prepare` is attempted after it, and a
+  pair whose `create_task` ran before it gets its `set_task_ref`;
 - replay a `posted.insert` and a `feedback.record` after the `id` cache is
   cleared (a restarted listener): `same: true`, and a differing row is
   `conflict`;
 - refuse `digested.record` with `invalid` and find the digest files
   removed; time it out and find the files kept and the command failed;
-- a digest of 45,000 rows in three parts: all recorded in one transaction;
-  a restart before the last part: `invalid`, files removed;
+  time out the first attempt, refuse the retry with `invalid`, and find the
+  files kept;
+- a digest of 20,001 rows fails with the `RESEARCHER_WRITES=direct`
+  message and writes no file;
 - run two `match digest` at once: both finish, the second after the first;
   a lock held past a shortened wait fails with the lock error.
 
@@ -990,14 +1109,29 @@ the tests that call `Db::upsert_records`, `Db::store_listed_sets` or
 ### 6. Documentation
 
 - README: what goes through `serve`, `RESEARCHER_WRITES`, judge claims and
-  the shared judge lock, the upgrade paragraph; the unit comments;
+  the shared judge lock, the upgrade paragraph; the judge-lock text in the
+  daily section (a hand run "holds the judge lock", `match judge` failing
+  when another judge holds `<db>.judge-lock`) and the backfill section
+  (the lock held one day at a time, and a judge failing on the lock ending
+  the walk), which become false; the unit comments;
   `match judge --help` (the lock and `--writes` text in `main.rs`);
   CHANGELOG entries for each task that has none.
+- `scripts/backfill.sh`: the header paragraph that says a judge failing on
+  the lock ends the walk and that the lock is released while each day's
+  digest runs. The code that ends the walk on that error stays: a judge
+  with no `serve` still takes the lock exclusive and still meets it.
+- `docs/design-realtime.md`, the paragraph in its `match post` section
+  that says `record` updates the verdict in place only in a race
+  `<db>.judge-lock` prevents: claims make the race rare, not impossible,
+  and the first verdict is now kept.
 
 Acceptance: `bash crates/researcher/tests/scripts.sh` and
-`.autobahn/pre-handoff` pass, and
+`.autobahn/pre-handoff` pass,
 `cargo run -p researcher -- match judge --help` shows the shared and
-exclusive judge lock and the new `--writes` text.
+exclusive judge lock and the new `--writes` text, and
+`grep -n 'judge-lock' crates/researcher/README.md
+crates/researcher/docs/design-realtime.md crates/researcher/scripts/backfill.sh`
+shows no sentence that says a second judge fails while `serve` runs.
 
 ## Open questions
 

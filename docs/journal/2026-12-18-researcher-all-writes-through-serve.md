@@ -60,9 +60,14 @@ design is the owner's decision below.
   `src/write.rs`). Each write is decided on its own: a `database` refusal,
   a reply timeout or a closed connection is retried with the same request
   id, waiting 0.5 s doubling to 30 s with jitter, for up to `RETRY_FOR`
-  (10 min; 3 min for `match post`; no retry for the judge's progress
-  updates). Only `NotFound` or `ConnectionRefused` on the socket gives a
-  direct write. Same rule for every writer that moves.
+  (10 min; no retry for the judge's progress updates). `match post` and
+  `match feedback` have a budget per run instead (2 min and 10 min), which
+  counts all time spent in writes. A direct write follows only no `serve`
+  listening (`NotFound`, `ConnectionRefused`, a socket path too long to
+  bind) or a `serve` that answers `schema` or `protocol`. Same rule for
+  every writer that moves. `EAGAIN` from a non-blocking connect to a full
+  backlog (Linux) is transient; macOS answers `ECONNREFUSED`, checked with
+  a backlog of 1 during the third revision, and so writes directly.
 - A `serve` answering `schema` or `protocol` gets a direct write: it is
   listening but cannot take the write until restarted. The lead decided
   this on 2026-12-18. The package will try-restart `researcher-serve` on
@@ -73,25 +78,47 @@ design is the owner's decision below.
   owner asked on 2026-12-18 why not a lock per paper; the lead decided on
   claims handed out by `serve`. The key is the `judgements` primary key
   (paper, profile, model, prompt hash), so judges of different models or
-  prompts never wait on each other. A judge claims each 500-paper chunk's
-  pending pairs, renews every 2 min (claims expire after 10 min), releases
-  after the chunk's verdicts are written, defers pairs another judge holds
-  and comes back for them, and fails rather than reports success if they
-  are still held after 2 h. A `serve` restart loses the claims; duplicate
-  model requests are accepted then, because the upsert is idempotent.
-  `<db>.judge-lock` is taken shared by a claims judge and exclusive by a
-  judge with no `serve`, so the two kinds exclude each other; a judge
-  never changes mode during a run. `--labels` runs use claims too.
+  prompts never wait on each other. `<db>.judge-lock` is taken shared by a
+  claims judge and exclusive by a judge with no `serve`, so the two kinds
+  exclude each other; a judge never changes mode during a run. `--labels`
+  runs use claims too.
+- Claims live on one connection per judge that stays open for the run, and
+  `serve` drops them when it closes (lead, after the review of 74b885a6).
+  This replaced claims with a 10 min expiry renewed every 2 min: the kernel
+  closes a dead process's socket at once, so the expiry, the renewal
+  thread and the wait after a killed judge go. A claims connection is
+  exempt from `IDLE_TIMEOUT`, counts against `MAX_CONNECTIONS` (32), and at
+  most 16 may exist. A paused judge keeps its claims. When the connection
+  closes mid-run, the judge stops sending model requests, reconnects and
+  takes its slice again, for up to 10 min, then stops the run.
+- Claims are taken in slices of at most 512 pairs and released after the
+  slice's verdicts are committed, replacing a claim per 500-paper chunk: a
+  chunk over 17 profiles is 8,500 pairs, 75 min to 3.8 h of judging, and a
+  reply for a whole chunk passes the client's 64 KiB reply limit at about
+  26 profiles.
+- A judge waiting for pairs another judge holds fails after 1 h in which
+  the number it waits for did not fall (replacing a 2 h cap from the end
+  of its range), so a slow holder never fails it. A run stopped after 10
+  failed requests skips the wait.
+- A second verdict for a pair keeps the first (`ON CONFLICT DO NOTHING`).
+  The upsert was last write wins, which the earlier revision called
+  idempotent; the first verdict may already be in a digest or behind a
+  posted task.
+- A judge's start probe retries `ConnectionRefused` for 60 s, so a judge
+  started during a `serve` restart does not take the exclusive lock for its
+  whole run.
 - `serve` maps errors by SQLite result code: busy, locked, a request queued
   over 45 s and stopping are `database` (retried); constraint and
   validation errors are `invalid`; `SQLITE_FULL`, `SQLITE_IOERR`,
   `SQLITE_CORRUPT` and the like are a new `storage` kind, which fails the
   write at once with no direct write. Version 1 maps every write error to
   `database` (`answer` in `write.rs`).
-- `match post` has a 2 min retry budget per run for all writes but
+- `match post` has a 2 min budget per run for all writes but
   `posted.set_task_ref`, which keeps its own 180 s (`REF_RETRY_FOR`)
-  because `create_task` has already run. Worst case against a hung
-  `serve`: 8 min, inside the unit's 10 min.
+  because `create_task` has already run. A deadline 3 min into the run
+  stops new pairs and every write attempt but `set_task_ref`, so a run ends
+  within 9 min and the unit's 10 min cannot cut it between `create_task`
+  and `set_task_ref`.
 - The disk stalls are handled separately; this design survives them but
   does not remove them.
 - `serve` keeps each request id for 15 minutes so a retry after a lost reply
@@ -101,16 +128,26 @@ design is the owner's decision below.
 - Protocol version 2 with an operation name per request; `SCHEMA_VERSION`
   unchanged. Every version 2 request carries an empty `judgements` field so
   a 0.9.6 `serve` parses it and answers `protocol version 2, not 1`, which
-  the client treats as a version skew. A version 2 `serve` still takes the
-  0.9.6 judge's version 1 batches.
+  the client treats as a version skew. A version 2 `serve` takes the 0.9.6
+  judge's version 1 batches unconditionally: 0.9.6 ships in the autobahn
+  0.1.31 release (PR #241), so version 1 peers will be deployed, and this
+  work ships in a later researcher version.
+- A `digested.record` is one request of at most 20,000 rows; a larger
+  digest fails before it writes a file and names
+  `RESEARCHER_WRITES=direct`. Committing a digest in parts, in the second
+  revision, was dropped. The digest removes its files after a definite
+  refusal only if no attempt had an unknown outcome.
 - `MAX_ROWS` (1,000) and `MAX_LINE` (4 MiB) stay; the client splits writes
   at 1,000 rows or 1 MiB of JSON, with the stream cursor only in the last
   chunk. `MAX_CONNECTIONS` goes from 8 to 32.
 - `serve` writes from one thread; its queue is bounded by the 32
-  connections, since each carries one request. A request queued over 45 s
-  is refused unwritten, so stalls show as retried refusals and are logged
-  with their queue, lock and commit times. Claims are answered from memory
-  outside the writer thread.
+  connections, since each write connection carries one request. The
+  connection thread, not the writer, withdraws a request still queued
+  after 45 s and answers `database`; one the writer has taken is waited
+  for, and a retry with its `id` takes over as the waiter. Stalls show as
+  retried refusals and are logged with their queue, lock and commit times.
+  Claims are answered from memory outside the writer thread.
+  `SQLITE_PROTOCOL` maps to `database`.
 
 ## Ruled out
 
@@ -119,6 +156,12 @@ design is the owner's decision below.
   rows or double-counted harvest attempts appear.
 - Group commit of queued requests in `serve`. Reopen if queue waits show
   requests waiting behind each other outside stalls.
+- Claims with an expiry and renewals: more states than a held connection,
+  for the same result. Reopen if a judge cannot keep one connection open
+  for its run.
+- Committing a digest in parts held in `serve`: a lost reply or one part
+  written directly leaves rows recorded for files that were removed.
+  Reopen if digests over 20,000 rows become routine.
 - Keeping AB-565's fallback to direct writes for the rest of a run: it puts
   direct writers beside a listening `serve`, against the owner's decision.
   The AB-565 review's concern, that retrying a hung `serve` costs
@@ -178,14 +221,43 @@ A second review (of b7fc2ff6) found, and the revision answers:
   bounded as a whole by 60 s.
 - A queue of 256 cannot fill with 32 connections; the 45 s refusal and the
   connection cap are the bounds.
-- A digest over 20,000 rows failed on every run; it is now sent in parts
-  that `serve` commits in one transaction.
+- A digest over 20,000 rows failed on every run; it was then sent in
+  parts that `serve` commits in one transaction (dropped in the third
+  revision, below).
 - The wait for `<db>.digest-lock` is bounded at 10 min.
 - `runs.finish` with no retry only after a write ran out of retries.
 - `dpkg-deb` is not on the workers' Macs; the package check uses `ar x`
   and `tar`.
 - The tasks are split: `serve` side, client side, claims, post/feedback/
   digest, fetch, documentation; each names the existing tests that change.
+
+A third review (of 74b885a6) found four blocking problems and twelve
+smaller ones; the lead's decisions on them are above, and the revision
+answers:
+
+- A claim per 500-paper chunk held other judges for hours and its reply
+  could pass the client's 64 KiB limit; slices of 512.
+- Expiring, renewed claims added a thread and states a held connection
+  does not need; claims on one connection.
+- A digest committed in parts could leave rows for removed files; parts
+  dropped.
+- Version 1 support was conditional on a release that is now certain.
+- A judge starting during a `serve` restart took the exclusive lock for
+  its whole run; the start probe retries `ConnectionRefused` for 60 s.
+- The outcomes of a mid-run `claims.take` were not stated; the doc has a
+  table, and a failed release is one attempt.
+- The verdict upsert was called idempotent between judges; it is last
+  write wins, and the first verdict is now kept. Task 6 updates
+  `design-realtime.md`, the `backfill.sh` header and the README, which
+  describe the judge lock.
+- The writer thread cannot answer during a stalled commit; the connection
+  thread enforces the 45 s refusal.
+- A non-blocking connect to a full backlog returns `EAGAIN` on Linux;
+  transient.
+- Post's budget did not bound a run inside the unit's 10 min; it counts
+  all write time, and a 3 min deadline stops new pairs.
+- `SQLITE_PROTOCOL` is `database`.
+- This entry was stale on post's budget and on when writes go direct.
 
 ## Left to do
 
