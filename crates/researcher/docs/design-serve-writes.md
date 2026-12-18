@@ -69,10 +69,12 @@ from `run start daily` in `daily.sh`.
 `Db::open` stays direct: the migration must run in the first command that
 opens the database (design-write-api.md, "Upgrades"). After the migration
 it runs `CREATE INDEX IF NOT EXISTS judgements_flags` on every open
-(`create_flags_index`). Whether that statement takes the write lock when
-the index exists is not checked; task 1 makes `Db::open` check
-`has_flags_index` first, so an open with the index in place does not write.
-A failure there is already a warning, not an error.
+(`create_flags_index`); its doc comment in `db.rs` says an existing index
+costs no write lock, and a failure there is a warning. Every open also runs
+`PRAGMA journal_mode=WAL`, whose error is fatal; on a database already in
+WAL mode it changes nothing. `daily.sh` opens the database about 8 times a
+run (`run start`, `fetch`, `missing`, the judge, the digest, feedback,
+post, `run finish`), so these are the direct touches left in a timer run.
 
 ### Operations each writer needs
 
@@ -103,7 +105,7 @@ Fetch (`harvest.rs`, `rss_fetch.rs`, `atom_fetch.rs`, `stream.rs`,
 | `harvests.put` | `set`, `subset` (or null), `day`, `records`, `skipped`, `as_of` (or null), `error` (or null), `at` | `attempts`: the row's count after the write | `Db::put_harvest` (and `record_harvest`, `record_incomplete`) |
 | `harvests.not_attempted` | `sets`, `days`, `error`, `at` | `inserted` | `Db::record_not_attempted` |
 | `oai_sets.replace` | `base_url`, `sets`, `at` | `written` | `Db::store_listed_sets` |
-| `stream.apply` | `source`, `papers`: stream `Paper` rows, `end` (or null) | `written` | `stream::apply_page` |
+| `stream.apply` | `source`, `papers`: stream `Paper` rows, `end` (or null), `at` | `written` | `stream::apply_page` (which stamps `pulled_at` with its own clock today) |
 | `stream.forget` | `source` | `removed`: bool | `stream::forget_cursor` (`fetch --restart`) |
 
 Digest (`digest.rs`):
@@ -111,6 +113,22 @@ Digest (`digest.rs`):
 | Operation | Arguments | Reply | Today |
 | --- | --- | --- | --- |
 | `digested.record` | `digest`: its name, `rows`: `paper_id`, `profile`, `verdict` | `written` | `digest::insert` |
+
+`digested.record` is never split (see "Limits"): it is the one write whose
+rows must land all or none, because a digest's files and its rows must
+agree. Today the digest inserts in a `BEGIN IMMEDIATE` transaction, writes
+its files, then commits, and removes the files if anything fails
+(`digest::run`). Through `serve` it writes its files, then sends the rows:
+
+- `ok`: done.
+- A definite refusal (`invalid`, or a direct write after `schema`,
+  `protocol` or no `serve`, that fails): nothing was recorded, so the files
+  are removed, as today.
+- Retries used up: the outcome is unknown, since the request may still be
+  in `serve`'s writer and commit later. The files are kept and `match
+  digest` exits with an error that says so. If the rows did not land, the
+  next digest reports those flags again; a flag reported twice is better
+  than a flag recorded as reported that is in no file.
 
 Post (`post.rs`, `run_post`):
 
@@ -159,8 +177,9 @@ Request:
  "judgements": []}
 ```
 
-- `id` is 128 random bits in hex, made once per write by the client and
-  sent unchanged on every retry of that write (see "Replays").
+- `id` is 128 random bits in hex, made once per request by the client (a
+  split write has one per chunk) and sent unchanged on every retry of that
+  request (see "Replays").
 - `judgements` is always present, empty except in a version 1 request. A
   version 1 `serve` requires the field to parse a request; with it, the
   request parses, and that `serve` answers its version check:
@@ -181,15 +200,23 @@ Reply: `{"ok": true, "result": {...}}`, or
 
 A version 2 `serve` still answers a version 1 request, a `judgements` batch
 from a 0.9.6 judge, exactly as version 1 does, with the version 1 reply
-(`{"ok": true, "written": n}`).
+(`{"ok": true, "written": n}`). This matters only if 0.9.6 is released
+before this change: `Cargo.toml` is at 0.9.6 and the CHANGELOG lists the
+version 1 socket under Unreleased. If both ship in one release, no version 1
+peer is ever deployed, task 1 drops version 1, and the "0.9.6" rows under
+"Upgrades" do not arise.
 
 ### Limits
 
 - `MAX_ROWS` stays 1,000 rows per request and `MAX_LINE` stays 4 MiB.
 - The client splits a write over 1,000 rows, or whose JSON is over 1 MiB,
-  into several requests, each in its own transaction. 1 MiB leaves room
-  under `MAX_LINE` for a row whose author list runs to tens of kilobytes.
-  A single row over `MAX_LINE` is `invalid`, and the write fails.
+  into several requests, each in its own transaction and with its own
+  `id`. 1 MiB leaves room under `MAX_LINE` for a row whose author list runs
+  to tens of kilobytes. A single row over `MAX_LINE` is `invalid`, and the
+  write fails.
+- `digested.record` is not split. Its rows are about 100 bytes, so `serve`
+  accepts up to 20,000 of them in one request; a digest with more fails
+  with `invalid` before writing its files.
 - Splitting is safe because every row operation is an upsert, and each
   writer writes its completion record after its rows, as today: a page's
   `harvests` row after its `papers` (`harvest.rs`, `rss_fetch.rs`). The
@@ -218,15 +245,31 @@ the next, so a `serve` that comes back during a run takes the next write.
 | reply `ok` | done | |
 | connect: `NotFound` (no socket file) or `ConnectionRefused` (a socket left by a killed `serve`) | no `serve` listening | write this request directly |
 | reply `database` | transient | wait, retry with the same `id` |
-| no reply within `REPLY_TIMEOUT` (60 s), the connection closed or reset before a reply, `EAGAIN` on connect | transient | wait, retry with the same `id` |
+| no reply within `REPLY_TIMEOUT` (60 s), a connect that does not complete within it, the connection closed or reset before a reply | transient | wait, retry with the same `id` |
 | reply `schema` or `protocol`, or `invalid` whose `error` starts `protocol version` (a version 1 `serve`) | `serve` cannot take it | write this request directly; warn once per run, naming `researcher-serve` |
 | reply `invalid`, a malformed reply, any other connect error (`EACCES`, a path too long) | permanent | the write fails |
 | reply `conflict` | operation's answer | returned to the caller |
 
+`UnixStream::connect` takes no timeout, and a blocking connect to a full
+listen backlog blocks, so the client bounds the connect itself (a
+non-blocking connect, or one on a helper thread) by `REPLY_TIMEOUT`.
+
 The wait: 0.5 s before the first retry, doubling to at most 30 s, each wait
 scaled by a random factor from 0.75 to 1.25 so clients that failed together
-do not retry together. Retries stop once `RETRY_FOR` has passed since the
-first attempt, and the write fails with the last error.
+do not retry together. No attempt starts once `RETRY_FOR` has passed since
+the first, and the write fails with the last error. An attempt started just
+before that can take `REPLY_TIMEOUT` more, so one write takes at most
+`RETRY_FOR` plus 90 s.
+
+`RETRY_FOR` is a budget for the whole run, not for each write, in the
+commands whose unit has a short timeout: the retry time of every write in a
+`match post` or `match feedback` run adds up, and once the run's budget is
+spent, the next write that is refused fails at once and the run stops, as
+it stops after 3 pairs with autobahn unreachable (`stopped` in its
+report). Otherwise a `serve` that never answers would cost a post run
+3 min for each of its 3 writes per pair (`insert_row`, the update in
+`create`, `set_task_ref`), and systemd would kill the run at its 10 min
+`TimeoutStartSec`, possibly between `create_task` and `set_task_ref`.
 
 `RETRY_FOR` per writer:
 
@@ -235,8 +278,8 @@ first attempt, and the write fails with the last error.
 | judge verdicts, judge `runs.start`, `runs.finish` | 10 min | a failure ends a run of hours; the 2026-12-18 stalls lasted at most 32 s |
 | judge `runs.progress` | no retry | the next update, 100 pairs later, carries the count |
 | `fetch`, `digest`, `run start`, `run finish` | 10 min | the daily service allows 23 h |
-| `match feedback` | 10 min | the unit allows 30 min |
-| `match post` | 3 min | the unit allows 10 min and the timer starts a run every 2 min; `set_task_ref` already retries a busy database for 180 s (`REF_RETRY_FOR`) |
+| `match feedback` | 10 min for the run | the unit allows 30 min |
+| `match post` | 3 min for the run | the unit allows 10 min and the timer starts a run every 2 min; `set_task_ref` already retries a busy database for 180 s (`REF_RETRY_FOR`) |
 
 Direct writes remain only when no `serve` is listening, as the owner
 decided, with one exception: a `serve` that answers `schema` or `protocol`
@@ -258,11 +301,11 @@ What a failed write does is what a failed direct write does today:
 
 | Writer | A write that fails after its retries |
 | --- | --- |
-| judge verdicts | the run stops its workers and ends with the error; its buffered verdicts are lost and judged again next run; `runs.finish` with `failed` is tried once |
+| judge verdicts | the run stops its workers and ends with the error; its buffered verdicts are lost and judged again next run. After a write has used up its retries, the run retries nothing more: the flush when `run_jobs` returns (`judge.rs`) is not sent again for a buffer that just failed, and `runs.finish` with `failed` is one attempt with no retry, so a hung `serve` costs the run one `RETRY_FOR`, not three |
 | judge `runs.progress` | a warning; the run goes on (today it ends the run) |
 | judge `runs.start` | the run ends before its first request, as today |
 | `run start daily` | `daily.sh` goes on without a run row, as today |
-| `fetch` | `fetch` fails; `daily.sh` logs it and goes on to the judge, as today |
+| `fetch` | `fetch` fails; `daily.sh` logs it and goes on to the judge, as today. An OAI-PMH page write that retries more than 5 min also trips `MAX_PAGE_LAG` (`harvest.rs`): the day is recorded incomplete and fetched again by the next run |
 | `digest` | the files the run wrote are removed and nothing is recorded, as today |
 | `match post` | the pair counts as failed and is tried again by a later run |
 | `match feedback` | the task counts as failed and is read again next run |
@@ -281,11 +324,13 @@ Each command prints at the end of a run how many writes went through
 
 A retry can reach `serve` after the first attempt was written, when the
 reply was lost or came after `REPLY_TIMEOUT`. `serve` keeps the `id` of each
-request it took for 15 minutes, up to 100,000 ids, with a hash of the
+request it wrote for 15 minutes, up to 100,000 ids, with a hash of the
 request:
 
-- An `id` it has answered gets the stored reply and nothing is written
-  again.
+- An `id` it answered `ok` or `conflict` gets the stored reply and nothing
+  is written again. Only those two are stored: a `database` refusal wrote
+  nothing, so its `id` is forgotten and a retry is written as new.
+  Storing refusals would answer every retry with the same refusal.
 - An `id` still being written makes the retry wait for that write's reply.
 - An `id` with a different request hash is `invalid`.
 
@@ -296,7 +341,8 @@ operation:
 
 | Operation | Written twice |
 | --- | --- |
-| upserts (`judgements`, `papers`, `digested`, `stream.apply`, `oai_sets.replace`), `runs.progress`, `runs.finish`, `posted.stamp`, `posted.prepare`, `posted.set_task_ref`, `posted.raise`, `harvests.not_attempted` | same values; no effect |
+| `judgements.upsert`, `digested.record`, `oai_sets.replace`, `runs.progress`, `runs.finish`, `posted.stamp`, `posted.prepare`, `posted.set_task_ref`, `posted.raise`, `harvests.not_attempted` | same values; no effect |
+| `papers.upsert_records`, `papers.upsert`, `stream.apply` | same values, but the `papers_seq_update` trigger (`db.rs`) gives each updated paper a new `seq`, so stream consumers pull those papers again |
 | `posted.insert`, `feedback.record` | answered `same: true`; no effect |
 | `stream.forget` | the second answers `removed: false`; no effect |
 | `harvests.put` | `attempts` counts one more; it chooses the parameter order of the next cached-empty retry (`harvest.rs`), so one order is skipped |
@@ -314,11 +360,19 @@ practice.
   every write finds no socket and is written directly, at the cost of one
   failed `connect` per write. The first is logged at info level with the
   socket path, once per run.
-- `serve` restarting: a stopped `serve` removes its socket, so writes in the
-  gap find no socket and go directly; a write in flight when it stopped
+- `serve` restarting: `serve` handles no signal, so `systemctl stop` or
+  `restart` kills it and its socket file stays. Writes in the gap get
+  `ConnectionRefused` and go directly; a write in flight when it stopped
   gets a closed connection and is retried. Once the new `serve` has placed
   its socket, the next write uses it. `Restart=on-failure` with
   `RestartSec=5` makes the gap about 5 s after a crash.
+- A request queued in a `serve` that is killed is not written; its client
+  sees the connection close, retries, and writes directly if the socket is
+  refused by then. If `serve` gains a clean stop, it must answer or drop
+  every queued request before it removes the socket: removing the socket
+  first lets a client write directly while older requests of its own are
+  still queued, and they would then land after it. (`Listener::shut`
+  removes the socket without joining the connection threads today.)
 - `serve` crashing in a loop: writes alternate between direct (no socket)
   and retries (closed connections); none is lost.
 - `serve` up but stalled: writes wait and retry up to `RETRY_FOR`, then fail
@@ -381,6 +435,11 @@ digest after each day (`backfill.sh`), so a backfill digest and the daily
 digest can collide. A digest holds the lock for seconds, so task 2 makes
 `match digest` wait for the lock (`File::lock`) instead of failing.
 
+`fetch` takes `<db>.fetch-lock` the same way (`main.rs`), so a second
+`fetch` during the daily fetch fails at once. Nothing on a timer runs two
+fetches at once (the retry timer runs about 6 hours after the daily one),
+so this design leaves it.
+
 `match post` and `match feedback` keep their locks and `--if-free` as they
 are: a skip there is intended (exit 3).
 
@@ -399,8 +458,9 @@ This change raises `PROTOCOL` to 2 and does not raise `SCHEMA_VERSION`.
 | `serve` started on a database at an older schema | exits; systemd starts it every 5 s until a command migrates the database (design-write-api.md, "Upgrades"); writes go directly until then |
 | Downgrade to 0.9.6 | the old `serve` and clients speak version 1 |
 
-Units are not restarted on upgrade today. postinst runs
-`systemctl try-restart researcher-serve.service`, which answers AB-565's
+Units are not restarted on upgrade today (`Cargo.toml` sets
+`restart-after-upgrade = false` for each). The package will try-restart
+`researcher-serve.service` on upgrade (task 4), which answers AB-565's
 open question 3: the version 2 path is used from the first timer run after
 the upgrade instead of from the next reboot. A run in flight during the
 upgrade keeps its old binary; if it is a 0.9.6 judge, its batches go to the
@@ -409,18 +469,22 @@ restarted `serve` exits until a command migrates the database; the post
 timer runs every 2 minutes, so `serve` is back within about 2 minutes and
 the writes in between go directly.
 
-Order: install the package; postinst restarts `serve`. Nothing else is
+Order: install the package; its postinst restarts `serve`. Nothing else is
 needed, and the order of the timers does not matter.
 
 ### The switch
 
 `RESEARCHER_WRITES=serve|direct`, read by every command that moves; the
 default is `serve`. `direct` writes as before this design and never
-connects. Every timer unit reads `/etc/researcher/daily.env`, so one line
-there turns the new path off on the VM without a release.
+connects. The daily, post and feedback units read
+`/etc/researcher/daily.env`, so one line there turns the new path off for
+them without a release. `backfill.sh` runs by hand, not from a unit, so a
+backfill needs the variable in its own environment.
 `RESEARCHER_JUDGE_WRITES` and `match judge --writes` stay as the judge's
 names for the same switch, and win over `RESEARCHER_WRITES` for the judge.
-All three are removed once the new path has run a week on the VM.
+Today `--writes` has `default_value = "serve"` (`main.rs`), so it always
+has a value; task 1 makes it optional so `RESEARCHER_WRITES` can reach the
+judge. All three are removed once the new path has run a week on the VM.
 
 ## Showing it works
 
@@ -429,9 +493,14 @@ contention is gone" does:
 
 ```sh
 grep -c 'database is locked' <log directory>/daily/*.log
-journalctl -u researcher-post -u researcher-feedback -u researcher-serve \
-    --since <day> | grep -c 'database is locked'
+journalctl -u researcher-post -u researcher-feedback --since <day> \
+    | grep -c 'database is locked'
 ```
+
+`serve` is left out of the count: after this change it answers a busy
+database with `database` and logs it, which is expected while a `mirror`
+run or a migration holds the lock. Clients log a retried refusal without
+the text `database is locked`, so the count is of errors that ended a write.
 
 Prediction: 0 after, in the daily, post and feedback logs, with at least one
 day on which a backfill judge ran beside the daily run (which needs "Open
@@ -458,10 +527,11 @@ code it covers, see it fail, restore).
   retry rule, with `RETRY_FOR` a parameter so tests can shorten it.
   Version 1 requests still answered.
 - Judge: verdicts and `runs.start`/`progress`/`finish` through it; the
-  `fell_back` state removed; a failed progress update is a warning.
+  `fell_back` state removed; a failed progress update is a warning; no
+  retry after a write has used up its retries (see "The retry rule").
 - `run start` and `run finish` through it.
-- `Db::open` skips `CREATE INDEX` when `has_flags_index` is true.
-- `RESEARCHER_WRITES`.
+- `RESEARCHER_WRITES`, with `--writes` made optional.
+- Version 1 kept only if 0.9.6 has been released (see "Protocol").
 
 Acceptance: `cargo test -p researcher --test write` passes with new tests
 that each fail without the code they cover:
@@ -476,8 +546,8 @@ that each fail without the code they cover:
   shortened `RETRY_FOR`, and nothing was written directly;
 - `schema` and `protocol` replies, and a version 1 `serve`'s
   `protocol version 2, not 1`: written directly, one warning;
-- a version 1 request to a version 2 `serve` is written and answered in the
-  version 1 shape;
+- if version 1 is kept, a version 1 request to a version 2 `serve` is
+  written and answered in the version 1 shape;
 - a progress update that fails does not end the run;
 - `run start` through `serve` prints the id of the row `serve` wrote.
 
@@ -492,18 +562,22 @@ parses the id `run start` prints).
 - `match digest` writes its files, then sends `digested.record`, and removes
   the files if that write fails; it waits for `<db>.digest-lock`.
 - `set_task_ref`'s own busy retry (`retry_busy`) is replaced by the retry
-  rule with `RETRY_FOR` 3 min for post.
+  rule, with a run budget of 3 min for post and 10 min for feedback.
 
 Acceptance: `cargo test -p researcher --test autobahn` and
-`cargo test -p researcher --lib digest` pass, and
-`cargo test -p researcher --test write` passes with new tests that:
+`cargo test -p researcher --lib digest` pass, with new tests (in
+`tests/autobahn.rs`, where the fake autobahn server is, or in a shared
+`tests/common` module it is moved to) that:
 
 - run `match post` against the fake autobahn with a write listener: every
   `posted` row is written by `serve` and no task is created twice;
+- run `match post` against a listener that never answers, with a shortened
+  run budget: the run stops once the budget is spent;
 - replay a `posted.insert` and a `feedback.record` after the `id` cache is
   cleared (a restarted listener): `same: true`, and a differing row is
   `conflict`;
-- fail `digested.record` and find the digest files removed;
+- refuse `digested.record` with `invalid` and find the digest files
+  removed; time it out and find the files kept and the command failed;
 - run two `match digest` at once: both finish, the second after the first.
 
 ### 3. `fetch`
@@ -526,12 +600,19 @@ that:
 
 ### 4. Packaging and documentation
 
-- postinst try-restarts `researcher-serve.service`.
+- `researcher-serve` restarted on upgrade: in `Cargo.toml`'s
+  `[package.metadata.deb]` systemd-units, `restart-after-upgrade = true`
+  for `researcher-serve` only (cargo-deb then generates the try-restart),
+  and the comment above them and the package's extended description, which
+  both say no unit is restarted by the package, updated.
 - README: what goes through `serve`, `RESEARCHER_WRITES`, the upgrade
   paragraph; the unit comments; CHANGELOG entries.
 
-Acceptance: `bash crates/researcher/tests/package.sh` passes with a check
-that postinst contains the try-restart, and the README examples are run.
+Acceptance: `cargo deb -p researcher` builds, and
+`dpkg-deb -e <the .deb> <dir>` shows a postinst that try-restarts
+`researcher-serve` and no other unit. `tests/package.sh` needs a disposable
+Debian VM (`DISPOSABLE_VM=1`), so the lead runs it before release, not the
+worker.
 
 ## Open questions
 

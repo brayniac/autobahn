@@ -62,9 +62,10 @@ feedback failure.
   updates). Only `NotFound` or `ConnectionRefused` on the socket gives a
   direct write. Same rule for every writer that moves.
 - A `serve` answering `schema` or `protocol` gets a direct write: it is
-  listening but cannot take the write until restarted. postinst
-  try-restarts `researcher-serve`, which answers AB-565's open question 3.
-  Left to the owner as an open question.
+  listening but cannot take the write until restarted. The package will
+  try-restart `researcher-serve` on upgrade (cargo-deb
+  `restart-after-upgrade` for that unit only), which answers AB-565's open
+  question 3. Left to the owner as an open question.
 - `serve` keeps each request id for 15 minutes so a retry after a lost reply
   is not written twice. The residual cases, after a `serve` restart, are
   listed per operation; the worst are an orphan `running` row and one extra
@@ -103,6 +104,34 @@ feedback failure.
 - The AB-565 writer table listed `runs` under `fetch` and `posted` under
   `feedback`; neither writes them (`runs::start` callers: `judge.rs`,
   `mirror.rs`, `main.rs`; `run_feedback` only inserts into `feedback`).
+
+## Review findings
+
+A fresh agent reviewed the first draft (a16cf99c) against the code and
+reported 16 findings; all were answered in the doc:
+
+- The digest could record flags as reported that were in no file: a split
+  `digested.record` with a failed later chunk, or a request committed after
+  the client gave up and removed the files. Now `digested.record` is never
+  split (up to 20,000 rows), and when the outcome is unknown the files are
+  kept, so the worst case is a flag reported twice.
+- Caching refusals by request id would answer every retry with the same
+  refusal; only `ok` and `conflict` are cached.
+- A per-write `RETRY_FOR` let a hung `serve` push a post run past its
+  10 min `TimeoutStartSec`; post and feedback now have a budget per run.
+  The judge's failure path would have retried three times (failed write,
+  flush on return, `runs.finish`); it now retries nothing after a failure.
+- Smaller corrections: replayed paper upserts bump `seq` through the
+  `papers_seq_update` trigger; `stream.apply` takes its time from the
+  client; `MAX_PAGE_LAG` turns a fetch write retried over 5 min into an
+  incomplete day; `serve` handles no signal, so a stop leaves its socket;
+  `--writes` has a default, so it must become optional for
+  `RESEARCHER_WRITES`; `backfill.sh` has no unit; the serve restart goes
+  through cargo-deb's `restart-after-upgrade`, and `tests/package.sh` needs
+  a disposable VM; the busy count leaves out `serve`'s own log; `fetch-lock`
+  noted; version 1 support only if 0.9.6 is released first; `db.rs` already
+  documents that an existing flags index costs no write lock, so that task
+  item was dropped.
 
 ## Left to do
 
