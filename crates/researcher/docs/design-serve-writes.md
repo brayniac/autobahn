@@ -1,8 +1,8 @@
 # Design: every timer writer writes through `serve`
 
-Status: task 1 implemented (AB-1624), tasks 2 to 6 proposed, 2026-12-18
-(AB-1530), revised after review. The code is split into the tasks under
-"Implementation tasks". This design extends
+Status: tasks 1 (AB-1624) and 2 (AB-1625) implemented, tasks 3 to 6
+proposed, 2026-12-18 (AB-1530), revised after review. The code is split
+into the tasks under "Implementation tasks". This design extends
 [design-write-api.md](design-write-api.md) (AB-565), which moved only the
 judge's verdicts, and replaces that doc's fallback rule ("When `serve` is
 down") and its "Upgrades" table. The socket, its path, its mode, the `serve`
@@ -296,8 +296,8 @@ minute.
 
 This replaces design-write-api.md "When `serve` is down" for every writer
 in the table, the judge included. The judge no longer switches to direct
-writes for the rest of its run after one refused batch (`Writer::write` in
-`src/write.rs`, `fell_back`).
+writes for the rest of its run after one refused batch (the `fell_back`
+state `Writer` in `src/write.rs` had before task 2).
 
 Each write is decided on its own. Nothing is remembered from one write to
 the next, so a `serve` that comes back during a run takes the next write.
@@ -316,8 +316,8 @@ A path too long to bind means no `serve` can listen on it. `Listener::start`
 binds `<socket>.<pid>` and renames it (`bind_private`), so a path within a
 few bytes of the limit also fails there; `serve` then warns and runs with
 no write socket, and clients find `NotFound`. For a path too long to
-connect, `UnixStream::connect` returns `InvalidInput`, which today's
-`Writer::write` already treats as a reason to write directly.
+connect, `UnixStream::connect` returns `InvalidInput`, which the client
+treats as no `serve` listening.
 
 `REPLY_TIMEOUT` bounds the send and the reply together. The connect is a plain
 `UnixStream::connect`: `serve` accepts within 50 ms (`ACCEPT_POLL`) and hands
@@ -805,7 +805,7 @@ This change raises `PROTOCOL` to 2 and does not raise `SCHEMA_VERSION`.
 
 Before task 1, units were not restarted on upgrade: `Cargo.toml` set
 `restart-after-upgrade = false` for every unit, `researcher-serve`
-included, so postinst does not restart `serve`. This change needs it to:
+included, so postinst did not restart `serve`. This change needs it to:
 until `serve` is restarted, a new client meets the old `serve`, gets
 `protocol`, and writes directly, which is the state this design removes.
 So task 1 sets `restart-after-upgrade = true` for `researcher-serve` only
@@ -994,6 +994,13 @@ Existing tests that change, in `tests/write.rs`:
 
 And `bash crates/researcher/tests/scripts.sh` passes (`daily.sh` still
 parses the id `run start` prints).
+
+As built (AB-1625): the function is `write::send`, and `write::Client`
+wraps it with the direct write, the counts and the once-per-run log lines.
+The timings are a `write::Retry` carried by `Target::Serve`, so the judge's
+plan needs no new field. `RESEARCHER_WRITES` is read by `Writes::from_env`.
+`run start` keeps stdout for the id and logs its count line on stderr,
+where `daily.sh` does not parse it.
 
 ### 3. Judge claims
 

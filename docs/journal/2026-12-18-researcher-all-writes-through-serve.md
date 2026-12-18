@@ -4,7 +4,7 @@ opened: 2026-12-18
 updated: 2026-12-18
 task: AB-1530
 branch: task/ab-1530
-prs: [242, 243]
+prs: [242, 243, 244]
 ---
 
 # researcher: every timer writer writes through `serve` (design)
@@ -19,8 +19,8 @@ entry, [writes through serve](2026-12-17-researcher-writes-through-serve.md),
 which moved only the judge's verdicts.
 
 Outcome open: the design is written
-(`crates/researcher/docs/design-serve-writes.md`); task 1 is implemented
-(AB-1624, below) and tasks 2 to 6 are not.
+(`crates/researcher/docs/design-serve-writes.md`); tasks 1 (AB-1624) and
+2 (AB-1625) are implemented, below, and tasks 3 to 6 are not.
 
 ## Evidence
 
@@ -343,8 +343,74 @@ Verification: `cargo test -p researcher --test write` (ten new tests) and
 broke the code each of the first ten tests covers and saw each one fail. The
 four added after it were checked the same way.
 
+## Task 2: the client's retry rule (AB-1625)
+
+Branch `task/ab-1625`. `write::send` sends one version 2 operation and
+applies the retry rule: `database`, `pending`, no reply within the reply
+timeout and a closed connection are retried with the same request id, 0.5 s
+doubling to 30 s, until 10 min have passed since the first attempt;
+`NotFound`, `ConnectionRefused` and `InvalidInput` on connect, `schema`,
+`protocol` and a version 1 `serve`'s `protocol version 2, not 1` give a
+direct write; anything else fails the write. `write::Client` adds the
+direct write, the counts and the once-per-run log lines (info for no
+`serve`, one warning naming `researcher-serve` for one that cannot take the
+write). The judge's `Writer` sends its verdicts and its `runs` row through
+it; `run start` and `run finish` do too. `RESEARCHER_WRITES` is
+`write::Writes::from_env`; `match judge --writes` is now an `Option`, so
+the variable reaches the judge when neither the flag nor
+`RESEARCHER_JUDGE_WRITES` is set.
+
+Decisions:
+
+- The timings live in `write::Retry`, carried by `Target::Serve`, so tests
+  shorten them per target and no `JudgePlan` literal changes. Tasks 4 and 5
+  can pass their own `Retry` per write (`Client::write` takes an override).
+- A failed progress update is one attempt (`Retry::once`) and a warning.
+  A write retried until its `retry_for` passed sets `retries_used_up`; then
+  `run_jobs` does not send the failed buffer again and the error path's
+  `runs.finish` is one attempt. A progress update that fails does not set
+  it, so one busy reply does not cost `runs.finish` its retries.
+- Retries are logged by `kind`, not by `serve`'s error text, so a retried
+  `database` does not put `database is locked` in a client log; the error
+  that ends a write keeps the text ("Showing it works" counts those).
+- Request ids come from `/dev/urandom`, with a hash of time, process and
+  counter if it cannot be read; there is no random crate in the
+  dependencies.
+- The design said `Writer::write` already treated `InvalidInput` as a
+  reason to write directly; it did, as it fell back on any error. The design
+  now describes the client instead.
+
+Verification: `cargo test -p researcher --test write` passes with ten new
+tests and three changed ones. Each new test, and the changed stale-socket
+and failed-write tests, failed with the code it covers broken (20
+mutations, listed in the AB-1625 handoff). Two tests were changed after
+a mutation survived or hung: the never-answering `serve` test uses 80
+pairs so the failing write happens inside the run, and the
+`RESEARCHER_WRITES` test's fake `serve` refuses at once.
+
+The review of 9dd8604a found two faults in `write::attempt`, fixed after it:
+
+- On macOS, setting the read timeout fails with `EINVAL` once the peer has
+  closed, and a reply already received was dropped: 33 of 3,000 sends to a
+  peer that replies and closes. The error is now ignored and the reply read.
+- The reply timeout did not bound the send: a peer reading slowly held a
+  120 KB request for 2.9 s against a timeout of 300 ms. The kernel starts
+  the socket's timeout again whenever the peer reads some of a write (on
+  macOS, one write of 1 MB took 5.9 s with the timeout at 300 ms), so the
+  request is now sent in pieces of 4 KiB with the time left set for each.
+
+Five tests were added: these two, a closed connection, a connect error that
+is not "no `serve`", and a busy `runs.finish`. Each was seen to fail with the
+code it covers broken. The log tests could miss a line when another test
+reached the log call first; `logged` in `tests/write.rs` now prevents that.
+
+Not fixed: a progress update that timed out can land after `runs.finish`
+and leave an older `done` on the finished row. It needs a stall at the end
+of a run and changes only what the runs page shows. Reopen if a finished run
+shows a wrong count.
+
 ## Left to do
 
-- Implementation tasks 2 to 6 in the design; tasks 1 and 2 in one release.
+- Implementation tasks 3 to 6 in the design; tasks 1 and 2 in one release.
 - After task 1 ships, count `database is locked` over 7 days before and
   after, as the design's "Showing it works" says.

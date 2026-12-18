@@ -2,16 +2,16 @@
 //! docs/design-serve-writes.md).
 //!
 //! `serve` listens on a Unix socket at `<db>.write.sock` ([`Listener`]) and
-//! writes each request it receives in one transaction. The judge sends its
-//! verdicts there in batches ([`Writer`]) and writes a batch directly when
-//! `serve` does not take it.
+//! writes each request it receives in one transaction. A command sends
+//! each write there with [`send`], which applies the retry rule, and writes
+//! directly when no `serve` listens or the one listening cannot take it
+//! ([`Client`]). The judge's verdicts go in batches ([`Writer`]).
 //!
 //! The protocol is one JSON object per line in each direction. Version 2
 //! is a [`Request`] naming an operation (`op`) and a [`Reply`] carrying its
-//! `result`. Version 1, the judge's batch of verdicts ([`RequestV1`] and
-//! [`ReplyV1`]), is what a 0.9.6 judge sends; `serve` still answers it as
-//! version 1 did, and the [`Writer`] still sends it until the client moves
-//! to version 2.
+//! `result`; the clients here send it. Version 1, the judge's batch of
+//! verdicts ([`RequestV1`] and [`ReplyV1`]), is what a 0.9.6 judge sends;
+//! `serve` still answers it as version 1 did.
 
 use crate::db::{Db, SCHEMA_VERSION};
 use anyhow::{Context, Result, bail};
@@ -43,8 +43,8 @@ pub const MAX_LINE: usize = 4 << 20;
 /// Connections `serve` handles at once; a further one is closed. During a
 /// stall each waiting write holds one.
 pub const MAX_CONNECTIONS: usize = 32;
-/// How long the judge waits for a reply. `serve` waits up to 30 s for the
-/// write lock.
+/// How long a client waits to send a request and read its reply. `serve`
+/// waits up to 30 s for the write lock.
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long `serve` waits for the write lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -451,27 +451,587 @@ fn check_rows(rows: &[VerdictRow]) -> std::result::Result<(), String> {
     }
 }
 
-/// Where the judge writes its verdicts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Target {
-    /// Each verdict in its own statement, on the judge's connection.
-    Direct,
-    /// In batches through the `serve` listening on this socket, falling
-    /// back to direct writes.
-    Serve(PathBuf),
+/// How long a write through `serve` is retried before it fails
+/// (docs/design-serve-writes.md, "The retry rule").
+pub const RETRY_FOR: Duration = Duration::from_secs(10 * 60);
+/// The wait before the first retry; it doubles up to [`MAX_WAIT`].
+const FIRST_WAIT: Duration = Duration::from_millis(500);
+/// The longest wait between two attempts.
+const MAX_WAIT: Duration = Duration::from_secs(30);
+/// Longest reply a client reads, in bytes.
+const MAX_REPLY: usize = 64 * 1024;
+/// The variable that chooses where every command that writes through
+/// `serve` writes: `serve` (the default) or `direct`.
+pub const WRITES_ENV: &str = "RESEARCHER_WRITES";
+
+/// The timings of the retry rule. [`Retry::default`] is what the commands
+/// use; tests shorten them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retry {
+    /// No attempt starts once this has passed since the first. Zero means
+    /// one attempt and no retry.
+    pub retry_for: Duration,
+    /// How long one attempt may take to send its request and read the
+    /// reply.
+    pub reply_timeout: Duration,
+    /// The wait before the first retry; it doubles up to `max_wait`.
+    pub first_wait: Duration,
+    /// The longest wait between two attempts.
+    pub max_wait: Duration,
 }
 
-/// The judge's side: sends batches to `serve` and writes a batch directly
-/// when `serve` does not take it. After the first fallback it writes
-/// directly, one row at a time, for the rest of its life (one judge run).
-pub struct Writer {
+impl Default for Retry {
+    fn default() -> Self {
+        Self {
+            retry_for: RETRY_FOR,
+            reply_timeout: REPLY_TIMEOUT,
+            first_wait: FIRST_WAIT,
+            max_wait: MAX_WAIT,
+        }
+    }
+}
+
+impl Retry {
+    /// The same timings with one attempt and no retry.
+    pub fn once(self) -> Self {
+        Self {
+            retry_for: Duration::ZERO,
+            ..self
+        }
+    }
+}
+
+/// Where a command writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    /// On the command's own connection, as before `serve` took writes.
+    Direct,
+    /// Through the `serve` listening on a socket, under the retry rule.
+    Serve(Serve),
+}
+
+/// The `serve` a [`Target::Serve`] writes through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Serve {
+    pub socket: PathBuf,
+    pub retry: Retry,
+}
+
+impl Target {
+    /// Through the `serve` listening on `socket`, with the default timings.
+    pub fn serve(socket: PathBuf) -> Self {
+        Target::Serve(Serve {
+            socket,
+            retry: Retry::default(),
+        })
+    }
+}
+
+/// The value of [`WRITES_ENV`], or of a command's own switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Writes {
+    Serve,
+    Direct,
+}
+
+impl Writes {
+    /// `given`, a command's own switch, if it is set; else `env`, the value
+    /// of [`WRITES_ENV`]; else `serve`. An empty `env` counts as unset.
+    pub fn choose(given: Option<Writes>, env: Option<&str>) -> Result<Writes> {
+        if let Some(w) = given {
+            return Ok(w);
+        }
+        match env.map(str::trim) {
+            None | Some("") | Some("serve") => Ok(Writes::Serve),
+            Some("direct") => Ok(Writes::Direct),
+            Some(other) => bail!("{WRITES_ENV}={other:?}: expected serve or direct"),
+        }
+    }
+
+    /// [`Writes::choose`] with [`WRITES_ENV`] read from the environment.
+    pub fn from_env(given: Option<Writes>) -> Result<Writes> {
+        let env = std::env::var(WRITES_ENV).ok();
+        Self::choose(given, env.as_deref())
+    }
+
+    /// The [`Target`] for the database at `db_path`.
+    pub fn target(self, db_path: &Path) -> Result<Target> {
+        Ok(match self {
+            Writes::Direct => Target::Direct,
+            Writes::Serve => Target::serve(socket_path(db_path)?),
+        })
+    }
+}
+
+/// What became of a write sent with [`send`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sent {
+    /// `serve` wrote it; the reply's `result`.
+    Written(Value),
+    /// `serve` answered `conflict`, the operation's own refusal; its error.
+    Conflict(String),
+    /// The caller writes it directly.
+    Direct(Direct),
+}
+
+/// Why a write goes directly.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Direct {
+    /// No `serve` listens on the socket: no socket file, a socket file left
+    /// by a killed `serve`, or a path too long for a socket.
+    NoServe(String),
+    /// The `serve` listening cannot take the write: it answered `schema` or
+    /// `protocol`, or is a version 1 `serve`.
+    Cannot(String),
+}
+
+/// A write through `serve` that failed: refused for good, or not written
+/// when its `retry_for` had passed.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub struct Failed {
+    pub error: String,
+    /// The write was retried until its `retry_for` passed.
+    pub retries_used_up: bool,
+    /// An attempt may have been written: it had no reply within
+    /// `reply_timeout`, or its connection closed after the request was
+    /// sent.
+    pub unknown_outcome: bool,
+}
+
+/// One attempt's outcome.
+enum Attempt {
+    Reply(Reply),
+    /// The connect found no `serve` listening.
+    NoServe(std::io::Error),
+    /// No reply. `sent`: the whole request was sent, so `serve` may write
+    /// it.
+    Lost {
+        error: String,
+        sent: bool,
+    },
+    /// Neither a reply nor a reason to retry: another connect error, such
+    /// as `EACCES`, or a malformed reply.
+    Broken(String),
+}
+
+/// 128 random bits in hex, from the system's random source. Should that
+/// fail, a hash of the time, the process and a counter, under a random
+/// key, which is unique enough for the 15 minutes `serve` keeps an id.
+fn new_id() -> String {
+    let mut bits = [0u8; 16];
+    if File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bits))
+        .is_err()
+    {
+        use std::hash::{BuildHasher, Hasher};
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        for half in bits.chunks_mut(8) {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u128(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos(),
+            );
+            h.write_u32(std::process::id());
+            h.write_usize(n);
+            half.copy_from_slice(&h.finish().to_le_bytes());
+        }
+    }
+    bits.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The most [`attempt`] gives one write to the socket, in bytes.
+const SEND_PIECE: usize = 4096;
+
+/// Send `line` on a new connection and read one reply line, the send and
+/// the reply within `timeout` together. The connect is a plain blocking
+/// one (docs/design-serve-writes.md, "The retry rule").
+fn attempt(socket: &Path, line: &[u8], timeout: Duration) -> Attempt {
+    use std::io::ErrorKind;
+    let stream = match UnixStream::connect(socket) {
+        Ok(s) => s,
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::InvalidInput
+            ) =>
+        {
+            return Attempt::NoServe(e);
+        }
+        Err(e) => return Attempt::Broken(format!("connecting to {}: {e}", socket.display())),
+    };
+    let deadline = Instant::now() + timeout;
+    // A zero timeout is refused by the socket calls.
+    let left = || {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1))
+    };
+    let not_sent = |e: &dyn std::fmt::Display| Attempt::Lost {
+        error: format!("sending the request: {e}"),
+        sent: false,
+    };
+    // In pieces, with the time left set for each: the kernel starts the
+    // socket's timeout again whenever the peer reads some of a write, so one
+    // large write to a slow reader has no bound.
+    let mut rest = line;
+    while !rest.is_empty() {
+        if Instant::now() >= deadline {
+            return not_sent(&format!("not taken within {} ms", timeout.as_millis()));
+        }
+        if let Err(e) = stream.set_write_timeout(Some(left())) {
+            return not_sent(&e);
+        }
+        match (&stream).write(&rest[..rest.len().min(SEND_PIECE)]) {
+            Ok(0) => return not_sent(&"the connection takes no more"),
+            Ok(n) => rest = &rest[n..],
+            // Out of time: the check above ends the send.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return not_sent(&e),
+        }
+    }
+    let no_reply = || Attempt::Lost {
+        error: format!("no reply within {} ms", timeout.as_millis()),
+        sent: true,
+    };
+    let mut reply = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        if Instant::now() >= deadline {
+            return no_reply();
+        }
+        // macOS refuses this with EINVAL once the peer has closed; the read
+        // then returns what it sent, or end of file, without blocking.
+        let _ = stream.set_read_timeout(Some(left()));
+        match (&stream).read(&mut buf) {
+            Ok(0) => {
+                return Attempt::Lost {
+                    error: "serve closed the connection without a reply".into(),
+                    sent: true,
+                };
+            }
+            Ok(n) => {
+                reply.extend_from_slice(&buf[..n]);
+                if let Some(end) = reply.iter().position(|&b| b == b'\n') {
+                    reply.truncate(end);
+                    break;
+                }
+                if reply.len() > MAX_REPLY {
+                    return Attempt::Broken(format!("a reply longer than {MAX_REPLY} bytes"));
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return no_reply();
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => {
+                return Attempt::Lost {
+                    error: format!("reading the reply: {e}"),
+                    sent: true,
+                };
+            }
+        }
+    }
+    match serde_json::from_slice::<Reply>(&reply) {
+        Ok(r) => Attempt::Reply(r),
+        Err(e) => Attempt::Broken(format!(
+            "a malformed reply ({e}): {:?}",
+            String::from_utf8_lossy(&reply)
+        )),
+    }
+}
+
+/// Send operation `op` with `args` to the `serve` listening on `socket`
+/// and apply the retry rule (docs/design-serve-writes.md, "The retry
+/// rule"): retry `database`, `pending`, a reply timeout and a closed
+/// connection with the same request id until `retry.retry_for` has passed;
+/// answer [`Sent::Direct`] when no `serve` listens or the one listening
+/// cannot take it; fail on any other refusal. `retries` counts the retries
+/// made.
+pub fn send(
+    socket: &Path,
+    op: &str,
+    args: &Value,
+    retry: &Retry,
+    retries: &mut usize,
+) -> std::result::Result<Sent, Failed> {
+    let mut line = serde_json::to_vec(&Request {
+        v: PROTOCOL,
+        schema: SCHEMA_VERSION,
+        id: new_id(),
+        op: op.to_string(),
+        args: args.clone(),
+        judgements: Vec::new(),
+    })
+    .expect("a request serialises");
+    line.push(b'\n');
+    let first = Instant::now();
+    let mut wait = retry.first_wait;
+    let mut unknown_outcome = false;
+    let fail = |error: String, retries_used_up: bool, unknown_outcome: bool| Failed {
+        error: format!("{op} through serve at {}: {error}", socket.display()),
+        retries_used_up,
+        unknown_outcome,
+    };
+    loop {
+        // The last error, and the text to log with a retry: a refusal is
+        // logged by its kind, so a retried `database` does not log
+        // serve's "database is locked".
+        let (error, logged) = match attempt(socket, &line, retry.reply_timeout) {
+            Attempt::NoServe(e) => {
+                return Ok(Sent::Direct(Direct::NoServe(format!(
+                    "connecting to {}: {e}",
+                    socket.display()
+                ))));
+            }
+            Attempt::Broken(e) => return Err(fail(e, false, unknown_outcome)),
+            Attempt::Lost { error, sent } => {
+                unknown_outcome |= sent;
+                (error.clone(), error)
+            }
+            Attempt::Reply(r) if r.ok => {
+                return match r.result {
+                    Some(result) => Ok(Sent::Written(result)),
+                    None => Err(fail(
+                        "an ok reply with no result".into(),
+                        false,
+                        unknown_outcome,
+                    )),
+                };
+            }
+            Attempt::Reply(r) => {
+                let kind = r.kind.unwrap_or_default();
+                let error = r.error.unwrap_or_default();
+                let refused = format!("serve refused it ({kind}): {error}");
+                match kind.as_str() {
+                    "database" | "pending" => (refused, format!("serve answered {kind}")),
+                    "schema" | "protocol" => return Ok(Sent::Direct(Direct::Cannot(refused))),
+                    // A version 1 serve's answer to a version 2 request.
+                    "invalid" if error.starts_with("protocol version") => {
+                        return Ok(Sent::Direct(Direct::Cannot(refused)));
+                    }
+                    "conflict" => return Ok(Sent::Conflict(error)),
+                    _ => return Err(fail(refused, false, unknown_outcome)),
+                }
+            }
+        };
+        if first.elapsed() + wait > retry.retry_for {
+            return Err(fail(error, !retry.retry_for.is_zero(), unknown_outcome));
+        }
+        warn!(
+            op,
+            error = logged,
+            wait_ms = wait.as_millis() as u64,
+            "retrying a write"
+        );
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(retry.max_wait);
+        *retries += 1;
+    }
+}
+
+/// One command's writes through `serve`, or directly, with what a run
+/// prints at its end. Each write is decided on its own: nothing but the
+/// counts and the once-per-run log lines is kept from one write to the
+/// next.
+pub struct Client {
     target: Target,
-    fell_back: bool,
+    /// Writes `serve` took.
+    pub via_serve: usize,
+    /// Writes made on the command's own connection.
+    pub direct: usize,
+    /// Retries of writes through `serve`.
+    pub retries: usize,
+    /// Writes that found no `serve` listening.
+    pub no_serve: usize,
+    /// Whether a write was retried until its `retry_for` passed.
+    pub retries_used_up: bool,
+    told_no_serve: bool,
+    warned_cannot: bool,
+}
+
+impl Client {
+    pub fn new(target: Target) -> Self {
+        Self {
+            target,
+            via_serve: 0,
+            direct: 0,
+            retries: 0,
+            no_serve: 0,
+            retries_used_up: false,
+            told_no_serve: false,
+            warned_cannot: false,
+        }
+    }
+
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// Write `op` with `args`: through `serve` under the retry rule, with
+    /// `retry` in place of the target's timings if given, and `result`
+    /// reading `serve`'s result; or with `direct` when the target is
+    /// [`Target::Direct`] or `serve` says to write directly.
+    pub fn write<T>(
+        &mut self,
+        op: &str,
+        args: impl Serialize,
+        retry: Option<Retry>,
+        direct: impl FnOnce() -> Result<T>,
+        result: impl FnOnce(Value) -> Result<T>,
+    ) -> Result<T> {
+        let Target::Serve(serve) = &self.target else {
+            let t = direct()?;
+            self.direct += 1;
+            return Ok(t);
+        };
+        let args = serde_json::to_value(args)?;
+        let retry = retry.unwrap_or(serve.retry);
+        let sent = send(&serve.socket, op, &args, &retry, &mut self.retries);
+        let why = match sent {
+            Ok(Sent::Written(r)) => {
+                self.via_serve += 1;
+                return result(r).with_context(|| format!("{op}: serve's result"));
+            }
+            Ok(Sent::Conflict(error)) => bail!("{op}: serve refused it (conflict): {error}"),
+            Ok(Sent::Direct(why)) => why,
+            Err(e) => {
+                self.retries_used_up |= e.retries_used_up;
+                return Err(e.into());
+            }
+        };
+        let reason = match &why {
+            Direct::NoServe(error) => {
+                self.no_serve += 1;
+                if !self.told_no_serve {
+                    self.told_no_serve = true;
+                    info!(socket = %serve.socket.display(), error,
+                          "no serve listening; writing directly");
+                }
+                "no serve listening"
+            }
+            Direct::Cannot(error) => {
+                if !self.warned_cannot {
+                    self.warned_cannot = true;
+                    warn!(socket = %serve.socket.display(), error,
+                          "serve cannot take this command's writes; writing directly. \
+                           Restart researcher-serve after an upgrade");
+                }
+                "serve cannot take it"
+            }
+        };
+        let t = direct().with_context(|| format!("{op}, written directly ({reason})"))?;
+        self.direct += 1;
+        Ok(t)
+    }
+
+    /// The line a command logs at the end of its run.
+    pub fn summary(&self) -> String {
+        format!(
+            "writes: {} through serve, {} directly, {} retries",
+            self.via_serve, self.direct, self.retries
+        )
+    }
+}
+
+fn rfc3339(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// `runs.start`, or [`crate::runs::start`] directly: the new row's id.
+pub fn run_start(
+    client: &mut Client,
+    db: &Db,
+    kind: &str,
+    done: Option<i64>,
+    total: Option<i64>,
+    url: Option<&str>,
+    at: DateTime<Utc>,
+) -> Result<i64> {
+    let args = RunsStartArgs {
+        kind: kind.to_string(),
+        done,
+        total,
+        url: url.map(str::to_string),
+        at: rfc3339(at),
+    };
+    client.write(
+        "runs.start",
+        args,
+        None,
+        || crate::runs::start(db, kind, done, total, url, at),
+        |r| r["id"].as_i64().with_context(|| format!("no id in {r}")),
+    )
+}
+
+/// `runs.progress`, or [`crate::runs::update_progress`] directly.
+pub fn run_progress(
+    client: &mut Client,
+    db: &Db,
+    id: i64,
+    done: Option<i64>,
+    total: Option<i64>,
+    at: DateTime<Utc>,
+    retry: Option<Retry>,
+) -> Result<()> {
+    let args = RunsProgressArgs {
+        id,
+        done,
+        total,
+        at: rfc3339(at),
+    };
+    client.write(
+        "runs.progress",
+        args,
+        retry,
+        || crate::runs::update_progress(db, id, done, total, at),
+        |_| Ok(()),
+    )
+}
+
+/// `runs.finish`, or [`crate::runs::finish`] directly.
+#[allow(clippy::too_many_arguments)]
+pub fn run_finish(
+    client: &mut Client,
+    db: &Db,
+    id: i64,
+    done: Option<i64>,
+    total: Option<i64>,
+    status: &str,
+    at: DateTime<Utc>,
+    retry: Option<Retry>,
+) -> Result<()> {
+    let args = RunsFinishArgs {
+        id,
+        done,
+        total,
+        status: status.to_string(),
+        at: rfc3339(at),
+    };
+    client.write(
+        "runs.finish",
+        args,
+        retry,
+        || crate::runs::finish(db, id, done, total, status, at),
+        |_| Ok(()),
+    )
+}
+
+/// The judge's writes: its verdicts in batches, and its `runs` row.
+pub struct Writer {
+    client: Client,
     /// Verdicts `serve` wrote.
     pub via_serve: usize,
     /// Verdicts written on the judge's connection.
     pub direct: usize,
-    /// Writes on the judge's connection, each one statement or one
+    /// Verdict writes on the judge's connection, each one statement or one
     /// transaction.
     pub direct_writes: usize,
 }
@@ -479,102 +1039,132 @@ pub struct Writer {
 impl Writer {
     pub fn new(target: Target) -> Self {
         Self {
-            target,
-            fell_back: false,
+            client: Client::new(target),
             via_serve: 0,
             direct: 0,
             direct_writes: 0,
         }
     }
 
-    /// Rows to buffer before a write: 64 while writing through `serve`, and
-    /// 1 for direct writes, so each verdict is stored when it arrives.
+    /// Rows to buffer before a write: 64 when writing through `serve`,
+    /// whether a batch then goes through `serve` or directly, and 1 for
+    /// [`Target::Direct`], so each verdict is stored when it arrives.
     pub fn batch_rows(&self) -> usize {
-        match self.target {
-            Target::Serve(_) if !self.fell_back => 64,
-            _ => 1,
+        match self.client.target() {
+            Target::Serve(_) => 64,
+            Target::Direct => 1,
         }
     }
 
-    /// Store `rows`: through `serve` if it takes them, else directly. An
-    /// error means the direct write failed.
+    /// Retries of writes through `serve`.
+    pub fn retries(&self) -> usize {
+        self.client.retries
+    }
+
+    /// Writes that found no `serve` listening.
+    pub fn no_serve(&self) -> usize {
+        self.client.no_serve
+    }
+
+    /// Whether a write was retried until its `retry_for` passed. The run
+    /// then spends no more time on `serve`: its last `runs.finish` is one
+    /// attempt.
+    pub fn retries_used_up(&self) -> bool {
+        self.client.retries_used_up
+    }
+
+    /// The timings for one attempt and no retry.
+    fn once(&self) -> Option<Retry> {
+        match self.client.target() {
+            Target::Serve(s) => Some(s.retry.once()),
+            Target::Direct => None,
+        }
+    }
+
+    /// Store `rows`: through `serve` under the retry rule, or directly when
+    /// no `serve` listens or it cannot take them. An error means the write
+    /// failed.
     pub fn write(&mut self, db: &mut Db, rows: &[VerdictRow]) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
-        if let Target::Serve(socket) = &self.target
-            && !self.fell_back
-        {
-            match send(socket, rows) {
-                Ok(()) => {
-                    self.via_serve += rows.len();
-                    return Ok(());
-                }
-                Err(e) => {
-                    let error = format!("{e:#}");
-                    if e.downcast_ref::<std::io::Error>().is_some_and(|e| {
-                        matches!(
-                            e.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-                        )
-                    }) {
-                        // No serve on this host or for this database, as
-                        // for a backfill on a laptop. ConnectionRefused is
-                        // the socket file of a serve that was killed.
-                        info!(socket = %socket.display(), error,
-                              "no serve to take the verdicts; writing them directly");
-                    } else {
-                        warn!(socket = %socket.display(), error,
-                              "serve did not take a batch of verdicts; writing them \
-                               directly for the rest of this run");
-                    }
-                    self.fell_back = true;
-                }
-            }
+        let n = rows.len();
+        let mut wrote_direct = false;
+        self.client.write(
+            "judgements.upsert",
+            json!({ "rows": rows }),
+            None,
+            || {
+                wrote_direct = true;
+                write_direct(db, rows)
+            },
+            |r| match r["written"].as_u64() {
+                Some(w) if w as usize == n => Ok(()),
+                _ => bail!("serve answered {r} for {n} rows"),
+            },
+        )?;
+        if wrote_direct {
+            self.direct += n;
+            self.direct_writes += 1;
+        } else {
+            self.via_serve += n;
         }
-        write_direct(db, rows)?;
-        self.direct += rows.len();
-        self.direct_writes += 1;
         Ok(())
     }
-}
 
-/// Send `rows` to the `serve` listening on `socket`, on a new connection,
-/// as a version 1 request, and wait up to [`REPLY_TIMEOUT`] for its reply.
-/// A version 2 `serve` answers it as version 1 did.
-fn send(socket: &Path, rows: &[VerdictRow]) -> Result<()> {
-    let stream = UnixStream::connect(socket)
-        .with_context(|| format!("connecting to {}", socket.display()))?;
-    stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
-    stream.set_write_timeout(Some(REPLY_TIMEOUT))?;
-    let mut line = serde_json::to_vec(&RequestV1 {
-        v: PROTOCOL_V1,
-        schema: SCHEMA_VERSION,
-        judgements: rows.to_vec(),
-    })?;
-    line.push(b'\n');
-    (&stream).write_all(&line).context("sending a batch")?;
-    let mut reply = String::new();
-    let n = BufReader::new(&stream)
-        .take(64 * 1024)
-        .read_line(&mut reply)
-        .context("reading the reply")?;
-    if n == 0 {
-        bail!("serve closed the connection without a reply");
+    /// Start the judge's `runs` row; its id.
+    pub fn run_start(
+        &mut self,
+        db: &Db,
+        total: usize,
+        url: &str,
+        at: DateTime<Utc>,
+    ) -> Result<i64> {
+        run_start(
+            &mut self.client,
+            db,
+            "judge",
+            Some(0),
+            Some(total as i64),
+            Some(url),
+            at,
+        )
     }
-    let reply: ReplyV1 = serde_json::from_str(&reply)
-        .with_context(|| format!("a malformed reply: {:?}", reply.trim_end()))?;
-    if !reply.ok {
-        bail!(
-            "serve refused the batch ({}): {}",
-            reply.kind.unwrap_or_default(),
-            reply.error.unwrap_or_default()
-        );
+
+    /// Update the row's `done`: one attempt, since the next update carries
+    /// the count. The caller warns on an error and goes on.
+    pub fn run_progress(&mut self, db: &Db, id: i64, done: usize, at: DateTime<Utc>) -> Result<()> {
+        let once = self.once();
+        run_progress(&mut self.client, db, id, Some(done as i64), None, at, once)
     }
-    if reply.written != rows.len() {
-        bail!("serve wrote {} of {} rows", reply.written, rows.len());
+
+    /// Finish the row: one attempt once a write has used up its retries,
+    /// else with the retry rule.
+    pub fn run_finish(
+        &mut self,
+        db: &Db,
+        id: i64,
+        done: usize,
+        total: usize,
+        status: &str,
+        at: DateTime<Utc>,
+    ) -> Result<()> {
+        let retry = if self.retries_used_up() {
+            self.once()
+        } else {
+            None
+        };
+        run_finish(
+            &mut self.client,
+            db,
+            id,
+            Some(done as i64),
+            Some(total as i64),
+            status,
+            at,
+            retry,
+        )
     }
-    Ok(())
 }
 
 /// Called by `serve` inside each write's transaction, after the operation
@@ -1204,6 +1794,26 @@ mod tests {
             error_kind(&rusqlite::Error::InvalidParameterCount(1, 2)),
             Kind::Storage
         );
+    }
+
+    #[test]
+    fn a_command_switch_wins_over_researcher_writes() {
+        use Writes::{Direct, Serve};
+        assert_eq!(Writes::choose(None, None).unwrap(), Serve);
+        assert_eq!(Writes::choose(None, Some("")).unwrap(), Serve);
+        assert_eq!(Writes::choose(None, Some("direct")).unwrap(), Direct);
+        assert_eq!(Writes::choose(Some(Serve), Some("direct")).unwrap(), Serve);
+        assert_eq!(Writes::choose(Some(Direct), None).unwrap(), Direct);
+        let e = Writes::choose(None, Some("both")).unwrap_err().to_string();
+        assert!(e.contains("RESEARCHER_WRITES"), "{e}");
+    }
+
+    #[test]
+    fn a_request_id_is_32_hex_digits_and_new_each_time() {
+        let (a, b) = (new_id(), new_id());
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()), "{a}");
+        assert_ne!(a, b);
     }
 
     #[test]

@@ -899,14 +899,23 @@ seconds, and whatever is left when a round of up to 500 papers ends (for
 time it waited for the write lock and the time it took. The design is
 [docs/design-write-api.md](docs/design-write-api.md).
 
-When `serve` does not take a batch (no socket, a refused connection, no
-reply within 60 s, or a refusal), the judge writes that batch on its own
-connection and, for the rest of the run, writes each verdict directly as it
-arrives. It logs the reason once: at info level when there is no socket
-file or nothing listens on it, as on a host with no `serve` or after one
-was killed, and as a warning otherwise. Its last
-lines report how many verdicts went each way. A judge ended by a signal
-loses the verdicts it has not yet sent: at most 64, or 5 seconds of them.
+The judge's `runs` row goes through `serve` too, as do `run start` and
+`run finish`. A write that `serve` answers busy, or that gets no reply
+within 60 s or a closed connection, is retried with the same request id
+for up to 10 minutes; then it fails, and a failed verdict write ends the
+run. A write goes on the command's own connection only when no `serve`
+listens (no socket file, or nothing listening on it, as on a host with no
+`serve` or after one was killed; logged once at info level) or the one
+listening cannot take it, because it was built for another schema or
+protocol (logged once as a warning naming `researcher-serve`). Each write
+tries `serve` again, and a batch written directly is still one
+transaction. Any other refusal, or a socket the user may not open, fails the
+write. The design is
+[docs/design-serve-writes.md](docs/design-serve-writes.md). The judge's last
+lines report how many verdicts went each way and how many retries it made. A
+judge ended by a signal loses the verdicts it has not yet sent: at most 64,
+or 5 seconds of them, and while a write is being retried also up to two per
+worker (`--jobs`) that wait behind it.
 The next run judges those pairs again. `serve`
 refuses a batch when the judge's schema version, its own or the database's
 differ, so a judge and a `serve` from releases with different schema
@@ -917,9 +926,11 @@ the pages are down and systemd restarts it every 5 s until something migrates
 the database; its socket opens once it starts. Migrate before starting
 `researcher-serve` (see "Upgrading").
 
-`match judge --writes direct`, or `RESEARCHER_JUDGE_WRITES=direct` in the
-environment (for the package's units, in `/etc/researcher/daily.env`), writes
-each verdict directly as it arrives and never connects.
+`RESEARCHER_WRITES=direct` in the environment (for the package's units, in
+`/etc/researcher/daily.env`) makes `match judge`, `run start` and
+`run finish` write on their own connection and never connect; the judge
+then writes each verdict as it arrives. For the judge, `--writes` and
+`RESEARCHER_JUDGE_WRITES` win over it.
 
 Only one `serve` per database owns the socket: it holds `<db>.serve-lock`. A
 second `serve` on the same database starts without a write socket and logs a

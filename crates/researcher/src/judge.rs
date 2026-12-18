@@ -444,9 +444,14 @@ pub struct JudgeReport {
     pub via_serve: usize,
     /// Verdicts written on the judge's own connection.
     pub direct: usize,
-    /// Writes on the judge's own connection: one per verdict, except the
-    /// batch a fallback writes.
+    /// Verdict writes on the judge's own connection: one per verdict with
+    /// direct writes, one per batch when a batch for `serve` goes directly.
     pub direct_writes: usize,
+    /// Retries of writes through `serve`, verdicts and `runs` row both.
+    pub retries: usize,
+    /// Writes, verdicts and `runs` row both, that found no `serve`
+    /// listening and went directly.
+    pub no_serve: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -572,6 +577,8 @@ pub fn run_judge(
     report.via_serve = run.writer.via_serve;
     report.direct = run.writer.direct;
     report.direct_writes = run.writer.direct_writes;
+    report.retries = run.writer.retries();
+    report.no_serve = run.writer.no_serve();
     result?;
     Ok(report)
 }
@@ -615,47 +622,26 @@ fn judge_scope(
             }
             jobs.truncate(*left);
             run.total = jobs.len();
-            let run_id = crate::runs::start(
-                db,
-                "judge",
-                Some(0),
-                Some(run.total as i64),
-                Some(server.base_url()),
-                Utc::now(),
-            )?;
+            let run_id = run
+                .writer
+                .run_start(db, run.total, server.base_url(), Utc::now())?;
             run.id = Some(run_id);
             info!(model = %server.model, profiles = prompts.len(), pairs = run.total, "judging");
             if let Err(e) = run_jobs(db, server, prompts, plan.jobs, jobs, report, run) {
-                let _ = crate::runs::finish(
-                    db,
-                    run_id,
-                    Some(run.done as i64),
-                    Some(run.total as i64),
-                    "failed",
-                    Utc::now(),
-                );
+                let _ =
+                    run.writer
+                        .run_finish(db, run_id, run.done, run.total, "failed", Utc::now());
                 return Err(e);
             }
             let status = judge_run_status(report);
-            crate::runs::finish(
-                db,
-                run_id,
-                Some(run.done as i64),
-                Some(run.total as i64),
-                status,
-                Utc::now(),
-            )?;
+            run.writer
+                .run_finish(db, run_id, run.done, run.total, status, Utc::now())?;
         }
         Scope::Window { since, until } => {
             run.total = window_todo(db, since, until, prompts, &server.model)?.min(*left);
-            let run_id = crate::runs::start(
-                db,
-                "judge",
-                Some(0),
-                Some(run.total as i64),
-                Some(server.base_url()),
-                Utc::now(),
-            )?;
+            let run_id = run
+                .writer
+                .run_start(db, run.total, server.base_url(), Utc::now())?;
             run.id = Some(run_id);
             info!(model = %server.model, profiles = prompts.len(), pairs = run.total, "judging");
             let res: Result<()> = (|| {
@@ -674,25 +660,14 @@ fn judge_scope(
                 Ok(())
             })();
             if let Err(e) = res {
-                let _ = crate::runs::finish(
-                    db,
-                    run_id,
-                    Some(run.done as i64),
-                    Some(run.total as i64),
-                    "failed",
-                    Utc::now(),
-                );
+                let _ =
+                    run.writer
+                        .run_finish(db, run_id, run.done, run.total, "failed", Utc::now());
                 return Err(e);
             }
             let status = judge_run_status(report);
-            crate::runs::finish(
-                db,
-                run_id,
-                Some(run.done as i64),
-                Some(run.total as i64),
-                status,
-                Utc::now(),
-            )?;
+            run.writer
+                .run_finish(db, run_id, run.done, run.total, status, Utc::now())?;
         }
     }
     Ok(())
@@ -770,8 +745,15 @@ fn run_jobs(
         return Ok(());
     }
     let received = receive(db, server, prompts, workers, jobs, report, run);
-    // Write what was received on every exit, a stop or an error included.
-    let flushed = run.writer.write(db, &run.buffer);
+    // Write what was received on every exit, a stop or an error included;
+    // but not again a buffer whose write just used up its retries, since
+    // `serve` is stalled and the run is ending. Those verdicts are judged
+    // again next run.
+    let flushed = if run.writer.retries_used_up() {
+        Ok(())
+    } else {
+        run.writer.write(db, &run.buffer)
+    };
     run.buffer.clear();
     received.and(flushed)
 }
@@ -858,7 +840,6 @@ fn receive(
                         verdict_row(&job, p, &server.model, &j, secs).map_err(stop_on_error)?;
                     run.buffer.push(row);
                     oldest.get_or_insert_with(Instant::now);
-                    // Read each time: it drops to 1 after a fallback.
                     if run.buffer.len() >= run.writer.batch_rows() {
                         run.writer.write(db, &run.buffer).map_err(stop_on_error)?;
                         run.buffer.clear();
@@ -883,9 +864,12 @@ fn receive(
                 }
             }
             if run.done.is_multiple_of(100) {
-                if let Some(id) = run.id {
-                    crate::runs::update_progress(db, id, Some(run.done as i64), None, Utc::now())
-                        .map_err(stop_on_error)?;
+                // A failed update is a warning: the next one, 100 pairs
+                // later, carries the count.
+                if let Some(id) = run.id
+                    && let Err(e) = run.writer.run_progress(db, id, run.done, Utc::now())
+                {
+                    warn!(error = format!("{e:#}"), "updating the run's progress");
                 }
                 let per_s = run.done as f64 / run.started.elapsed().as_secs_f64();
                 let left = run.total.saturating_sub(run.done);
