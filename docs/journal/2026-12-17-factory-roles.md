@@ -246,6 +246,9 @@ What changed in `docs/design.md`, by answer:
   Claude session id (`crates/autobahn-client/src/lib.rs`); the refusal now
   applies only when the live lease's session id is a job id. `write_handoff`
   and `record_attempt` join the session-checked calls.
+- Fourth round (897f34c9): no blocking finding. Its one note, what a call
+  with no session id means against a job's lease, was taken as a wording
+  change in the next commit, which was not reviewed again.
 - Rollout: stage 0 is not filed, because the owner's answer 3 decided what it
   was to decide. The stages are renumbered 1 to 18 in filing order; the
   Integrator (stage 8) follows the ledger reader stages so its measurement

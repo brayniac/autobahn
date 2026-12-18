@@ -8467,9 +8467,12 @@ while the lease is live only when the lease's `lease_session_id` is a job id
 already use) and the claim's differs. A lease taken by `pickup`, or with no
 session id, renews for the same actor as today, so a lead that resumes in a
 new session can take its task back. The lease-gated calls a job's supervisor
-makes pass the job id and are refused on a mismatch with a job-id lease:
-`log_progress` (the supervisor's renewal), `release_task` and
-`write_handoff` (`service/handoffs.rs`, which today checks only the actor).
+makes pass the job id: `log_progress` (the supervisor's renewal),
+`release_task` and `write_handoff` (`service/handoffs.rs`, which today checks
+only the actor). Against a job-id lease, each is refused when it passes a
+session id that differs, and behaves as today when it passes none, so a
+worker's own `log_progress` notes still need no session id. A claim with no
+session id on a lease whose session id is a job id is refused.
 `record_attempt` checks that its `job_id` matches the lease's session id or
 the job's claim event, since its claim check is per actor
 (`service/training.rs`). The supervisor compares the lease's session id with
@@ -9985,9 +9988,8 @@ it decided whether the Integrator went first, and the owner has decided that
    for each role; a role actor's stored columns equal the table; an actor
    with no role behaves as today; dispatch with a role that has no token is
    refused before spawning; a second claim by the same actor with another
-   session id is refused while the lease is live, and a claim with no
-   session id renews as today; a `pickup` with session B renews a lease
-   taken by `pickup` with session A; `write_handoff` and `record_attempt`
+   session id, or with none, is refused while a job-id lease is live, and a
+   `pickup` with session B renews a lease taken by `pickup` with session A; `write_handoff` and `record_attempt`
    from another job of the same role are refused.
 2. Ledger: `usage_ledger`, the copy with the backfill (migration step 1, one
    `attempt` row per attempt), every writer writing it beside its old columns
