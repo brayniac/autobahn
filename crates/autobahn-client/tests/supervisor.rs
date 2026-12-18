@@ -9481,16 +9481,32 @@ async fn a_second_service_waits_and_a_workers_service_exits() {
     assert_eq!(o.status.code(), Some(2), "{o:?}");
 }
 
+/// Copies the client binary to `dst` with a `cp` child process, for a test
+/// that then executes the copy (AB-1281). `std::fs::copy` would hold the
+/// copy's write descriptor in this process, and a child another test thread
+/// forks in that window inherits it (`O_CLOEXEC` closes it only at that
+/// child's exec). Until that child execs, exec of the copy fails with
+/// ETXTBSY. `cp` opens the descriptor in a single-threaded process that
+/// forks nothing, so no other process holds it once `cp` has exited.
+fn copy_client_exe(dst: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let st = Command::new("cp")
+        .arg(env!("CARGO_BIN_EXE_autobahn-client"))
+        .arg(dst)
+        .status()
+        .unwrap();
+    assert!(st.success(), "cp: {st}");
+    std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// AB-51: the service exits 75 when its binary changes on disk.
 #[tokio::test]
 async fn the_service_exits_75_when_its_binary_changes() {
-    use std::os::unix::fs::PermissionsExt;
     let s = setup().await;
     let cfg = client_toml(&s);
     let exe = s.tmp.path().join("bin/autobahn-client");
     std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_autobahn-client"), &exe).unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    copy_client_exe(&exe);
     let mut svc = ServiceProc::start_with(&s, &cfg, 1, &exe, &[]);
     let t0 = std::time::Instant::now();
     while !svc.log().contains("a pass every") {
@@ -9511,15 +9527,12 @@ async fn the_service_exits_75_when_its_binary_changes() {
 /// `current_exe` names the symlink's target, which does not change).
 #[tokio::test]
 async fn the_service_exits_75_when_its_symlink_is_repointed() {
-    use std::os::unix::fs::PermissionsExt;
     let s = setup().await;
     let cfg = client_toml(&s);
     let bin = s.tmp.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     for v in ["v1", "v2"] {
-        let p = bin.join(v);
-        std::fs::copy(env!("CARGO_BIN_EXE_autobahn-client"), &p).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        copy_client_exe(&bin.join(v));
     }
     let link = bin.join("autobahn-client");
     std::os::unix::fs::symlink(bin.join("v1"), &link).unwrap();
