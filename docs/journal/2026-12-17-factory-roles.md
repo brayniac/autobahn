@@ -10,9 +10,11 @@ prs: []
 # Factory roles: taxonomy, role-attributed accounting, Integrator
 
 Status: outcome open. The design is written ("Factory roles" in
-`docs/design.md`) and revised after thirteen adversarial reviews (below); it
-waits for the owner's answers to its questions. No implementation task is
-filed yet.
+`docs/design.md`), revised after thirteen adversarial reviews (below), and
+revised again in AB-1282 (branch `task/ab-1282`) to the owner's answers of
+2026-12-18 ("Owner answers and the AB-1282 revision", below). The rollout
+stages are filed as tasks after the revision's review; the entry stays open
+until they ship.
 
 ## Problem
 
@@ -35,7 +37,8 @@ is not recorded in autobahn at all.
 - Add a nullable `role` column to the three tables, a new `external_usage`
   table for model and host time outside transcripts, and a `usage_ledger`
   view over all four. No `CHECK` on `role`, so adding a role needs no table
-  rebuild.
+  rebuild. Replaced in AB-1282 by owner answer 1: one `usage_ledger` table
+  holds every usage row (below).
 - Backfill only what a stored field proves (`prompt_template =
   'autobahn-experiment'`, the `maintain-sweep` label), and apply the same
   rules at write time so an older client's rows are placed. Everything else
@@ -58,13 +61,17 @@ is not recorded in autobahn at all.
   then headless once AB-87 gives it a narrower profile. The ordering is not
   measured: integration spend is not separable in today's data. Rollout stage
   0 estimates it from existing transcripts before any schema change.
+  Replaced in AB-1282 by owner answer 3: headless from the start, and stage 0
+  is not filed (below).
 - Kind labels are appended to `KIND_LABELS`. Tasks with one of the existing
   five keep their kind; a task whose only kind label is new changes kind
   (AB-184 goes from `other` to `perf`).
 - Integrator stage A has a criterion: combined cost per merged task (every
   `lead_usage` row plus `scope: sync` reviews) and median merge latency,
   each against its spread over the four weeks before. An `integrator` share
-  under 10% is a NO-GO for the headless stage B.
+  under 10% is a NO-GO for the headless stage B. Replaced in AB-1282: the
+  same criterion applies to the headless Integrator, with its attempts added
+  to the combined cost; there is no stage B to gate.
 - Stage B's job does not push: a GitHub token that can push needs Contents:
   write, which can also push to `main` and merge, and this repository's `main`
   has no protection or ruleset. The supervisor pushes only a fast-forward;
@@ -76,6 +83,9 @@ is not recorded in autobahn at all.
   the lease may call `complete_task` (`service/tasks.rs`), which would mark
   a task done with its PR unmerged. Separate from `can_review` because the
   server allows a held lease holder to complete, and a later flow may use it.
+  Replaced in AB-1282 by owner answer 8: review and complete are authorized
+  by role, not by per-actor flags; the reason (a held lease holder may
+  complete today) still holds.
 - The sync review's tier comes from a lead-side client tool, `sync_tier`, so
   the Integrator cannot lower the tier of its own sync's review.
 - Deep reads on open flags wait until the agreement measurement (task 7 of
@@ -88,9 +98,13 @@ is not recorded in autobahn at all.
 - One ledger table replacing `attempts`, `reviews` and `lead_usage`: every
   reader (scorecard, `task_usage`, `/metrics`, training export) uses columns a
   ledger row would not carry. Reopen if a fourth transcript-shaped source
-  appears.
+  appears. Refuted as a reason in AB-1282: the ledger replaces only the usage
+  columns; the verdict, claim and group columns those readers use stay on
+  `attempts` and `reviews`. The owner chose the ledger (answer 1).
 - A role per actor: one actor serves several roles. Reopen if dispatch moves to
-  one token per role for permission reasons.
+  one token per role for permission reasons. Reopened by owner answer 8 in
+  AB-1282: a role actor other than `lead` gives its rows its role; the `lead`
+  actor still names the role per row, for the reason given here.
 - Inferring the lead main thread's role from its tool calls: which tools ran
   does not say why. Reopen if transcripts gain a per-message tag a session can
   set.
@@ -111,7 +125,8 @@ is not recorded in autobahn at all.
 - Setting `can_review = 0` for every `can_accept = 0` actor in the
   migration: `actor-accept` can set that on any actor, including held
   reviewers. Reopen if the server records which actors `token-create
-  --worker` made.
+  --worker` made. Moot after AB-1282: `can_review` is not added; review is
+  authorized by role, and actors with no role keep today's rules.
 
 ## Review findings
 
@@ -158,16 +173,62 @@ What they changed in the design:
 - Stage A criterion: all `lead_usage` rows plus `scope: sync` reviews, with
   latency judged against its own spread.
 
+## Owner answers and the AB-1282 revision
+
+The owner answered the eleven questions on 2026-12-18. The section's "Owner
+answers (2026-12-18)" lists each answer and where the design carries it.
+What changed in `docs/design.md`, by answer:
+
+- 1, role storage: "Accounting schema" now has one `usage_ledger` table with a
+  `source` column (`attempt`, `review`, `lead`, `external`) instead of role
+  columns, a view and an `external_usage` table. Writers write it beside
+  their old columns; readers move in three stages; a last migration drops
+  `lead_usage` and the usage columns of `attempts` and `reviews`. Kept
+  outside, each with a reopen condition: `attempts.duration_ms`,
+  `attempt_turns`, and the role, scope and head of attempts and reviews.
+- 3, Integrator: headless from the start. "Integrator" states what holds
+  before AB-87 (the worker guard covers only the client's tools,
+  `review_attempt` refuses only the attempt's own actor, `gh pr merge` is not
+  guarded), the limits added without AB-87 (a held `integrator` role that
+  cannot review, accept or complete; supervisor-side push; supervisor-side
+  merge with its conditions checked in code and through the owner's hook
+  script; a remote check after every job), and the prompt rules that remain,
+  marked as risks. The job no longer merges: it reports `autobahn-merge`, and
+  the supervisor merges on listed repositories (answer 4).
+- 7, repeatability: `Significant`, `Indeterminate` and `Valid for` claim forms
+  in "Experimenter and Performance Engineer", the Experimenter KPI, and item 7
+  of `plugins/autobahn-skills/skills/experiment/references/method-review.md`.
+- 8, tokens: "Roles, tokens and permissions" replaces "Permission profiles".
+  `actors.role`, a role table in the server's code that authorizes tracker
+  actions, and one token per worker and role (`role_tokens` in client.toml),
+  so `attempts.actor_id` still names the worker. The `can_review` and
+  `can_complete` flags of the first design are dropped.
+- 10, flag labels: a `flag.` label namespace (not `flag:`, because label names
+  cannot contain `:`, `normalize_labels` in
+  `crates/autobahn-server/src/service/workstreams.rs`), writable only by the
+  `researcher` and `lead` roles and trusted actors with no role, and ignored by
+  `OPEN_FLAG` when a label-only edit changes only `flag.` labels. Recommended
+  over the exemption by actor. The "Research flags" section's labels are
+  renamed to `flag.judged-relevant`, `flag.judged-not-relevant` and
+  `flag.agreement-sample`, except in its record of the owner's decision 8
+  and its options history.
+- 11, merge hook: "The merge hook change" specifies the change to the `cs`
+  plugin's `hooks/review_gate.py` and the `review_at_head` read it needs; the
+  hook is not changed from this repository.
+- 2, 4, 5, 6, 9: as recommended; text updated to cite the answers.
+- Review note from PR #232: the deep-read gate opens only on a `done` task or
+  `none`, not on `canceled`.
+- Rollout: stage 0 is not filed, because the owner's answer 3 decided what it
+  was to decide. The stages are renumbered 1 to 18 in filing order.
+
 ## Left to do
 
-- Owner answers to "Questions for the owner" in the section.
-- File the rollout stages 0 to 10 in "Rollout" as tasks after the owner
-  answers.
+- File the rollout stages 1 to 18 in "Rollout" as tasks after the AB-1282
+  revision's review.
 - Unchecked facts the implementation must confirm: which fields SystemsLab's
   experiment API returns (start, end, hosts); whether rack-ci exposes
-  per-run host time; whether a subagent's own subagents write transcripts
-  that `subagent_usage` and `record_lead_usage` find (stage A has the lead
-  start the sync reviewer for this reason); and whether repositories other
+  per-run host time; whether a dispatched Claude Code worker loads the
+  owner's plugins and their hooks; and whether repositories other
   than this one have branch protection or rulesets that change the
   Integrator's merge-after-base-moved rule; whether a rack-ci rerun posts a
   new commit status for the same sha and context; and whether a fine-grained
