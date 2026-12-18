@@ -8566,17 +8566,39 @@ skipped, and a held value shorter than 16 bytes refuses the role, because a
 substring match against it means nothing (server-issued tokens are `ab_` and 64
 hex digits, `service/auth.rs`).
 
-Fixed environment values. A Claude Code worker can be configured with a wrapper
-script in place of `claude`, as the owner's are, for example one that sets
-`CLAUDE_CODE_OAUTH_TOKEN` from a file, which selects the subscription the worker
-bills against, and `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`, which lets a worker
-wait on a long subagent or rack job. The rule above refuses such a command, and
-a worker's `env` list (`config.rs`) only passes through names from the client's
-own environment, which does not hold the OAuth token. So stage 1 adds two worker
-keys the supervisor applies at spawn: `set_env`, a table of literal values, and
-`set_env_from_file`, a table of variable names to file paths read at spawn (the
-file's contents, trailing newline removed). Neither may name `AUTOBAHN_TOKEN` or
-any tracker token variable, and the token-value check above covers their values.
+Fixed environment values. A Claude Code worker may run a wrapper script in place
+of `claude`, for example one that sets `CLAUDE_CODE_OAUTH_TOKEN` from a file,
+which selects the subscription the worker bills against, and
+`CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`, which lets a worker wait on a long
+subagent or rack job. The rule above refuses such a command, and a worker's
+`env` list (`config.rs`) passes through only names from the client's
+environment, which one client shares across all its workers. So stage 1 adds two
+worker keys: `set_env`, a table of literal values, and `set_env_from_file`, a
+table of variable names to file paths. Dispatch reads each file before the
+claim, as it reads `[gateway].token_file` (`dispatch.rs`), takes its contents
+with the trailing newline removed, and refuses the dispatch with the task
+unchanged when a file is missing, unreadable or not UTF-8; it passes the values
+to the supervisor in its payload, which sets them at spawn. Rules on the two
+keys:
+
+- A name may appear in only one of `env`, `set_env` and
+  `set_env_from_file`, and no name may start with `AUTOBAHN_`, because
+  dispatch sets `AUTOBAHN_WORKER`, `AUTOBAHN_TASK` and the other job
+  variables after the allowlist (`dispatch.rs`), and the spawn takes the
+  last value of a duplicate name (`supervisor.rs`), so `AUTOBAHN_WORKER=""`
+  would turn off the worker guard and `AUTOBAHN_URL` could point the worker's
+  client at another server. A `CARGO_TARGET_DIR` given in `set_env` wins, as
+  an `env` pass-through does today.
+- A name that `is_billing_var` (`config.rs`) matches is refused at load
+  unless the worker's billing is `api`, as for `env`.
+  `CLAUDE_CODE_OAUTH_TOKEN` does not match it.
+- For a role, dispatch refuses when a `set_env` value or a value read for
+  `set_env_from_file` contains the value of a tracker token the client holds
+  (the list above).
+- Neither key is written to a job's `spec.json`: the job's `WorkerConfig` is
+  stored there whole (`jobfiles.rs`), it refuses unknown fields
+  (`config.rs`), and the values may be credentials.
+
 A role worker then runs `claude` directly with these keys in place of the
 wrapper.
 
@@ -10384,19 +10406,23 @@ it decided whether the Integrator went first, and the owner has decided that
    while queued releases (its `job` argument is its session id); a role job
    whose supervisor was killed is recovered on the next client start, and a
    pending release completes after its stored token expired or was revoked,
-   through a re-mint; `set_env` and `set_env_from_file` reach the worker, and
-   one naming a tracker token variable is refused; an empty or short held token
-   value refuses the role; a renamed autobahn entry is still rewritten; a listed
-   entry with an `AUTOBAHN_TOKEN` env key, and a file holding the value of a
-   worker's configured token in any field, are refused; dispatch refuses a role
-   for each refusal shape listed in "How the worker gets its token", including
-   an unlisted entry, a listed entry running `sh -c` with `autobahn-client` in
-   its arguments, a `headersHelper` on any entry, an autobahn-client entry
-   passing `--token` or an `AUTOBAHN_URL` for another server, and a worker `env`
-   naming a tracker token variable; a lower-case `authorization` header is
-   replaced, leaving one; dispatch revokes the tokens after a failed claim;
-   `service install` writes every `[roles.<role>].token_env`; recovery with the
-   token files gone re-mints and revokes; a `tracker`-profile role worker whose
+   through a re-mint; `set_env` and `set_env_from_file` reach the worker; a name
+   naming a tracker token variable, starting with `AUTOBAHN_`, matching
+   `is_billing_var` on a subscription worker, or appearing in two of `env`,
+   `set_env` and `set_env_from_file` is refused; a `set_env_from_file` file
+   holding a worker's token is refused, and a missing one refuses before the
+   claim; neither key appears in `spec.json`; an empty or short held token value
+   refuses the role; a renamed autobahn entry is still rewritten; a listed entry
+   with an `AUTOBAHN_TOKEN` env key, and a file holding the value of a worker's
+   configured token in any field, are refused; dispatch refuses a role for each
+   refusal shape listed in "How the worker gets its token", including an
+   unlisted entry, a listed entry running `sh -c` with `autobahn-client` in its
+   arguments, a `headersHelper` on any entry, an autobahn-client entry passing
+   `--token` or an `AUTOBAHN_URL` for another server, and a worker `env` naming
+   a tracker token variable; a lower-case `authorization` header is replaced,
+   leaving one; dispatch revokes the tokens after a failed claim; `service
+   install` writes every `[roles.<role>].token_env`; recovery with the token
+   files gone re-mints and revokes; a `tracker`-profile role worker whose
    `--mcp-config` names only the autobahn HTTP server gets memories; one job's
    suppressing lease does not hide memories from another job of the same role.
 2. Ledger: `usage_ledger`, the copy with the backfill (migration step 1, one

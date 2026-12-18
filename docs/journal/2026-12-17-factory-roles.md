@@ -434,6 +434,14 @@ supervisor-side merge through the `cs` hook script with the canary
   `set_env` and `set_env_from_file`, applied by the supervisor at spawn.
   Also: the token-value check skips unset variables, refuses held values
   under 16 bytes, and includes a client token given with `--token`.
+- Review of e60cd68e (a fresh agent, "fix first", two blocking findings,
+  taken): the token-value check covered only the MCP copy, not the new keys'
+  values, and the files were read at spawn, after the claim; dispatch now
+  reads them before the claim, as it reads `[gateway].token_file`, and
+  checks their values. The keys also bypassed the billing guard
+  (`is_billing_var`, `crates/autobahn-client/src/config.rs`), which now
+  applies to them. Also: no name may start with `AUTOBAHN_` or appear in two
+  of the three keys, and neither key is written to `spec.json`.
 
 ## Left to do
 
