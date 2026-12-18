@@ -3309,6 +3309,9 @@ printf '## Done\nadded feature.txt\n' > "$AUTOBAHN_HANDOFF_PATH""#;
     assert_eq!(sent["usage"]["cache_read_tokens"], 1200, "{sent}");
     assert_eq!(sent["usage"]["turns"], 2, "{sent}");
     assert!(sent["usage"]["cost_usd"].is_null(), "{sent}");
+    assert_eq!(sent["agent_session_id"], "conv-sup-1", "{sent}");
+    let listed = s.svc.list_attempts(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(listed[0].agent_session_id.as_deref(), Some("conv-sup-1"));
 
     // Usage is stored on the attempt, with no invented cost.
     let au = s

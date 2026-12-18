@@ -597,7 +597,8 @@ impl Service {
             .transpose()
             .map_err(anyhow::Error::from)?;
         // An id, not content: stored for every project. A value that is not
-        // a plausible id is dropped, not refused, as with served_models.
+        // a plausible id is dropped, not refused, as with
+        // default_branch_commit.
         let agent_session_id = a
             .agent_session_id
             .as_deref()

@@ -3628,9 +3628,11 @@ fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Optio
     feed_trajectory_files(dir, only, &mut |l| ex.feed(l)).and_then(|_| ex.finish())
 }
 
-/// The first `conversation_id` of an Antigravity stream's `init` event in the
-/// trajectory files, read with the same line guards as [`usage_of_files`].
-/// The id is all that is kept of the stream.
+/// The first valid `conversation_id` of an Antigravity stream's `init` events
+/// in the trajectory files, read with the same line guards as
+/// [`usage_of_files`]. An `init` whose id is implausible is skipped, so a
+/// later `init` with a valid id is used; once one is found, later ones are
+/// ignored. The id is all that is kept of the stream.
 fn conversation_id_of_files(dir: &Path, only: Option<&str>) -> Option<String> {
     let mut id = None;
     feed_trajectory_files(dir, only, &mut |l| {
@@ -5043,6 +5045,24 @@ mod tests {
         assert_eq!(u.turns, Some(2));
         assert_eq!(u.api_ms, None);
         assert_eq!(u.cost_usd, None);
+    }
+
+    #[test]
+    fn antigravity_first_init_conversation_id_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let tdir = dir.path().join(TRAJECTORY_DIR);
+        std::fs::create_dir_all(&tdir).unwrap();
+        let text = concat!(
+            r#"{"event":"init","conversation_id":"conv-first","init":{}}"#,
+            "\n",
+            r#"{"event":"init","conversation_id":"conv-second","init":{}}"#,
+            "\n",
+        );
+        std::fs::write(tdir.join(TRAJECTORY_STDOUT_FILE), text).unwrap();
+        assert_eq!(
+            conversation_id_of_files(&tdir, Some(TRAJECTORY_STDOUT_FILE)).as_deref(),
+            Some("conv-first")
+        );
     }
 
     /// Two pi jobs of one group run in different job directories, and pi

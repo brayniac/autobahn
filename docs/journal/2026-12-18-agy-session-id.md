@@ -10,7 +10,7 @@ prs: []
 
 ## Goal
 
-The AB-79 round trip left no session id for an `agy` job. The stream-json
+The AB-79 round trip (`docs/agents.md`) left no session id for an `agy` job. The stream-json
 `init` event carries a `conversation_id`, and `agy --conversation <id>` resumes
 it. Record that id, and only that id, so a later session can resume the run.
 Prior work: `docs/journal/2026-12-15-agy-token-usage.md`.
@@ -65,4 +65,10 @@ Prior work: `docs/journal/2026-12-15-agy-token-usage.md`.
   `antigravity_stream_attaches_usage_only_without_transcript` (client, feeds a
   stream-json fixture and checks the id) and
   `agent_session_id_is_stored_and_implausible_ones_dropped` (server).
-- Mutation checks: see the task handoff; each was seen red and reverted.
+- Mutations, each seen red and reverted: (1) read the id from any event, not
+  `init` only; (2) accept implausible ids; (3) store the id from the server
+  side or drop it on the client (the end-to-end test in
+  `crates/autobahn-client/tests/dispatch.rs`,
+  `agy_worker_records_usage_without_transcript_content`); (4) keep the last
+  `init`'s id instead of the first
+  (`antigravity_first_init_conversation_id_wins`).

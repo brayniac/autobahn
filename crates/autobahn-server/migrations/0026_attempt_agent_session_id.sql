@@ -7,4 +7,9 @@
 -- attempt groups match on, and because one job writes one attempt but may
 -- write several handoffs. NULL for attempts from a worker that reports no
 -- id, from an older client, and from before this column.
+--
+-- Rollback without restoring a backup: stop autobahn-server, drop
+-- attempts.agent_session_id, delete this migration's row from
+-- _sqlx_migrations (version 26), then start the previous version. Only the
+-- recorded ids are lost. See CHANGELOG.md.
 ALTER TABLE attempts ADD COLUMN agent_session_id TEXT;

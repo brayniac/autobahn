@@ -849,7 +849,11 @@ async fn documented_rollback_leaves_a_database_the_previous_version_accepts() {
         .unwrap();
     // Control: before the documented steps, the previous version refuses.
     let err = previous_migrator().run(&pool).await.unwrap_err();
-    assert!(err.to_string().contains("24"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("migration 24 was previously applied"),
+        "{err}"
+    );
 
     // The steps, as a single connection with foreign keys on.
     let mut conn = pool.acquire().await.unwrap();
