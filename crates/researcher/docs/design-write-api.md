@@ -224,7 +224,10 @@ At start, `serve` takes a lock on `<db>.serve-lock`
 removes any `<db>.write.sock` left by a stopped `serve` and binds a new
 one. Without it, another `serve` owns the socket: this one starts without a
 write socket and logs a warning, so a second `serve` started by hand on
-another port runs as it does today.
+another port runs as it does today. A write socket that cannot be set up
+(the database not writable, a socket path over the 104 or 108 bytes macOS
+and Linux allow) is a warning too: `serve` serves its pages and the judge
+writes directly.
 
 ## Showing the contention is gone
 
