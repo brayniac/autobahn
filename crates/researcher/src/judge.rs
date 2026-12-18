@@ -561,32 +561,22 @@ pub fn run_judge(
         done: 0,
         total: 0,
         started: Instant::now(),
+        writer: Writer::new(plan.writes.clone()),
+        buffer: Vec::new(),
     };
     let mut left = plan.limit.unwrap_or(usize::MAX);
-    let mut writer = Writer::new(plan.writes.clone());
-    let result = judge_scope(
-        db,
-        server,
-        prompts,
-        plan,
-        &mut writer,
-        &mut report,
-        &mut run,
-        &mut left,
-    );
-    report.via_serve = writer.via_serve;
-    report.direct = writer.direct;
+    let result = judge_scope(db, server, prompts, plan, &mut report, &mut run, &mut left);
+    report.via_serve = run.writer.via_serve;
+    report.direct = run.writer.direct;
     result?;
     Ok(report)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn judge_scope(
     db: &mut Db,
     server: &Server,
     prompts: &[Prompt],
     plan: &JudgePlan,
-    writer: &mut Writer,
     report: &mut JudgeReport,
     run: &mut Run,
     left: &mut usize,
@@ -631,7 +621,7 @@ fn judge_scope(
             )?;
             run.id = Some(run_id);
             info!(model = %server.model, profiles = prompts.len(), pairs = run.total, "judging");
-            if let Err(e) = run_jobs(db, server, prompts, plan.jobs, jobs, writer, report, run) {
+            if let Err(e) = run_jobs(db, server, prompts, plan.jobs, jobs, report, run) {
                 let _ = crate::runs::finish(
                     db,
                     run_id,
@@ -674,7 +664,7 @@ fn judge_scope(
                     let mut jobs = pending(db, prompts, &server.model, &papers)?;
                     jobs.truncate(*left);
                     *left -= jobs.len();
-                    run_jobs(db, server, prompts, plan.jobs, jobs, writer, report, run)?;
+                    run_jobs(db, server, prompts, plan.jobs, jobs, report, run)?;
                     after = last;
                 }
                 Ok(())
@@ -757,6 +747,10 @@ struct Run {
     /// Pairs the run expects to judge, counted when it starts.
     total: usize,
     started: Instant,
+    /// Where verdicts are written.
+    writer: Writer,
+    /// Verdicts received and not yet written.
+    buffer: Vec<VerdictRow>,
 }
 
 fn run_jobs(
@@ -765,47 +759,33 @@ fn run_jobs(
     prompts: &[Prompt],
     workers: usize,
     jobs: Vec<Job>,
-    writer: &mut Writer,
     report: &mut JudgeReport,
     run: &mut Run,
 ) -> Result<()> {
     if jobs.is_empty() {
         return Ok(());
     }
-    let mut buffer = Vec::new();
-    let received = receive(
-        db,
-        server,
-        prompts,
-        workers,
-        jobs,
-        writer,
-        &mut buffer,
-        report,
-        run,
-    );
+    let received = receive(db, server, prompts, workers, jobs, report, run);
     // Write what was received on every exit, a stop or an error included.
-    let flushed = writer.write(db, &buffer);
+    let flushed = run.writer.write(db, &run.buffer);
+    run.buffer.clear();
     received.and(flushed)
 }
 
-/// Judge `jobs` on `workers` threads and buffer each verdict in `buffer`,
-/// writing the buffer through `writer` when it is full or its oldest row
-/// is [`FLUSH_AFTER`] old. Rows still in `buffer` on return are the
-/// caller's to write.
-#[allow(clippy::too_many_arguments)]
+/// Judge `jobs` on `workers` threads and buffer each verdict in
+/// `run.buffer`, writing the buffer through `run.writer` when it is full or
+/// its oldest row is [`FLUSH_AFTER`] old. Rows still in the buffer on
+/// return are the caller's to write.
 fn receive(
     db: &mut Db,
     server: &Server,
     prompts: &[Prompt],
     workers: usize,
     jobs: Vec<Job>,
-    writer: &mut Writer,
-    buffer: &mut Vec<VerdictRow>,
     report: &mut JudgeReport,
     run: &mut Run,
 ) -> Result<()> {
-    let batch = writer.batch_rows();
+    let batch = run.writer.batch_rows();
     let mut oldest: Option<Instant> = None;
     let queue = Mutex::new(jobs.into_iter());
     let stop = AtomicBool::new(false);
@@ -840,8 +820,8 @@ fn receive(
             let (job, secs, result) = match received {
                 Ok(m) => m,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    writer.write(db, buffer)?;
-                    buffer.clear();
+                    run.writer.write(db, &run.buffer)?;
+                    run.buffer.clear();
                     oldest = None;
                     continue;
                 }
@@ -863,11 +843,12 @@ fn receive(
                     } else {
                         debug!(paper = %job.paper_id, profile = %p.profile, "none");
                     }
-                    buffer.push(verdict_row(&job, p, &server.model, &j, secs)?);
+                    run.buffer
+                        .push(verdict_row(&job, p, &server.model, &j, secs)?);
                     oldest.get_or_insert_with(Instant::now);
-                    if buffer.len() >= batch {
-                        writer.write(db, buffer)?;
-                        buffer.clear();
+                    if run.buffer.len() >= batch {
+                        run.writer.write(db, &run.buffer)?;
+                        run.buffer.clear();
                         oldest = None;
                     }
                 }

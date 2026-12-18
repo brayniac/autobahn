@@ -381,17 +381,12 @@ impl Drop for Listener {
     }
 }
 
-/// Bind `socket` with mode 0600. A socket left at `socket` by a stopped
-/// `serve` is removed first; the caller holds the serve lock, so no
-/// running `serve` owns it. The socket is bound at a temporary name and
-/// renamed once its mode is set, so it is never at `socket` with another
-/// mode.
+/// Bind `socket` with mode 0600. The socket is bound at a temporary name
+/// and renamed once its mode is set, so it is never at `socket` with
+/// another mode. The rename replaces a socket left at `socket` by a
+/// stopped `serve`; the caller holds the serve lock, so no running `serve`
+/// owns it.
 fn bind_private(socket: &Path) -> Result<UnixListener> {
-    match std::fs::remove_file(socket) {
-        Ok(()) => info!(socket = %socket.display(), "removed a socket left by a stopped serve"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("removing {}", socket.display())),
-    }
     let mut tmp = socket.as_os_str().to_owned();
     tmp.push(format!(".{}", std::process::id()));
     let tmp = PathBuf::from(tmp);

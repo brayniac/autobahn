@@ -9,6 +9,19 @@ package when that version is new.
 
 ### Added
 
+- researcher 0.9.6: `researcher serve` takes the judge's verdicts on a Unix
+  socket, `<db>.write.sock` (mode 0600, not reachable from the LAN), and
+  writes each batch in one transaction. `match judge` sends its verdicts there
+  in batches of up to 64 rows or 5 seconds, instead of one transaction per
+  verdict. When `serve` does not take a batch (not running, from a version
+  with another schema, or not answering within 60 s), the judge writes that
+  batch itself and writes directly for the rest of the run, with a warning.
+  `serve` now opens the database read-write: `serve --read-only` keeps the
+  old behaviour. `match judge --writes direct`, or
+  `RESEARCHER_JUDGE_WRITES=direct` in `/etc/researcher/daily.env`, writes each
+  verdict directly as before. After upgrading, restart `researcher-serve` once
+  the daily run has migrated the database; until then the judge writes
+  directly (AB-565).
 - researcher 0.9.6: after its RSS fetch, `scripts/daily.sh` fetches each day
   from `BACKFILL_DAYS` (default 7) days ago through yesterday that has no
   completed harvest, with `fetch --source oai --from <day> --until <day>`.

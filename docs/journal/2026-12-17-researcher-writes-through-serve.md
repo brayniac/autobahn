@@ -1,0 +1,114 @@
+---
+status: shipped
+opened: 2026-12-17
+updated: 2026-12-17
+task: AB-565
+branch: task/ab-565
+prs: []
+---
+
+# researcher: the judge writes its verdicts through `serve`
+
+## Goal
+
+Several processes on the VM write to the instance's SQLite database: the
+daily run (`fetch`, `match judge`, `match digest`), `match post` every 2
+minutes and `match feedback` hourly. The judge wrote one autocommit
+transaction per (paper, profile) verdict. The owner decided on 2026-12-15 to
+route the judge's writes through `researcher serve` without measuring the
+contention first (task AB-565).
+
+## What shipped
+
+- The design, `crates/researcher/docs/design-write-api.md`, written and
+  reviewed by a fresh agent before any code (commits 59ae1387, 83ed9829).
+  It lists every writer and moves only the judge's `judgements` rows.
+- `src/write.rs`: `serve` listens on a Unix socket at `<db>.write.sock`
+  (mode 0600, bound at a temporary name and renamed after the chmod) and
+  writes each batch in one `BEGIN IMMEDIATE` transaction, after checking that
+  the request's schema version, its own and the database's `user_version`
+  are equal. One `serve` per database owns the socket, under
+  `<db>.serve-lock`.
+- `src/judge.rs`: the judge buffers verdicts and writes them at 64 rows, when
+  the oldest is 5 seconds old, and whenever `run_jobs` returns (a stop and an
+  error included). A batch `serve` does not take is written directly, and
+  the rest of the run writes directly.
+- `match judge --writes serve|direct` (`RESEARCHER_JUDGE_WRITES`), default
+  `serve`; `direct` is the path from before. `serve --read-only` opens no
+  write connection.
+- The `researcher-serve.service` comment says `serve` writes; the unit
+  already had `ReadWritePaths=/var/lib/researcher` and `AF_UNIX`.
+
+## Decisions
+
+- A Unix socket, not an HTTP route on the LAN listener. `serve --listen`
+  binds the LAN address on the VM, so a loopback-peer check would need a
+  second listener that any local user could reach. A socket file with mode
+  0600 is reachable only by the `researcher` user. See the design,
+  "Interface".
+- Fall back to direct writes for the rest of the run after any failure. The
+  reviewer found that retrying a hanging `serve` every 60 seconds would halve
+  the judge's throughput (design review finding 4).
+- `judged_at` is set by the judge when it receives a verdict, so writing a
+  batch twice (a reply lost after `serve` committed) stores the same values.
+- A `serve` whose write socket cannot be set up (another `serve` holds the
+  lock, the database is not writable, the path is too long) serves its pages
+  and logs a warning instead of failing to start. Found when
+  `tests/portal.rs` `serve_command_serves_the_pages` ran `serve` on a long
+  temporary path.
+- The stale-socket removal was dropped: mutation M8 below showed `rename`
+  already replaces a socket left by a stopped `serve`.
+
+## Ruled out
+
+- Batching in the judge with direct writes and no `serve`. It gives the same
+  number of transactions with no socket, fallback or unit change. Ruled out
+  by the owner's decision that the writes go through `serve`. Reopen if the
+  owner prefers the simpler option (design, "Open questions" 2).
+- Moving the judge's `runs` rows, `match post`, `match feedback`, `fetch`
+  and `match digest`. They write a few transactions per run each. Reopen if
+  the busy-error counts show errors from one of them.
+
+## Busy-error counts
+
+Not yet measured on the VM, before or after. The commands are in the
+design, "Showing the contention is gone".
+
+The design predicts a "before" count of 0 from the judge: it held the lock
+for milliseconds per row, and another writer reports `database is locked`
+only after waiting 30 seconds (`busy_timeout` in `Db::init`, src/db.rs). A
+count of 0 before and after says nothing about this change. `serve` now logs
+each batch's lock wait (`lock_wait_ms`), which has no "before" figure.
+
+## Verification
+
+`cargo test -p researcher` passed. `tests/write.rs` (8 tests) covers: a judge
+run writing through `serve`; `--writes direct`; the LAN listener refusing
+POST and PUT of a write request on four paths, and the socket's mode; no
+`serve`; `serve` stopped partway (400 papers); a run stopped after 10
+consecutive failures with 22 verdicts buffered; a batch under another
+schema or protocol version; a second `serve`.
+
+Mutations, each run against `tests/write.rs` and each seen failing:
+
+| # | Mutation | Test that failed |
+| --- | --- | --- |
+| M1 | the writer never sends to `serve` | `a_judge_run_writes_its_verdicts_through_serve` |
+| M2 | socket mode 0755 instead of 0600 | `the_lan_listener_refuses_a_write_and_the_socket_is_private` |
+| M3 | the LAN listener accepts any method | same |
+| M4 | a fallback does not write the batch | `a_judge_run_with_no_serve_keeps_every_verdict`, `a_judge_run_whose_serve_stops_partway_keeps_every_verdict` |
+| M5 | no flush when `run_jobs` returns | `a_stopped_judge_run_writes_the_verdicts_it_buffered` |
+| M6 | no check of the database's `user_version` | `a_batch_under_another_schema_is_refused_and_written_directly` |
+| M7 | no check of the request's schema version | same |
+| M8 | no removal of a stale socket | none: `rename` replaces it, so the removal was dropped |
+| M9 | `hard_link` in place of `rename` | `a_second_serve_runs_without_a_write_socket` |
+
+## Left to do
+
+- Run one daily cycle on the VM with the new path, then count busy errors
+  and read `serve`'s `lock_wait_ms` lines and the judge's "verdicts written"
+  line.
+- After that cycle, remove `--writes direct` (the task keeps it until then).
+- The owner's open questions in the design: a lock-wait log in `match post`
+  and `match feedback` for a "before" figure; batching without `serve`;
+  try-restarting `researcher-serve` in postinst after an upgrade.

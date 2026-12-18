@@ -221,8 +221,8 @@ socket, for an instance whose database `serve` must not write.
 
 At start, `serve` takes a lock on `<db>.serve-lock`
 (`mirror::try_lock_runs`) and holds it until it exits. With the lock, it
-removes any `<db>.write.sock` left by a stopped `serve` and binds a new
-one. Without it, another `serve` owns the socket: this one starts without a
+binds a new socket, and the rename into place replaces any
+`<db>.write.sock` left by a stopped `serve`. Without it, another `serve` owns the socket: this one starts without a
 write socket and logs a warning, so a second `serve` started by hand on
 another port runs as it does today. A write socket that cannot be set up
 (the database not writable, a socket path over the 104 or 108 bytes macOS
