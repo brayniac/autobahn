@@ -3,6 +3,15 @@
 Status: reviewed, 2026-12-17 (AB-565); the review's findings are answered
 below, and three questions for the owner are under "Open questions".
 
+Extended 2026-12-18 by [design-serve-writes.md](design-serve-writes.md)
+(AB-1530): after `database is locked` failures in the daily judge and the
+hourly feedback, the owner decided that every writer a timer runs goes
+through `serve`. That doc replaces "When `serve` is down" (the fallback to
+direct writes for the rest of a run) with a retry rule, replaces the
+"Upgrades" table for protocol version 2, and answers open questions 1 to 3
+below. The table here is updated to match; the rest of this doc describes
+the AB-565 change as shipped.
+
 ## Goal
 
 Several processes on the VM write to the instance's SQLite database, and
@@ -21,17 +30,18 @@ cannot take a batch, the judge writes it directly, as it does today.
 | Writer | When | Tables written | Moves? |
 | --- | --- | --- | --- |
 | `match judge` verdicts | daily run, retry run, backfill, by hand | `judgements` | yes |
-| `match judge` run row | same; start, every 100 pairs, finish | `runs` | no |
-| `fetch` (OAI-PMH, RSS, Atom, stream pull) | daily run, backfill | `papers` (and `papers_seq` through its triggers), `paper_categories`, `harvests`, `harvest_subsets`, `oai_sets`, `stream_cursors`, `runs` | no |
-| `match digest` | daily run | `digested` | no |
-| `match post` | every 2 minutes (`researcher-post.timer`), daily run | `posted` | no |
-| `match feedback` | hourly (`researcher-feedback.timer`), daily run | `feedback`, `posted` | no |
-| `run start`, `run finish` | daily run (`daily.sh`) | `runs` | no |
+| `match judge` run row | same; start, every 100 pairs, finish | `runs` | yes, by AB-1530 (design-serve-writes.md) |
+| `fetch` (OAI-PMH, RSS, Atom, stream pull) | daily run, retry run, by hand | `papers` (and `papers_seq` through its triggers), `paper_categories`, `harvests`, `harvest_subsets`, `oai_sets`, `stream_cursors` | yes, by AB-1530 |
+| `match digest` | daily run, backfill | `digested` | yes, by AB-1530 |
+| `match post` | every 2 minutes (`researcher-post.timer`), daily run | `posted` | yes, by AB-1530 |
+| `match feedback` | hourly (`researcher-feedback.timer`), daily run | `feedback` | yes, by AB-1530 |
+| `run start`, `run finish` | daily run (`daily.sh`) | `runs` | yes, by AB-1530 |
 | `mirror index`, `mirror fetch`, `mirror extract` | by hand | `gcs_objects`, `gcs_prefixes`, `pdfs`, `texts`, `papers`, `runs` | no |
 | `Db::open` | every command that opens the database, except `serve` | schema migration, `judgements_flags` index | no |
 | `serve` | always | nothing today | becomes the writer of the judge's verdicts |
 
-Why only the verdicts move:
+Why only the verdicts moved in AB-565 (the reopen conditions below were met
+on 2026-12-18; see design-serve-writes.md, "Why"):
 
 - They are most of the write transactions: one per pair, against about 130
   progress updates and two other `runs` writes per run. The judge runs for
@@ -143,6 +153,10 @@ pairs have no verdict, so the next run judges them again. Today it loses
 only the requests in flight.
 
 ## When `serve` is down
+
+Replaced by design-serve-writes.md, "The retry rule": a refusal or a
+timeout is retried against `serve`, and only a missing `serve` gets direct
+writes. This section describes the AB-565 behaviour.
 
 A batch `serve` does not take is written directly. For each batch:
 
