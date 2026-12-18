@@ -1011,7 +1011,11 @@ fn a_serve_that_answers_database_twice_takes_every_verdict() {
     let listener = listener_with(&db, hook);
     let base = fake_model(Duration::ZERO, 0);
     let r = judge(&db, &base, &plan(via(socket_of(&db)), 4));
-    assert_eq!((r.via_serve, r.direct, r.direct_writes), (100, 0, 0), "{r:?}");
+    assert_eq!(
+        (r.via_serve, r.direct, r.direct_writes),
+        (100, 0, 0),
+        "{r:?}"
+    );
     assert_eq!(r.retries, 2, "{r:?}");
     assert_eq!(listener.written(), 100);
     // Two refused, then two batches of 64 and 36.
@@ -1050,8 +1054,14 @@ fn a_serve_that_stops_and_starts_again_takes_the_batches_after_the_gap() {
     let r = judge(&db, &base, &plan(via(socket_of(&db)), 2));
     let before = restarter.join().unwrap();
     let after = second.lock().unwrap().take().unwrap().written();
-    assert!(r.direct > 0, "the gap's batches are written directly: {r:?}");
-    assert!(after > 0, "the batches after the gap go through serve: {r:?}");
+    assert!(
+        r.direct > 0,
+        "the gap's batches are written directly: {r:?}"
+    );
+    assert!(
+        after > 0,
+        "the batches after the gap go through serve: {r:?}"
+    );
     assert_eq!(r.via_serve, before + after, "{r:?}");
     assert_eq!(r.via_serve + r.direct, n);
     assert_eq!(verdicts(&db), n);
@@ -1418,7 +1428,10 @@ fn run_start_through_serve_prints_the_id_serve_wrote() {
             .unwrap(),
     );
     assert_eq!(starts.load(Ordering::SeqCst), 1, "serve wrote it");
-    let id: i64 = out.trim().parse().unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    let id: i64 = out
+        .trim()
+        .parse()
+        .unwrap_or_else(|e| panic!("{e}: {out:?}"));
     assert_eq!(id, 4);
     let rows = runs(&db);
     assert_eq!(

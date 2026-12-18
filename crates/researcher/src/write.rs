@@ -606,7 +606,10 @@ enum Attempt {
     NoServe(std::io::Error),
     /// No reply. `sent`: the whole request was sent, so `serve` may write
     /// it.
-    Lost { error: String, sent: bool },
+    Lost {
+        error: String,
+        sent: bool,
+    },
     /// Neither a reply nor a reason to retry: another connect error, such
     /// as `EACCES`, or a malformed reply.
     Broken(String),
@@ -778,7 +781,11 @@ pub fn send(
             Attempt::Reply(r) if r.ok => {
                 return match r.result {
                     Some(result) => Ok(Sent::Written(result)),
-                    None => Err(fail("an ok reply with no result".into(), false, unknown_outcome)),
+                    None => Err(fail(
+                        "an ok reply with no result".into(),
+                        false,
+                        unknown_outcome,
+                    )),
                 };
             }
             Attempt::Reply(r) => {
@@ -800,7 +807,12 @@ pub fn send(
         if first.elapsed() + wait > retry.retry_for {
             return Err(fail(error, !retry.retry_for.is_zero(), unknown_outcome));
         }
-        warn!(op, error = logged, wait_ms = wait.as_millis() as u64, "retrying a write");
+        warn!(
+            op,
+            error = logged,
+            wait_ms = wait.as_millis() as u64,
+            "retrying a write"
+        );
         std::thread::sleep(wait);
         wait = (wait * 2).min(retry.max_wait);
         *retries += 1;
@@ -937,11 +949,7 @@ pub fn run_start(
         args,
         None,
         || crate::runs::start(db, kind, done, total, url, at),
-        |r| {
-            r["id"]
-                .as_i64()
-                .with_context(|| format!("no id in {r}"))
-        },
+        |r| r["id"].as_i64().with_context(|| format!("no id in {r}")),
     )
 }
 
@@ -1109,15 +1117,7 @@ impl Writer {
     /// the count. The caller warns on an error and goes on.
     pub fn run_progress(&mut self, db: &Db, id: i64, done: usize, at: DateTime<Utc>) -> Result<()> {
         let once = self.once();
-        run_progress(
-            &mut self.client,
-            db,
-            id,
-            Some(done as i64),
-            None,
-            at,
-            once,
-        )
+        run_progress(&mut self.client, db, id, Some(done as i64), None, at, once)
     }
 
     /// Finish the row: one attempt once a write has used up its retries,
@@ -1776,6 +1776,26 @@ mod tests {
             error_kind(&rusqlite::Error::InvalidParameterCount(1, 2)),
             Kind::Storage
         );
+    }
+
+    #[test]
+    fn a_command_switch_wins_over_researcher_writes() {
+        use Writes::{Direct, Serve};
+        assert_eq!(Writes::choose(None, None).unwrap(), Serve);
+        assert_eq!(Writes::choose(None, Some("")).unwrap(), Serve);
+        assert_eq!(Writes::choose(None, Some("direct")).unwrap(), Direct);
+        assert_eq!(Writes::choose(Some(Serve), Some("direct")).unwrap(), Serve);
+        assert_eq!(Writes::choose(Some(Direct), None).unwrap(), Direct);
+        let e = Writes::choose(None, Some("both")).unwrap_err().to_string();
+        assert!(e.contains("RESEARCHER_WRITES"), "{e}");
+    }
+
+    #[test]
+    fn a_request_id_is_32_hex_digits_and_new_each_time() {
+        let (a, b) = (new_id(), new_id());
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()), "{a}");
+        assert_ne!(a, b);
     }
 
     #[test]

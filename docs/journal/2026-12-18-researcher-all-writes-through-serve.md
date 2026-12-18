@@ -19,8 +19,8 @@ entry, [writes through serve](2026-12-17-researcher-writes-through-serve.md),
 which moved only the judge's verdicts.
 
 Outcome open: the design is written
-(`crates/researcher/docs/design-serve-writes.md`); task 1 is implemented
-(AB-1624, below) and tasks 2 to 6 are not.
+(`crates/researcher/docs/design-serve-writes.md`); tasks 1 (AB-1624) and
+2 (AB-1625) are implemented, below, and tasks 3 to 6 are not.
 
 ## Evidence
 
@@ -343,8 +343,53 @@ Verification: `cargo test -p researcher --test write` (ten new tests) and
 broke the code each of the first ten tests covers and saw each one fail. The
 four added after it were checked the same way.
 
+## Task 2: the client's retry rule (AB-1625)
+
+Branch `task/ab-1625`. `write::send` sends one version 2 operation and
+applies the retry rule: `database`, `pending`, no reply within the reply
+timeout and a closed connection are retried with the same request id, 0.5 s
+doubling to 30 s, until 10 min have passed since the first attempt;
+`NotFound`, `ConnectionRefused` and `InvalidInput` on connect, `schema`,
+`protocol` and a version 1 `serve`'s `protocol version 2, not 1` give a
+direct write; anything else fails the write. `write::Client` adds the
+direct write, the counts and the once-per-run log lines (info for no
+`serve`, one warning naming `researcher-serve` for one that cannot take the
+write). The judge's `Writer` sends its verdicts and its `runs` row through
+it; `run start` and `run finish` do too. `RESEARCHER_WRITES` is
+`write::Writes::from_env`; `match judge --writes` is now an `Option`, so
+the variable reaches the judge when neither the flag nor
+`RESEARCHER_JUDGE_WRITES` is set.
+
+Decisions:
+
+- The timings live in `write::Retry`, carried by `Target::Serve`, so tests
+  shorten them per target and no `JudgePlan` literal changes. Tasks 4 and 5
+  can pass their own `Retry` per write (`Client::write` takes an override).
+- A failed progress update is one attempt (`Retry::once`) and a warning.
+  A write retried until its `retry_for` passed sets `retries_used_up`; then
+  `run_jobs` does not send the failed buffer again and the error path's
+  `runs.finish` is one attempt. A progress update that fails does not set
+  it, so one busy reply does not cost `runs.finish` its retries.
+- Retries are logged by `kind`, not by `serve`'s error text, so a retried
+  `database` does not put `database is locked` in a client log; the error
+  that ends a write keeps the text ("Showing it works" counts those).
+- Request ids come from `/dev/urandom`, with a hash of time, process and
+  counter if it cannot be read; there is no random crate in the
+  dependencies.
+- The design said `Writer::write` already treated `InvalidInput` as a
+  reason to write directly; it did, as it fell back on any error. The design
+  now describes the client instead.
+
+Verification: `cargo test -p researcher --test write` passes with ten new
+tests and three changed ones. Each new test, and the changed stale-socket
+and failed-write tests, failed with the code it covers broken (20
+mutations, listed in the AB-1625 handoff). Two tests were changed after
+a mutation survived or hung: the never-answering `serve` test uses 80
+pairs so the failing write happens inside the run, and the
+`RESEARCHER_WRITES` test's fake `serve` refuses at once.
+
 ## Left to do
 
-- Implementation tasks 2 to 6 in the design; tasks 1 and 2 in one release.
+- Implementation tasks 3 to 6 in the design; tasks 1 and 2 in one release.
 - After task 1 ships, count `database is locked` over 7 days before and
   after, as the design's "Showing it works" says.
