@@ -84,12 +84,13 @@ trajectory_format = "claude-stream-json"   # the format the uploaded trajectory 
 trajectory_stdout = true                   # upload stdout as the trajectory; needs autobahn-client 0.1.2 or later
 token_env = "AUTOBAHN_TOKEN_CLAUDE_WORKER"
 
-[workers.agy]
+[workers.agy-hydrogen]
 agent = "antigravity"
-model = "gemini-example"
-billing = "subscription"
+model = "gemini-4-hydrogen-high"    # an id from `agy models`
+billing = "subscription"            # the owner's Google account; no API key
 headless = true
-command = ["agy", "--output-format", "stream-json", "--model", "{model}", "{prompt}"]
+# -p takes the prompt as its value, so "-p", "{prompt}" must come last.
+command = ["/path/to/agy", "--dangerously-skip-permissions", "--output-format", "stream-json", "--model", "{model}", "-p", "{prompt}"]
 trajectory_format = "antigravity-stream-json"  # usage-only: extracts counts, never uploads transcript content
 trajectory_stdout = true                       # capture stdout into trajectory/stdout.jsonl (stderr stays in worker.log)
 token_env = "AUTOBAHN_TOKEN_AGY_WORKER"
@@ -117,7 +118,9 @@ extracted only when `trajectory_format` is set to `antigravity-stream-json`.
 Without `trajectory_format = "antigravity-stream-json"`, `agent` must be
 `antigravity` (any case); another name is handled as a standard worker, and its
 log tail can reach the server. See "Antigravity headless" in `docs/agents.md`
-for running `agy` without a terminal.
+for running `agy` without a terminal and for what was tried. agy-neon and
+agy-carbon are the same table with `gemini-4-neon-high` and
+`gemini-4-carbon-high`.
 
 Without the `--no-*` flags, pi's system prompt lists the skills,
 extensions and prompt templates installed on the machine, with their

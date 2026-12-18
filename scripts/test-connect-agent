@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# PATH-shim test of connect-agent's codex branch: which tokens the EXIT trap
-# revokes when codex mcp remove and codex mcp add fail.
+# PATH-shim tests of connect-agent: which tokens the EXIT trap revokes when
+# codex mcp remove and codex mcp add fail, and the agy branch's calls.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
@@ -25,6 +25,14 @@ case "$2" in
     add) exit 1 ;;
 esac
 SH
+# agy: logs each call's arguments, one per line, to $AGYLOG; mcp add fails
+# when AGY_ADD_FAILS is set.
+cat >"$tmp/bin/agy" <<'SH'
+#!/usr/bin/env bash
+{ printf '%s\n' "--call"; printf '%s\n' "$@"; } >>"$AGYLOG"
+if [[ $1 = mcp && $2 = add && -n ${AGY_ADD_FAILS:-} ]]; then exit 1; fi
+exit 0
+SH
 printf '#!/bin/sh\n' >"$tmp/bin/autobahn-client"
 chmod +x "$tmp/bin/"*
 
@@ -45,4 +53,46 @@ run() { # name remove_fails expected_revoked...
 }
 run "failed remove, failed add: old token kept" 1 "$new"
 run "clean remove, failed add: both revoked" "" "$new" "$old"
+
+# agy branch: HOME holds an mcp_config.json with the old token. The stub agy
+# has no config of its own, so only the script's own revoke calls show.
+run_agy() { # name add_fails expected_revoked...
+    local name=$1 af=$2; shift 2
+    export REVOKED=$tmp/revoked AGYLOG=$tmp/agylog
+    local h=$tmp/agyhome
+    rm -rf "$h" "$REVOKED" "$AGYLOG"
+    mkdir -p "$h/.gemini/config"
+    : >"$REVOKED"
+    : >"$AGYLOG"
+    printf '{"mcpServers":{"autobahn-client":{"env":{"AUTOBAHN_TOKEN":"%s"}}}}\n' "$old" >"$h/.gemini/config/mcp_config.json"
+    local rc=0
+    HOME=$h PATH=$tmp/bin:$PATH AGY_ADD_FAILS=$af AUTOBAHN_USER=t AUTOBAHN_CLIENT=$tmp/bin/autobahn-client \
+        "$here/connect-agent" agy lbl >/dev/null 2>&1 || rc=$?
+    local got want
+    got=$(sort "$REVOKED" | tr '\n' ' ')
+    want=$(printf '%s\n' "$@" | sort | tr '\n' ' ')
+    if [[ $got != "$want" ]]; then echo "FAIL $name: revoked [$got] want [$want]"; fail=1; return; fi
+    if [[ -z $af && $rc != 0 ]]; then echo "FAIL $name: script failed ($rc)"; fail=1; return; fi
+    if [[ -n $af && $rc = 0 ]]; then echo "FAIL $name: script succeeded"; fail=1; return; fi
+    echo "ok   $name"
+}
+run_agy "agy add fails: only the new token revoked" 1 "$new"
+run_agy "agy add succeeds: old token revoked" "" "$old"
+
+# The calls from the successful run above: flags before the server name, the
+# http server by URL, the stdio command after --.
+skills=$(cd "$here/.." && pwd)/plugins/autobahn-skills
+expect=$(printf '%s\n' --call plugin validate "$skills" \
+    --call plugin install "$skills" \
+    --call mcp add --header "Authorization: Bearer $new" autobahn http://autobahn:7400/mcp \
+    --call mcp add --env "AUTOBAHN_TOKEN=$new" --env AUTOBAHN_URL=http://autobahn:7400 \
+    autobahn-client -- "$tmp/bin/autobahn-client" --agent antigravity \
+    --call mcp list)
+if [[ $(cat "$AGYLOG") = "$expect" ]]; then
+    echo "ok   agy call sequence"
+else
+    echo "FAIL agy call sequence:"
+    diff <(printf '%s\n' "$expect") "$AGYLOG" || true
+    fail=1
+fi
 exit $fail
