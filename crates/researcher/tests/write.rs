@@ -1517,18 +1517,34 @@ fn a_connection_closed_without_a_reply_is_retried_with_the_same_request() {
 }
 
 /// The peer replies and closes at once, which macOS reports as an error
-/// when the client sets its read timeout.
+/// when the client sets its read timeout. The client has to lose a short
+/// race for that, so it sends many times: with the fault, 19 runs of this
+/// test alone in 20 failed on macOS.
 #[test]
 fn a_reply_is_read_when_the_peer_has_already_closed() {
-    for _ in 0..500 {
-        let (r, retries, _) = send_to(0, short_retry().once(), |mut s| {
+    let dir = short_dir();
+    let socket = dir.path().join("s");
+    // One listener for every send, each connection closed before the next:
+    // CI's limit is 1,024 open files for the whole test process.
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut s = stream.unwrap();
             let mut line = String::new();
             BufReader::new(s.try_clone().unwrap())
                 .read_line(&mut line)
                 .unwrap();
             let _ = s.write_all(b"{\"ok\":true,\"result\":{\"id\":1}}\n");
-        });
-        assert_eq!(retries, 0);
+        }
+    });
+    for _ in 0..10_000 {
+        let r = researcher::write::send(
+            &socket,
+            "runs.start",
+            &start_args("judge"),
+            &short_retry().once(),
+            &mut 0,
+        );
         assert!(r.is_ok(), "{:?}", r.err().map(|e| e.error));
     }
 }
