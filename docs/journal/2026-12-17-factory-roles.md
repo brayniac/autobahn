@@ -426,6 +426,14 @@ supervisor-side merge through the `cs` hook script with the canary
   `autobahn_mcp_servers` (`crates/autobahn-client/src/config.rs`), and the
   owner writes it; stage 1's deploy step reconfigures the workers that will
   run roles, since today's workers load their profile's servers.
+- Review of e89442b0 (a fresh agent, "fix first", one blocking finding,
+  taken): the owner's Claude Code workers run a wrapper script that sets the
+  subscription's OAuth token from a file and the background-wait ceiling,
+  and the design refuses any program but `claude`, while a worker's `env`
+  list only passes names through from the client. Stage 1 adds worker keys
+  `set_env` and `set_env_from_file`, applied by the supervisor at spawn.
+  Also: the token-value check skips unset variables, refuses held values
+  under 16 bytes, and includes a client token given with `--token`.
 
 ## Left to do
 
