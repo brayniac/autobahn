@@ -8591,18 +8591,22 @@ keys:
   default `CARGO_TARGET_DIR` is added only when no earlier entry has that
   name, so a `CARGO_TARGET_DIR` in `set_env` wins, as an `env` pass-through
   does today. Checks that read the worker's Claude Code profile (the
-  plugin check below) resolve it from the worker's assembled environment:
-  `CLAUDE_CONFIG_DIR`, else `$HOME/.claude`.
+  plugin check below) resolve it with `jobfiles::profile_dir` from the
+  worker's assembled environment (`CLAUDE_CONFIG_DIR` when set and
+  non-empty, else `$HOME/.claude`), not from the client's environment as
+  `Dispatcher::profile` does.
 - A name may appear in only one of `env`, `set_env` and
-  `set_env_from_file`. `WorkerConfig::check` refuses a name starting with
-  `AUTOBAHN_` or `GIT_CONFIG_`, which marks the worker not dispatchable:
+  `set_env_from_file`. `WorkerConfig::check` refuses, in any of the three
+  keys, a name starting with `AUTOBAHN_` or `GIT_CONFIG_`, which marks the
+  worker not dispatchable:
   names dispatch does not set (`AUTOBAHN_URL`, `AUTOBAHN_TOKEN`,
   `AUTOBAHN_CONFIG`) would reach the worker's client unchanged, and the
   `GIT_CONFIG_` names carry the job's shared-state git configuration
-  (`shared_state.rs`). It refuses `GIT_DIR`, `GIT_COMMON_DIR`,
-  `GIT_WORK_TREE` and `GIT_INDEX_FILE` too, because a git directory outside
-  the repository's common directory matches neither `includeIf` entry of
-  that configuration.
+  (`shared_state.rs`). It refuses `GIT_DIR` too, because a git directory
+  outside the repository's common directory matches neither `includeIf`
+  entry of that configuration, and `GIT_COMMON_DIR`, `GIT_WORK_TREE` and
+  `GIT_INDEX_FILE`, because they point git at refs, objects, a checkout or
+  an index other than the job worktree's.
 - A name that `is_billing_var` (`config.rs`) matches is refused by
   `WorkerConfig::check`, which marks the worker not dispatchable, unless the
   worker's billing is `api`, as for `env`. `CLAUDE_CODE_OAUTH_TOKEN` does not

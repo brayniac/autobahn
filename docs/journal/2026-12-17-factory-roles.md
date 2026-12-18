@@ -454,11 +454,19 @@ supervisor-side merge through the `cs` hook script with the canary
   all taken): the stage 1 test for `GIT_CONFIG_COUNT` could only pass
   through the load refusal, so it now builds the environment without the
   load check; the prefix rule names `WorkerConfig::check`; `GIT_DIR`,
-  `GIT_COMMON_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE` are refused,
-  because they make the `includeIf` entries
-  (`crates/autobahn-client/src/shared_state.rs`) miss; and checks that read
-  the worker's profile resolve it from the worker's environment, because a
-  `set_env` `CLAUDE_CONFIG_DIR` or `HOME` can differ from the client's.
+  `GIT_COMMON_DIR`, `GIT_WORK_TREE` and `GIT_INDEX_FILE` are refused; and
+  checks that read the worker's profile resolve it from the worker's
+  environment, because a `set_env` `CLAUDE_CONFIG_DIR` or `HOME` can differ
+  from the client's.
+- Review of 38a35ec7 (a fresh agent, "fix first", one blocking finding,
+  taken): only `GIT_DIR` makes the `includeIf` entries
+  (`crates/autobahn-client/src/shared_state.rs`) miss; the reviewer ran each
+  name against git 2.54.0. `GIT_COMMON_DIR`, `GIT_WORK_TREE` and
+  `GIT_INDEX_FILE` stay refused because they point git at refs, objects, a
+  checkout or an index other than the job worktree's. Also: the refused
+  names are refused in `env` as well as the two new keys, and the profile
+  rule names `jobfiles::profile_dir`, which treats an empty
+  `CLAUDE_CONFIG_DIR` as unset.
 
 ## Left to do
 
