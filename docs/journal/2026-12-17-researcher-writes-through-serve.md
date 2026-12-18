@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-17
-updated: 2026-12-17
+updated: 2026-12-18
 task: AB-565
 branch: task/ab-565
 prs: []
@@ -132,6 +132,29 @@ Mutations, each run against `tests/write.rs` and each seen failing:
 | M11 | a stop does not shut open connections | `stop_closes_idle_connections_without_the_socket_file` |
 | M12 | a blocking accept loop | same |
 | M13 | the batch size fixed at 64 after a fallback | `a_judge_run_whose_serve_stops_partway_keeps_every_verdict` |
+
+## Follow-ups from the review (AB-1283)
+
+- A `serve` started on a database at an older schema version never reaches
+  `Listener::start`: `stream::Server::start_with` refuses the version first
+  and `serve` exits, and the unit restarts it every 5 s until the database is
+  migrated. A first fix, `write::Retry`, retried `Listener::start` every 60 s;
+  it answered a case that cannot happen and was removed. The README's
+  upgrade paragraph now names `missing` as a cheap command that migrates.
+  Ruled out: making `serve` wait for the migration; the documented upgrade
+  migrates first and systemd's restart covers a missed step. Reopen if the
+  owner wants `serve` to survive an unmigrated start.
+- A `serve` killed without a clean stop leaves `<db>.write.sock` behind, and
+  the judge got `ECONNREFUSED` and logged a warning. The judge now treats it
+  like a missing socket (info level, direct writes), in `write.rs`; chosen
+  over a SIGTERM handler in `serve` because it is one match arm and also
+  covers SIGKILL and crashes. Test:
+  `a_stale_socket_file_gives_direct_writes_at_info_level`, which fails
+  without the arm.
+- A process running as `researcher` can hold the 8 connection slots for 60 s
+  and push the judge to direct writes for a run. No data is lost; unchanged.
+- README sentence on when leftovers are written corrected for `--labels`
+  runs; `serve_command_serves_the_pages` kills its child on drop.
 
 ## Left to do
 

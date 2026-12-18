@@ -351,9 +351,18 @@ database up with `VACUUM INTO`, checking the copy's integrity, and
 installing the new package while no researcher unit is running
 (`researcher-daily`, `researcher-post`, `researcher-feedback` and
 `researcher-serve`). The first command the new binary runs migrates the
-database. Each migration is one-way: an older binary then
-refuses the database. For any other instance, rebuild every binary that opens
-its database at the same time.
+database, so run a cheap one, as `researcher`, before starting
+`researcher-serve`:
+
+```
+sudo -u researcher /usr/bin/researcher --instance /var/lib/researcher \
+    missing --from <day> --until <day>
+```
+
+This opens the database read-write, migrates it, reads the harvest log and
+sends no request. Each migration is one-way: an older binary then refuses the
+database. For any other instance, rebuild every binary that opens its
+database at the same time.
 
 `tests/fixtures/gcs/README.md` lists what the captured bucket responses showed.
 
@@ -884,7 +893,8 @@ Unless started with `--read-only`, `serve` listens on a Unix socket at
 `<db>.write.sock` beside the database (the path with symlinks resolved), with
 mode 0600. The socket is not reachable from the LAN. `match judge` sends its
 verdicts there in batches: 64 rows, or fewer once the oldest has waited 5
-seconds, and whatever is left when a round of up to 500 papers ends.
+seconds, and whatever is left when a round of up to 500 papers ends (for
+`--labels` runs, when the run ends).
 `serve` writes each batch in one transaction and logs its row count, the
 time it waited for the write lock and the time it took. The design is
 [docs/design-write-api.md](docs/design-write-api.md).
@@ -899,7 +909,11 @@ loses the verdicts it has not yet sent: at most 64, or 5 seconds of them.
 The next run judges those pairs again. `serve`
 refuses a batch when the judge's schema version, its own or the database's
 differ, so after an upgrade the judge writes directly until
-`researcher-serve` is restarted on the new binary.
+`researcher-serve` is restarted on the new binary. A `serve` started on a
+database that has not been migrated exits with "serve does not migrate", so
+the pages are down and systemd restarts it every 5 s until something migrates
+the database; its socket opens once it starts. Migrate before starting
+`researcher-serve` (see "Upgrading").
 
 `match judge --writes direct`, or `RESEARCHER_JUDGE_WRITES=direct` in the
 environment (for the package's units, in `/etc/researcher/daily.env`), writes

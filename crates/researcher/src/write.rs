@@ -225,11 +225,15 @@ impl Writer {
                 }
                 Err(e) => {
                     let error = format!("{e:#}");
-                    if e.downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                    {
+                    if e.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                        matches!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        )
+                    }) {
                         // No serve on this host or for this database, as
-                        // for a backfill on a laptop.
+                        // for a backfill on a laptop. ConnectionRefused is
+                        // the socket file of a serve that was killed.
                         info!(socket = %socket.display(), error,
                               "no serve to take the verdicts; writing them directly");
                     } else {

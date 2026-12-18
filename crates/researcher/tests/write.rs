@@ -438,3 +438,48 @@ fn stop_closes_idle_connections_without_the_socket_file() {
         assert_eq!(s.read(&mut buf).unwrap(), 0, "closed by the stop");
     }
 }
+
+/// A `serve` that was killed leaves its socket file behind, so the judge
+/// gets ECONNREFUSED. That is the same as no serve: direct writes, logged
+/// at info level and not as a warning.
+#[test]
+fn a_stale_socket_file_gives_direct_writes_at_info_level() {
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl Write for Log {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 20);
+    let socket = socket_of(&db);
+    // Bind and drop: the file stays and nothing listens on it.
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    assert!(socket.exists());
+
+    let base = fake_model(Duration::ZERO, 0);
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let r = tracing::subscriber::with_default(subscriber, || {
+        judge(&db, &base, &plan(Target::Serve(socket.clone()), 1))
+    });
+    assert_eq!((r.via_serve, r.direct), (0, 20), "{r:?}");
+    assert_eq!(verdicts(&db), 20);
+    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        text.contains("INFO") && text.contains("no serve to take the verdicts"),
+        "{text}"
+    );
+    assert!(!text.contains("WARN"), "{text}");
+}

@@ -16,13 +16,15 @@ package when that version is new.
   verdict. When `serve` does not take a batch (not running, from a version
   with another schema, or not answering within 60 s), the judge writes that
   batch itself and writes directly for the rest of the run, with a warning
-  (an info line when there is no socket, as on a host with no `serve`).
+  (an info line when there is no socket or nothing listens on it, as on a
+  host with no `serve` or after one was killed).
   `serve` now opens the database read-write: `serve --read-only` keeps the
   old behaviour. `match judge --writes direct`, or
   `RESEARCHER_JUDGE_WRITES=direct` in `/etc/researcher/daily.env`, writes each
-  verdict directly as before. After upgrading, restart `researcher-serve` once
-  the daily run has migrated the database; until then the judge writes
-  directly (AB-565).
+  verdict directly as before. After upgrading, migrate the database (the
+  README names `researcher missing` as a cheap command that does) before
+  starting `researcher-serve`, and restart one that is already running; until
+  then the judge writes directly (AB-565, AB-1283).
 - researcher 0.9.6: after its RSS fetch, `scripts/daily.sh` fetches each day
   from `BACKFILL_DAYS` (default 7) days ago through yesterday that has no
   completed harvest, with `fetch --source oai --from <day> --until <day>`.
