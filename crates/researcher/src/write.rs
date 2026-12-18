@@ -643,6 +643,9 @@ fn new_id() -> String {
     bits.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The most [`attempt`] gives one write to the socket, in bytes.
+const SEND_PIECE: usize = 4096;
+
 /// Send `line` on a new connection and read one reply line, the send and
 /// the reply within `timeout` together. The connect is a plain blocking
 /// one (docs/design-serve-writes.md, "The retry rule").
@@ -667,14 +670,32 @@ fn attempt(socket: &Path, line: &[u8], timeout: Duration) -> Attempt {
             .saturating_duration_since(Instant::now())
             .max(Duration::from_millis(1))
     };
-    if let Err(e) = stream
-        .set_write_timeout(Some(left()))
-        .and_then(|()| (&stream).write_all(line))
-    {
-        return Attempt::Lost {
-            error: format!("sending the request: {e}"),
-            sent: false,
-        };
+    let not_sent = |e: &dyn std::fmt::Display| Attempt::Lost {
+        error: format!("sending the request: {e}"),
+        sent: false,
+    };
+    // In pieces, with the time left set for each: the kernel starts the
+    // socket's timeout again whenever the peer reads some of a write, so one
+    // large write to a slow reader has no bound.
+    let mut rest = line;
+    while !rest.is_empty() {
+        if Instant::now() >= deadline {
+            return not_sent(&format!("not taken within {} ms", timeout.as_millis()));
+        }
+        if let Err(e) = stream.set_write_timeout(Some(left())) {
+            return not_sent(&e);
+        }
+        match (&stream).write(&rest[..rest.len().min(SEND_PIECE)]) {
+            Ok(0) => return not_sent(&"the connection takes no more"),
+            Ok(n) => rest = &rest[n..],
+            // Out of time: the check above ends the send.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Err(e) => return not_sent(&e),
+        }
     }
     let no_reply = || Attempt::Lost {
         error: format!("no reply within {} ms", timeout.as_millis()),
@@ -686,12 +707,9 @@ fn attempt(socket: &Path, line: &[u8], timeout: Duration) -> Attempt {
         if Instant::now() >= deadline {
             return no_reply();
         }
-        if let Err(e) = stream.set_read_timeout(Some(left())) {
-            return Attempt::Lost {
-                error: format!("reading the reply: {e}"),
-                sent: true,
-            };
-        }
+        // macOS refuses this with EINVAL once the peer has closed; the read
+        // then returns what it sent, or end of file, without blocking.
+        let _ = stream.set_read_timeout(Some(left()));
         match (&stream).read(&mut buf) {
             Ok(0) => {
                 return Attempt::Lost {

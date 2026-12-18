@@ -388,6 +388,27 @@ a mutation survived or hung: the never-answering `serve` test uses 80
 pairs so the failing write happens inside the run, and the
 `RESEARCHER_WRITES` test's fake `serve` refuses at once.
 
+The review of 9dd8604a found two faults in `write::attempt`, fixed after it:
+
+- On macOS, setting the read timeout fails with `EINVAL` once the peer has
+  closed, and a reply already received was dropped: 33 of 3,000 sends to a
+  peer that replies and closes. The error is now ignored and the reply read.
+- The reply timeout did not bound the send: a peer reading slowly held a
+  120 KB request for 2.9 s against a timeout of 300 ms. The kernel starts
+  the socket's timeout again whenever the peer reads some of a write (on
+  macOS, one write of 1 MB took 5.9 s with the timeout at 300 ms), so the
+  request is now sent in pieces of 4 KiB with the time left set for each.
+
+Five tests were added: these two, a closed connection, a connect error that
+is not "no `serve`", and a busy `runs.finish`. Each was seen to fail with the
+code it covers broken. The log tests could miss a line when another test
+reached the log call first; `logged` in `tests/write.rs` now prevents that.
+
+Not fixed: a progress update that timed out can land after `runs.finish`
+and leave an older `done` on the finished row. It needs a stall at the end
+of a run and changes only what the runs page shows. Reopen if a finished run
+shows a wrong count.
+
 ## Left to do
 
 - Implementation tasks 3 to 6 in the design; tasks 1 and 2 in one release.

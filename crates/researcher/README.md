@@ -909,11 +909,13 @@ listens (no socket file, or nothing listening on it, as on a host with no
 listening cannot take it, because it was built for another schema or
 protocol (logged once as a warning naming `researcher-serve`). Each write
 tries `serve` again, and a batch written directly is still one
-transaction. Any other refusal fails the write. The design is
-[docs/design-serve-writes.md](docs/design-serve-writes.md). The judge's
-last lines report how many verdicts went each way and how many retries it
-made. A judge ended by a signal
-loses the verdicts it has not yet sent: at most 64, or 5 seconds of them.
+transaction. Any other refusal, or a socket the user may not open, fails the
+write. The design is
+[docs/design-serve-writes.md](docs/design-serve-writes.md). The judge's last
+lines report how many verdicts went each way and how many retries it made. A
+judge ended by a signal loses the verdicts it has not yet sent: at most 64,
+or 5 seconds of them, and while a write is being retried also up to two per
+worker (`--jobs`) that wait behind it.
 The next run judges those pairs again. `serve`
 refuses a batch when the judge's schema version, its own or the database's
 differ, so a judge and a `serve` from releases with different schema

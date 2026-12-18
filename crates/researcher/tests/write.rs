@@ -490,6 +490,11 @@ fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
             Ok(())
         }
     }
+    // While only one subscriber exists, tracing asks the thread that first
+    // reaches a log call whether it is wanted, and a test with no subscriber
+    // then turns it off for this one. A second, kept for good, prevents that.
+    static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
     let log = Log::default();
     let writer = log.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -1452,4 +1457,139 @@ fn run_start_through_serve_prints_the_id_serve_wrote() {
     );
     assert_eq!(runs(&db).last().unwrap().3, "ok");
     drop(listener);
+}
+
+/// `write::send` of a `runs.start` padded to over `pad` bytes, to a peer
+/// that runs `peer` on each connection; the result, the retries and the time
+/// it took.
+fn send_to(
+    pad: usize,
+    retry: Retry,
+    mut peer: impl FnMut(UnixStream) + Send + 'static,
+) -> (
+    std::result::Result<researcher::write::Sent, researcher::write::Failed>,
+    usize,
+    Duration,
+) {
+    let dir = short_dir();
+    let socket = dir.path().join("s");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            peer(stream.unwrap());
+        }
+    });
+    let mut args = start_args("judge");
+    args["url"] = json!("x".repeat(pad));
+    let mut retries = 0;
+    let t = std::time::Instant::now();
+    let r = researcher::write::send(&socket, "runs.start", &args, &retry, &mut retries);
+    (r, retries, t.elapsed())
+}
+
+#[test]
+fn a_connection_closed_without_a_reply_is_retried_with_the_same_request() {
+    use std::sync::{Arc, Mutex};
+    let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (r, retries, _) = send_to(0, short_retry(), {
+        let lines = lines.clone();
+        move |mut s| {
+            let mut line = String::new();
+            BufReader::new(s.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let mut lines = lines.lock().unwrap();
+            lines.push(line);
+            if lines.len() == 3 {
+                s.write_all(b"{\"ok\":true,\"result\":{\"id\":1}}\n")
+                    .unwrap();
+            }
+        }
+    });
+    assert!(
+        matches!(r, Ok(researcher::write::Sent::Written(_))),
+        "{:?}",
+        r.err().map(|e| e.error)
+    );
+    assert_eq!(retries, 2);
+    let lines = lines.lock().unwrap();
+    assert!(lines.iter().all(|l| *l == lines[0]), "{lines:?}");
+}
+
+/// The peer replies and closes at once, which macOS reports as an error
+/// when the client sets its read timeout.
+#[test]
+fn a_reply_is_read_when_the_peer_has_already_closed() {
+    for _ in 0..500 {
+        let (r, retries, _) = send_to(0, short_retry().once(), |mut s| {
+            let mut line = String::new();
+            BufReader::new(s.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let _ = s.write_all(b"{\"ok\":true,\"result\":{\"id\":1}}\n");
+        });
+        assert_eq!(retries, 0);
+        assert!(r.is_ok(), "{:?}", r.err().map(|e| e.error));
+    }
+}
+
+#[test]
+fn the_reply_timeout_bounds_a_slow_send_and_a_slow_reply() {
+    let once = Retry {
+        reply_timeout: Duration::from_millis(300),
+        ..short_retry().once()
+    };
+    // Reads 4 KiB of a 1 MB request every 20 ms.
+    let (r, _, took) = send_to(1 << 20, once, |mut s| {
+        let mut buf = [0u8; 4096];
+        while s.read(&mut buf).unwrap_or(0) > 0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let e = r.expect_err("the send runs out of time").error;
+    assert!(e.contains("sending the request"), "{e}");
+    assert!(took < Duration::from_millis(1500), "took {took:?}");
+    // Sends a byte of a reply that never ends every 20 ms.
+    let (r, _, took) = send_to(0, once, |mut s| {
+        while s.write_all(b" ").is_ok() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let e = r.expect_err("the reply runs out of time").error;
+    assert!(e.contains("no reply within 300 ms"), "{e}");
+    assert!(took < Duration::from_millis(1500), "took {took:?}");
+}
+
+#[test]
+fn a_connect_error_other_than_no_serve_fails_the_write() {
+    let dir = short_dir();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    // ENOTDIR. EACCES takes the same path, but a test run as root does not
+    // get it.
+    let r = researcher::write::send(
+        &file.join("s"),
+        "runs.start",
+        &start_args("judge"),
+        &short_retry(),
+        &mut 0,
+    );
+    let e = r.expect_err("not a direct write");
+    assert!(e.error.contains("connecting to"), "{}", e.error);
+}
+
+#[test]
+fn a_busy_runs_finish_is_retried_and_the_log_names_only_the_kind() {
+    use std::sync::atomic::Ordering;
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 10);
+    let (hook, calls) = failing_hook("runs.finish", rusqlite::ffi::SQLITE_BUSY, |n| n < 1);
+    let _listener = listener_with(&db, hook);
+    let base = fake_model(Duration::ZERO, 0);
+    let (r, text) = logged(|| judge(&db, &base, &plan(via(socket_of(&db)), 2)));
+    assert_eq!(r.retries, 1, "{r:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(runs(&db)[0].3, "ok");
+    assert!(text.contains("database"), "the retry is logged: {text}");
+    assert!(!text.contains("refused by the test"), "{text}");
 }

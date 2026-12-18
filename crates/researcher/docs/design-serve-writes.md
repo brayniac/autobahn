@@ -1,8 +1,8 @@
 # Design: every timer writer writes through `serve`
 
 Status: tasks 1 (AB-1624) and 2 (AB-1625) implemented, tasks 3 to 6
-proposed, 2026-12-18 (AB-1530), revised after review. The code is split into the tasks under
-"Implementation tasks". This design extends
+proposed, 2026-12-18 (AB-1530), revised after review. The code is split
+into the tasks under "Implementation tasks". This design extends
 [design-write-api.md](design-write-api.md) (AB-565), which moved only the
 judge's verdicts, and replaces that doc's fallback rule ("When `serve` is
 down") and its "Upgrades" table. The socket, its path, its mode, the `serve`

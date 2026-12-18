@@ -39,7 +39,9 @@ package when that version is new.
   chooses whether `match judge`, `run start` and `run finish` write through
   `serve` (the default) or on their own connection. `direct` makes no
   connection to `serve`. For the judge, `--writes` and
-  `RESEARCHER_JUDGE_WRITES` still win over it (AB-1625).
+  `RESEARCHER_JUDGE_WRITES` still win over it. `RESEARCHER_JUDGE_WRITES=direct`
+  does not cover `run start` and `run finish`; set `RESEARCHER_WRITES=direct`
+  for all three (AB-1625).
 
 ### Changed
 
@@ -51,7 +53,8 @@ package when that version is new.
   then the write fails. A write goes directly only when no `serve` listens
   (logged once a run at info level) or the one listening answers `schema` or
   `protocol`, or is a 0.9.6 `serve` (one warning a run naming
-  `researcher-serve`). Any other refusal fails the write. Each write tries
+  `researcher-serve`). Any other refusal, or a socket the user may not open,
+  fails the write; 0.9.6 wrote directly. Each write tries
   `serve` again, so a judge whose `serve` restarts goes back to it; before,
   the first refused batch sent the rest of the run directly, one verdict per
   write. Batches stay 64 verdicts when written directly. A failed progress
