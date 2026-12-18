@@ -23,16 +23,22 @@ instead of failing the day.
 
 ## Finding
 
-The per-category harvest almost never makes a multi-page list, so the check
-almost never runs. The code is not changed.
+The per-category harvest rarely makes a multi-page list, so the check rarely
+runs. The code is not changed.
 
-The evidence below was read from the VM (`ssh autobahn`, read-only: logs
-under `/var/lib/researcher/logs/` and `researcher.db` opened with
-`mode=ro`). The VM runs researcher 0.9.5.
+The evidence below was read from the VM, read-only: logs under
+`/var/lib/researcher/logs/` and `researcher.db` opened with `mode=ro`. The VM
+runs researcher 0.9.5.
 
 - Page size is 1300 records (`crates/researcher/tests/fixtures/oai/README.md`,
   "Page size"; the VM's 2026-12-11 log shows `cs` 2026-12-08 as pages of
-  1300, 1300 and 618).
+  1300, 1300 and 618). arXiv's server sets it: `first_page_query` sends only
+  `verb`, `metadataPrefix`, `set`, `from` and `until`, and OAI-PMH has no
+  page-size argument. It was observed on the whole `cs` set only; no subset
+  list has passed 868 records, so the subset page size is not observed.
+- The whole-set request made before the subsets (`first_page_if_empty` in
+  `harvest.rs`) reads only the first page and never follows a resumption
+  token, so it cannot reach the check, which is in `harvest_slot`.
 - The daily logs (2026-12-11 to 2026-12-17) hold two "later page" failures,
   `cs` 2026-12-10 in the 2026-12-11 run and `cs` 2026-12-11 in the second
   2026-12-12 run. Both were whole-set harvests (`set_spec="cs"`). Those two
@@ -48,8 +54,13 @@ under `/var/lib/researcher/logs/` and `researcher.db` opened with
   exceed 1300, all on two days: `cs.NA` and `cs.SY` on 2026-06-03 and
   2026-06-04 (the whole of `cs` had 19,863 records on 2026-06-04, a bulk
   re-datestamp). The largest ordinary day is `cs.LG` 2026-09-29 with 1246.
-  These counts are approximate: a record revised later has moved to its new
-  datestamp, and the count includes cross-lists.
+  These counts are lower bounds on the list a daily run sees: a record
+  revised later has moved to its new datestamp. Recent subsets stored more
+  than the current count (`cs:cs:LG` 2026-12-15: 868 stored, 857 now). For
+  `cs.LG` 2026-09-29, 164 papers submitted 2026-09-26 to 2026-09-28 now carry
+  later datestamps, so that list was probably near 1400 records, two pages,
+  when it was a day old. Per-category lists of two pages are therefore rare
+  but not limited to bulk days.
 
 First pages are often stale. On 2026-12-13, 72 of 80 stored pages warned
 "generated more than 6 hours before the request" (pages for 2026-12-10 dated
@@ -64,22 +75,32 @@ to it. The AB-1241 backfill in `crates/researcher/scripts/daily.sh` runs
 failed by this check would hold the backfill at that day until a run
 completes it.
 
-The 2026-12-17 daily runs failed on HTTP 429 from OAI-PMH, not on this check.
+The two OAI-PMH runs on 2026-12-17 (14:00 and 15:39 UTC) ended on HTTP 429
+to the whole-`cs` first page that is requested before the subsets, not on
+this check; the 18:59 UTC RSS run completed.
 
 ## Ruled out
 
 - Comparing the resumption token's expiry instead of `responseDate`, or
   restarting the list from the first page on a mismatch. Either is a change
   to code that ran on 0 of 200 category-days since the per-category harvest
-  started, and would apply to about 4 of 9459 category-days in the past year.
-  No real multi-page response with a stale first page from a per-category
-  list exists to build a fixture from. Reopen when the reopen condition below
+  started. Over the past year it would have applied to a few category-days
+  (4 of 9459 by current datestamps, a lower bound; see above). No real
+  multi-page response with a stale first page from a per-category list
+  exists to build a fixture from. Reopen when the reopen condition below
   holds.
 
 ## Reopen condition
 
-Reopen if `harvest_subsets` records an error containing "later page", or if
-a daily or backfill log shows `page stored` with `page=2` for a `cs:` subset
-on an ordinary (not bulk re-datestamp) day. Busy `cs.LG` days reach 1246
-records, so growth in `cs.LG` volume is the likely cause. Capture that
-response as a fixture before changing `harvest_pages`.
+Reopen if `select subset, day, records from harvest_subsets where records >
+1300` returns a row (a completed multi-page subset list), or if a daily or
+backfill log has `day failed` with "later page", or `page stored` with
+`set_spec="cs:` and a page above 1. An error in `harvest_subsets` is not a
+reliable signal: `put_harvest` replaces it when a later run completes the
+day. Busy `cs.LG` days likely reach two pages already, so growth in `cs.LG`
+volume makes this more frequent. Capture such a response as a fixture before
+changing `harvest_pages`.
+
+## Left to do
+
+Nothing; see Reopen condition.
