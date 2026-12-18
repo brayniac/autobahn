@@ -15,9 +15,9 @@ package when that version is new.
   still enables and starts none. A 0.9.6 judge run in flight keeps its old
   binary, and the restarted `serve` takes its batches. If it sends one while
   `serve` is restarting, it writes that batch and the rest of its run
-  directly; no verdict is lost. A judge started after the upgrade writes only
-  the writes made during the restart directly. The pages and `/stream` are
-  down during the restart.
+  directly; no verdict is lost. A judge started after the upgrade writes
+  directly only the writes it makes while `serve` is down. The pages and
+  `/stream` are down during the restart.
 
 ### Added
 
