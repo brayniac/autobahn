@@ -456,13 +456,19 @@ fn serve_opens_its_write_socket_once_the_database_is_migrated() {
     assert!(Listener::start(&db).is_err(), "an old database is refused");
     let retry = Retry::spawn(&db, Duration::from_millis(100));
     std::thread::sleep(Duration::from_millis(400));
-    assert!(retry.socket().is_none(), "no socket while the schema is old");
+    assert!(
+        retry.socket().is_none(),
+        "no socket while the schema is old"
+    );
 
     // The daily run migrates the database.
     set_version(SCHEMA_VERSION);
     let start = std::time::Instant::now();
     while retry.socket().is_none() {
-        assert!(start.elapsed() < Duration::from_secs(10), "no socket opened");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "no socket opened"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     let base = fake_model(Duration::ZERO, 0);

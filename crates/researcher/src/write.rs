@@ -556,7 +556,7 @@ fn handle(stream: UnixStream, conn: &Mutex<Connection>, stop: &AtomicBool, writt
             .take(MAX_LINE as u64 + 1)
             .read_until(b'\n', &mut line)
         {
-            Ok(0) | Err(e) => info!("still serving without a write socket: {e:#}"),
+            Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
         if stop.load(Ordering::SeqCst) {
