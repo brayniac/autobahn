@@ -8380,23 +8380,24 @@ which the sandbox (AB-87, AB-1127) has to enforce.
 
 #### Tokens and authorization by role
 
-Each role has one actor. Its tokens authenticate the role, and the role
-confers authorization for the server's actions. `actors` gains a nullable
-`role` column. The server holds a fixed table, in its code, of what each role
-may do (below). Setting an actor's role, with `token-create --role <role>` or
-a new admin command `actor-role`, writes that table's values into the actor's
-stored columns (`intake`, `can_accept`, `can_claim`, `files_flags`;
-`crates/autobahn-server/src/model.rs` and `service/auth.rs`), so every reader
-of those columns reads the role's values: `ACTOR_SELECT` and `whoami`
-(`service/auth.rs`), `OPEN_FLAG`'s `files_flags = 1` (`service/mod.rs`),
-`select_propose_candidates` (`service/tasks.rs`) and `held_actor_names`
-(`service/auth.rs`). The admin commands that set those columns one at a time
-(`actor-intake`, `actor-accept`, `actor-claim`, the `files_flags` command)
-refuse a role actor, and a test checks that every role actor's stored columns
-equal the table. The two authorizations that have no column today, recording
-reviews and `complete_task`, are checked from the role. An actor with no role
-(the owner's own actor, and every actor that exists when the migration runs)
-keeps its stored flags and today's behaviour.
+A role may have several actors (for example one per lead token: stage 1 moves
+each of the owner's lead tokens to `lead`). An actor's tokens authenticate its
+role, and the role confers authorization for the server's actions. `actors`
+gains a nullable `role` column. The server holds a fixed table, in its code, of
+what each role may do (below). Setting an actor's role, with `token-create
+--role <role>` or a new admin command `actor-role`, writes that table's values
+into the actor's stored columns (`intake`, `can_accept`, `can_claim`,
+`files_flags`; `crates/autobahn-server/src/model.rs` and `service/auth.rs`), so
+every reader of those columns reads the role's values: `ACTOR_SELECT` and
+`whoami` (`service/auth.rs`), `OPEN_FLAG`'s `files_flags = 1`
+(`service/mod.rs`), `select_propose_candidates` (`service/tasks.rs`) and
+`held_actor_names` (`service/auth.rs`). The admin commands that set those
+columns one at a time (`actor-intake`, `actor-accept`, `actor-claim`, the
+`files_flags` command) refuse a role actor, and a test checks that every role
+actor's stored columns equal the table. The two authorizations that have no
+column today, recording reviews and `complete_task`, are checked from the role.
+An actor with no role (the owner's own actor, and every actor that exists when
+the migration runs) keeps its stored flags and today's behaviour.
 
 | Role | Intake | Claim a lease | Accept or decline proposed tasks | Record reviews | `complete_task` | File flags | `flag.` labels |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -8703,7 +8704,8 @@ session id (below) from the token, not from the call's `agent.session_id`, and a
 call with a job token whose `agent.session_id` or `job` argument names another
 job is refused, so a group slot and a lease cannot name different jobs. The
 other task-naming writes are already refused to a held actor (`create_group`,
-`select_attempt`, and `abandon_group` unless the caller created the group). So
+`select_attempt`, and `add_group_jobs` and `abandon_group` unless the caller
+created the group, through `may_manage`). So
 one job cannot release, hand off, edit or record an attempt on another job's
 task, even when both jobs have the same role and actor and the other job's id is
 readable from the task's history (`claim_event_id`,

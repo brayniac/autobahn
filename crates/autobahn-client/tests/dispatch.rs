@@ -6721,14 +6721,30 @@ async fn an_experiment_task_gets_the_experiment_prompt() {
         );
         assert_eq!(prompt.contains("# experiment\n"), experiment, "{prompt}");
         // The template's result claim line (the first string, which only the
-        // template has) and the forms the method review checks.
-        for form in [
-            "The doc's conclusion states one result claim per compared metric",
-            "`Significant: <metric> differs by <Y>; the noise floor is <X>.`",
-            "`Indeterminate: <metric> differs by <Y>, within the noise floor of <X>.`",
-            "`Valid for <metric> comparison: <condition>.`",
+        // template has) and the forms the method review checks, which the
+        // template and the skill each carry.
+        for (form, copies) in [
+            (
+                "The doc's conclusion states one result claim per compared metric",
+                1,
+            ),
+            (
+                "`Significant: <metric> differs by <Y>; the noise floor is <X>.`",
+                2,
+            ),
+            (
+                "`Indeterminate: <metric> differs by <Y>, within the noise floor of <X>.`",
+                2,
+            ),
+            ("`Valid for <metric> comparison: <condition>.`", 2),
         ] {
-            assert_eq!(prompt.contains(form), experiment, "{form}");
+            // The skill pasted into the prompt holds the three claim forms
+            // too, so one occurrence could come from the skill alone.
+            assert_eq!(
+                prompt.matches(form).count(),
+                if experiment { copies } else { 0 },
+                "{form}"
+            );
         }
         assert_eq!(
             prompt.contains(&format!("experiments/{task}-<slug>")),
