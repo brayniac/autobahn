@@ -866,10 +866,10 @@ not migrate it, so run another command on it (`fetch`, for example) after
 upgrading the binary. Pages and `/stream` read it on read-only connections.
 `serve` also opens one read-write connection, for the judge's verdicts (see
 "Verdicts written through serve" below), and the database is in WAL mode,
-so `serve` needs write access to the database's directory. It has no authentication;
-anyone who can reach the address can read the paper metadata and, through
-the progress and papers pages, the verdicts, flags and task refs. It runs until killed
-and logs one line per request.
+so `serve` needs write access to the database's directory. It has no
+authentication; anyone who can reach the address can read the paper metadata
+and, through the progress and papers pages, the verdicts, flags and task
+refs. It runs until killed and logs one line per request.
 
 Every insert or update of a `papers` row gives the row the next value of a
 counter, stored in `papers.seq`, so `seq` orders rows by when this database
@@ -891,8 +891,12 @@ time it waited for the write lock and the time it took. The design is
 
 When `serve` does not take a batch (no socket, a refused connection, no
 reply within 60 s, or a refusal), the judge writes that batch on its own
-connection, logs a warning with the reason, and writes directly for the rest
-of the run. Its last lines report how many verdicts went each way. `serve`
+connection and, for the rest of the run, writes each verdict directly as it
+arrives. It logs the reason once: at info level when there is no socket
+file, as on a host with no `serve`, and as a warning otherwise. Its last
+lines report how many verdicts went each way. A judge ended by a signal
+loses the verdicts it has not yet sent: at most 64, or 5 seconds of them.
+The next run judges those pairs again. `serve`
 refuses a batch when the judge's schema version, its own or the database's
 differ, so after an upgrade the judge writes directly until
 `researcher-serve` is restarted on the new binary.

@@ -810,6 +810,14 @@ fn receive(
             });
         }
         drop(tx);
+        // Moved in, so an early return drops it: a worker blocked sending
+        // to the bounded channel then gets an error and ends, and the
+        // scope can end.
+        let rx = rx;
+        let stop_on_error = |e: anyhow::Error| {
+            stop.store(true, Ordering::Relaxed);
+            e
+        };
         loop {
             let received = match oldest {
                 Some(t) => {
@@ -820,7 +828,7 @@ fn receive(
             let (job, secs, result) = match received {
                 Ok(m) => m,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    run.writer.write(db, &run.buffer)?;
+                    run.writer.write(db, &run.buffer).map_err(stop_on_error)?;
                     run.buffer.clear();
                     oldest = None;
                     continue;
@@ -843,11 +851,12 @@ fn receive(
                     } else {
                         debug!(paper = %job.paper_id, profile = %p.profile, "none");
                     }
-                    run.buffer
-                        .push(verdict_row(&job, p, &server.model, &j, secs)?);
+                    let row =
+                        verdict_row(&job, p, &server.model, &j, secs).map_err(stop_on_error)?;
+                    run.buffer.push(row);
                     oldest.get_or_insert_with(Instant::now);
                     if run.buffer.len() >= batch {
-                        run.writer.write(db, &run.buffer)?;
+                        run.writer.write(db, &run.buffer).map_err(stop_on_error)?;
                         run.buffer.clear();
                         oldest = None;
                     }
@@ -871,7 +880,8 @@ fn receive(
             }
             if run.done.is_multiple_of(100) {
                 if let Some(id) = run.id {
-                    crate::runs::update_progress(db, id, Some(run.done as i64), None, Utc::now())?;
+                    crate::runs::update_progress(db, id, Some(run.done as i64), None, Utc::now())
+                        .map_err(stop_on_error)?;
                 }
                 let per_s = run.done as f64 / run.started.elapsed().as_secs_f64();
                 let left = run.total.saturating_sub(run.done);

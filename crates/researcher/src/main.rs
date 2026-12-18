@@ -1349,13 +1349,6 @@ fn main() -> Result<()> {
                 "verdicts written: {} through serve, {} directly",
                 r.via_serve, r.direct
             );
-            if plan.writes != researcher::write::Target::Direct && r.direct > 0 && r.via_serve == 0
-            {
-                tracing::warn!(
-                    "no verdict went through serve; restart researcher-serve if it runs a \
-                     version from before an upgrade"
-                );
-            }
             if r.stopped {
                 bail!(
                     "stopped after 10 consecutive failed requests to {}; last error: {}",

@@ -15,7 +15,8 @@ package when that version is new.
   in batches of up to 64 rows or 5 seconds, instead of one transaction per
   verdict. When `serve` does not take a batch (not running, from a version
   with another schema, or not answering within 60 s), the judge writes that
-  batch itself and writes directly for the rest of the run, with a warning.
+  batch itself and writes directly for the rest of the run, with a warning
+  (an info line when there is no socket, as on a host with no `serve`).
   `serve` now opens the database read-write: `serve --read-only` keeps the
   old behaviour. `match judge --writes direct`, or
   `RESEARCHER_JUDGE_WRITES=direct` in `/etc/researcher/daily.env`, writes each

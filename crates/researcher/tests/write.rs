@@ -355,3 +355,83 @@ fn a_second_serve_runs_without_a_write_socket() {
     let again = Listener::start(&db).unwrap().unwrap();
     assert!(send_raw(again.socket(), &one_row_request(SCHEMA_VERSION)).ok);
 }
+
+/// A database whose `judgements` inserts all fail, as on a full disk.
+fn failing_inserts(db_path: &Path) {
+    Connection::open(db_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail BEFORE INSERT ON judgements
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+}
+
+/// `run_judge` on another thread; its result, or `None` after 20 s.
+fn judge_within(
+    db_path: &Path,
+    base: &str,
+    plan: JudgePlan,
+) -> Option<anyhow::Result<JudgeReport>> {
+    let (db_path, base) = (db_path.to_path_buf(), base.to_string());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let server = Server::new(&base, "judge-model").unwrap();
+        let mut db = Db::open(&db_path).unwrap();
+        let _ = tx.send(judge::run_judge(&mut db, &server, &prompts(), &plan));
+    });
+    rx.recv_timeout(Duration::from_secs(20)).ok()
+}
+
+#[test]
+fn a_failed_write_ends_the_run_with_an_error() {
+    let base = fake_model(Duration::ZERO, 0);
+    // Direct writes, and serve writes whose fallback fails too.
+    for serve in [false, true] {
+        let dir = short_dir();
+        let db = judge_db(dir.path(), 200);
+        failing_inserts(&db);
+        let listener = serve.then(|| Listener::start(&db).unwrap().unwrap());
+        let target = if serve {
+            Target::Serve(socket_of(&db))
+        } else {
+            Target::Direct
+        };
+        let r = judge_within(&db, &base, plan(target, 2))
+            .unwrap_or_else(|| panic!("serve {serve}: run_judge did not return in 20 s"));
+        let e = r.expect_err("a failed write is an error");
+        assert!(format!("{e:#}").contains("disk full"), "{e:#}");
+        assert_eq!(verdicts(&db), 0);
+        drop(listener);
+    }
+}
+
+#[test]
+fn stop_closes_idle_connections_without_the_socket_file() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 1);
+    let listener = Listener::start(&db).unwrap().unwrap();
+    // Every slot taken by a connection that sends nothing.
+    let idle: Vec<UnixStream> = (0..researcher::write::MAX_CONNECTIONS)
+        .map(|_| {
+            let s = UnixStream::connect(listener.socket()).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            s
+        })
+        .collect();
+    // Let the accept loop, which polls every 50 ms, take them.
+    std::thread::sleep(Duration::from_millis(300));
+    // Stopping does not wait for them, or for the socket file.
+    std::fs::remove_file(listener.socket()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        listener.stop();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("stop returned");
+    for mut s in idle {
+        let mut buf = [0u8; 1];
+        assert_eq!(s.read(&mut buf).unwrap(), 0, "closed by the stop");
+    }
+}

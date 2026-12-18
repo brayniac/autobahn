@@ -3,7 +3,7 @@
 //! `serve` listens on a Unix socket at `<db>.write.sock` ([`Listener`]) and
 //! writes each batch of verdicts it receives in one transaction. The judge
 //! sends its verdicts there in batches ([`Writer`]) and writes a batch
-//! directly when `serve` does not take it, so no verdict is dropped.
+//! directly when `serve` does not take it.
 //!
 //! The protocol is one JSON object per line in each direction: a
 //! [`Request`] from the judge, a [`Reply`] from `serve`.
@@ -37,6 +37,11 @@ pub const MAX_CONNECTIONS: usize = 8;
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long `serve` waits for the write lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `serve` waits for a request on an open connection before
+/// closing it. The judge sends one request per connection.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often the accept loop checks for a stop.
+const ACCEPT_POLL: Duration = Duration::from_millis(50);
 
 /// One verdict, as stored in `judgements`. `matches` is the JSON array
 /// text the column holds; `judged_at` is set when the judge received the
@@ -171,12 +176,10 @@ pub enum Target {
 
 /// The judge's side: sends batches to `serve` and writes a batch directly
 /// when `serve` does not take it. After the first fallback it writes
-/// directly for the rest of its life (one judge run).
+/// directly, one row at a time, for the rest of its life (one judge run).
 pub struct Writer {
     target: Target,
-    conn: Option<BufReader<UnixStream>>,
     fell_back: bool,
-    timeout: Duration,
     /// Verdicts `serve` wrote.
     pub via_serve: usize,
     /// Verdicts written on the judge's connection.
@@ -187,32 +190,19 @@ impl Writer {
     pub fn new(target: Target) -> Self {
         Self {
             target,
-            conn: None,
             fell_back: false,
-            timeout: REPLY_TIMEOUT,
             via_serve: 0,
             direct: 0,
         }
     }
 
-    /// Wait at most `timeout` for a reply, in place of [`REPLY_TIMEOUT`].
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
-    /// Rows to buffer before a write: 1 for direct writes, so each verdict
-    /// is stored when it arrives, as before batching.
+    /// Rows to buffer before a write: 64 while writing through `serve`, and
+    /// 1 for direct writes, so each verdict is stored when it arrives.
     pub fn batch_rows(&self) -> usize {
         match self.target {
-            Target::Direct => 1,
-            Target::Serve(_) => 64,
+            Target::Serve(_) if !self.fell_back => 64,
+            _ => 1,
         }
-    }
-
-    /// Whether this writer was asked to write through `serve`.
-    pub fn wants_serve(&self) -> bool {
-        matches!(self.target, Target::Serve(_))
     }
 
     /// Store `rows`: through `serve` if it takes them, else directly. An
@@ -224,18 +214,26 @@ impl Writer {
         if let Target::Serve(socket) = &self.target
             && !self.fell_back
         {
-            let socket = socket.clone();
-            match self.send(&socket, rows) {
+            match send(socket, rows) {
                 Ok(()) => {
                     self.via_serve += rows.len();
                     return Ok(());
                 }
                 Err(e) => {
-                    warn!(socket = %socket.display(), error = %format!("{e:#}"),
-                          "serve did not take a batch of verdicts; writing them directly \
-                           for the rest of this run");
+                    let error = format!("{e:#}");
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        // No serve on this host or for this database, as
+                        // for a backfill on a laptop.
+                        info!(socket = %socket.display(), error,
+                              "no serve to take the verdicts; writing them directly");
+                    } else {
+                        warn!(socket = %socket.display(), error,
+                              "serve did not take a batch of verdicts; writing them \
+                               directly for the rest of this run");
+                    }
                     self.fell_back = true;
-                    self.conn = None;
                 }
             }
         }
@@ -243,46 +241,43 @@ impl Writer {
         self.direct += rows.len();
         Ok(())
     }
+}
 
-    fn send(&mut self, socket: &Path, rows: &[VerdictRow]) -> Result<()> {
-        if self.conn.is_none() {
-            let stream = UnixStream::connect(socket)
-                .with_context(|| format!("connecting to {}", socket.display()))?;
-            stream.set_read_timeout(Some(self.timeout))?;
-            stream.set_write_timeout(Some(self.timeout))?;
-            self.conn = Some(BufReader::new(stream));
-        }
-        let conn = self.conn.as_mut().expect("connected above");
-        let mut line = serde_json::to_vec(&Request {
-            v: PROTOCOL,
-            schema: SCHEMA_VERSION,
-            judgements: rows.to_vec(),
-        })?;
-        line.push(b'\n');
-        conn.get_mut().write_all(&line).context("sending a batch")?;
-        let mut reply = String::new();
-        let n = conn
-            .by_ref()
-            .take(64 * 1024)
-            .read_line(&mut reply)
-            .context("reading the reply")?;
-        if n == 0 {
-            bail!("serve closed the connection without a reply");
-        }
-        let reply: Reply = serde_json::from_str(&reply)
-            .with_context(|| format!("a malformed reply: {:?}", reply.trim_end()))?;
-        if !reply.ok {
-            bail!(
-                "serve refused the batch ({}): {}",
-                reply.kind.unwrap_or_default(),
-                reply.error.unwrap_or_default()
-            );
-        }
-        if reply.written != rows.len() {
-            bail!("serve wrote {} of {} rows", reply.written, rows.len());
-        }
-        Ok(())
+/// Send `rows` to the `serve` listening on `socket`, on a new connection,
+/// and wait up to [`REPLY_TIMEOUT`] for its reply.
+fn send(socket: &Path, rows: &[VerdictRow]) -> Result<()> {
+    let stream = UnixStream::connect(socket)
+        .with_context(|| format!("connecting to {}", socket.display()))?;
+    stream.set_read_timeout(Some(REPLY_TIMEOUT))?;
+    stream.set_write_timeout(Some(REPLY_TIMEOUT))?;
+    let mut line = serde_json::to_vec(&Request {
+        v: PROTOCOL,
+        schema: SCHEMA_VERSION,
+        judgements: rows.to_vec(),
+    })?;
+    line.push(b'\n');
+    (&stream).write_all(&line).context("sending a batch")?;
+    let mut reply = String::new();
+    let n = BufReader::new(&stream)
+        .take(64 * 1024)
+        .read_line(&mut reply)
+        .context("reading the reply")?;
+    if n == 0 {
+        bail!("serve closed the connection without a reply");
     }
+    let reply: Reply = serde_json::from_str(&reply)
+        .with_context(|| format!("a malformed reply: {:?}", reply.trim_end()))?;
+    if !reply.ok {
+        bail!(
+            "serve refused the batch ({}): {}",
+            reply.kind.unwrap_or_default(),
+            reply.error.unwrap_or_default()
+        );
+    }
+    if reply.written != rows.len() {
+        bail!("serve wrote {} of {} rows", reply.written, rows.len());
+    }
+    Ok(())
 }
 
 /// `serve`'s side: a thread accepting connections on `<db>.write.sock`.
@@ -364,8 +359,6 @@ impl Listener {
         {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
-        // Wake the accept loop so it sees the flag.
-        let _ = UnixStream::connect(&self.socket);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -409,18 +402,35 @@ fn accept(
     written: Arc<AtomicUsize>,
     streams: Arc<Mutex<Vec<(u64, UnixStream)>>>,
 ) {
+    // Non-blocking, polled, so a stop is seen within ACCEPT_POLL whatever
+    // happened to the socket file.
+    if let Err(e) = listener.set_nonblocking(true) {
+        warn!("the write socket accepts nothing: {e}");
+        return;
+    }
     let mut next_id = 0u64;
-    for stream in listener.incoming() {
-        if stop.load(Ordering::SeqCst) {
-            break;
-        }
-        let stream = match stream {
-            Ok(s) => s,
+    while !stop.load(Ordering::SeqCst) {
+        let stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(ACCEPT_POLL);
+                continue;
+            }
             Err(e) => {
                 warn!("accepting a write connection: {e}");
+                std::thread::sleep(ACCEPT_POLL);
                 continue;
             }
         };
+        // An accepted socket inherits O_NONBLOCK on macOS, not on Linux.
+        if let Err(e) = stream
+            .set_nonblocking(false)
+            .and_then(|()| stream.set_read_timeout(Some(IDLE_TIMEOUT)))
+            .and_then(|()| stream.set_write_timeout(Some(IDLE_TIMEOUT)))
+        {
+            warn!("setting up a write connection: {e}");
+            continue;
+        }
         let id = next_id;
         next_id += 1;
         {
@@ -468,7 +478,7 @@ fn handle(stream: UnixStream, conn: &Mutex<Connection>, stop: &AtomicBool, writt
         if stop.load(Ordering::SeqCst) {
             return;
         }
-        let too_long = line.last() != Some(&b'\n');
+        let too_long = line.len() > MAX_LINE;
         let reply = if too_long {
             Reply::refused(
                 "invalid",

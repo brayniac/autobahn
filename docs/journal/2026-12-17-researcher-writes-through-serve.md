@@ -58,6 +58,23 @@ contention first (task AB-565).
   temporary path.
 - The stale-socket removal was dropped: mutation M8 below showed `rename`
   already replaces a socket left by a stopped `serve`.
+- One connection per batch, and `serve` closes a connection idle for 60
+  seconds, so idle clients cannot hold the 8 connection slots and a judge
+  never sends on a connection `serve` has closed.
+- No socket file is logged at info level, not as a warning, since a backfill
+  or a laptop run has no `serve` (code review finding 2).
+
+## Review findings
+
+The code review of 3d6cfa5f found that a failed write inside the receive
+loop hung `run_judge`: the loop received from `rx` by reference, so an
+early `?` left `rx` alive, the workers blocked sending to the full bounded
+channel, and `thread::scope` waited on them. `main` returned the error,
+because its `for … in rx` moved `rx` into the loop. Fixed by moving `rx`
+into the scope closure and setting the stop flag on the error;
+`a_failed_write_ends_the_run_with_an_error` covers it (M10). The same
+review found `Listener::stop` could hang when the socket file was gone
+(fixed by a polled accept, M12).
 
 ## Ruled out
 
@@ -82,12 +99,14 @@ each batch's lock wait (`lock_wait_ms`), which has no "before" figure.
 
 ## Verification
 
-`cargo test -p researcher` passed. `tests/write.rs` (8 tests) covers: a judge
+`cargo test -p researcher` passed. `tests/write.rs` (10 tests) covers: a judge
 run writing through `serve`; `--writes direct`; the LAN listener refusing
 POST and PUT of a write request on four paths, and the socket's mode; no
 `serve`; `serve` stopped partway (400 papers); a run stopped after 10
 consecutive failures with 22 verdicts buffered; a batch under another
-schema or protocol version; a second `serve`.
+schema or protocol version; a second `serve`; a failed write ending the run
+with an error, directly and through `serve`; a stop with idle connections
+open and the socket file removed.
 
 Mutations, each run against `tests/write.rs` and each seen failing:
 
@@ -102,6 +121,9 @@ Mutations, each run against `tests/write.rs` and each seen failing:
 | M7 | no check of the request's schema version | same |
 | M8 | no removal of a stale socket | none: `rename` replaces it, so the removal was dropped |
 | M9 | `hard_link` in place of `rename` | `a_second_serve_runs_without_a_write_socket` |
+| M10 | `rx` borrowed, not moved, in the receive loop | `a_failed_write_ends_the_run_with_an_error` (hangs, times out at 20 s) |
+| M11 | a stop does not shut open connections | `stop_closes_idle_connections_without_the_socket_file` |
+| M12 | a blocking accept loop | same |
 
 ## Left to do
 

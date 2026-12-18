@@ -87,8 +87,8 @@ Ruled out:
 
 ### Protocol
 
-One JSON object per line, in each direction, over a connection the judge
-keeps open for its run.
+One JSON object per line, in each direction. The judge opens a connection
+for each batch, sends one request and reads one reply.
 
 Request:
 
@@ -112,15 +112,17 @@ Reply: `{"ok": true, "written": 1}`, or
   receives the verdict, so writing the same batch twice stores the same
   values. That makes a retry or a fallback after an unanswered batch safe.
 - `serve` checks each row (a known verdict, non-empty keys) and refuses the
-  whole batch with `invalid` if one fails. It accepts at most 1,000 rows and
-  4 MiB per line, and answers `invalid` and closes the connection beyond
-  that.
+  whole batch with `invalid` if one fails. It accepts at most 1,000 rows
+  and 4 MiB per line. Beyond 1,000 rows it answers `invalid`; beyond
+  4 MiB it answers `invalid` and closes the connection.
 - `serve` writes nothing but `judgements` rows through this socket. It runs
   no SQL from the request.
 
 `serve` handles each connection on its own thread, up to 8 at once; a
 further connection is closed at once, which the judge treats as `serve`
-being down. One write connection, behind a mutex, serves every thread.
+being down. A connection that sends nothing for 60 seconds is closed. One
+write connection, behind a mutex, serves every thread. The accept loop
+polls every 50 ms, so a stop does not depend on the socket file.
 
 ### Batching
 
@@ -128,9 +130,9 @@ The judge's main thread already receives every verdict from its worker
 threads (`run_jobs`). It buffers verdicts and sends the buffer when it holds
 64 rows or its oldest row is 5 seconds old. The receive loop waits with
 `recv_timeout` until the oldest row's 5 seconds are up, so a slow model
-server does not hold a row past them. The buffer is also flushed whenever
-`run_jobs` returns, on success, on a stop after 10 consecutive failures and
-on an error, so no verdict outlives the call that produced it. At the
+server does not hold a row past them. The buffer is also written whenever
+`run_jobs` returns: on success, on a stop after 10 consecutive failures and
+on an error. At the
 judge's rate of 1.4 to 1.9 pairs a second (design-realtime.md) the 5-second
 limit decides, so a daily run sends about 1,500 to 1,900 batches instead of
 13,000 transactions.
@@ -142,22 +144,23 @@ only the requests in flight.
 
 ## When `serve` is down
 
-The judge never drops a verdict. For each batch:
+A batch `serve` does not take is written directly. For each batch:
 
 1. If an earlier batch of this run fell back, write the batch directly.
-2. Otherwise connect, if not connected, send the batch and wait up to 60
-   seconds for the reply (`serve` waits up to 30 seconds for the lock).
+2. Otherwise connect, send the batch and wait up to 60 seconds for the
+   reply (`serve` waits up to 30 seconds for the lock).
 3. On `ok`, the batch is written.
 4. On anything else (no socket file, connection refused or closed, a
    timeout, a malformed reply, `ok: false`), write the batch directly with
-   the code path used today, drop the connection, and write directly for
-   the rest of the run.
+   the code path used today, and for the rest of the run write each
+   verdict directly as it arrives.
 
-The judge logs one warning when it falls back, with the reason and the
-socket path, and at the end of the run prints how many verdicts went each
-way. When the run asked for `serve` and wrote nothing through it, that
-line is a warning. A direct write that fails is an error that ends the
-run, as today.
+The judge logs once when it falls back, with the reason and the socket
+path: at info level when there is no socket file (no `serve` on the host,
+as for a backfill on a laptop), and as a warning otherwise. At the end of
+the run it prints how many verdicts went each way. A direct write that
+fails is an error that ends the run, as before: the judge stops its
+workers and returns the error.
 
 A `serve` that accepts a connection and never answers costs the run one
 60-second wait. While the main thread waits, each worker finishes at most
@@ -222,9 +225,10 @@ socket, for an instance whose database `serve` must not write.
 At start, `serve` takes a lock on `<db>.serve-lock`
 (`mirror::try_lock_runs`) and holds it until it exits. With the lock, it
 binds a new socket, and the rename into place replaces any
-`<db>.write.sock` left by a stopped `serve`. Without it, another `serve` owns the socket: this one starts without a
-write socket and logs a warning, so a second `serve` started by hand on
-another port runs as it does today. A write socket that cannot be set up
+`<db>.write.sock` left by a stopped `serve`. Without it, another `serve`
+owns the socket: this one starts without a write socket and logs a
+warning, so a second `serve` started by hand on another port runs as it
+does today. A write socket that cannot be set up
 (the database not writable, a socket path over the 104 or 108 bytes macOS
 and Linux allow) is a warning too: `serve` serves its pages and the judge
 writes directly.
@@ -289,5 +293,6 @@ For the owner; the build goes ahead as designed meanwhile.
    If not, the reopen condition is the owner preferring the simpler option.
 3. Each `SCHEMA_VERSION` raise turns the `serve` path off until
    `researcher-serve` is restarted, because units are not restarted on
-   upgrade. The judge's end-of-run line warns when that happens. Should
+   upgrade. The judge logs a warning with `serve`'s refusal when that
+   happens. Should
    postinst try-restart `researcher-serve` instead?
