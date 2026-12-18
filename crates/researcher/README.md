@@ -909,8 +909,9 @@ lines report how many verdicts went each way. A judge ended by a signal
 loses the verdicts it has not yet sent: at most 64, or 5 seconds of them.
 The next run judges those pairs again. `serve`
 refuses a batch when the judge's schema version, its own or the database's
-differ, so after an upgrade the judge writes directly until
-`researcher-serve` is restarted on the new binary. A `serve` started on a
+differ, so a judge and a `serve` from releases with different schema
+versions do not share writes. The package restarts a running
+`researcher-serve` on upgrade. A `serve` started on a
 database that has not been migrated exits with "serve does not migrate", so
 the pages are down and systemd restarts it every 5 s until something migrates
 the database; its socket opens once it starts. Migrate before starting
@@ -1361,8 +1362,9 @@ exist, and leaves an existing user as it is. It creates
 the package configured before, including after a purge), an existing
 `/var/lib/researcher` gets owner and group `researcher`. Upgrades, and a
 reinstall after `dpkg -r`, leave it alone, and nothing under it is changed.
-It also creates `/etc/researcher`. The package never enables, starts or
-restarts the units, on install or upgrade; removing it stops them.
+It also creates `/etc/researcher`. The package never enables or starts the
+units, on install or upgrade, and restarts only `researcher-serve`, on
+upgrade and only if it is running; removing it stops them.
 
 `researcher-daily.service` is a oneshot that runs `daily.sh` as
 `researcher` with `INSTANCE=/var/lib/researcher` and
@@ -1480,8 +1482,8 @@ LISTEN=192.0.2.10:7440
 Without the file or `LISTEN` the start fails with a message in the journal,
 and systemd retries every 5 s (`Restart=on-failure`). The package installs
 the unit disabled, and it stays disabled until it is enabled
-(`systemctl enable --now researcher-serve`). An upgrade does not restart it,
-so run `systemctl restart researcher-serve` afterwards. It runs with
+(`systemctl enable --now researcher-serve`). An upgrade restarts it if it is
+running, so it runs the new binary. It runs with
 `ProtectSystem=strict`, writing only `/var/lib/researcher`, for the
 database's `-shm` and `-wal` files.
 

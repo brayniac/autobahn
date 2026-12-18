@@ -42,16 +42,19 @@ assets = [
     ["README.md", "usr/share/doc/researcher/", "644"],
 ]
 maintainer-scripts = "debian/"
-# Installed disabled and never started or restarted by the package: a start
-# of a oneshot service is a run of it. Enable researcher-daily.timer to start
-# the daily schedule, researcher-post.timer and researcher-feedback.timer to
-# post flags and read their answers, and researcher-serve.service to serve.
+# Installed disabled and never started by the package: a start of a oneshot
+# service is a run of it. Enable researcher-daily.timer to start the daily
+# schedule, researcher-post.timer and researcher-feedback.timer to post flags
+# and read their answers, and researcher-serve.service to serve. An upgrade
+# restarts researcher-serve if it is running (try-restart), so clients do not
+# meet a serve from the previous release
+# (docs/design-serve-writes.md, "Upgrades"); it restarts no other unit.
 systemd-units = [
     { unit-name = "researcher-daily", enable = false, start = false, restart-after-upgrade = false, stop-on-upgrade = false },
     { unit-name = "researcher-daily-retry", enable = false, start = false, restart-after-upgrade = false, stop-on-upgrade = false },
     { unit-name = "researcher-post", enable = false, start = false, restart-after-upgrade = false, stop-on-upgrade = false },
     { unit-name = "researcher-feedback", enable = false, start = false, restart-after-upgrade = false, stop-on-upgrade = false },
-    { unit-name = "researcher-serve", enable = false, start = false, restart-after-upgrade = false, stop-on-upgrade = false },
+    { unit-name = "researcher-serve", enable = false, start = false, restart-after-upgrade = true, stop-on-upgrade = false },
 ]
 
 [dependencies]

@@ -7,6 +7,33 @@ package when that version is new.
 
 ## Unreleased
 
+### Upgrading
+
+- researcher (the release after 0.9.6): installing the package restarts
+  `researcher-serve` if it is running, so it runs the new binary without a
+  `systemctl restart researcher-serve` by hand. It restarts no other unit, and
+  still enables and starts none. A judge run in flight keeps its old binary,
+  and the restarted `serve` takes its batches. If it sends one while `serve`
+  is restarting, it writes that batch and the rest of its run directly; no
+  verdict is lost. The pages and `/stream` are down during the restart.
+
+### Added
+
+- researcher (the release after 0.9.6): `serve`'s write socket speaks protocol
+  version 2, one operation per request (`judgements.upsert`, `runs.start`,
+  `runs.progress`, `runs.finish`) with a request id. A retry with the same id
+  is answered from memory for 15 minutes instead of being written again, and
+  one that arrives while the first attempt is still being written is answered
+  `pending`. A refused write names why: `database` (busy; try again),
+  `storage` (disk full, I/O error, corrupt or read-only; logged as an error),
+  `invalid`, `schema` or `protocol`, where version 1 answered every write
+  error `database`. Version 1 batches from a 0.9.6 `match judge` are answered
+  as before, and `match judge` still sends them; the commands move to version
+  2 in a later change. `serve` now logs each write with its operation, rows,
+  and its waits for the connection, the lock and the commit, as a warning
+  when it takes over 5 s, and takes 32 write connections at once instead of
+  8 (AB-1624).
+
 ## 0.1.31 - 2026-12-18
 
 ### Upgrading from 0.1.30

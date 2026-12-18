@@ -197,10 +197,11 @@ path has run one daily cycle on the VM.
 
 ## Upgrades
 
-Units are not restarted on upgrade, and the database migrates one way, in
-`Db::open`, on the first command after the upgrade. So after an upgrade
-that raises `SCHEMA_VERSION`, an old `serve` can be running against a
-migrated database, and an old judge can be running against a new `serve`.
+Units are not restarted on upgrade (`researcher-serve` is, since AB-1624), and
+the database migrates one way, in `Db::open`, on the first command after the
+upgrade. So after an upgrade that raises `SCHEMA_VERSION`, an old `serve` can
+be running against a migrated database, and an old judge can be running
+against a new `serve`.
 
 The rule: `serve` writes a batch only when the request's `schema`, its own
 `SCHEMA_VERSION` and the database's `user_version` (read inside the batch's

@@ -1,11 +1,12 @@
 # Design: every timer writer writes through `serve`
 
-Status: proposed, 2026-12-18 (AB-1530), revised after review. Design
-only; the code is split into the tasks under "Implementation tasks". It
-extends [design-write-api.md](design-write-api.md) (AB-565), which moved
-only the judge's verdicts, and replaces that doc's fallback rule ("When
-`serve` is down") and its "Upgrades" table. The socket, its path, its mode,
-the `serve` lock and `serve --read-only` stay as that doc describes them.
+Status: task 1 implemented (AB-1624), tasks 2 to 6 proposed, 2026-12-18
+(AB-1530), revised after review. The code is split into the tasks under
+"Implementation tasks". This design extends
+[design-write-api.md](design-write-api.md) (AB-565), which moved only the
+judge's verdicts, and replaces that doc's fallback rule ("When `serve` is
+down") and its "Upgrades" table. The socket, its path, its mode, the `serve`
+lock and `serve --read-only` stay as that doc describes them.
 
 This work ships in a researcher version after 0.9.6. 0.9.6, with protocol
 version 1 and the AB-565 judge, was released in autobahn 0.1.31, so version 1
@@ -802,7 +803,7 @@ This change raises `PROTOCOL` to 2 and does not raise `SCHEMA_VERSION`.
 | `serve` started on a database at an older schema | exits; systemd starts it every 5 s until a command migrates the database (design-write-api.md, "Upgrades"); writes go directly until then |
 | Downgrade to 0.9.6 | 0.9.6's postinst does not restart units, so the version 2 `serve` runs until someone restarts it and answers the 0.9.6 clients' version 1 requests; after its restart, both sides speak version 1 and old judges take the lock exclusive. A new claims judge still running then gets `protocol version 2, not 1` for each take and goes on without claims |
 
-Units are not restarted on upgrade today: `Cargo.toml` sets
+Before task 1, units were not restarted on upgrade: `Cargo.toml` set
 `restart-after-upgrade = false` for every unit, `researcher-serve`
 included, so postinst does not restart `serve`. This change needs it to:
 until `serve` is restarted, a new client meets the old `serve`, gets
@@ -892,7 +893,17 @@ entry (or an update to this design's entry) and passes
   per-write log line.
 - `Cargo.toml`: `restart-after-upgrade = true` for `researcher-serve`
   only, and the comment above `systemd-units`, which says no unit is
-  started or restarted by the package.
+  started or restarted by the package. Two README sentences said the same
+  (the package section and the `researcher-serve` section) and are
+  corrected with it.
+- The judge's `Writer` keeps sending version 1 requests (`PROTOCOL_V1`)
+  until task 2 moves it to version 2, so the judge keeps writing through
+  `serve` between the two tasks.
+- Tests reach `serve` through `write::Settings`, passed to
+  `Listener::start_with`: `busy_timeout`, and a `before_commit` hook called
+  inside each write's transaction before the commit, which can hold the
+  write or return an injected SQLite error. Task 3's `IDLE_TIMEOUT` setting
+  goes in the same struct.
 
 Acceptance: `cargo test -p researcher --test write` passes, with new tests
 that send raw lines (`send_raw`) and each fail without the code they cover:
