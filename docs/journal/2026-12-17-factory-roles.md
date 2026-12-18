@@ -298,9 +298,8 @@ supervisor-side merge through the `cs` hook script with the canary
   keeps one long-lived `researcher` token, since it takes no lease. A role
   token of a claiming role may only mint. Corrected: today's supervisor
   already treats another job's claim or renewal as a lost lease, keyed by job
-  id (`lease_check_on`, `crates/autobahn-client/src/lease.rs`); only the
-  periodic renewal and the leave-the-queue check compare `lease_holder`
-  alone.
+  id (`lease_check_on`, `crates/autobahn-client/src/supervisor.rs`); only
+  the periodic renewal compares `lease_holder` alone.
 - Planner (item 2): a held actor's text or label edit is refused while any
   live lease exists, its own included (`update_task`). The Planner job writes
   `.autobahn-plan.json`; the supervisor releases the lease and then applies
@@ -312,15 +311,16 @@ supervisor-side merge through the `cs` hook script with the canary
   deliverable now state the three forms; the test
   `an_experiment_task_gets_the_experiment_prompt` checks them.
 - Ledger (items 4, 9): stage 10 ships an empty marker migration, because
-  `sqlx::migrate!` refuses only unknown applied migrations, so without it an
-  older binary would start and undercount usage. `set_attempt_model`
+  `sqlx::migrate!` starts against a database whose applied migrations it
+  all knows, so without it an older binary would start and undercount
+  usage. `set_attempt_model`
   (`service/training.rs`) is a writer. `model` holds the model id on every
   row that has one; `resource` holds the host class on `host` rows only.
 - Flag labels (items 6, 13): the server refuses a `flag.` label on a task
-  without `research-flag`, the `researcher` role may change only `flag.`
-  labels and `priority` (the research tool raises priority,
-  `crates/researcher/src/post.rs`) on open flags, and `flag-label` checks its
-  refs. The research tool's actor moves to `researcher` as a deploy step of
+  without `research-flag`; on `research-flag` tasks the `researcher` role
+  may change `priority` on any not done or canceled (the research tool
+  raises it, `crates/researcher/src/post.rs`) and `flag.` labels only on
+  open flags; `flag-label` checks its refs. The research tool's actor moves to `researcher` as a deploy step of
   stage 12, so `[roles.researcher].token_env` holds its token from the first
   stage that uses the role.
 - Integrator (items 7, 12): the merge settings in client.toml and the hook
@@ -348,6 +348,20 @@ supervisor-side merge through the `cs` hook script with the canary
   copies `reviews.model`; a `github` host class; the `sqlx` claim cites
   `ignore_missing`; stage 7 merges before stage 6; the no-role refusal of a
   named role moves to stage 2; corrected code locations.
+- Review of 3bf77af1 (a fresh agent, "fix first", two blocking findings,
+  both taken). A worker's MCP servers take their token from the agent's own
+  MCP configuration (`docs/agents.md`), and the supervisor passes only
+  `BASE_ENV` and listed names (`dispatch.rs`), so a token in the environment
+  would be ignored: dispatch writes a per-job MCP configuration for a Claude
+  Code worker (`--strict-mcp-config --mcp-config`) and refuses a role for
+  other worker kinds until their per-run options are checked. Stage 12 had
+  kept the proposed-only limit on `priority`. Also taken: both tokens expire
+  with the job's lease (dispatch claims 60 minutes), the client re-mints on
+  any unauthorized reply and the supervisor revokes only when nothing is
+  pending, worker tokens are refused `claim_task` and `record_attempt`,
+  `log_progress` takes no session id, `write_memory`'s `source_ref` is
+  bound, group dispatch takes no role in stage 1, role jobs are drained
+  before a rollback of stage 1.
 
 ## Left to do
 

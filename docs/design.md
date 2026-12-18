@@ -8451,31 +8451,68 @@ role, and a job's token also authenticates that job. There are two kinds:
   `authenticate` (`service/auth.rs`) refuses an expired or revoked token, and
   the actor it returns carries the token's job id, task id and side.
 
-Job token lifetime. A job token's `expires_at` starts at the lease length
-(30 minutes) after minting and moves to the lease length after each call
-with the supervisor token that renews the task's lease (`claim_task`,
-`log_progress`, `write_handoff`), so it expires when the job's lease would.
-The clock therefore does not depend on the job's time cap, which starts at
-spawn (`gate.spawned_at`, `crates/autobahn-client/src/supervisor.rs`), while
-a job can wait unboundedly in its worker's queue, renewing as it waits. The
-supervisor keeps both tokens in the job's control directory, mode 0600, and
-the worker gets only the worker token, in its environment. Everything that
-acts for a job after the supervisor uses the supervisor token from that
-directory: the recovery of a dead job (`recover_dead_jobs_with_tokens`,
-`crates/autobahn-client/src/dispatch.rs`), a pending release
+Job token lifetime. Both tokens of a job expire at the job lease's
+`lease_expires_at`: every call that sets or extends the lease (the claim at
+dispatch, which takes a 60-minute lease,
+`crates/autobahn-client/src/dispatch.rs`; `log_progress`, which extends it to at
+least 30 minutes ahead, and `write_handoff`, `service/tasks.rs` and
+`service/handoffs.rs`) updates the `expires_at` of both tokens in the same
+transaction. A token therefore expires when the job's lease would, whichever
+side made the call, and its clock does not depend on the job's time cap, which
+starts at spawn (`gate.spawned_at`, `crates/autobahn-client/src/supervisor.rs`),
+while a job can wait unboundedly in its worker's queue, renewing as it waits.
+The supervisor tolerates failed renewals and claims the lease again before its
+push (`Secure::run`, `crates/autobahn-client/src/lease.rs`); a supervisor whose
+token is refused as expired or revoked re-mints with the role token (below) and
+goes on.
+
+Where the tokens are kept. The supervisor keeps both tokens in the job's
+control directory, mode 0600. Everything that acts for a job after the
+supervisor uses the supervisor token from that directory: the recovery of a
+dead job (`recover_dead_jobs_with_tokens`, `dispatch.rs`), a pending release
 (`complete_pending_release`) and a pending attempt upload; today each
 resolves the worker's own token from client.toml, which for a role job
-would be another actor and be refused. When the stored token has expired
-(the supervisor died more than 30 minutes before the client next ran), the
-client re-mints for the same job id and task with the role token from
-client.toml and uses the new supervisor token. After the job's last call,
-the supervisor revokes both tokens with `revoke_job_token`, which a
-supervisor token or the role token may call and a worker token may not, so
-a worker cannot cut off its own supervisor. A worker token is also refused
-`release_task` and `write_handoff`, which only the supervisor makes for a
-dispatched job. If the server does not know `mint_job_token` (a server
-older than stage 1), `dispatch` with a role refuses before claiming, rather
-than run the job under the role token, which such a server does not limit.
+would be another actor and be refused. When a call with the stored token is
+refused as unauthorized (expired or revoked), the client re-mints for the
+same job id and task with the role token from client.toml and uses the new
+supervisor token. A re-mint for a job whose task another job has since
+claimed does no harm: `complete_pending_release` runs `lease_check_on` first
+and sets the release aside when it fails, and the server's session rule
+(below) refuses it too. After the job's last call, and only when no pending
+release or attempt upload remains, the supervisor revokes both tokens with
+`revoke_job_token`. A supervisor token may revoke only its own job's
+tokens, the role token any job's of its role, and a worker token none, so a
+worker cannot cut off its own supervisor. A worker token is also refused
+`claim_task`, `release_task`, `write_handoff` and `record_attempt`, which
+only the supervisor makes for a dispatched job; without that, a worker could
+record a fabricated attempt for its own job, whose claim exists
+(`record_attempt`'s claim check, `service/training.rs`).
+
+How the worker gets its token. A worker's MCP servers authenticate with the
+token written into its agent's own MCP configuration: an `Authorization`
+header for the autobahn server and `AUTOBAHN_TOKEN` for autobahn-client
+(`docs/agents.md`), and the supervisor passes the worker only `BASE_ENV` and
+the worker's listed `env` names (`dispatch.rs`), so an environment variable
+alone would change nothing. For a Claude Code worker, dispatch writes a
+per-job MCP configuration file, mode 0600, holding both servers with the
+worker token, and adds `--strict-mcp-config --mcp-config <file>` to the
+worker's command; `check_worker_mcp_isolation`
+(`crates/autobahn-client/src/memory.rs`) already reads these flags. For
+Codex, pi and Antigravity I have not checked which per-run options set an
+MCP server's token, so `dispatch` refuses a role for those worker kinds
+until each is confirmed and added. The pre-spawn `whoami` check confirms the
+role actor with the supervisor token; a stage 1 test checks that the worker
+agent's own `whoami` reports the worker token's job id.
+
+Versions and rollback. If the server does not know `mint_job_token` (a
+server older than stage 1), `dispatch` with a role refuses before claiming,
+rather than run the job under the role token, which such a server does not
+limit. Attempt groups (`groups.rs`) take no role in stage 1: group dispatch
+with a role is refused; reopen when a role needs an attempt group. A
+rollback of stage 1 restores a backup without the role assignments and the
+minted tokens, so running role jobs would get unauthorized replies and
+their pending releases could not re-mint; role jobs are drained before
+rolling back.
 
 Which token each caller holds:
 
@@ -8505,7 +8542,8 @@ Which token each caller holds:
 What the job binding enforces. A call with a job token that names a task is
 refused unless the task is the token's task: `claim_task`, `log_progress`,
 `release_task`, `write_handoff`, `update_task`, `record_attempt`,
-`complete_task` and `write_memory` (whose `task` names a task). A claim
+`complete_task` and `write_memory` (whose `task`, and `source_ref` when
+`source_kind` is `task`, name a task). A claim
 with a job token sets the lease's session id (below) from the token, not
 from the call's `agent.session_id`, and a call with a job token whose
 `agent.session_id` or `job` argument names another job is refused, so a
@@ -8545,8 +8583,10 @@ the job id only in `job`. Against a job lease:
   `last_claimant_without_successor` compares the session id of the last
   `task_claimed` event as well as its actor; `release_task` with `force` by a
   trusted actor is unchanged;
-- `log_progress` with a different session id is refused; with none it
-  behaves as today, so a no-role worker's own notes need no session id;
+- `log_progress` takes no session id (`ProgressArgs`,
+  `crates/autobahn-server/src/mcp.rs`): with a job token whose job is not
+  the lease's session id it is refused; without a job token it behaves as
+  today, so a no-role worker's own notes are unchanged;
 - `record_attempt` checks that its `job_id` matches the lease's session id or
   the job's claim event, since its claim check is per actor
   (`service/training.rs`).
@@ -8561,8 +8601,9 @@ finds the job's own claim by actor and job id and fails on any later
 (`crates/autobahn-client/src/lease.rs`) keys on the job id. The check when
 the job leaves the queue and `Secure::run` compare `lease_holder` only after
 a classification keyed on the job id. The periodic renewal's lost-lease test
-(`supervisor.rs`) compares `lease_holder` with the worker's actor alone; it
-also compares the returned task's `lease_session_id` with the job id.
+(`supervisor.rs`) compares `lease_holder` with the worker's actor alone;
+stage 1 adds a comparison of the returned task's `lease_session_id` with the
+job id.
 
 Memory suppression. Memories are hidden from an actor that holds a live lease
 taken with `suppress_memories` (`suppressed` in `service/memories.rs`), and a
@@ -8787,8 +8828,8 @@ fix-up). The supervisor adds it for dispatched jobs; a lead's subagent is
 told to add it in its brief. The Worker KPI "unassisted accept" reads it.
 
 `update_task` gains an optional `role`, stored in the `task_updated`
-event's data, so a Planner's edit can be told from the lead's when both use
-one token.
+event's data, so a `lead` actor's edit made for a subagent records its role;
+a role actor's edit takes the actor's role.
 
 ### Accounting schema
 
@@ -10178,43 +10219,50 @@ it decided whether the Integrator went first, and the owner has decided that
 1. Role tokens and job tokens: `actors.role`, the role table in "Roles, tokens
    and permissions" (intake, claim, accept, review, complete, files flags,
    `flag.` labels) written into the stored columns when a role is set,
-   `token-create --role`, `actor-role`, the single-flag commands refusing a
-   role actor; the server's refusals by role (`review_attempt`, `accept_task`
-   and decline, `complete_task`); job tokens: `tokens.job_id`, `task_id`,
-   `job_side` and `expires_at`, `mint_job_token` (role tokens only, with the
-   re-mint) and `revoke_job_token` (not to a worker token), the sliding
-   expiry, the binding of a job token to its task and job, a worker token
-   refused `release_task` and `write_handoff`, and a role token of a claiming
-   role limited to minting; `[roles.<role>].token_env` in client.toml,
-   dispatch minting the job's tokens for a role (and refusing against a
-   server without `mint_job_token`), the supervisor keeping them in the job's
-   control directory, recovery, pending releases and pending attempt uploads
-   using the stored supervisor token or a re-mint, the supervisor revoking
-   them, and the pre-spawn `whoami` role check; `tasks.lease_session_id`, set
-   from the job token, a call's session id as defined in "The lease records
-   the job" (`release_task`'s from its `job` argument), the claim, renewal,
-   release and handoff checks by session id, memory suppression keyed by job,
-   and the supervisor's session check at renewal. Deploy step: after the
-   release, move the owner's lead tokens to role `lead` with `actor-role`;
-   stage 17 records external usage with one of them. Tests: each refusal for
-   each role; a role actor's stored columns equal the table; an actor with no
-   role behaves as today; dispatch with a role that has no token is refused
+   `token-create --role`, `actor-role`, the single-flag commands refusing a role
+   actor; the server's refusals by role (`review_attempt`, `accept_task` and
+   decline, `complete_task`); job tokens: `tokens.job_id`, `task_id`, `job_side`
+   and `expires_at`, `mint_job_token` (role tokens only, with the re-mint) and
+   `revoke_job_token` (a supervisor token for its own job, the role token for
+   its role, a worker token never), both tokens expiring with the job's lease,
+   the binding of a job token to its task and job, a worker token refused
+   `claim_task`, `release_task`, `write_handoff` and `record_attempt`, and a
+   role token of a claiming role limited to minting; `[roles.<role>].token_env`
+   in client.toml, dispatch minting the job's tokens for a role (and refusing
+   against a server without `mint_job_token`), the supervisor keeping them in
+   the job's control directory, recovery, pending releases and pending attempt
+   uploads using the stored supervisor token or a re-mint on an unauthorized
+   reply, the supervisor revoking them once nothing is pending, the per-job MCP
+   configuration for a Claude Code worker (`--strict-mcp-config --mcp-config`)
+   and a role refused for other worker kinds and for group dispatch, and the
+   pre-spawn `whoami` role check; `tasks.lease_session_id`, set from the job
+   token, a call's session id as defined in "The lease records the job"
+   (`release_task`'s from its `job` argument), the claim, renewal, release and
+   handoff checks by session id, memory suppression keyed by job, and the
+   supervisor's session check at renewal. Deploy step: after the release, move
+   the owner's lead tokens to role `lead` with `actor-role`; stage 17 records
+   external usage with one of them. Rollback: drain role jobs first. Tests: the
+   worker agent's own `whoami` reports the worker token's job id; each refusal
+   for each role; a role actor's stored columns equal the table; an actor with
+   no role behaves as today; dispatch with a role that has no token is refused
    before spawning; a job token is refused every call naming another task or
-   job, including `release_task`, `write_handoff`, `update_task`,
-   `write_memory` and `record_attempt` on a task leased by another job of the
-   same role; an expired or revoked job token is refused, and a job queued
-   for longer than 30 minutes keeps its token by renewing; a worker token is
-   refused `revoke_job_token`, `release_task` and `write_handoff`; a job
-   token is refused `mint_job_token`; a role token of a claiming role is
-   refused `claim_task`; a second claim by the same actor with another
-   session id, or with none, is refused while a job lease is live, and a
-   `pickup` with session B renews a lease taken by `pickup` with session A;
-   `release_task` and `write_handoff` with no session id are refused against
-   a job lease; a no-role job canceled while queued releases (its `job`
-   argument is its session id); a role job whose supervisor was killed is
-   recovered on the next client start, and a pending release completes
-   after the stored token expired, through a re-mint; one job's suppressing
-   lease does not hide memories from another job of the same role.
+   job, including `release_task`, `write_handoff`, `update_task`, `write_memory`
+   and `record_attempt` on a task leased by another job of the same role; an
+   expired or revoked job token is refused, and a job queued for longer than 30
+   minutes keeps its token by renewing, and a worker's token stays valid while
+   only the supervisor renews; a worker token is refused `revoke_job_token`,
+   `claim_task`, `release_task`, `write_handoff` and `record_attempt`; a pending
+   release whose token was revoked completes through a re-mint; a job token is
+   refused `mint_job_token`; a role token of a claiming role is refused
+   `claim_task`; a second claim by the same actor with another session id, or
+   with none, is refused while a job lease is live, and a `pickup` with session
+   B renews a lease taken by `pickup` with session A; `release_task` and
+   `write_handoff` with no session id are refused against a job lease; a no-role
+   job canceled while queued releases (its `job` argument is its session id); a
+   role job whose supervisor was killed is recovered on the next client start,
+   and a pending release completes after the stored token expired, through a
+   re-mint; one job's suppressing lease does not hide memories from another job
+   of the same role.
 2. Ledger: `usage_ledger`, the copy with the backfill (migration step 1, one
    `attempt` row per attempt), every writer writing it beside its old columns
    (both usage backfills and `set_attempt_model` included), `attempts.role`,
@@ -10292,14 +10340,14 @@ it decided whether the Integrator went first, and the owner has decided that
 11. Drop the old usage columns and `lead_usage` (migration step 4), after a
     release with stage 10 deployed. Depends on 10.
 12. Flag labels: the `flag.` namespace, its refusal by role and on a task
-    without `research-flag`, the `researcher` role's `update_task` limited
-    to `flag.` labels and `priority` on open flags, the `OPEN_FLAG` change,
-    the `flag-label` client command with its open-flag check, and the
-    renamed labels in "Research flags" and its skills; the tests in "Flag
-    labels". Deploy step: move the research tool's actor to role
-    `researcher` with `actor-role`, and set `[roles.researcher].token_env` to
-    its token. Depends on 1. Task 7 of "Research
-    flags" (the agreement measurement) depends on it.
+    without `research-flag`, the `researcher` role's `update_task` limited to
+    `research-flag` tasks (`priority` on any not `done` or `canceled`, `flag.`
+    labels only on open flags), the `OPEN_FLAG` change, the `flag-label` client
+    command with its open-flag check, and the renamed labels in "Research flags"
+    and its skills; the tests in "Flag labels". Deploy step: move the research
+    tool's actor to role `researcher` with `actor-role`, and set
+    `[roles.researcher].token_env` to its token. Depends on 1. Task 7 of
+    "Research flags" (the agreement measurement) depends on it.
 13. Findings and conventions: `finding_details` and `answer_findings`; the
     `Regressed-by`, `From:`, `Verifies:` and `Prediction held:` conventions in
     the delegate, maintain and experiment skills. Depends on 3.
