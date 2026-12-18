@@ -467,6 +467,11 @@ supervisor-side merge through the `cs` hook script with the canary
   names are refused in `env` as well as the two new keys, and the profile
   rule names `jobfiles::profile_dir`, which treats an empty
   `CLAUDE_CONFIG_DIR` as unset.
+- Review of 17fdf278 (a fresh agent, "merge", two non-blocking findings,
+  taken): the design now says the name refusal in `env` applies to workers
+  with no role, so stage 1's CHANGELOG entry must say so (no `env` list in
+  the repository names a refused variable), and the stage 1 tests cover each
+  refused name in each of the three keys.
 
 ## Left to do
 
