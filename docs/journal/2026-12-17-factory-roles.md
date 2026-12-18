@@ -130,6 +130,11 @@ is not recorded in autobahn at all.
   an old binary start and undercount usage with no error; the second needs a
   change shipped in every older binary. Reopen if `sqlx` changes its default
   for an unknown applied migration.
+- Refusing a role worker's other MCP entries by a list of token-bearing
+  shapes: two review rounds each found a shape the list missed (an `args`
+  token, a `sh -c` wrapper, a `headersHelper`). Other entries are allowed
+  by name per role instead. Reopen if listing servers per role proves too
+  restrictive for a role's work.
 - A holdout of flags that deep reads skip, so the draw could run after deep
   reads: in a count recorded on 2026-12-18 UTC (d3bf0771), 8 of 55 strong flags
   fell in a one-in-four holdout, too few for the draw. Reopen if strong flags
@@ -401,6 +406,16 @@ supervisor-side merge through the `cs` hook script with the canary
   `env` naming a worker's `token_env` is refused. Also: `Authorization` is
   replaced in any case, the host rule compares scheme, host and port, and
   stage 1 lists a test for each refusal shape.
+- Review of 19079c11 (a fresh agent, "fix first", two blocking findings,
+  taken). A refusal list for other entries missed a `sh -c` wrapper running
+  autobahn-client with `--token`, and a `headersHelper` on an entry that
+  reaches the server by another address. Other entries are now copied only
+  when the role lists them in `[roles.<role>].mcp_servers`, keep substring
+  checks for `autobahn-client`, `AUTOBAHN_TOKEN` and `--token`, and no entry
+  may have a `headersHelper` or `${`. A wrapper that reads a token from its
+  own files cannot be seen from the configuration; it is in the risk list
+  under "What holds before AB-87". Also: `AUTOBAHN_URL` must equal the
+  server, and an entry with no `type` counts as stdio.
 
 ## Left to do
 
