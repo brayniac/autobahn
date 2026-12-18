@@ -233,6 +233,14 @@ What changed in `docs/design.md`, by answer:
   wait for the model measurement; the ledger copies every attempt so the two
   usage backfills are not lost; every migration stage is taken after a
   backup.
+- Second review round (a6c12b8b, "fix first", two blocking findings, both
+  taken): one actor per role would let a second job of the same role take a
+  live lease without a conflict, because `claim_task_with` renews a lease for
+  the same actor (`service/tasks.rs`); the lease now records the job's
+  session id. The research tool's actor moves to the `researcher` role, which
+  `record_external_usage` requires. Also: the merged sha must be the job's
+  `base_commit`; task 7 and task 9 in "Research flags" name the role token
+  and the flag-label step.
 - Rollout: stage 0 is not filed, because the owner's answer 3 decided what it
   was to decide. The stages are renumbered 1 to 18 in filing order; the
   Integrator (stage 8) follows the ledger reader stages so its measurement
