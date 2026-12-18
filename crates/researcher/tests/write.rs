@@ -3,7 +3,7 @@
 
 use researcher::db::{Db, SCHEMA_VERSION};
 use researcher::judge::{self, JudgePlan, JudgeReport, Prompt, Scope, Server};
-use researcher::write::{Listener, PROTOCOL, Reply, Target};
+use researcher::write::{Listener, PROTOCOL, Reply, Retry, Target};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -437,4 +437,39 @@ fn stop_closes_idle_connections_without_the_socket_file() {
         let mut buf = [0u8; 1];
         assert_eq!(s.read(&mut buf).unwrap(), 0, "closed by the stop");
     }
+}
+
+/// After an upgrade, `serve` starts on a database at the old schema version
+/// and `Listener::start` fails. The retry opens the socket once the
+/// database is migrated, and the judge then writes through it.
+#[test]
+fn serve_opens_its_write_socket_once_the_database_is_migrated() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 20);
+    let set_version = |v: i64| {
+        Connection::open(&db)
+            .unwrap()
+            .pragma_update(None, "user_version", v)
+            .unwrap();
+    };
+    set_version(SCHEMA_VERSION - 1);
+    assert!(Listener::start(&db).is_err(), "an old database is refused");
+    let retry = Retry::spawn(&db, Duration::from_millis(100));
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(retry.socket().is_none(), "no socket while the schema is old");
+
+    // The daily run migrates the database.
+    set_version(SCHEMA_VERSION);
+    let start = std::time::Instant::now();
+    while retry.socket().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(10), "no socket opened");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let base = fake_model(Duration::ZERO, 0);
+    let r = judge(&db, &base, &plan(Target::Serve(socket_of(&db)), 2));
+    assert_eq!((r.via_serve, r.direct), (20, 0), "{r:?}");
+    assert_eq!(retry.written(), 20);
+    let socket = retry.socket().unwrap();
+    drop(retry);
+    assert!(!socket.exists(), "dropping the retry removes the socket");
 }

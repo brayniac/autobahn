@@ -65,6 +65,10 @@ package when that version is new.
 
 ### Fixed
 
+- researcher: `researcher serve` started on a database at an older schema
+  version, as after an upgrade before the daily run has migrated it, now tries
+  to open its write socket again every 60 s instead of serving without one
+  until restarted (AB-1283).
 - researcher 0.9.6: `researcher serve` answers 400 for a `%` in a query name
   or value that is not followed by exactly two ASCII hex digits, on `/`,
   `/papers` and `/api/v1`. `%+1` used to decode to the byte 0x01 and

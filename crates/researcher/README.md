@@ -884,7 +884,8 @@ Unless started with `--read-only`, `serve` listens on a Unix socket at
 `<db>.write.sock` beside the database (the path with symlinks resolved), with
 mode 0600. The socket is not reachable from the LAN. `match judge` sends its
 verdicts there in batches: 64 rows, or fewer once the oldest has waited 5
-seconds, and whatever is left when a round of up to 500 papers ends.
+seconds, and whatever is left when a round of up to 500 papers ends (for
+`--labels` runs, when the run ends).
 `serve` writes each batch in one transaction and logs its row count, the
 time it waited for the write lock and the time it took. The design is
 [docs/design-write-api.md](docs/design-write-api.md).
@@ -899,7 +900,10 @@ loses the verdicts it has not yet sent: at most 64, or 5 seconds of them.
 The next run judges those pairs again. `serve`
 refuses a batch when the judge's schema version, its own or the database's
 differ, so after an upgrade the judge writes directly until
-`researcher-serve` is restarted on the new binary.
+`researcher-serve` is restarted on the new binary. A `serve` started on a
+database that the daily run has not yet migrated logs a warning and tries to
+open its socket again every 60 s, so it needs no restart once the database is
+migrated.
 
 `match judge --writes direct`, or `RESEARCHER_JUDGE_WRITES=direct` in the
 environment (for the package's units, in `/etc/researcher/daily.env`), writes

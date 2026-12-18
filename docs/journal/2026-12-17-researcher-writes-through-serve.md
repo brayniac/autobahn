@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-17
-updated: 2026-12-17
+updated: 2026-12-18
 task: AB-565
 branch: task/ab-565
 prs: []
@@ -132,6 +132,23 @@ Mutations, each run against `tests/write.rs` and each seen failing:
 | M11 | a stop does not shut open connections | `stop_closes_idle_connections_without_the_socket_file` |
 | M12 | a blocking accept loop | same |
 | M13 | the batch size fixed at 64 after a fallback | `a_judge_run_whose_serve_stops_partway_keeps_every_verdict` |
+
+## Follow-ups from the review (AB-1283)
+
+- A `serve` started on a database at an older schema version made
+  `Listener::start` fail and served without a write socket until restarted.
+  `write::Retry` (`crates/researcher/src/write.rs`) now retries every 60 s.
+  Test: `serve_opens_its_write_socket_once_the_database_is_migrated` in
+  `crates/researcher/tests/write.rs`; it fails when the retry loop returns
+  after the first failure. Ruled out: a warning from the judge when the
+  socket is missing, because the judge cannot tell a host with no `serve`
+  from a `serve` without a socket, and the retry removes the gap.
+  Reopen if a `serve` that was already running at the old version needs to be
+  detected: the design's open question 3 still covers it.
+- A process running as `researcher` can hold the 8 connection slots for 60 s
+  and push the judge to direct writes for a run. No data is lost; unchanged.
+- README sentence on when leftovers are written corrected for `--labels`
+  runs; `serve_command_serves_the_pages` kills its child on drop.
 
 ## Left to do
 

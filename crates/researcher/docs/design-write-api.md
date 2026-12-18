@@ -194,6 +194,7 @@ The rule: `serve` writes a batch only when the request's `schema`, its own
 | --- | --- |
 | New judge, old `serve` (not restarted) | `schema` differs: direct writes, one warning naming `researcher-serve` |
 | Old judge, new `serve` | same |
+| `serve` started on a database at an older schema version | no write socket at first; `serve` retries every 60 s and opens it once the database is migrated. Until then the judge finds no socket file and writes directly |
 | Database migrated under a running `serve` | `user_version` differs: direct writes |
 | `serve` from before this change | no socket file: direct writes |
 | A protocol change without a schema change | raise `v`; `serve` answers `invalid` to a version it does not know: direct writes |
@@ -203,8 +204,11 @@ A migration that changes `judgements` therefore cannot be written to by a
 its write connection without `Db::open`'s migration and refuses to start if
 the version differs, as its read connections do today.
 
-After an upgrade, restart `researcher-serve` once the daily run has
-migrated the database. Until then the judge writes directly, which is
+After an upgrade, a `serve` started before the daily run has migrated the
+database logs a warning and tries `Listener::start` again every 60 s
+(`write::Retry`), so its socket appears after the migration without a
+restart. A `serve` that was already running with the old version still has
+to be restarted. Until the socket exists the judge writes directly, which is
 today's behaviour.
 
 ## systemd units
@@ -291,8 +295,10 @@ For the owner; the build goes ahead as designed meanwhile.
    less to operate (see "Ruled out"). Is there a reason beyond contention
    for `serve` to be the writer, such as later moving `match post`'s writes?
    If not, the reopen condition is the owner preferring the simpler option.
-3. Each `SCHEMA_VERSION` raise turns the `serve` path off until
-   `researcher-serve` is restarted, because units are not restarted on
-   upgrade. The judge logs a warning with `serve`'s refusal when that
-   happens. Should
-   postinst try-restart `researcher-serve` instead?
+3. Each `SCHEMA_VERSION` raise turns the `serve` path off for a `serve`
+   that was already running, until `researcher-serve` is restarted, because
+   units are not restarted on upgrade. A `serve` started on a database that
+   is not yet migrated retries every 60 s (decided in AB-1283), so only the
+   already-running case remains. The judge's message when it finds no socket
+   stays at info level. Should postinst try-restart `researcher-serve`
+   instead?

@@ -371,6 +371,83 @@ impl Listener {
     }
 }
 
+/// How often [`Retry`] tries [`Listener::start`] again.
+pub const RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
+/// `serve`'s retry of [`Listener::start`] after it failed, as when the
+/// database has an older schema version because the daily run has not
+/// migrated it yet. A thread tries again every `interval` and holds the
+/// listener once it starts, so the write socket appears without a restart.
+/// It stops trying when another `serve` holds the lock. Dropping it stops
+/// the thread and the listener.
+pub struct Retry {
+    stop: Arc<AtomicBool>,
+    listener: Arc<Mutex<Option<Listener>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Retry {
+    pub fn spawn(db_path: &Path, interval: Duration) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener: Arc<Mutex<Option<Listener>>> = Arc::default();
+        let thread = {
+            let (stop, listener, db_path) = (stop.clone(), listener.clone(), db_path.to_owned());
+            std::thread::spawn(move || {
+                loop {
+                    let until = Instant::now() + interval;
+                    while Instant::now() < until {
+                        if stop.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        std::thread::sleep(ACCEPT_POLL.min(interval));
+                    }
+                    match Listener::start(&db_path) {
+                        Ok(Some(l)) => {
+                            eprintln!("taking the judge's verdicts on {}", l.socket().display());
+                            *listener.lock().unwrap_or_else(|e| e.into_inner()) = Some(l);
+                            return;
+                        }
+                        Ok(None) => return,
+                        Err(e) => info!("still serving without a write socket: {e:#}"),
+                    }
+                }
+            })
+        };
+        Self {
+            stop,
+            listener,
+            thread: Some(thread),
+        }
+    }
+
+    /// Rows written by the listener, once it has started; 0 before.
+    pub fn written(&self) -> usize {
+        self.listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, Listener::written)
+    }
+
+    /// The socket's path once the listener has started.
+    pub fn socket(&self) -> Option<PathBuf> {
+        self.listener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|l| l.socket().to_owned())
+    }
+}
+
+impl Drop for Retry {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 impl Drop for Listener {
     fn drop(&mut self) {
         if self.thread.is_some() {
@@ -479,7 +556,7 @@ fn handle(stream: UnixStream, conn: &Mutex<Connection>, stop: &AtomicBool, writt
             .take(MAX_LINE as u64 + 1)
             .read_until(b'\n', &mut line)
         {
-            Ok(0) | Err(_) => return,
+            Ok(0) | Err(e) => info!("still serving without a write socket: {e:#}"),
             Ok(_) => {}
         }
         if stop.load(Ordering::SeqCst) {

@@ -1240,22 +1240,48 @@ fn bad_requests_and_missing_model() {
     assert_eq!(get(&plain, "/stream").0, 200);
 }
 
+/// A child process that is killed and reaped when dropped, so a panic in
+/// the test does not leave it running.
+struct KillOnDrop(std::process::Child);
+
+impl std::ops::Deref for KillOnDrop {
+    type Target = std::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for KillOnDrop {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// The binary: `serve --model` turns the pages on, reading the profiles
 /// directory given with --profiles.
 #[test]
 fn serve_command_serves_the_pages() {
     let dir = tempfile::tempdir().unwrap();
     let (db, profiles) = setup(dir.path());
-    let mut child = Command::new(env!("CARGO_BIN_EXE_researcher"))
-        .arg("--db")
-        .arg(&db)
-        .arg("--profiles")
-        .arg(&profiles)
-        .args(["serve", "--listen", "127.0.0.1:0", "--model", MODEL])
-        .env_remove("RESEARCHER_INSTANCE")
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = KillOnDrop(
+        Command::new(env!("CARGO_BIN_EXE_researcher"))
+            .arg("--db")
+            .arg(&db)
+            .arg("--profiles")
+            .arg(&profiles)
+            .args(["serve", "--listen", "127.0.0.1:0", "--model", MODEL])
+            .env_remove("RESEARCHER_INSTANCE")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let mut stderr = BufReader::new(child.stderr.take().unwrap());
     let mut line = String::new();
     stderr.read_line(&mut line).unwrap();
@@ -1273,8 +1299,7 @@ fn serve_command_serves_the_pages() {
     let r = reqwest::blocking::get(format!("http://{addr}/")).unwrap();
     let root_status = r.status().as_u16();
     let root = r.text().unwrap();
-    child.kill().unwrap();
-    child.wait().unwrap();
+    drop(child);
     assert_eq!(status, 200, "{html}");
     assert_eq!(flags(&html).len(), 6, "{html}");
     assert_eq!(root_status, 200, "{root}");
