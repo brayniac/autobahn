@@ -351,8 +351,10 @@ database up with `VACUUM INTO`, checking the copy's integrity, and
 installing the new package while no researcher unit is running
 (`researcher-daily`, `researcher-post`, `researcher-feedback` and
 `researcher-serve`). The first command the new binary runs migrates the
-database. Each migration is one-way: an older binary then
-refuses the database. For any other instance, rebuild every binary that opens
+database, so run a cheap one before starting `researcher-serve`:
+`researcher --db <db> missing --from <day> --until <day>` opens the database
+read-write, migrates it, reads the harvest log and sends no request. Each
+migration is one-way: an older binary then refuses the database. For any other instance, rebuild every binary that opens
 its database at the same time.
 
 `tests/fixtures/gcs/README.md` lists what the captured bucket responses showed.
@@ -901,9 +903,10 @@ The next run judges those pairs again. `serve`
 refuses a batch when the judge's schema version, its own or the database's
 differ, so after an upgrade the judge writes directly until
 `researcher-serve` is restarted on the new binary. A `serve` started on a
-database that the daily run has not yet migrated logs a warning and tries to
-open its socket again every 60 s, so it needs no restart once the database is
-migrated.
+database that has not been migrated exits with "serve does not migrate", so
+the pages are down and systemd restarts it every 5 s until something migrates
+the database; its socket opens once it starts. Migrate before starting
+`researcher-serve` (see "Upgrading").
 
 `match judge --writes direct`, or `RESEARCHER_JUDGE_WRITES=direct` in the
 environment (for the package's units, in `/etc/researcher/daily.env`), writes

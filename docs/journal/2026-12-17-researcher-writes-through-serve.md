@@ -135,16 +135,22 @@ Mutations, each run against `tests/write.rs` and each seen failing:
 
 ## Follow-ups from the review (AB-1283)
 
-- A `serve` started on a database at an older schema version made
-  `Listener::start` fail and served without a write socket until restarted.
-  `write::Retry` (`crates/researcher/src/write.rs`) now retries every 60 s.
-  Test: `serve_opens_its_write_socket_once_the_database_is_migrated` in
-  `crates/researcher/tests/write.rs`; it fails when the retry loop returns
-  after the first failure. Ruled out: a warning from the judge when the
-  socket is missing, because the judge cannot tell a host with no `serve`
-  from a `serve` without a socket, and the retry removes the gap.
-  Reopen if a `serve` that was already running at the old version needs to be
-  detected: the design's open question 3 still covers it.
+- A `serve` started on a database at an older schema version never reaches
+  `Listener::start`: `stream::Server::start_with` refuses the version first
+  and `serve` exits, and the unit restarts it every 5 s until the database is
+  migrated. A first fix, `write::Retry`, retried `Listener::start` every 60 s;
+  it answered a case that cannot happen and was removed. The README's
+  upgrade paragraph now names `missing` as a cheap command that migrates.
+  Ruled out: making `serve` wait for the migration; the documented upgrade
+  migrates first and systemd's restart covers a missed step. Reopen if the
+  owner wants `serve` to survive an unmigrated start.
+- A `serve` killed without a clean stop leaves `<db>.write.sock` behind, and
+  the judge got `ECONNREFUSED` and logged a warning. The judge now treats it
+  like a missing socket (info level, direct writes), in `write.rs`; chosen
+  over a SIGTERM handler in `serve` because it is one match arm and also
+  covers SIGKILL and crashes. Test:
+  `a_stale_socket_file_gives_direct_writes_at_info_level`, which fails
+  without the arm.
 - A process running as `researcher` can hold the 8 connection slots for 60 s
   and push the judge to direct writes for a run. No data is lost; unchanged.
 - README sentence on when leftovers are written corrected for `--labels`

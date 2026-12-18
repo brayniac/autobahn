@@ -833,7 +833,6 @@ fn main() -> Result<()> {
             );
             // Held until the process exits. Without a write socket, the judge
             // writes its verdicts directly.
-            let mut _retry = None;
             let _writes = if *read_only {
                 None
             } else {
@@ -850,16 +849,7 @@ fn main() -> Result<()> {
                         None
                     }
                     Err(e) => {
-                        // Most likely an older schema version: the daily
-                        // run migrates it. Try again until it starts.
-                        tracing::warn!(
-                            "serving without a write socket: {e:#}; trying again every {} s",
-                            researcher::write::RETRY_INTERVAL.as_secs()
-                        );
-                        _retry = Some(researcher::write::Retry::spawn(
-                            &settings.db,
-                            researcher::write::RETRY_INTERVAL,
-                        ));
+                        tracing::warn!("serving without a write socket: {e:#}");
                         None
                     }
                 }

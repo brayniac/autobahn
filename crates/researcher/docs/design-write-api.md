@@ -194,7 +194,8 @@ The rule: `serve` writes a batch only when the request's `schema`, its own
 | --- | --- |
 | New judge, old `serve` (not restarted) | `schema` differs: direct writes, one warning naming `researcher-serve` |
 | Old judge, new `serve` | same |
-| `serve` started on a database at an older schema version | no write socket at first; `serve` retries every 60 s and opens it once the database is migrated. Until then the judge finds no socket file and writes directly |
+| `serve` started on a database at an older schema version | `serve` exits before it reaches the write socket ("serve does not migrate"); systemd restarts it every 5 s and the socket and pages come up once the database is migrated. The judge finds no socket file and writes directly |
+| `serve` killed, socket file left behind | the judge gets `ECONNREFUSED`, treats it as no serve (info level) and writes directly |
 | Database migrated under a running `serve` | `user_version` differs: direct writes |
 | `serve` from before this change | no socket file: direct writes |
 | A protocol change without a schema change | raise `v`; `serve` answers `invalid` to a version it does not know: direct writes |
@@ -204,10 +205,12 @@ A migration that changes `judgements` therefore cannot be written to by a
 its write connection without `Db::open`'s migration and refuses to start if
 the version differs, as its read connections do today.
 
-After an upgrade, a `serve` started before the daily run has migrated the
-database logs a warning and tries `Listener::start` again every 60 s
-(`write::Retry`), so its socket appears after the migration without a
-restart. A `serve` that was already running with the old version still has
+After an upgrade, migrate the database before starting `researcher-serve`:
+any command that opens it read-write does (the README's "Upgrading" names
+`missing`). A `serve` started on an unmigrated database exits, because its
+read connections refuse the version, and `Restart=on-failure` starts it
+again every 5 s, so it comes up with its socket once the database is
+migrated. A `serve` that was already running with the old version still has
 to be restarted. Until the socket exists the judge writes directly, which is
 today's behaviour.
 
@@ -298,7 +301,7 @@ For the owner; the build goes ahead as designed meanwhile.
 3. Each `SCHEMA_VERSION` raise turns the `serve` path off for a `serve`
    that was already running, until `researcher-serve` is restarted, because
    units are not restarted on upgrade. A `serve` started on a database that
-   is not yet migrated retries every 60 s (decided in AB-1283), so only the
-   already-running case remains. The judge's message when it finds no socket
-   stays at info level. Should postinst try-restart `researcher-serve`
-   instead?
+   is not yet migrated exits and is restarted by systemd every 5 s until the
+   database is migrated (AB-1283), so only the already-running case remains.
+   The judge's message when it finds no socket stays at info level. Should
+   postinst try-restart `researcher-serve` instead?
