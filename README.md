@@ -84,16 +84,23 @@ trajectory_format = "claude-stream-json"   # the format the uploaded trajectory 
 trajectory_stdout = true                   # upload stdout as the trajectory; needs autobahn-client 0.1.2 or later
 token_env = "AUTOBAHN_TOKEN_CLAUDE_WORKER"
 
-[workers.agy]
+[workers.agy-hydrogen]
 agent = "antigravity"
-model = "gemini-example"
-billing = "subscription"
+model = "gemini-4-hydrogen-high"    # an id from `agy models`
+billing = "subscription"            # the Google account signed in with `agy login`; no API key
 headless = true
-command = ["agy", "--output-format", "stream-json", "--model", "{model}", "{prompt}"]
+# -p takes the prompt as its value, so "-p", "{prompt}" must come last.
+# The deny rule keeps a headless worker off the interactive profile's autobahn tools.
+command = ["/path/to/agy", "--dangerously-skip-permissions", "--disable-slash-commands", "--settings", '{"permissions":{"deny":["mcp(autobahn/*)","mcp(autobahn-client/*)"]}}', "--output-format", "stream-json", "--model", "{model}", "-p", "{prompt}"]
 trajectory_format = "antigravity-stream-json"  # usage-only: extracts counts, never uploads transcript content
 trajectory_stdout = true                       # capture stdout into trajectory/stdout.jsonl (stderr stays in worker.log)
 token_env = "AUTOBAHN_TOKEN_AGY_WORKER"
 ```
+
+`model` for an `agy` worker may also be a Claude id from `agy models`
+(`claude-opus-5-5-medium`, `claude-sonnet-5-5-medium`); those draw on the
+separate "Claude and GPT models" quota shown by `agy usage` (the owner,
+2026-12-18).
 
 `trajectory_format` names the format of the worker's stream or session files
 (`pi-session-jsonl`, `claude-stream-json` or `antigravity-stream-json`).
@@ -117,7 +124,9 @@ extracted only when `trajectory_format` is set to `antigravity-stream-json`.
 Without `trajectory_format = "antigravity-stream-json"`, `agent` must be
 `antigravity` (any case); another name is handled as a standard worker, and its
 log tail can reach the server. See "Antigravity headless" in `docs/agents.md`
-for running `agy` without a terminal.
+for running `agy` without a terminal and for what was tried. agy-neon and
+agy-carbon are the same table with `gemini-4-neon-high` and
+`gemini-4-carbon-high`.
 
 Without the `--no-*` flags, pi's system prompt lists the skills,
 extensions and prompt templates installed on the machine, with their

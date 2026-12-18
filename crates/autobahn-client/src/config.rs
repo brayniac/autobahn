@@ -27,10 +27,10 @@
 //!
 //! [workers.agy]
 //! agent = "antigravity"
-//! model = "gemini-example"
+//! model = "gemini-4-hydrogen-high"
 //! billing = "subscription"
 //! headless = true
-//! command = ["agy", "--output-format", "stream-json", "--model", "{model}", "{prompt}"]
+//! command = ["agy", "--dangerously-skip-permissions", "--disable-slash-commands", "--settings", '{"permissions":{"deny":["mcp(autobahn/*)","mcp(autobahn-client/*)"]}}', "--output-format", "stream-json", "--model", "{model}", "-p", "{prompt}"]
 //! trajectory_format = "antigravity-stream-json"
 //! trajectory_stdout = true
 //! token_env = "AUTOBAHN_TOKEN_AGY_WORKER"
