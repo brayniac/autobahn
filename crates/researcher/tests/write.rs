@@ -2,7 +2,7 @@
 //! (docs/design-write-api.md), against a fake model server.
 
 use researcher::db::{Db, SCHEMA_VERSION};
-use researcher::judge::{self, JudgePlan, JudgeReport, Prompt, Scope, Server};
+use researcher::judge::{self, ClaimWaits, JudgePlan, JudgeReport, Prompt, Scope, Server};
 use researcher::write::{
     Listener, MAX_CONNECTIONS, PROTOCOL, PROTOCOL_V1, Reply, ReplyV1, Retry, Serve, Settings,
     Target,
@@ -123,6 +123,8 @@ fn plan(writes: Target, jobs: usize) -> JudgePlan {
         jobs,
         limit: None,
         writes,
+        lock: None,
+        waits: ClaimWaits::default(),
     }
 }
 
@@ -1167,13 +1169,17 @@ fn fake_serve(
     fake
 }
 
-/// `runs.start` answered with id 1; everything else answered by `rest`.
+/// `runs.start` answered with id 1; the judge's start probe refused with
+/// `protocol`, as a `serve` without claims refuses it, so the run takes no
+/// claims; everything else answered by `rest`.
 fn start_then(
     rest: impl Fn(&Value) -> Option<String> + Send + Sync + 'static,
 ) -> impl Fn(&Value) -> Option<String> + Send + Sync + 'static {
     move |req| {
         if req["op"] == "runs.start" {
             Some(r#"{"ok":true,"result":{"id":1}}"#.to_string())
+        } else if req["op"] == "claims.take" {
+            Some(r#"{"ok":false,"kind":"protocol","error":"no claims here"}"#.to_string())
         } else {
             rest(req)
         }
@@ -1241,9 +1247,12 @@ fn a_serve_that_cannot_take_a_write_gets_it_written_directly_with_one_warning() 
         assert_eq!((r.via_serve, r.direct), (0, 150), "{refusal}: {r:?}");
         assert_eq!(r.retries, 0, "{refusal}: {r:?}");
         assert_eq!(verdicts(&db), 150);
+        // The start probe got the same refusal, so the run took no claims.
+        assert_eq!(fake.count("claims.take"), 1, "{refusal}");
+        assert!(!r.claims, "{refusal}: {r:?}");
         // Every write asked serve: runs.start, three batches, one progress
         // update and runs.finish.
-        assert_eq!(fake.ops.lock().unwrap().len(), 6, "{refusal}");
+        assert_eq!(fake.ops.lock().unwrap().len(), 1 + 6, "{refusal}");
         let warnings: Vec<_> = text.lines().filter(|l| l.contains("WARN")).collect();
         assert_eq!(warnings.len(), 1, "{refusal}: {text}");
         assert!(warnings[0].contains("researcher-serve"), "{text}");
@@ -1518,14 +1527,16 @@ fn a_connection_closed_without_a_reply_is_retried_with_the_same_request() {
 
 /// The peer replies and closes at once, which macOS reports as an error
 /// when the client sets its read timeout. The client has to lose a short
-/// race for that, so it sends many times: with the fault, 19 runs of this
-/// test alone in 20 failed on macOS.
+/// race for that, so on macOS it sends many times: with the fault, 19 runs
+/// of this test alone in 20 failed there. Other systems do not have the
+/// race, and 100 sends keep the test quick in CI.
 #[test]
 fn a_reply_is_read_when_the_peer_has_already_closed() {
     let dir = short_dir();
     let socket = dir.path().join("s");
     // One listener for every send, each connection closed before the next:
-    // CI's limit is 1,024 open files for the whole test process.
+    // the test process has a limited number of open files, shared by every
+    // test in it, and CI has run out.
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -1537,7 +1548,12 @@ fn a_reply_is_read_when_the_peer_has_already_closed() {
             let _ = s.write_all(b"{\"ok\":true,\"result\":{\"id\":1}}\n");
         }
     });
-    for _ in 0..10_000 {
+    let sends = if cfg!(target_os = "macos") {
+        10_000
+    } else {
+        100
+    };
+    for _ in 0..sends {
         let r = researcher::write::send(
             &socket,
             "runs.start",

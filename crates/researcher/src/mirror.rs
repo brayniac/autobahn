@@ -68,18 +68,38 @@ pub fn lock_runs(db_path: &Path, what: &str) -> Result<File> {
     }
 }
 
+/// [`lock_runs`] with a shared lock: shared holders do not exclude each
+/// other, and exclude an exclusive holder. A `match judge` with claims
+/// takes `judge` this way (docs/design-serve-writes.md, "No `serve`
+/// listening").
+pub fn lock_runs_shared(db_path: &Path, what: &str) -> Result<File> {
+    let path = lock_path(db_path, what)?;
+    let file = open_lock(&path)?;
+    if lock_taken(file.try_lock_shared(), &path)? {
+        return Ok(file);
+    }
+    bail!(
+        "another {what} run is using this database ({} is locked)",
+        path.display()
+    )
+}
+
 /// [`lock_runs`], with a lock another run holds returned as `None` instead
 /// of an error. Every other failure, such as a lock file that cannot be
 /// opened, is an error.
 pub fn try_lock_runs(db_path: &Path, what: &str) -> Result<Option<File>> {
     let path = lock_path(db_path, what)?;
-    let file = File::options()
+    let file = open_lock(&path)?;
+    Ok(lock_taken(file.try_lock(), &path)?.then_some(file))
+}
+
+fn open_lock(path: &Path) -> Result<File> {
+    File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    Ok(lock_taken(file.try_lock(), &path)?.then_some(file))
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))
 }
 
 /// Whether `File::try_lock` on `path` took the lock. `false` means another
@@ -1701,6 +1721,33 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "lock not released");
             sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn shared_judge_locks_exclude_only_an_exclusive_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("r.db");
+        std::fs::write(&db, b"").unwrap();
+        let a = lock_runs_shared(&db, "judge").unwrap();
+        let b = lock_runs_shared(&db, "judge").unwrap();
+        let e = lock_runs(&db, "judge").unwrap_err();
+        assert!(e.to_string().starts_with("another judge run"), "{e}");
+        drop((a, b));
+        // Retried briefly, as in `one_mirror_run_per_database`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let _exclusive = loop {
+            match lock_runs(&db, "judge") {
+                Ok(f) => break f,
+                Err(e) => assert!(std::time::Instant::now() < deadline, "{e}"),
+            }
+            sleep(Duration::from_millis(10));
+        };
+        let e = lock_runs_shared(&db, "judge").unwrap_err();
+        assert!(
+            e.to_string()
+                .starts_with("another judge run is using this database"),
+            "{e}"
+        );
     }
 
     #[test]

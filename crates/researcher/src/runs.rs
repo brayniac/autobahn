@@ -316,9 +316,11 @@ fn normalize_row(mut row: RunRow, now: DateTime<Utc>) -> (RunRow, bool) {
     }
 }
 
+/// The newest active row and the newest finished one of `kind`, among its
+/// 10 newest rows. A newer finished row does not hide an older active one:
+/// judges with claims run at once (docs/design-serve-writes.md, "Judge
+/// claims"), so a backfill day can finish after the daily judge started.
 fn load_slot(db: &Db, kind: &str, now: DateTime<Utc>) -> Result<RunSlot> {
-    // Reading the latest 2 rows suffices for normal locked runs; reading up to
-    // 10 handles any edge case where multiple unfinished rows exist.
     let mut stmt = db.conn.prepare(
         "SELECT id, kind, started_at, finished_at, updated_at, done, total, url, status
          FROM runs
@@ -333,10 +335,12 @@ fn load_slot(db: &Db, kind: &str, now: DateTime<Utc>) -> Result<RunSlot> {
     let mut last: Option<RunRow> = None;
     for raw in rows {
         let (norm, active) = normalize_row(raw, now);
-        if active && current.is_none() && last.is_none() {
+        if active && current.is_none() {
             current = Some(norm);
         } else if !active && last.is_none() {
             last = Some(norm);
+        }
+        if current.is_some() && last.is_some() {
             break;
         }
     }
@@ -583,6 +587,45 @@ mod tests {
         let last = data.judge.last.unwrap();
         assert_eq!(last.id, j1, "last must skip the older active running row");
         assert_eq!(last.status, "ok");
+    }
+
+    #[test]
+    fn an_older_running_row_and_a_newer_finished_one_fill_both_slots() {
+        let db = Db::open_in_memory().unwrap();
+        // The daily judge starts, then a backfill day starts and finishes
+        // while the daily judge runs.
+        let daily = start(
+            &db,
+            "judge",
+            Some(0),
+            Some(100),
+            None,
+            ts("2026-12-18T12:00:00Z"),
+        )
+        .unwrap();
+        let backfill = start(
+            &db,
+            "judge",
+            Some(0),
+            Some(10),
+            None,
+            ts("2026-12-18T12:01:00Z"),
+        )
+        .unwrap();
+        finish(
+            &db,
+            backfill,
+            Some(10),
+            Some(10),
+            "ok",
+            ts("2026-12-18T12:05:00Z"),
+        )
+        .unwrap();
+        let data = load_runs_data(&db, None, 20, ts("2026-12-18T12:06:00Z")).unwrap();
+        let cur = data.judge.current.expect("the daily judge is shown");
+        assert_eq!((cur.id, cur.status.as_str()), (daily, "running"));
+        let last = data.judge.last.unwrap();
+        assert_eq!((last.id, last.status.as_str()), (backfill, "ok"));
     }
 
     #[test]

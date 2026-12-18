@@ -49,8 +49,9 @@ pub const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long `serve` waits for the write lock.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long `serve` waits for a request on an open connection before
-/// closing it. A writer sends one request per connection.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// closing it. A writer sends one request per connection. A judge's claims
+/// connection has no such limit.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often the accept loop checks for a stop.
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
 /// How long `serve` keeps the reply to a request `id` answered `ok` or
@@ -119,12 +120,15 @@ pub struct Request {
     /// [`SCHEMA_VERSION`] of the sender.
     pub schema: i64,
     /// 128 random bits in hex, made once per request by the client and sent
-    /// unchanged on every retry of it.
+    /// unchanged on every retry of it. Empty, and left out, in a `claims.*`
+    /// request, which is not cached.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub id: String,
     /// The operation, such as `runs.start`.
     pub op: String,
     /// The operation's arguments: [`UpsertArgs`], [`RunsStartArgs`],
-    /// [`RunsProgressArgs`] or [`RunsFinishArgs`].
+    /// [`RunsProgressArgs`], [`RunsFinishArgs`] or
+    /// [`crate::claims::ClaimsArgs`].
     pub args: Value,
     /// Always sent, and empty: a version 1 `serve` needs the field to parse
     /// the request, and then answers `protocol version 2, not 1`.
@@ -378,18 +382,16 @@ pub fn socket_path(db_path: &Path) -> Result<PathBuf> {
     Ok(PathBuf::from(path))
 }
 
-/// Upsert `rows` into `judgements` on `conn`, in whatever transaction the
-/// caller holds. This is `judgements.upsert`, for `serve` and the direct
-/// path.
+/// Insert `rows` into `judgements` on `conn`, in whatever transaction the
+/// caller holds, keeping the first verdict for a pair that already has one
+/// (docs/design-serve-writes.md, "Two verdicts for one pair"). This is
+/// `judgements.upsert`, for `serve` and the direct path.
 pub(crate) fn upsert(conn: &Connection, rows: &[VerdictRow]) -> Result<()> {
     let mut stmt = conn.prepare_cached(
         "INSERT INTO judgements (paper_id, profile, model, prompt, verdict, matches, reason,
                                  secs, judged_at, mechanism)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-         ON CONFLICT (paper_id, profile, model, prompt) DO UPDATE SET
-             verdict = excluded.verdict, matches = excluded.matches, reason = excluded.reason,
-             secs = excluded.secs, judged_at = excluded.judged_at,
-             mechanism = excluded.mechanism",
+         ON CONFLICT (paper_id, profile, model, prompt) DO NOTHING",
     )?;
     for r in rows {
         stmt.execute(params![
@@ -600,7 +602,7 @@ pub struct Failed {
 }
 
 /// One attempt's outcome.
-enum Attempt {
+pub(crate) enum Attempt {
     Reply(Reply),
     /// The connect found no `serve` listening.
     NoServe(std::io::Error),
@@ -650,19 +652,33 @@ const SEND_PIECE: usize = 4096;
 /// the reply within `timeout` together. The connect is a plain blocking
 /// one (docs/design-serve-writes.md, "The retry rule").
 fn attempt(socket: &Path, line: &[u8], timeout: Duration) -> Attempt {
+    match connect(socket) {
+        Ok(stream) => exchange(&stream, line, timeout),
+        Err(a) => a,
+    }
+}
+
+/// Connect to `socket`: [`Attempt::NoServe`] when no `serve` listens, and
+/// [`Attempt::Broken`] for any other error.
+pub(crate) fn connect(socket: &Path) -> std::result::Result<UnixStream, Attempt> {
     use std::io::ErrorKind;
-    let stream = match UnixStream::connect(socket) {
-        Ok(s) => s,
-        Err(e)
-            if matches!(
-                e.kind(),
-                ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::InvalidInput
-            ) =>
-        {
-            return Attempt::NoServe(e);
+    UnixStream::connect(socket).map_err(|e| {
+        if matches!(
+            e.kind(),
+            ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::InvalidInput
+        ) {
+            Attempt::NoServe(e)
+        } else {
+            Attempt::Broken(format!("connecting to {}: {e}", socket.display()))
         }
-        Err(e) => return Attempt::Broken(format!("connecting to {}: {e}", socket.display())),
-    };
+    })
+}
+
+/// Send `line` on `stream` and read one reply line, the send and the reply
+/// within `timeout` together. The judge's claims connection sends each of
+/// its requests this way, on one connection for the run.
+pub(crate) fn exchange(stream: &UnixStream, line: &[u8], timeout: Duration) -> Attempt {
+    use std::io::ErrorKind;
     let deadline = Instant::now() + timeout;
     // A zero timeout is refused by the socket calls.
     let left = || {
@@ -685,7 +701,7 @@ fn attempt(socket: &Path, line: &[u8], timeout: Duration) -> Attempt {
         if let Err(e) = stream.set_write_timeout(Some(left())) {
             return not_sent(&e);
         }
-        match (&stream).write(&rest[..rest.len().min(SEND_PIECE)]) {
+        match (&*stream).write(&rest[..rest.len().min(SEND_PIECE)]) {
             Ok(0) => return not_sent(&"the connection takes no more"),
             Ok(n) => rest = &rest[n..],
             // Out of time: the check above ends the send.
@@ -710,7 +726,7 @@ fn attempt(socket: &Path, line: &[u8], timeout: Duration) -> Attempt {
         // macOS refuses this with EINVAL once the peer has closed; the read
         // then returns what it sent, or end of file, without blocking.
         let _ = stream.set_read_timeout(Some(left()));
-        match (&stream).read(&mut buf) {
+        match (&*stream).read(&mut buf) {
             Ok(0) => {
                 return Attempt::Lost {
                     error: "serve closed the connection without a reply".into(),
@@ -1181,6 +1197,9 @@ pub struct Settings {
     pub busy_timeout: Duration,
     /// See [`Hook`].
     pub before_commit: Option<Hook>,
+    /// How long a connection may wait between requests before `serve`
+    /// closes it, unless it is a claims connection.
+    pub idle_timeout: Duration,
 }
 
 impl Default for Settings {
@@ -1188,6 +1207,7 @@ impl Default for Settings {
         Self {
             busy_timeout: BUSY_TIMEOUT,
             before_commit: None,
+            idle_timeout: IDLE_TIMEOUT,
         }
     }
 }
@@ -1285,6 +1305,9 @@ struct Shared {
     streams: Mutex<Vec<(u64, UnixStream)>>,
     replays: Replays,
     before_commit: Option<Hook>,
+    idle_timeout: Duration,
+    /// The judges' claims, each owned by the connection that took it.
+    claims: crate::claims::Table,
 }
 
 /// One open connection's place in [`Shared::streams`], given up when its
@@ -1360,6 +1383,8 @@ impl Listener {
             streams: Mutex::default(),
             replays: Replays::default(),
             before_commit: settings.before_commit,
+            idle_timeout: settings.idle_timeout,
+            claims: crate::claims::Table::default(),
         });
         let thread = {
             let shared = shared.clone();
@@ -1462,8 +1487,8 @@ fn accept(listener: UnixListener, shared: Arc<Shared>) {
         // An accepted socket inherits O_NONBLOCK on macOS, not on Linux.
         if let Err(e) = stream
             .set_nonblocking(false)
-            .and_then(|()| stream.set_read_timeout(Some(IDLE_TIMEOUT)))
-            .and_then(|()| stream.set_write_timeout(Some(IDLE_TIMEOUT)))
+            .and_then(|()| stream.set_read_timeout(Some(shared.idle_timeout)))
+            .and_then(|()| stream.set_write_timeout(Some(shared.idle_timeout)))
         {
             warn!("setting up a write connection: {e}");
             continue;
@@ -1488,16 +1513,51 @@ fn accept(listener: UnixListener, shared: Arc<Shared>) {
             shared: shared.clone(),
             id,
         };
-        std::thread::spawn(move || handle(stream, &slot.shared));
+        std::thread::spawn(move || handle(stream, &slot.shared, slot.id));
     }
 }
 
-/// Answer requests on one connection until it closes.
-fn handle(stream: UnixStream, shared: &Shared) {
+/// What a connection carries, decided by its first request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// No request yet.
+    New,
+    /// Writes: one request, as clients send it, or several.
+    Write,
+    /// A judge's `claims.*` requests, for its whole run.
+    Claims,
+}
+
+/// Drops a claims connection's claims when its thread ends, by a panic
+/// too.
+struct Holder<'a> {
+    shared: &'a Shared,
+    conn: u64,
+    role: Role,
+}
+
+impl Drop for Holder<'_> {
+    fn drop(&mut self) {
+        if self.role == Role::Claims {
+            let n = self.shared.claims.drop_conn(self.conn);
+            if n > 0 {
+                info!(pairs = n, "a claims connection closed; its claims are free");
+            }
+        }
+    }
+}
+
+/// Answer requests on connection `conn` until it closes.
+fn handle(stream: UnixStream, shared: &Shared, conn: u64) {
     let Ok(mut out) = stream.try_clone() else {
         return;
     };
     let mut reader = BufReader::new(stream);
+    let mut holder = Holder {
+        shared,
+        conn,
+        role: Role::New,
+    };
     loop {
         let mut line = Vec::new();
         match reader
@@ -1518,7 +1578,18 @@ fn handle(stream: UnixStream, shared: &Shared) {
                 format!("a request line longer than {MAX_LINE} bytes"),
             ))
         } else {
-            answer(&line, shared)
+            let was = holder.role;
+            let text = answer(&line, shared, conn, &mut holder.role);
+            // A judge can go minutes between takes, or sit in a write's
+            // retries, so a claims connection waits for its next request
+            // for as long as the judge runs.
+            if was != Role::Claims
+                && holder.role == Role::Claims
+                && reader.get_ref().set_read_timeout(None).is_err()
+            {
+                return;
+            }
+            text
         }
         .expect("a reply serialises");
         text.push(b'\n');
@@ -1528,17 +1599,27 @@ fn handle(stream: UnixStream, shared: &Shared) {
     }
 }
 
-/// The reply line, without its newline, to one request line.
-fn answer(line: &[u8], shared: &Shared) -> serde_json::Result<Vec<u8>> {
+/// The reply line, without its newline, to one request line on connection
+/// `conn`, whose role the request may decide.
+fn answer(line: &[u8], shared: &Shared, conn: u64, role: &mut Role) -> serde_json::Result<Vec<u8>> {
     #[derive(Deserialize)]
     struct Version {
         v: u32,
     }
     match serde_json::from_slice::<Version>(line) {
-        Ok(Version { v: PROTOCOL }) => serde_json::to_vec(&answer_v2(line, shared)),
+        Ok(Version { v: PROTOCOL }) => serde_json::to_vec(&answer_v2(line, shared, conn, role)),
         // A line with no version, or version 1, is answered as version 1
         // answered it.
-        Err(_) | Ok(Version { v: PROTOCOL_V1 }) => serde_json::to_vec(&answer_v1(line, shared)),
+        Err(_) | Ok(Version { v: PROTOCOL_V1 }) => {
+            if *role == Role::Claims {
+                return serde_json::to_vec(&ReplyV1::refused(
+                    "invalid",
+                    "a write on a claims connection",
+                ));
+            }
+            *role = Role::Write;
+            serde_json::to_vec(&answer_v1(line, shared))
+        }
         Ok(Version { v }) => serde_json::to_vec(&Reply::refused(
             Kind::Protocol,
             format!("protocol version {v}; serve speaks {PROTOCOL_V1} and {PROTOCOL}"),
@@ -1584,8 +1665,9 @@ fn answer_v1(line: &[u8], shared: &Shared) -> ReplyV1 {
     }
 }
 
-/// Answer a version 2 request, through the request-id cache.
-fn answer_v2(line: &[u8], shared: &Shared) -> Reply {
+/// Answer a version 2 request: a `claims.*` request from the claims
+/// table, a write through the request-id cache.
+fn answer_v2(line: &[u8], shared: &Shared, conn: u64, role: &mut Role) -> Reply {
     let req: Request = match serde_json::from_slice(line) {
         Ok(r) => r,
         Err(e) => return Reply::refused(Kind::Invalid, format!("not a request: {e}")),
@@ -1593,16 +1675,33 @@ fn answer_v2(line: &[u8], shared: &Shared) -> Reply {
     if req.schema != SCHEMA_VERSION {
         return Reply::refused(Kind::Schema, schema_error(req.schema));
     }
-    let op = match Op::parse(&req.op, req.args) {
-        Ok(op) => op,
-        Err((kind, error)) => return Reply::refused(kind, error),
-    };
     if !req.judgements.is_empty() {
         return Reply::refused(
             Kind::Invalid,
             "judgements must be empty in a version 2 request",
         );
     }
+    if req.op.starts_with("claims.") {
+        // The first request decides: a connection that has carried a write
+        // takes no claims, since writes do not keep their connection open
+        // and its claims would be dropped with it.
+        if *role == Role::Write {
+            return Reply::refused(Kind::Invalid, "claims on a write connection");
+        }
+        *role = Role::Claims;
+        return match shared.claims.answer(conn, &req.op, req.args) {
+            Ok(result) => Reply::done(result),
+            Err((kind, error)) => Reply::refused(kind, error),
+        };
+    }
+    if *role == Role::Claims {
+        return Reply::refused(Kind::Invalid, "a write on a claims connection");
+    }
+    *role = Role::Write;
+    let op = match Op::parse(&req.op, req.args) {
+        Ok(op) => op,
+        Err((kind, error)) => return Reply::refused(kind, error),
+    };
     if req.id.len() != 32 || !req.id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Reply::refused(
             Kind::Invalid,

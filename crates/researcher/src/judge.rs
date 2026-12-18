@@ -12,6 +12,7 @@
 //! settings), so verdicts from different models, or from before and after a
 //! profile edit, are kept side by side and a changed profile is judged again.
 
+use crate::claims::{self, ClaimPrompt, ClaimsConn, Probe};
 use crate::db::Db;
 use crate::profile::Profile;
 use crate::write::{Target, VerdictRow, Writer};
@@ -21,6 +22,7 @@ use md5::{Digest, Md5};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -417,9 +419,54 @@ pub struct JudgePlan {
     pub scope: Scope,
     pub jobs: usize,
     pub limit: Option<usize>,
-    /// Where verdicts are written: directly, or through `serve`.
+    /// Where verdicts are written: directly, or through `serve`. Through
+    /// `serve`, the run takes claims on its pairs when `serve` answers the
+    /// start probe.
     pub writes: Target,
+    /// The database whose `<db>.judge-lock` the run holds: shared with
+    /// claims, exclusive without. `None` takes no lock, for a database in
+    /// memory.
+    pub lock: Option<PathBuf>,
+    /// How long the run waits for `serve` and for pairs other judges hold.
+    pub waits: ClaimWaits,
 }
+
+/// How long a judge waits for `serve` and for pairs another judge holds
+/// (docs/design-serve-writes.md, "Judge claims"). [`ClaimWaits::default`]
+/// is what `match judge` uses; tests shorten them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClaimWaits {
+    /// How long the start probe retries a refused connect before the run
+    /// counts it as no `serve`.
+    pub probe_for: Duration,
+    /// The run ends with an error once the pairs it waits for have not
+    /// fallen in number for this long.
+    pub claim_wait: Duration,
+    /// How often the run goes back over the pairs it waits for, logs them
+    /// and updates its `runs` row.
+    pub recheck_every: Duration,
+}
+
+/// The start probe's window for a refused connect.
+pub const PROBE_FOR: Duration = Duration::from_secs(60);
+/// See [`ClaimWaits::claim_wait`].
+pub const CLAIM_WAIT: Duration = Duration::from_secs(60 * 60);
+/// See [`ClaimWaits::recheck_every`].
+pub const RECHECK_EVERY: Duration = Duration::from_secs(60);
+
+impl Default for ClaimWaits {
+    fn default() -> Self {
+        Self {
+            probe_for: PROBE_FOR,
+            claim_wait: CLAIM_WAIT,
+            recheck_every: RECHECK_EVERY,
+        }
+    }
+}
+
+/// Most pairs in one slice: claims are taken and released a slice at a
+/// time, so another judge waits at most one slice for a pair.
+const SLICE_PAIRS: usize = crate::claims::MAX_PAIRS;
 
 /// How long a verdict waits in the buffer before it is written, when
 /// writing through `serve`.
@@ -452,6 +499,45 @@ pub struct JudgeReport {
     /// Writes, verdicts and `runs` row both, that found no `serve`
     /// listening and went directly.
     pub no_serve: usize,
+    /// The run took claims, and held the judge lock shared.
+    pub claims: bool,
+    /// Pairs another judge held when the run first reached them.
+    pub deferred: usize,
+    /// Pairs another judge still held when the run stopped waiting for
+    /// them; not judged.
+    pub held: usize,
+    /// Slices judged without claims, because `serve` took none.
+    pub without_claims: usize,
+}
+
+impl JudgeReport {
+    /// The error `match judge` exits with, if any: a run stopped by failed
+    /// requests, requests that failed, or pairs another judge held.
+    pub fn error(&self, url: &str) -> Option<String> {
+        let mut errors = Vec::new();
+        if self.stopped {
+            errors.push(format!(
+                "stopped after {MAX_CONSECUTIVE_FAILURES} consecutive failed requests to {url}; \
+                 last error: {}",
+                self.last_error.as_deref().unwrap_or_default()
+            ));
+        } else if self.failed > 0 {
+            errors.push(format!("{} requests failed", self.failed));
+        }
+        if self.held > 0 {
+            errors.push(format!(
+                "{} pairs not judged: another judge run holds them",
+                self.held
+            ));
+        }
+        if errors.is_empty() {
+            return None;
+        }
+        if !self.stopped {
+            errors.push("run match judge again".into());
+        }
+        Some(errors.join("; "))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -563,6 +649,8 @@ pub fn run_judge(
     plan: &JudgePlan,
 ) -> Result<JudgeReport> {
     let mut report = JudgeReport::default();
+    let (claims, _lock) = start_claims(plan, &server.model)?;
+    report.claims = claims.is_some();
     let mut run = Run {
         id: None,
         consecutive: 0,
@@ -571,6 +659,15 @@ pub fn run_judge(
         started: Instant::now(),
         writer: Writer::new(plan.writes.clone()),
         buffer: Vec::new(),
+        claims,
+        claim_prompts: prompts
+            .iter()
+            .map(|p| ClaimPrompt {
+                profile: p.profile.clone(),
+                prompt: p.hash.clone(),
+            })
+            .collect(),
+        deferred: Vec::new(),
     };
     let mut left = plan.limit.unwrap_or(usize::MAX);
     let result = judge_scope(db, server, prompts, plan, &mut report, &mut run, &mut left);
@@ -579,8 +676,37 @@ pub fn run_judge(
     report.direct_writes = run.writer.direct_writes;
     report.retries = run.writer.retries();
     report.no_serve = run.writer.no_serve();
+    report.without_claims = run.claims.as_ref().map_or(0, |c| c.without);
     result?;
     Ok(report)
+}
+
+/// Open the claims connection if the run writes through a `serve` that
+/// takes claims, and take the judge lock: shared with claims, exclusive
+/// without (docs/design-serve-writes.md, "No `serve` listening"). A lock
+/// held in the other mode is an error.
+fn start_claims(plan: &JudgePlan, model: &str) -> Result<(Option<ClaimsConn>, Option<File>)> {
+    let claims = match &plan.writes {
+        Target::Direct => None,
+        Target::Serve(s) => {
+            match claims::probe(&s.socket, model, &s.retry, plan.waits.probe_for)? {
+                Probe::Claims(c) => Some(c),
+                Probe::None(why) => {
+                    info!(
+                        reason = why,
+                        "no claims from serve; judging with the judge lock held exclusive"
+                    );
+                    None
+                }
+            }
+        }
+    };
+    let lock = match &plan.lock {
+        None => None,
+        Some(path) if claims.is_some() => Some(crate::mirror::lock_runs_shared(path, "judge")?),
+        Some(path) => Some(crate::mirror::lock_runs(path, "judge")?),
+    };
+    Ok((claims, lock))
 }
 
 fn judge_scope(
@@ -627,7 +753,9 @@ fn judge_scope(
                 .run_start(db, run.total, server.base_url(), Utc::now())?;
             run.id = Some(run_id);
             info!(model = %server.model, profiles = prompts.len(), pairs = run.total, "judging");
-            if let Err(e) = run_jobs(db, server, prompts, plan.jobs, jobs, report, run) {
+            let res = judge_claimed(db, server, prompts, plan.jobs, jobs, report, run)
+                .and_then(|()| judge_deferred(db, server, prompts, plan, report, run));
+            if let Err(e) = res {
                 let _ =
                     run.writer
                         .run_finish(db, run_id, run.done, run.total, "failed", Utc::now());
@@ -654,10 +782,10 @@ fn judge_scope(
                     let mut jobs = pending(db, prompts, &server.model, &papers)?;
                     jobs.truncate(*left);
                     *left -= jobs.len();
-                    run_jobs(db, server, prompts, plan.jobs, jobs, report, run)?;
+                    judge_claimed(db, server, prompts, plan.jobs, jobs, report, run)?;
                     after = last;
                 }
-                Ok(())
+                judge_deferred(db, server, prompts, plan, report, run)
             })();
             if let Err(e) = res {
                 let _ =
@@ -676,11 +804,129 @@ fn judge_scope(
 fn judge_run_status(report: &JudgeReport) -> &'static str {
     if report.stopped {
         "stopped"
-    } else if report.failed > 0 {
+    } else if report.failed > 0 || report.held > 0 {
         "failed"
     } else {
         "ok"
     }
+}
+
+/// Judge `jobs` a slice of [`SLICE_PAIRS`] at a time. With claims, take the
+/// slice's claims first, keep the pairs another judge holds in
+/// `run.deferred`, drop granted pairs judged since `jobs` was read, judge
+/// the rest, and release the slice once its verdicts are written
+/// (docs/design-serve-writes.md, "Slices").
+fn judge_claimed(
+    db: &mut Db,
+    server: &Server,
+    prompts: &[Prompt],
+    workers: usize,
+    jobs: Vec<Job>,
+    report: &mut JudgeReport,
+    run: &mut Run,
+) -> Result<()> {
+    if run.claims.is_none() {
+        return run_jobs(db, server, prompts, workers, jobs, report, run);
+    }
+    let mut jobs = jobs.into_iter().peekable();
+    while jobs.peek().is_some() && !report.stopped {
+        let slice: Vec<Job> = jobs.by_ref().take(SLICE_PAIRS).collect();
+        let pairs: Vec<(&str, usize)> = slice.iter().map(|j| (&*j.paper_id, j.prompt)).collect();
+        let claims = run.claims.as_mut().expect("checked above");
+        let taken = claims.take(&run.claim_prompts, &pairs);
+        let mut granted = vec![true; slice.len()];
+        if let Some(t) = &taken {
+            for &i in &t.held {
+                granted[i] = false;
+            }
+        }
+        let mut todo = Vec::new();
+        for (job, granted) in slice.iter().zip(&granted) {
+            if !granted {
+                run.deferred.push(job.clone());
+            } else if done(db, &job.paper_id, &prompts[job.prompt], &server.model)? {
+                // Another judge wrote it, and released it, after `jobs`
+                // was read.
+                run.total = run.total.saturating_sub(1);
+            } else {
+                todo.push(job.clone());
+            }
+        }
+        let judged = run_jobs(db, server, prompts, workers, todo, report, run);
+        if taken.is_some() {
+            let mine: Vec<(&str, usize)> = pairs
+                .iter()
+                .zip(&granted)
+                .filter(|(_, g)| **g)
+                .map(|(p, _)| *p)
+                .collect();
+            let claims = run.claims.as_mut().expect("checked above");
+            claims.release(&run.claim_prompts, &mine);
+        }
+        judged?;
+    }
+    Ok(())
+}
+
+/// Go back over the pairs another judge held, until each is judged here or
+/// by another judge (docs/design-serve-writes.md, "Pairs another judge
+/// holds"): at most once each `recheck_every`, drop those now judged and
+/// take claims for the rest. Stop waiting when their number has not fallen
+/// for `claim_wait`, or at once after a stop; those left count as `held`.
+fn judge_deferred(
+    db: &mut Db,
+    server: &Server,
+    prompts: &[Prompt],
+    plan: &JudgePlan,
+    report: &mut JudgeReport,
+    run: &mut Run,
+) -> Result<()> {
+    report.deferred = run.deferred.len();
+    let mut count = run.deferred.len();
+    let mut fell = Instant::now();
+    while !run.deferred.is_empty() && !report.stopped {
+        let mut left = Vec::new();
+        for job in std::mem::take(&mut run.deferred) {
+            if done(db, &job.paper_id, &prompts[job.prompt], &server.model)? {
+                run.total = run.total.saturating_sub(1);
+            } else {
+                left.push(job);
+            }
+        }
+        judge_claimed(db, server, prompts, plan.jobs, left, report, run)?;
+        let n = run.deferred.len();
+        if n == 0 || report.stopped {
+            break;
+        }
+        if n < count {
+            count = n;
+            fell = Instant::now();
+        }
+        let waited = fell.elapsed();
+        if waited >= plan.waits.claim_wait {
+            warn!(
+                pairs = n,
+                waited_secs = waited.as_secs(),
+                "giving up on pairs another judge run holds"
+            );
+            break;
+        }
+        info!(pairs = n, "waiting for pairs another judge run holds");
+        // Keeps the row's `updated_at` fresh, so the runs page does not show
+        // a waiting run abandoned.
+        if let Some(id) = run.id
+            && let Err(e) = run.writer.run_progress(db, id, run.done, Utc::now())
+        {
+            warn!(error = format!("{e:#}"), "updating the run's progress");
+        }
+        sleep(
+            plan.waits
+                .recheck_every
+                .min(plan.waits.claim_wait.saturating_sub(waited)),
+        );
+    }
+    report.held = run.deferred.len();
+    Ok(())
 }
 
 /// Pairs in [since, until) with no verdict from this model and prompt.
@@ -730,6 +976,12 @@ struct Run {
     writer: Writer,
     /// Verdicts received and not yet written.
     buffer: Vec<VerdictRow>,
+    /// The claims connection, when `serve` takes claims.
+    claims: Option<ClaimsConn>,
+    /// Every prompt, as `claims.*` names them.
+    claim_prompts: Vec<ClaimPrompt>,
+    /// Pairs another judge held when this run reached them.
+    deferred: Vec<Job>,
 }
 
 fn run_jobs(
@@ -1204,6 +1456,8 @@ keywords = ["k"]
             jobs: 2,
             limit: None,
             writes: crate::write::Target::Direct,
+            lock: None,
+            waits: ClaimWaits::default(),
         }
     }
 
@@ -1777,6 +2031,8 @@ keywords = ["k"]
             jobs: 1,
             limit: None,
             writes: crate::write::Target::Direct,
+            lock: None,
+            waits: ClaimWaits::default(),
         };
         run_judge(
             &mut db,
@@ -1874,6 +2130,8 @@ keywords = ["k"]
             jobs: 1,
             limit: None,
             writes: crate::write::Target::Direct,
+            lock: None,
+            waits: ClaimWaits::default(),
         };
         let r = run_judge(&mut db, &server(&base), &prompts, &plan).unwrap();
         assert_eq!((r.strong + r.weak + r.none, r.missing), (4, 1));
@@ -1936,6 +2194,8 @@ keywords = ["k"]
             jobs: 1,
             limit: None,
             writes: crate::write::Target::Direct,
+            lock: None,
+            waits: ClaimWaits::default(),
         };
         let r = run_judge(&mut db, &server(&base_with_creds), &prompts, &plan).unwrap();
         assert_eq!(r.none, 3);
@@ -2040,6 +2300,8 @@ keywords = ["k"]
             jobs: 1,
             limit: None,
             writes: crate::write::Target::Direct,
+            lock: None,
+            waits: ClaimWaits::default(),
         };
         let r = run_judge(&mut db, &server(&base), &prompts, &plan).unwrap();
         assert_eq!(r.none, 105);
