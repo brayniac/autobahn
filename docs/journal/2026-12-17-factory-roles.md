@@ -10,7 +10,7 @@ prs: []
 # Factory roles: taxonomy, role-attributed accounting, Integrator
 
 Status: outcome open. The design is written ("Factory roles" in
-`docs/design.md`) and revised after five adversarial reviews (below); it waits
+`docs/design.md`) and revised after six adversarial reviews (below); it waits
 for the owner's answers to its questions. No implementation task is filed
 yet.
 
@@ -59,9 +59,10 @@ is not recorded in autobahn at all.
 - Kind labels are appended to `KIND_LABELS`. Tasks with one of the existing
   five keep their kind; a task whose only kind label is new changes kind
   (AB-184 goes from `other` to `perf`).
-- Integrator stage A has a criterion: lead plus integrator cost per merged
-  task, against the spread of the four weeks before. A share under 10% is a
-  NO-GO for the headless stage B.
+- Integrator stage A has a criterion: combined cost per merged task (every
+  `lead_usage` row plus `scope: sync` reviews) and median merge latency,
+  each against its spread over the four weeks before. An `integrator` share
+  under 10% is a NO-GO for the headless stage B.
 
 ## Ruled out
 
@@ -171,11 +172,40 @@ findings and nits. All were taken:
   to read `ci` park lines from integrator jobs
   (`crates/autobahn-client/src/dispatch.rs` reads them only for experiment
   jobs).
-- `can_review` defaults to 1 and is cleared by `record_attempt` as
-  `can_accept` is, so no worker token can record a review.
+- `can_review` is cleared by `record_attempt` as `can_accept` is (see the
+  sixth review below for its starting values).
 - `task_usage.rounds` and `project_usage`'s worker rows count only
   task-owning attempts; `attempt_reviewed` feeds `catch_up` only.
 - Owner question 10(a) exempts label edits only from named actors.
+
+A sixth review, a fresh agent on 4a3a334a, returned "fix first" with 12
+findings. All were taken:
+
+- A flag deep-read before the agreement draw would carry a recommendation
+  into the sample; the draw now leaves out deep-read flags.
+- A CI park after a rerun named the same sha and would be refused by the
+  resume pass's re-park check (`crates/autobahn-client/src/experiment.rs`);
+  `ci` park lines now name the run id.
+- `can_review` would have started at 1 for existing and new worker actors;
+  it now starts at 0 for every actor in `attempts` and for
+  `token-create --worker`, as migration 0014 does for `can_accept`, and
+  the pre-spawn `whoami` check refuses a worker with it on.
+- Older clients and servers drop unknown review fields with no error, so
+  `review_attempt` echoes `role`, `scope` and `head_sha` and the skills
+  check them.
+- The stage A cost figure now reads all `lead_usage` rows, because stage 1
+  moves tagged subagent windows out of `lead`, and latency starts at the
+  earliest functional accept.
+- `record_merge` is idempotent per `merged_sha`, checks the head as step 7
+  defines it, and records `commits` as NULL when the accepted commit is not
+  an ancestor of the PR head.
+- Owner question 11(b) no longer leans on `can_review`, which removes worker
+  actors only.
+- Smaller fixes: where a sync review is recorded in each stage, one
+  exclusion list for the role filters, three limits for the `integrate`
+  profile, a held actor's state changes refused rather than proposed,
+  `[resume.projects]` for stage B, and `Cargo.lock` counted as mechanical
+  only when it resolves no new version.
 
 ## Left to do
 
