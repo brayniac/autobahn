@@ -1087,22 +1087,22 @@ actor (`service/training.rs`), so such an actor loses it after its first
 run. The client command records no attempt. What the pass does was owner
 question 3; the owner chose the first form (decision 8):
 
-- It judges, with a held token of its own: it writes a progress note, then
-  adds a label (`flag.judged-relevant` or `flag.judged-not-relevant`) to each
-  flag. The `flag.` namespace, who may write it, and why such a label leaves
-  the flag in the inbox are in "Factory roles", "Flag labels". A held actor
-  may change a proposed task's labels while it is in `backlog`
-  and unleased; the task stays proposed, and the edit moves its
-  `updated_at`. The lead step reads each flag and applies or overrides the
-  verdict, so the intake gate keeps a trusted reader on every accept. The
-  lead checks the model's verdict instead of judging from the abstract
-  alone, and still reads each flag. Cost: the lead sees the verdict before
-  answering, so its answer is anchored to the model's, and the research tool
-  reads that anchored answer as the ground truth for its own judge. The
-  research tool keeps its own judge's output out of the flag body for this
-  reason (`task_body` in its `src/post.rs`; its `docs/design-feedback.md`,
-  task shape). The weekly audit below is then the only unanchored measure of
-  the model.
+- It judges, with the `researcher` role token, the same actor that files the
+  flags ("Factory roles", "Flag labels"): it writes a progress note, then adds a
+  label (`flag.judged-relevant` or `flag.judged-not-relevant`) to each flag. The
+  `flag.` namespace, who may write it, and why such a label leaves the flag in
+  the inbox are in "Factory roles", "Flag labels". A held actor may change a
+  proposed task's labels while it is in `backlog` and unleased; the task stays
+  proposed, and the edit moves its `updated_at`. The lead step reads each flag
+  and applies or overrides the verdict, so the intake gate keeps a trusted
+  reader on every accept. The lead checks the model's verdict instead of judging
+  from the abstract alone, and still reads each flag. Cost: the lead sees the
+  verdict before answering, so its answer is anchored to the model's, and the
+  research tool reads that anchored answer as the ground truth for its own
+  judge. The research tool keeps its own judge's output out of the flag body for
+  this reason (`task_body` in its `src/post.rs`; its `docs/design-feedback.md`,
+  task shape). The weekly audit below is then the only unanchored measure of the
+  model.
 - It judges, hidden: the pass records its verdicts in the client's own
   state, not on the task, and the lead answers without seeing them. This
   keeps the lead's answers unanchored and turns every lead answer into a
@@ -8458,13 +8458,22 @@ supervisor would carry on, push, release the second job's lease or act on a
 merge line. Per-worker tokens have the same gap today for two jobs of one
 worker; one token per role widens it to every worker. So the lease records
 the claiming job: `tasks` gains `lease_session_id`, set from the claim's
-`agent.session_id` (the job id, which dispatch already sends). A claim by the
-same actor with a different session id is refused while the lease is live,
-as a claim by another actor is; a claim with no session id keeps today's
-rule, so a lead session's own claims are unchanged. `log_progress` and
-`release_task` from a job pass its session id and are refused when it does
-not match. The supervisor compares the lease's session id with its job id as
-well as the actor.
+`agent.session_id`. Dispatch and the supervisor send the job id there
+(`dispatch.rs`, and `Secure::claim` in `crates/autobahn-client/src/lease.rs`);
+a lead's `pickup` sends its Claude session id (`pickup` in
+`crates/autobahn-client/src/lib.rs`). A claim by the same actor is refused
+while the lease is live only when the lease's `lease_session_id` is a job id
+(`is_job_id` in `crates/autobahn-types/src/lib.rs`, which group claims
+already use) and the claim's differs. A lease taken by `pickup`, or with no
+session id, renews for the same actor as today, so a lead that resumes in a
+new session can take its task back. The lease-gated calls a job's supervisor
+makes pass the job id and are refused on a mismatch with a job-id lease:
+`log_progress` (the supervisor's renewal), `release_task` and
+`write_handoff` (`service/handoffs.rs`, which today checks only the actor).
+`record_attempt` checks that its `job_id` matches the lease's session id or
+the job's claim event, since its claim check is per actor
+(`service/training.rs`). The supervisor compares the lease's session id with
+its job id as well as the actor.
 
 The role on a usage row. A row written by a role actor other than `lead` takes
 the actor's role; a call that names another role is refused. A `lead` actor
@@ -9655,22 +9664,22 @@ a model a tool:
    `text_status`, not the extracted text (`docs/research-portal.md`), so
    the researcher gains a route for the text in its `texts` table.
 
-The deep read writes a note and no label. A text or label edit by an actor
-other than the flag's creator takes a task out of the flags inbox today
-(`OPEN_FLAG` in `crates/autobahn-server/src/service/mod.rs`), and a held
-actor's label edit is refused while the task is leased
-(`service/tasks.rs`). Two label edits in the "Research flags" design would
-have that effect: the flag pass's `judged-*` labels (decision 8), and the
-`agreement-sample` label the agreement draw adds to each sampled flag
-("Cadence", step 1). `OPEN_FLAG` excludes a flag with any `task_updated`
-event by another actor that sets `labels`, and neither the flag pass's actor
-nor the draw's is the research tool's actor that created the flag. So when the
-sample was drawn, every sampled flag would leave the flags count of the
-brief's `inbox` and the web Inbox page (`service/projects.rs`), and
+The deep read writes a note and no label. A text or label edit by an actor other
+than the flag's creator takes a task out of the flags inbox today (`OPEN_FLAG`
+in `crates/autobahn-server/src/service/mod.rs`), and a held actor's label edit
+is refused while the task is leased (`service/tasks.rs`). Two label edits in the
+"Research flags" design would have that effect: the flag pass's `judged-*`
+labels (decision 8), and the `agreement-sample` label the agreement draw adds to
+each sampled flag ("Cadence", step 1). `OPEN_FLAG` excludes a flag with any
+`task_updated` event by another actor that sets `labels`, and in that design
+neither the flag pass's actor nor the draw's is the research tool's actor that
+created the flag (after stage 15 they are; see "One `researcher` actor" below).
+So when the sample was drawn, every sampled flag would leave the flags count of
+the brief's `inbox` and the web Inbox page (`service/projects.rs`), and
 `attention` would list it as an ordinary `proposed` task, one item per flag,
 because its `proposed` list excludes only `OPEN_FLAG` tasks
-(`service/attention.rs`). The lead step runs only when the inbox has open
-flags, so an inbox holding only sampled flags would read as empty.
+(`service/attention.rs`). The lead step runs only when the inbox has open flags,
+so an inbox holding only sampled flags would read as empty.
 
 #### Flag labels
 
@@ -9797,17 +9806,18 @@ flags"), so deep reads on open flags do not start until its sample is complete.
 The deep-read command refuses to run on open flags until client.toml's
 `[researcher].deep_read_after` names a task that is `done`, or is the literal
 `none`, and refuses with that reason while the key is unset. A `canceled` task
-does not open the gate: a canceled task 7 may have stopped between draws, and
-a deep read then would bias the next draw. The lead sets the key to task 7's
-ref when filing task 7, whose last step comes after its last draw; if task 7 is
+does not open the gate: a canceled task 7 may have stopped between draws, and a
+deep read then would bias the next draw. The lead sets the key to task 7's ref
+when filing task 7, whose last step comes after its last draw; if task 7 is
 canceled and filed again, the lead moves the key to the new ref. If task 7 is
-dropped from the plan, the owner sets it to `none`, which lifts this wait.
-Each draw then finds no deep-read flag, and reports that count as a check. A
-holdout of flags that deep reads skip was considered and dropped: on 2026-12-17,
-55 of the 500 proposed `research-flag` tasks that `search_tasks` returned at its
-maximum `limit` were strong (not paged with `cursor`, so the full count and the
-strong share may differ), and 8 of the 55 fell in a one-in-four holdout by hash
-of the ref, too few for the draw's strong share.
+dropped from the plan, the owner sets it to `none`, which lifts this wait. While
+the key waits on task 7, each draw finds no deep-read flag, and reports that
+count as a check. A holdout of flags that deep reads skip was considered and
+dropped: on 2026-12-17, 55 of the 500 proposed `research-flag` tasks that
+`search_tasks` returned at its maximum `limit` were strong (not paged with
+`cursor`, so the full count and the strong share may differ), and 8 of the 55
+fell in a one-in-four holdout by hash of the ref, too few for the draw's strong
+share.
 
 The command also refuses to run on open flags while
 `[researcher].deep_read_model` is unset. That key is set from the result of the
@@ -9976,7 +9986,9 @@ it decided whether the Integrator went first, and the owner has decided that
    with no role behaves as today; dispatch with a role that has no token is
    refused before spawning; a second claim by the same actor with another
    session id is refused while the lease is live, and a claim with no
-   session id renews as today.
+   session id renews as today; a `pickup` with session B renews a lease
+   taken by `pickup` with session A; `write_handoff` and `record_attempt`
+   from another job of the same role are refused.
 2. Ledger: `usage_ledger`, the copy with the backfill (migration step 1, one
    `attempt` row per attempt), every writer writing it beside its old columns
    (both usage backfills included), `attempts.role`, `role` on `dispatch`,

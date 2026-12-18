@@ -241,6 +241,11 @@ What changed in `docs/design.md`, by answer:
   `record_external_usage` requires. Also: the merged sha must be the job's
   `base_commit`; task 7 and task 9 in "Research flags" name the role token
   and the flag-label step.
+- Third round (6cda64be, one blocking finding, taken): the session rule
+  refused a lead's `pickup` from a new session, because `pickup` sends the
+  Claude session id (`crates/autobahn-client/src/lib.rs`); the refusal now
+  applies only when the live lease's session id is a job id. `write_handoff`
+  and `record_attempt` join the session-checked calls.
 - Rollout: stage 0 is not filed, because the owner's answer 3 decided what it
   was to decide. The stages are renumbered 1 to 18 in filing order; the
   Integrator (stage 8) follows the ledger reader stages so its measurement
