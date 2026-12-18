@@ -38,7 +38,9 @@ is not recorded in autobahn at all.
   rebuild.
 - Backfill only what a stored field proves (`prompt_template =
   'autobahn-experiment'`, the `maintain-sweep` label), and apply the same
-  rules at write time so an older client's rows are placed.
+  rules at write time so an older client's rows are placed. Everything else
+  reads as its table's default, and the migration date marks the start of
+  clean role data.
 - Add `reviews.scope` (`attempt` or `sync`) and `reviews.head_sha`. A sync
   review must be recorded on the accepted attempt (`review_attempt` needs an
   attempt id), and without the scope it would flip the scorecard verdict and
@@ -46,16 +48,14 @@ is not recorded in autobahn at all.
 - The Researcher's deep read is a client command with no tools, like the
   flag pass, not a dispatched job: `claim_task` refuses a proposed task
   (`crates/autobahn-server/src/service/tasks.rs`), and a flag is one.
-  Everything else reads as its table's default, and the migration date marks
-  the start of clean role data.
 - Separate a task kind from an execution unit by three rules: an own
   deliverable, started by a schedule or outside event, or acceptable on its
   own. Review, sync, CI watch, merge, planner edits and blind reads are units
   on the task they serve.
 - The Integrator goes first, as a lead subagent (needs no new permission),
   then headless once AB-87 gives it a narrower profile. The ordering is not
-  measured: integration spend is not separable in today's data, which is what
-  stage A is for.
+  measured: integration spend is not separable in today's data. Rollout stage
+  0 estimates it from existing transcripts before any schema change.
 - Kind labels are appended to `KIND_LABELS`. Tasks with one of the existing
   five keep their kind; a task whose only kind label is new changes kind
   (AB-184 goes from `other` to `perf`).
@@ -82,8 +82,9 @@ is not recorded in autobahn at all.
 
 ## Review findings
 
-A fresh reviewer read 66aaef9c and returned "fix first" with 15 findings. All
-were taken, with these the ones that changed the design:
+A fresh reviewer read 66aaef9c and returned "fix first" with 15 findings, and
+read the revision 7e213eba and returned "fix first" with 10 more. All were
+taken. These changed the design:
 
 - The deep read as a dispatched job on a flag could not run (proposed tasks
   cannot be claimed) and its `tracker` profile is not enforced for dispatch;
@@ -95,6 +96,12 @@ were taken, with these the ones that changed the design:
   one researcher run, and every rerun on one sha.
 - Object-shaped `findings` would break older clients decoding
   `Review.findings`; replaced by a separate `finding_details`.
+- The merge gate accepted any review at the head, a reject included; it now
+  needs an accept. Four more readers of an attempt's verdict
+  (`select_attempt`, the memory-arm report, the web attempt view,
+  `autobahn_reviews_total`) must filter sync and security reviews.
+- No Claude Code built-in subagent type is read-only, so `read_only` needs a
+  custom agent definition.
 - Stage B cannot record reviews or merge: the worker guard refuses
   `review_attempt`, `complete`, `checkpoint` and `dispatch`
   (`crates/autobahn-client/src/mcp.rs`).
@@ -102,7 +109,8 @@ were taken, with these the ones that changed the design:
 ## Left to do
 
 - Owner answers to "Questions for the owner" in the section.
-- File the nine rollout tasks in "Rollout" after both.
+- File the rollout stages 0 to 9 in "Rollout" as tasks after the owner
+  answers.
 - Unchecked facts the implementation must confirm: which fields SystemsLab's
   experiment API returns (start, end, hosts), and whether rack-ci exposes
   per-run host time.
