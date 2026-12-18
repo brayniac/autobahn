@@ -7,32 +7,78 @@ package when that version is new.
 
 ## Unreleased
 
-### Added
+## 0.1.31 - 2026-12-18
 
-- An attempt from an `antigravity-stream-json` worker records the stream's
-  `conversation_id` as `agent_session_id` (new `attempts` column, migration
-  0026; the id only, no transcript), so `agy --conversation <id>` can resume
-  the run. Attempts recorded before this, and from other workers, have none.
-  To go back to 0.1.30, stop `autobahn-server`, run
+### Upgrading from 0.1.30
+
+- Back up the server's database first (with the backup snippet under
+  "Upgrading from 0.1.25" below and `v=0.1.30`). This release adds migration
+  0026, which `autobahn-server` applies when it starts. On a migrated database
+  a 0.1.30 `autobahn-server` refuses to start. To go back without the backup,
+  stop `autobahn-server`, run
   `ALTER TABLE attempts DROP COLUMN agent_session_id;` and
   `DELETE FROM _sqlx_migrations WHERE version = 26;` in `sqlite3` on the
-  database, then start 0.1.30.
+  database, then start 0.1.30. Only the recorded conversation ids are lost.
+- autobahn-server and autobahn-client can be upgraded in either order. A
+  0.1.30 server ignores the `agent_session_id` a 0.1.31 client sends, and a
+  0.1.30 client sends none. No configuration or environment variable changes.
+- autobahn-client: both worker prompt templates change, so attempts
+  dispatched by 0.1.31 record new `prompt_template_version` values.
+- autobahn-skills 0.4.15: Claude Code installs the plugin update only when the
+  version rises. Lead sessions apply the new result-claim checks of the
+  experiment method review after the update; headless experiment workers get
+  the new skill text from autobahn-client 0.1.31.
+- researcher 0.9.6 keeps database schema 12, so a database 0.9.5 has opened
+  needs no migration. From 0.9.4 or older, follow "Upgrading from 0.1.29"
+  first.
+- researcher 0.9.6: the package does not restart `researcher-serve`, so run
+  `systemctl restart researcher-serve` after installing. Until then the 0.9.5
+  `serve` has no write socket, and `match judge` writes its verdicts directly
+  and logs an info line. `serve` keeps serving pages, with a warning and no
+  socket, when it cannot open the database read-write or bind the socket.
+  Run `match judge` as the user `serve` runs as (`researcher` for the
+  package): the socket is mode 0600, and a judge that cannot connect to it
+  logs a warning and writes directly.
+- researcher 0.9.6: `RESEARCHER_JUDGE_WRITES=direct` in
+  `/etc/researcher/daily.env`, or `match judge --writes direct`, makes the
+  judge write each verdict on its own connection and never connect to
+  `serve`. If you set it, remove it once `researcher-serve` 0.9.6 is running.
+- researcher 0.9.6: `scripts/daily.sh` now fetches missed days after an RSS
+  fetch (`BACKFILL_DAYS`, default 7), so a day an RSS run missed is filled
+  without the `fetch --from` run described under "Upgrading from 0.1.29",
+  while it is within `BACKFILL_DAYS`. With the backfill on, a `SETS` entry
+  that is an RSS name, such as `cs.DC` or `quant-ph`, makes the script exit 1
+  before any command. Change each entry to its OAI-PMH set spec (`cs:cs:DC`,
+  `physics:quant-ph`), or set `BACKFILL_DAYS=0` in `/etc/researcher/daily.env`.
+  `install-daily.sh` does not pass `SETS`, `BACKFILL_DAYS` or
+  `RESEARCHER_JUDGE_WRITES` to the launchd agent, so on macOS set them in the
+  plist's `EnvironmentVariables`, and again after each `install-daily.sh`,
+  which rewrites the plist.
+
+### Added
+
+- autobahn-server, autobahn-client: an attempt from an `agy` worker with
+  `trajectory_format = "antigravity-stream-json"` records the stream's
+  `conversation_id` as `agent_session_id`, in a new nullable `attempts`
+  column (migration 0026). `list_attempts` returns it, and
+  `agy --conversation <id>` resumes the run. Only the id is kept; the server
+  drops a value that is not 1 to 128 ASCII letters, digits, `-` or `_`.
+  Attempts recorded before this, from other workers, or by a 0.1.30 client
+  have none, and a 0.1.30 server ignores the field (AB-1394).
 - researcher 0.9.6: `researcher serve` takes the judge's verdicts on a Unix
   socket, `<db>.write.sock` (mode 0600, not reachable from the LAN), and
   writes each batch in one transaction. `match judge` sends its verdicts there
   in batches of up to 64 rows or 5 seconds, instead of one transaction per
-  verdict. When `serve` does not take a batch (not running, from a version
-  with another schema, or not answering within 60 s), the judge writes that
-  batch itself and writes directly for the rest of the run, with a warning
-  (an info line when there is no socket or nothing listens on it, as on a
-  host with no `serve` or after one was killed).
-  `serve` now opens the database read-write: `serve --read-only` keeps the
-  old behaviour. `match judge --writes direct`, or
-  `RESEARCHER_JUDGE_WRITES=direct` in `/etc/researcher/daily.env`, writes each
-  verdict directly as before. After upgrading, migrate the database (the
-  README names `researcher missing` as a cheap command that does) before
-  starting `researcher-serve`, and restart one that is already running; until
-  then the judge writes directly (AB-565, AB-1283).
+  verdict, and prints how many went through `serve` and how many directly.
+  When `serve` does not take a batch (no socket, nothing listening, a
+  refusal, or no reply within 60 s), the judge writes that batch itself and
+  writes directly for the rest of the run. It logs the reason once: at info
+  level when there is no socket file or nothing listens on it, as on a host
+  with no `serve` or after one was killed, and as a warning otherwise.
+  `serve` now also opens one read-write connection; `serve --read-only` opens
+  neither it nor the socket. `match judge --writes direct`, or
+  `RESEARCHER_JUDGE_WRITES=direct`, writes each verdict directly as 0.9.5 did
+  (AB-565, AB-1283).
 - researcher 0.9.6: after its RSS fetch, `scripts/daily.sh` fetches each day
   from `BACKFILL_DAYS` (default 7) days ago through yesterday that has no
   completed harvest, with `fetch --source oai --from <day> --until <day>`.
@@ -44,43 +90,50 @@ package when that version is new.
   it; while OAI-PMH is down the day stays missing. The backfill stops at the
   first day whose fetch fails, logs the days still missing, and does not fail
   the run. A fetch ends early at the first request that still fails after its
-  retries, which takes at most 80 minutes. Requests
-  that succeed only after retries are not limited, so a slow OAI-PMH endpoint
-  can delay the judge longer. `BACKFILL_DAYS=0` turns it off (AB-1241).
+  retries, which takes at most 80 minutes. Requests that succeed only after
+  retries are not limited, so a slow OAI-PMH endpoint can delay the judge
+  longer. `BACKFILL_DAYS=0` turns it off (AB-1241).
 - researcher 0.9.6: `researcher missing --from <day> [--until <day>] [--set
   <set>]...` prints the days on which a set has no completed harvest, one per
   line, reading only the database (AB-1241).
 
 ### Changed
 
-- autobahn-client: the worker prompt tells a worker to run the repository's
-  `.autobahn/pre-handoff`, if it has one, and fix what it reports before
-  writing the handoff. The prompt template version changes, so attempts record
-  a new `prompt_template_version`. This repository's script checks the journal,
-  the CHANGELOG, the journal index, `cargo fmt` and workspace clippy
-  (`--all-targets`); it does not check line width. (AB-1242)
-- autobahn-client, autobahn-skills: the experiment prompt and the experiment
-  skill tell the worker to end the doc's conclusion with one result claim per
-  compared metric, naming its experiment ids, in the forms the method review
-  now checks: `Significant: <metric> differs by <Y>; the noise floor is
-  <X>.`, `Indeterminate: <metric> differs by <Y>, within the noise floor of
-  <X>.`, and `Valid for <metric> comparison: <condition>.` paired with one of
-  the first two. The method review fails a compared metric with no result
-  claim. The experiment prompt template version changes. The skill change
-  takes effect when the plugin version is raised at release. (AB-1282)
-- researcher 0.9.6: with the backfill on, `scripts/daily.sh` exits 1 when a
-  `SETS` entry is an RSS name (`cs.DC`, `quant-ph`) instead of an OAI-PMH set
-  spec (`cs:cs:DC`, `physics:quant-ph`). The RSS fetch takes either form. Set
+- autobahn-client: the worker prompt and the experiment prompt tell a worker
+  to run the repository's `.autobahn/pre-handoff`, if it has one, and fix
+  what it reports before writing the handoff. Both prompt template versions
+  change, so attempts record new `prompt_template_version` values (AB-1242).
+- autobahn-client, autobahn-skills 0.4.15: the experiment prompt and the
+  experiment skill ask for one result claim per compared metric in the doc's
+  conclusion, naming its experiment ids, in one of these forms where it fits:
+  `Significant: <metric> differs by <Y>; the noise floor is <X>.`,
+  `Indeterminate: <metric> differs by <Y>, within the noise floor of <X>.`,
+  or `Valid for <metric> comparison: <condition>.` paired with a
+  `Significant` or `Indeterminate` claim about the same metric. The method
+  review fails a compared metric with no result claim, a `Significant` claim
+  whose difference is within the floor, and a `Valid for` claim whose
+  condition a run did not meet; a claim in another form is reviewed on its
+  evidence. The experiment prompt embeds the skill, so headless experiment
+  workers get this with autobahn-client 0.1.31, and lead sessions get the
+  method review with the 0.4.15 plugin. The experiment prompt template
+  version changes (AB-1282).
+- researcher 0.9.6: when the backfill is on (an RSS fetch, the default, with
+  `BACKFILL_DAYS` above 0), `scripts/daily.sh` exits 1 before any command if
+  a `SETS` entry is an RSS name (`cs.DC`, `quant-ph`) instead of an OAI-PMH
+  set spec (`cs:cs:DC`, `physics:quant-ph`). The message goes to stderr
+  before the run's log file is opened: to the unit's journal, or to
+  `launchd.log` on macOS. The RSS fetch takes either form. Set
   `BACKFILL_DAYS=0` to keep using RSS names (AB-1241).
 
 ### Fixed
 
 - researcher 0.9.6: `researcher serve` answers 400 for a `%` in a query name
   or value that is not followed by exactly two ASCII hex digits, on `/`,
-  `/papers` and `/api/v1`. `%+1` used to decode to the byte 0x01 and
-  answer 200 (AB-567).
+  `/papers` and the `/api/v1/` routes. `%+1` used to decode to the byte 0x01
+  and answer 200 (AB-567).
 - researcher 0.9.6: `researcher serve` answers 400 for a query value that
-  decodes to a NUL byte (`%00`) on `/`, `/papers` and `/api/v1` (AB-567).
+  decodes to a NUL byte (`%00`) on `/`, `/papers` and the `/api/v1/` routes
+  (AB-567).
 - researcher 0.9.6: a judgement row whose `matches` is not a JSON array of
   strings no longer makes `/`, `/day/<date>`, `/api/v1/overview` and
   `/api/v1/day/{date}` answer 500. The row is left out and a warning names

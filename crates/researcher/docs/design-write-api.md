@@ -156,8 +156,9 @@ A batch `serve` does not take is written directly. For each batch:
    verdict directly as it arrives.
 
 The judge logs once when it falls back, with the reason and the socket
-path: at info level when there is no socket file (no `serve` on the host,
-as for a backfill on a laptop), and as a warning otherwise. At the end of
+path: at info level when there is no socket file or nothing listens on it
+(no `serve` on the host, as for a backfill on a laptop, or one that was
+killed), and as a warning otherwise. At the end of
 the run it prints how many verdicts went each way. A direct write that
 fails is an error that ends the run, as before: the judge stops its
 workers and returns the error.
