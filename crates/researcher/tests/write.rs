@@ -4,7 +4,8 @@
 use researcher::db::{Db, SCHEMA_VERSION};
 use researcher::judge::{self, JudgePlan, JudgeReport, Prompt, Scope, Server};
 use researcher::write::{
-    Listener, MAX_CONNECTIONS, PROTOCOL, PROTOCOL_V1, Reply, ReplyV1, Settings, Target,
+    Listener, MAX_CONNECTIONS, PROTOCOL, PROTOCOL_V1, Reply, ReplyV1, Retry, Serve, Settings,
+    Target,
 };
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -145,13 +146,34 @@ fn socket_of(db_path: &Path) -> PathBuf {
     researcher::write::socket_path(db_path).unwrap()
 }
 
+/// The retry rule's timings, shortened: a write is retried for 5 s, an
+/// attempt waits 1 s for its reply, and retries wait 10 ms doubling to
+/// 100 ms.
+fn short_retry() -> Retry {
+    Retry {
+        retry_for: Duration::from_secs(5),
+        reply_timeout: Duration::from_secs(1),
+        first_wait: Duration::from_millis(10),
+        max_wait: Duration::from_millis(100),
+    }
+}
+
+/// Writes through the `serve` on `socket`, with [`short_retry`].
+fn via(socket: PathBuf) -> Target {
+    via_with(socket, short_retry())
+}
+
+fn via_with(socket: PathBuf, retry: Retry) -> Target {
+    Target::Serve(Serve { socket, retry })
+}
+
 #[test]
 fn a_judge_run_writes_its_verdicts_through_serve() {
     let dir = short_dir();
     let db = judge_db(dir.path(), 100);
     let listener = Listener::start(&db).unwrap().expect("no other serve");
     let base = fake_model(Duration::ZERO, 0);
-    let r = judge(&db, &base, &plan(Target::Serve(socket_of(&db)), 4));
+    let r = judge(&db, &base, &plan(via(socket_of(&db)), 4));
     assert_eq!(r.strong + r.weak + r.none, 100);
     assert_eq!((r.via_serve, r.direct), (100, 0));
     assert_eq!(listener.written(), 100, "serve wrote every verdict");
@@ -247,7 +269,7 @@ fn a_judge_run_with_no_serve_keeps_every_verdict() {
     let db = judge_db(dir.path(), 100);
     let base = fake_model(Duration::ZERO, 0);
     assert!(!socket_of(&db).exists());
-    let r = judge(&db, &base, &plan(Target::Serve(socket_of(&db)), 4));
+    let r = judge(&db, &base, &plan(via(socket_of(&db)), 4));
     assert_eq!((r.via_serve, r.direct), (0, 100));
     assert_eq!(verdicts(&db), 100);
 }
@@ -258,22 +280,28 @@ fn a_judge_run_whose_serve_stops_partway_keeps_every_verdict() {
     let n = 400;
     let db = judge_db(dir.path(), n);
     let listener = Listener::start(&db).unwrap().unwrap();
-    let base = fake_model(Duration::from_millis(2), 0);
-    // Stop serve once it has written its first batch.
+    // A batch of 64 every 160 ms.
+    let base = fake_model(Duration::from_millis(10), 0);
+    // Stop serve once it has written its first batch, and the judge has
+    // had its reply.
     let stopper = std::thread::spawn(move || {
         while listener.written() == 0 {
             std::thread::sleep(Duration::from_millis(1));
         }
+        std::thread::sleep(Duration::from_millis(50));
         listener.stop();
     });
-    let r = judge(&db, &base, &plan(Target::Serve(socket_of(&db)), 4));
+    let r = judge(&db, &base, &plan(via(socket_of(&db)), 4));
     stopper.join().unwrap();
     assert!(r.via_serve > 0, "{r:?}");
     assert!(r.direct > 0, "{r:?}");
     assert_eq!(r.via_serve + r.direct, n);
-    // After the batch that fell back (at most 64 rows), each verdict is
-    // written as it arrives.
-    assert!(r.direct_writes + 63 >= r.direct, "{r:?}");
+    // With no serve, each batch of up to 64 is still one direct write: the
+    // judge does not drop to a verdict per write.
+    assert!(r.direct_writes <= r.direct.div_ceil(64) + 1, "{r:?}");
+    // Each write tried serve, and found it gone: the batches, the progress
+    // updates and runs.finish.
+    assert!(r.no_serve > r.direct_writes, "{r:?}");
     assert_eq!(verdicts(&db), n);
     assert!(
         !socket_of(&db).exists(),
@@ -290,7 +318,7 @@ fn a_stopped_judge_run_writes_the_verdicts_it_buffered() {
     let db = judge_db(dir.path(), 200);
     let listener = Listener::start(&db).unwrap().unwrap();
     let base = fake_model(Duration::ZERO, 50);
-    let r = judge(&db, &base, &plan(Target::Serve(socket_of(&db)), 1));
+    let r = judge(&db, &base, &plan(via(socket_of(&db)), 1));
     assert!(r.stopped, "{r:?}");
     assert_eq!(r.strong + r.weak + r.none, 150);
     assert_eq!((r.via_serve, r.direct), (150, 0));
@@ -339,7 +367,7 @@ fn a_batch_under_another_schema_is_refused_and_written_directly() {
         &mut judge_db,
         &server,
         &prompts(),
-        &plan(Target::Serve(socket_of(&db)), 2),
+        &plan(via(socket_of(&db)), 2),
     )
     .unwrap();
     assert_eq!((r.via_serve, r.direct), (0, 30));
@@ -399,14 +427,20 @@ fn a_failed_write_ends_the_run_with_an_error() {
         failing_inserts(&db);
         let listener = serve.then(|| Listener::start(&db).unwrap().unwrap());
         let target = if serve {
-            Target::Serve(socket_of(&db))
+            via(socket_of(&db))
         } else {
             Target::Direct
         };
         let r = judge_within(&db, &base, plan(target, 2))
             .unwrap_or_else(|| panic!("serve {serve}: run_judge did not return in 20 s"));
-        let e = r.expect_err("a failed write is an error");
-        assert!(format!("{e:#}").contains("disk full"), "{e:#}");
+        let e = format!("{:#}", r.expect_err("a failed write is an error"));
+        assert!(e.contains("disk full"), "{e}");
+        // Through serve, the trigger is `invalid`: the write fails there
+        // and is not written directly.
+        if serve {
+            assert!(e.contains("judgements.upsert through serve"), "{e}");
+            assert!(!e.contains("directly"), "{e}");
+        }
         assert_eq!(verdicts(&db), 0);
         drop(listener);
     }
@@ -442,11 +476,8 @@ fn stop_closes_idle_connections_without_the_socket_file() {
     }
 }
 
-/// A `serve` that was killed leaves its socket file behind, so the judge
-/// gets ECONNREFUSED. That is the same as no serve: direct writes, logged
-/// at info level and not as a warning.
-#[test]
-fn a_stale_socket_file_gives_direct_writes_at_info_level() {
+/// `f`'s result and what it logged on this thread.
+fn logged<T>(f: impl FnOnce() -> T) -> (T, String) {
     use std::sync::{Arc, Mutex};
     #[derive(Clone, Default)]
     struct Log(Arc<Mutex<Vec<u8>>>);
@@ -459,29 +490,46 @@ fn a_stale_socket_file_gives_direct_writes_at_info_level() {
             Ok(())
         }
     }
-
-    let dir = short_dir();
-    let db = judge_db(dir.path(), 20);
-    let socket = socket_of(&db);
-    // Bind and drop: the file stays and nothing listens on it.
-    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
-    assert!(socket.exists());
-
-    let base = fake_model(Duration::ZERO, 0);
     let log = Log::default();
     let writer = log.clone();
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    let r = tracing::subscriber::with_default(subscriber, || {
-        judge(&db, &base, &plan(Target::Serve(socket.clone()), 1))
-    });
-    assert_eq!((r.via_serve, r.direct), (0, 20), "{r:?}");
-    assert_eq!(verdicts(&db), 20);
+    let t = tracing::subscriber::with_default(subscriber, f);
     let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    (t, text)
+}
+
+/// A `serve` that was killed leaves its socket file behind, so the judge
+/// gets ECONNREFUSED. That is the same as no serve: direct writes, logged
+/// once at info level and not as a warning. Each write tries serve again.
+#[test]
+fn a_stale_socket_file_gives_direct_writes_at_info_level() {
+    let dir = short_dir();
+    // 150 verdicts: batches of 64, 64 and 22, and a progress update at 100.
+    let db = judge_db(dir.path(), 150);
+    let socket = socket_of(&db);
+    // Bind and drop: the file stays and nothing listens on it.
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    assert!(socket.exists());
+
+    let base = fake_model(Duration::ZERO, 0);
+    let (r, text) = logged(|| judge(&db, &base, &plan(via(socket.clone()), 1)));
+    assert_eq!((r.via_serve, r.direct), (0, 150), "{r:?}");
+    assert_eq!(r.direct_writes, 3, "{r:?}");
+    // runs.start, three batches, one progress update and runs.finish.
+    assert_eq!(r.no_serve, 6, "{r:?}");
+    assert_eq!(verdicts(&db), 150);
+    assert_eq!(runs(&db).len(), 1);
+    assert_eq!(
+        text.matches("no serve listening").count(),
+        1,
+        "logged once a run: {text}"
+    );
     assert!(
-        text.contains("INFO") && text.contains("no serve to take the verdicts"),
+        text.lines()
+            .any(|l| l.contains("INFO") && l.contains("no serve listening")),
         "{text}"
     );
     assert!(!text.contains("WARN"), "{text}");

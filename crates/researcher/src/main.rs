@@ -26,8 +26,9 @@ use researcher::rss_fetch::{
     DEFAULT_ATOM_BASE_URL, DEFAULT_ATOM_BATCH_SIZE, DEFAULT_RSS_BASE_URL, MIN_ATOM_DELAY,
     RssFetchPlan, RssFetcher, run_rss_fetch,
 };
-use researcher::runs;
 use researcher::stream;
+use researcher::write::{Client, Writes};
+use tracing::info;
 
 #[derive(Parser)]
 #[command(
@@ -433,17 +434,15 @@ enum MatchCommand {
         /// --labels, pairs are taken in file order.
         #[arg(long)]
         limit: Option<usize>,
-        /// Where verdicts are written. serve: in batches through the
-        /// `researcher serve` listening on <db>.write.sock, or directly when
-        /// it does not take a batch, then directly for the rest of the run.
-        /// direct: each verdict on this process's own connection.
-        #[arg(
-            long,
-            value_enum,
-            env = "RESEARCHER_JUDGE_WRITES",
-            default_value = "serve"
-        )]
-        writes: JudgeWrites,
+        /// Where verdicts and the run's `runs` row are written. serve: in
+        /// batches through the `researcher serve` listening on
+        /// <db>.write.sock, retried for up to 10 minutes while serve is
+        /// busy, and written directly when no serve listens or the one
+        /// listening cannot take them; each write is decided on its own.
+        /// direct: each verdict on this process's own connection. Default:
+        /// RESEARCHER_WRITES, else serve.
+        #[arg(long, value_enum, env = "RESEARCHER_JUDGE_WRITES")]
+        writes: Option<JudgeWrites>,
     },
     /// Compare stored verdicts from one model with hand labels.
     ///
@@ -1287,12 +1286,11 @@ fn main() -> Result<()> {
             writes,
         }) => {
             let _lock = mirror::lock_runs(&db_path, "judge")?;
-            let writes = match writes {
-                JudgeWrites::Direct => researcher::write::Target::Direct,
-                JudgeWrites::Serve => {
-                    researcher::write::Target::Serve(researcher::write::socket_path(&db_path)?)
-                }
-            };
+            let writes = Writes::from_env(writes.map(|w| match w {
+                JudgeWrites::Direct => Writes::Direct,
+                JudgeWrites::Serve => Writes::Serve,
+            }))?
+            .target(&db_path)?;
             let prompts = judge::load_prompts(&settings.profiles, &model.profiles)?;
             let scope = match labels {
                 Some(path) => {
@@ -1346,8 +1344,8 @@ fn main() -> Result<()> {
                 r.missing
             );
             println!(
-                "verdicts written: {} through serve, {} directly",
-                r.via_serve, r.direct
+                "verdicts written: {} through serve, {} directly; {} retries",
+                r.via_serve, r.direct, r.retries
             );
             if r.stopped {
                 bail!(
@@ -1692,7 +1690,17 @@ fn main() -> Result<()> {
             total,
             url,
         }) => {
-            let id = runs::start(&db, kind.as_str(), done, total, url.as_deref(), Utc::now())?;
+            let mut client = Client::new(Writes::from_env(None)?.target(&db_path)?);
+            let id = researcher::write::run_start(
+                &mut client,
+                &db,
+                kind.as_str(),
+                done,
+                total,
+                url.as_deref(),
+                Utc::now(),
+            )?;
+            info!("{}", client.summary());
             println!("{id}");
         }
         Command::Run(RunCommand::Finish {
@@ -1701,7 +1709,18 @@ fn main() -> Result<()> {
             done,
             total,
         }) => {
-            runs::finish(&db, id, done, total, &status, Utc::now())?;
+            let mut client = Client::new(Writes::from_env(None)?.target(&db_path)?);
+            researcher::write::run_finish(
+                &mut client,
+                &db,
+                id,
+                done,
+                total,
+                &status,
+                Utc::now(),
+                None,
+            )?;
+            info!("{}", client.summary());
         }
     }
     Ok(())
