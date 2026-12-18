@@ -861,14 +861,15 @@ arXiv themselves.
 ../../target/release/researcher --db data/researcher.db serve --listen 192.0.2.20:8095
 ```
 
-The database is opened read-only, and must already be at this binary's
-schema version: `serve` does not migrate it, so run another command on it
-(`fetch`, for example) after upgrading the binary. The database is in WAL
-mode, so `serve` still creates and writes `<db>-shm` and `<db>-wal` beside
-it and needs write access to that directory. It has no authentication;
-anyone who can reach the address can read the paper metadata and, through
-the progress and papers pages, the verdicts, flags and task refs. It runs until killed
-and logs one line per request.
+The database must already be at this binary's schema version: `serve` does
+not migrate it, so run another command on it (`fetch`, for example) after
+upgrading the binary. Pages and `/stream` read it on read-only connections.
+`serve` also opens one read-write connection, for the judge's verdicts (see
+"Verdicts written through serve" below), and the database is in WAL mode,
+so `serve` needs write access to the database's directory. It has no
+authentication; anyone who can reach the address can read the paper metadata
+and, through the progress and papers pages, the verdicts, flags and task
+refs. It runs until killed and logs one line per request.
 
 Every insert or update of a `papers` row gives the row the next value of a
 counter, stored in `papers.seq`, so `seq` orders rows by when this database
@@ -876,6 +877,38 @@ last wrote them. Triggers assign it, so every write path does: a harvested
 record, a deletion, and a row applied from another instance's stream. When a
 database is upgraded to schema version 9, its existing rows are numbered in
 `id` order.
+
+### Verdicts written through serve
+
+Unless started with `--read-only`, `serve` listens on a Unix socket at
+`<db>.write.sock` beside the database (the path with symlinks resolved), with
+mode 0600. The socket is not reachable from the LAN. `match judge` sends its
+verdicts there in batches: 64 rows, or fewer once the oldest has waited 5
+seconds, and whatever is left when a round of up to 500 papers ends.
+`serve` writes each batch in one transaction and logs its row count, the
+time it waited for the write lock and the time it took. The design is
+[docs/design-write-api.md](docs/design-write-api.md).
+
+When `serve` does not take a batch (no socket, a refused connection, no
+reply within 60 s, or a refusal), the judge writes that batch on its own
+connection and, for the rest of the run, writes each verdict directly as it
+arrives. It logs the reason once: at info level when there is no socket
+file, as on a host with no `serve`, and as a warning otherwise. Its last
+lines report how many verdicts went each way. A judge ended by a signal
+loses the verdicts it has not yet sent: at most 64, or 5 seconds of them.
+The next run judges those pairs again. `serve`
+refuses a batch when the judge's schema version, its own or the database's
+differ, so after an upgrade the judge writes directly until
+`researcher-serve` is restarted on the new binary.
+
+`match judge --writes direct`, or `RESEARCHER_JUDGE_WRITES=direct` in the
+environment (for the package's units, in `/etc/researcher/daily.env`), writes
+each verdict directly as it arrives and never connects.
+
+Only one `serve` per database owns the socket: it holds `<db>.serve-lock`. A
+second `serve` on the same database starts without a write socket and logs a
+warning, as does a `serve` that cannot open the database read-write or bind
+the socket.
 
 ### The stream
 

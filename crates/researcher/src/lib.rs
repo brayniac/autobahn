@@ -24,3 +24,4 @@ pub mod rss;
 pub mod rss_fetch;
 pub mod runs;
 pub mod stream;
+pub mod write;

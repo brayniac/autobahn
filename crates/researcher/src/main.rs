@@ -216,8 +216,11 @@ enum Command {
     /// sorted or paged /. All pages read profiles from the profiles directory
     /// on every request, and answer 503 when no model is set.
     ///
-    /// The database is opened read-only and must already be at this
-    /// binary's schema version. Runs until killed.
+    /// The database must already be at this binary's schema version. Pages
+    /// read it on read-only connections. Unless --read-only, serve also
+    /// listens on the Unix socket <db>.write.sock (mode 0600, not reachable
+    /// from the LAN) and writes the verdicts `match judge` sends there.
+    /// Runs until killed.
     Serve {
         /// Address to listen on. Anyone who can reach it can read the
         /// paper metadata, verdicts and task refs; it has no authentication.
@@ -227,6 +230,10 @@ enum Command {
         /// instance's [judge] model.
         #[arg(long, env = "RESEARCHER_LLM_MODEL")]
         model: Option<String>,
+        /// Open no read-write connection and no write socket: the judge
+        /// then writes its verdicts directly.
+        #[arg(long)]
+        read_only: bool,
     },
     /// Print the resolved settings of the instance (or of the flags and
     /// defaults without --instance), for scripts.
@@ -426,6 +433,17 @@ enum MatchCommand {
         /// --labels, pairs are taken in file order.
         #[arg(long)]
         limit: Option<usize>,
+        /// Where verdicts are written. serve: in batches through the
+        /// `researcher serve` listening on <db>.write.sock, or directly when
+        /// it does not take a batch, then directly for the rest of the run.
+        /// direct: each verdict on this process's own connection.
+        #[arg(
+            long,
+            value_enum,
+            env = "RESEARCHER_JUDGE_WRITES",
+            default_value = "serve"
+        )]
+        writes: JudgeWrites,
     },
     /// Compare stored verdicts from one model with hand labels.
     ///
@@ -721,6 +739,13 @@ enum RunCommand {
     },
 }
 
+/// `match judge --writes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum JudgeWrites {
+    Serve,
+    Direct,
+}
+
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum RunKindArg {
     Daily,
@@ -789,7 +814,11 @@ fn main() -> Result<()> {
         Command::Instance(InstanceCommand::Get { key }) => {
             return instance_get(&settings, *key);
         }
-        Command::Serve { listen, model } => {
+        Command::Serve {
+            listen,
+            model,
+            read_only,
+        } => {
             let portal = researcher::portal::Portal {
                 profiles: settings.profiles.clone(),
                 model: model.clone().or_else(|| settings.judge_model.clone()),
@@ -802,6 +831,29 @@ fn main() -> Result<()> {
                 settings.db.display(),
                 server.addr()
             );
+            // Held until the process exits. Without a write socket, the judge
+            // writes its verdicts directly.
+            let _writes = if *read_only {
+                None
+            } else {
+                match researcher::write::Listener::start(&settings.db) {
+                    Ok(Some(l)) => {
+                        eprintln!("taking the judge's verdicts on {}", l.socket().display());
+                        Some(l)
+                    }
+                    Ok(None) => {
+                        tracing::warn!(
+                            "another serve holds {}; serving without a write socket",
+                            mirror::lock_path(&settings.db, "serve")?.display()
+                        );
+                        None
+                    }
+                    Err(e) => {
+                        tracing::warn!("serving without a write socket: {e:#}");
+                        None
+                    }
+                }
+            };
             server.join();
             return Ok(());
         }
@@ -1232,8 +1284,15 @@ fn main() -> Result<()> {
             labels,
             jobs,
             limit,
+            writes,
         }) => {
             let _lock = mirror::lock_runs(&db_path, "judge")?;
+            let writes = match writes {
+                JudgeWrites::Direct => researcher::write::Target::Direct,
+                JudgeWrites::Serve => {
+                    researcher::write::Target::Serve(researcher::write::socket_path(&db_path)?)
+                }
+            };
             let prompts = judge::load_prompts(&settings.profiles, &model.profiles)?;
             let scope = match labels {
                 Some(path) => {
@@ -1270,7 +1329,12 @@ fn main() -> Result<()> {
             check_token(&url, token.as_deref())?;
             let model_name = judge_model(&settings, model.model.as_deref())?;
             let server = judge::Server::new(&url, &model_name)?.with_token(token);
-            let plan = judge::JudgePlan { scope, jobs, limit };
+            let plan = judge::JudgePlan {
+                scope,
+                jobs,
+                limit,
+                writes,
+            };
             let r = judge::run_judge(&mut db, &server, &prompts, &plan)?;
             println!(
                 "judged {}: {} strong, {} weak, {} none; {} failed; {} not in the database",
@@ -1280,6 +1344,10 @@ fn main() -> Result<()> {
                 r.none,
                 r.failed,
                 r.missing
+            );
+            println!(
+                "verdicts written: {} through serve, {} directly",
+                r.via_serve, r.direct
             );
             if r.stopped {
                 bail!(

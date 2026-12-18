@@ -24,8 +24,9 @@ RestartSec=5
 
 NoNewPrivileges=yes
 ProtectSystem=strict
-# serve opens the database read-only, but it is in WAL mode: SQLite creates
-# and writes researcher.db-shm and -wal beside it, also for a reader.
+# serve writes the judge's verdicts on a read-write connection, and creates
+# its write socket (researcher.db.write.sock) and lock beside the database.
+# SQLite also writes researcher.db-wal and -shm there, even for a reader.
 ReadWritePaths=/var/lib/researcher
 ProtectHome=yes
 PrivateTmp=yes
