@@ -391,6 +391,16 @@ supervisor-side merge through the `cs` hook script with the canary
   `service install` captures the role token variables
   (`crates/autobahn-client/src/service.rs`), so a service-run client can
   re-mint; dispatch revokes the tokens after a failed claim.
+- Review of 6e8932fb (a fresh agent, "fix first", one blocking finding,
+  taken). autobahn-client takes `--token` ahead of `AUTOBAHN_TOKEN`
+  (`crates/autobahn-client/src/main.rs`), so an `args` token in the matched
+  entry survived the rewrite. The two autobahn entries are now checked
+  against an allowlist (`--agent` only in `args`, `AUTOBAHN_TOKEN` and
+  `AUTOBAHN_URL` only in `env`, no `${`, no `headersHelper`), another entry
+  naming `autobahn-client` or the autobahn URL is refused, and a worker
+  `env` naming a worker's `token_env` is refused. Also: `Authorization` is
+  replaced in any case, the host rule compares scheme, host and port, and
+  stage 1 lists a test for each refusal shape.
 
 ## Left to do
 

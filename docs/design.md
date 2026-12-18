@@ -8506,34 +8506,45 @@ claim check, `service/training.rs`). `whoami`'s response gains the token's
 `job_id`, `task_id` and `job_side`.
 
 How the worker gets its token. A worker's MCP servers authenticate with the
-token written into its agent's own MCP configuration: an `Authorization`
-header for the autobahn server and `AUTOBAHN_TOKEN` for autobahn-client
-(`docs/agents.md`), and the supervisor passes the worker only `BASE_ENV` and
-the worker's listed `env` names (`dispatch.rs`), so an environment variable
-alone would change nothing. A Claude Code worker given a role must be
-configured with `claude` as its command's program and exactly one
-`--strict-mcp-config` and one `--mcp-config` value before any `--`, that
-value an absolute path to a file naming every MCP server the role's
-permission profile needs (the autobahn server, autobahn-client, and
-SystemsLab for `worktree_lab`). Dispatch writes a per-job copy of that file
-and replaces the `--mcp-config` value with the copy's path. In the copy, the
-autobahn server entry is the `http` entry whose `url` is `<server>/mcp`
-(compared without a trailing slash, as `check_worker_mcp_isolation` does in
-`crates/autobahn-client/src/memory.rs`), whose `Authorization` header is set
-to the worker token; the autobahn-client entry is the `stdio` entry whose
-`command` has the file name `autobahn-client`, whose `env.AUTOBAHN_TOKEN` is
-added or set to the worker token. Dispatch refuses a role for a Claude Code
-worker when:
+token written into its agent's own MCP configuration: an `Authorization` header
+for the autobahn server and `AUTOBAHN_TOKEN` for autobahn-client
+(`docs/agents.md`), and the supervisor passes the worker only `BASE_ENV` and the
+worker's listed `env` names (`dispatch.rs`), so an environment variable alone
+would change nothing. A Claude Code worker given a role must be configured with
+`claude` as its command's program and exactly one `--strict-mcp-config` and one
+`--mcp-config` value before any `--`, that value an absolute path to a file
+naming every MCP server the role's permission profile needs (the autobahn
+server, autobahn-client, and SystemsLab for `worktree_lab`). Dispatch writes a
+per-job copy of that file and replaces the `--mcp-config` value with the copy's
+path. In the copy, the autobahn server entry is the `http` entry whose `url` is
+`<server>/mcp` (compared without a trailing slash, as
+`check_worker_mcp_isolation` does in `crates/autobahn-client/src/memory.rs`),
+where every header named `Authorization` in any case is replaced by one
+`Authorization: Bearer <worker token>`; the autobahn-client entry is the `stdio`
+entry whose `command` has the file name `autobahn-client`, whose
+`env.AUTOBAHN_TOKEN` is added or set to the worker token. autobahn-client takes
+`--token` on its command line ahead of `AUTOBAHN_TOKEN`
+(`crates/autobahn-client/src/main.rs`), and Claude Code's MCP configuration
+supports `${VAR}` expansion (documented, not tested here), so the two entries
+are checked against an allowlist: the autobahn-client entry's `args` may hold
+only `--agent` and its value, its `env` only `AUTOBAHN_TOKEN` and
+`AUTOBAHN_URL`, and neither entry may contain `${` or have a `headersHelper`.
+Dispatch refuses a role for a Claude Code worker when:
 
 - its command has another program, no `--strict-mcp-config`, a
   `--mcp-config` given inline as JSON, by a relative path, or with more
   than one value, or passes `--plugin-dir` or `--plugin-url`, which can load
   further MCP servers;
-- any other entry in the file has an `Authorization` header or an
-  `AUTOBAHN_TOKEN` env key, or a URL on the autobahn server's host, so a
-  tracker token under another entry name cannot reach the worker;
-- the worker's `env` list names `AUTOBAHN_TOKEN` or any
-  `[roles.<role>].token_env`.
+- either autobahn entry fails the allowlist above;
+- any other entry has an `Authorization` header, an `AUTOBAHN_TOKEN` env key,
+  a `url` with the autobahn server's scheme, host and port, or a `command`
+  or `args` element whose file name is `autobahn-client`, so a tracker token
+  under another entry name or through a wrapper command cannot reach the
+  worker;
+- the worker's `env` list names `AUTOBAHN_TOKEN`, any
+  `[roles.<role>].token_env` or any `[workers.<name>].token_env`
+  (`crates/autobahn-client/src/config.rs`), whose no-role token keeps
+  today's behaviour.
 
 So the copy is the only tracker token in the worker's MCP configuration; the
 tokens a job can still read from files and the environment are listed under
@@ -10331,11 +10342,18 @@ it decided whether the Integrator went first, and the owner has decided that
    job canceled while queued releases (its `job` argument is its session id); a
    role job whose supervisor was killed is recovered on the next client start,
    and a pending release completes after its stored token expired or was
-   revoked, through a re-mint; a renamed autobahn entry is still rewritten, and
-   a file with another entry holding an `Authorization` header is refused; a
-   `tracker`-profile role worker whose `--mcp-config` names only the autobahn
-   HTTP server gets memories; one job's suppressing lease does not hide memories
-   from another job of the same role.
+   revoked, through a re-mint; a renamed autobahn entry is still rewritten;
+   dispatch refuses a role for each refusal shape in "How the worker gets its
+   token" (an inline, relative or several-valued `--mcp-config`, an
+   autobahn-client entry passing `--token`, an entry with `${` or a
+   `headersHelper`, another entry with an `Authorization` header or the autobahn
+   URL or an `autobahn-client` command, a worker `env` naming a tracker token
+   variable); a lower-case `authorization` header is replaced, leaving one;
+   dispatch revokes the tokens after a failed claim; `service install` writes
+   every `[roles.<role>].token_env`; recovery with the token files gone re-mints
+   and revokes; a `tracker`-profile role worker whose `--mcp-config` names only
+   the autobahn HTTP server gets memories; one job's suppressing lease does not
+   hide memories from another job of the same role.
 2. Ledger: `usage_ledger`, the copy with the backfill (migration step 1, one
    `attempt` row per attempt), every writer writing it beside its old columns
    (both usage backfills and `set_attempt_model` included), `attempts.role`,
