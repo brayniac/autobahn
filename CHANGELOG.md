@@ -7,61 +7,86 @@ package when that version is new.
 
 ## Unreleased
 
-### Upgrading
+## 0.1.32 - 2026-12-18
 
-- researcher (the release after 0.9.6): installing the package restarts
-  `researcher-serve` if it is running, so it runs the new binary without a
-  `systemctl restart researcher-serve` by hand. It restarts no other unit, and
-  still enables and starts none. A 0.9.6 judge run in flight keeps its old
-  binary, and the restarted `serve` takes its batches. If it sends one while
-  `serve` is restarting, it writes that batch and the rest of its run
-  directly; no verdict is lost. A judge started after the upgrade writes
-  directly only the writes it makes while `serve` is down. The pages and
-  `/stream` are down during the restart.
+Only researcher changes in this release. autobahn-server, autobahn-client and
+the plugins are the same as in 0.1.31 apart from the version number.
+
+### Upgrading from 0.1.31
+
+- researcher 0.9.7 keeps database schema 12, so a database 0.9.6 has opened
+  needs no migration.
+- researcher 0.9.7: installing the package restarts `researcher-serve` if it
+  is running, so it runs the new binary without a
+  `systemctl restart researcher-serve` by hand. The pages and `/stream` are
+  down during the restart. The package restarts no other unit, and still
+  enables and starts none.
+- A 0.9.6 judge run in flight keeps its old binary, and the restarted `serve`
+  takes its batches. If it sends one while `serve` is restarting, it writes
+  that batch and the rest of its run directly. A verdict is lost only if that
+  direct write fails, and the next run judges it again.
+- Run `match judge`, `run start` and `run finish` as the user `serve` runs as
+  (`researcher` for the package). The write socket is mode 0600, and a command
+  that may not open it now fails; 0.9.6 wrote directly. To write as another
+  user, set `RESEARCHER_WRITES=direct`.
+- If you set `RESEARCHER_JUDGE_WRITES=direct`, it still works, for the judge
+  only. To keep `run start` and `run finish` away from `serve` too, set
+  `RESEARCHER_WRITES=direct` in its place (for the package's units, in
+  `/etc/researcher/daily.env`).
+- To go back to researcher 0.9.6, install it and run
+  `systemctl restart researcher-serve`; its package does not restart it. 0.9.6
+  ignores `RESEARCHER_WRITES`, so set `RESEARCHER_JUDGE_WRITES=direct` again
+  if you replaced it.
 
 ### Added
 
-- researcher (the release after 0.9.6): `serve`'s write socket speaks protocol
-  version 2, one operation per request (`judgements.upsert`, `runs.start`,
-  `runs.progress`, `runs.finish`) with a request id. A retry with the same id
-  is answered from memory for 15 minutes instead of being written again, and
-  one that arrives while the first attempt is still being written is answered
-  `pending`. A refused write names why: `database` (busy; try again),
-  `storage` (disk full, I/O error, corrupt or read-only; logged as an error),
-  `invalid`, `schema` or `protocol`, where version 1 answered every write
-  error `database`. Version 1 batches from a 0.9.6 `match judge` are answered
-  as before. `match judge`, `run start` and `run finish` send version 2 (see
-  Changed). `serve` now logs each write with its operation, rows,
-  and its waits for the connection, the lock and the commit, as a warning
-  when it takes over 5 s, and takes 32 write connections at once instead of
-  8 (AB-1624).
-- researcher (the release after 0.9.6): `RESEARCHER_WRITES=serve|direct`
-  chooses whether `match judge`, `run start` and `run finish` write through
-  `serve` (the default) or on their own connection. `direct` makes no
-  connection to `serve`. For the judge, `--writes` and
-  `RESEARCHER_JUDGE_WRITES` still win over it. `RESEARCHER_JUDGE_WRITES=direct`
-  does not cover `run start` and `run finish`; set `RESEARCHER_WRITES=direct`
-  for all three (AB-1625).
+- researcher 0.9.7: `RESEARCHER_WRITES=serve|direct` chooses whether
+  `match judge`, `run start` and `run finish` write through `serve` (the
+  default) or on their own connection. `direct` makes no connection to
+  `serve`. For the judge, `--writes` and `RESEARCHER_JUDGE_WRITES` win over it
+  (AB-1625).
+- researcher 0.9.7: `serve`'s write socket speaks protocol version 2, one
+  operation per request (`judgements.upsert`, `runs.start`, `runs.progress`,
+  `runs.finish`) with a request id. A retry with the same id is answered from
+  memory for 15 minutes instead of being written again, and one that arrives
+  while the first attempt is still being written is answered `pending`. A
+  refused write names why: `database` (busy; try again), `storage` (disk full,
+  I/O error, corrupt or read-only; logged as an error), `invalid`, `schema` or
+  `protocol`. Version 1 batches from a 0.9.6 `match judge` are answered as
+  before (AB-1624).
+- researcher 0.9.7: `serve` logs each write with its operation, its rows and
+  its waits for the connection, the lock and the commit, as a warning when it
+  takes over 5 s (AB-1624).
 
 ### Changed
 
-- researcher (the release after 0.9.6): `match judge` sends its verdicts and
-  its `runs` row, and `run start` and `run finish` send theirs, through
-  `serve` as protocol version 2, under one retry rule. A busy `serve`, a
-  reply not received within 60 s or a closed connection is retried with the
-  same request id, waiting 0.5 s and doubling to 30 s, for up to 10 minutes;
-  then the write fails. A write goes directly only when no `serve` listens
-  (logged once a run at info level) or the one listening answers `schema` or
-  `protocol`, or is a 0.9.6 `serve` (one warning a run naming
-  `researcher-serve`). Any other refusal, or a socket the user may not open,
-  fails the write; 0.9.6 wrote directly. Each write tries
-  `serve` again, so a judge whose `serve` restarts goes back to it; before,
-  the first refused batch sent the rest of the run directly, one verdict per
-  write. Batches stay 64 verdicts when written directly. A failed progress
-  update is now a warning instead of ending the run, and is not retried.
-  After a verdict write has retried for 10 minutes, the run's last
-  `runs.finish` is one attempt. `match judge` prints its retries, and
-  `run start` and `run finish` log their writes (AB-1625).
+- researcher 0.9.7: `match judge`, `run start` and `run finish` send their
+  writes through `serve` under one retry rule. 0.9.6 sent only the judge's
+  verdicts there, and wrote `runs` rows directly (AB-1625):
+  - A busy `serve`, no reply within 60 s or a closed connection is retried
+    with the same request id, waiting 0.5 s and doubling to 30 s, for up to 10
+    minutes; then the write fails. A progress update is not retried, and once
+    another write has used up its 10 minutes the judge's last `runs.finish` is
+    one attempt.
+  - A write goes directly only when no `serve` listens (logged once a run at
+    info level), or when the one listening has another schema or protocol
+    version, as a 0.9.6 `serve` does (one warning a run naming
+    `researcher-serve`).
+  - Any other refusal fails the write. A failed write of verdicts or of the
+    start or finish of its `runs` row ends `match judge` with an error; the
+    next run judges the verdicts that were not written. `daily.sh` logs a
+    failed `run start` or `run finish` and goes on.
+  - Each write tries `serve` again, so a judge whose `serve` restarts goes
+    back to it. In 0.9.6 the first batch `serve` did not take sent the rest of
+    the run directly, one verdict per write. Batches now stay up to 64
+    verdicts or 5 s when written directly, so a judge killed on a host with no
+    `serve` can lose that many; `RESEARCHER_WRITES=direct` stores each verdict
+    as it arrives.
+- researcher 0.9.7: a failed progress update of `match judge` is a warning
+  instead of ending the run. `match judge` prints its retries, and `run start`
+  and `run finish` log how they wrote (AB-1625).
+- researcher 0.9.7: `serve` takes 32 write connections at once instead of 8
+  (AB-1624).
 
 ## 0.1.31 - 2026-12-18
 
