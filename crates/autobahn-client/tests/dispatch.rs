@@ -6732,6 +6732,16 @@ async fn an_experiment_task_gets_the_experiment_prompt() {
             "{prompt}"
         );
         assert_eq!(prompt.contains("# experiment\n"), experiment, "{prompt}");
+        // The template's result claim line (the first string, which only the
+        // template has) and the forms the method review checks.
+        for form in [
+            "The doc's conclusion states one result claim per compared metric",
+            "`Significant: <metric> differs by <Y>; the noise floor is <X>.`",
+            "`Indeterminate: <metric> differs by <Y>, within the noise floor of <X>.`",
+            "`Valid for <metric> comparison: <condition>.`",
+        ] {
+            assert_eq!(prompt.contains(form), experiment, "{form}");
+        }
         assert_eq!(
             prompt.contains(&format!("experiments/{task}-<slug>")),
             experiment

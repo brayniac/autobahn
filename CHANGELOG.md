@@ -49,6 +49,15 @@ package when that version is new.
   a new `prompt_template_version`. This repository's script checks the journal,
   the CHANGELOG, the journal index, `cargo fmt` and workspace clippy
   (`--all-targets`); it does not check line width. (AB-1242)
+- autobahn-client, autobahn-skills: the experiment prompt and the experiment
+  skill tell the worker to end the doc's conclusion with one result claim per
+  compared metric, naming its experiment ids, in the forms the method review
+  now checks: `Significant: <metric> differs by <Y>; the noise floor is
+  <X>.`, `Indeterminate: <metric> differs by <Y>, within the noise floor of
+  <X>.`, and `Valid for <metric> comparison: <condition>.` paired with one of
+  the first two. The method review fails a compared metric with no result
+  claim. The experiment prompt template version changes. The skill change
+  takes effect when the plugin version is raised at release. (AB-1282)
 - researcher 0.9.6: with the backfill on, `scripts/daily.sh` exits 1 when a
   `SETS` entry is an RSS name (`cs.DC`, `quant-ph`) instead of an OAI-PMH set
   spec (`cs:cs:DC`, `physics:quant-ph`). The RSS fetch takes either form. Set
