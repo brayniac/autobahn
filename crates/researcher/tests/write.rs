@@ -3,7 +3,7 @@
 
 use researcher::db::{Db, SCHEMA_VERSION};
 use researcher::judge::{self, JudgePlan, JudgeReport, Prompt, Scope, Server};
-use researcher::write::{Listener, PROTOCOL, Reply, Target};
+use researcher::write::{Listener, PROTOCOL, PROTOCOL_V1, Reply, ReplyV1, Settings, Target};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -181,8 +181,8 @@ fn direct_writes_never_use_serve() {
     assert_eq!(verdicts(&db), 20);
 }
 
-/// Send one raw request line to the socket and read the reply.
-fn send_raw(socket: &Path, line: &str) -> Reply {
+/// Send one raw request line to the socket and read the version 1 reply.
+fn send_raw(socket: &Path, line: &str) -> ReplyV1 {
     let mut s = UnixStream::connect(socket).unwrap();
     s.write_all(line.as_bytes()).unwrap();
     s.write_all(b"\n").unwrap();
@@ -191,8 +191,9 @@ fn send_raw(socket: &Path, line: &str) -> Reply {
     serde_json::from_str(&reply).unwrap()
 }
 
+/// A version 1 request, as a 0.9.6 judge sends it.
 fn one_row_request(schema: i64) -> String {
-    json!({"v": PROTOCOL, "schema": schema, "judgements": [{
+    json!({"v": PROTOCOL_V1, "schema": schema, "judgements": [{
         "paper_id": "2611.00001", "profile": "valuecache", "model": "m",
         "prompt": "h", "verdict": "weak", "matches": "[]", "reason": "r",
         "mechanism": "m", "secs": 1.0, "judged_at": "2026-12-17T00:00:00Z"}]})
@@ -310,12 +311,12 @@ fn a_batch_under_another_schema_is_refused_and_written_directly() {
     );
     // An unknown protocol version.
     let unknown = one_row_request(SCHEMA_VERSION).replacen(
-        &format!("\"v\":{PROTOCOL}"),
+        &format!("\"v\":{PROTOCOL_V1}"),
         &format!("\"v\":{}", PROTOCOL + 1),
         1,
     );
     let reply = send_raw(listener.socket(), &unknown);
-    assert_eq!((reply.ok, reply.kind.as_deref()), (false, Some("invalid")));
+    assert_eq!((reply.ok, reply.kind.as_deref()), (false, Some("protocol")));
     assert_eq!(verdicts(&db), 0);
 
     // A database migrated under a running serve: serve refuses, and the
@@ -482,4 +483,329 @@ fn a_stale_socket_file_gives_direct_writes_at_info_level() {
         "{text}"
     );
     assert!(!text.contains("WARN"), "{text}");
+}
+
+/// Send one raw line to the socket and read the reply line as it is.
+fn send_line(socket: &Path, line: &str) -> String {
+    let mut s = UnixStream::connect(socket).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    s.write_all(line.as_bytes()).unwrap();
+    s.write_all(b"\n").unwrap();
+    let mut reply = String::new();
+    BufReader::new(s).read_line(&mut reply).unwrap();
+    reply.trim_end().to_string()
+}
+
+/// A version 2 request line.
+fn request(id: &str, op: &str, args: Value) -> String {
+    json!({"v": PROTOCOL, "schema": SCHEMA_VERSION, "id": id, "op": op,
+           "args": args, "judgements": []})
+    .to_string()
+}
+
+/// Send a version 2 request and read its reply.
+fn send_op(socket: &Path, id: &str, op: &str, args: Value) -> Reply {
+    let reply = send_line(socket, &request(id, op, args));
+    serde_json::from_str(&reply).unwrap_or_else(|e| panic!("{e}: {reply}"))
+}
+
+/// A request id: 32 hex digits ending in `n`.
+fn id(n: u32) -> String {
+    format!("{n:032x}")
+}
+
+fn start_args(kind: &str) -> Value {
+    json!({"kind": kind, "done": 0, "total": 10,
+           "url": "http://127.0.0.1:8090/v1", "at": "2026-12-18T12:00:00Z"})
+}
+
+fn runs(db_path: &Path) -> Vec<(i64, String, Option<i64>, String, Option<String>)> {
+    let c = Connection::open(db_path).unwrap();
+    let mut stmt = c
+        .prepare("SELECT id, kind, done, status, finished_at FROM runs ORDER BY id")
+        .unwrap();
+    stmt.query_map([], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })
+    .unwrap()
+    .map(Result::unwrap)
+    .collect()
+}
+
+fn kind_of(reply: &Reply) -> Option<&str> {
+    assert!(!reply.ok, "{reply:?}");
+    reply.kind.as_deref()
+}
+
+#[test]
+fn each_operation_is_written_and_answered_with_its_result() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 2);
+    let listener = Listener::start(&db).unwrap().unwrap();
+    let socket = listener.socket().to_path_buf();
+
+    let r = send_op(&socket, &id(1), "runs.start", start_args("judge"));
+    assert!(r.ok, "{r:?}");
+    let run = r.result.as_ref().unwrap()["id"].as_i64().unwrap();
+    assert_eq!(
+        runs(&db),
+        vec![(run, "judge".into(), Some(0), "running".into(), None)]
+    );
+
+    let r = send_op(
+        &socket,
+        &id(2),
+        "runs.progress",
+        json!({"id": run, "done": 5, "total": null, "at": "2026-12-18T12:01:00Z"}),
+    );
+    assert_eq!(r.result, Some(json!({"changed": 1})), "{r:?}");
+    assert_eq!(runs(&db)[0].2, Some(5));
+    // No such row: nothing changed, and that is not an error.
+    let r = send_op(
+        &socket,
+        &id(3),
+        "runs.progress",
+        json!({"id": run + 1, "done": 5, "total": null, "at": "2026-12-18T12:01:00Z"}),
+    );
+    assert_eq!(r.result, Some(json!({"changed": 0})), "{r:?}");
+
+    let r = send_op(
+        &socket,
+        &id(4),
+        "runs.finish",
+        json!({"id": run, "done": 10, "total": 10, "status": "ok",
+               "at": "2026-12-18T12:02:00Z"}),
+    );
+    assert_eq!(r.result, Some(json!({"changed": 1})), "{r:?}");
+    assert_eq!(
+        runs(&db),
+        vec![(
+            run,
+            "judge".into(),
+            Some(10),
+            "ok".into(),
+            Some("2026-12-18T12:02:00Z".into())
+        )]
+    );
+    // A missing run is invalid, as `run finish` fails on it today.
+    let r = send_op(
+        &socket,
+        &id(5),
+        "runs.finish",
+        json!({"id": run + 1, "done": null, "total": null, "status": "ok",
+               "at": "2026-12-18T12:02:00Z"}),
+    );
+    assert_eq!(kind_of(&r), Some("invalid"));
+
+    let row = |paper: &str| {
+        json!({"paper_id": paper, "profile": "valuecache", "model": "m",
+               "prompt": "h", "verdict": "weak", "matches": "[]", "reason": "r",
+               "mechanism": null, "secs": 1.0, "judged_at": "2026-12-17T00:00:00Z"})
+    };
+    let r = send_op(
+        &socket,
+        &id(6),
+        "judgements.upsert",
+        json!({"rows": [row("2611.00000"), row("2611.00001")]}),
+    );
+    assert_eq!(r.result, Some(json!({"written": 2})), "{r:?}");
+    assert_eq!(verdicts(&db), 2);
+    assert_eq!(listener.written(), 2);
+    // A row that fails serve's checks.
+    let mut bad = row("2611.00000");
+    bad["verdict"] = json!("maybe");
+    let r = send_op(&socket, &id(7), "judgements.upsert", json!({"rows": [bad]}));
+    assert_eq!(kind_of(&r), Some("invalid"));
+}
+
+#[test]
+fn a_version_1_request_is_answered_as_version_1() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 2);
+    let listener = Listener::start(&db).unwrap().unwrap();
+    let reply = send_line(listener.socket(), &one_row_request(SCHEMA_VERSION));
+    assert_eq!(reply, r#"{"ok":true,"written":1}"#);
+    assert_eq!(verdicts(&db), 1);
+    // Its refusals keep version 1's shape and kinds.
+    let reply = send_line(listener.socket(), &one_row_request(SCHEMA_VERSION + 1));
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(
+        (&reply["ok"], &reply["written"], &reply["kind"]),
+        (&json!(false), &json!(0), &json!("schema"))
+    );
+    // A version 2 request is not a version 1 request.
+    assert_eq!(PROTOCOL, 2);
+}
+
+#[test]
+fn the_same_id_twice_is_written_once() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 1);
+    let listener = Listener::start(&db).unwrap().unwrap();
+    let first = send_op(listener.socket(), &id(9), "runs.start", start_args("judge"));
+    assert!(first.ok, "{first:?}");
+    let second = send_op(listener.socket(), &id(9), "runs.start", start_args("judge"));
+    assert_eq!(second, first);
+    assert_eq!(runs(&db).len(), 1);
+    // Another id is another request.
+    let third = send_op(
+        listener.socket(),
+        &id(10),
+        "runs.start",
+        start_args("judge"),
+    );
+    assert!(third.ok && third != first, "{third:?}");
+    assert_eq!(runs(&db).len(), 2);
+}
+
+#[test]
+fn a_database_refusal_is_not_kept_and_the_retry_is_written() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 1);
+    let listener = Listener::start_with(
+        &db,
+        Settings {
+            busy_timeout: Duration::from_millis(200),
+            ..Settings::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let blocker = Connection::open(&db).unwrap();
+    blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let r = send_op(listener.socket(), &id(1), "runs.start", start_args("judge"));
+    assert_eq!(kind_of(&r), Some("database"));
+    blocker.execute_batch("ROLLBACK").unwrap();
+    let r = send_op(listener.socket(), &id(1), "runs.start", start_args("judge"));
+    assert!(r.ok, "the retry is written: {r:?}");
+    assert_eq!(runs(&db).len(), 1);
+}
+
+#[test]
+fn a_retry_while_the_first_attempt_writes_is_pending() {
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 1);
+    let (entered_tx, entered) = mpsc::channel::<()>();
+    let (release, release_rx) = mpsc::channel::<()>();
+    let (entered_tx, release_rx) = (Mutex::new(entered_tx), Mutex::new(release_rx));
+    let hook: researcher::write::Hook = Arc::new(move |op| {
+        if op == "runs.start" {
+            entered_tx.lock().unwrap().send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        }
+        Ok(())
+    });
+    let listener = Listener::start_with(
+        &db,
+        Settings {
+            before_commit: Some(hook),
+            ..Settings::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let socket = listener.socket().to_path_buf();
+    let first = {
+        let socket = socket.clone();
+        std::thread::spawn(move || send_op(&socket, &id(1), "runs.start", start_args("judge")))
+    };
+    entered.recv_timeout(Duration::from_secs(10)).unwrap();
+    let t = std::time::Instant::now();
+    let r = send_op(&socket, &id(1), "runs.start", start_args("judge"));
+    assert_eq!(kind_of(&r), Some("pending"));
+    assert!(t.elapsed() < Duration::from_secs(2), "answered at once");
+    release.send(()).unwrap();
+    let first = first.join().unwrap();
+    assert!(first.ok, "{first:?}");
+    let third = send_op(&socket, &id(1), "runs.start", start_args("judge"));
+    assert_eq!(third, first);
+    assert_eq!(runs(&db).len(), 1);
+}
+
+#[test]
+fn constraint_and_storage_errors_are_not_retried() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 1);
+    let full = Arc::new(AtomicBool::new(false));
+    let hook: researcher::write::Hook = {
+        let full = full.clone();
+        Arc::new(move |_| {
+            if full.load(Ordering::SeqCst) {
+                Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                    Some("database or disk is full".into()),
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    };
+    let listener = Listener::start_with(
+        &db,
+        Settings {
+            before_commit: Some(hook),
+            ..Settings::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let socket = listener.socket().to_path_buf();
+
+    // A unique index the second run breaks.
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("CREATE UNIQUE INDEX one_run_per_kind ON runs (kind)")
+        .unwrap();
+    assert!(send_op(&socket, &id(1), "runs.start", start_args("judge")).ok);
+    let r = send_op(&socket, &id(2), "runs.start", start_args("judge"));
+    assert_eq!(kind_of(&r), Some("invalid"), "{r:?}");
+
+    // A trigger that aborts every insert, as failing_inserts does.
+    failing_inserts(&db);
+    let r = send_line(&socket, &one_row_request(SCHEMA_VERSION));
+    assert!(
+        r.contains(r#""kind":"database""#),
+        "version 1 as before: {r}"
+    );
+    let rows = json!({"rows": [{"paper_id": "2611.00000", "profile": "valuecache",
+        "model": "m", "prompt": "h", "verdict": "weak", "matches": "[]",
+        "reason": "r", "mechanism": null, "secs": 1.0,
+        "judged_at": "2026-12-17T00:00:00Z"}]});
+    let r = send_op(&socket, &id(3), "judgements.upsert", rows);
+    assert_eq!(kind_of(&r), Some("invalid"), "{r:?}");
+    assert!(r.error.unwrap().contains("disk full"));
+
+    // A full disk, and serve writes again once it is cleared.
+    full.store(true, Ordering::SeqCst);
+    let r = send_op(&socket, &id(4), "runs.start", start_args("daily"));
+    assert_eq!(kind_of(&r), Some("storage"), "{r:?}");
+    full.store(false, Ordering::SeqCst);
+    let r = send_op(&socket, &id(4), "runs.start", start_args("daily"));
+    assert!(r.ok, "{r:?}");
+    assert_eq!(runs(&db).len(), 2);
+}
+
+#[test]
+fn an_unknown_operation_or_version_is_protocol() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 1);
+    let listener = Listener::start(&db).unwrap().unwrap();
+    let r = send_op(listener.socket(), &id(1), "papers.frobnicate", json!({}));
+    assert_eq!(kind_of(&r), Some("protocol"), "{r:?}");
+    let line = request(&id(2), "runs.start", start_args("judge")).replacen(
+        &format!("\"v\":{PROTOCOL}"),
+        "\"v\":3",
+        1,
+    );
+    let r: Reply = serde_json::from_str(&send_line(listener.socket(), &line)).unwrap();
+    assert_eq!(kind_of(&r), Some("protocol"), "{r:?}");
+    // A version 2 request with no id or op is malformed.
+    let line = json!({"v": PROTOCOL, "schema": SCHEMA_VERSION, "judgements": []}).to_string();
+    let r: Reply = serde_json::from_str(&send_line(listener.socket(), &line)).unwrap();
+    assert_eq!(kind_of(&r), Some("invalid"), "{r:?}");
+    assert!(runs(&db).is_empty());
 }

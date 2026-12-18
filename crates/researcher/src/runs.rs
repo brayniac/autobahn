@@ -9,7 +9,7 @@
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::db::Db;
 
@@ -142,6 +142,20 @@ pub fn start(
     url: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<i64> {
+    start_on(&db.conn, kind, done, total, url, now)
+}
+
+/// [`start`] on `conn`, in whatever transaction the caller holds. `serve`
+/// calls it for `runs.start` (`crate::write`). An error that is not a
+/// [`rusqlite::Error`] is a refused argument.
+pub(crate) fn start_on(
+    conn: &Connection,
+    kind: &str,
+    done: Option<i64>,
+    total: Option<i64>,
+    url: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<i64> {
     if kind.trim().is_empty() {
         bail!("run kind must not be empty");
     }
@@ -150,12 +164,12 @@ pub fn start(
     }
     let ts = rfc3339(now);
     let clean_url = url.map(strip_url_userinfo);
-    db.conn.execute(
+    conn.execute(
         "INSERT INTO runs (kind, started_at, finished_at, updated_at, done, total, url, status)
          VALUES (?1, ?2, NULL, ?2, ?3, ?4, ?5, 'running')",
         params![kind, ts, done, total, clean_url],
     )?;
-    Ok(db.conn.last_insert_rowid())
+    Ok(conn.last_insert_rowid())
 }
 
 /// Update `done`, optional `total`, and `updated_at` on a running row.
@@ -166,19 +180,30 @@ pub fn update_progress(
     total: Option<i64>,
     now: DateTime<Utc>,
 ) -> Result<()> {
+    update_progress_on(&db.conn, id, done, total, now).map(|_| ())
+}
+
+/// [`update_progress`] on `conn`; the number of rows changed, 0 or 1.
+/// `serve` calls it for `runs.progress`.
+pub(crate) fn update_progress_on(
+    conn: &Connection,
+    id: i64,
+    done: Option<i64>,
+    total: Option<i64>,
+    now: DateTime<Utc>,
+) -> Result<usize> {
     if done.is_some_and(|v| v < 0) || total.is_some_and(|v| v < 0) {
         bail!("run counts must be non-negative");
     }
     let ts = rfc3339(now);
-    db.conn.execute(
+    Ok(conn.execute(
         "UPDATE runs
          SET done = COALESCE(?1, done),
              total = COALESCE(?2, total),
              updated_at = ?3
          WHERE id = ?4",
         params![done, total, ts, id],
-    )?;
-    Ok(())
+    )?)
 }
 
 /// Record `finished_at`, `updated_at`, optional `done`/`total`, and final
@@ -191,6 +216,19 @@ pub fn finish(
     status: &str,
     now: DateTime<Utc>,
 ) -> Result<()> {
+    finish_on(&db.conn, id, done, total, status, now).map(|_| ())
+}
+
+/// [`finish`] on `conn`; the number of rows changed, which is 1. `serve`
+/// calls it for `runs.finish`.
+pub(crate) fn finish_on(
+    conn: &Connection,
+    id: i64,
+    done: Option<i64>,
+    total: Option<i64>,
+    status: &str,
+    now: DateTime<Utc>,
+) -> Result<usize> {
     let status = status.trim();
     if status.is_empty() {
         bail!("run status must not be empty");
@@ -199,7 +237,7 @@ pub fn finish(
         bail!("run counts must be non-negative");
     }
     let ts = rfc3339(now);
-    let changed = db.conn.execute(
+    let changed = conn.execute(
         "UPDATE runs
          SET finished_at = ?1,
              updated_at = ?1,
@@ -212,7 +250,7 @@ pub fn finish(
     if changed == 0 {
         bail!("no run with id {id}");
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// Read one row by id directly from `runs` (raw stored fields, for tests and
