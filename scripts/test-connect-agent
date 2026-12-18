@@ -2,6 +2,7 @@
 # PATH-shim tests of connect-agent: which tokens the EXIT trap revokes when
 # codex mcp remove and codex mcp add fail, and the agy branch's calls.
 set -euo pipefail
+unset AUTOBAHN_URL AUTOBAHN_ADMIN_HOST
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

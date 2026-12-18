@@ -87,14 +87,20 @@ token_env = "AUTOBAHN_TOKEN_CLAUDE_WORKER"
 [workers.agy-hydrogen]
 agent = "antigravity"
 model = "gemini-4-hydrogen-high"    # an id from `agy models`
-billing = "subscription"            # the owner's Google account; no API key
+billing = "subscription"            # the Google account signed in with `agy login`; no API key
 headless = true
 # -p takes the prompt as its value, so "-p", "{prompt}" must come last.
-command = ["/path/to/agy", "--dangerously-skip-permissions", "--output-format", "stream-json", "--model", "{model}", "-p", "{prompt}"]
+# The deny rule keeps a headless worker off the interactive profile's autobahn tools.
+command = ["/path/to/agy", "--dangerously-skip-permissions", "--disable-slash-commands", "--settings", '{"permissions":{"deny":["mcp(autobahn/*)","mcp(autobahn-client/*)"]}}', "--output-format", "stream-json", "--model", "{model}", "-p", "{prompt}"]
 trajectory_format = "antigravity-stream-json"  # usage-only: extracts counts, never uploads transcript content
 trajectory_stdout = true                       # capture stdout into trajectory/stdout.jsonl (stderr stays in worker.log)
 token_env = "AUTOBAHN_TOKEN_AGY_WORKER"
 ```
+
+`model` for an `agy` worker may also be a Claude id from `agy models`
+(`claude-opus-5-5-medium`, `claude-sonnet-5-5-medium`); those draw on the
+separate "Claude and GPT models" quota shown by `agy usage` (the owner,
+2026-12-18).
 
 `trajectory_format` names the format of the worker's stream or session files
 (`pi-session-jsonl`, `claude-stream-json` or `antigravity-stream-json`).
