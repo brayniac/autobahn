@@ -159,6 +159,23 @@ Add the label `experiment` (`create_task` `labels: ["experiment"]`).
   control, host, image, runs per arm); a Results section split as below;
   the conclusion; differences from any earlier measurement of the same
   thing, each explained or listed as open; and follow-up tasks filed.
+- The conclusion states one result claim per compared metric, naming the
+  experiment ids it rests on, in one of these forms where it fits:
+  - `Significant: <metric> differs by <Y>; the noise floor is <X>.` The
+    difference is outside the floor measured by repeats of one arm or an
+    A-vs-A pair.
+  - `Indeterminate: <metric> differs by <Y>, within the noise floor of <X>.`
+    The difference is reported as no measured change.
+  - `Valid for <metric> comparison: <condition>.`, for example `Valid for
+    latency comparison: both servers sustained the open-loop throughput of
+    <X>.` It is always paired with a `Significant` or `Indeterminate` claim
+    about the same metric.
+
+  `<X>` and `<Y>` carry units and the statistic (p50, p99, mean). The method
+  review (`references/method-review.md`, item 7) fails a compared metric with
+  no result claim, a `Significant` claim whose difference is within the
+  floor, and a `Valid for` claim whose condition a run did not meet. A claim
+  in another form is reviewed on its evidence.
 
 ### Measured and inferred
 

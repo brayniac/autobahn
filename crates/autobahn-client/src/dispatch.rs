@@ -4367,7 +4367,13 @@ const TPL_EXPERIMENT: &str = "This task is an experiment (label `experiment`): a
      - The handoff has a Results section in two parts. Measured: every number with its \
      experiment id, the command that produced it, the arm and the run count. Inferred: \
      every claim not measured in a cited run, labelled, with what it rests on. Name the \
-     doc in Done.\n\n\
+     doc in Done.\n\
+     - The doc's conclusion states one result claim per compared metric, naming the \
+     experiment ids it rests on, in one of these forms where it fits: `Significant: \
+     <metric> differs by <Y>; the noise floor is <X>.`; `Indeterminate: <metric> differs \
+     by <Y>, within the noise floor of <X>.`; `Valid for <metric> comparison: \
+     <condition>.`, always paired with a Significant or Indeterminate claim about the \
+     same metric. <X> and <Y> carry units and the statistic (p50, p99, mean).\n\n\
      The experiment skill:\n\n{skill}\n\n";
 
 /// Version of the worker prompt template: the sha256 (64 lowercase hex) of
