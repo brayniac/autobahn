@@ -8614,12 +8614,13 @@ async fn only_the_first_watch_adds_an_idle_period() {
 }
 
 /// A copy of this test binary named `name`, so that it runs as a process of
-/// that executable name (AB-80).
+/// that executable name (AB-80). Copied with `copy_exe`, since a job's shell
+/// executes it (AB-1307).
 fn named_helper(s: &Setup, name: &str) -> PathBuf {
     let dir = s.tmp.path().join("bin");
     std::fs::create_dir_all(&dir).unwrap();
     let to = dir.join(name);
-    std::fs::copy(std::env::current_exe().unwrap(), &to).unwrap();
+    copy_exe(&std::env::current_exe().unwrap(), &to);
     to
 }
 
@@ -9481,20 +9482,16 @@ async fn a_second_service_waits_and_a_workers_service_exits() {
     assert_eq!(o.status.code(), Some(2), "{o:?}");
 }
 
-/// Copies the client binary to `dst` with a `cp` child process, for a test
+/// Copies the executable `src` to `dst` with a `cp` child process, for a test
 /// that then executes the copy (AB-1281). `std::fs::copy` would hold the
 /// copy's write descriptor in this process, and a child another test thread
 /// forks in that window inherits it (`O_CLOEXEC` closes it only at that
 /// child's exec). Until that child execs, exec of the copy fails with
 /// ETXTBSY. `cp` opens the descriptor in a single-threaded process that
 /// forks nothing, so no other process holds it once `cp` has exited.
-fn copy_client_exe(dst: &Path) {
+fn copy_exe(src: &Path, dst: &Path) {
     use std::os::unix::fs::PermissionsExt;
-    let st = Command::new("cp")
-        .arg(env!("CARGO_BIN_EXE_autobahn-client"))
-        .arg(dst)
-        .status()
-        .unwrap();
+    let st = Command::new("cp").arg(src).arg(dst).status().unwrap();
     assert!(st.success(), "cp: {st}");
     std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
@@ -9506,7 +9503,7 @@ async fn the_service_exits_75_when_its_binary_changes() {
     let cfg = client_toml(&s);
     let exe = s.tmp.path().join("bin/autobahn-client");
     std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-    copy_client_exe(&exe);
+    copy_exe(Path::new(env!("CARGO_BIN_EXE_autobahn-client")), &exe);
     let mut svc = ServiceProc::start_with(&s, &cfg, 1, &exe, &[]);
     let t0 = std::time::Instant::now();
     while !svc.log().contains("a pass every") {
@@ -9532,7 +9529,10 @@ async fn the_service_exits_75_when_its_symlink_is_repointed() {
     let bin = s.tmp.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     for v in ["v1", "v2"] {
-        copy_client_exe(&bin.join(v));
+        copy_exe(
+            Path::new(env!("CARGO_BIN_EXE_autobahn-client")),
+            &bin.join(v),
+        );
     }
     let link = bin.join("autobahn-client");
     std::os::unix::fs::symlink(bin.join("v1"), &link).unwrap();

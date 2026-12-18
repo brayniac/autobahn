@@ -163,6 +163,7 @@ async fn setup_inner(record_requests: bool) -> Setup {
 
 fn script(s: &Setup, name: &str, body: &str) -> PathBuf {
     let p = s.tmp.path().join(name);
+    // AB-1307: exec comes long after this write; left as `fs::write`.
     std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
     p
 }
@@ -987,6 +988,7 @@ async fn a_failed_backup_push_sends_the_head_to_the_side_branch() {
     advance_main(&s);
     let hook = s.remote.join("hooks/update");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    // AB-1307: exec comes long after this write; left as `fs::write`.
     std::fs::write(
         &hook,
         "#!/bin/sh\ncase \"$1\" in *-replaced) echo refused >&2; exit 1;; esac\n",
@@ -4492,6 +4494,7 @@ fn install_husky(s: &Setup, user_hook: &str) {
     let husky = s.repo.join(".husky");
     std::fs::create_dir_all(husky.join("_")).unwrap();
     let write = |p: std::path::PathBuf, body: &str| {
+        // AB-1307: exec comes long after this write; left as `fs::write`.
         std::fs::write(&p, body).unwrap();
         std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     };

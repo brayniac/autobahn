@@ -2174,7 +2174,16 @@ mod sender_tests {
         }
         std::fs::create_dir_all(&long).unwrap();
         let bin = long.join("sleeper");
-        std::fs::copy("/bin/sleep", &bin).unwrap();
+        // Copied by a `cp` child: `std::fs::copy` would leave a write
+        // descriptor open in this multi-threaded test process, where a child
+        // forked by another test thread can inherit it and make the exec
+        // below fail with ETXTBSY (AB-1281, AB-1307).
+        let st = std::process::Command::new("cp")
+            .arg("/bin/sleep")
+            .arg(&bin)
+            .status()
+            .unwrap();
+        assert!(st.success(), "cp: {st}");
         let mut child = std::process::Command::new(&bin).arg("20").spawn().unwrap();
         // On Linux with glibc, spawn uses posix_spawn, whose CLONE_VM|CLONE_VFORK
         // child releases this process inside execve, before the child switches

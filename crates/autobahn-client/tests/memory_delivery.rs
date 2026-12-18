@@ -245,6 +245,7 @@ fn fake_binary(s: &Setup, subdir: &str, name: &str) -> PathBuf {
          git commit -q -m 'work'\n\
          printf '## Goal\\nDone.\\n## Done\\nWorked.\\n## Decisions (and why)\\nNone.\\n## Ruled out\\nNone.\\n## Left to do\\nNone.\\n## Open questions\\nNone.\\n## How to verify\\nNone.\\n' > {HANDOFF_FILE}\n"
     );
+    // AB-1307: exec comes long after this write; left as `fs::write`.
     std::fs::write(&p, body).unwrap();
     #[cfg(unix)]
     {
