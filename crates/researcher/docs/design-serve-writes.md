@@ -172,10 +172,17 @@ writes its files, then sends the rows in one request:
   land, the next digest reports those flags again; a flag reported twice is
   better than a flag recorded as reported that is in no file.
 
-A digest of more than 20,000 rows (about 2 MiB of JSON, under `MAX_LINE`)
-fails before it writes any file, with an error that says to run that one
-digest with `RESEARCHER_WRITES=direct`. A digest that large means weeks of
-flags unreported; it is rare enough to handle by hand.
+"Retries used up" here means at least one attempt had an unknown outcome.
+If every attempt was refused unwritten (`database`, or a connect that
+failed with `WouldBlock`), nothing was recorded: that is a definite
+refusal, and the files are removed.
+
+`digested.record` is exempt from `MAX_ROWS` and from the client's split at
+1,000 rows or 1 MiB (see "Limits"); its own cap is 20,000 rows, about
+2 MiB of JSON, under `MAX_LINE`. A larger digest fails before it writes any
+file, with an error that says to run that one digest with
+`RESEARCHER_WRITES=direct`. A digest that large means weeks of flags
+unreported; it is rare enough to handle by hand.
 
 ## Protocol
 
@@ -253,7 +260,8 @@ minute.
 
 ### Limits
 
-- `MAX_ROWS` stays 1,000 rows per request and `MAX_LINE` stays 4 MiB.
+- `MAX_ROWS` stays 1,000 rows per request, for every operation but
+  `digested.record`, and `MAX_LINE` stays 4 MiB.
 - The client splits a write over 1,000 rows, or whose JSON is over 1 MiB,
   into several requests, each in its own transaction and with its own
   `id`. 1 MiB leaves room under `MAX_LINE` for a row whose author list runs
@@ -267,7 +275,8 @@ minute.
   to 10,000 papers (`stream::MAX_LIMIT`); an RSS day goes in one
   `upsert_papers` call today. A fetch killed between chunks leaves papers
   with no harvest row or cursor, which the next fetch writes again.
-- `digested.record` is never split; see "The digest's rows and files".
+- `digested.record` is never split and takes up to 20,000 rows; see "The
+  digest's rows and files".
 - `MAX_CONNECTIONS` goes from 8 to 32. A write connection is short-lived,
   but during a stall each waiting client holds one. A claims connection
   lasts a judge run and counts against the 32; at most 16 connections may
@@ -302,8 +311,11 @@ the next, so a `serve` that comes back during a run takes the next write.
 | reply `invalid`, `storage` or an unknown kind, a malformed reply, any other connect error (`EACCES`) | permanent | the write fails |
 | reply `conflict` | operation's answer | returned to the caller |
 
-A path too long to bind means no `serve` can listen on it: `Listener::start`
-fails to bind the same path. `std`'s `UnixStream::connect` returns
+A path too long to bind means no `serve` can listen on it. `Listener::start`
+binds `<socket>.<pid>` and renames it (`bind_private`), so a path within a
+few bytes of the limit also fails there; `serve` then warns and runs with
+no write socket, and clients find `NotFound`. For a path too long to
+connect, `std`'s `UnixStream::connect` returns
 `InvalidInput` for it, which today's `Writer::write` already treats as a
 reason to write directly (every error but `NotFound` and
 `ConnectionRefused` falls back there, with a warning). The client checks
@@ -359,9 +371,15 @@ the budget is gone. On the direct path (no `serve`) `set_task_ref` keeps
 
 A budget alone does not keep a post run inside the unit's 10 min
 `TimeoutStartSec` (`researcher-post.service`): a run of fast writes and slow
-autobahn calls could still start a pair late. So `run_post` also has a
-deadline, `POST_DEADLINE`, 3 min after it starts: no pair starts after it,
-and no write but `posted.set_task_ref` starts an attempt after it. The
+autobahn calls could still start a pair late. So `match post` also has a
+deadline, `POST_DEADLINE`, 3 min after the process starts (an `Instant`
+taken first thing in `main`, so opening the database, the post lock and
+loading profiles count): no pair starts after it, and no write but
+`posted.set_task_ref` starts an attempt after it. The deadline applies on
+the direct path too; the write budget applies through `serve`, since a
+direct write is bounded by its 30 s busy timeout. Both run on `Instant`,
+not on `run_post`'s injectable `clock`, which keeps stamping rows; tests
+shorten them through `PostPlan` fields. The
 bound, with each attempt at most 60 s and each autobahn call at most 60 s
 (`TIMEOUT` in `autobahn.rs`):
 
@@ -377,8 +395,9 @@ bound, with each attempt at most 60 s and each autobahn call at most 60 s
   unchanged and the next run finds the task already at priority 2.
 
 So no run can be cut by the unit between `create_task` and
-`set_task_ref`. The 1 min left covers opening the database and reading the
-candidates, before `run_post` starts its clock. A pair not started by the
+`set_task_ref`. The 1 min left covers `post.sh` before the binary starts,
+including its `instance get post-from`, whose own database open can wait
+up to the 30 s busy timeout. A pair not started by the
 deadline is posted by the next run, 2 minutes later.
 
 `match feedback` needs no deadline: each task's answer is one write, and a
@@ -478,7 +497,10 @@ practice.
   every write finds no socket and is written directly, at the cost of one
   failed `connect` per write. The first is logged at info level with the
   socket path, once per run. A judge started then takes the exclusive judge
-  lock (see "No `serve` listening").
+  lock (see "No `serve` listening"). A direct write keeps today's 30 s
+  busy timeout and fails as a direct write fails today: several commands
+  writing directly at once during a `serve` gap can still meet
+  `database is locked`.
 - `serve` restarting: `serve` handles no signal, so `systemctl stop` or
   `restart` kills it and its socket file stays. Writes in the gap get
   `ConnectionRefused` and go directly; a write in flight when it stopped
@@ -491,6 +513,9 @@ practice.
   refused connect: its start probe retries `ConnectionRefused` for 60 s
   (see "No `serve` listening"). `NotFound` is immediate: no socket file
   means no `serve` has run on this database since it was last removed.
+  A `serve` stopped by hand leaves its socket file, so on such a host every
+  judge start waits those 60 s; a backfill there should set
+  `RESEARCHER_WRITES=direct`, which skips the probe.
 - A request queued in a `serve` that is killed is not written; its client
   sees the connection close, retries, and writes directly if the socket is
   refused by then. If `serve` gains a clean stop, it must answer or drop
@@ -504,7 +529,8 @@ practice.
 - `serve` up but stalled: writes wait and retry up to `RETRY_FOR`, then fail
   as in the table above. Claims are answered from memory and keep working.
 
-Apart from the judge's start probe, the timer commands never wait for a
+Apart from the judge's start probe and a claims judge's reconnect (see
+"The claims connection closes"), the timer commands never wait for a
 `serve` to appear: with no socket, they write directly at once.
 
 ## How `serve` writes
@@ -516,7 +542,7 @@ queue:
 - Connection threads parse and check a request, look up its `id`, and put
   it on the queue. Each write connection carries one request and its thread
   waits for the reply, so the queue never holds more than `MAX_CONNECTIONS`
-  requests; it has no limit of its own, and there is no "queue full"
+  live requests; it has no limit of its own, and there is no "queue full"
   refusal. `claims.*` requests touch no table and are answered by the
   connection thread from memory, never queued, so a stalled commit does
   not hold up claims.
@@ -533,7 +559,12 @@ queue:
   the writer has taken it, the outcome is not known yet, so the connection
   thread keeps waiting. The client times out at 60 s and retries with the
   same `id`; the retry becomes the request's waiter (see "Replays") and
-  gets the reply when the write ends. 45 s is under the client's 60 s
+  gets the reply when the write ends. The superseded connection thread is
+  told so, returns and closes its connection, so a retry during a stall
+  does not hold a second slot of `MAX_CONNECTIONS`. A retry that takes over
+  a request still queued starts a new 45 s from the takeover. Withdrawn
+  entries hold no connection; the writer drops them when it reaches them.
+  45 s is under the client's 60 s
   `REPLY_TIMEOUT`, so a client usually hears the refusal instead of timing
   out, and the writer does not spend time on requests whose clients have
   given up.
@@ -697,11 +728,22 @@ of its run, which frees them.
 
 ### The claims connection closes
 
+`serve` sends nothing on a claims connection but replies, so the judge
+learns that it closed by reading it. A watcher thread owns the read side:
+it reads replies and hands them to the main thread over a channel, and when
+the read returns end of file or an error it sets a shared `claims_lost`
+flag. Each worker checks the flag before it sends a model request and
+waits while it is set, so after a close no new request starts, and only
+the requests already in flight can duplicate another judge's. The main
+thread's wait in `run_jobs` becomes a `recv_timeout` of at most
+`FLUSH_AFTER` (5 s) even with an empty buffer (today it blocks in `recv`
+then), so it sees the flag within 5 s.
+
 When the claims connection closes or resets during a run, or a take on it
 gets no reply within `REPLY_TIMEOUT`, the judge's claims are gone (a
-`serve` restart, a killed `serve`). The judge stops sending model requests:
-its main thread waits, and its workers finish their current request and
-block. It opens a new claims connection and sends `claims.take` for the
+`serve` restart, a killed `serve`). The judge stops sending model requests
+as above, and its main thread opens a new claims connection and sends
+`claims.take` for the
 current slice's pairs not yet in the buffer or written, then resumes with
 what is granted; pairs now `held` by another judge move to the deferred
 list. Requests already in flight finish and are written, so a pair may be
@@ -750,8 +792,11 @@ because the judge that held them stopped without judging them. So:
    deferred pairs would fail too. It reports them as `held`.
 
 The judge logs, once a minute while it waits, how many pairs it is waiting
-for. The runs row's `total` still counts held pairs, so the runs page shows
-the run unfinished while it waits.
+for, and sends `runs.progress` each minute with its unchanged `done`, so
+the row's `updated_at` stays fresh and the runs page does not show it
+`abandoned` after `JUDGE_STALE_SECS` (30 min, `runs.rs`). The row's `total`
+still counts held pairs, so the page shows the run unfinished while it
+waits.
 
 ### Two verdicts for one pair
 
@@ -781,14 +826,16 @@ with two lock modes:
   probe. `ok` means claims work: it takes the lock shared
   (`File::try_lock_shared`) for the whole run. Shared holders do not
   exclude each other.
-- `NotFound`, or `schema` or `protocol`: it takes the lock exclusive
+- `NotFound`, `schema` or `protocol`, or `invalid` whose `error` starts
+  `protocol version` (a 0.9.6 `serve`): it takes the lock exclusive
   (`File::try_lock`), as today, and judges without claims.
 - `ConnectionRefused`: retried with the retry rule's backoff for 60 s
   before it counts as no `serve`, so a judge that starts while `serve`
   restarts does not hold the exclusive lock for its whole run. Then it
   takes the lock exclusive.
 - Another transient outcome is retried for 10 minutes; then the run fails
-  before its first request. `invalid` or `storage` fails it at once.
+  before its first request. Any other `invalid`, or `storage`, fails it at
+  once.
 - Either lock already held in a conflicting mode is an error at once, as
   today: `another judge run is using this database`.
 
@@ -816,7 +863,7 @@ This change raises `PROTOCOL` to 2 and does not raise `SCHEMA_VERSION`.
 | New client, `serve` older than 0.9.6 | no socket: written directly; a new judge takes the exclusive lock |
 | Later, a `SCHEMA_VERSION` raise with `serve` not restarted | `schema`: written directly, one warning |
 | `serve` started on a database at an older schema | exits; systemd starts it every 5 s until a command migrates the database (design-write-api.md, "Upgrades"); writes go directly until then |
-| Downgrade to 0.9.6 | the old `serve` and clients speak version 1; old judges take the lock exclusive. A new claims judge still running gets `protocol version 2, not 1` on its reconnect and stops |
+| Downgrade to 0.9.6 | 0.9.6's postinst does not restart units, so the version 2 `serve` runs until someone restarts it and answers the 0.9.6 clients' version 1 requests; after its restart, both sides speak version 1 and old judges take the lock exclusive. A new claims judge still running then gets `protocol version 2, not 1` on its reconnect and stops |
 
 Units are not restarted on upgrade today: `Cargo.toml` sets
 `restart-after-upgrade = false` for every unit, `researcher-serve`
@@ -852,7 +899,10 @@ a unit, so a backfill needs the variable in its own environment.
 names for the same switch, and win over `RESEARCHER_WRITES` for the judge.
 Today `--writes` has `default_value = "serve"` (`main.rs`), so it always
 has a value; task 2 makes it optional so `RESEARCHER_WRITES` can reach the
-judge. All three are removed once the new path has run a week on the VM.
+judge. `RESEARCHER_JUDGE_WRITES` and `--writes` are removed once the new
+path has run a week on the VM. `RESEARCHER_WRITES` stays: it is the way to
+write a digest over 20,000 rows, and to write directly while `serve` is
+broken.
 
 ## Showing it works
 
@@ -874,7 +924,10 @@ Prediction: 0 after, in the daily, post and feedback logs, with at least one
 day on which a backfill judge ran beside the daily run. A
 `database is locked` in a timer command's log after the change refutes the
 design: it means that command wrote directly while `serve` was listening,
-or its open did. `serve`'s per-write lines give the queue and commit times,
+or its open did. A direct write's failure is logged with the reason it
+went direct, so one made while no `serve` was listening (a restart gap)
+is told apart and does not refute it. `serve`'s per-write lines give the
+queue and commit times,
 and the clients' end-of-run lines give retries and direct writes.
 
 ## Implementation tasks
@@ -887,7 +940,10 @@ directly until a reboot), a researcher version after 0.9.6. Every task
 runs the gates: `cargo fmt --all -- --check`,
 `cargo clippy --locked --workspace --all-targets -- -D warnings` and
 `cargo test -p researcher`, and mutation-checks each new test (break the
-code it covers, see it fail, restore).
+code it covers, see it fail, restore). Every task changes `crates/*/src`, so
+per `AGENTS.md` each carries its own CHANGELOG entry and its own journal
+entry (or an update to this design's entry) and passes
+`.autobahn/pre-handoff`.
 
 ### 1. `serve`: protocol 2, the writer thread and the request-id cache
 
@@ -899,8 +955,8 @@ code it covers, see it fail, restore).
   request-id cache with a retry taking over as waiter, `MAX_CONNECTIONS`
   32, the per-write log line.
 - `Cargo.toml`: `restart-after-upgrade = true` for `researcher-serve`
-  only, and the comment above the units and the package's extended
-  description, which both say no unit is restarted by the package.
+  only, and the comment above `systemd-units`, which says no unit is
+  started or restarted by the package.
 
 Acceptance: `cargo test -p researcher --test write` passes, with new tests
 that send raw lines (`send_raw`) and each fail without the code they cover:
@@ -923,15 +979,26 @@ that send raw lines (`send_raw`) and each fail without the code they cover:
   `storage`;
 - an unknown `op` and an unknown `v` are `protocol`.
 
+And `cargo test -p researcher --lib write` passes with a unit test of the
+error mapping function: `SQLITE_BUSY`, `SQLITE_LOCKED` and
+`SQLITE_PROTOCOL` give `database`, `SQLITE_IOERR` and its extended codes,
+`SQLITE_FULL` and `SQLITE_CORRUPT` give `storage`.
+
 Existing tests that change, in `tests/write.rs`:
 
 - `a_batch_under_another_schema_is_refused_and_written_directly`: an
   unknown version is `protocol`, not `invalid`.
+- `one_row_request` builds `{"v": PROTOCOL, ...}` with no `op`; once
+  `PROTOCOL` is 2 it is a malformed version 2 request. It becomes an
+  explicit version 1 request (`"v": 1`), and every test that sends it
+  through `send_raw` keeps its assertion.
 
 And the package check, run in rack-ci or anywhere with `cargo deb`:
 `cargo deb -p researcher`, then `ar x <the .deb>` and
-`tar -xf control.tar.*` in an empty directory, and `postinst` try-restarts
-`researcher-serve` and no other unit. `dpkg-deb` is not needed, so the
+`tar -xf control.tar.*` in an empty directory; then
+`grep -c 'researcher-serve.service' postinst` is at least 1 on the restart
+line that cargo-deb generates, and `grep -E 'restart' postinst | grep -v
+researcher-serve` prints nothing. `dpkg-deb` is not needed, so the
 check also runs on a Mac with `cargo-deb` installed. `tests/package.sh`
 needs a disposable Debian VM (`DISPOSABLE_VM=1`), so the lead runs it
 before release, not the worker.
@@ -941,8 +1008,9 @@ before release, not the worker.
 - `write.rs`, client side: one function that sends an operation and
   applies the retry rule, with `RETRY_FOR`, `REPLY_TIMEOUT` and the backoff
   parameters settable by tests; a non-blocking connect with `WouldBlock`
-  classed transient; the attempt bounded as a whole; the socket path length
-  checked before connecting.
+  classed transient (`std` has no non-blocking connect, so this adds
+  `socket2` or `libc` as a dependency); the attempt bounded as a whole; the
+  socket path length checked before connecting.
 - Judge: verdicts and `runs.start`/`progress`/`finish` through it; the
   `fell_back` state removed; a failed progress update is a warning; no
   retry after a write has used up its retries (see "The retry rule").
@@ -967,7 +1035,10 @@ that each fail without the code they cover:
   directly;
 - a socket path longer than `sockaddr_un` allows: written directly, info
   level;
-- a progress update that fails does not end the run;
+- a progress update that fails does not end the run, and is sent once
+  (the test's `serve` counts `runs.progress` requests);
+- `RESEARCHER_WRITES=direct` makes the judge write directly with no
+  connect, and `--writes serve` wins over it;
 - `run start` through `serve` prints the id of the row `serve` wrote.
 
 Existing tests that change, in `tests/write.rs`:
@@ -989,13 +1060,17 @@ parses the id `run start` prints).
   thread from an in-memory map keyed by pair, each claim owned by a
   connection and dropped when it closes; claims connections exempt from
   `IDLE_TIMEOUT` and capped at 16; the 512-pair and 1,024-claim limits.
-- Judge: the claims connection and its start probe, with
-  `ConnectionRefused` retried for 60 s; the shared or exclusive
-  `<db>.judge-lock`; slices of 512 per chunk and per labels file, released
-  after their flush; the reconnect and re-take with the outcomes table;
-  deferred pairs and `CLAIM_WAIT` restarting when the deferred count
-  falls, skipped after `report.stopped`; the `held` count in the report
-  and the error.
+  `IDLE_TIMEOUT` becomes a `Listener` setting so tests can shorten it.
+- Judge: the claims connection, its watcher thread and `claims_lost`, and
+  its start probe, with `ConnectionRefused` retried for 60 s; the shared or
+  exclusive `<db>.judge-lock`; slices of 512 per chunk and per labels
+  file, released after their flush; the reconnect and re-take with the
+  outcomes table; deferred pairs and `CLAIM_WAIT` restarting when the
+  deferred count falls, skipped after `report.stopped`, with a progress
+  update each minute; the `held` count in the report and the error. The
+  probe window, the reconnect window and `CLAIM_WAIT` are fields of
+  `JudgePlan` that tests shorten; the tests run `judge::run_judge`
+  in-process, as `tests/write.rs` does today.
 - `write::upsert`: `ON CONFLICT ... DO NOTHING`, with `kept` in the reply.
 
 Acceptance: `cargo test -p researcher --test write` passes with new tests
@@ -1006,9 +1081,9 @@ that each fail without the code they cover:
   pair requested twice;
 - the same with two different models: both judge every pair and neither
   waits;
-- a judge killed while holding a slice (its process ends, so its claims
-  connection closes): a second judge over the same range takes those pairs
-  at its next pass, judges them and reports success;
+- a holder that dies while holding a slice (the test opens its own claims
+  connection, takes pairs, and closes it): a judge over the same range
+  takes those pairs at its next pass, judges them and reports success;
 - a holder that keeps its connection open and never judges: the second
   judge ends after a shortened `CLAIM_WAIT` with an error naming the held
   count, and its runs row is `failed`; a holder that releases a slice
@@ -1018,8 +1093,11 @@ that each fail without the code they cover:
 - `serve` restarted while two judges run: both reconnect, finish, and
   every pair is judged; a pair judged by both keeps the first verdict;
 - `serve` stopped for longer than a shortened 10 min while a claims judge
-  runs: the judge sends no model request after the stop, and its run ends
-  `failed`;
+  runs: the judge sends no model request after the stop beyond those in
+  flight, and its run ends `failed`;
+- a 17th claims connection's take is `invalid`, `16 judges hold claims`;
+- a start probe answered `protocol version 2, not 1` (a fake version 1
+  listener): the judge takes the lock exclusive and judges;
 - no `serve`: a judge takes the lock exclusive, and a second judge started
   while it runs fails with `another judge run is using this database`; a
   claims judge running makes a no-`serve` judge fail the same way;
@@ -1041,13 +1119,17 @@ found, now expects the first.
 - `match digest` refuses over 20,000 rows before writing a file, writes its
   files, then sends `digested.record`, removes the files after a definite
   refusal only when no attempt had an unknown outcome, and keeps them
-  otherwise; it waits up to 10 minutes for `<db>.digest-lock`.
+  otherwise; it waits up to 10 minutes for `<db>.digest-lock`, in a
+  function next to `mirror::lock_runs` with the wait as an argument.
 - The run budgets, counting all time in writes: 2 min for post, 10 min for
-  feedback; post's `POST_DEADLINE` of 3 min; `posted.set_task_ref` with its
+  feedback; post's `POST_DEADLINE` of 3 min from process start, on the
+  direct path too; the budget and deadline on `Instant`, as `PostPlan`
+  fields tests shorten; `posted.set_task_ref` with its
   own 180 s through `serve`, and `retry_busy` kept on the direct path.
 
-Acceptance: `cargo test -p researcher --test autobahn` and
-`cargo test -p researcher --lib digest` pass, with new tests (in
+Acceptance: `cargo test -p researcher --test autobahn`,
+`cargo test -p researcher --lib digest` and
+`cargo test -p researcher --lib mirror` pass, with new tests (in
 `tests/autobahn.rs`, where the fake autobahn server is, or in a shared
 `tests/common` module it is moved to) that:
 
@@ -1056,20 +1138,23 @@ Acceptance: `cargo test -p researcher --test autobahn` and
 - run `match post` against a listener that never answers, with a shortened
   run budget: the run stops once the budget is spent, and a pair whose
   `create_task` ran still gets its full `set_task_ref` retry;
-- run `match post` with a fake clock past a shortened `POST_DEADLINE`: no
-  pair starts after it, no `posted.prepare` is attempted after it, and a
-  pair whose `create_task` ran before it gets its `set_task_ref`;
+- run `match post` with a shortened `POST_DEADLINE` already passed after
+  the first pair: no pair starts after it, no `posted.prepare` is
+  attempted after it, and a pair whose `create_task` ran before it gets its
+  `set_task_ref`;
 - replay a `posted.insert` and a `feedback.record` after the `id` cache is
   cleared (a restarted listener): `same: true`, and a differing row is
   `conflict`;
 - refuse `digested.record` with `invalid` and find the digest files
   removed; time it out and find the files kept and the command failed;
   time out the first attempt, refuse the retry with `invalid`, and find the
-  files kept;
+  files kept; refuse every attempt with `database` until `RETRY_FOR`
+  passes, and find the files removed and the command failed;
 - a digest of 20,001 rows fails with the `RESEARCHER_WRITES=direct`
   message and writes no file;
-- run two `match digest` at once: both finish, the second after the first;
-  a lock held past a shortened wait fails with the lock error.
+- in `src/mirror.rs`, two threads taking the digest lock with the waiting
+  function: the second gets it after the first drops it; a lock held past
+  a shortened wait fails with `another digest run is using this database`.
 
 Existing tests that change: the tests in `tests/autobahn.rs` that build a
 `PostPlan` or call `run_feedback` (a new `writes` field or argument, set
@@ -1088,10 +1173,11 @@ the same argument; their assertions stay. The `retry_busy` test in
   operations, the wire row structs, and the splitting at 1,000 rows or
   1 MiB, with the stream cursor in the last chunk only.
 
-Acceptance: `cargo test -p researcher --test oai --test rss
---test atom_fetch --test stream` passes with a write listener on the test
-database, and `cargo test -p researcher --test write` passes with new tests
-that:
+Acceptance: the existing tests pass unchanged apart from the new `writes`
+field (set to `Target::Direct`):
+`cargo test -p researcher --test oai --test rss --test atom_fetch
+--test stream`. And `cargo test -p researcher --test write` passes with new
+tests, each with a write listener on the test database, that:
 
 - pull a stream page of 2,500 papers through `serve`: three requests, the
   cursor written by the last;
@@ -1114,8 +1200,7 @@ the tests that call `Db::upsert_records`, `Db::store_listed_sets` or
   when another judge holds `<db>.judge-lock`) and the backfill section
   (the lock held one day at a time, and a judge failing on the lock ending
   the walk), which become false; the unit comments;
-  `match judge --help` (the lock and `--writes` text in `main.rs`);
-  CHANGELOG entries for each task that has none.
+  `match judge --help` (the lock and `--writes` text in `main.rs`).
 - `scripts/backfill.sh`: the header paragraph that says a judge failing on
   the lock ends the walk and that the lock is released while each day's
   digest runs. The code that ends the walk on that error stays: a judge
@@ -1128,10 +1213,11 @@ the tests that call `Db::upsert_records`, `Db::store_listed_sets` or
 Acceptance: `bash crates/researcher/tests/scripts.sh` and
 `.autobahn/pre-handoff` pass,
 `cargo run -p researcher -- match judge --help` shows the shared and
-exclusive judge lock and the new `--writes` text, and
-`grep -n 'judge-lock' crates/researcher/README.md
-crates/researcher/docs/design-realtime.md crates/researcher/scripts/backfill.sh`
-shows no sentence that says a second judge fails while `serve` runs.
+exclusive judge lock and the new `--writes` text, and every line that
+`grep -n 'another judge run is using this database\|judge lock'
+crates/researcher/README.md crates/researcher/docs/design-realtime.md
+crates/researcher/scripts/backfill.sh` prints is in a sentence about a
+judge with no `serve` (the reviewer reads each hit).
 
 ## Open questions
 

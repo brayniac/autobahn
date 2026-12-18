@@ -259,6 +259,32 @@ answers:
 - `SQLITE_PROTOCOL` is `database`.
 - This entry was stale on post's budget and on when writes go direct.
 
+A fourth review (of b5f09fea, a fresh agent in the same session) found
+four blocking problems, all answered in the doc:
+
+- `digested.record` of up to 20,000 rows clashed with `MAX_ROWS` and the
+  1,000-row split; it is exempt from both.
+- Nothing told a judge its claims connection had closed, since it sends
+  only once a slice; a watcher thread reads the connection and sets a flag
+  every worker checks before a model request.
+- The start probe failed every judge against a 0.9.6 `serve`, which
+  answers `invalid` `protocol version 2, not 1`; that now takes the
+  exclusive lock.
+- Tasks 1 to 5 deferred their CHANGELOG entries to task 6 and named no
+  journal entry, which `.autobahn/pre-handoff` refuses; each task carries
+  its own.
+
+And smaller ones: `RESEARCHER_WRITES` stays after the week (it is the way
+out for a large digest); a judge waiting for held pairs sends a progress
+update each minute so the runs page does not mark it abandoned; a digest
+whose every attempt was refused unwritten removes its files; a
+superseded connection thread exits so retries do not pin connection
+slots; post's deadline runs on `Instant` from process start; a stopped
+`serve` costs each judge start 60 s, so a backfill there sets
+`RESEARCHER_WRITES=direct`; the existing `one_row_request` test helper,
+the non-blocking connect's dependency, and testable hooks for the claims
+tests are named in the tasks.
+
 ## Left to do
 
 - Implementation tasks 1 to 6 in the design; tasks 1 and 2 in one release.
