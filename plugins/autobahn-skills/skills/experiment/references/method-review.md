@@ -40,7 +40,20 @@ experiment id, a log line, a doc section, a timestamp.
    conclusion drawn from one run per arm is labelled as such.
 7. Conclusion. The conclusion follows from the measured numbers and the
    floor. Check it against the prediction: if the refuting result occurred,
-   the doc says so.
+   the doc says so. The conclusion states, for each compared metric, a result
+   claim in one of these forms, naming the experiment ids it rests on:
+   - `Significant: <metric> differs by <Y>; the noise floor is <X>.`
+   - `Indeterminate: <metric> differs by <Y>, within the noise floor of
+     <X>.`
+   - `Valid for <metric> comparison: <condition>.`, for example `Valid for
+     latency comparison: both servers sustained the open-loop throughput of
+     <X>.`, always paired with a `Significant` or `Indeterminate` claim about
+     the same metric.
+
+   `<X>` and `<Y>` carry units and the statistic (p50, p99, mean). A
+   `Significant` claim whose difference is within the floor fails, as does a
+   `Valid for` claim whose condition a run did not meet. A doc may state more
+   than these; it may not omit them.
 8. Comparison. If the task names an earlier measurement, the doc compares
    with it and each difference is explained or listed as open.
 9. Scope. If the result calls for a code change, it was filed as a new task
@@ -57,7 +70,9 @@ attempt gets every item.
 
 Verdict: `accept` when every item passes; `reject` otherwise, with each
 failing item, what would fix it, and whether it needs new runs or only a
-corrected doc.
+corrected doc. Record each result claim from item 7 as a claim of the review,
+in the doc's words, with `supported` and the evidence, so its prefix
+(`Significant:`, `Indeterminate:`, `Valid for`) can be counted.
 
 Do not review style. Do not propose further experiments unless an item
 fails without them.
