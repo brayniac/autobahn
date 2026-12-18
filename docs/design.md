@@ -8371,7 +8371,7 @@ what holds now; where it says "prompt", the profile is an instruction.
 | `tracker` | The autobahn server only. | None. | No shell, no file tools. | `triage_worker_problems` (`crates/autobahn-client/src/maintain/mod.rs`), for a `claude-code` maintain worker only. Dispatch does not run that check, and a pi or local-model worker cannot be checked. |
 | `worktree` | autobahn-client (worker guard on), autobahn server. | Commits in its worktree; the supervisor pushes the task branch after exit. No `gh` writes. | Its worktree, `CARGO_TARGET_DIR`, temp. Cloud, ssh and `gh` credentials removed (AB-87). Own git config and stash; signals only to its own processes (AB-1127). | Prompt. |
 | `worktree_lab` | As `worktree`, plus SystemsLab. | As `worktree`. | As `worktree`, plus the SystemsLab login. | Prompt. |
-| `integrate` | As `worktree`, with a held autobahn token the server's `review_attempt` and `record_review` refuse (`can_review` off) and whose `complete_task` is refused (below). | Commits in its worktree; the supervisor pushes `task/<ref>` after exit, as for `worktree`. `gh` read, `gh pr create`, `gh run rerun`; no push, no merge. | As `worktree`, plus a fine-grained GitHub token with Pull requests: write and Actions: write and no Contents: write, on the owner's merge list. | Not built. |
+| `integrate` | As `worktree`, with a held autobahn token the server's `review_attempt` and `record_review` refuse (`can_review` off) and whose `complete_task` is refused (below). | Commits in its worktree; the supervisor pushes `task/<ref>` after exit, as for `worktree`. `gh` read, `gh pr create`, `gh run rerun`; no push, no merge. | As `worktree`, plus a fine-grained GitHub token with Pull requests: write, Actions: write, the reads listed below, and no Contents: write, on the owner's merge list. | Not built. |
 
 The `tracker` profile is not read-only: the autobahn server's `write_doc` has
 no held-actor check (`crates/autobahn-server/src/service/docs.rs`), so an
@@ -8382,20 +8382,29 @@ paper, a GitHub issue) therefore gets `no_tools` where the work allows it.
 The `integrate` job does not push. A GitHub token that can push a branch
 needs Contents: write, and that permission can also push to `main` and merge
 a pull request; this repository's `main` has no branch protection and no
-ruleset that would refuse it (`gh api repos/<owner/name>/rulesets` returns
-`[]`, checked on 2026-12-17). So the supervisor pushes the task branch after
-the job exits, with its own credentials, as it does for `worktree`, and the
-job's token has only Pull requests: write (for `gh pr create`) and Actions:
-write (for `gh run rerun`). Unchecked: I have not confirmed that `gh pr
-create` works with a fine-grained token without Contents: write, or that
-merging is refused to such a token; stage B checks both with a throwaway
-repository before the profile ships. If either fails, the alternative is a
-ruleset on the target branch that restricts updates to the owner, made part
-of the profile.
+ruleset that would refuse it (`gh api repos/brayniac/autobahn/rulesets`
+returns `[]`, checked on 2026-12-17). So the supervisor pushes the task branch
+after the job exits, with its own credentials. For an `integrate` job it
+pushes only a fast-forward of `task/<ref>`: the `Replace` plan it uses for
+`worktree` (a `--force-with-lease` push when the remote branch is still at the
+job's base, `choose_push` in `crates/autobahn-client/src/dispatch.rs`) would
+let a rebase replace the PR's history. Any other head goes to the side branch,
+and the task is released to `review` with a note for the lead. The job's token
+has Pull requests: write (for `gh pr create`), Actions: write (for `gh run
+rerun`), and read access to metadata, contents, commit statuses and checks.
+Actions: write also allows `workflow_dispatch`, so a repository on the merge
+list with a dispatchable workflow that has `contents: write` gives the token
+no Actions: write. Unchecked: I have not confirmed these permission names,
+that `gh pr create` works with a fine-grained token without Contents: write,
+or that merging is refused to such a token; stage B checks them with a
+throwaway repository before the profile ships. If one fails, the alternative
+is a ruleset on the target branch that restricts updates to the owner, made
+part of the profile.
 
-`release_operator` uses `integrate` plus a tag push that the supervisor does
-after exit, so its job's token also lacks Contents: write, and only on a
-release task whose approval is recorded (below). The Security Auditor uses
+`release_operator` is used only on a release task whose approval is recorded
+(below). It uses `integrate`, so its job cannot push a tag either. The tag is
+pushed after the merge, at the merged commit on the base, by the lead; stage 9
+builds that step into the release skill. The Security Auditor uses
 `tracker`, and runs scanners (`cargo audit`, `npm audit`) only in a
 disposable rack guest with no credentials, never on a live host.
 
@@ -8412,7 +8421,7 @@ disposable rack guest with no credentials, never on a live host.
 | `experimenter` | `worktree_lab` | Handoff, experiment doc | per task |
 | `perf_engineer` | `worktree_lab` | Handoff; held experiment tasks | per task |
 | `planner` | `tracker` | Edits task text with a held token, so the edit is proposed until accepted ("Intake gate") | session model |
-| `release_operator` | `integrate` plus tag push | Notes on the release task | session model |
+| `release_operator` | `integrate`; the lead pushes the tag after the merge | Notes on the release task | session model |
 | `auditor` | `worktree` | Handoff, audit doc, held tasks | session model |
 | `blind_reader` | `read_only` | Nothing; findings go to the caller | smaller model |
 
@@ -8542,8 +8551,8 @@ working without the new columns.
    role").
 3. `reviews.scope` (`attempt` or `sync`; NULL reads as `attempt`) and
    `reviews.head_sha` (nullable). A sync review is recorded against the accepted
-   attempt in stage A, and against the `integrator` attempt that pushed the sync
-   in stage B, because `record_review`, like `review_attempt`
+   attempt in stage A, and against the `integrator` attempt whose sync the
+   supervisor pushed in stage B, because `record_review`, like `review_attempt`
    (`service/training.rs`), takes an attempt id; it is not a judgement of either
    attempt.
 
@@ -8982,13 +8991,12 @@ What it owns, for one task whose attempt has an accepted review:
    reviewer`, `scope: sync` and its `head_sha`. The tier comes from a check the
    lead's client runs, the same one `record_merge` uses for `commits`: a new
    autobahn-client tool, `sync_tier`, given the reviewed head and the synced
-   head. The Integrator may report the tier it expects; the lead uses the
-   tool's answer, so an Integrator cannot lower the tier of its own sync's
-   review. List the commits with `git rev-list --first-parent <reviewed
-   head>..<synced head>`, so the base's own commits brought in by a merge are
-   not listed. For a merge of the base, list the paths where its tree differs
-   from `git merge-tree --write-tree` of its parents; a conflicted file is in
-   that list, because
+   head. The Integrator may report the tier it expects; the lead uses the tool's
+   answer, so an Integrator cannot lower the tier of its own sync's review. List
+   the commits with `git rev-list --first-parent <reviewed head>..<synced
+   head>`, so the base's own commits brought in by a merge are not listed. For a
+   merge of the base, list the paths where its tree differs from `git merge-tree
+   --write-tree` of its parents; a conflicted file is in that list, because
    `merge-tree` writes it with conflict markers (and exits 1). For any other
    commit, list the paths it changed. If every listed path is a mechanical file
    (above), and a listed `Cargo.lock` resolves no version absent from its
@@ -9109,11 +9117,16 @@ Where it runs, in stages:
   list it. So the server also refuses `complete_task` to the actor, through
   another new per-actor flag, `can_complete` (default 1; `token-create
   --no-complete` creates an actor with it at 0, and an admin command sets it),
-  and the profile's actor has it at 0. `release_task` to `blocked` or `review`
-  is then the only way the job's lease ends, which the CI park below uses. The
-  flag is separate from `can_review` because the maintain triage worker is a
-  held actor that may complete a task it leased (the comment in
-  `complete_task`), and its actor may also be in `attempts`.
+  and the profile's actor has it at 0. The job's lease then ends by
+  `release_task` (the supervisor releases to `blocked` for the CI park below,
+  or to `review`), by expiry, or by a forced release by the lead; none of these
+  marks the task done. The flag is separate from `can_review` because the
+  server allows a held actor with a lease to complete a task (the comment in
+  `complete_task` names the maintain triage worker), and a later flow could use
+  that; no current caller does: the maintain skill tells the triage worker not
+  to call `complete_task`
+  (`plugins/autobahn-skills/skills/maintain/SKILL.md`), and the supervisor
+  calls only `release_task`.
 
   The `review_attempt` and `record_review` refusal is a new per-actor flag,
   `can_review`, handled as `can_accept` is (AB-155, migration 0014). A new
@@ -9125,7 +9138,7 @@ Where it runs, in stages:
   token recording a review), so the condition could remove reviewers. Worker
   tokens created by `token-create --worker` that have not recorded an attempt
   keep the flag after the migration; the stage 8 release notes list every actor
-  with `can_accept = 0` and no attempt, for the owner to set the flag on with
+  with `can_accept = 0` and no attempt, for the owner to turn the flag off with
   the admin command, and the pre-spawn check below refuses such a worker until
   then. `token-create --worker` creates an actor with it at 0, `record_attempt`
   sets it to 0 for the recording actor, an admin command beside `actor-accept`
@@ -9149,34 +9162,48 @@ Where it runs, in stages:
   differs after the run finishes. Unchecked: I have not confirmed that a rack-ci
   rerun posts a new status for the same sha and context rather than leaving the
   old one; if it does not, a rerun park on a commit status is refused as stale,
-  and the job reports to the lead instead. A job that has just synced cannot
-  name a run, because its commit is pushed by the supervisor after it exits; it
-  ends with `autobahn-park: ci <owner/name>@<sha> new`, which the resume pass
-  treats as complete once at least one check run or commit status exists on the
-  sha and none is pending. A check that registers later than the others is seen
-  by the resumed job, which parks again on it with its id. Today the supervisor
-  reads park lines only from a job dispatched with the experiment prompt
-  template; any other job's park lines are text (`release_after_finish`,
-  `crates/autobahn-client/src/dispatch.rs`). Stage B makes it read `ci` lines
-  from a `role: integrator` job and release the task to `blocked`, as an
-  experiment park does. The resume pass lists only `blocked` tasks labelled
-  `experiment` (`experiment.rs`); stage B extends it to `blocked` tasks whose
-  latest handoff has `ci` lines, and re-dispatches them with `role: integrator`
-  and the `[roles.integrator]` worker when every parked run is complete: for a
-  GitHub Actions id, `gh api repos/<owner/name>/actions/runs/<run
-  id>/attempts/<attempt>` reports `status: completed`; for a commit status, the
-  newest status for that context on the sha (`gh api
-  repos/<owner/name>/commits/<sha>/statuses`, first entry with that `context`)
-  is not `pending`. Steps 4 and 7 stay with the lead's client: the lead records
-  the sync review when the stage B job that pushed the sync ends (the task is
-  then `blocked` with a `ci` park, and the `lead-resume` change in stage 10
-  lists it as an Integrator item), and merges after the resumed job reports
-  green. Each stage B attempt is an `integrator` attempt, and its sync review is
-  recorded on that attempt with `scope: sync`, so the worker attempt's reviews
-  do not change. The resume pass runs only for projects in client.toml's
-  `[resume.projects]`; in any other project the lead dispatches the resumed job,
-  and stage B is enabled per project by that list. Stage B waits on AB-87 for
-  the profile.
+  and the job reports to the lead instead. On a repository whose CI is rack-ci,
+  such as this one, the job cannot rerun at all: a commit status has no rerun
+  through the GitHub API, and a rack-ci rebuild is the rack owner's step. There
+  the job reports an infrastructure failure to the lead, who asks the rack
+  owner. A job that has just synced cannot name a run, because its commit is
+  pushed by the supervisor after it exits. It ends with `autobahn-park: ci
+  <owner/name> new`, with no sha; the supervisor writes the sha it pushed (the
+  handoff's `code.commit`) into the line, because its own `wip` commit of
+  uncommitted files can change the tip. If the push failed or went to a side
+  branch, the supervisor releases to `review` with a note, not to `blocked`. The
+  resume pass treats a `new` line as complete once at least one check run or
+  commit status exists on the sha, the newest status for each context is not
+  `pending` (older statuses stay on the commit), and no check run is queued or
+  in progress. A check that registers later than the others is seen by the
+  resumed job, which parks again on it with its id. Every `ci` park has a
+  deadline, `[resume].ci_park_hours` (default 6) after the park; at the deadline
+  the resume pass writes a note for the lead, as it does after `MAX_TRIES`
+  failed dispatches, and does not dispatch. The deadline covers a sha that gets
+  no CI: per the rack-ci skill's documentation, opening a PR on a head already
+  pushed starts no rack-ci build, so a stage B job that only ran `gh pr create`
+  waits until the deadline. Today the supervisor reads park lines only from a
+  job dispatched with the experiment prompt template; any other job's park lines
+  are text (`release_after_finish`, `crates/autobahn-client/src/dispatch.rs`).
+  Stage B makes it read `ci` lines from a `role: integrator` job and release the
+  task to `blocked`, as an experiment park does. The resume pass lists only
+  `blocked` tasks labelled `experiment` (`experiment.rs`); stage B extends it to
+  `blocked` tasks whose latest handoff has `ci` lines, and re-dispatches them
+  with `role: integrator` and the `[roles.integrator]` worker when every parked
+  run is complete: for a GitHub Actions id, `gh api
+  repos/<owner/name>/actions/runs/<run id>/attempts/<attempt>` reports `status:
+  completed`; for a commit status, the newest status for that context on the sha
+  (`gh api repos/<owner/name>/commits/<sha>/statuses`, first entry with that
+  `context`) is not `pending`. Steps 4 and 7 stay with the lead's client: the
+  lead records the sync review when the stage B job whose sync the supervisor
+  pushed ends (the task is then `blocked` with a `ci` park, and the
+  `lead-resume` change in stage 10 lists it as an Integrator item), and merges
+  after the resumed job reports green. Each stage B attempt is an `integrator`
+  attempt, and its sync review is recorded on that attempt with `scope: sync`,
+  so the worker attempt's reviews do not change. The resume pass runs only for
+  projects in client.toml's `[resume.projects]`; in any other project the lead
+  dispatches the resumed job, and stage B is enabled per project by that list.
+  Stage B waits on AB-87 for the profile.
 
 Stage A succeeds if, over two weeks against the four weeks before it, the
 combined cost per merged task does not rise by more than the week-to-week
@@ -9289,19 +9316,17 @@ reports how many it left out. It reads both per flag: the note from
 `get_task`'s history, the rows from `task_usage`, whose `by_role` gains,
 for `researcher`, the `source_ref` of each external row.
 
-Leaving out deep-read flags alone would bias the sample. Without the flag
+Leaving out deep-read flags alone would bias the sample: without the flag
 pass the deep read takes the newest strong flags, so the strong flags left
 for the draw would be the older ones and those past the cap, and task 7's
-result decides whether the flag pass ships. So the deep read skips a fixed
-holdout: a flag whose ref's SHA-256, read as an integer, is 0 modulo 4 is
-never deep-read, with or without the flag pass. The draw takes its strong
-(priority 2) flags from the holdout only, and its weak flags as before
-(weak flags are deep-read only with the flag pass, which ships after the
-draw). The hash does not depend on a flag's age or content, so the strong
-flags drawn are a random sample of strong flags. The draw keeps the
-proportions of strong and weak flags of all open flags, and reports its
-figures by priority as well as pooled. The cost is that one strong flag in
-four gets no deep read and the lead reads it as today.
+result decides whether the flag pass ships. So deep reads on open flags do
+not start until task 7's draw is made, or task 7 is closed without one. The
+draw then finds no deep-read flag, and reports that count as a check. A
+holdout of flags that deep reads skip was considered and dropped: on
+2026-12-17, 55 of the 500 proposed `research-flag` tasks `search_tasks`
+returned were strong, and 8 of those fell in a one-in-four holdout by hash of
+the ref, too few for the draw's strong share. The cost of the
+wait is that no open flag gets a deep read until the draw.
 
 The lead answers as today; the intake gate keeps a trusted reader on every
 accept. The lead step reads flags with `search_tasks` and
@@ -9451,24 +9476,26 @@ where noted.
    changing the worker's accept. Independent of 3 and 4.
 6. Researcher: external usage from the judge; the text route in `researcher
    serve`; the deep-read client command, with both selection rules in
-   "Researcher", its holdout and its runs on answered sample flags; the draw's
-   exclusion of deep-read flags and its strong flags taken from the holdout.
+   "Researcher", its runs on answered sample flags, and its wait for task 7's
+   draw; the draw's exclusion of deep-read flags.
    Depends on 1. The flag pass itself is task 9 of "Implementation tasks to
    file" under "Research flags", which runs only if task 7 there meets its bar.
-   This stage does not wait for it: the deep read starts with the rule for no
-   flag pass, and switches when the flag pass ships. The flag pass's external
+   This stage does not wait for the flag pass: once task 7's draw is made, the
+   deep read starts with the rule for no flag pass, and switches when the flag
+   pass ships. The flag pass's external
    usage is added to task 9 if that runs.
 7. Experimenter host time in the resume pass, after confirming which fields
    SystemsLab's experiment API returns. Depends on 1.
 8. Integrator stage B (headless, CI park, and the resume pass extended to `ci`
-   park lines with run ids and attempts), and the `integrate` profile's four
-   limits: a GitHub token without Contents: write, with the supervisor pushing
-   the branch; `can_review` off; a held actor; and `complete_task` refused to
-   it.
-   Depends on 3, its criterion, 10 and AB-87.
+   park lines with run ids and attempts, `new` lines and the park deadline),
+   and the `integrate` profile's four limits: a GitHub token without Contents:
+   write, with the supervisor pushing only a fast-forward of the branch;
+   `can_review` off; a held actor; and `complete_task` refused to it. Depends
+   on 3, its criterion, 10 and AB-87.
 9. Planner, Release Operator, Auditor, Blind Reader, Performance Engineer
    and Security Auditor: a prompt template and a `[roles.*]` default each;
-   one task per role, in the order the owner chooses. Depend on 1 for
+   one task per role, in the order the owner chooses. The Release Operator's
+   task includes the lead's tag push after the merge. Depend on 1 for
    accounting only.
 10. `lead-resume` skill: step 4's "later job or attempt" skip counts only
     `worker` jobs and attempts, and a finished `integrator` job is handled

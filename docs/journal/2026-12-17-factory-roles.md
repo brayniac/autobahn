@@ -65,6 +65,21 @@ is not recorded in autobahn at all.
   `lead_usage` row plus `scope: sync` reviews) and median merge latency,
   each against its spread over the four weeks before. An `integrator` share
   under 10% is a NO-GO for the headless stage B.
+- Stage B's job does not push: a GitHub token that can push needs Contents:
+  write, which can also push to `main` and merge, and this repository's `main`
+  has no protection or ruleset. The supervisor pushes only a fast-forward;
+  the job's token has Pull requests and Actions write. Reopen if a ruleset
+  restricting `main` to the owner is put on every repository on the merge
+  list.
+- A new `can_complete` flag off for the `integrate` actor: a held actor with
+  the lease may call `complete_task` (`service/tasks.rs`), which would mark
+  a task done with its PR unmerged. Separate from `can_review` because the
+  server allows a held lease holder to complete, and a later flow may use it.
+- The sync review's tier comes from a lead-side client tool, `sync_tier`, so
+  the Integrator cannot lower the tier of its own sync's review.
+- Deep reads on open flags wait for the agreement draw (task 7 of "Research
+  flags"), so the draw's sample of strong flags is not biased toward older
+  ones. Reopen if task 7 is closed without a draw.
 
 ## Ruled out
 
@@ -83,18 +98,33 @@ is not recorded in autobahn at all.
   reading. Reopen for the watch-and-merge half if stage A shows most Integrator
   cost is polling.
 
+- A holdout of flags that deep reads skip, so the draw could run after deep
+  reads: on 2026-12-17, 8 of 55 strong flags fell in a one-in-four holdout,
+  too few for the draw. Reopen if strong flags grow several-fold.
+- Echoing `role` and `scope` from `review_attempt` so a client could detect a
+  server that dropped them: the wrong row would already be stored and no
+  call changes a stored review; `record_review` is refused as unknown
+  instead.
+- A `method` field in `record_merge`: no KPI read it, and a parent count
+  cannot tell squash from rebase.
+- Setting `can_review = 0` for every `can_accept = 0` actor in the
+  migration: `actor-accept` can set that on any actor, including held
+  reviewers. Reopen if the server records which actors `token-create
+  --worker` made.
+
 ## Review findings
 
-Fresh-agent reviews of 66aaef9c through 2a61046e and two lead reviews (of
-779a6062 and 81e095f2) each returned "fix first"; every finding was taken.
+Eleven fresh-agent reviews (of 66aaef9c, 7e213eba, 99f6a08f, 779a6062,
+3d696e67, 4a3a334a, ad415be5, 46ca7d21, 2a61046e, 81e095f2 and cad05fc3;
+those of 779a6062 and 81e095f2 were the lead's) each returned "fix first";
+every finding was taken.
 What they changed in the design:
 
 - Deep read: a unit on the flag task run by the client with `no_tools`, not a
   dispatched job (proposed tasks cannot be claimed, and `write_doc` has no
   held check, so `tracker` is not read-only). It skips open
-  `agreement-sample` flags, and a fixed holdout (one strong flag in four, by
-  hash of the ref) so the agreement draw's strong flags are a random sample;
-  the draw also leaves out deep-read flags and reports by priority.
+  `agreement-sample` flags, and on open flags it waits for the agreement
+  draw, so the draw's strong flags are not biased toward older ones.
 - Accounting: an Integrator subagent's spend carries an explicit `task_id`;
   `external_usage` rows that collide in a project merge are summed; sync and
   security reviews go through a new `record_review`, which older clients and
@@ -108,15 +138,19 @@ What they changed in the design:
   when `gh` fails, and skips with a warning when there is no PR.
 - Stage B limits, which an earlier revision wrongly said the worker guard
   provided (it covers only autobahn-client's own tools): a GitHub token
-  without Contents: write, with the supervisor pushing the branch; a new
+  without Contents: write, with the supervisor pushing only a fast-forward of
+  the branch; a new
   `can_review` flag off; a held actor; and a new `can_complete` flag off,
   because a held actor holding the lease may otherwise call `complete_task`.
   The `can_review` migration covers actors in `attempts` only, as migration
   0014 did, so held reviewers keep it.
 - CI parks: a GitHub Actions id is `<run id>/<run attempt>`, a commit status
   park names the context and resumes on its newest status, a job that has
-  just synced parks with `new`, and the supervisor and resume pass read `ci`
-  lines from integrator jobs.
+  just synced parks with `new` and the supervisor fills in the pushed sha,
+  every park has a deadline, and the supervisor and resume pass read `ci`
+  lines from integrator jobs. On rack-ci the job cannot rerun and reports to
+  the lead.
+- The release tag is pushed by the lead after the merge, not by the job.
 - Security gate: advisory phase holds triggered changes at T2, then blocking.
 - Stage A criterion: all `lead_usage` rows plus `scope: sync` reviews, with
   latency judged against its own spread.
