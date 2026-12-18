@@ -12,8 +12,10 @@ package when that version is new.
 - researcher (the release after 0.9.6): installing the package restarts
   `researcher-serve` if it is running, so it runs the new binary without a
   `systemctl restart researcher-serve` by hand. It restarts no other unit, and
-  still enables and starts none. A judge run in flight keeps its old binary
-  and sends its batches to the restarted `serve`, which takes them.
+  still enables and starts none. A judge run in flight keeps its old binary,
+  and the restarted `serve` takes its batches. If it sends one while `serve`
+  is restarting, it writes that batch and the rest of its run directly; no
+  verdict is lost. The pages and `/stream` are down during the restart.
 
 ### Added
 

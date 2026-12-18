@@ -331,9 +331,17 @@ Decisions:
 - Two README sentences said the package never restarts a unit; they are
   corrected here rather than in task 6, because this change made them false.
 
-Verification: `cargo test -p researcher --test write` (seven new tests) and
-`cargo test -p researcher --lib write` (three new tests) pass; each new test
-was seen to fail with the code it covers broken (handoff of AB-1624).
+The review of 3e404b0d found no fault in what is written to the database.
+Fixed after it: a thread that panicked kept its connection's place, so 32
+panics would have closed every new connection (`Slot`; version 1 had this
+too); a write that did not get the lock was logged without its waits; and
+version 2's `schema` refusals, the connection limit and the 15 min eviction
+had no test.
+
+Verification: `cargo test -p researcher --test write` (ten new tests) and
+`cargo test -p researcher --lib write` (four new tests) pass. The review
+broke the code each of the first ten tests covers and saw each one fail. The
+four added after it were checked the same way.
 
 ## Left to do
 

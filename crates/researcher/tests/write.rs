@@ -3,7 +3,9 @@
 
 use researcher::db::{Db, SCHEMA_VERSION};
 use researcher::judge::{self, JudgePlan, JudgeReport, Prompt, Scope, Server};
-use researcher::write::{Listener, PROTOCOL, PROTOCOL_V1, Reply, ReplyV1, Settings, Target};
+use researcher::write::{
+    Listener, MAX_CONNECTIONS, PROTOCOL, PROTOCOL_V1, Reply, ReplyV1, Settings, Target,
+};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -636,8 +638,6 @@ fn a_version_1_request_is_answered_as_version_1() {
         (&reply["ok"], &reply["written"], &reply["kind"]),
         (&json!(false), &json!(0), &json!("schema"))
     );
-    // A version 2 request is not a version 1 request.
-    assert_eq!(PROTOCOL, 2);
 }
 
 #[test]
@@ -811,4 +811,100 @@ fn an_unknown_operation_or_version_is_protocol() {
     let r: Reply = serde_json::from_str(&send_line(listener.socket(), &line)).unwrap();
     assert_eq!(kind_of(&r), Some("invalid"), "{r:?}");
     assert!(runs(&db).is_empty());
+}
+
+#[test]
+fn another_schema_version_is_refused_and_nothing_is_written() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 1);
+    let listener = Listener::start(&db).unwrap().unwrap();
+    let start = request(&id(1), "runs.start", start_args("judge"));
+    let newer = start.replacen(
+        &format!("\"schema\":{SCHEMA_VERSION}"),
+        &format!("\"schema\":{}", SCHEMA_VERSION + 1),
+        1,
+    );
+    assert_ne!(newer, start);
+    let r: Reply = serde_json::from_str(&send_line(listener.socket(), &newer)).unwrap();
+    assert_eq!(kind_of(&r), Some("schema"), "{r:?}");
+
+    // The database migrated under a running serve.
+    let c = Connection::open(&db).unwrap();
+    c.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
+    let r = send_op(listener.socket(), &id(1), "runs.start", start_args("judge"));
+    assert_eq!(kind_of(&r), Some("schema"), "{r:?}");
+    assert!(runs(&db).is_empty());
+
+    // Nothing was written, so the id is free once the versions agree.
+    c.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .unwrap();
+    let r = send_op(listener.socket(), &id(1), "runs.start", start_args("judge"));
+    assert!(r.ok, "{r:?}");
+    assert_eq!(runs(&db).len(), 1);
+}
+
+#[test]
+fn a_panic_in_a_write_frees_its_id_and_its_connection() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 1);
+    let left = Arc::new(AtomicIsize::new(MAX_CONNECTIONS as isize));
+    let hook: researcher::write::Hook = {
+        let left = left.clone();
+        Arc::new(move |_| {
+            let panics = left.fetch_sub(1, Ordering::SeqCst) > 0;
+            assert!(!panics, "a panic this test asked for");
+            Ok(())
+        })
+    };
+    let listener = Listener::start_with(
+        &db,
+        Settings {
+            before_commit: Some(hook),
+            ..Settings::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let line = request(&id(1), "runs.start", start_args("judge"));
+    for _ in 0..MAX_CONNECTIONS {
+        assert_eq!(
+            send_line(listener.socket(), &line),
+            "",
+            "closed with no reply"
+        );
+    }
+    let r: Reply = serde_json::from_str(&send_line(listener.socket(), &line)).unwrap();
+    assert!(r.ok, "{r:?}");
+    assert_eq!(runs(&db).len(), 1);
+}
+
+#[test]
+fn a_connection_over_the_limit_is_closed() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 1);
+    let listener = Listener::start(&db).unwrap().unwrap();
+    let connect = || {
+        let s = UnixStream::connect(listener.socket()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s
+    };
+    // A reply shows that the connection was accepted and is held open.
+    let open: Vec<UnixStream> = (0..32)
+        .map(|_| {
+            let mut s = connect();
+            s.write_all(b"{}\n").unwrap();
+            let mut reply = String::new();
+            BufReader::new(s.try_clone().unwrap())
+                .read_line(&mut reply)
+                .unwrap();
+            assert!(reply.contains("invalid"), "{reply}");
+            s
+        })
+        .collect();
+    let mut byte = [0u8; 1];
+    assert_eq!(connect().read(&mut byte).unwrap(), 0, "the 33rd is closed");
+    drop(open);
 }

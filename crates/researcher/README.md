@@ -909,8 +909,9 @@ lines report how many verdicts went each way. A judge ended by a signal
 loses the verdicts it has not yet sent: at most 64, or 5 seconds of them.
 The next run judges those pairs again. `serve`
 refuses a batch when the judge's schema version, its own or the database's
-differ, so after an upgrade the judge writes directly until
-`researcher-serve` is restarted on the new binary. A `serve` started on a
+differ, so a judge and a `serve` from releases with different schema
+versions do not share writes. The package restarts a running
+`researcher-serve` on upgrade. A `serve` started on a
 database that has not been migrated exits with "serve does not migrate", so
 the pages are down and systemd restarts it every 5 s until something migrates
 the database; its socket opens once it starts. Migrate before starting

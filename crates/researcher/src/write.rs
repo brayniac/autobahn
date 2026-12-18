@@ -627,8 +627,11 @@ impl Replays {
     /// Look `id` up and, if it is new, mark it in progress, in one step
     /// under one lock, so two attempts cannot both find it new.
     fn begin(&self, id: &str) -> Seen {
+        self.begin_at(id, Instant::now())
+    }
+
+    fn begin_at(&self, id: &str, now: Instant) -> Seen {
         let mut seen = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
         seen.retain(|_, e| match e {
             Entry::Writing => true,
             Entry::Done(_, at) => now.duration_since(*at) < REPLAY_FOR,
@@ -692,6 +695,23 @@ struct Shared {
     streams: Mutex<Vec<(u64, UnixStream)>>,
     replays: Replays,
     before_commit: Option<Hook>,
+}
+
+/// One open connection's place in [`Shared::streams`], given up when its
+/// thread ends, by a panic too, so a panic cannot use up a connection.
+struct Slot {
+    shared: Arc<Shared>,
+    id: u64,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.shared
+            .streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(i, _)| *i != self.id);
+    }
 }
 
 /// Why a write did not commit.
@@ -874,15 +894,11 @@ fn accept(listener: UnixListener, shared: Arc<Shared>) {
                 }
             }
         }
-        let shared = shared.clone();
-        std::thread::spawn(move || {
-            handle(stream, &shared);
-            shared
-                .streams
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|(i, _)| *i != id);
-        });
+        let slot = Slot {
+            shared: shared.clone(),
+            id,
+        };
+        std::thread::spawn(move || handle(stream, &slot.shared));
     }
 }
 
@@ -1079,10 +1095,20 @@ fn write(shared: &Shared, op: &Op) -> std::result::Result<Value, WriteError> {
     if shared.stop.load(Ordering::SeqCst) {
         return Err(WriteError::Stopping);
     }
+    let ms = |d: Duration| d.as_millis() as u64;
     let begun = Instant::now();
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-        .map_err(|e| WriteError::Failed(e.into()))?;
+        .map_err(|e| {
+            warn!(
+                op = op.name(),
+                rows = op.rows(),
+                mutex_wait_ms = ms(mutex_wait),
+                lock_wait_ms = ms(begun.elapsed()),
+                "a write did not get the database's write lock"
+            );
+            WriteError::Failed(e.into())
+        })?;
     let lock_wait = begun.elapsed();
     let version: i64 = tx
         .pragma_query_value(None, "user_version", |r| r.get(0))
@@ -1103,7 +1129,6 @@ fn write(shared: &Shared, op: &Op) -> std::result::Result<Value, WriteError> {
     if let Op::Upsert(rows) = op {
         shared.written.fetch_add(rows.len(), Ordering::SeqCst);
     }
-    let ms = |d: Duration| d.as_millis() as u64;
     let total = asked.elapsed();
     if total > SLOW_WRITE {
         warn!(
@@ -1209,5 +1234,20 @@ mod tests {
             ended: false,
         });
         assert!(matches!(r.begin("b"), Seen::New));
+    }
+
+    #[test]
+    fn an_answer_is_forgotten_after_replay_for() {
+        let r = Replays::default();
+        assert!(matches!(r.begin("a"), Seen::New));
+        r.end("a", &Reply::done(json!({"id": 1})));
+        assert!(matches!(r.begin("writing"), Seen::New));
+        let now = Instant::now();
+        assert!(matches!(r.begin_at("a", now), Seen::Done(_)));
+        // Any later request evicts it, and leaves one still being written.
+        let later = now + REPLAY_FOR;
+        assert!(matches!(r.begin_at("b", later), Seen::New));
+        assert!(!r.0.lock().unwrap().contains_key("a"));
+        assert!(matches!(r.begin_at("writing", later), Seen::Writing));
     }
 }

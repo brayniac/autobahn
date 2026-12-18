@@ -30,8 +30,8 @@ fi
 
 #DEBHELPER#
 
-# No postinst snippet reloads systemd for units that are neither enabled
-# nor started. Reload so new and changed unit files apply.
+# The restart snippet for researcher-serve also reloads systemd. Reload here
+# too, so this does not depend on which snippets cargo-deb generates.
 if [ "$1" = "configure" ] && [ -d /run/systemd/system ]; then
     systemctl --system daemon-reload >/dev/null || true
 fi

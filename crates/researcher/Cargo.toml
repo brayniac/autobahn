@@ -46,8 +46,8 @@ maintainer-scripts = "debian/"
 # service is a run of it. Enable researcher-daily.timer to start the daily
 # schedule, researcher-post.timer and researcher-feedback.timer to post flags
 # and read their answers, and researcher-serve.service to serve. An upgrade
-# restarts researcher-serve if it is running (try-restart), so the timer
-# commands meet a serve that speaks their protocol
+# restarts researcher-serve if it is running (try-restart), so clients do not
+# meet a serve from the previous release
 # (docs/design-serve-writes.md, "Upgrades"); it restarts no other unit.
 systemd-units = [
     { unit-name = "researcher-daily", enable = false, start = false, restart-after-upgrade = false, stop-on-upgrade = false },
