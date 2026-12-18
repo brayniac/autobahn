@@ -378,6 +378,19 @@ supervisor-side merge through the `cs` hook script with the canary
   call, `whoami` returns the job, the per-job files stay outside the
   worktree, and the risk list names the supervisor token a worker can read
   through `AUTOBAHN_STATE_DIR`.
+- Review of cd71e5df (a fresh agent, "fix first", three blocking findings,
+  all taken). The bullet above said AB-1284 was refreshed before it was; it
+  was updated after this review. Dispatch now finds the autobahn entries in
+  a worker's MCP file by URL (`<server>/mcp`) and by the `autobahn-client`
+  command, as `check_worker_mcp_isolation` matches by URL, and refuses a
+  role when another entry carries a tracker token, the file is inline,
+  relative or several, or the worker's `env` passes a tracker token; a
+  renamed entry would otherwise have kept the lead's token. Also taken: a
+  role worker whose file names autobahn-client gets no shared memories (the
+  isolation check accepts the HTTP server alone), with a reopen condition;
+  `service install` captures the role token variables
+  (`crates/autobahn-client/src/service.rs`), so a service-run client can
+  re-mint; dispatch revokes the tokens after a failed claim.
 
 ## Left to do
 
