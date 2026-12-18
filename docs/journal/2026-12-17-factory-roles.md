@@ -10,7 +10,7 @@ prs: []
 # Factory roles: taxonomy, role-attributed accounting, Integrator
 
 Status: outcome open. The design is written ("Factory roles" in
-`docs/design.md`) and revised after twelve adversarial reviews (below); it
+`docs/design.md`) and revised after thirteen adversarial reviews (below); it
 waits for the owner's answers to its questions. No implementation task is
 filed yet.
 
@@ -118,7 +118,9 @@ is not recorded in autobahn at all.
 Twelve reviews, ten by fresh agents and two by the lead (of 779a6062 and
 81e095f2), read 66aaef9c, 7e213eba, 99f6a08f, 779a6062, 3d696e67, 4a3a334a,
 ad415be5, 46ca7d21, 2a61046e, 81e095f2, cad05fc3 and d6cdc6e1. Each returned
-"fix first"; every finding was taken.
+"fix first"; every finding was taken. A thirteenth, a fresh agent on
+798d4d67, found no blocking issue; its six wording findings were taken in
+93889ee6.
 What they changed in the design:
 
 - Deep read: a unit on the flag task run by the client with `no_tools`, not a
