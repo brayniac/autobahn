@@ -9975,21 +9975,21 @@ stage 0, a transcript estimate of the lead's integration share, is not filed:
 it decided whether the Integrator went first, and the owner has decided that
 (answer 3).
 
-1. Role tokens: `actors.role`, the role table in "Roles, tokens and
-   permissions" (intake, claim, accept, review, complete, files flags,
-   `flag.` labels) written into the stored columns when a role is set,
-   `token-create --role`, `actor-role`, the single-flag commands refusing a
-   role actor; the server's refusals by role (`review_attempt`, `accept_task`
-   and decline, `complete_task`); `[roles.<role>].token_env` in client.toml,
-   dispatch choosing the token by role, and the pre-spawn `whoami` role
-   check; `tasks.lease_session_id`, the claim, renewal and release checks by
-   session id, and the supervisor's session check ("Leases with a shared
-   actor"); a held no-role actor refused a named role. Tests: each refusal
-   for each role; a role actor's stored columns equal the table; an actor
-   with no role behaves as today; dispatch with a role that has no token is
-   refused before spawning; a second claim by the same actor with another
-   session id, or with none, is refused while a job-id lease is live, and a
-   `pickup` with session B renews a lease taken by `pickup` with session A; `write_handoff` and `record_attempt`
+1. Role tokens: `actors.role`, the role table in "Roles, tokens and permissions"
+   (intake, claim, accept, review, complete, files flags, `flag.` labels)
+   written into the stored columns when a role is set, `token-create --role`,
+   `actor-role`, the single-flag commands refusing a role actor; the server's
+   refusals by role (`review_attempt`, `accept_task` and decline,
+   `complete_task`); `[roles.<role>].token_env` in client.toml, dispatch
+   choosing the token by role, and the pre-spawn `whoami` role check;
+   `tasks.lease_session_id`, the claim, renewal and release checks by session
+   id, and the supervisor's session check ("Leases with a shared actor"); a held
+   no-role actor refused a named role. Tests: each refusal for each role; a role
+   actor's stored columns equal the table; an actor with no role behaves as
+   today; dispatch with a role that has no token is refused before spawning; a
+   second claim by the same actor with another session id, or with none, is
+   refused while a job-id lease is live, and a `pickup` with session B renews a
+   lease taken by `pickup` with session A; `write_handoff` and `record_attempt`
    from another job of the same role are refused.
 2. Ledger: `usage_ledger`, the copy with the backfill (migration step 1, one
    `attempt` row per attempt), every writer writing it beside its old columns
