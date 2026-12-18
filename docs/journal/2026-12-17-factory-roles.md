@@ -10,7 +10,7 @@ prs: []
 # Factory roles: taxonomy, role-attributed accounting, Integrator
 
 Status: outcome open. The design is written ("Factory roles" in
-`docs/design.md`) and revised after four adversarial reviews (below); it waits
+`docs/design.md`) and revised after five adversarial reviews (below); it waits
 for the owner's answers to its questions. No implementation task is filed
 yet.
 
@@ -86,8 +86,8 @@ A fresh reviewer read 66aaef9c and returned "fix first" with 15 findings, and
 read the revision 7e213eba and returned "fix first" with 10 more, then 99f6a08f
 with 5 more (wording: reviewer profile, the security-review head rule, a NULL
 `head_sha`, a mistagged window, where a stage B sync review is recorded). All
-were taken; the last five were applied without a fourth round. These changed the
-design:
+were taken; the last five were applied before the fourth review (the lead's,
+below). These changed the design:
 
 - The deep read as a dispatched job on a flag could not run (proposed tasks
   cannot be claimed) and its `tracker` profile is not enforced for dispatch;
@@ -149,6 +149,33 @@ design:
 - The draw's `agreement-sample` labels move sampled flags out of the flags
   inbox and into `attention`'s `proposed` list, as `judged-*` labels do;
   owner question 10 now covers both and recommends an `OPEN_FLAG` rule.
+
+A fifth review, a fresh agent on 3d696e67, returned "fix first" with 9
+findings and nits. All were taken:
+
+- The sync-review T1 check and `record_merge`'s `commits` now walk
+  `git rev-list --first-parent`, so the base's own commits brought in by a
+  merge are not counted, and `review_tier` is no longer run over the sync
+  range: it diffs trees and would classify the base's changes. The security
+  flag for the merge gate comes from the accepted attempt's diff.
+- Deep reads no longer run on open `agreement-sample` flags: a recommended
+  answer on the flag would anchor the lead answers that the flag-pass
+  measurement uses as its reference. Deep-read agreement is measured on
+  sample flags already answered, with assessments kept in client state.
+- The stage A criterion includes `scope: sync` review cost, because those
+  reviews move from `lead_usage` to `reviews` in stage A and would lower
+  the figure with no change in the work; latency gets its own spread.
+- The scorecard leaves out only roles that act on another task's work, so
+  `experiment` and the new kind rows keep their attempts.
+- Stage B parks release the task to `blocked`, which needs the supervisor
+  to read `ci` park lines from integrator jobs
+  (`crates/autobahn-client/src/dispatch.rs` reads them only for experiment
+  jobs).
+- `can_review` defaults to 1 and is cleared by `record_attempt` as
+  `can_accept` is, so no worker token can record a review.
+- `task_usage.rounds` and `project_usage`'s worker rows count only
+  task-owning attempts; `attempt_reviewed` feeds `catch_up` only.
+- Owner question 10(a) exempts label edits only from named actors.
 
 ## Left to do
 
