@@ -571,7 +571,10 @@ Findings:
   on a separate "Claude and GPT models" quota in `agy usage`. `model` may be
   one of those ids (the owner, 2026-12-18).
 - Not checked: the exit code after a failed turn and whether the job timeout
-  stops a hung run (AB-1396); a transcript trajectory upload (AB-1395).
+  stops a hung run (AB-1396). A transcript trajectory upload (AB-1395) was
+  decided on 2026-12-19: no-go, agy attempts stay usage-only until the owner
+  approves sending agy transcripts to the server
+  (`docs/journal/2026-12-19-agy-trajectory-upload.md`).
 
 ## Notices of failed jobs
 
