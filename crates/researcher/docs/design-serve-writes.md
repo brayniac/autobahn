@@ -333,8 +333,8 @@ the last error. A wait that would pass `RETRY_FOR` is cut to the time left,
 so the last attempt starts as `RETRY_FOR` ends. (Tasks 2 and 3 stopped
 instead when the next wait would pass it, which ended a write up to one
 wait early, and a short `RETRY_FOR` with uncapped doubling at about half;
-task 4 changed `write::send`.) An attempt started just before that can take `REPLY_TIMEOUT`
-more, so one write takes at most `RETRY_FOR` plus 60 s.
+task 4 changed `write::send`.) An attempt started just before that can
+take `REPLY_TIMEOUT` more, so one write takes at most `RETRY_FOR` plus 60 s.
 
 `RETRY_FOR` per writer:
 
