@@ -1,17 +1,17 @@
 # Design: every timer writer writes through `serve`
 
 Status: implemented, 2026-12-18 (AB-1530), revised after review: tasks 1
-(AB-1624), 2 (AB-1625), 3 (AB-1626), 4 (AB-1627), 5 (AB-1628) and 6
-(AB-1629) are merged. Tasks 3 to 6 are not released. The code is split into
-the tasks under "Implementation tasks". This design extends
-[design-write-api.md](design-write-api.md) (AB-565), which moved only the
-judge's verdicts, and replaces that doc's fallback rule ("When `serve` is
-down") and its "Upgrades" table. The socket, its path, its mode, the `serve`
+(AB-1624), 2 (AB-1625), 3 (AB-1626), 4 (AB-1627), 5 (AB-1628) and 6 (AB-1629)
+are merged. The code is split into the tasks under "Implementation tasks". This
+design extends [design-write-api.md](design-write-api.md) (AB-565), which moved
+only the judge's verdicts, and replaces that doc's fallback rule ("When `serve`
+is down") and its "Upgrades" table. The socket, its path, its mode, the `serve`
 lock and `serve --read-only` stay as that doc describes them.
 
-Tasks 1 and 2 ship in researcher 0.9.7 (autobahn 0.1.32). 0.9.6, with protocol
-version 1 and the AB-565 judge, was released in autobahn 0.1.31, so version 1
-judges and a version 1 `serve` are deployed.
+Tasks 1 and 2 ship in researcher 0.9.7 (autobahn 0.1.32), and tasks 3 to 6 in
+researcher 0.9.8 (autobahn 0.1.33). 0.9.6, with protocol version 1 and the
+AB-565 judge, was released in autobahn 0.1.31, so version 1 judges and a
+version 1 `serve` are deployed.
 
 ## Why
 

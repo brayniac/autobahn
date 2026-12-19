@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-18
-updated: 2026-12-18
+updated: 2026-12-19
 task: AB-1530
 branch: task/ab-1530
 prs: [242, 243, 244, 246, 247, 248, 249]
@@ -714,10 +714,10 @@ script and reverted:
   refusal counts as a stall.
 
 All six tasks are merged. Tasks 1 and 2 were released in researcher 0.9.7
-(autobahn 0.1.32); tasks 3 to 6 are not released.
+(autobahn 0.1.32), and tasks 3 to 6 in 0.9.8 (autobahn 0.1.33).
 
 ## Left to do
 
-- Release tasks 3 to 6, and install the release.
+- Install researcher 0.9.8.
 - Once it is installed, count `database is locked` over 7 days before and
   after, as the design's "Showing it works" says.
