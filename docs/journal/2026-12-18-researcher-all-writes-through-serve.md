@@ -535,6 +535,17 @@ Against a real 0.9.7 `serve` (built from `v0.1.32`), the ignored test
 writes directly, warns once naming `researcher-serve`, and exits 0. Against
 the new `serve` the same commands write through it.
 
+The review of 106063a1 ran `match post` and `match digest` over several
+hundred seeds of random `serve` restarts, slow replies and database errors,
+and found no second task and no recorded flag missing from a file. It found
+that the digest removed its files after a reply it could not read, or an `ok`
+with no result, although the rows may have been written; such a reply now
+counts as an unknown outcome. Eight of its 20 mutations survived, so tests were
+added for a `posted.insert` conflict, `serve` retries cut to the deadline, the
+one allowance of `set_task_ref`, and a direct write that fails after a
+timed-out attempt. Leaving only `posted.stamp` or `posted.raise` unbounded by
+the deadline is still caught by no test.
+
 ## Left to do
 
 - Implementation tasks 5 and 6 in the design; tasks 1 and 2 in one release.

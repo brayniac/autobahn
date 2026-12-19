@@ -47,7 +47,8 @@ package when that version is new.
   uses, and directly only when no `serve` listens or it cannot take the
   write; `RESEARCHER_WRITES` chooses for them too. Each prints how many
   writes went through `serve`, how many directly and how many retries it
-  made (AB-1627).
+  made; `match digest` prints it only when it sent its pairs to `serve` or
+  tried to (AB-1627).
 
 ### Changed
 
@@ -65,8 +66,8 @@ package when that version is new.
   recording them, the files are removed as before; if `serve` may still
   record them (a request that timed out), the files are kept and the
   command fails, so a flag is at worst reported twice, never recorded as
-  reported and in no file. Through `serve`, a digest of more than 20,000
-  pairs fails before it writes a file, and says to run it with
+  reported and in no file. A digest of more than 20,000 pairs now fails
+  before it writes a file, also when no `serve` listens; run that one with
   `RESEARCHER_WRITES=direct` (AB-1627).
 - researcher (the release after 0.9.7): `match digest` waits up to 10
   minutes for another digest run's `<db>.digest-lock`, as when a backfill

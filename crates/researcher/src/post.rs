@@ -50,7 +50,7 @@ pub const POST_DEADLINE: Duration = Duration::from_secs(3 * 60);
 /// attempt and every wait between attempts counted, before it stops.
 pub const FEEDBACK_BUDGET: Duration = Duration::from_secs(10 * 60);
 
-/// The wait between those tries.
+/// The wait between the tries of [`REF_RETRY_FOR`] on the direct path.
 const REF_RETRY_WAIT: Duration = Duration::from_millis(200);
 
 /// Longest task title, in characters, `…` included.
@@ -923,11 +923,10 @@ pub fn run_post(
             if !c.due(now) {
                 continue;
             }
-            if old {
-                r.old_attempted += 1;
-            }
         }
+        let old_retry = usize::from(old && !first);
         if plan.dry_run {
+            r.old_attempted += old_retry;
             match c.action {
                 Action::Create => r.would_create += 1,
                 Action::Recover => r.would_recover += 1,
@@ -940,6 +939,7 @@ pub fn run_post(
             r.left += 1;
             continue;
         }
+        r.old_attempted += old_retry;
         let client = match &mut session {
             Some(client) => client,
             None => session.insert(connect.take().context("connected twice")?()?),
@@ -2391,5 +2391,71 @@ mod tests {
             "https://arxiv.org/abs/2612.0001v2",
             &arxiv_link("2612.0001")
         ));
+    }
+
+    /// A `serve` that refuses the task ref `database` for 2 s and then goes
+    /// away, with the database locked: the direct path gets what is left of
+    /// the one allowance. Red with it given the whole allowance again.
+    #[test]
+    fn a_task_ref_write_that_turns_direct_keeps_one_allowance() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("r.db");
+        let db = Db::open(&path).unwrap();
+        db.conn.busy_timeout(Duration::from_millis(50)).unwrap();
+        let locker = rusqlite::Connection::open(&path).unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        let socket = dir.path().join("s");
+        let l = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let gone = {
+            let socket = socket.clone();
+            std::thread::spawn(move || {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(2) {
+                    let (mut c, _) = l.accept().unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&c).read_line(&mut line).unwrap();
+                    assert!(line.contains("posted.set_task_ref"), "{line}");
+                    c.write_all(b"{\"ok\":false,\"kind\":\"database\",\"error\":\"busy\"}\n")
+                        .unwrap();
+                }
+                std::fs::remove_file(&socket).unwrap();
+                Instant::now()
+            })
+        };
+        let allowance = Duration::from_secs(5);
+        let mut w = PostWrites {
+            client: write::Client::new(Target::Serve(write::Serve {
+                socket,
+                retry: Retry {
+                    retry_for: Duration::from_secs(60),
+                    reply_timeout: Duration::from_secs(20),
+                    first_wait: Duration::from_millis(50),
+                    max_wait: Duration::from_millis(100),
+                },
+            })),
+            db: &db,
+            deadline: None,
+            ref_retry_for: allowance,
+        };
+        let c = Candidate {
+            paper_id: "1".into(),
+            profile: "a".into(),
+            verdict: None,
+            title: String::new(),
+            abstract_text: String::new(),
+            posted_verdict: None,
+            posted_at: None,
+            judged_at: None,
+            action: Action::Create,
+        };
+        let start = Instant::now();
+        let e = w.set_task_ref(&c, "A-1", "weak").unwrap_err();
+        let end = Instant::now();
+        assert!(format!("{e:#}").contains("no serve listening"), "{e:#}");
+        assert!(end - start >= allowance, "{:?}", end - start);
+        let direct = end - gone.join().unwrap();
+        assert!(direct < allowance, "direct for {direct:?}");
     }
 }

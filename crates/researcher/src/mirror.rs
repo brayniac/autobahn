@@ -1776,7 +1776,8 @@ mod tests {
         got.unwrap();
         assert!(waited >= Duration::from_millis(450), "{waited:?}");
 
-        let _held = lock_runs(&db, "digest").unwrap();
+        // Retried briefly, as in the test above.
+        let _held = lock_runs_waiting(&db, "digest", Duration::from_secs(10)).unwrap();
         let wait = Duration::from_millis(1500);
         let t = Instant::now();
         let e = lock_runs_waiting(&db, "digest", wait).unwrap_err();

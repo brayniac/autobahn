@@ -471,9 +471,9 @@ enum MatchCommand {
     /// cannot be written, or the pairs are refused and were not recorded,
     /// the files this run wrote are removed and the pairs are reported in
     /// the next digest. If serve may still record them (a request that
-    /// timed out), the files are kept and the command fails. Through serve,
-    /// a digest of more than 20,000 pairs fails before it writes a file;
-    /// run it with RESEARCHER_WRITES=direct. Takes a lock on
+    /// timed out), the files are kept and the command fails. A digest of
+    /// more than 20,000 pairs fails before it writes a file, with or without
+    /// a serve listening; run it with RESEARCHER_WRITES=direct. Takes a lock on
     /// <db>.digest-lock, waiting up to 10 minutes for another digest run.
     Digest {
         /// Model whose verdicts to report. Default: the instance's [judge]
@@ -482,7 +482,8 @@ enum MatchCommand {
         model: Option<String>,
         /// Write the digest to this file (its directory is created) and
         /// record its pairs. An existing file is an error, and nothing is
-        /// recorded. If the commit fails, the file is removed.
+        /// recorded. If the pairs are refused, the file is removed; if
+        /// serve may still record them, it is kept.
         #[arg(long)]
         out: Option<PathBuf>,
         /// Also write each profile's flags to <dir>/<profile>/<name>, where
@@ -855,7 +856,7 @@ fn main() -> Result<()> {
             } else {
                 match researcher::write::Listener::start(&settings.db) {
                     Ok(Some(l)) => {
-                        eprintln!("taking the judge's verdicts on {}", l.socket().display());
+                        eprintln!("taking writes on {}", l.socket().display());
                         Some(l)
                     }
                     Ok(None) => {

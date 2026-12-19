@@ -198,9 +198,9 @@ fn record(db: &mut Db, flags: &[Flag], digest: &str) -> Result<()> {
 /// valid directory name, a write fails or the commit fails, the files this
 /// run wrote, `out` included, are removed and nothing is recorded.
 ///
-/// Through `serve` (docs/design-serve-writes.md, "The digest's rows and
-/// files"), a digest of more than [`MAX_DIGEST_ROWS`] pairs fails before it
-/// writes a file. The files are written, then the pairs are sent in one
+/// With [`Target::Serve`] (docs/design-serve-writes.md, "The digest's rows
+/// and files"), a digest of more than [`MAX_DIGEST_ROWS`] pairs fails before
+/// it writes a file, whether or not a `serve` listens. The files are written, then the pairs are sent in one
 /// `digested.record`. A refusal that wrote nothing removes the files; one
 /// after an attempt that may have been written keeps them, and so does a
 /// write whose retries ran out with such an attempt, since its rows may
@@ -1115,6 +1115,78 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    /// A reply that says nothing about the rows, after the whole request was
+    /// sent: the rows may be recorded, so the files are kept. Red with
+    /// either reply taken as a refusal.
+    #[test]
+    fn a_reply_that_cannot_be_read_keeps_the_files() {
+        use std::io::{BufRead, BufReader, Write};
+        for reply in ["garbage\n", "{\"ok\":true}\n"] {
+            let (dir, path) = flagged_db();
+            let socket = dir.path().join("s");
+            let l = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let fake = std::thread::spawn(move || {
+                let (mut c, _) = l.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&c).read_line(&mut line).unwrap();
+                c.write_all(reply.as_bytes()).unwrap();
+            });
+            let out = dir.path().join("d.md");
+            let writes = Target::Serve(write::Serve {
+                socket,
+                retry: retry(20_000, 50, 1_000),
+            });
+            let e = run(
+                &mut Db::open(&path).unwrap(),
+                "m",
+                Some(&out),
+                false,
+                false,
+                Utc::now(),
+                &writes,
+            )
+            .unwrap_err();
+            fake.join().unwrap();
+            assert!(format!("{e:#}").contains("files are kept"), "{e:#}");
+            assert!(out.exists(), "{reply}");
+        }
+    }
+
+    /// The first attempt times out, then no `serve` listens and the direct
+    /// write fails on the lock the first still holds: its rows land later,
+    /// so the files are kept. Red with the direct write's failure taken as
+    /// the whole outcome.
+    #[test]
+    fn a_direct_write_that_fails_after_a_timed_out_attempt_keeps_the_files() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (dir, path) = flagged_db();
+        let release = Arc::new(AtomicBool::new(false));
+        let held = release.clone();
+        let socket = write::socket_path(&path).unwrap();
+        let (l, _) = listener(&path, move |_| {
+            std::fs::remove_file(&socket).unwrap();
+            while !held.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(())
+        });
+        let out = dir.path().join("d.md");
+        let writes = through(&l, retry(1_000, 50, 20_000));
+        let mut db = Db::open(&path).unwrap();
+        db.conn
+            .busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+        let e = run(&mut db, "m", Some(&out), false, false, Utc::now(), &writes).unwrap_err();
+        release.store(true, Ordering::SeqCst);
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("no serve listening") && e.contains("files are kept"),
+            "{e}"
+        );
+        assert!(out.exists());
     }
 
     /// The first attempt times out and the retry is refused `invalid`: the

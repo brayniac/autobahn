@@ -391,7 +391,12 @@ bound, with each attempt at most 60 s and each autobahn call at most 60 s
   unchanged and the next run finds the task already at priority 2.
 
 So no run can be cut by the unit between `create_task` and
-`set_task_ref`. The 1 min left covers `post.sh` before the binary starts,
+`set_task_ref`, with one exception. An attempt that ends in `protocol` or
+`schema`, from a `serve` not yet restarted after an upgrade, is followed by a
+direct write, which can wait the 30 s busy timeout as well. If that happens to
+both a late `posted.prepare` and the last `posted.set_task_ref`, the run ends
+near 10:00 and may be cut before the ref is written; a later run then finds
+the task by its title and link. The 1 min left covers `post.sh` before the binary starts,
 including its `instance get post-from`, whose own database open can wait
 up to the 30 s busy timeout.
 

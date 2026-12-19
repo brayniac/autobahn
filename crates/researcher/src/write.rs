@@ -127,8 +127,7 @@ pub struct Request {
     pub id: String,
     /// The operation, such as `runs.start`.
     pub op: String,
-    /// The operation's arguments: [`UpsertArgs`], [`RunsStartArgs`],
-    /// [`RunsProgressArgs`], [`RunsFinishArgs`] or
+    /// The operation's arguments, one of this module's `*Args` types or
     /// [`crate::claims::ClaimsArgs`].
     pub args: Value,
     /// Always sent, and empty: a version 1 `serve` needs the field to parse
@@ -833,8 +832,12 @@ pub(crate) enum Attempt {
         sent: bool,
     },
     /// Neither a reply nor a reason to retry: another connect error, such
-    /// as `EACCES`, or a malformed reply.
-    Broken(String),
+    /// as `EACCES`, or a reply that cannot be read. `sent` as in
+    /// [`Attempt::Lost`].
+    Broken {
+        error: String,
+        sent: bool,
+    },
 }
 
 /// 128 random bits in hex, from the system's random source. Should that
@@ -875,7 +878,7 @@ fn attempt(socket: &Path, line: &[u8], timeout: Duration) -> Attempt {
     match connect(socket) {
         Ok(stream) => exchange(&stream, line, timeout),
         Err(Unreached::NoServe(e)) => Attempt::NoServe(e),
-        Err(Unreached::Broken(e)) => Attempt::Broken(e),
+        Err(Unreached::Broken(error)) => Attempt::Broken { error, sent: false },
     }
 }
 
@@ -969,7 +972,10 @@ pub(crate) fn exchange(stream: &UnixStream, line: &[u8], timeout: Duration) -> A
                     break;
                 }
                 if reply.len() > MAX_REPLY {
-                    return Attempt::Broken(format!("a reply longer than {MAX_REPLY} bytes"));
+                    return Attempt::Broken {
+                        error: format!("a reply longer than {MAX_REPLY} bytes"),
+                        sent: true,
+                    };
                 }
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -986,10 +992,13 @@ pub(crate) fn exchange(stream: &UnixStream, line: &[u8], timeout: Duration) -> A
     }
     match serde_json::from_slice::<Reply>(&reply) {
         Ok(r) => Attempt::Reply(r),
-        Err(e) => Attempt::Broken(format!(
-            "a malformed reply ({e}): {:?}",
-            String::from_utf8_lossy(&reply)
-        )),
+        Err(e) => Attempt::Broken {
+            error: format!(
+                "a malformed reply ({e}): {:?}",
+                String::from_utf8_lossy(&reply)
+            ),
+            sent: true,
+        },
     }
 }
 
@@ -1037,7 +1046,9 @@ pub fn send(
                     unknown_outcome,
                 });
             }
-            Attempt::Broken(e) => return Err(fail(e, false, unknown_outcome)),
+            Attempt::Broken { error, sent } => {
+                return Err(fail(error, false, unknown_outcome || sent));
+            }
             Attempt::Lost { error, sent } => {
                 unknown_outcome |= sent;
                 (error.clone(), error)
@@ -1045,11 +1056,7 @@ pub fn send(
             Attempt::Reply(r) if r.ok => {
                 return match r.result {
                     Some(result) => Ok(Sent::Written(result)),
-                    None => Err(fail(
-                        "an ok reply with no result".into(),
-                        false,
-                        unknown_outcome,
-                    )),
+                    None => Err(fail("an ok reply with no result".into(), false, true)),
                 };
             }
             Attempt::Reply(r) => {

@@ -4038,17 +4038,22 @@ fn through(listener: &Listener, retry: Retry) -> Target {
 }
 
 /// A listener on `s`'s database whose writes call `hook` before they
-/// commit.
+/// commit. Retried briefly after an earlier one stopped: a child process
+/// another test is starting holds a copy of every open file until its exec,
+/// and with it the `serve` lock.
 fn listener(s: &Setup, hook: Option<Hook>) -> Listener {
-    Listener::start_with(
-        &s.path,
-        Settings {
-            before_commit: hook,
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let settings = Settings {
+            before_commit: hook.clone(),
             ..Settings::default()
-        },
-    )
-    .unwrap()
-    .unwrap()
+        };
+        if let Some(l) = Listener::start_with(&s.path, settings).unwrap() {
+            return l;
+        }
+        assert!(Instant::now() < deadline, "the serve lock is still held");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The operations a listener's hook saw, in order.
@@ -4260,6 +4265,89 @@ fn no_prepare_is_attempted_after_the_deadline() {
     // The pair's row is there with no task: a later run looks for it.
     assert_eq!(s.task_ref("2612.00001", "scheduler"), None);
     assert_eq!(posted_count(&s), 1);
+}
+
+/// A row for the pair that appears between the candidate read and
+/// `posted.insert` is a conflict: no task is created, through serve or
+/// directly. Red with `PostWrites::insert_row` taking a conflict as written.
+#[test]
+fn a_pair_another_run_inserted_gets_no_task() {
+    for direct in [false, true] {
+        let s = Setup::new();
+        let fake = Fake::start();
+        s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+        let l = listener(&s, None);
+        let writes = if direct {
+            Target::Direct
+        } else {
+            through(&l, retry(Duration::from_secs(20), Duration::from_secs(20)))
+        };
+        let plan = post_plan(writes, None, post::REF_RETRY_FOR);
+        // `run_post` connects after it has read its candidates.
+        let connect = || {
+            s.conn()
+                .execute(
+                    "INSERT INTO posted (paper_id, profile, task_ref, kind, verdict, prompt,
+                                         posted_at)
+                     VALUES ('2612.00001', 'scheduler', NULL, 'flag', 'weak', 'hash1',
+                             '2026-12-16T05:59:00Z')",
+                    [],
+                )
+                .unwrap();
+            Ok(fake.client())
+        };
+        let r = post::run_post(&mut s.db(), connect, &plan, t0).unwrap();
+        assert_eq!((r.created, r.failed), (0, 1), "{r:?}");
+        assert_eq!(fake.calls("create_task").len(), 0, "direct: {direct}");
+    }
+}
+
+/// `serve` refuses every `posted.insert` with `database`: its retries end
+/// with the run's deadline. Red with `PostWrites::bounded` returning the
+/// target's own `retry_for`.
+#[test]
+fn retries_through_serve_end_with_the_deadline() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    let hook: Hook = Arc::new(|_| {
+        Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        ))
+    });
+    let l = listener(&s, Some(hook));
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(1);
+    let plan = post_plan(
+        through(&l, retry(Duration::from_secs(20), Duration::from_secs(15))),
+        Some(deadline),
+        post::REF_RETRY_FOR,
+    );
+    let r = post::run_post(&mut s.db(), || Ok(fake.client()), &plan, t0).unwrap();
+    assert!(Instant::now() >= deadline);
+    assert!(start.elapsed() < Duration::from_secs(10), "{r:?}");
+    assert_eq!((r.created, r.failed), (0, 1), "{r:?}");
+    assert_eq!(fake.calls("create_task").len(), 0);
+}
+
+/// A pair judged over 7 days ago that the deadline left was not attempted.
+#[test]
+fn an_old_pair_the_deadline_left_is_not_counted_as_attempted() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-01");
+    s.conn()
+        .execute(
+            "INSERT INTO posted (paper_id, profile, task_ref, kind, verdict, prompt, posted_at)
+             VALUES ('2612.00001', 'scheduler', NULL, 'flag', 'weak', 'hash1',
+                     '2026-12-02T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    let plan = post_plan(Target::Direct, Some(Instant::now()), post::REF_RETRY_FOR);
+    let r = post::run_post(&mut s.db(), || Ok(fake.client()), &plan, t0).unwrap();
+    assert_eq!((r.left, r.old, r.old_attempted), (1, 1, 0), "{r:?}");
 }
 
 /// `match feedback` against a listener that never answers: the run stops

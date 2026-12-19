@@ -237,7 +237,7 @@ pub fn probe(socket: &Path, model: &str, retry: &Retry, refused_for: Duration) -
                 }
             }
             Attempt::Lost { error, .. } => error,
-            Attempt::Broken(e) => bail!("the judge's claims connection: {e}"),
+            Attempt::Broken { error, .. } => bail!("the judge's claims connection: {error}"),
             Attempt::NoServe(_) => unreachable!("exchange does not connect"),
         };
         let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -325,7 +325,7 @@ impl ClaimsConn {
                 r.kind.unwrap_or_default(),
                 r.error.unwrap_or_default()
             )),
-            Attempt::Lost { error, .. } | Attempt::Broken(error) => Err(error),
+            Attempt::Lost { error, .. } | Attempt::Broken { error, .. } => Err(error),
             Attempt::NoServe(_) => unreachable!("exchange does not connect"),
         };
         if outcome.is_err() {

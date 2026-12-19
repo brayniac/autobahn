@@ -490,10 +490,14 @@ on a pair counts, so a pair judged weak and then, after a profile edit,
 none is not reported. Papers with a strong verdict come first, each with
 its pairs in this digest, the problems and implementations each verdict
 names, and its reason; the other papers follow grouped by profile and by
-the first problem or implementation named. The pairs are recorded in a
-transaction that commits only after the file is written. If the write or
-the commit fails, the files this run wrote are removed and the pairs are
-left for the next digest. An existing `--out` file is an error, and nothing
+the first problem or implementation named. The files are written first, and then
+the pairs are recorded, in one request to `serve`, or in a transaction when no
+`serve` listens or with `RESEARCHER_WRITES=direct`. If a file cannot be
+written, or the pairs are refused, the files this run wrote are removed and
+the pairs are left for the next digest. If `serve` may still record the pairs,
+as after a request that timed out, the files are kept and the command fails. A
+digest of more than 20,000 pairs fails before it writes a file, unless
+`RESEARCHER_WRITES=direct` is set. An existing `--out` file is an error, and nothing
 is recorded. `--by-profile` also writes each profile's flags to
 `<dir>/<profile>/<name>`, where `<dir>` and `<name>` are `--out`'s directory
 and file name, for the profiles with flags. An existing profile file, or a
