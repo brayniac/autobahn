@@ -301,6 +301,25 @@ mod tests {
     }
 
     #[test]
+    fn a_name_is_matched_on_the_id_when_the_list_no_longer_shows_it() {
+        // An agy that renamed its models: the display column says something
+        // else entirely, so only the id's own text is left. The name leaves
+        // out the digit the id carries, which is the last thing dropped.
+        let m =
+            parse_models("gemini-4-neon-high\tNeon Prime\ngemini-4-neon-low\tNeon Prime (Low)\n");
+        assert_eq!(
+            resolve(&m, "Gemini Neon (High)").as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        // and the digit is dropped last: a name that quotes one id is never
+        // read as another one whose text is the same apart from that digit.
+        assert_eq!(
+            resolve(&m, "gemini-4-neon-low").as_deref(),
+            Some("gemini-4-neon-low")
+        );
+    }
+
+    #[test]
     fn an_id_that_names_a_row_maps_to_itself() {
         let m = table();
         assert_eq!(
