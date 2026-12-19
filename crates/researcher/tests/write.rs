@@ -1226,7 +1226,8 @@ fn a_serve_that_never_answers_fails_the_write_after_retry_for() {
         .collect();
     assert!(upserts.len() > 1, "retried: {ops:?}");
     assert!(
-        *upserts.last().unwrap() - upserts[0] <= retry.retry_for,
+        // The times are the fake's, so allow for a slow thread.
+        *upserts.last().unwrap() - upserts[0] <= retry.retry_for + Duration::from_millis(200),
         "{ops:?}"
     );
     assert!(
@@ -1855,6 +1856,13 @@ fn two_judges_on_one_window_and_model_request_each_pair_once() {
     let rows = runs(&db);
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|r| r.3 == "ok"), "{rows:?}");
+    let uneven: i64 = Connection::open(&db)
+        .unwrap()
+        .query_row("SELECT count(*) FROM runs WHERE done != total", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(uneven, 0, "done is total on both rows");
 }
 
 #[test]
@@ -2340,4 +2348,161 @@ fn a_labels_run_beside_a_window_run_requests_no_pair_twice() {
     assert_eq!(asked_twice(&asked, "judge-model"), Vec::<usize>::new());
     assert_eq!(asked_of(&asked, "judge-model"), n);
     assert_eq!(verdicts(&db), n);
+}
+
+/// `id` must be in a `claims.*` request: 0.9.7's `serve` requires it to
+/// parse one, and only then says it does not know the operation.
+#[test]
+fn a_serve_with_protocol_2_and_no_claims_gives_the_judge_the_exclusive_lock() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 20);
+    let fake = fake_serve(&socket_of(&db), |req| {
+        Some(if req.get("id").is_none() {
+            r#"{"ok":false,"kind":"invalid","error":"not a request: missing field `id`"}"#.into()
+        } else {
+            r#"{"ok":false,"kind":"protocol","error":"unknown operation"}"#.into()
+        })
+    });
+    let (base, _) = counting_model(|_| "none");
+    let r = ok(judge_thread(
+        &db,
+        &base,
+        "judge-model",
+        locked(&db, via(socket_of(&db)), 2),
+    )
+    .join()
+    .unwrap());
+    assert!(!r.claims, "{r:?}");
+    assert_eq!(fake.count("claims.take"), 1, "the probe");
+    assert_eq!(verdicts(&db), 20);
+}
+
+#[test]
+fn a_probe_refused_for_another_reason_fails_the_run() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 1);
+    let _fake = fake_serve(&socket_of(&db), |_| {
+        Some(r#"{"ok":false,"kind":"invalid","error":"too many pairs"}"#.into())
+    });
+    let (base, _) = counting_model(|_| "none");
+    let plan = locked(&db, via(socket_of(&db)), 1);
+    let e = judge_thread(&db, &base, "judge-model", plan)
+        .join()
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        format!("{e:#}").contains("the start probe (invalid)"),
+        "{e:#}"
+    );
+    assert_eq!(verdicts(&db), 0);
+}
+
+#[test]
+fn a_slice_is_released_when_its_verdicts_are_written() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = short_dir();
+    // Two chunks, newest paper first: 599 to 100, then 99 to 0.
+    let db = judge_db(dir.path(), 600);
+    let _listener = Listener::start(&db).unwrap().unwrap();
+    let open = Arc::new(AtomicBool::new(false));
+    let (base, asked) = counting_model({
+        let open = open.clone();
+        move |i| {
+            while i < 100 && !open.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            "none"
+        }
+    });
+    let judge = judge_thread(
+        &db,
+        &base,
+        "judge-model",
+        locked(&db, via(socket_of(&db)), 4),
+    );
+    wait_for("the second chunk", || asked_of(&asked, "judge-model") > 500);
+    let mut other = Holder::open(&socket_of(&db));
+    assert_eq!(other.take(&[599, 50]), [0], "599 is free, 50 is held");
+    drop(other);
+    open.store(true, Ordering::SeqCst);
+    ok(judge.join().unwrap());
+}
+
+#[test]
+fn claims_on_a_connection_that_carried_a_write_are_invalid() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 1);
+    let listener = Listener::start(&db).unwrap().unwrap();
+    let mut c = Holder::open(listener.socket());
+    let line = request(&id(1), "runs.start", start_args("judge"));
+    c.stream.write_all(format!("{line}\n").as_bytes()).unwrap();
+    let mut reply = String::new();
+    c.reader.read_line(&mut reply).unwrap();
+    assert!(reply.contains(r#""ok":true"#), "{reply}");
+    let r = c.send("claims.take", &[0]);
+    assert_eq!(kind_of(&r), Some("invalid"), "{r:?}");
+}
+
+#[test]
+fn a_stop_in_a_pass_over_held_pairs_reports_those_left() {
+    let dir = short_dir();
+    // More held pairs than one slice of 512.
+    let n = 1100;
+    let db = judge_db(dir.path(), n);
+    let _listener = Listener::start(&db).unwrap().unwrap();
+    let mut holder = Holder::open(&socket_of(&db));
+    let all: Vec<usize> = (0..n).collect();
+    for part in all.chunks(500) {
+        assert_eq!(holder.take(part).len(), part.len());
+    }
+    // A model server that is gone: every request is refused.
+    let dead = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}/v1", l.local_addr().unwrap())
+    };
+    let judge = judge_thread(
+        &db,
+        &dead,
+        "judge-model",
+        locked(&db, via(socket_of(&db)), 2),
+    );
+    wait_for("the run to defer every pair", || !runs(&db).is_empty());
+    std::thread::sleep(Duration::from_millis(100));
+    drop(holder);
+    let r = judge.join().unwrap().expect("run_judge");
+    assert!(r.stopped, "{r:?}");
+    assert!(r.held >= n - 512, "the slices not tried are held: {r:?}");
+}
+
+/// The refused window starts at the first refused connect, so a `serve`
+/// that hung before it was restarted does not use it up.
+#[test]
+fn a_probe_that_got_no_reply_still_waits_out_a_restart() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 5);
+    let socket = socket_of(&db);
+    let hung = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (base, _) = counting_model(|_| "none");
+    let retry = Retry {
+        reply_timeout: Duration::from_secs(4),
+        retry_for: Duration::from_secs(20),
+        ..short_retry()
+    };
+    let plan = JudgePlan {
+        waits: ClaimWaits {
+            probe_for: Duration::from_secs(3),
+            ..short_waits()
+        },
+        ..locked(&db, via_with(socket.clone(), retry), 1)
+    };
+    let judge = judge_thread(&db, &base, "judge-model", plan);
+    // Takes the probe and never answers it; later connects are refused.
+    let (mut held, _) = hung.accept().unwrap();
+    drop(hung);
+    // Until the judge gives up on the reply and closes.
+    let _ = std::io::copy(&mut held, &mut std::io::sink());
+    std::thread::sleep(Duration::from_millis(300));
+    let _listener = Listener::start(&db).unwrap().unwrap();
+    assert!(ok(judge.join().unwrap()).claims);
 }

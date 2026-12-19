@@ -438,8 +438,9 @@ Decisions:
   connection that has carried a write is `invalid`. Claims taken on a
   write connection would be dropped when the writer closes it.
 - Pairs found judged after a take are released with the rest of the slice
-  and taken off the run's `total`. A window two judges share then finishes
-  each row with `done` equal to `total`.
+  and taken off the run's `total`, and at the end of a window so are the
+  pairs another judge finished before their chunk was read. A window two
+  judges share then finishes each row with `done` equal to `total`.
 - The claims connection reuses `write::exchange` (split out of
   `write::attempt`), so its sends go in 4 KiB pieces with the time left
   set for each, as task 2 found a large send needs.
@@ -450,6 +451,17 @@ claims table, the first verdict kept). 20 mutations of the code they cover, each
 run against its test, all failed; the list is in the AB-1626 handoff.
 `a_reply_is_read_when_the_peer_has_already_closed` sends 10,000 times only
 on macOS, where the race it covers exists, and 100 times elsewhere.
+
+The review of 7ecd483d ran a real 0.9.7 `serve` and found that a new judge
+exited at its start against it: `claims.*` requests left `id` out, 0.9.7
+cannot parse a request without it, and its `invalid` was an error where
+`protocol` means "no claims". The worker's fake `serve` answered `protocol`
+without parsing. `id` is now always sent, and a fake that requires it tests
+this. Also fixed: `total` did not count down for pairs judged before their
+chunk was read; ten newer finished rows hid a running judge; a stop during a
+pass over held pairs reported none held; a `serve` that hung before its
+restart used up the probe's 60 s window. Six tests were added and two
+extended.
 
 Not done: the README, `backfill.sh`, `design-realtime.md` and
 `match judge --help` still describe the exclusive judge lock; task 6

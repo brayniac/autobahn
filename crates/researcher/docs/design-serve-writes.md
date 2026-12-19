@@ -1077,8 +1077,11 @@ in one process: `JudgePlan` gained `lock`, the database whose lock it takes
 over deferred pairs, which tests shorten too. The deferred pairs get their
 first pass as soon as the range ends. Pairs found judged at step 3 are
 released with the rest of the slice after its flush, not at once, and are
-taken off the run's `total`, so a run that shares a window with another
-judge finishes with `done` equal to `total`; held pairs stay in it.
+taken off the run's `total`. At the end of a window, so are the pairs
+another judge finished before this run read their chunk. A run that shares a
+window then finishes with `done` equal to `total`; held pairs stay in it.
+A holder whose model server hangs can go over an hour without a verdict (4
+tries of 600 s for each request), and fails the others as a hung one does.
 `JudgeReport` gained `claims`, `deferred`, `held` and `without_claims`, and
 `JudgeReport::error` gives the error `match judge` exits with.
 

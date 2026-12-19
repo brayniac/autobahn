@@ -473,7 +473,8 @@ const SLICE_PAIRS: usize = crate::claims::MAX_PAIRS;
 const FLUSH_AFTER: Duration = Duration::from_secs(5);
 
 /// Papers read from the database per round of a window: bounds memory to
-/// one round's titles and abstracts whatever the window's size.
+/// one round's titles and abstracts whatever the window's size. Pairs
+/// another judge holds are kept as well, until they are judged.
 const CHUNK_PAPERS: usize = 500;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -754,7 +755,7 @@ fn judge_scope(
             run.id = Some(run_id);
             info!(model = %server.model, profiles = prompts.len(), pairs = run.total, "judging");
             let res = judge_claimed(db, server, prompts, plan.jobs, jobs, report, run)
-                .and_then(|()| judge_deferred(db, server, prompts, plan, report, run));
+                .and_then(|_| judge_deferred(db, server, prompts, plan, report, run));
             if let Err(e) = res {
                 let _ =
                     run.writer
@@ -774,6 +775,7 @@ fn judge_scope(
             info!(model = %server.model, profiles = prompts.len(), pairs = run.total, "judging");
             let res: Result<()> = (|| {
                 let mut after: Option<Position> = None;
+                let (counted, mut read) = (run.total, 0);
                 while *left > 0 && !report.stopped {
                     let (papers, last) = window_chunk(db, since, until, after.as_ref())?;
                     if papers.is_empty() {
@@ -782,8 +784,14 @@ fn judge_scope(
                     let mut jobs = pending(db, prompts, &server.model, &papers)?;
                     jobs.truncate(*left);
                     *left -= jobs.len();
+                    read += jobs.len();
                     judge_claimed(db, server, prompts, plan.jobs, jobs, report, run)?;
                     after = last;
+                }
+                // Pairs another judge finished before their chunk was read
+                // were counted at the start and never reached this run.
+                if !report.stopped {
+                    run.total = (run.total + read).saturating_sub(counted);
                 }
                 judge_deferred(db, server, prompts, plan, report, run)
             })();
@@ -815,7 +823,8 @@ fn judge_run_status(report: &JudgeReport) -> &'static str {
 /// slice's claims first, keep the pairs another judge holds in
 /// `run.deferred`, drop granted pairs judged since `jobs` was read, judge
 /// the rest, and release the slice once its verdicts are written
-/// (docs/design-serve-writes.md, "Slices").
+/// (docs/design-serve-writes.md, "Slices"). Returns the jobs a stop left
+/// untried, with claims.
 fn judge_claimed(
     db: &mut Db,
     server: &Server,
@@ -824,9 +833,10 @@ fn judge_claimed(
     jobs: Vec<Job>,
     report: &mut JudgeReport,
     run: &mut Run,
-) -> Result<()> {
+) -> Result<Vec<Job>> {
     if run.claims.is_none() {
-        return run_jobs(db, server, prompts, workers, jobs, report, run);
+        run_jobs(db, server, prompts, workers, jobs, report, run)?;
+        return Ok(Vec::new());
     }
     let mut jobs = jobs.into_iter().peekable();
     while jobs.peek().is_some() && !report.stopped {
@@ -865,7 +875,7 @@ fn judge_claimed(
         }
         judged?;
     }
-    Ok(())
+    Ok(jobs.collect())
 }
 
 /// Go back over the pairs another judge held, until each is judged here or
@@ -893,7 +903,8 @@ fn judge_deferred(
                 left.push(job);
             }
         }
-        judge_claimed(db, server, prompts, plan.jobs, left, report, run)?;
+        let untried = judge_claimed(db, server, prompts, plan.jobs, left, report, run)?;
+        run.deferred.extend(untried);
         let n = run.deferred.len();
         if n == 0 || report.stopped {
             break;

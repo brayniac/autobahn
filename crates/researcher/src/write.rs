@@ -120,9 +120,10 @@ pub struct Request {
     /// [`SCHEMA_VERSION`] of the sender.
     pub schema: i64,
     /// 128 random bits in hex, made once per request by the client and sent
-    /// unchanged on every retry of it. Empty, and left out, in a `claims.*`
-    /// request, which is not cached.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    /// unchanged on every retry of it. Empty in a `claims.*` request, which
+    /// is not cached; still sent, because a 0.9.7 `serve` cannot parse a
+    /// request without it and would answer `invalid`, not `protocol`.
+    #[serde(default)]
     pub id: String,
     /// The operation, such as `runs.start`.
     pub op: String,

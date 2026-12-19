@@ -316,35 +316,31 @@ fn normalize_row(mut row: RunRow, now: DateTime<Utc>) -> (RunRow, bool) {
     }
 }
 
-/// The newest active row and the newest finished one of `kind`, among its
-/// 10 newest rows. A newer finished row does not hide an older active one:
-/// judges with claims run at once (docs/design-serve-writes.md, "Judge
-/// claims"), so a backfill day can finish after the daily judge started.
+/// The newest active row of `kind`, however many newer rows have finished,
+/// and the newest inactive one. Judges with claims run at once
+/// (docs/design-serve-writes.md, "Judge claims"), so a backfill can finish
+/// many days, a row each, while the daily judge runs.
 fn load_slot(db: &Db, kind: &str, now: DateTime<Utc>) -> Result<RunSlot> {
-    let mut stmt = db.conn.prepare(
-        "SELECT id, kind, started_at, finished_at, updated_at, done, total, url, status
-         FROM runs
-         WHERE kind = ?1
-         ORDER BY id DESC
-         LIMIT 10",
-    )?;
-    let rows = stmt
-        .query_map(params![kind], row_from_sql)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut current: Option<RunRow> = None;
-    let mut last: Option<RunRow> = None;
-    for raw in rows {
-        let (norm, active) = normalize_row(raw, now);
-        if active && current.is_none() {
-            current = Some(norm);
-        } else if !active && last.is_none() {
-            last = Some(norm);
-        }
-        if current.is_some() && last.is_some() {
-            break;
-        }
-    }
-    Ok(RunSlot { current, last })
+    let newest = |unfinished: bool| -> Result<Vec<(RunRow, bool)>> {
+        let mut stmt = db.conn.prepare(
+            "SELECT id, kind, started_at, finished_at, updated_at, done, total, url, status
+             FROM runs
+             WHERE kind = ?1 AND (finished_at IS NULL OR NOT ?2)
+             ORDER BY id DESC
+             LIMIT 10",
+        )?;
+        let rows = stmt
+            .query_map(params![kind, unfinished], row_from_sql)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.into_iter().map(|r| normalize_row(r, now)).collect())
+    };
+    let pick = |rows: Vec<(RunRow, bool)>, active: bool| {
+        rows.into_iter().find(|(_, a)| *a == active).map(|(r, _)| r)
+    };
+    Ok(RunSlot {
+        current: pick(newest(true)?, true),
+        last: pick(newest(false)?, false),
+    })
 }
 
 fn load_recent(
@@ -603,6 +599,11 @@ mod tests {
             ts("2026-12-18T12:00:00Z"),
         )
         .unwrap();
+        // More newer rows than one query reads.
+        for _ in 0..11 {
+            let day = start(&db, "judge", None, None, None, ts("2026-12-18T12:05:00Z")).unwrap();
+            finish(&db, day, None, None, "ok", ts("2026-12-18T12:05:01Z")).unwrap();
+        }
         let backfill = start(
             &db,
             "judge",

@@ -177,8 +177,11 @@ pub fn probe(socket: &Path, model: &str, retry: &Retry, refused_for: Duration) -
     let first = Instant::now();
     let mut wait = retry.first_wait;
     let line = request_line("claims.take", &args_for(model, &[], &[]));
-    let mut give_up = |error: String, within: Duration| -> Result<()> {
-        if first.elapsed() + wait > within {
+    // The first refused connect since a `serve` last answered one, so a
+    // `serve` that hung before it was restarted does not use up the window.
+    let mut refused_since: Option<Instant> = None;
+    let mut give_up = |error: String, since: Instant, within: Duration| -> Result<()> {
+        if since.elapsed() + wait > within {
             return Err(anyhow::anyhow!(error));
         }
         std::thread::sleep(wait);
@@ -187,9 +190,13 @@ pub fn probe(socket: &Path, model: &str, retry: &Retry, refused_for: Duration) -
     };
     loop {
         let stream = match write::connect(socket) {
-            Ok(s) => s,
+            Ok(s) => {
+                refused_since = None;
+                s
+            }
             Err(Unreached::NoServe(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                if give_up(String::new(), refused_for).is_err() {
+                let since = *refused_since.get_or_insert_with(Instant::now);
+                if give_up(String::new(), since, refused_for).is_err() {
                     return Ok(Probe::None(format!(
                         "connecting to {} was refused for {} s: {e}",
                         socket.display(),
@@ -235,7 +242,7 @@ pub fn probe(socket: &Path, model: &str, retry: &Retry, refused_for: Duration) -
             Attempt::NoServe(_) => unreachable!("exchange does not connect"),
         };
         let _ = stream.shutdown(std::net::Shutdown::Both);
-        give_up(error, retry.retry_for)
+        give_up(error, first, retry.retry_for)
             .map_err(|e| e.context("the judge's start probe to serve"))?;
     }
 }
