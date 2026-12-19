@@ -655,6 +655,15 @@ newer pull's (the review's finding 7). It needs a stall of over 10 minutes,
 a second fetch during it, and writes granted out of order; the design's
 "Limits" records when it can happen and the reopen condition.
 
+The second review, of ab86b8e3, found that a stalled write of a set-day's row
+or of the set list still left the OAI-PMH walk without recording the days not
+attempted, so a later default fetch would not reach them; every write of the
+walk now stops it the same way, with one test of three cases. It also
+corrected the design's account of the late `stream.apply`. Two comparison
+tests gained a deleted paper, a paper with an older `harvested_at` and one
+whose stored submission date an RSS fallback must keep. No test covers the
+write counts logged by a run that fails.
+
 ## Left to do
 
 - Implementation task 6 in the design.

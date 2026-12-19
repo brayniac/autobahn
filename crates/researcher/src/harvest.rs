@@ -721,6 +721,22 @@ fn run_days(
     let mut stalled: Option<anyhow::Error> = None;
     'days: for day in days_newest_first(from, plan.until) {
         for set in &plan.sets {
+            // A write that fails ends the run. One that used up its retries
+            // stops the walk instead, as a stalled day does, so the days not
+            // attempted are still recorded.
+            macro_rules! write_or_stop {
+                ($written:expr) => {
+                    if let Err(e) = $written {
+                        if !w.retries_used_up() {
+                            return Err(e);
+                        }
+                        error!(set, %day, error = format!("{e:#}"), "a write failed");
+                        stalled.get_or_insert(e);
+                        stopped_at = Some(day);
+                        break 'days;
+                    }
+                };
+            }
             let row = db.harvest_row(set, day)?;
             if !day_state(row.as_ref(), plan.refresh_days).needs_harvest() {
                 continue;
@@ -739,7 +755,12 @@ fn run_days(
                         match (fetched, stored) {
                             (Ok(sets), _) => {
                                 info!(sets = sets.len(), "set list fetched");
-                                w.store_listed_sets(db, harvester.base_url(), &sets, Utc::now())?;
+                                write_or_stop!(w.store_listed_sets(
+                                    db,
+                                    harvester.base_url(),
+                                    &sets,
+                                    Utc::now()
+                                ));
                                 sets
                             }
                             (Err(e), _) if e.downcast_ref::<Unreachable>().is_some() => {
@@ -788,7 +809,7 @@ fn run_days(
                 match harvester.first_page_if_empty_to(db, w, set, day, attempts) {
                     Ok(Some(as_of)) => {
                         info!(set, %day, "no records in the set's day; its subsets are not requested");
-                        w.put_harvest(
+                        write_or_stop!(w.put_harvest(
                             db,
                             Slot::Set(set),
                             day,
@@ -797,7 +818,7 @@ fn run_days(
                             Some(as_of),
                             None,
                             Utc::now(),
-                        )?;
+                        ));
                         report.completed.push((set.clone(), day));
                         let state =
                             day_state(db.harvest_row(set, day)?.as_ref(), plan.refresh_days);
@@ -820,7 +841,16 @@ fn run_days(
                         // next URL form (`first_page_query`), instead of the
                         // same one the CDN may serve from cache. The
                         // `record_not_attempted` below keeps this row.
-                        w.put_harvest(db, Slot::Set(set), day, 0, 0, None, Some(&msg), Utc::now())?;
+                        write_or_stop!(w.put_harvest(
+                            db,
+                            Slot::Set(set),
+                            day,
+                            0,
+                            0,
+                            None,
+                            Some(&msg),
+                            Utc::now()
+                        ));
                         stopped_at = Some(day);
                         break 'days;
                     }
@@ -885,7 +915,7 @@ fn run_days(
                         skipped,
                         as_of,
                     } => {
-                        w.put_harvest(
+                        write_or_stop!(w.put_harvest(
                             db,
                             Slot::Set(set),
                             day,
@@ -894,14 +924,14 @@ fn run_days(
                             Some(as_of),
                             None,
                             now,
-                        )?;
+                        ));
                         report.completed.push((set.clone(), day));
                     }
                     SetDay::Incomplete {
                         records,
                         skipped,
                         error,
-                    } => w.put_harvest(
+                    } => write_or_stop!(w.put_harvest(
                         db,
                         Slot::Set(set),
                         day,
@@ -910,7 +940,7 @@ fn run_days(
                         None,
                         Some(&error),
                         now,
-                    )?,
+                    )),
                 }
             }
             if aborted {

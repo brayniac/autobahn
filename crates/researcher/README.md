@@ -1202,8 +1202,8 @@ stored row of its id, its categories replace the stored ones, and deletions
 carry over. A page whose end line is missing is not applied. An interrupted
 pull resumes after the last page whose cursor was stored, without gaps. Papers
 of the page it stopped in may be stored with the cursor before them; the next
-pull writes them again. A pull with nothing new writes nothing. The consumer's `papers` and `paper_categories` rows equal the
-producer's in every column but `seq`: the consumer numbers rows by its own
+pull writes them again. A pull with nothing new writes nothing. The consumer's
+`papers` and `paper_categories` rows equal the producer's in every column but `seq`: the consumer numbers rows by its own
 writes, so it could serve a stream in turn. The cursor is kept per URL in the
 `stream_cursors` table, so a new URL for the same producer starts again from
 0; applying the same rows again is harmless. The harvest options (`--set`,

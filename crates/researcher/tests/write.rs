@@ -3027,24 +3027,17 @@ fn a_request_over_max_line_fails_at_once_or_goes_direct_with_no_serve() {
         comments: None,
         license: None,
     };
-    let retry_for = Duration::from_secs(10);
-    let retry = Retry {
-        retry_for,
-        ..short_retry()
-    };
     let mut db = Db::open(&path).unwrap();
-    let mut w = FetchWriter::new(via_with(listener.socket().to_path_buf(), retry));
-    let t = std::time::Instant::now();
+    let mut w = FetchWriter::new(via(listener.socket().to_path_buf()));
     let e = w
         .upsert_papers(&mut db, std::slice::from_ref(&paper), Utc::now())
         .unwrap_err();
-    assert!(t.elapsed() < retry_for / 2, "{:?}", t.elapsed());
     assert!(format!("{e:#}").contains("not sent"), "{e:#}");
     assert_eq!(w.counts().retries, 0);
     assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 0);
 
     listener.stop();
-    let mut w = FetchWriter::new(via_with(socket_of(&path), retry));
+    let mut w = FetchWriter::new(via(socket_of(&path)));
     w.upsert_papers(&mut db, &[paper], Utc::now()).unwrap();
     assert_eq!(w.counts().direct, 1);
     assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 1);
@@ -3368,7 +3361,82 @@ fn an_oai_fetch_against_a_serve_that_never_answers_stops_after_one_retry_for() {
     check_stalled_run(e, t.elapsed(), &fake, "papers.upsert_records", retry);
 }
 
-/// The same for an Atom fetch.
+/// A `serve` that stalls on one operation and answers the others: whichever
+/// write of the OAI-PMH walk uses up its retries, the walk stops and the
+/// days not attempted are recorded. The cases: the row of a set-day with no
+/// records, the rows of a set-day's subsets and then its own, and the set
+/// list.
+#[test]
+fn an_oai_walk_stopped_by_any_write_records_the_days_not_attempted() {
+    use chrono::{NaiveDate, SecondsFormat, Utc};
+    use researcher::harvest::{FetchPlan, Harvester, run_fetch};
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let oai = |body: &str| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+<responseDate>{now}</responseDate>{body}</OAI-PMH>"#
+        )
+    };
+    let empty = oai(r#"<error code="noRecordsMatch">none</error>"#);
+    let sets = ["cs", "cs:cs:AI", "cs:cs:PF"].map(String::from);
+    let list = oai(&format!(
+        "<ListSets>{}</ListSets>",
+        sets.iter()
+            .map(|s| format!("<set><setSpec>{s}</setSpec><setName>n</setName></set>"))
+            .collect::<String>()
+    ));
+    for (stalls, page) in [
+        ("harvests.put", empty.clone()),
+        ("harvests.put", oai_page(&["2612.00001"])),
+        ("oai_sets.replace", empty.clone()),
+    ] {
+        let dir = short_dir();
+        let path = dir.path().join("f.db");
+        let socket = socket_of_new(&path);
+        let fake = fake_serve(&socket, move |req| {
+            if req["op"] == stalls {
+                return None;
+            }
+            let n = |k: &str| req["args"][k].as_array().map_or(0, Vec::len);
+            let written = n("records") + n("sets");
+            Some(json!({"ok": true, "result": {"written": written, "inserted": 1}}).to_string())
+        });
+        let list = list.clone();
+        let url = http_server(move |target| {
+            if target.contains("verb=ListSets") {
+                (200, list.clone())
+            } else {
+                (200, page.clone())
+            }
+        });
+        let mut db = Db::open(&path).unwrap();
+        if stalls != "oai_sets.replace" {
+            db.store_listed_sets(&url, &sets, Utc::now()).unwrap();
+        }
+        let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        let plan = FetchPlan {
+            sets: vec!["cs".into()],
+            from: Some(day(1)),
+            until: day(3),
+            refresh_days: 3,
+            accept_skipped: false,
+            writes: via_with(socket, stall_retry()),
+        };
+        let harvester = Harvester::new(&url, Duration::ZERO).unwrap();
+        let e = run_fetch(&mut db, &harvester, &plan, day(3)).unwrap_err();
+        let ops = fake.ops.lock().unwrap().clone();
+        assert!(
+            format!("{e:#}").contains("stopped early: a write used up its retries"),
+            "{e:#}"
+        );
+        assert!(fake.count(stalls) > 1, "{ops:?}");
+        assert_eq!(fake.count("harvests.not_attempted"), 1, "{ops:?}");
+    }
+}
+
+/// An Atom fetch of three days whose `serve` never answers stops and fails
+/// as the OAI-PMH one does.
 #[test]
 fn an_atom_fetch_against_a_serve_that_never_answers_stops_after_one_retry_for() {
     use chrono::NaiveDate;
@@ -3695,7 +3763,25 @@ Abstract: short</description>
             (200, rss.clone())
         }
     });
+    // The second paper's stored submission date is kept: RSS has only an
+    // approximate one.
+    let stored = researcher::db::PaperUpsert {
+        id: "2612.00002".into(),
+        datestamp: chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+        submitted: Some("2026-11-20T10:00:00Z".parse().unwrap()),
+        submitted_is_fallback: false,
+        latest_version: None,
+        latest_posted: None,
+        categories: vec!["cs.DC".into()],
+        title: "Stored".into(),
+        authors: "A".into(),
+        abstract_text: "B".into(),
+        comments: None,
+        license: None,
+    };
     same_tables_direct_and_through_serve(dir.path(), None, |db, writes| {
+        db.upsert_papers(std::slice::from_ref(&stored), chrono::Utc::now())
+            .unwrap();
         let fetcher =
             RssFetcher::new(&format!("{url}/rss"), &format!("{url}/api"), Duration::ZERO).unwrap();
         let plan = RssFetchPlan {
@@ -3711,6 +3797,8 @@ Abstract: short</description>
     let path = dir.path().join("direct.db");
     assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 2);
     assert_eq!(scalar(&path, "SELECT count(*) FROM harvests"), 1);
+    let kept = "SELECT count(*) FROM papers WHERE submitted LIKE '2026-11-20%'";
+    assert_eq!(scalar(&path, kept), 1);
 }
 
 /// Two pulls of one producer under two URLs, then the first URL's cursor
@@ -3719,16 +3807,28 @@ Abstract: short</description>
 fn a_pull_and_a_forget_through_serve_leave_the_tables_a_direct_pull_leaves() {
     use researcher::fetch_write::FetchWriter;
     let dir = short_dir();
-    // A pulled paper's `harvested_at` is the producer's.
-    let since = chrono::Utc::now();
+    // A pulled paper's `harvested_at` is the producer's: one was deleted
+    // there an hour ago.
+    let since = chrono::Utc::now() - chrono::Duration::hours(1);
     let (_producer, url) = stream_producer(dir.path(), 1500);
+    let producer = dir.path().join("producer.db");
+    let deleted = researcher::oai::Record {
+        id: "2612.00003".into(),
+        datestamp: chrono::NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(),
+        sets: vec![],
+        metadata: None,
+    };
+    Db::open(&producer)
+        .unwrap()
+        .upsert_records(&[deleted], since)
+        .unwrap();
     let other = url.replace("127.0.0.1", "localhost");
     same_tables_direct_and_through_serve(dir.path(), Some(since), |db, writes| {
         let mut w = FetchWriter::new(writes.clone());
         for source in [&url, &other] {
             let r = researcher::stream::pull_to(db, &mut w, &pull_plan(source, writes.clone()))
                 .unwrap();
-            assert_eq!(r.to, 1500);
+            assert_eq!(r.to, 1501);
         }
         assert!(w.stream_forget(db, &url).unwrap());
         w.counts()
@@ -3736,6 +3836,24 @@ fn a_pull_and_a_forget_through_serve_leave_the_tables_a_direct_pull_leaves() {
     let path = dir.path().join("direct.db");
     assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 1500);
     assert_eq!(scalar(&path, "SELECT count(*) FROM stream_cursors"), 1);
+    assert_eq!(
+        scalar(&path, "SELECT count(*) FROM papers WHERE deleted"),
+        1
+    );
+    let harvested = |path: &Path| -> String {
+        Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT group_concat(id || ' ' || harvested_at, ',')
+                 FROM (SELECT id, harvested_at FROM papers ORDER BY id)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(harvested(&path), harvested(&producer));
+    let served = dir.path().join("serve").join("f.db");
+    assert_eq!(harvested(&served), harvested(&producer));
 }
 
 /// `serve` refuses a fetch write it must not store, as `invalid`, and

@@ -183,8 +183,8 @@ impl FetchWriter {
     }
 
     /// `harvests.not_attempted`, or [`Db::record_not_attempted`] directly.
-    /// Through `serve`, split so that no request names more than
-    /// [`MAX_ROWS`] set days.
+    /// Split as [`FetchWriter::runs`] says, so that no request names more
+    /// than [`MAX_ROWS`] set days.
     pub fn record_not_attempted(
         &mut self,
         db: &mut Db,
@@ -252,9 +252,9 @@ impl FetchWriter {
     }
 
     /// `stream.apply` for one page: its papers and the cursor `end` moves
-    /// to, or [`stream::apply_rows`] directly. Through `serve` the papers
-    /// may go in several requests, and only the last carries the cursor, so
-    /// the cursor moves after every paper of the page is written.
+    /// to, or [`stream::apply_rows`] directly. The papers may go in several
+    /// requests ([`FetchWriter::runs`]), and only the last carries the
+    /// cursor, so the cursor moves after every paper of the page is written.
     pub fn stream_apply(
         &mut self,
         db: &mut Db,

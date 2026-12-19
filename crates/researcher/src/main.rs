@@ -965,7 +965,11 @@ fn main() -> Result<()> {
                     bail!("--no-fallback applies only to OAI-PMH harvests");
                 }
                 let mut w = FetchWriter::new(writes.clone());
-                if restart && w.stream_forget(&db, &url)? {
+                let forgot = restart && {
+                    let r = w.stream_forget(&db, &url);
+                    w.log_counts_on_error(r)?
+                };
+                if forgot {
                     eprintln!("forgot the cursor for {url}; pulling from seq 0");
                 }
                 let started = std::time::Instant::now();

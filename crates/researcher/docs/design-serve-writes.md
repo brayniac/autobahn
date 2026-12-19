@@ -292,13 +292,16 @@ minute.
   `serve` stalls for longer than `RETRY_FOR` with a pull's request queued,
   the pull fails; a second pull during the stall can then write a newer
   copy of a paper and a later cursor. Should `serve` grant the first pull's
-  request after the second's, the older copy replaces the newer one and the
-  cursor goes back, so the next pull writes the page again; the older copy
-  stays until the producer changes that paper again. It needs a stall of
-  over 10 minutes, a second fetch during it, and writes granted out of
-  order. Ruled out in AB-1628: a guard (refusing an `end` whose `after` is
-  behind the stored cursor) is not built. Reopen if a pull's log shows a
-  cursor that went back.
+  request after the second's, the older copy replaces the newer one. If that
+  request was its page's last, the cursor goes back with it, and the next
+  pull writes the newer copy again. If it was an earlier one, it carries no
+  cursor: the cursor stays past the paper, and the older copy stays until
+  the producer changes that paper again. It needs a stall of over 10
+  minutes, a second fetch during it, and writes granted out of order. Ruled
+  out in AB-1628: a guard is not built. It would have to be on every
+  request, such as the cursor the pull started from, refused when the stored
+  one differs. Reopen if a pulled paper differs from the producer's while
+  the cursor is past it.
 - `digested.record` is never split and takes up to 20,000 rows; see "The
   digest's rows and files".
 - `MAX_CONNECTIONS` goes from 8 to 32. A write connection is short-lived,
@@ -1234,8 +1237,8 @@ the `Db` methods of the same names, and `stream::apply_page`, wrap them in
 a transaction. `fetch_write::FetchWriter` sends them, splitting unless
 the target is `Target::Direct` (`RESEARCHER_WRITES=direct`), where each
 call is one transaction, as before; with no `serve` listening each request
-is written directly, still split. `run_fetch`, `run_atom_fetch`, `run_rss_fetch` and `stream::pull`
-write through their plan's `writes`; `Harvester::harvest_day`,
+is written directly, still split. `run_fetch`, `run_atom_fetch`,
+`run_rss_fetch` and `stream::pull` write through their plan's `writes`; `Harvester::harvest_day`,
 `harvest_slot`, `first_page_if_empty` and `AtomHarvester::harvest_day`,
 which tests call, keep their signatures and write directly. An OAI-PMH or
 Atom page whose write fails leaves the day's row incomplete with the
