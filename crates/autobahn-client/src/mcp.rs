@@ -207,7 +207,8 @@ pub struct CheckpointParams {
     pub body: String,
     /// Your model identifier, e.g. "claude-opus-5-5". Ignored when the
     /// call carries a non-empty `x-codex-turn-metadata.model` (Codex sends
-    /// it).
+    /// it). For Antigravity, the id from `agy models`
+    /// ("gemini-4-neon-high"), not the name agy shows.
     pub model: Option<String>,
     /// Your session id, so a same-agent pickup can resume it. Ignored when
     /// the call carries Codex's `x-codex-turn-metadata.session_id`.
@@ -274,7 +275,8 @@ pub struct PickupParams {
     /// Task reference, e.g. "WEB-12".
     pub task: String,
     /// Your model identifier. Ignored when the call carries a non-empty
-    /// `x-codex-turn-metadata.model` (Codex sends it).
+    /// `x-codex-turn-metadata.model` (Codex sends it). For Antigravity, the
+    /// id from `agy models` ("gemini-4-neon-high"), not the name agy shows.
     pub model: Option<String>,
     /// Your session id. Ignored when the call carries Codex's
     /// `x-codex-turn-metadata.session_id`.
@@ -334,11 +336,19 @@ pub fn codex_model(meta: &serde_json::Map<String, serde_json::Value>) -> Option<
         .map(String::from)
 }
 
-/// The model Codex sent in the request's metadata, else the caller's
-/// `model`. The metadata comes first because Codex sets it; the `model`
-/// argument is whatever the model writes.
-fn model(given: Option<String>, ctx: &RequestContext<RoleServer>) -> Option<String> {
-    codex_model(&ctx.meta).or_else(|| given.filter(|s| !s.is_empty()))
+/// The model to record for a call: what Codex sent in the request's
+/// metadata, else the caller's `model`. The metadata comes first because
+/// Codex sets it; the `model` argument is whatever the model writes. For an
+/// Antigravity session, an `agy` display name is then replaced with the id
+/// agy gives that model ([`crate::agy_models`]), so a claim and a handoff
+/// record an id as every other agent's do.
+async fn model(
+    agent: &str,
+    given: Option<String>,
+    ctx: &RequestContext<RoleServer>,
+) -> Option<String> {
+    let m = codex_model(&ctx.meta).or_else(|| given.filter(|s| !s.is_empty()))?;
+    Some(crate::agy_models::model_id(agent, &m).await)
 }
 
 fn out<T>(r: anyhow::Result<T>) -> Result<Json<T>, String> {
@@ -419,7 +429,7 @@ impl Mcp {
             .checkpoint(CheckpointArgs {
                 task: p.task,
                 body: p.body,
-                model: model(p.model, &ctx),
+                model: model(&self.client().agent, p.model, &ctx).await,
                 session_id: session_id(p.session_id, &ctx),
                 commit_message: p.commit_message,
                 include_untracked: p.include_untracked,
@@ -446,7 +456,7 @@ impl Mcp {
                 task: p.task,
                 summary: p.summary,
                 state: p.state,
-                model: model(p.model, &ctx),
+                model: model(&self.client().agent, p.model, &ctx).await,
                 session_id: session_id(p.session_id, &ctx),
                 repo_path: p.repo_path,
             })
@@ -697,7 +707,8 @@ impl Mcp {
         Parameters(p): Parameters<SelectAttemptParams>,
     ) -> Result<Json<SelectionAck>, String> {
         self.refuse_in_worker("select_attempt")?;
-        let model = codex_model(&ctx.meta).unwrap_or(p.model);
+        let given = codex_model(&ctx.meta).unwrap_or(p.model);
+        let model = crate::agy_models::model_id(&self.client().agent, &given).await;
         out(self
             .client()
             .select_attempt(SelectAttemptArgs {
@@ -757,7 +768,7 @@ impl Mcp {
             .client()
             .pickup(PickupArgs {
                 task: p.task,
-                model: model(p.model, &ctx),
+                model: model(&self.client().agent, p.model, &ctx).await,
                 session_id: session_id(p.session_id, &ctx),
                 lease_minutes: p.lease_minutes,
                 repo_path: p.repo_path,
