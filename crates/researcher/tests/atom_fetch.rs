@@ -12,6 +12,7 @@ use researcher::db::Db;
 use researcher::harvest::{FetchPlan, Harvester};
 use researcher::oai::{Metadata, Record, Version};
 use researcher::plan::{DayState, day_state};
+use researcher::write::Target;
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -339,6 +340,7 @@ fn oai_list_sets_503_outage_falls_back_to_atom_and_marks_final_vs_unrefreshed() 
         until: dec16,
         refresh_days: 3,
         accept_skipped: false,
+        writes: Target::Direct,
     };
 
     let combined = run_fetch_with_atom_fallback(&mut db, &oai, Some(&atom), &plan, today).unwrap();
@@ -374,6 +376,7 @@ fn oai_list_sets_503_outage_falls_back_to_atom_and_marks_final_vs_unrefreshed() 
             refresh_days: 3,
             accept_skipped: false,
             skip_days: BTreeSet::new(),
+            writes: Target::Direct,
         },
         today,
     )
@@ -464,6 +467,7 @@ fn oai_mid_run_429_outage_skips_completed_oai_days_and_falls_back_for_remaining_
         until: dec16,
         refresh_days: 3,
         accept_skipped: false,
+        writes: Target::Direct,
     };
 
     let combined = run_fetch_with_atom_fallback(&mut db, &oai, Some(&atom), &plan, today).unwrap();
@@ -630,6 +634,7 @@ fn atom_empty_day_completes_cleanly_and_is_skipped_on_next_run() {
             refresh_days: 3,
             accept_skipped: false,
             skip_days: BTreeSet::new(),
+            writes: Target::Direct,
         },
         today,
     )
@@ -654,6 +659,7 @@ fn atom_empty_day_completes_cleanly_and_is_skipped_on_next_run() {
             refresh_days: 3,
             accept_skipped: false,
             skip_days: BTreeSet::new(),
+            writes: Target::Direct,
         },
         today,
     )

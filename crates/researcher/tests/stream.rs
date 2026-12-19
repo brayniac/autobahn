@@ -5,6 +5,7 @@ use chrono::{NaiveDate, TimeZone, Utc};
 use researcher::db::Db;
 use researcher::oai::{Metadata, Record, Version};
 use researcher::stream::{self, PullPlan, Server};
+use researcher::write::Target;
 use rusqlite::Connection;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -117,6 +118,7 @@ fn plan(server: &Server, limit: u64) -> PullPlan {
         source: format!("http://{}", server.addr()),
         limit,
         max_pages: None,
+        writes: Target::Direct,
     }
 }
 
@@ -262,6 +264,7 @@ fn a_page_cut_off_before_its_end_line_is_not_applied() {
         source: url.clone(),
         limit: 4,
         max_pages: None,
+        writes: Target::Direct,
     };
     let e = stream::pull(&mut consumer, &p).unwrap_err();
     assert!(format!("{e:#}").contains("no end line"), "{e:#}");
@@ -349,6 +352,7 @@ fn a_producer_counter_behind_the_cursor_is_an_error() {
         source: url.clone(),
         limit: 100,
         max_pages: None,
+        writes: Target::Direct,
     };
     assert_eq!(stream::pull(&mut consumer, &p).unwrap().to, 13);
     let before = consumer_state(&cp);
@@ -389,6 +393,7 @@ fn a_new_producer_id_is_an_error() {
         source: url,
         limit: 100,
         max_pages: None,
+        writes: Target::Direct,
     };
     assert_eq!(stream::pull(&mut consumer, &p).unwrap().to, 6);
     let before = consumer_state(&cp);
@@ -426,6 +431,7 @@ fn an_end_line_naming_last_past_head_is_not_applied() {
         source: url.clone(),
         limit: 4,
         max_pages: None,
+        writes: Target::Direct,
     };
     let e = format!("{:#}", stream::pull(&mut consumer, &p).unwrap_err());
     assert!(
@@ -473,6 +479,7 @@ fn a_producer_id_that_changes_mid_pull_is_an_error() {
         source: url,
         limit: 2,
         max_pages: None,
+        writes: Target::Direct,
     };
     let e = format!("{:#}", stream::pull(&mut consumer, &p).unwrap_err());
     assert!(e.contains("was created again"), "{e}");

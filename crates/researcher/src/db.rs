@@ -8,6 +8,7 @@ use std::path::Path;
 
 use crate::oai::Record;
 use crate::plan::{HarvestRow, alias};
+use crate::write::{PaperRow, RecordRow};
 
 pub const SCHEMA_VERSION: i64 = 12;
 
@@ -526,178 +527,35 @@ impl Db {
     /// A record whose datestamp is older than the stored one is ignored, so
     /// a stale cached page cannot overwrite newer metadata.
     pub fn upsert_records(&mut self, records: &[Record], now: DateTime<Utc>) -> Result<()> {
-        let now = rfc3339(now);
+        let rows: Vec<RecordRow> = records.iter().map(RecordRow::from).collect();
+        self.upsert_record_rows(&rows, now)
+    }
+
+    /// [`Db::upsert_records`] of rows already in their wire form: one
+    /// transaction, as `papers.upsert_records` writes in `serve`.
+    pub fn upsert_record_rows(&mut self, rows: &[RecordRow], now: DateTime<Utc>) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        {
-            let mut put = tx.prepare_cached(
-                "INSERT INTO papers (id, datestamp, submitted, latest_version, latest_posted,
-                     primary_category, title, authors, abstract, comments, license, deleted, harvested_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-                 ON CONFLICT (id) DO UPDATE SET
-                     datestamp = excluded.datestamp, submitted = excluded.submitted,
-                     latest_version = excluded.latest_version, latest_posted = excluded.latest_posted,
-                     primary_category = excluded.primary_category, title = excluded.title,
-                     authors = excluded.authors, abstract = excluded.abstract,
-                     comments = excluded.comments, license = excluded.license,
-                     deleted = excluded.deleted, harvested_at = excluded.harvested_at",
-            )?;
-            let mut stored = tx.prepare_cached("SELECT datestamp FROM papers WHERE id = ?1")?;
-            let mut clear =
-                tx.prepare_cached("DELETE FROM paper_categories WHERE paper_id = ?1")?;
-            let mut cat = tx.prepare_cached(
-                "INSERT OR IGNORE INTO paper_categories (paper_id, category, is_primary) VALUES (?1, ?2, ?3)",
-            )?;
-            for r in records {
-                let datestamp = r.datestamp.to_string();
-                let existing: Option<String> = stored
-                    .query_row(params![r.id], |row| row.get(0))
-                    .optional()?;
-                if existing.is_some_and(|e| e > datestamp) {
-                    continue;
-                }
-                match &r.metadata {
-                    Some(m) => {
-                        let latest = m.versions.last();
-                        put.execute(params![
-                            r.id,
-                            datestamp,
-                            m.submitted().map(rfc3339),
-                            latest.map(|v| v.label.as_str()),
-                            latest.map(|v| rfc3339(v.date)),
-                            m.primary_category(),
-                            m.title,
-                            m.authors,
-                            m.abstract_text,
-                            m.comments,
-                            m.license,
-                            0,
-                            now,
-                        ])?;
-                        clear.execute(params![r.id])?;
-                        for (i, c) in m.categories.iter().enumerate() {
-                            cat.execute(params![r.id, c, i == 0])?;
-                            if let Some(a) = alias(c) {
-                                cat.execute(params![r.id, a, i == 0])?;
-                            }
-                        }
-                    }
-                    None => {
-                        // Deleted: keep whatever metadata we had, mark it.
-                        tx.execute(
-                            "INSERT INTO papers (id, datestamp, deleted, harvested_at) VALUES (?1, ?2, 1, ?3)
-                             ON CONFLICT (id) DO UPDATE SET datestamp = excluded.datestamp,
-                                 deleted = 1, harvested_at = excluded.harvested_at",
-                            params![r.id, datestamp, now],
-                        )?;
-                    }
-                }
-            }
-        }
+        upsert_record_rows(&tx, rows, now)?;
         tx.commit()?;
         Ok(())
     }
 
     /// Insert or update non-OAI paper records (RSS, Atom) in one transaction.
-    ///
-    /// Non-destructive on conflict: existing non-null `license`, `submitted`,
-    /// `comments`, `latest_version`, `latest_posted`, and `primary_category`
-    /// values are preserved via `COALESCE` so a richer OAI-PMH row is never
-    /// downgraded to `NULL`. When `submitted_is_fallback` is set, an existing
-    /// non-null `submitted` or `latest_posted` wins over the fallback value so
-    /// an RSS-only fallback never clobbers an authoritative timestamp while
-    /// still populating `submitted` on a newly inserted paper.
-    ///
-    /// A record whose datestamp is older than the stored one is ignored, so a
-    /// stale feed cannot overwrite newer metadata.
+    /// See [`upsert_paper_rows`].
     pub fn upsert_papers(&mut self, papers: &[PaperUpsert], now: DateTime<Utc>) -> Result<()> {
-        let now = rfc3339(now);
+        let rows: Vec<PaperRow> = papers.iter().map(PaperRow::from).collect();
+        self.upsert_paper_rows(&rows, now)
+    }
+
+    /// [`Db::upsert_papers`] of rows already in their wire form: one
+    /// transaction, as `papers.upsert` writes in `serve`.
+    pub fn upsert_paper_rows(&mut self, rows: &[PaperRow], now: DateTime<Utc>) -> Result<()> {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        {
-            let mut put_authoritative = tx.prepare_cached(
-                "INSERT INTO papers (id, datestamp, submitted, latest_version, latest_posted,
-                     primary_category, title, authors, abstract, comments, license, deleted, harvested_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12)
-                 ON CONFLICT (id) DO UPDATE SET
-                     datestamp = excluded.datestamp,
-                     submitted = COALESCE(excluded.submitted, papers.submitted),
-                     latest_version = COALESCE(excluded.latest_version, papers.latest_version),
-                     latest_posted = COALESCE(excluded.latest_posted, papers.latest_posted),
-                     primary_category = COALESCE(excluded.primary_category, papers.primary_category),
-                     title = excluded.title,
-                     authors = excluded.authors,
-                     abstract = excluded.abstract,
-                     comments = COALESCE(excluded.comments, papers.comments),
-                     license = COALESCE(excluded.license, papers.license),
-                     deleted = 0,
-                     harvested_at = excluded.harvested_at",
-            )?;
-            let mut put_fallback = tx.prepare_cached(
-                "INSERT INTO papers (id, datestamp, submitted, latest_version, latest_posted,
-                     primary_category, title, authors, abstract, comments, license, deleted, harvested_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12)
-                 ON CONFLICT (id) DO UPDATE SET
-                     datestamp = excluded.datestamp,
-                     submitted = COALESCE(papers.submitted, excluded.submitted),
-                     latest_version = COALESCE(excluded.latest_version, papers.latest_version),
-                     latest_posted = COALESCE(papers.latest_posted, excluded.latest_posted),
-                     primary_category = COALESCE(excluded.primary_category, papers.primary_category),
-                     title = excluded.title,
-                     authors = excluded.authors,
-                     abstract = excluded.abstract,
-                     comments = COALESCE(excluded.comments, papers.comments),
-                     license = COALESCE(excluded.license, papers.license),
-                     deleted = 0,
-                     harvested_at = excluded.harvested_at",
-            )?;
-            let mut stored = tx.prepare_cached("SELECT datestamp FROM papers WHERE id = ?1")?;
-            let mut clear =
-                tx.prepare_cached("DELETE FROM paper_categories WHERE paper_id = ?1")?;
-            let mut cat = tx.prepare_cached(
-                "INSERT OR IGNORE INTO paper_categories (paper_id, category, is_primary) VALUES (?1, ?2, ?3)",
-            )?;
-            for p in papers {
-                let datestamp = p.datestamp.to_string();
-                let existing: Option<String> = stored
-                    .query_row(params![p.id], |row| row.get(0))
-                    .optional()?;
-                if existing.is_some_and(|e| e > datestamp) {
-                    continue;
-                }
-                let primary = p.categories.first().map(String::as_str);
-                let stmt = if p.submitted_is_fallback {
-                    &mut put_fallback
-                } else {
-                    &mut put_authoritative
-                };
-                stmt.execute(params![
-                    p.id,
-                    datestamp,
-                    p.submitted.map(rfc3339),
-                    p.latest_version.as_deref(),
-                    p.latest_posted.map(rfc3339),
-                    primary,
-                    p.title,
-                    p.authors,
-                    p.abstract_text,
-                    p.comments.as_deref(),
-                    p.license.as_deref(),
-                    now,
-                ])?;
-                if !p.categories.is_empty() {
-                    clear.execute(params![p.id])?;
-                    for (i, c) in p.categories.iter().enumerate() {
-                        cat.execute(params![p.id, c, i == 0])?;
-                        if let Some(a) = alias(c) {
-                            cat.execute(params![p.id, a, i == 0])?;
-                        }
-                    }
-                }
-            }
-        }
+        upsert_paper_rows(&tx, rows, now)?;
         tx.commit()?;
         Ok(())
     }
@@ -821,18 +679,7 @@ impl Db {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO harvests (set_spec, day, records, error, attempts, attempted_at)
-                 VALUES (?1, ?2, 0, ?3, 0, ?4)
-                 ON CONFLICT (set_spec, day) DO NOTHING",
-            )?;
-            for day in days {
-                for set in sets {
-                    stmt.execute(params![set, day.to_string(), error, rfc3339(now)])?;
-                }
-            }
-        }
+        record_not_attempted(&tx, sets, days, error, now)?;
         tx.commit()?;
         Ok(())
     }
@@ -893,38 +740,7 @@ impl Db {
         error: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let (set, subset) = match slot {
-            Slot::Set(set) => (set, None),
-            Slot::Subset { set, subset } => (set, Some(subset)),
-        };
-        let values = params![
-            set,
-            day.to_string(),
-            records as i64,
-            as_of.map(rfc3339),
-            skipped as i64,
-            error,
-            rfc3339(now),
-            subset
-        ];
-        let sql = if subset.is_some() {
-            "INSERT INTO harvest_subsets (set_spec, day, records, as_of, skipped, error, attempts, attempted_at, subset)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)
-             ON CONFLICT (set_spec, subset, day) DO UPDATE SET records = excluded.records,
-                 as_of = excluded.as_of, skipped = excluded.skipped, error = excluded.error,
-                 attempts = harvest_subsets.attempts + 1, attempted_at = excluded.attempted_at"
-        } else {
-            "INSERT INTO harvests (set_spec, day, records, as_of, skipped, error, attempts, attempted_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)
-             ON CONFLICT (set_spec, day) DO UPDATE SET records = excluded.records,
-                 as_of = excluded.as_of, skipped = excluded.skipped, error = excluded.error,
-                 attempts = harvests.attempts + 1, attempted_at = excluded.attempted_at"
-        };
-        if subset.is_some() {
-            self.conn.execute(sql, values)?;
-        } else {
-            self.conn.execute(sql, &values[..7])?;
-        }
+        put_harvest(&self.conn, slot, day, records, skipped, as_of, error, now)?;
         Ok(())
     }
 
@@ -959,13 +775,7 @@ impl Db {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM oai_sets WHERE base_url = ?1", [base_url])?;
-        for s in sets {
-            tx.execute(
-                "INSERT OR IGNORE INTO oai_sets (base_url, set_spec, listed_at) VALUES (?1, ?2, ?3)",
-                params![base_url, s, rfc3339(now)],
-            )?;
-        }
+        replace_listed_sets(&tx, base_url, sets, now)?;
         tx.commit()?;
         Ok(())
     }
@@ -1023,6 +833,310 @@ impl Db {
                 r.get(0)
             })?)
     }
+}
+
+/// Insert or replace `rows` on `conn`, in the caller's transaction: the
+/// SQL of `papers.upsert_records`, for `serve` and the direct path. A row
+/// whose datestamp is older than the stored one is ignored. A deleted row
+/// keeps the stored metadata and is marked deleted.
+pub(crate) fn upsert_record_rows(
+    conn: &Connection,
+    rows: &[RecordRow],
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let now = rfc3339(now);
+    let mut put = conn.prepare_cached(
+        "INSERT INTO papers (id, datestamp, submitted, latest_version, latest_posted,
+             primary_category, title, authors, abstract, comments, license, deleted, harvested_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT (id) DO UPDATE SET
+             datestamp = excluded.datestamp, submitted = excluded.submitted,
+             latest_version = excluded.latest_version, latest_posted = excluded.latest_posted,
+             primary_category = excluded.primary_category, title = excluded.title,
+             authors = excluded.authors, abstract = excluded.abstract,
+             comments = excluded.comments, license = excluded.license,
+             deleted = excluded.deleted, harvested_at = excluded.harvested_at",
+    )?;
+    let mut stored = conn.prepare_cached("SELECT datestamp FROM papers WHERE id = ?1")?;
+    let mut clear = conn.prepare_cached("DELETE FROM paper_categories WHERE paper_id = ?1")?;
+    let mut cat = conn.prepare_cached(
+        "INSERT OR IGNORE INTO paper_categories (paper_id, category, is_primary) VALUES (?1, ?2, ?3)",
+    )?;
+    for r in rows {
+        let existing: Option<String> = stored
+            .query_row(params![r.id], |row| row.get(0))
+            .optional()?;
+        if existing.is_some_and(|e| e > r.datestamp) {
+            continue;
+        }
+        if r.deleted {
+            // Deleted: keep whatever metadata we had, mark it.
+            conn.execute(
+                "INSERT INTO papers (id, datestamp, deleted, harvested_at) VALUES (?1, ?2, 1, ?3)
+                 ON CONFLICT (id) DO UPDATE SET datestamp = excluded.datestamp,
+                     deleted = 1, harvested_at = excluded.harvested_at",
+                params![r.id, r.datestamp, now],
+            )?;
+            continue;
+        }
+        put.execute(params![
+            r.id,
+            r.datestamp,
+            r.submitted,
+            r.latest_version,
+            r.latest_posted,
+            r.categories.first(),
+            r.title,
+            r.authors,
+            r.abstract_text,
+            r.comments,
+            r.license,
+            0,
+            now,
+        ])?;
+        clear.execute(params![r.id])?;
+        for (i, c) in r.categories.iter().enumerate() {
+            cat.execute(params![r.id, c, i == 0])?;
+            if let Some(a) = alias(c) {
+                cat.execute(params![r.id, a, i == 0])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl From<&Record> for RecordRow {
+    fn from(r: &Record) -> Self {
+        let m = r.metadata.as_ref();
+        let latest = m.and_then(|m| m.versions.last());
+        RecordRow {
+            id: r.id.clone(),
+            datestamp: r.datestamp.to_string(),
+            deleted: m.is_none(),
+            submitted: m.and_then(|m| m.submitted()).map(rfc3339),
+            latest_version: latest.map(|v| v.label.clone()),
+            latest_posted: latest.map(|v| rfc3339(v.date)),
+            title: m.map(|m| m.title.clone()),
+            authors: m.map(|m| m.authors.clone()),
+            abstract_text: m.map(|m| m.abstract_text.clone()),
+            comments: m.and_then(|m| m.comments.clone()),
+            license: m.and_then(|m| m.license.clone()),
+            categories: m.map(|m| m.categories.clone()).unwrap_or_default(),
+        }
+    }
+}
+
+/// Insert or update non-OAI paper rows (RSS, Atom) on `conn`, in the
+/// caller's transaction: the SQL of `papers.upsert`, for `serve` and the
+/// direct path.
+///
+/// Non-destructive on conflict: existing non-null `license`, `submitted`,
+/// `comments`, `latest_version`, `latest_posted`, and `primary_category`
+/// values are preserved via `COALESCE` so a richer OAI-PMH row is never
+/// downgraded to `NULL`. When `submitted_is_fallback` is set, an existing
+/// non-null `submitted` or `latest_posted` wins over the fallback value so
+/// an RSS-only fallback never clobbers an authoritative timestamp while
+/// still populating `submitted` on a newly inserted paper.
+///
+/// A record whose datestamp is older than the stored one is ignored, so a
+/// stale feed cannot overwrite newer metadata.
+pub(crate) fn upsert_paper_rows(
+    conn: &Connection,
+    rows: &[PaperRow],
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let now = rfc3339(now);
+    let mut put_authoritative = conn.prepare_cached(
+        "INSERT INTO papers (id, datestamp, submitted, latest_version, latest_posted,
+             primary_category, title, authors, abstract, comments, license, deleted, harvested_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12)
+         ON CONFLICT (id) DO UPDATE SET
+             datestamp = excluded.datestamp,
+             submitted = COALESCE(excluded.submitted, papers.submitted),
+             latest_version = COALESCE(excluded.latest_version, papers.latest_version),
+             latest_posted = COALESCE(excluded.latest_posted, papers.latest_posted),
+             primary_category = COALESCE(excluded.primary_category, papers.primary_category),
+             title = excluded.title,
+             authors = excluded.authors,
+             abstract = excluded.abstract,
+             comments = COALESCE(excluded.comments, papers.comments),
+             license = COALESCE(excluded.license, papers.license),
+             deleted = 0,
+             harvested_at = excluded.harvested_at",
+    )?;
+    let mut put_fallback = conn.prepare_cached(
+        "INSERT INTO papers (id, datestamp, submitted, latest_version, latest_posted,
+             primary_category, title, authors, abstract, comments, license, deleted, harvested_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, ?12)
+         ON CONFLICT (id) DO UPDATE SET
+             datestamp = excluded.datestamp,
+             submitted = COALESCE(papers.submitted, excluded.submitted),
+             latest_version = COALESCE(excluded.latest_version, papers.latest_version),
+             latest_posted = COALESCE(papers.latest_posted, excluded.latest_posted),
+             primary_category = COALESCE(excluded.primary_category, papers.primary_category),
+             title = excluded.title,
+             authors = excluded.authors,
+             abstract = excluded.abstract,
+             comments = COALESCE(excluded.comments, papers.comments),
+             license = COALESCE(excluded.license, papers.license),
+             deleted = 0,
+             harvested_at = excluded.harvested_at",
+    )?;
+    let mut stored = conn.prepare_cached("SELECT datestamp FROM papers WHERE id = ?1")?;
+    let mut clear = conn.prepare_cached("DELETE FROM paper_categories WHERE paper_id = ?1")?;
+    let mut cat = conn.prepare_cached(
+        "INSERT OR IGNORE INTO paper_categories (paper_id, category, is_primary) VALUES (?1, ?2, ?3)",
+    )?;
+    for p in rows {
+        let existing: Option<String> = stored
+            .query_row(params![p.id], |row| row.get(0))
+            .optional()?;
+        if existing.is_some_and(|e| e > p.datestamp) {
+            continue;
+        }
+        let stmt = if p.submitted_is_fallback {
+            &mut put_fallback
+        } else {
+            &mut put_authoritative
+        };
+        stmt.execute(params![
+            p.id,
+            p.datestamp,
+            p.submitted,
+            p.latest_version,
+            p.latest_posted,
+            p.categories.first(),
+            p.title,
+            p.authors,
+            p.abstract_text,
+            p.comments,
+            p.license,
+            now,
+        ])?;
+        if !p.categories.is_empty() {
+            clear.execute(params![p.id])?;
+            for (i, c) in p.categories.iter().enumerate() {
+                cat.execute(params![p.id, c, i == 0])?;
+                if let Some(a) = alias(c) {
+                    cat.execute(params![p.id, a, i == 0])?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl From<&PaperUpsert> for PaperRow {
+    fn from(p: &PaperUpsert) -> Self {
+        PaperRow {
+            id: p.id.clone(),
+            datestamp: p.datestamp.to_string(),
+            submitted: p.submitted.map(rfc3339),
+            submitted_is_fallback: p.submitted_is_fallback,
+            latest_version: p.latest_version.clone(),
+            latest_posted: p.latest_posted.map(rfc3339),
+            categories: p.categories.clone(),
+            title: p.title.clone(),
+            authors: p.authors.clone(),
+            abstract_text: p.abstract_text.clone(),
+            comments: p.comments.clone(),
+            license: p.license.clone(),
+        }
+    }
+}
+
+/// Record an attempt at `slot` on `day` on `conn`: the SQL of
+/// `harvests.put`, for `serve` and the direct path. Complete when `as_of`
+/// is set, otherwise incomplete with `error`. Adds one to the slot's
+/// attempts and returns the count after the write.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn put_harvest(
+    conn: &Connection,
+    slot: Slot,
+    day: NaiveDate,
+    records: usize,
+    skipped: usize,
+    as_of: Option<DateTime<Utc>>,
+    error: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<i64> {
+    let (set, subset) = match slot {
+        Slot::Set(set) => (set, None),
+        Slot::Subset { set, subset } => (set, Some(subset)),
+    };
+    let values = params![
+        set,
+        day.to_string(),
+        records as i64,
+        as_of.map(rfc3339),
+        skipped as i64,
+        error,
+        rfc3339(now),
+        subset
+    ];
+    let sql = if subset.is_some() {
+        "INSERT INTO harvest_subsets (set_spec, day, records, as_of, skipped, error, attempts, attempted_at, subset)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)
+         ON CONFLICT (set_spec, subset, day) DO UPDATE SET records = excluded.records,
+             as_of = excluded.as_of, skipped = excluded.skipped, error = excluded.error,
+             attempts = harvest_subsets.attempts + 1, attempted_at = excluded.attempted_at
+         RETURNING attempts"
+    } else {
+        "INSERT INTO harvests (set_spec, day, records, as_of, skipped, error, attempts, attempted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)
+         ON CONFLICT (set_spec, day) DO UPDATE SET records = excluded.records,
+             as_of = excluded.as_of, skipped = excluded.skipped, error = excluded.error,
+             attempts = harvests.attempts + 1, attempted_at = excluded.attempted_at
+         RETURNING attempts"
+    };
+    let attempts = if subset.is_some() {
+        conn.query_row(sql, values, |r| r.get(0))?
+    } else {
+        conn.query_row(sql, &values[..7], |r| r.get(0))?
+    };
+    Ok(attempts)
+}
+
+/// For every one of `sets` on every one of `days` with no row in
+/// `harvests`, write one with no records, `error` and zero attempts, on
+/// `conn`: the SQL of `harvests.not_attempted`. Returns the rows inserted.
+pub(crate) fn record_not_attempted(
+    conn: &Connection,
+    sets: &[String],
+    days: &[NaiveDate],
+    error: &str,
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    let mut stmt = conn.prepare(
+        "INSERT INTO harvests (set_spec, day, records, error, attempts, attempted_at)
+         VALUES (?1, ?2, 0, ?3, 0, ?4)
+         ON CONFLICT (set_spec, day) DO NOTHING",
+    )?;
+    let mut inserted = 0;
+    for day in days {
+        for set in sets {
+            inserted += stmt.execute(params![set, day.to_string(), error, rfc3339(now)])?;
+        }
+    }
+    Ok(inserted)
+}
+
+/// Replace the stored `ListSets` answer of `base_url` on `conn`, in the
+/// caller's transaction: the SQL of `oai_sets.replace`.
+pub(crate) fn replace_listed_sets(
+    conn: &Connection,
+    base_url: &str,
+    sets: &[String],
+    now: DateTime<Utc>,
+) -> Result<()> {
+    conn.execute("DELETE FROM oai_sets WHERE base_url = ?1", [base_url])?;
+    for s in sets {
+        conn.execute(
+            "INSERT OR IGNORE INTO oai_sets (base_url, set_spec, listed_at) VALUES (?1, ?2, ?3)",
+            params![base_url, s, rfc3339(now)],
+        )?;
+    }
+    Ok(())
 }
 
 fn parse_rfc3339(s: &str) -> Result<DateTime<Utc>> {

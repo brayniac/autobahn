@@ -9,6 +9,7 @@ pub mod claims;
 pub mod db;
 pub mod digest;
 pub mod extract;
+pub mod fetch_write;
 pub mod gcs;
 pub mod harvest;
 pub mod heatmap;

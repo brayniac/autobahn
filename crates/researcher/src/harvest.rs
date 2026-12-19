@@ -8,10 +8,12 @@ use std::time::{Duration, SystemTime};
 use tracing::{error, info, warn};
 
 use crate::db::{Db, Slot};
+use crate::fetch_write::FetchWriter;
 use crate::oai::{Page, ParseError, parse_list_records, parse_list_sets};
 use crate::plan::{
     DayState, SetDay, day_state, days_newest_first, derive_set_day, fetch_from, leaf_subsets,
 };
+use crate::write::{Counts, Target};
 
 pub const DEFAULT_BASE_URL: &str = "https://oaipmh.arxiv.org/oai";
 
@@ -154,9 +156,27 @@ impl Harvester {
     /// `responseDate` more than [`CACHED_EMPTY_AGE`] before the request) is
     /// requested again in the next parameter order, at most
     /// [`CACHED_EMPTY_RETRIES`] times, each adding one to the slot's attempts.
+    ///
+    /// This writes directly; [`run_fetch`] writes through its plan's
+    /// target.
     pub fn harvest_slot(
         &self,
         db: &mut Db,
+        slot: Slot,
+        day: NaiveDate,
+        accept_skipped: bool,
+    ) -> Result<DayResult> {
+        let mut w = FetchWriter::new(Target::Direct);
+        self.harvest_slot_to(db, &mut w, slot, day, accept_skipped)
+    }
+
+    /// [`Harvester::harvest_slot`], writing with `w`. The slot's row is
+    /// written after the day's pages, so a page whose write failed leaves
+    /// the day incomplete.
+    fn harvest_slot_to(
+        &self,
+        db: &mut Db,
+        w: &mut FetchWriter,
         slot: Slot,
         day: NaiveDate,
         accept_skipped: bool,
@@ -165,7 +185,7 @@ impl Harvester {
         let attempts = db.slot_row(slot, day)?.map_or(0, |r| r.attempts);
         let mut result = DayResult::default();
         let outcome = self
-            .harvest_pages(db, slot, day, attempts, &mut result)
+            .harvest_pages(db, w, slot, day, attempts, &mut result)
             .and_then(|lag| {
                 if lag > MAX_PAGE_LAG {
                     bail!(
@@ -182,19 +202,19 @@ impl Harvester {
         match outcome {
             Ok(()) if skipped == 0 || accept_skipped => {
                 let as_of = result.as_of.unwrap_or(now);
-                db.put_harvest(slot, day, records, skipped, Some(as_of), None, now)?;
+                w.put_harvest(db, slot, day, records, skipped, Some(as_of), None, now)?;
                 result.complete = true;
                 Ok(result)
             }
             Ok(()) => {
                 let msg = format!("{skipped} records skipped");
-                db.put_harvest(slot, day, records, skipped, None, Some(&msg), now)?;
+                w.put_harvest(db, slot, day, records, skipped, None, Some(&msg), now)?;
                 Ok(result)
             }
             Err(e) => {
                 let msg = format!("{e:#}");
                 if let Err(db_err) =
-                    db.put_harvest(slot, day, records, skipped, None, Some(&msg), now)
+                    w.put_harvest(db, slot, day, records, skipped, None, Some(&msg), now)
                 {
                     error!(set_spec, %day, error = format!("{db_err:#}"), "could not record incomplete day");
                 }
@@ -248,9 +268,22 @@ impl Harvester {
         day: NaiveDate,
         attempts: i64,
     ) -> Result<Option<DateTime<Utc>>> {
-        let first = self.first_page(db, Slot::Set(set_spec), day, attempts)?;
+        let mut w = FetchWriter::new(Target::Direct);
+        self.first_page_if_empty_to(db, &mut w, set_spec, day, attempts)
+    }
+
+    /// [`Harvester::first_page_if_empty`], writing with `w`.
+    fn first_page_if_empty_to(
+        &self,
+        db: &mut Db,
+        w: &mut FetchWriter,
+        set_spec: &str,
+        day: NaiveDate,
+        attempts: i64,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let first = self.first_page(db, w, Slot::Set(set_spec), day, attempts)?;
         let page = first.page;
-        db.upsert_records(&page.records, Utc::now())?;
+        w.upsert_records(db, &page.records, Utc::now())?;
         if !page.no_records_match {
             return Ok(None);
         }
@@ -279,6 +312,7 @@ impl Harvester {
     fn first_page(
         &self,
         db: &mut Db,
+        w: &mut FetchWriter,
         slot: Slot,
         day: NaiveDate,
         mut attempts: i64,
@@ -326,7 +360,7 @@ impl Harvester {
             }
             let msg =
                 format!("cached noRecordsMatch generated at {response_date}; not yet retried");
-            db.put_harvest(slot, day, 0, 0, None, Some(&msg), Utc::now())?;
+            w.put_harvest(db, slot, day, 0, 0, None, Some(&msg), Utc::now())?;
             retries += 1;
             attempts += 1;
             sleep(self.delay);
@@ -344,6 +378,7 @@ impl Harvester {
     fn harvest_pages(
         &self,
         db: &mut Db,
+        w: &mut FetchWriter,
         slot: Slot,
         day: NaiveDate,
         attempts: i64,
@@ -354,7 +389,7 @@ impl Harvester {
             mut page,
             sent: mut fetched_at,
             attempts,
-        } = self.first_page(db, slot, day, attempts)?;
+        } = self.first_page(db, w, slot, day, attempts)?;
         let mut lag = chrono::Duration::zero();
         let mut oldest_dated: Option<DateTime<Utc>> = None;
         loop {
@@ -390,7 +425,7 @@ impl Harvester {
             }
             result.skipped += page.skipped.len();
             result.records += page.records.len();
-            db.upsert_records(&page.records, Utc::now())?;
+            w.upsert_records(db, &page.records, Utc::now())?;
             info!(set_spec, %day, page = result.pages, records = page.records.len(), "page stored");
             match page.resumption_token {
                 Some(token) => {
@@ -557,6 +592,8 @@ pub struct FetchPlan {
     pub until: NaiveDate,
     pub refresh_days: i64,
     pub accept_skipped: bool,
+    /// Where the run writes: through `serve`, or directly.
+    pub writes: Target,
 }
 
 #[derive(Debug, Default)]
@@ -576,6 +613,8 @@ pub struct FetchReport {
     pub aborted: Option<String>,
     /// `(set, day)` pairs completed in this run.
     pub completed: Vec<(String, NaiveDate)>,
+    /// How the run's writes went.
+    pub writes: Counts,
 }
 
 /// How long a stored `ListSets` answer is used before `fetch` asks again.
@@ -636,6 +675,23 @@ pub fn run_fetch(
         from: Some(from),
         ..Default::default()
     };
+    let mut w = FetchWriter::new(plan.writes.clone());
+    run_days(db, &mut w, harvester, plan, today, from, &mut report)?;
+    report.writes = w.counts();
+    Ok(report)
+}
+
+/// The walk of [`run_fetch`] from `plan.until` back to `from`, writing
+/// with `w`.
+fn run_days(
+    db: &mut Db,
+    w: &mut FetchWriter,
+    harvester: &Harvester,
+    plan: &FetchPlan,
+    today: NaiveDate,
+    from: NaiveDate,
+    report: &mut FetchReport,
+) -> Result<()> {
     let mut listed: Option<Vec<String>> = None;
     // Whether this run has sent a request yet: every later one waits the
     // delay first.
@@ -662,7 +718,7 @@ pub fn run_fetch(
                         match (fetched, stored) {
                             (Ok(sets), _) => {
                                 info!(sets = sets.len(), "set list fetched");
-                                db.store_listed_sets(harvester.base_url(), &sets, Utc::now())?;
+                                w.store_listed_sets(db, harvester.base_url(), &sets, Utc::now())?;
                                 sets
                             }
                             (Err(e), _) if e.downcast_ref::<Unreachable>().is_some() => {
@@ -708,10 +764,19 @@ pub fn run_fetch(
                 }
                 sent = true;
                 let attempts = row.as_ref().map_or(0, |r| r.attempts);
-                match harvester.first_page_if_empty(db, set, day, attempts) {
+                match harvester.first_page_if_empty_to(db, w, set, day, attempts) {
                     Ok(Some(as_of)) => {
                         info!(set, %day, "no records in the set's day; its subsets are not requested");
-                        db.put_harvest(Slot::Set(set), day, 0, 0, Some(as_of), None, Utc::now())?;
+                        w.put_harvest(
+                            db,
+                            Slot::Set(set),
+                            day,
+                            0,
+                            0,
+                            Some(as_of),
+                            None,
+                            Utc::now(),
+                        )?;
                         report.completed.push((set.clone(), day));
                         let state =
                             day_state(db.harvest_row(set, day)?.as_ref(), plan.refresh_days);
@@ -734,7 +799,7 @@ pub fn run_fetch(
                         // next URL form (`first_page_query`), instead of the
                         // same one the CDN may serve from cache. The
                         // `record_not_attempted` below keeps this row.
-                        db.put_harvest(Slot::Set(set), day, 0, 0, None, Some(&msg), Utc::now())?;
+                        w.put_harvest(db, Slot::Set(set), day, 0, 0, None, Some(&msg), Utc::now())?;
                         stopped_at = Some(day);
                         break 'days;
                     }
@@ -756,7 +821,7 @@ pub fn run_fetch(
                     sleep(harvester.delay());
                 }
                 sent = true;
-                match harvester.harvest_slot(db, slot, day, plan.accept_skipped) {
+                match harvester.harvest_slot_to(db, w, slot, day, plan.accept_skipped) {
                     Ok(r) => {
                         info!(set = name, %day, records = r.records, pages = r.pages, skipped = r.skipped, "day harvested");
                         report.records += r.records;
@@ -787,7 +852,8 @@ pub fn run_fetch(
                         skipped,
                         as_of,
                     } => {
-                        db.put_harvest(
+                        w.put_harvest(
+                            db,
                             Slot::Set(set),
                             day,
                             records as usize,
@@ -802,7 +868,8 @@ pub fn run_fetch(
                         records,
                         skipped,
                         error,
-                    } => db.put_harvest(
+                    } => w.put_harvest(
+                        db,
                         Slot::Set(set),
                         day,
                         records as usize,
@@ -827,14 +894,15 @@ pub fn run_fetch(
         // The stop day is included: its other sets, and a set whose ListSets
         // request failed, have no row yet. A set whose whole-set first page
         // ended the run already has its row, which this leaves as it is.
-        db.record_not_attempted(
+        w.record_not_attempted(
+            db,
             &plan.sets,
             &days_newest_first(from, stop),
             &format!("not attempted: run stopped at {stop}"),
             Utc::now(),
         )?;
     }
-    Ok(report)
+    Ok(())
 }
 
 #[cfg(test)]
