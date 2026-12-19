@@ -2937,8 +2937,12 @@ fn a_direct_write_after_an_attempt_with_an_unknown_outcome_stores_the_page() {
         })
     };
     let (path, _listener) = fetch_db(dir.path(), Some(hook));
+    // Until the hook removes the socket, the client's retries are answered
+    // `pending`. On a loaded machine `serve` can take seconds to reach the
+    // hook, so the retries must outlast that.
     let retry = Retry {
         reply_timeout,
+        retry_for: Duration::from_secs(60),
         ..short_retry()
     };
     let mut db = Db::open(&path).unwrap();
@@ -3472,12 +3476,14 @@ fn times_within(
     }
 }
 
-/// Run `fetch` into a new database `name` in `dir` directly, and into
-/// another through a `serve` on it; check the second went through `serve`,
-/// that its times are the run's, and that every table matches the first's.
-/// `fetch` gets the database and the target, and returns the run's counts.
+/// Run `fetch` into a new database in `dir` directly, and into another
+/// through a `serve` on it; check the second went through `serve`, that its
+/// times are between `since` (or the run's start) and the run's end, and
+/// that every table matches the first's. `fetch` gets the database and the
+/// target, and returns the run's counts.
 fn same_tables_direct_and_through_serve(
     dir: &Path,
+    since: Option<chrono::DateTime<chrono::Utc>>,
     fetch: impl Fn(&mut Db, Target) -> researcher::write::Counts,
 ) {
     let direct = dir.join("direct.db");
@@ -3492,6 +3498,7 @@ fn same_tables_direct_and_through_serve(
     let from = chrono::Utc::now();
     let c = fetch(&mut db, via(listener.socket().to_path_buf()));
     let to = chrono::Utc::now();
+    let from = since.unwrap_or(from);
     assert!(c.via_serve > 0, "{c:?}");
     assert_eq!(c.direct, 0, "{c:?}");
     times_within(&path, from, to);
@@ -3573,7 +3580,7 @@ fn an_oai_fetch_through_serve_leaves_the_tables_a_direct_fetch_leaves() {
         (200, page(records))
     });
     let until = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
-    same_tables_direct_and_through_serve(dir.path(), |db, writes| {
+    same_tables_direct_and_through_serve(dir.path(), None, |db, writes| {
         let plan = FetchPlan {
             sets: vec!["cs".into(), "physics".into()],
             from: Some(until - chrono::Duration::days(600)),
@@ -3625,7 +3632,7 @@ fn an_atom_fetch_through_serve_leaves_the_tables_a_direct_fetch_leaves() {
         }
     });
     let until = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
-    same_tables_direct_and_through_serve(dir.path(), |db, writes| {
+    same_tables_direct_and_through_serve(dir.path(), None, |db, writes| {
         let plan = AtomFetchPlan {
             sets: vec!["cs".into(), "math".into()],
             from: Some(until - chrono::Duration::days(3)),
@@ -3688,7 +3695,7 @@ Abstract: short</description>
             (200, rss.clone())
         }
     });
-    same_tables_direct_and_through_serve(dir.path(), |db, writes| {
+    same_tables_direct_and_through_serve(dir.path(), None, |db, writes| {
         let fetcher =
             RssFetcher::new(&format!("{url}/rss"), &format!("{url}/api"), Duration::ZERO).unwrap();
         let plan = RssFetchPlan {
@@ -3712,9 +3719,11 @@ Abstract: short</description>
 fn a_pull_and_a_forget_through_serve_leave_the_tables_a_direct_pull_leaves() {
     use researcher::fetch_write::FetchWriter;
     let dir = short_dir();
+    // A pulled paper's `harvested_at` is the producer's.
+    let since = chrono::Utc::now();
     let (_producer, url) = stream_producer(dir.path(), 1500);
     let other = url.replace("127.0.0.1", "localhost");
-    same_tables_direct_and_through_serve(dir.path(), |db, writes| {
+    same_tables_direct_and_through_serve(dir.path(), Some(since), |db, writes| {
         let mut w = FetchWriter::new(writes.clone());
         for source in [&url, &other] {
             let r = researcher::stream::pull_to(db, &mut w, &pull_plan(source, writes.clone()))
