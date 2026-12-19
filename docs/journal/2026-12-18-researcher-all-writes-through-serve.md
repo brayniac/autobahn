@@ -525,8 +525,9 @@ Decisions:
 
 Verification: `cargo test -p researcher` passes, with 10 new tests in
 `tests/autobahn.rs` (one `#[ignore]`d), 8 in `src/digest.rs`, 1 in
-`src/mirror.rs`, 1 in `src/post.rs` and 4 in `tests/write.rs`. 19 mutations of the code they
-cover each turned its test red; the list is in the AB-1627 handoff.
+`src/mirror.rs`, 1 in `src/post.rs` and 4 in `tests/write.rs`. 19 mutations of
+the code they cover each turned its test red; the list is in the AB-1627
+handoff.
 
 Against a real 0.9.7 `serve` (built from `v0.1.32`), the ignored test
 `against_an_older_serve` runs the new `match digest`, `match post` and
