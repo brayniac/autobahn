@@ -935,32 +935,34 @@ socket the user may not open fails the write. The design is
 [docs/design-serve-writes.md](docs/design-serve-writes.md), which extends
 [docs/design-write-api.md](docs/design-write-api.md).
 
-`match judge` sends its verdicts in batches: 64 rows, or fewer once the
-oldest has waited 5 seconds, and whatever is left when a round of up to 500
-papers ends (for `--labels` runs, when the run ends). `serve` logs each
-batch's row count, the time it waited for the write lock and the time it
-took. `fetch` sends a page's papers in requests of at most 1,000 papers or
-1 MiB of JSON, and the page's harvest row, or a pull's cursor, after the
-last of them (see "Pulling from another instance").
+`match judge` sends its verdicts in batches: 64 rows, or fewer once the oldest
+has waited 5 seconds, and whatever is left when a slice of up to 512 claimed
+pairs ends (without claims, a round of up to 500 papers, or a whole `--labels`
+run). `serve` logs each batch's row count, the time it waited for the write
+lock and the time it took. `fetch` sends a page's papers in requests of at most
+1,000 papers or 1 MiB of JSON. A pull's cursor goes in the last of them, and a
+day's harvest row after its last page (see "Pulling from another instance").
 
 A write that `serve` answers busy, or that gets no reply within 60 s or a
-closed connection, is retried with the same request id for up to 10
-minutes, so `serve` writes it at most once; then it fails. A failed verdict
-write ends the judge's run. `match post` and `match feedback` have shorter
-limits of their own (see "Posting flags to autobahn"). Once a `fetch` write
-has used up its 10 minutes, an OAI-PMH or Atom fetch stops walking its
-days, sends each later write once, and fails. A write goes on the command's
-own connection only when no `serve` listens (no socket file, or nothing
-listening on it, as on a host with no `serve` or after one was killed;
-logged once at info level) or the one listening cannot take it, because it
-was built for another schema or protocol (logged once as a warning naming
+closed connection, is retried with the same request id for up to 10 minutes;
+then it fails. A `serve` that has already written a request answers its retry
+without writing it again, unless it was restarted in between (see "Replays" in
+the design). A failed verdict write ends the judge's run. `match post` and
+`match feedback` have shorter limits of their own (see "Posting flags to
+autobahn"). Once a `fetch` write has used up its 10 minutes, an OAI-PMH or Atom
+fetch stops walking its days, sends each later write once, and fails. A write
+goes on the command's own connection only when no `serve` listens (no socket
+file, or nothing listening on it, as on a host with no `serve` or after one was
+killed; logged once at info level) or the one listening cannot take it, because
+it was built for another schema or protocol (logged once as a warning naming
 `researcher-serve`). Each write tries `serve` again, and a write that goes
-directly is still one transaction. Any other refusal fails the write. Each
-command's last lines report how many writes went through `serve`, how many
-directly, and how many retries it made. A judge ended by a signal loses the
-verdicts it has not yet sent: at most 64, or 5 seconds of them, and while a
-write is being retried also up to two per worker (`--jobs`) that wait
-behind it. The next run judges those pairs again.
+directly is still one transaction. Any other refusal fails the write. A command
+that succeeds reports at its end how many writes (for a judge, verdicts) went
+through `serve`, how many directly, and how many retries it made; `match
+digest` does so only when it sent its pairs to `serve` or tried to. A judge
+ended by a signal loses the verdicts it has not yet sent: at most 64, or 5
+seconds of them, and while a write is being retried also up to two per worker
+(`--jobs`) that wait behind it. The next run judges those pairs again.
 
 `serve` refuses a write when the command's schema version, its own or the
 database's differ, so a command and a `serve` from releases with different

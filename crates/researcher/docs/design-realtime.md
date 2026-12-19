@@ -44,14 +44,15 @@ Two delays are not in that figure, and this design keeps both:
   endpoint sits behind a CDN) does not see the new day. Its papers wait
   for the fetch in `researcher-daily-retry.timer`, about 6 hours later.
 - `match judge` takes `<db>.judge-lock`. Without claims from `serve` (no
-  `serve` listening, or one that cannot take claims) it takes the lock
-  exclusive, and a daily run whose judge finds it held judges nothing. A
-  backfill, or a re-judge of the 60-day window after a profile edit (about
-  18 hours), holds the lock for its whole run, so a day's papers can wait up
-  to a day for the next daily run that gets the lock. Since AB-1626 a judge
-  with claims holds the lock shared, so two judges with claims run at once
-  and this delay arises only when one of them has none
-  ([design-serve-writes.md](design-serve-writes.md), "Judge claims").
+  `serve` listening, one that cannot take claims, `--writes direct` or
+  `RESEARCHER_WRITES=direct`) it takes the lock exclusive, and a daily run
+  whose judge finds it held judges nothing. A backfill, or a re-judge of the
+  60-day window after a profile edit (about 18 hours), holds the lock for its
+  whole run, so a day's papers can wait up to a day for the next daily run that
+  gets the lock. Since AB-1626 a judge with claims holds the lock shared, so
+  two judges with claims run at once and this delay arises only when one of
+  them has none ([design-serve-writes.md](design-serve-writes.md), "Judge
+  claims").
 
 ## Design in one paragraph
 
@@ -626,7 +627,7 @@ an hour so the timer runs at about 21:30 New York (02:30Z in winter): the
 day's flags are posted between about 02:30Z and 05:00Z in winter, against
 about 16:00Z to 16:30Z today. That is about 11 of the 13 hours the fetch
 waits today. The two delays listed under "Where the time goes today" (a
-cached page, a judge lock held by a judge without claims) still apply.
+cached page, a judge lock met when either judge has no claims) still apply.
 
 A long-running service that fetches and judges in a loop is ruled out:
 

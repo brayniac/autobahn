@@ -673,21 +673,20 @@ See task 6.
 ## Task 6: documentation (AB-1629)
 
 The README section "Verdicts written through serve" became "Writes through
-serve": the commands that write through `serve` (`fetch`, `match judge`,
-`match digest`, `match post`, `match feedback`, `run start` and
-`run finish`), the retry rule, `RESEARCHER_WRITES` for all of them, and a
-subsection "Judge claims and the judge lock". The daily and backfill
-sections no longer say a second judge always fails on `<db>.judge-lock`: a
-judge with claims holds it shared, one without holds it exclusive, and only
-a judge without claims meets the lock. The "Upgrading" section gained the
-upgrade paragraph: `researcher-serve` restarted by the package, an older
-judge still holding the lock exclusive, the 60 s probe wait while `serve`
-is stopped. `match judge --help` (`src/main.rs`), the comments of
+serve": the commands that write through `serve` (`fetch`, `match judge`, `match
+digest`, `match post`, `match feedback`, `run start` and `run finish`), the
+retry rule, `RESEARCHER_WRITES` for all of them, and a subsection "Judge claims
+and the judge lock". The daily and backfill sections no longer say a second
+judge always fails on `<db>.judge-lock`: a judge with claims holds it shared,
+one without holds it exclusive, and a judge fails on the lock only when it or
+the judge holding it has no claims. The "Upgrading" section gained the upgrade
+paragraph: `researcher-serve` restarted by the package, an older judge still
+holding the lock exclusive, the 60 s probe wait while `serve` is stopped.
+`match judge --help` (`src/main.rs`), the comments of
 `researcher-serve.service` and `researcher-daily.service`, the header of
 `scripts/backfill.sh` and sections 1 and 5 of `design-realtime.md` say the
-same. The last two had said the judge lock keeps two judges from judging
-one pair; claims make that rare, and the first verdict is kept
-(`write::upsert`).
+same. The last two had said the judge lock keeps two judges from judging one
+pair; claims make that rare, and the first verdict is kept (`write::upsert`).
 
 Leftovers from the review of PR #248: the design's guard against a late
 `stream.apply` compares the cursor the page started from (the pull's
@@ -720,5 +719,5 @@ All six tasks are merged. Tasks 1 and 2 were released in researcher 0.9.7
 ## Left to do
 
 - Release tasks 3 to 6, and install the release.
-- Once it is installed, count `database is locked` over 7 days before and after, as
-  the design's "Showing it works" says.
+- Once it is installed, count `database is locked` over 7 days before and
+  after, as the design's "Showing it works" says.

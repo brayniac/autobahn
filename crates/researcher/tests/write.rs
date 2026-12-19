@@ -3372,6 +3372,8 @@ struct OaiWalk {
     /// Whether both subsets of each day are stored complete, with records,
     /// so the run requests nothing and writes only each set-day's row.
     subsets_done: bool,
+    /// The timings of the run's writes.
+    retry: Retry,
 }
 
 /// An OAI-PMH fetch of `cs` (two subsets) for 2026-12-01 to 2026-12-03,
@@ -3403,6 +3405,7 @@ fn oai_walk(
         page,
         sets_stored,
         subsets_done,
+        retry,
     } = walk;
     let url = http_server(move |target| {
         if target.contains("verb=ListSets") {
@@ -3432,7 +3435,7 @@ fn oai_walk(
         until: day(3),
         refresh_days: 3,
         accept_skipped: false,
-        writes: via_with(socket, stall_retry()),
+        writes: via_with(socket, retry),
     };
     let harvester = Harvester::new(&url, Duration::ZERO).unwrap();
     let e = run_fetch(&mut db, &harvester, &plan, day(3)).unwrap_err();
@@ -3459,6 +3462,7 @@ fn an_oai_walk_stopped_by_any_write_records_the_days_not_attempted() {
         page: page.to_string(),
         sets_stored,
         subsets_done,
+        retry: stall_retry(),
     };
     for (stalls, walk) in [
         ("harvests.put", walk(200, &empty, true, false)),
@@ -3507,6 +3511,12 @@ fn an_oai_walk_whose_row_is_refused_fails_without_recording_days() {
         page: empty,
         sets_stored: true,
         subsets_done: false,
+        // Long, so that a slow fake `serve` is not sent a retry.
+        retry: Retry {
+            retry_for: Duration::from_secs(60),
+            reply_timeout: Duration::from_secs(60),
+            ..short_retry()
+        },
     };
     let (e, fake) = oai_walk(walk, |req| {
         if req["op"] == "harvests.put" {
