@@ -1615,7 +1615,12 @@ fn a_lost_strong_task_is_recovered_strong() {
 /// against `url`: a token file, `[autobahn]` with post_from, and a profile
 /// `valuecache` posting to SCHED.
 fn post_instance(url: &str) -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    // A short path, so a write socket beside the database fits in
+    // `sockaddr_un` on macOS too.
+    let dir = tempfile::Builder::new()
+        .prefix("ra")
+        .tempdir_in("/tmp")
+        .unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
     std::fs::write(root.join("token"), format!("{TOKEN}\n")).unwrap();
     std::fs::write(
@@ -4181,7 +4186,9 @@ fn the_task_ref_gets_its_full_retry_past_the_deadline() {
 /// A deadline that passes while the first pair's `create_task` runs: that
 /// pair is finished, no pair starts after it, and the run, on the direct
 /// path, prints how many pairs it left and has no error, so `match post`
-/// exits 0. Red with the pair-start check in `run_post` removed.
+/// exits 0. Red with the pair-start check in `run_post` and the deadline
+/// bound of `PostWrites::insert_row` both removed; either alone stops the
+/// next pair before its first write.
 #[test]
 fn a_run_past_its_deadline_starts_no_pair_and_exits_0() {
     let s = Setup::new();
@@ -4367,4 +4374,90 @@ fn a_replay_after_a_restart_is_same_and_a_different_row_is_a_conflict() {
     ));
     assert_eq!(posted_count(&s), 2);
     assert_eq!(s.feedback().len(), 1);
+}
+
+/// The new `match digest`, `match post` and `match feedback` against the
+/// `serve` of an earlier release, whose path is in `RESEARCHER_OLD_BIN`.
+/// Run by hand: `RESEARCHER_OLD_BIN=<path> cargo test -p researcher --test
+/// autobahn -- --ignored against_an_older_serve`. Against 0.9.7, which has
+/// protocol 2 but none of these operations, `serve` answers `protocol`, and
+/// each command writes directly, warns once naming researcher-serve, and
+/// exits 0.
+#[test]
+#[ignore]
+fn against_an_older_serve() {
+    let old = std::env::var("RESEARCHER_OLD_BIN").expect("RESEARCHER_OLD_BIN");
+    let fake = Fake::start();
+    let (_dir, root) = post_instance(&fake.url);
+    let db = root.join("researcher.db");
+    cli_flag(&db, "2612.00001", "valuecache", "weak", "2026-12-15");
+    cli_flag(&db, "2612.00002", "valuecache", "strong", "2026-12-15");
+    // Not reported yet, so the digest has a row to record.
+    Connection::open(&db)
+        .unwrap()
+        .execute("DELETE FROM digested WHERE paper_id = '2612.00002'", [])
+        .unwrap();
+    let socket = wr::socket_path(&db).unwrap();
+    /// Stops the serve this test started, by its process, on a panic too.
+    struct Stop(std::process::Child);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _serve = Stop(
+        std::process::Command::new(&old)
+            .arg("--instance")
+            .arg(&root)
+            .args(["serve", "--listen", "127.0.0.1:0"])
+            .env_remove("RESEARCHER_INSTANCE")
+            .env_remove("RESEARCHER_DB")
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "serve placed no socket");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let check = |o: &std::process::Output| {
+        let err = String::from_utf8_lossy(&o.stderr);
+        println!("{}{err}", String::from_utf8_lossy(&o.stdout));
+        assert_eq!(exit_code(o), 0, "{err}");
+        assert!(
+            err.contains("serve cannot take this command's writes"),
+            "{err}"
+        );
+        assert_eq!(err.matches("serve cannot take").count(), 1, "{err}");
+    };
+    // The digest first: `match post` leaves out a pair a digest dated
+    // before post_from reported, and this digest is dated today.
+    let out = root.join("digest/d.md");
+    check(&researcher(
+        &root,
+        &["match", "digest", "--out", out.to_str().unwrap()],
+    ));
+    assert!(out.exists());
+    let digested: i64 = Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM digested WHERE digest != '2026-12-15'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(digested, 1);
+    check(&researcher(&root, &["match", "post"]));
+    assert_eq!(fake.tasks().len(), 2);
+    for t in fake.tasks() {
+        fake.complete(&t.reference, &["relevant"], "Bears on it.");
+    }
+    check(&researcher(&root, &["match", "feedback"]));
+    let answers: i64 = Connection::open(&db)
+        .unwrap()
+        .query_row("SELECT count(*) FROM feedback", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(answers, 2);
 }
