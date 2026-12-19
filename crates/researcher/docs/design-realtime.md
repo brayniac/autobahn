@@ -43,11 +43,15 @@ Two delays are not in that figure, and this design keeps both:
 - A fetch served a cached page from before the announcement (the OAI-PMH
   endpoint sits behind a CDN) does not see the new day. Its papers wait
   for the fetch in `researcher-daily-retry.timer`, about 6 hours later.
-- `match judge` takes `<db>.judge-lock`, and a daily run that finds it held
-  judges nothing. A backfill, or a re-judge of the 60-day window after a
-  profile edit (about 18 hours), holds the lock for its whole run, so a
-  day's papers can wait up to a day for the next daily run that gets the
-  lock.
+- `match judge` takes `<db>.judge-lock`. Without claims from `serve` (no
+  `serve` listening, or one that cannot take claims) it takes the lock
+  exclusive, and a daily run whose judge finds it held judges nothing. A
+  backfill, or a re-judge of the 60-day window after a profile edit (about
+  18 hours), holds the lock for its whole run, so a day's papers can wait up
+  to a day for the next daily run that gets the lock. Since AB-1626 a judge
+  with claims holds the lock shared, so two judges with claims run at once
+  and this delay arises only when one of them has none
+  ([design-serve-writes.md](design-serve-writes.md), "Judge claims").
 
 ## Design in one paragraph
 
@@ -151,11 +155,15 @@ creates a task for a pair when all of these hold:
 - its paper is not deleted;
 - its judgement from the judge model under the profile's current prompt
   hash is `strong` or `weak`. There is one such row: the primary key is
-  (paper_id, profile, model, prompt), and `record` (src/judge.rs) updates
-  the row in place on a conflict. That update is reached only if two
-  judges judge the same pair under the same hash at once, a race
-  `<db>.judge-lock` prevents, because `pending` skips pairs already
-  judged under the hash. The query must not take the newest row across prompts, as
+  (paper_id, profile, model, prompt), and a second verdict for the pair
+  keeps the first (`write::upsert`, `ON CONFLICT ... DO NOTHING`, since
+  AB-1626; before, it replaced it). A second verdict arises only if two
+  judges judge the same pair under the same hash at once, since `pending`
+  skips pairs already judged under the hash. Claims from `serve` make that
+  rare, not impossible: a `serve` restart frees every claim while the
+  judges that held them are still judging, and a judge whose claims request
+  fails twice judges that slice without claims. The query must not take the
+  newest row across prompts, as
   `digest::pending`'s `max(judged_at)` does. The model is chosen as `match
   judge` chooses it: `--model`, else `RESEARCHER_LLM_MODEL`, else `[judge]
   model` in config.toml; `match post` has no `--model` today and gains
@@ -618,12 +626,14 @@ an hour so the timer runs at about 21:30 New York (02:30Z in winter): the
 day's flags are posted between about 02:30Z and 05:00Z in winter, against
 about 16:00Z to 16:30Z today. That is about 11 of the 13 hours the fetch
 waits today. The two delays listed under "Where the time goes today" (a
-cached page, a held judge lock) still apply.
+cached page, a judge lock held by a judge without claims) still apply.
 
 A long-running service that fetches and judges in a loop is ruled out:
 
 - It would hold `<db>.judge-lock` permanently, so `backfill.sh`, a hand-run
-  `match judge` and a re-judge after a profile edit would fail on the lock.
+  `match judge` and a re-judge after a profile edit would fail on the lock:
+  all of them while it has no claims, and those without claims while it
+  holds the lock shared with claims.
   Releasing the lock between rounds makes it a timer written by hand.
 - systemd timers already give the schedule, `Persistent=` catch-up after a
   reboot, the stop after `TimeoutStartSec` and the journal; a service would reimplement
@@ -696,10 +706,11 @@ a small later task (task 5 below).
 
 ## 5. A verdict changing on re-judge
 
-The judge writes a new `judgements` row for a new prompt hash. It would
-update the row for the same hash only in a race between two judges, which
-`<db>.judge-lock` prevents (section 1). The poster reads the verdict under the
-current hash. Cases:
+The judge writes a new `judgements` row for a new prompt hash. A second verdict
+for the same hash arises only in a race between two judges, which claims make
+rare, not impossible (section 1); since AB-1626 it keeps the first verdict, so a
+pair's verdict under one hash does not change. The poster reads the verdict
+under the current hash. Cases:
 
 | Change | Effect |
 | --- | --- |
