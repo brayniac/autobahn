@@ -8,7 +8,7 @@ judge's verdicts, and replaces that doc's fallback rule ("When `serve` is
 down") and its "Upgrades" table. The socket, its path, its mode, the `serve`
 lock and `serve --read-only` stay as that doc describes them.
 
-This work ships in a researcher version after 0.9.6. 0.9.6, with protocol
+Tasks 1 and 2 ship in researcher 0.9.7 (autobahn 0.1.32). 0.9.6, with protocol
 version 1 and the AB-565 judge, was released in autobahn 0.1.31, so version 1
 judges and a version 1 `serve` are deployed.
 
