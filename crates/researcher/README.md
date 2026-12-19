@@ -364,6 +364,19 @@ sends no request. Each migration is one-way: an older binary then refuses the
 database. For any other instance, rebuild every binary that opens its
 database at the same time.
 
+The package restarts `researcher-serve` on upgrade if it is running, and
+no other unit, so the timers' commands write through the new `serve` from
+their next run (see "Writes through serve"). Until it is restarted, a write
+the older `serve` cannot take goes directly, with one warning a run naming
+`researcher-serve`. Run `fetch`,
+`match judge`, `match digest`, `match post` and `match feedback` by hand as
+the user `serve` runs as, since they write through its socket, which is
+mode 0600. A `match judge` from an older release that is still running
+holds `<db>.judge-lock` exclusive, so a new judge fails on the lock until
+it ends. A new judge started while `researcher-serve` is stopped and its
+socket file is left waits 60 s before it judges without claims; set
+`RESEARCHER_WRITES=direct` for a judge on such a host to skip the wait.
+
 `tests/fixtures/gcs/README.md` lists what the captured bucket responses showed.
 
 ## Research profiles
@@ -522,6 +535,13 @@ minutes and `researcher-feedback.timer` runs `match feedback --if-free`
 every hour (see Debian package). Since `match post` reads `judgements`, the
 post timer posts a flag about 2 minutes after the judge stores it, digested
 or not.
+
+Both write through `serve` (see "Writes through serve"). `match post` starts
+no pair, and no write but recording a created task's ref, once 3 minutes
+have passed since it started; recording the ref has 180 s of retries of its
+own. The run prints how many pairs it left for the next run, and exits 0 if
+nothing failed. `match feedback` stops, and exits 1, once its writes have
+taken 10 minutes, retries and waits included.
 
 From the UTC date `[autobahn] post_from` on, `match post` creates one task
 for each (paper, profile) pair that has no task yet, whose profile has an
@@ -760,9 +780,12 @@ parallel requests, window, `START`, log directory, digest directory and
 token file are environment settings at the top of the script; `START` is
 unset by default, and the installed agent sets it. Run by hand without
 `START`, the script judges all 60 days, about 535,000 pairs or 10 days, and
-holds the judge lock for that long. `fetch` fails at once if another `fetch`
-holds `<db>.fetch-lock`, and `match judge` if another judge holds
-`<db>.judge-lock`. The script reads a bearer token from
+holds the judge lock for that long: shared when `serve` gives it claims, so
+other judges with claims run beside it, and exclusive when it has none, so
+every other judge fails. `fetch` fails at once if another `fetch` holds
+`<db>.fetch-lock`, and `match judge` if another judge holds
+`<db>.judge-lock` in a mode that excludes it (see "Judge claims and the
+judge lock"). The script reads a bearer token from
 `TOKEN_FILE` and exports it as `RESEARCHER_LLM_TOKEN`. When `URL` is the
 gateway and `TOKEN_FILE` is unset, `TOKEN_FILE` defaults to
 `~/.config/researcher/judge-token` if that file exists and
@@ -787,9 +810,12 @@ change to the judge's instructions re-judges every pair: about 33 h on the
 first run, up to about 10 days at 60 days. A new profile is judged over the
 whole window on the next run, the same cost as editing one. These figures scale the 1.66 s
 measurement; the time the mechanism sentence adds per reply has not been
-measured. While a judge runs, the next day's judge fails on the lock and the
-script exits 1. A judge that is stopped loses nothing already judged: each
-verdict is stored as it arrives.
+measured. While a judge runs, the next day's judge runs beside it if both
+have claims from `serve`, and judges last the pairs the first holds,
+skipping those the first writes; if either has none, the next day's judge fails on
+the lock and the script exits 1. A judge that is stopped loses only the
+verdicts it had not yet written (see "Writes through serve"), and the next
+run judges those pairs.
 
 ```sh
 # Run it every day at 06:00 local time (HOUR and MINUTE change the time).
@@ -827,9 +853,11 @@ first. For each day it runs `match judge --since DAY --until DAY+1`, then
 `match digest --skip-empty`. A stop or a reboot leaves every finished day
 judged and reported. A rerun over the same dates judges only the pairs with
 no verdict from the same model and prompt, and writes no digest for a day
-with nothing to report. The judge lock is held for one day at a time and
-released while that day's digest runs, so a daily run whose judge starts in
-that gap ends the walk.
+with nothing to report. Each day's judge holds the judge lock while it runs:
+shared when `serve` gives it claims, so a daily run's judge with claims runs
+beside it, and exclusive when it has none (see "Judge claims and the judge
+lock"). The lock is released while each day's digest runs, so a judge
+without claims that starts in that gap ends the walk.
 
 Each day's digest goes to `data/digest/<UTC date>T<HHMMSS>Z-backfill-<DAY>.md`,
 and each flagged profile's part to `data/digest/<profile>/` under the same
@@ -845,8 +873,9 @@ that shuts down at a known time. When it runs out during a day, that day's
 judge stops (the verdicts stored before the stop are kept), that day's digest
 is still written, and no further day starts. A day whose judge or digest
 fails does not end the walk: the walk goes on and the script exits 1 at the
-end. A judge that fails because another judge run holds the lock ends the
-walk, after that day's digest, since every later day would fail the same way.
+end. A judge that fails because another judge run holds the lock in a mode
+that excludes it ends the walk, after that day's digest, since the later
+days would fail the same way while that run lasts.
 Judge output reaches the log as it is produced.
 
 Output of the whole walk is appended to one log, `data/backfill/<SINCE>.log`.
@@ -877,9 +906,9 @@ arXiv themselves.
 The database must already be at this binary's schema version: `serve` does
 not migrate it, so run another command on it (`fetch`, for example) after
 upgrading the binary. Pages and `/stream` read it on read-only connections.
-`serve` also opens one read-write connection, for the judge's verdicts (see
-"Verdicts written through serve" below), and the database is in WAL mode,
-so `serve` needs write access to the database's directory. It has no
+`serve` also opens one read-write connection, for the writes of the commands
+a timer runs (see "Writes through serve" below), and the database is in WAL
+mode, so `serve` needs write access to the database's directory. It has no
 authentication; anyone who can reach the address can read the paper metadata
 and, through the progress and papers pages, the verdicts, flags and task
 refs. It runs until killed and logs one line per request.
@@ -891,50 +920,110 @@ record, a deletion, and a row applied from another instance's stream. When a
 database is upgraded to schema version 9, its existing rows are numbered in
 `id` order.
 
-### Verdicts written through serve
+### Writes through serve
 
 Unless started with `--read-only`, `serve` listens on a Unix socket at
 `<db>.write.sock` beside the database (the path with symlinks resolved), with
-mode 0600. The socket is not reachable from the LAN. `match judge` sends its
-verdicts there in batches: 64 rows, or fewer once the oldest has waited 5
-seconds, and whatever is left when a round of up to 500 papers ends (for
-`--labels` runs, when the run ends).
-`serve` writes each batch in one transaction and logs its row count, the
-time it waited for the write lock and the time it took. The design is
+mode 0600. The socket is not reachable from the LAN. Every command a timer
+runs writes through it: `fetch` (OAI-PMH, RSS, Atom, a pull from another
+instance, and the cursor `fetch --restart` forgets), `match judge` (its
+verdicts and its `runs` row), `match digest` (the pairs it records),
+`match post` (its `posted` rows), `match feedback` (the answers) and
+`run start` and `run finish`. `serve` writes each request in one
+transaction on its one read-write connection, so these commands do not
+meet `database is locked` from each other. Run them as the user `serve`
+runs as (`researcher` for the package): a socket the user may not open
+fails the write. The design is
+[docs/design-serve-writes.md](docs/design-serve-writes.md), which extends
 [docs/design-write-api.md](docs/design-write-api.md).
 
-The judge's `runs` row goes through `serve` too, as do `run start` and
-`run finish`. A write that `serve` answers busy, or that gets no reply
-within 60 s or a closed connection, is retried with the same request id
-for up to 10 minutes; then it fails, and a failed verdict write ends the
-run. A write goes on the command's own connection only when no `serve`
-listens (no socket file, or nothing listening on it, as on a host with no
-`serve` or after one was killed; logged once at info level) or the one
-listening cannot take it, because it was built for another schema or
-protocol (logged once as a warning naming `researcher-serve`). Each write
-tries `serve` again, and a batch written directly is still one
-transaction. Any other refusal, or a socket the user may not open, fails the
-write. The design is
-[docs/design-serve-writes.md](docs/design-serve-writes.md). The judge's last
-lines report how many verdicts went each way and how many retries it made. A
-judge ended by a signal loses the verdicts it has not yet sent: at most 64,
-or 5 seconds of them, and while a write is being retried also up to two per
-worker (`--jobs`) that wait behind it.
-The next run judges those pairs again. `serve`
-refuses a batch when the judge's schema version, its own or the database's
-differ, so a judge and a `serve` from releases with different schema
-versions do not share writes. The package restarts a running
-`researcher-serve` on upgrade. A `serve` started on a
-database that has not been migrated exits with "serve does not migrate", so
-the pages are down and systemd restarts it every 5 s until something migrates
-the database; its socket opens once it starts. Migrate before starting
+`match judge` sends its verdicts in batches: 64 rows, or fewer once the
+oldest has waited 5 seconds, and whatever is left when a round of up to 500
+papers ends (for `--labels` runs, when the run ends). `serve` logs each
+batch's row count, the time it waited for the write lock and the time it
+took. `fetch` sends a page's papers in requests of at most 1,000 papers or
+1 MiB of JSON, and the page's harvest row, or a pull's cursor, after the
+last of them (see "Pulling from another instance").
+
+A write that `serve` answers busy, or that gets no reply within 60 s or a
+closed connection, is retried with the same request id for up to 10
+minutes, so `serve` writes it at most once; then it fails. A failed verdict
+write ends the judge's run. `match post` and `match feedback` have shorter
+limits of their own (see "Posting flags to autobahn"). Once a `fetch` write
+has used up its 10 minutes, an OAI-PMH or Atom fetch stops walking its
+days, sends each later write once, and fails. A write goes on the command's
+own connection only when no `serve` listens (no socket file, or nothing
+listening on it, as on a host with no `serve` or after one was killed;
+logged once at info level) or the one listening cannot take it, because it
+was built for another schema or protocol (logged once as a warning naming
+`researcher-serve`). Each write tries `serve` again, and a write that goes
+directly is still one transaction. Any other refusal fails the write. Each
+command's last lines report how many writes went through `serve`, how many
+directly, and how many retries it made. A judge ended by a signal loses the
+verdicts it has not yet sent: at most 64, or 5 seconds of them, and while a
+write is being retried also up to two per worker (`--jobs`) that wait
+behind it. The next run judges those pairs again.
+
+`serve` refuses a write when the command's schema version, its own or the
+database's differ, so a command and a `serve` from releases with different
+schema versions do not share writes. The package restarts a running
+`researcher-serve` on upgrade. A `serve` started on a database that has not
+been migrated exits with "serve does not migrate", so the pages are down
+and systemd restarts it every 5 s until something migrates the database;
+its socket opens once it starts. Migrate before starting
 `researcher-serve` (see "Upgrading").
 
 `RESEARCHER_WRITES=direct` in the environment (for the package's units, in
-`/etc/researcher/daily.env`) makes `match judge`, `run start` and
-`run finish` write on their own connection and never connect; the judge
-then writes each verdict as it arrives. For the judge, `--writes` and
+`/etc/researcher/daily.env`; `backfill.sh` runs by hand and needs it in its
+own environment) makes every command above write on its own connection and
+never connect. The judge then writes each verdict as it arrives, takes no
+claims and holds the judge lock exclusive; a `fetch` writes each page in one
+transaction; and a digest of more than 20,000 pairs, which otherwise fails
+before it writes a file, can be written. For the judge, `--writes` and
 `RESEARCHER_JUDGE_WRITES` win over it.
+
+#### Judge claims and the judge lock
+
+Several `match judge` runs can judge one database at once, such as a
+backfill beside the daily run, when the `serve` they write through hands
+out claims. At its start a judge sends `serve` a request for no claims on
+its claims connection, which it keeps open for the run. If
+`serve` answers it, the judge takes claims; if no `serve` listens, or the
+one listening cannot take claims (one from before claims, or a `serve` built
+for another schema), it judges without them. A refused connect, as from the
+socket file of a `serve` being restarted, is tried again for 60 s first. A
+`serve` that answers busy or not at all is tried for up to 10 minutes, and
+then the run fails.
+
+With claims, the judge claims each (paper, profile, model, prompt) pair
+before it asks the model, 512 pairs at a time, and releases a slice's pairs
+once their verdicts are written. A pair another judge holds is set aside
+and judged after the rest of the run, once it is free, or skipped if that
+judge wrote it. The judge goes back over those pairs at most once a minute,
+and updates its `runs` row each time so the runs page does not show it
+abandoned. When their number has not fallen for an hour, it stops waiting:
+the run ends with an error naming how many pairs it did not judge, and its
+`runs` row is `failed`. `serve` keeps claims in memory, by connection, and
+frees a connection's claims when it closes, so a judge that exits or is
+killed frees its claims, and a `serve` restart frees every claim. If a
+claims request fails twice, the judge judges that slice without claims,
+logs one warning for the run, and tries claims again at its next slice.
+The judge's last lines report the pairs it found held, the pairs still
+held at the end, and the slices it judged without claims.
+
+`match judge` holds `<db>.judge-lock` for its run: shared with claims,
+exclusive without (`--writes direct`, `RESEARCHER_WRITES=direct`, no `serve`
+listening, or a `serve` that cannot take claims). Judges with claims
+therefore run at once, and a judge without claims runs alone. A judge
+fails at its start with `another judge run is using this database` when
+another judge holds the lock exclusive, or when it needs the lock exclusive
+and another judge holds it. A `match judge` from before claims always holds
+the lock exclusive.
+
+Two judges can still judge one pair: a judge without claims for a slice
+does not see the pairs other judges hold, and a `serve` restart frees
+claims while their judges are still judging. The second verdict for a pair
+(same model and prompt) keeps the first, through `serve` and directly.
 
 Only one `serve` per database owns the socket: it holds `<db>.serve-lock`. A
 second `serve` on the same database starts without a write socket and logs a
