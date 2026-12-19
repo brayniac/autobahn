@@ -237,7 +237,8 @@ pub struct CompleteParams {
     pub summary: String,
     /// done (default) or review. Branches are cleaned up only for done.
     pub state: Option<TaskState>,
-    /// Your model identifier.
+    /// Your model identifier. For Antigravity, the id from `agy models`
+    /// ("gemini-4-neon-high"), not the name agy shows.
     pub model: Option<String>,
     /// Your session id.
     pub session_id: Option<String>,
@@ -341,7 +342,7 @@ pub fn codex_model(meta: &serde_json::Map<String, serde_json::Value>) -> Option<
 /// Codex sets it; the `model` argument is whatever the model writes. For an
 /// Antigravity session, an `agy` display name is then replaced with the id
 /// agy gives that model ([`crate::agy_models`]), so a claim and a handoff
-/// record an id as every other agent's do.
+/// record an id, which is what every other agent records.
 async fn model(
     agent: &str,
     given: Option<String>,
