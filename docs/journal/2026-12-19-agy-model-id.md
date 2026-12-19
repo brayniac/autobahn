@@ -4,7 +4,7 @@ opened: 2026-12-19
 updated: 2026-12-19
 task: AB-1393
 branch: task/ab-1393
-prs: []
+prs: [251]
 ---
 # Record the agy model id, not the name agy shows
 
