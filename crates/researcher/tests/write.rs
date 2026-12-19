@@ -3462,7 +3462,10 @@ fn an_oai_walk_stopped_by_any_write_records_the_days_not_attempted() {
     };
     for (stalls, walk) in [
         ("harvests.put", walk(200, &empty, true, false)),
-        ("harvests.put", walk(200, &oai_page(&["2612.00001"]), true, false)),
+        (
+            "harvests.put",
+            walk(200, &oai_page(&["2612.00001"]), true, false),
+        ),
         ("harvests.put", walk(404, "not here", true, false)),
         ("harvests.put", walk(200, &empty, true, true)),
         ("oai_sets.replace", walk(200, &empty, false, false)),
@@ -3483,11 +3486,7 @@ fn an_oai_walk_stopped_by_any_write_records_the_days_not_attempted() {
             "{case}: {e:#}"
         );
         assert!(fake.count(stalls) > 1, "{case}: {ops:?}");
-        assert_eq!(
-            fake.count("harvests.not_attempted"),
-            1,
-            "{case}: {ops:?}"
-        );
+        assert_eq!(fake.count("harvests.not_attempted"), 1, "{case}: {ops:?}");
     }
 }
 
