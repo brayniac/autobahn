@@ -2468,7 +2468,7 @@ fn a_stop_in_a_pass_over_held_pairs_reports_those_left() {
         locked(&db, via(socket_of(&db)), 2),
     );
     wait_for("the run to defer every pair", || !runs(&db).is_empty());
-    std::thread::sleep(Duration::from_millis(100));
+    std::thread::sleep(Duration::from_secs(1));
     drop(holder);
     let r = judge.join().unwrap().expect("run_judge");
     assert!(r.stopped, "{r:?}");

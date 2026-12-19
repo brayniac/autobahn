@@ -461,7 +461,9 @@ this. Also fixed: `total` did not count down for pairs judged before their
 chunk was read; ten newer finished rows hid a running judge; a stop during a
 pass over held pairs reported none held; a `serve` that hung before its
 restart used up the probe's 60 s window. Six tests were added and two
-extended.
+extended. The second review, of 1f549494, measured that window at about 32 s:
+the probe stopped when its next doubled wait would pass 60 s. The last wait
+now ends with the window, and a unit test checks its length.
 
 Not done: the README, `backfill.sh`, `design-realtime.md` and
 `match judge --help` still describe the exclusive judge lock; task 6

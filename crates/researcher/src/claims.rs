@@ -180,14 +180,6 @@ pub fn probe(socket: &Path, model: &str, retry: &Retry, refused_for: Duration) -
     // The first refused connect since a `serve` last answered one, so a
     // `serve` that hung before it was restarted does not use up the window.
     let mut refused_since: Option<Instant> = None;
-    let mut give_up = |error: String, since: Instant, within: Duration| -> Result<()> {
-        if since.elapsed() + wait > within {
-            return Err(anyhow::anyhow!(error));
-        }
-        std::thread::sleep(wait);
-        wait = (wait * 2).min(retry.max_wait);
-        Ok(())
-    };
     loop {
         let stream = match write::connect(socket) {
             Ok(s) => {
@@ -195,14 +187,21 @@ pub fn probe(socket: &Path, model: &str, retry: &Retry, refused_for: Duration) -
                 s
             }
             Err(Unreached::NoServe(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                let since = *refused_since.get_or_insert_with(Instant::now);
-                if give_up(String::new(), since, refused_for).is_err() {
+                let since = *refused_since.get_or_insert_with(|| {
+                    wait = retry.first_wait;
+                    Instant::now()
+                });
+                let left = refused_for.saturating_sub(since.elapsed());
+                if left.is_zero() {
                     return Ok(Probe::None(format!(
                         "connecting to {} was refused for {} s: {e}",
                         socket.display(),
                         refused_for.as_secs()
                     )));
                 }
+                // The last wait ends with the window, for one more try then.
+                std::thread::sleep(wait.min(left));
+                wait = (wait * 2).min(retry.max_wait);
                 continue;
             }
             Err(Unreached::NoServe(e)) => {
@@ -242,8 +241,11 @@ pub fn probe(socket: &Path, model: &str, retry: &Retry, refused_for: Duration) -
             Attempt::NoServe(_) => unreachable!("exchange does not connect"),
         };
         let _ = stream.shutdown(std::net::Shutdown::Both);
-        give_up(error, first, retry.retry_for)
-            .map_err(|e| e.context("the judge's start probe to serve"))?;
+        if first.elapsed() + wait > retry.retry_for {
+            bail!("the judge's start probe to serve: {error}");
+        }
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(retry.max_wait);
     }
 }
 
@@ -447,5 +449,24 @@ mod tests {
         );
         let e = t.answer(1, "claims.steal", args(&[])).unwrap_err();
         assert_eq!(e.0, Kind::Protocol);
+    }
+
+    /// Doubling waits of 100 ms pass 700 ms and would next pass 1.5 s.
+    #[test]
+    fn a_refused_probe_is_retried_for_the_whole_window() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = dir.path().join("s");
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        let retry = Retry {
+            first_wait: Duration::from_millis(100),
+            max_wait: Duration::from_secs(30),
+            reply_timeout: Duration::from_secs(1),
+            retry_for: Duration::from_secs(30),
+        };
+        let window = Duration::from_secs(1);
+        let t = Instant::now();
+        let p = probe(&socket, "m", &retry, window).unwrap();
+        assert!(matches!(p, Probe::None(_)));
+        assert!(t.elapsed() >= window, "gave up after {:?}", t.elapsed());
     }
 }

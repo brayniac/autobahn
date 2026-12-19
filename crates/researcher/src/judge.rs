@@ -823,8 +823,9 @@ fn judge_run_status(report: &JudgeReport) -> &'static str {
 /// slice's claims first, keep the pairs another judge holds in
 /// `run.deferred`, drop granted pairs judged since `jobs` was read, judge
 /// the rest, and release the slice once its verdicts are written
-/// (docs/design-serve-writes.md, "Slices"). Returns the jobs a stop left
-/// untried, with claims.
+/// (docs/design-serve-writes.md, "Slices"). With claims, returns the jobs of
+/// the slices a stop left untried; jobs not sent from the slice it stopped in
+/// are in no count.
 fn judge_claimed(
     db: &mut Db,
     server: &Server,
