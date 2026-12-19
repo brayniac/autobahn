@@ -16,13 +16,13 @@ package when that version is new.
   `researcher-serve` is stopped but its socket file is left waits 60 s at
   its start before it judges without claims; set `RESEARCHER_WRITES=direct`
   for a judge on such a host to skip the wait.
-- researcher (the release after 0.9.7): run `match post`, `match feedback`
-  and `match digest` as the user `serve` runs as (`researcher` for the
-  package), as 0.9.7 asked for `match judge`: they now write through its
-  socket, which is mode 0600, and fail if they may not open it. Until
-  `researcher-serve` is restarted on the new release, they write directly,
-  with one warning a run naming it. To keep them off `serve`, set
-  `RESEARCHER_WRITES=direct`.
+- researcher (the release after 0.9.7): run `fetch`, `match post`,
+  `match feedback` and `match digest` as the user `serve` runs as
+  (`researcher` for the package), as 0.9.7 asked for `match judge`: they now
+  write through its socket, which is mode 0600, and fail if they may not
+  open it. Until `researcher-serve` is restarted on the new release, they
+  write directly, with one warning a run naming it. To keep them off
+  `serve`, set `RESEARCHER_WRITES=direct`.
 
 ### Added
 
@@ -49,6 +49,12 @@ package when that version is new.
   writes went through `serve`, how many directly and how many retries it
   made; `match digest` prints it only when it sent its pairs to `serve` or
   tried to (AB-1627).
+- researcher (the release after 0.9.7): `fetch` writes through `serve` in
+  the same way, for OAI-PMH, RSS, Atom and a pull from another instance.
+  Through `serve`, a page's papers go in requests of at most 1,000 papers
+  or 1 MiB each, and the page's harvest row, or a pull's cursor, is written
+  after the last of them. `fetch` prints how many writes went through
+  `serve`, how many directly and how many retries it made (AB-1628).
 
 ### Changed
 
@@ -88,6 +94,11 @@ package when that version is new.
   just before sending the newline counts that attempt as not sent, so it
   could not know the request may have been written. `serve` now refuses
   such a line (AB-1627).
+- researcher 0.9.7: a write through `serve` whose request was over 4 MiB
+  was retried for 10 minutes and then failed: `serve` refused it and closed
+  the connection while the client was still sending, and the client took
+  the closed connection for one to retry. Such a write now fails at once,
+  or is written directly if no `serve` listens (AB-1628).
 
 ## 0.1.32 - 2026-12-18
 

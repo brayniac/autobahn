@@ -962,11 +962,9 @@ fn main() -> Result<()> {
                 if no_fallback {
                     bail!("--no-fallback applies only to OAI-PMH harvests");
                 }
-                if restart {
-                    let mut w = FetchWriter::new(writes.clone());
-                    if w.stream_forget(&db, &url)? {
-                        eprintln!("forgot the cursor for {url}; pulling from seq 0");
-                    }
+                let mut w = FetchWriter::new(writes.clone());
+                if restart && w.stream_forget(&db, &url)? {
+                    eprintln!("forgot the cursor for {url}; pulling from seq 0");
                 }
                 let started = std::time::Instant::now();
                 let plan = stream::PullPlan {
@@ -975,7 +973,7 @@ fn main() -> Result<()> {
                     max_pages: None,
                     writes,
                 };
-                let r = stream::pull(&mut db, &plan)?;
+                let r = stream::pull_to(&mut db, &mut w, &plan)?;
                 info!("{}", r.writes.summary());
                 println!(
                     "pulled {} papers in {} page(s), {} bytes, from {url} (seq {} to {}) in {:.1} s; \
@@ -1139,10 +1137,7 @@ fn main() -> Result<()> {
                 &plan,
                 today,
             )?;
-            info!("OAI-PMH {}", combined.oai.writes.summary());
-            if let Some(atom_report) = &combined.atom {
-                info!("Atom {}", atom_report.writes.summary());
-            }
+            info!("{}", combined.writes.summary());
             if let Some(atom_report) = &combined.atom {
                 if let Some(reason) = &combined.oai.aborted {
                     eprintln!(

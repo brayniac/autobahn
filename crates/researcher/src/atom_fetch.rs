@@ -15,7 +15,7 @@ use crate::db::{Db, PaperUpsert, Slot};
 use crate::fetch_write::FetchWriter;
 use crate::harvest::{
     DEFAULT_MAX_WAIT, DayResult, FetchPlan, FetchReport, Harvester, Unreachable, parse_retry_after,
-    run_fetch,
+    run_fetch_to,
 };
 use crate::plan::{DayState, day_state, days_newest_first, fetch_from};
 use crate::write::{Counts, Target};
@@ -446,6 +446,19 @@ pub fn run_atom_fetch(
     plan: &AtomFetchPlan,
     today: NaiveDate,
 ) -> Result<AtomFetchReport> {
+    let mut w = FetchWriter::new(plan.writes.clone());
+    run_atom_fetch_to(db, &mut w, harvester, plan, today)
+}
+
+/// [`run_atom_fetch`], writing with `w` in place of a writer for
+/// `plan.writes`. The report's counts are `w`'s.
+pub fn run_atom_fetch_to(
+    db: &mut Db,
+    w: &mut FetchWriter,
+    harvester: &AtomHarvester,
+    plan: &AtomFetchPlan,
+    today: NaiveDate,
+) -> Result<AtomFetchReport> {
     if plan.sets.is_empty() {
         bail!("at least one --set is required for Atom fetch");
     }
@@ -469,7 +482,6 @@ pub fn run_atom_fetch(
     };
     let mut sent = false;
     let mut stopped_at: Option<NaiveDate> = None;
-    let mut w = FetchWriter::new(plan.writes.clone());
 
     'days: for day in days_newest_first(from, plan.until) {
         for set in &plan.sets {
@@ -481,8 +493,7 @@ pub fn run_atom_fetch(
                 continue;
             }
             report.days_attempted += 1;
-            match harvester.harvest_day_paced(db, &mut w, set, day, plan.accept_skipped, &mut sent)
-            {
+            match harvester.harvest_day_paced(db, w, set, day, plan.accept_skipped, &mut sent) {
                 Ok(r) => {
                     info!(
                         set,
@@ -541,6 +552,9 @@ pub struct FallbackFetchReport {
     pub oai: FetchReport,
     /// Present when OAI-PMH aborted with [`Unreachable`] and Atom fallback ran.
     pub atom: Option<AtomFetchReport>,
+    /// The writes of both, made with one writer, so a `serve` that cannot
+    /// take them is warned about once.
+    pub writes: Counts,
 }
 
 impl FallbackFetchReport {
@@ -571,7 +585,8 @@ pub fn run_fetch_with_atom_fallback(
     plan: &FetchPlan,
     today: NaiveDate,
 ) -> Result<FallbackFetchReport> {
-    let oai_report = run_fetch(db, oai, plan, today)?;
+    let mut w = FetchWriter::new(plan.writes.clone());
+    let oai_report = run_fetch_to(db, &mut w, oai, plan, today)?;
     if let (Some(reason), Some(atom_harvester)) = (oai_report.aborted.as_deref(), atom) {
         warn!(
             error = %reason,
@@ -586,15 +601,17 @@ pub fn run_fetch_with_atom_fallback(
             skip_days: oai_report.completed.iter().cloned().collect(),
             writes: plan.writes.clone(),
         };
-        let atom_report = run_atom_fetch(db, atom_harvester, &atom_plan, today)?;
+        let atom_report = run_atom_fetch_to(db, &mut w, atom_harvester, &atom_plan, today)?;
         return Ok(FallbackFetchReport {
             oai: oai_report,
             atom: Some(atom_report),
+            writes: w.counts(),
         });
     }
     Ok(FallbackFetchReport {
         oai: oai_report,
         atom: None,
+        writes: w.counts(),
     })
 }
 

@@ -200,8 +200,8 @@ fn record(db: &mut Db, flags: &[Flag], digest: &str) -> Result<()> {
 ///
 /// With [`Target::Serve`] (docs/design-serve-writes.md, "The digest's rows
 /// and files"), a digest of more than [`MAX_DIGEST_ROWS`] pairs fails before
-/// it writes a file, whether or not a `serve` listens. The files are written, then the pairs are sent in one
-/// `digested.record`. A refusal that wrote nothing removes the files; one
+/// it writes a file, whether or not a `serve` listens. The files are
+/// written, then the pairs are sent in one `digested.record`. A refusal that wrote nothing removes the files; one
 /// after an attempt that may have been written keeps them, and so does a
 /// write whose retries ran out with such an attempt, since its rows may
 /// still land: a flag reported twice is better than one recorded as

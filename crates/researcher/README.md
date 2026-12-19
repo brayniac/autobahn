@@ -497,8 +497,8 @@ written, or the pairs are refused, the files this run wrote are removed and
 the pairs are left for the next digest. If `serve` may still record the pairs,
 as after a request that timed out, the files are kept and the command fails. A
 digest of more than 20,000 pairs fails before it writes a file, unless
-`RESEARCHER_WRITES=direct` is set. An existing `--out` file is an error, and nothing
-is recorded. `--by-profile` also writes each profile's flags to
+`RESEARCHER_WRITES=direct` is set. An existing `--out` file is an error, and
+nothing is recorded. `--by-profile` also writes each profile's flags to
 `<dir>/<profile>/<name>`, where `<dir>` and `<name>` are `--out`'s directory
 and file name, for the profiles with flags. An existing profile file, or a
 profile name that is not a valid directory name, fails the run the same

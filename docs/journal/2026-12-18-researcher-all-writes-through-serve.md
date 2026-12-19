@@ -20,8 +20,8 @@ which moved only the judge's verdicts.
 
 Outcome open: the design is written
 (`crates/researcher/docs/design-serve-writes.md`); tasks 1 (AB-1624),
-2 (AB-1625), 3 (AB-1626) and 4 (AB-1627) are implemented, below, and tasks
-5 and 6 are not.
+2 (AB-1625), 3 (AB-1626), 4 (AB-1627) and 5 (AB-1628) are implemented,
+below, and task 6 is not.
 
 ## Evidence
 
@@ -523,9 +523,9 @@ Decisions:
 - The digest's lock is tried every second, or every tenth of the wait if
   that is shorter, and once more as the wait ends.
 
-Verification: `cargo test -p researcher` passes, with 7 new tests in
-`tests/autobahn.rs` (one `#[ignore]`d), 6 in `src/digest.rs`, 1 in
-`src/mirror.rs` and 4 in `tests/write.rs`. 19 mutations of the code they
+Verification: `cargo test -p researcher` passes, with 10 new tests in
+`tests/autobahn.rs` (one `#[ignore]`d), 8 in `src/digest.rs`, 1 in
+`src/mirror.rs`, 1 in `src/post.rs` and 4 in `tests/write.rs`. 19 mutations of the code they
 cover each turned its test red; the list is in the AB-1627 handoff.
 
 Against a real 0.9.7 `serve` (built from `v0.1.32`), the ignored test
@@ -546,8 +546,68 @@ one allowance of `set_task_ref`, and a direct write that fails after a
 timed-out attempt. Leaving only `posted.stamp` or `posted.raise` unbounded by
 the deadline is still caught by no test.
 
+## Task 5: `fetch` (AB-1628)
+
+Branch `task/ab-1628`. `serve` answers `papers.upsert_records`,
+`papers.upsert`, `harvests.put`, `harvests.not_attempted`,
+`oai_sets.replace`, `stream.apply` and `stream.forget`, each running the
+function the direct path calls (`db.rs`, `stream::apply_rows_on`,
+`stream::forget_on`). The rows travel as `RecordRow`, `PaperRow` and
+`StreamRow` (`write.rs`), not the parser types. `fetch_write::FetchWriter`
+sends them; through `serve` it splits rows with `write::split` at 1,000
+rows or 1 MiB of JSON, and a stream page's cursor goes only in its last
+request. With `Target::Direct` nothing is split. The four fetch plans gain
+`writes`, and their reports `writes` counts, which `fetch` logs.
+
+Decisions:
+
+- `write::send` does not send a request over `MAX_LINE`. With a `serve`
+  listening it fails at once; with none it is written directly. On macOS a
+  request a few bytes over the limit got `serve`'s `invalid` reply, but at
+  twice the limit the client was still sending when `serve` closed, saw a
+  closed connection and retried: with the check removed, the new test ran
+  its whole 10 s `retry_for`.
+- An OAI-PMH or Atom page whose write fails still records the day
+  incomplete with the error, as a failed direct write did; that row says
+  the day needs fetching again, not that its papers are stored. An RSS
+  fetch whose papers fail writes no harvest row.
+- The public `Harvester::harvest_day`, `harvest_slot`, `first_page_if_empty`
+  and `AtomHarvester::harvest_day` keep their signatures and write
+  directly, so their 22 calls in `tests/oai.rs` and `tests/atom_fetch.rs`
+  stay as they are; the runs
+  (`run_fetch`, `run_atom_fetch`, `run_rss_fetch`, `stream::pull`) take the
+  plan's target.
+- An OAI-PMH run that falls back to Atom, and `fetch --restart`'s
+  `stream.forget` and pull, use one writer, so a `serve` that cannot take
+  the writes is warned about once. The first version used two, and the
+  run against 0.9.7 below warned twice.
+- `oai_sets.replace` is never split (one delete and insert);
+  `harvests.not_attempted` is split so no request names more than 1,000
+  set days.
+- `harvests.put` reads the new `attempts` with `RETURNING`, which the
+  bundled SQLite supports.
+
+Verification: `cargo test -p researcher --test oai --test rss --test
+atom_fetch --test stream` passes with only `writes: Target::Direct` added
+to each plan literal. `cargo test -p researcher` passes, with 8 new tests
+in `tests/write.rs` and 1 in `src/fetch_write.rs`. Nine mutations, each
+turning its test red, are listed in the AB-1628 handoff: no split, the
+cursor in every request, a page write's error ignored in each of the
+OAI-PMH, Atom and RSS paths, the cursor left out of a direct write, no
+direct write after an unknown outcome, no size check, and an older
+datestamp written over a newer one.
+
+Against a 0.9.7 `serve` (built from `v0.1.32`) on a scratch database, with
+a local OAI-PMH server: the new `fetch --source oai` got `protocol`
+(`unknown operation "oai_sets.replace" in protocol version 2`), wrote its
+3 writes directly with one warning naming `researcher-serve`, and recorded
+the day complete. A pull from that `serve`'s `/stream` into a second
+database, with a 0.9.7 `serve` on it, did the same for `stream.apply`, and
+`--restart` for `stream.forget`. With the new `serve` on the second
+database, the same pull went through it.
+
 ## Left to do
 
-- Implementation tasks 5 and 6 in the design; tasks 1 and 2 in one release.
+- Implementation task 6 in the design.
 - After task 1 ships, count `database is locked` over 7 days before and
   after, as the design's "Showing it works" says.

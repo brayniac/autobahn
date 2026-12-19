@@ -1,7 +1,7 @@
 # Design: every timer writer writes through `serve`
 
-Status: tasks 1 (AB-1624), 2 (AB-1625), 3 (AB-1626) and 4 (AB-1627)
-implemented, tasks 5 and 6 proposed, 2026-12-18 (AB-1530), revised after
+Status: tasks 1 (AB-1624), 2 (AB-1625), 3 (AB-1626), 4 (AB-1627) and 5
+(AB-1628) implemented, task 6 proposed, 2026-12-18 (AB-1530), revised after
 review. The code is split
 into the tasks under "Implementation tasks". This design extends
 [design-write-api.md](design-write-api.md) (AB-565), which moved only the
@@ -166,8 +166,9 @@ writes its files, then sends the rows in one request:
 - A definite refusal (`invalid`, `storage`, or a direct write after
   `schema`, `protocol` or no `serve` that fails): the files are removed,
   but only if no earlier attempt of the same request had an unknown
-  outcome (a reply timeout, or the connection closed after the request was
-  sent). Such an attempt may still commit in `serve`, so its files are
+  outcome: after the request was sent, no reply within the reply timeout,
+  the connection closed, a reply that cannot be read, or an `ok` with no
+  result. Such an attempt may still commit in `serve`, so its files are
   kept.
 - Retries used up: the outcome is unknown. The files are kept and
   `match digest` exits with an error that says so. If the rows did not
@@ -268,8 +269,15 @@ minute.
 - The client splits a write over 1,000 rows, or whose JSON is over 1 MiB,
   into several requests, each in its own transaction and with its own
   `id`. 1 MiB leaves room under `MAX_LINE` for a row whose author list runs
-  to tens of kilobytes. A single row over `MAX_LINE` is `invalid`, and the
-  write fails.
+  to tens of kilobytes. The client does not send a request over
+  `MAX_LINE`: `serve` would answer `invalid` and close while the client is
+  still sending, which the client sees as a closed connection and retries
+  for `RETRY_FOR`. Such a write fails at once, or is written directly if no
+  `serve` listens.
+- `oai_sets.replace` is never split: the old list is deleted and the new
+  one inserted in one transaction. arXiv lists a few hundred sets, far
+  under `MAX_LINE`. `harvests.not_attempted` is split so that no request
+  names more than 1,000 set days.
 - Splitting is safe because every row operation is an upsert, and each
   writer writes its completion record after its rows, as today: a page's
   `harvests` row after its `papers` (`harvest.rs`, `rss_fetch.rs`). The
@@ -396,9 +404,9 @@ So no run can be cut by the unit between `create_task` and
 direct write, which can wait the 30 s busy timeout as well. If that happens to
 both a late `posted.prepare` and the last `posted.set_task_ref`, the run ends
 near 10:00 and may be cut before the ref is written; a later run then finds
-the task by its title and link. The 1 min left covers `post.sh` before the binary starts,
-including its `instance get post-from`, whose own database open can wait
-up to the 30 s busy timeout.
+the task by its title and link. The 1 min left covers `post.sh` before the
+binary starts, including its `instance get post-from`, whose own database
+open can wait up to the 30 s busy timeout.
 
 Reaching the deadline is not a failure: the run prints how many pairs it left,
 does not set `stopped`, and exits 0 unless a pair failed. A pair whose next
@@ -1203,6 +1211,26 @@ Existing tests that change: every test in `tests/oai.rs`, `tests/rss.rs`,
 (`FetchPlan`, the RSS and Atom plans, `PullPlan`) gets a `writes` field;
 the tests that call `Db::upsert_records`, `Db::store_listed_sets` or
 `Db::put_harvest` directly stay, since those stay the direct path.
+
+As built (AB-1628): the wire rows are `RecordRow`, `PaperRow` and
+`StreamRow` in `write.rs`, with `write::split`. The SQL of each operation
+is one function on a `&Connection`: `db::upsert_record_rows`,
+`db::upsert_paper_rows`, `db::put_harvest`, `db::record_not_attempted`,
+`db::replace_listed_sets`, `stream::apply_rows_on` and `stream::forget_on`;
+the `Db` methods of the same names, and `stream::apply_page`, wrap them in
+a transaction. `fetch_write::FetchWriter` sends them, splitting only
+through `serve`: with `Target::Direct` each call is one transaction, as
+before. `run_fetch`, `run_atom_fetch`, `run_rss_fetch` and `stream::pull`
+write through their plan's `writes`; `Harvester::harvest_day`,
+`harvest_slot`, `first_page_if_empty` and `AtomHarvester::harvest_day`,
+which tests call, keep their signatures and write directly. An OAI-PMH or
+Atom page whose write fails leaves the day's row incomplete with the
+error, as a failed direct write did; an RSS fetch writes no row. Each
+report carries `writes`, the counts `fetch` logs; an OAI-PMH run that
+falls back to Atom, and a `fetch --restart` with its `stream.forget`, use
+one writer, so a `serve` that cannot take them is warned about once.
+`write::send` refuses a request over `MAX_LINE` before sending it, for
+every operation.
 
 ### 6. Documentation
 

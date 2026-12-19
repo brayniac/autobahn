@@ -657,6 +657,19 @@ pub fn run_fetch(
     plan: &FetchPlan,
     today: NaiveDate,
 ) -> Result<FetchReport> {
+    let mut w = FetchWriter::new(plan.writes.clone());
+    run_fetch_to(db, &mut w, harvester, plan, today)
+}
+
+/// [`run_fetch`], writing with `w` in place of a writer for
+/// `plan.writes`. The report's counts are `w`'s.
+pub fn run_fetch_to(
+    db: &mut Db,
+    w: &mut FetchWriter,
+    harvester: &Harvester,
+    plan: &FetchPlan,
+    today: NaiveDate,
+) -> Result<FetchReport> {
     let from = match plan.from {
         Some(f) => f,
         None => {
@@ -675,8 +688,7 @@ pub fn run_fetch(
         from: Some(from),
         ..Default::default()
     };
-    let mut w = FetchWriter::new(plan.writes.clone());
-    run_days(db, &mut w, harvester, plan, today, from, &mut report)?;
+    run_days(db, w, harvester, plan, today, from, &mut report)?;
     report.writes = w.counts();
     Ok(report)
 }

@@ -912,13 +912,19 @@ pub struct PullReport {
 /// earlier copy). In both cases the rows it changes from then on would
 /// have `seq` values at or below the cursor, and would never be pulled.
 pub fn pull(db: &mut Db, plan: &PullPlan) -> Result<PullReport> {
+    pull_to(db, &mut FetchWriter::new(plan.writes.clone()), plan)
+}
+
+/// [`pull`], writing with `w` in place of a writer for `plan.writes`, so a
+/// `fetch --restart` makes its `stream.forget` and the pull's writes with
+/// one writer. The report's counts are `w`'s.
+pub fn pull_to(db: &mut Db, w: &mut FetchWriter, plan: &PullPlan) -> Result<PullReport> {
     let client = reqwest::blocking::Client::builder()
         .user_agent(concat!("researcher/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(300))
         .build()?;
     let stored = stored_cursor(db, &plan.source)?;
     let mut after = stored.as_ref().map_or(0, |(a, _)| *a);
-    let mut w = FetchWriter::new(plan.writes.clone());
     let mut producer = stored.map(|(_, p)| p);
     let mut report = PullReport {
         from: after,

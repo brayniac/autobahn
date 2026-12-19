@@ -3012,11 +3012,14 @@ fn a_request_over_max_line_fails_at_once_or_goes_direct_with_no_serve() {
         categories: vec!["cs.DC".into()],
         title: "T".into(),
         authors: "A".into(),
-        abstract_text: "x".repeat(researcher::write::MAX_LINE),
+        // Twice the limit: serve answers `invalid` after MAX_LINE bytes and
+        // closes while the client is still sending, which the client sees
+        // as a broken pipe, not as the reply.
+        abstract_text: "x".repeat(2 * researcher::write::MAX_LINE),
         comments: None,
         license: None,
     };
-    let retry_for = Duration::from_secs(60);
+    let retry_for = Duration::from_secs(10);
     let retry = Retry {
         retry_for,
         ..short_retry()
