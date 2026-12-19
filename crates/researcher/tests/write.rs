@@ -1920,9 +1920,9 @@ fn pairs_held_past_claim_wait_fail_the_run_unless_the_holder_moves() {
     let n = 50;
     let db = judge_db(dir.path(), n);
     let listener = Listener::start(&db).unwrap().unwrap();
-    let (base, _) = counting_model(|_| "none");
+    let (base, asked) = counting_model(|_| "none");
     let waits = ClaimWaits {
-        claim_wait: Duration::from_millis(600),
+        claim_wait: Duration::from_millis(1500),
         ..short_waits()
     };
 
@@ -1961,14 +1961,19 @@ fn pairs_held_past_claim_wait_fail_the_run_unless_the_holder_moves() {
     }
     let t = std::time::Instant::now();
     let judge = judge_thread(&db, &base, "judge-model", plan);
+    // Its claims request comes before its first model request, so every held
+    // pair is deferred before the first release. The first run asked for 40.
+    wait_for("the unheld pairs", || {
+        asked_of(&asked, "judge-model") == 40 + 20
+    });
     for slice in &slices {
-        std::thread::sleep(Duration::from_millis(400));
+        std::thread::sleep(Duration::from_millis(1000));
         let r = holder.send("claims.release", slice);
         assert_eq!(r.result.unwrap()["released"], 10);
     }
     let r = ok(judge.join().unwrap());
     assert!(
-        t.elapsed() > Duration::from_millis(1200),
+        t.elapsed() > Duration::from_millis(3000),
         "{:?}",
         t.elapsed()
     );
