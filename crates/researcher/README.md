@@ -373,9 +373,10 @@ the older `serve` cannot take goes directly, with one warning a run naming
 the user `serve` runs as, since they write through its socket, which is
 mode 0600. A `match judge` from an older release that is still running
 holds `<db>.judge-lock` exclusive, so a new judge fails on the lock until
-it ends. A new judge started while `researcher-serve` is stopped and its
-socket file is left waits 60 s before it judges without claims; set
-`RESEARCHER_WRITES=direct` for a judge on such a host to skip the wait.
+it ends. A judge started while `researcher-serve` is stopped waits 60 s
+before it judges without claims, because a stopped `serve` leaves its socket
+file; set `RESEARCHER_WRITES=direct` for a judge on such a host to skip the
+wait.
 
 `tests/fixtures/gcs/README.md` lists what the captured bucket responses showed.
 

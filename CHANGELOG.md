@@ -7,106 +7,113 @@ package when that version is new.
 
 ## Unreleased
 
-### Upgrading
+## 0.1.33 - 2026-12-19
 
-- researcher (the release after 0.9.7): a `match judge` from before this
-  release holds `<db>.judge-lock` exclusive, so it and a new judge exclude
-  each other until it ends; the new one fails with `another judge run is
-  using this database`, as before. A new judge started while
-  `researcher-serve` is stopped but its socket file is left waits 60 s at
-  its start before it judges without claims; set `RESEARCHER_WRITES=direct`
-  for a judge on such a host to skip the wait.
-- researcher (the release after 0.9.7): run `fetch`, `match post`,
-  `match feedback` and `match digest` as the user `serve` runs as
-  (`researcher` for the package), as 0.9.7 asked for `match judge`: they now
-  write through its socket, which is mode 0600, and fail if they may not
-  open it. Until `researcher-serve` is restarted on the new release, they
-  write directly, with one warning a run naming it. To keep them off
-  `serve`, set `RESEARCHER_WRITES=direct`.
+Only researcher changes in this release. autobahn-server, autobahn-client and
+the plugins are the same as in 0.1.32 apart from the version number.
+
+### Upgrading from 0.1.32
+
+- researcher 0.9.8 keeps database schema 12, so a database 0.9.7 has opened
+  needs no migration. Installing the package restarts `researcher-serve` if
+  it is running, and no other unit.
+- A 0.9.7 judge run in flight goes on, and the restarted `serve` takes its
+  verdicts. It holds `<db>.judge-lock` exclusive, so a new judge fails with
+  `another judge run is using this database` until it ends, as before.
+- Run `fetch`, `match post`, `match feedback` and `match digest` as the user
+  `serve` runs as (`researcher` for the package), as 0.9.7 asked for
+  `match judge`: they now write through its socket, which is mode 0600, and
+  fail if they may not open it. While a 0.9.7 `serve` is still running, they
+  write directly, with one warning a run naming `researcher-serve`. To keep
+  every command off `serve`, set `RESEARCHER_WRITES=direct` (for the
+  package's units, in `/etc/researcher/daily.env`) and leave
+  `RESEARCHER_JUDGE_WRITES` unset.
+- A judge started while `researcher-serve` is stopped waits 60 s at its start
+  before it judges without claims, because a stopped `serve` leaves its
+  socket file. Set `RESEARCHER_WRITES=direct` for a judge on such a host to
+  skip the wait.
+- To go back to researcher 0.9.7, install it; its package restarts a running
+  `researcher-serve`. The database needs no change. A 0.9.8 judge run in
+  flight goes on without claims, and a 0.9.7 judge fails with `another judge
+  run is using this database` until it ends.
 
 ### Added
 
-- researcher (the release after 0.9.7): several `match judge` runs can run
-  on one database at once, such as a backfill beside the daily run. Each
-  takes a claim from `serve` on a (paper, profile, model, prompt) pair
-  before it asks the model, 512 pairs at a time, and holds its claims on
-  one connection that `serve` drops when the judge exits. A pair another
-  judge holds is judged after the rest of the range, once it is free, or
-  skipped if that judge wrote it. A run whose waiting pairs stay held for an
-  hour without their number falling ends with an error naming how many,
-  and its `runs` row is `failed`. With claims a judge holds
-  `<db>.judge-lock` shared; with no `serve` listening, or a `serve` from
+- researcher 0.9.8: several `match judge` runs can run on one database at once,
+  such as a backfill beside the daily run. Each takes a claim from `serve` on a
+  (paper, profile, model, prompt) pair before it asks the model, 512 pairs at a
+  time, and holds its claims on one connection that `serve` drops when the
+  judge exits. A pair another judge holds is judged after the rest of the
+  range, once it is free, or skipped if that judge wrote it. A run whose
+  waiting pairs stay held for an hour without their number falling ends with an
+  error naming how many, and its `runs` row is `failed`. With claims a judge
+  holds `<db>.judge-lock` shared; with no `serve` listening, or a `serve` from
   before this release, it holds it exclusive as before. If `serve` stops
   partway, the run goes on without claims, with one warning. `match judge`
   prints a line with the pairs it found held. The runs page shows a running
   judge even when a newer judge run, such as a backfill day, has finished
   (AB-1626).
-
-- researcher (the release after 0.9.7): `match post`, `match feedback` and
-  `match digest` write through `serve` under the retry rule `match judge`
-  uses, and directly only when no `serve` listens or it cannot take the
-  write; `RESEARCHER_WRITES` chooses for them too. Each prints how many
-  writes went through `serve`, how many directly and how many retries it
-  made; `match digest` prints it only when it sent its pairs to `serve` or
-  tried to (AB-1627).
-- researcher (the release after 0.9.7): `fetch` writes through `serve` in
-  the same way, for OAI-PMH, RSS, Atom and a pull from another instance. A
-  page's papers are written in parts of at most 1,000 papers or 1 MiB, each
-  in its own transaction, also when no `serve` listens; with
-  `RESEARCHER_WRITES=direct` a page is one transaction, as before. The
-  page's harvest row, or a pull's cursor, is written after the last part,
-  so a pull stopped partway can leave papers of a page stored with the
+- researcher 0.9.8: `match post`, `match feedback` and `match digest` write
+  through `serve` under the retry rule `match judge` uses, and directly only
+  when no `serve` listens or it cannot take the write; `RESEARCHER_WRITES`
+  chooses for them too. Each prints how many writes went through `serve`, how
+  many directly and how many retries it made; `match digest` prints it only
+  when it sent its pairs to `serve` or tried to (AB-1627).
+- researcher 0.9.8: `fetch` writes through `serve` in the same way, for
+  OAI-PMH, RSS, Atom and a pull from another instance. A page's papers are
+  written in parts of at most 1,000 papers or 1 MiB, each in its own
+  transaction, also when no `serve` listens; with `RESEARCHER_WRITES=direct` a
+  page is one transaction, as before. A pull's cursor is written with the last
+  part, so a pull stopped partway can leave papers of a page stored with the
   cursor before them, and the next pull writes them again. Once a write has
-  been retried for its 10 minutes, an OAI-PMH or Atom fetch stops walking
-  its days, sends each later write once, and fails. `fetch` prints how many
-  writes went through `serve`, how many directly and how many retries it
-  made, also when it fails (AB-1628).
+  been retried for its 10 minutes, an OAI-PMH or Atom fetch stops walking its
+  days, sends each later write once, and fails. `fetch` prints how many writes
+  went through `serve`, how many directly and how many retries it made, also
+  when it fails (AB-1628).
 
 ### Changed
 
-- researcher (the release after 0.9.7): `match post` starts no pair, and no
-  write but recording a created task's ref, once 3 minutes have passed since
-  it started. Recording the ref keeps 180 s of retries of its own. The run
-  prints how many pairs it left for the next one, and a run that only the
-  deadline ended exits 0 (AB-1627).
-- researcher (the release after 0.9.7): `match feedback` stops, and exits 1,
-  once its writes have taken 10 minutes, retries and waits included, so a
-  `serve` that does not answer costs one run 10 minutes, not 10 for each
-  task (AB-1627).
-- researcher (the release after 0.9.7): `match digest` writes its files
-  first and then records its pairs. If `serve` refuses them without
-  recording them, the files are removed as before; if `serve` may still
-  record them (a request that timed out), the files are kept and the
-  command fails, so a flag is at worst reported twice, never recorded as
-  reported and in no file. A digest of more than 20,000 pairs now fails
-  before it writes a file, also when no `serve` listens; run that one with
-  `RESEARCHER_WRITES=direct` (AB-1627).
-- researcher (the release after 0.9.7): `match digest` waits up to 10
-  minutes for another digest run's `<db>.digest-lock`, as when a backfill
-  digest meets the daily one; it failed at once before (AB-1627).
-- researcher (the release after 0.9.7): a second verdict for a pair keeps
-  the first, on the direct path and in `serve`; before, it replaced it. Two
-  judges write the same pair only when one of them had no claims, such as
-  during a `serve` restart (AB-1626).
+- researcher 0.9.8: `match post` starts no pair, and no write but recording a
+  created task's ref, once 3 minutes have passed since it started. Recording
+  the ref keeps 180 s of retries of its own. The run prints how many pairs it
+  left for the next one, and a run that only the deadline ended exits 0
+  (AB-1627).
+- researcher 0.9.8: `match feedback` stops, and exits 1, once its writes have
+  taken 10 minutes, retries and waits included, so a `serve` that does not
+  answer costs one run 10 minutes, not 10 for each task (AB-1627).
+- researcher 0.9.8: `match digest` writes its files first and then records its
+  pairs. If `serve` refuses them without recording them, the files are removed
+  as before; if `serve` may still record them (a request that timed out), the
+  files are kept and the command fails, so a flag is at worst reported twice,
+  never recorded as reported and in no file. A digest of more than 20,000 pairs
+  now fails before it writes a file, also when no `serve` listens; run that one
+  with `RESEARCHER_WRITES=direct` (AB-1627).
+- researcher 0.9.8: `match digest` waits up to 10 minutes for another digest
+  run's `<db>.digest-lock`, as when a backfill digest meets the daily one; it
+  failed at once before (AB-1627).
+- researcher 0.9.8: a second verdict for a pair keeps the first, on the direct
+  path and in `serve`; before, it replaced it. Two judges write the same pair
+  only when one of them had no claims, such as during a `serve` restart
+  (AB-1626).
 
 ### Fixed
 
-- researcher 0.9.7: a write through `serve` (`match judge`, `run start`,
-  `run finish`) stopped retrying when its next wait would pass its 10
-  minutes, so it gave up up to 30 s early. The last attempt now starts as
-  the 10 minutes end (AB-1627).
-- researcher 0.9.7: `serve` wrote a version 2 request whose line ended at
-  the connection's close with no newline. A client that ran out of time
-  just before sending the newline counts that attempt as not sent, so it
-  could not know the request may have been written. `serve` now refuses
-  such a line (AB-1627).
-- researcher 0.9.7: a write through `serve` whose request was over 4 MiB
-  and too large to send before `serve` refused it was retried for 10
-  minutes and then failed: `serve` closed the connection while the client
-  was still sending, and the client took the closed connection for one to
-  retry. A request only just over 4 MiB was answered `invalid` and failed
-  at once. A request over 4 MiB now fails at once without being sent, or
-  is written directly if no `serve` listens (AB-1628).
+- researcher 0.9.8: in 0.9.7, a write through `serve` (`match judge`, `run
+  start`, `run finish`) stopped retrying when its next wait would pass its 10
+  minutes, so it gave up up to 30 s early. The last attempt now starts as the
+  10 minutes end (AB-1627).
+- researcher 0.9.8: in 0.9.7, `serve` wrote a version 2 request whose line
+  ended at the connection's close with no newline. A client that ran out of
+  time just before sending the newline counts that attempt as not sent, so it
+  could not know the request may have been written. `serve` now refuses such a
+  line (AB-1627).
+- researcher 0.9.8: in 0.9.7, a write through `serve` whose request was over 4
+  MiB and too large to send before `serve` refused it was retried for 10
+  minutes and then failed: `serve` closed the connection while the client was
+  still sending, and the client took the closed connection for one to retry. A
+  request only just over 4 MiB was answered `invalid` and failed at once. A
+  request over 4 MiB now fails at once without being sent, or is written
+  directly if no `serve` listens (AB-1628).
 
 ## 0.1.32 - 2026-12-18
 
