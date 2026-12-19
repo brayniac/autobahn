@@ -2735,3 +2735,535 @@ fn a_write_is_retried_for_its_whole_retry_for() {
     assert!(took < retry_for + Duration::from_secs(2), "{took:?}");
     assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
 }
+
+// fetch through serve (docs/design-serve-writes.md, task 5).
+
+/// An empty database at the current schema, with a `serve` on it whose
+/// hook is `hook`.
+fn fetch_db(dir: &Path, hook: Option<researcher::write::Hook>) -> (PathBuf, Listener) {
+    let path = dir.join("f.db");
+    Db::open(&path).unwrap();
+    let listener = Listener::start_with(
+        &path,
+        Settings {
+            before_commit: hook,
+            ..Settings::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    (path, listener)
+}
+
+/// A hook that calls `f` with the call's number (from 0) for each write of
+/// `op`, and lets every other operation through.
+fn hook_on(
+    op: &'static str,
+    f: impl Fn(usize) -> rusqlite::Result<()> + Send + Sync + 'static,
+) -> researcher::write::Hook {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    std::sync::Arc::new(move |o| {
+        if o != op {
+            return Ok(());
+        }
+        f(calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+    })
+}
+
+fn sqlite_error(code: std::os::raw::c_int) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(code),
+        Some("refused by the test".into()),
+    )
+}
+
+fn scalar(path: &Path, sql: &str) -> i64 {
+    Connection::open(path)
+        .unwrap()
+        .query_row(sql, [], |r| r.get(0))
+        .unwrap()
+}
+
+/// The stream cursor stored for `source`, if any.
+fn stream_cursor(path: &Path, source: &str) -> Option<i64> {
+    let db = Db::open(path).unwrap();
+    researcher::stream::stored_cursor(&db, source)
+        .unwrap()
+        .map(|(after, _)| after)
+}
+
+/// A producer database with `n` papers, served on a free port; its base
+/// URL.
+fn stream_producer(dir: &Path, n: usize) -> (researcher::stream::Server, String) {
+    use chrono::{NaiveDate, TimeZone, Utc};
+    use researcher::oai::{Metadata, Record, Version};
+    let path = dir.join("producer.db");
+    let mut db = Db::open(&path).unwrap();
+    let records: Vec<Record> = (0..n)
+        .map(|i| Record {
+            id: format!("2612.{i:05}"),
+            datestamp: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            sets: vec![],
+            metadata: Some(Metadata {
+                title: format!("Title {i}"),
+                authors: "A".into(),
+                abstract_text: "Abstract".into(),
+                categories: vec!["cs.DC".into()],
+                comments: None,
+                license: None,
+                versions: vec![Version {
+                    label: "v1".into(),
+                    date: Utc.with_ymd_and_hms(2026, 11, 30, 10, 0, 0).unwrap(),
+                }],
+            }),
+        })
+        .collect();
+    db.upsert_records(&records, Utc::now()).unwrap();
+    let server = researcher::stream::Server::start(&path, "127.0.0.1:0").unwrap();
+    let url = format!("http://{}", server.addr());
+    (server, url)
+}
+
+fn pull_plan(source: &str, writes: Target) -> researcher::stream::PullPlan {
+    researcher::stream::PullPlan {
+        source: source.to_string(),
+        limit: researcher::stream::MAX_LIMIT,
+        max_pages: None,
+        writes,
+    }
+}
+
+/// A stream page of 2,500 papers goes in three requests of at most 1,000,
+/// and the cursor is written by the last: before each request commits, a
+/// reader sees the papers of the requests before it and no cursor.
+#[test]
+fn a_stream_page_of_2500_papers_goes_in_three_requests_with_the_cursor_last() {
+    let dir = short_dir();
+    let (_producer, url) = stream_producer(dir.path(), 2500);
+    let path = dir.path().join("f.db");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hook = {
+        let (path, url, seen) = (path.clone(), url.clone(), seen.clone());
+        hook_on("stream.apply", move |_| {
+            let papers = scalar(&path, "SELECT count(*) FROM papers");
+            seen.lock()
+                .unwrap()
+                .push((papers, stream_cursor(&path, &url)));
+            Ok(())
+        })
+    };
+    let (path, listener) = fetch_db(dir.path(), Some(hook));
+    let mut db = Db::open(&path).unwrap();
+    let r = researcher::stream::pull(&mut db, &pull_plan(&url, via(socket_of(&path)))).unwrap();
+    assert_eq!((r.pages, r.papers), (1, 2500));
+    assert_eq!((r.writes.via_serve, r.writes.direct), (3, 0));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(0, None), (1000, None), (2000, None)]
+    );
+    assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 2500);
+    assert_eq!(stream_cursor(&path, &url), Some(r.to));
+    assert_eq!(r.to, 2500);
+    drop(listener);
+}
+
+/// A second request refused until `retry_for` has passed fails the pull
+/// after `retry_for`, with the cursor where it was; the next pull writes
+/// the page again.
+#[test]
+fn a_stream_request_refused_until_retry_for_leaves_the_cursor_and_is_pulled_again() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = short_dir();
+    let (_producer, url) = stream_producer(dir.path(), 2500);
+    let refuse = std::sync::Arc::new(AtomicBool::new(true));
+    let hook = {
+        let refuse = refuse.clone();
+        hook_on("stream.apply", move |n| {
+            if n >= 1 && refuse.load(Ordering::SeqCst) {
+                return Err(sqlite_error(rusqlite::ffi::SQLITE_BUSY));
+            }
+            Ok(())
+        })
+    };
+    let (path, _listener) = fetch_db(dir.path(), Some(hook));
+    let retry_for = Duration::from_secs(1);
+    let retry = Retry {
+        retry_for,
+        ..short_retry()
+    };
+    let mut db = Db::open(&path).unwrap();
+    let plan = pull_plan(&url, via_with(socket_of(&path), retry));
+    let t = std::time::Instant::now();
+    let e = researcher::stream::pull(&mut db, &plan).unwrap_err();
+    let took = t.elapsed();
+    assert!(format!("{e:#}").contains("database"), "{e:#}");
+    assert!(took >= retry_for, "gave up after {took:?}");
+    // The first request's papers are stored; the cursor is not.
+    assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 1000);
+    assert_eq!(stream_cursor(&path, &url), None);
+
+    refuse.store(false, Ordering::SeqCst);
+    let r = researcher::stream::pull(&mut db, &plan).unwrap();
+    assert_eq!((r.from, r.to, r.papers), (0, 2500, 2500));
+    assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 2500);
+    assert_eq!(stream_cursor(&path, &url), Some(2500));
+}
+
+/// An attempt whose outcome is unknown (no reply, then the socket gone) is
+/// followed by a direct write of the same request, which stores its papers
+/// and, in the last request, the cursor; `serve` wrote nothing of it.
+#[test]
+fn a_direct_write_after_an_attempt_with_an_unknown_outcome_stores_the_page() {
+    let dir = short_dir();
+    let (_producer, url) = stream_producer(dir.path(), 2500);
+    let path = dir.path().join("f.db");
+    let socket = socket_of_new(&path);
+    let reply_timeout = Duration::from_millis(300);
+    let hook = {
+        let socket = socket.clone();
+        hook_on("stream.apply", move |n| {
+            if n == 1 {
+                // The client's attempt times out while this holds the
+                // write; its retry then finds no socket and writes directly.
+                let _ = std::fs::remove_file(&socket);
+                std::thread::sleep(reply_timeout * 3);
+                return Err(sqlite_error(rusqlite::ffi::SQLITE_IOERR));
+            }
+            Ok(())
+        })
+    };
+    let (path, _listener) = fetch_db(dir.path(), Some(hook));
+    let retry = Retry {
+        reply_timeout,
+        ..short_retry()
+    };
+    let mut db = Db::open(&path).unwrap();
+    let r = researcher::stream::pull(&mut db, &pull_plan(&url, via_with(socket, retry))).unwrap();
+    assert_eq!((r.writes.via_serve, r.writes.direct), (1, 2));
+    assert!(r.writes.retries >= 1);
+    assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 2500);
+    assert_eq!(stream_cursor(&path, &url), Some(2500));
+}
+
+/// `<db>.write.sock` for a database not yet created.
+fn socket_of_new(db_path: &Path) -> PathBuf {
+    Db::open(db_path).unwrap();
+    socket_of(db_path)
+}
+
+/// An OAI-PMH record with an older datestamp than the stored one, written
+/// through `serve`, leaves the stored row, as `Db::upsert_records` does.
+#[test]
+fn an_older_oai_record_through_serve_keeps_the_stored_row() {
+    use chrono::{NaiveDate, Utc};
+    use researcher::fetch_write::FetchWriter;
+    use researcher::oai::{Metadata, Record};
+    let dir = short_dir();
+    let (path, listener) = fetch_db(dir.path(), None);
+    let record = |day: u32, title: &str| Record {
+        id: "2612.00001".into(),
+        datestamp: NaiveDate::from_ymd_opt(2026, 12, day).unwrap(),
+        sets: vec![],
+        metadata: Some(Metadata {
+            title: title.into(),
+            authors: "A".into(),
+            abstract_text: "B".into(),
+            categories: vec!["cs.DC".into()],
+            comments: None,
+            license: None,
+            versions: vec![],
+        }),
+    };
+    let mut db = Db::open(&path).unwrap();
+    let mut w = FetchWriter::new(via(listener.socket().to_path_buf()));
+    w.upsert_records(&mut db, &[record(10, "newer")], Utc::now())
+        .unwrap();
+    w.upsert_records(&mut db, &[record(5, "older")], Utc::now())
+        .unwrap();
+    assert_eq!(w.counts().via_serve, 2);
+    let (title, datestamp): (String, String) = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT title, datestamp FROM papers", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(
+        (title.as_str(), datestamp.as_str()),
+        ("newer", "2026-12-10")
+    );
+}
+
+/// A request over `MAX_LINE` is not sent and fails at once, not after
+/// `retry_for`; with no `serve` listening it is written directly.
+#[test]
+fn a_request_over_max_line_fails_at_once_or_goes_direct_with_no_serve() {
+    use chrono::{NaiveDate, Utc};
+    use researcher::db::PaperUpsert;
+    use researcher::fetch_write::FetchWriter;
+    let dir = short_dir();
+    let (path, listener) = fetch_db(dir.path(), None);
+    let paper = PaperUpsert {
+        id: "2612.00001".into(),
+        datestamp: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+        submitted: None,
+        submitted_is_fallback: false,
+        latest_version: None,
+        latest_posted: None,
+        categories: vec!["cs.DC".into()],
+        title: "T".into(),
+        authors: "A".into(),
+        abstract_text: "x".repeat(researcher::write::MAX_LINE),
+        comments: None,
+        license: None,
+    };
+    let retry_for = Duration::from_secs(60);
+    let retry = Retry {
+        retry_for,
+        ..short_retry()
+    };
+    let mut db = Db::open(&path).unwrap();
+    let mut w = FetchWriter::new(via_with(listener.socket().to_path_buf(), retry));
+    let t = std::time::Instant::now();
+    let e = w
+        .upsert_papers(&mut db, std::slice::from_ref(&paper), Utc::now())
+        .unwrap_err();
+    assert!(t.elapsed() < retry_for / 2, "{:?}", t.elapsed());
+    assert!(format!("{e:#}").contains("not sent"), "{e:#}");
+    assert_eq!(w.counts().retries, 0);
+    assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 0);
+
+    listener.stop();
+    let mut w = FetchWriter::new(via_with(socket_of(&path), retry));
+    w.upsert_papers(&mut db, &[paper], Utc::now()).unwrap();
+    assert_eq!(w.counts().direct, 1);
+    assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 1);
+}
+
+/// An HTTP server on a free port answering every request with `answer` of
+/// its request target: a status and a body.
+fn http_server(answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let answer = std::sync::Arc::new(answer);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let answer = answer.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).is_err() {
+                    return;
+                }
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let target = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (status, body) = answer(&target);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/xml\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    url
+}
+
+/// An abstract large enough that two papers do not fit in one request.
+fn big_abstract() -> String {
+    "a".repeat(600 << 10)
+}
+
+/// The harvest row of `set` on `day`: its `as_of` and `error`, if there is
+/// one.
+fn harvest_of(path: &Path, set: &str, day: &str) -> Option<(Option<String>, Option<String>)> {
+    use rusqlite::OptionalExtension;
+    Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT as_of, error FROM harvests WHERE set_spec = ?1 AND day = ?2",
+            params![set, day],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .unwrap()
+}
+
+/// A failing second request of an OAI-PMH page: the day is recorded
+/// incomplete, not complete, and the first request's paper is stored.
+#[test]
+fn an_oai_page_whose_second_request_fails_leaves_the_day_incomplete() {
+    use chrono::{NaiveDate, Utc};
+    use researcher::harvest::{FetchPlan, Harvester, run_fetch};
+    let dir = short_dir();
+    let hook = hook_on("papers.upsert_records", |n| match n {
+        1 => Err(sqlite_error(rusqlite::ffi::SQLITE_CONSTRAINT)),
+        _ => Ok(()),
+    });
+    let (path, listener) = fetch_db(dir.path(), Some(hook));
+    let record = |id: &str| {
+        format!(
+            r#"<record><header><identifier>oai:arXiv.org:{id}</identifier>
+<datestamp>2026-12-01</datestamp><setSpec>cs</setSpec></header>
+<metadata><arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/"><id>{id}</id>
+<version version="v1"><date>Mon, 30 Nov 2026 10:00:00 GMT</date></version>
+<title>Paper {id}</title><authors>A</authors><categories>cs.DC</categories>
+<abstract>{}</abstract></arXivRaw></metadata></record>"#,
+            big_abstract()
+        )
+    };
+    let page = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+<responseDate>{}</responseDate><ListRecords>{}{}</ListRecords></OAI-PMH>"#,
+        Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        record("2612.00001"),
+        record("2612.00002")
+    );
+    let url = http_server(move |_| (200, page.clone()));
+    let mut db = Db::open(&path).unwrap();
+    db.store_listed_sets(&url, &["cs".to_string()], Utc::now())
+        .unwrap();
+    let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let plan = FetchPlan {
+        sets: vec!["cs".into()],
+        from: Some(day),
+        until: day,
+        refresh_days: 3,
+        accept_skipped: false,
+        writes: via(listener.socket().to_path_buf()),
+    };
+    let harvester = Harvester::new(&url, Duration::ZERO).unwrap();
+    let r = run_fetch(&mut db, &harvester, &plan, day).unwrap();
+    assert_eq!(r.incomplete.len(), 1, "{:?}", r.incomplete);
+    let (as_of, error) = harvest_of(&path, "cs", "2026-12-01").expect("a row");
+    assert_eq!(as_of, None);
+    assert!(error.unwrap().contains("invalid"));
+    assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 1);
+}
+
+/// An Atom feed of `entries` (id, summary) for one page.
+fn atom_feed(entries: &[(&str, String)]) -> String {
+    let mut xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/">
+<updated>2026-12-02T00:00:00Z</updated>
+<opensearch:totalResults>{n}</opensearch:totalResults>
+<opensearch:startIndex>0</opensearch:startIndex>
+<opensearch:itemsPerPage>{n}</opensearch:itemsPerPage>
+"#,
+        n = entries.len()
+    );
+    for (id, summary) in entries {
+        xml.push_str(&format!(
+            r#"<entry><id>http://arxiv.org/abs/{id}v1</id>
+<published>2026-12-01T10:00:00Z</published><updated>2026-12-01T10:00:00Z</updated>
+<title>Paper {id}</title><summary>{summary}</summary>
+<author><name>A</name></author>
+<arxiv:primary_category term="cs.DC"/><category term="cs.DC"/></entry>
+"#
+        ));
+    }
+    xml.push_str("</feed>\n");
+    xml
+}
+
+/// A failing second request of an Atom page: the day is recorded
+/// incomplete, not complete.
+#[test]
+fn an_atom_page_whose_second_request_fails_leaves_the_day_incomplete() {
+    use chrono::NaiveDate;
+    use researcher::atom_fetch::{AtomFetchPlan, AtomHarvester, run_atom_fetch};
+    let dir = short_dir();
+    let hook = hook_on("papers.upsert", |n| match n {
+        1 => Err(sqlite_error(rusqlite::ffi::SQLITE_CONSTRAINT)),
+        _ => Ok(()),
+    });
+    let (path, listener) = fetch_db(dir.path(), Some(hook));
+    let feed = atom_feed(&[
+        ("2612.00001", big_abstract()),
+        ("2612.00002", big_abstract()),
+    ]);
+    let url = http_server(move |_| (200, feed.clone()));
+    let mut db = Db::open(&path).unwrap();
+    let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let plan = AtomFetchPlan {
+        sets: vec!["cs".into()],
+        from: Some(day),
+        until: day,
+        refresh_days: 3,
+        accept_skipped: false,
+        skip_days: Default::default(),
+        writes: via(listener.socket().to_path_buf()),
+    };
+    let harvester = AtomHarvester::new(&url, Duration::ZERO).unwrap();
+    let r = run_atom_fetch(&mut db, &harvester, &plan, day).unwrap();
+    assert_eq!(r.incomplete.len(), 1, "{:?}", r.incomplete);
+    let (as_of, error) = harvest_of(&path, "cs", "2026-12-01").expect("a row");
+    assert_eq!(as_of, None);
+    assert!(error.unwrap().contains("invalid"));
+    assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 1);
+}
+
+/// A failing second request of an RSS fetch's papers: the fetch fails and
+/// writes no harvest row, though the Atom enrichment worked and the row
+/// would otherwise be complete.
+#[test]
+fn an_rss_fetch_whose_second_request_fails_writes_no_harvest_row() {
+    use chrono::Utc;
+    use researcher::rss_fetch::{RssFetchPlan, RssFetcher, run_rss_fetch};
+    let dir = short_dir();
+    let hook = hook_on("papers.upsert", |n| match n {
+        1 => Err(sqlite_error(rusqlite::ffi::SQLITE_CONSTRAINT)),
+        _ => Ok(()),
+    });
+    let (path, listener) = fetch_db(dir.path(), Some(hook));
+    let item = |id: &str| {
+        format!(
+            r#"<item><title>Paper {id}</title><link>https://arxiv.org/abs/{id}</link>
+<description>arXiv:{id}v1 Announce Type: new
+Abstract: short</description>
+<guid isPermaLink="false">oai:arXiv.org:{id}v1</guid><category>cs.DC</category>
+<pubDate>Wed, 02 Dec 2026 00:00:00 -0500</pubDate>
+<arxiv:announce_type>new</arxiv:announce_type><dc:creator>A</dc:creator></item>"#
+        )
+    };
+    let rss = format!(
+        r#"<?xml version='1.0' encoding='UTF-8'?>
+<rss xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns:dc="http://purl.org/dc/elements/1.1/" version="2.0">
+<channel><title>cs</title><lastBuildDate>Wed, 02 Dec 2026 05:00:00 +0000</lastBuildDate>
+<pubDate>Wed, 02 Dec 2026 00:00:00 -0500</pubDate>{}{}</channel></rss>"#,
+        item("2612.00001"),
+        item("2612.00002")
+    );
+    let atom = atom_feed(&[
+        ("2612.00001", big_abstract()),
+        ("2612.00002", big_abstract()),
+    ]);
+    let url = http_server(move |target| {
+        if target.contains("id_list") {
+            (200, atom.clone())
+        } else {
+            (200, rss.clone())
+        }
+    });
+    let mut db = Db::open(&path).unwrap();
+    let fetcher =
+        RssFetcher::new(&format!("{url}/rss"), &format!("{url}/api"), Duration::ZERO).unwrap();
+    let plan = RssFetchPlan {
+        sets: vec!["cs".into()],
+        atom_batch_size: 10,
+        accept_skipped: false,
+        writes: via(listener.socket().to_path_buf()),
+    };
+    let e = run_rss_fetch(&mut db, &fetcher, &plan, Utc::now()).unwrap_err();
+    assert!(format!("{e:#}").contains("invalid"), "{e:#}");
+    assert_eq!(scalar(&path, "SELECT count(*) FROM harvests"), 0);
+    assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 1);
+}
