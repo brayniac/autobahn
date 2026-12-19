@@ -3392,3 +3392,717 @@ fn an_atom_fetch_against_a_serve_that_never_answers_stops_after_one_retry_for() 
     let e = run_atom_fetch(&mut db, &harvester, &plan, day(3)).unwrap_err();
     check_stalled_run(e, t.elapsed(), &fake, "papers.upsert", retry);
 }
+
+/// Every row of every table of the database at `path`, by table, with the
+/// columns whose name ends in `_at` and `seq` left out, in a fixed order.
+/// `papers_seq` is left out: it names the database's own producer id.
+fn tables_of(path: &Path) -> std::collections::BTreeMap<String, Vec<String>> {
+    let c = Connection::open(path).unwrap();
+    let names: Vec<String> = c
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table'
+             AND name NOT LIKE 'sqlite_%' AND name <> 'papers_seq' ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut out = std::collections::BTreeMap::new();
+    for t in names {
+        let cols: Vec<String> = c
+            .prepare(&format!("SELECT name FROM pragma_table_info('{t}')"))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|n: &String| !n.ends_with("_at") && n != "seq")
+            .collect();
+        let list = cols.join(", ");
+        let mut stmt = c
+            .prepare(&format!("SELECT {list} FROM {t} ORDER BY {list}"))
+            .unwrap();
+        let rows = stmt
+            .query_map([], |r| {
+                let vals: Vec<rusqlite::types::Value> =
+                    (0..cols.len()).map(|i| r.get(i).unwrap()).collect();
+                Ok(format!("{vals:?}"))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        out.insert(t, rows);
+    }
+    out
+}
+
+/// Check every value of a column whose name ends in `_at`, in every table
+/// of the database at `path`, is a time between `from` and `to`, to the
+/// second.
+fn times_within(
+    path: &Path,
+    from: chrono::DateTime<chrono::Utc>,
+    to: chrono::DateTime<chrono::Utc>,
+) {
+    let c = Connection::open(path).unwrap();
+    let cols: Vec<(String, String)> = c
+        .prepare(
+            "SELECT m.name, p.name FROM sqlite_master m, pragma_table_info(m.name) p
+             WHERE m.type = 'table' AND p.name LIKE '%\\_at' ESCAPE '\\'",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let (from, to) = (
+        from - chrono::Duration::seconds(1),
+        to + chrono::Duration::seconds(1),
+    );
+    for (t, col) in cols {
+        let mut stmt = c
+            .prepare(&format!("SELECT {col} FROM {t} WHERE {col} IS NOT NULL"))
+            .unwrap();
+        for v in stmt.query_map([], |r| r.get::<_, String>(0)).unwrap() {
+            let v = v.unwrap();
+            let at = chrono::DateTime::parse_from_rfc3339(&v)
+                .unwrap_or_else(|e| panic!("{t}.{col} {v:?}: {e}"));
+            assert!(at >= from && at <= to, "{t}.{col} {v} not in {from}..{to}");
+        }
+    }
+}
+
+/// Run `fetch` into a new database `name` in `dir` directly, and into
+/// another through a `serve` on it; check the second went through `serve`,
+/// that its times are the run's, and that every table matches the first's.
+/// `fetch` gets the database and the target, and returns the run's counts.
+fn same_tables_direct_and_through_serve(
+    dir: &Path,
+    fetch: impl Fn(&mut Db, Target) -> researcher::write::Counts,
+) {
+    let direct = dir.join("direct.db");
+    let mut db = Db::open(&direct).unwrap();
+    let c = fetch(&mut db, Target::Direct);
+    assert_eq!(c.via_serve, 0);
+
+    let sub = dir.join("serve");
+    std::fs::create_dir(&sub).unwrap();
+    let (path, listener) = fetch_db(&sub, None);
+    let mut db = Db::open(&path).unwrap();
+    let from = chrono::Utc::now();
+    let c = fetch(&mut db, via(listener.socket().to_path_buf()));
+    let to = chrono::Utc::now();
+    assert!(c.via_serve > 0, "{c:?}");
+    assert_eq!(c.direct, 0, "{c:?}");
+    times_within(&path, from, to);
+    let (a, b) = (tables_of(&direct), tables_of(&path));
+    for (t, rows) in &a {
+        assert_eq!(Some(rows), b.get(t), "table {t}");
+    }
+    assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
+}
+
+/// An OAI-PMH record of `id` for a page; with no title when `title` is
+/// false, which the parser skips.
+fn oai_record(id: &str, title: bool) -> String {
+    let title = if title {
+        format!("Paper {id}")
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<record><header><identifier>oai:arXiv.org:{id}</identifier>
+<datestamp>2026-12-03</datestamp><setSpec>cs</setSpec></header>
+<metadata><arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/"><id>{id}</id>
+<version version="v1"><date>Tue, 01 Dec 2026 10:00:00 GMT</date></version>
+<version version="v2"><date>Wed, 02 Dec 2026 10:00:00 GMT</date></version>
+<title>{title}</title><authors>A and B</authors><categories>cs.DC cs.AI</categories>
+<comments>5 pages</comments><license>http://creativecommons.org/licenses/by/4.0/</license>
+<abstract>Abstract of {id}</abstract></arXivRaw></metadata></record>"#
+    )
+}
+
+/// An OAI-PMH fetch of two sets, one harvested as its two subsets with a
+/// skipped record and one whole, that stops at the next day on a 404 with
+/// 600 days before it not attempted: through `serve` it leaves every table
+/// as a direct fetch does. The 1,200 rows not attempted go in more than one
+/// `harvests.not_attempted` request.
+#[test]
+fn an_oai_fetch_through_serve_leaves_the_tables_a_direct_fetch_leaves() {
+    use chrono::NaiveDate;
+    use researcher::harvest::{FetchPlan, Harvester, run_fetch};
+    let dir = short_dir();
+    let page = |records: String| {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+<responseDate>2026-12-10T00:00:00Z</responseDate><ListRecords>{records}</ListRecords></OAI-PMH>"#
+        )
+    };
+    let url = http_server(move |target| {
+        if target.contains("verb=ListSets") {
+            let sets: String = ["cs", "cs:cs:AI", "cs:cs:DC", "physics"]
+                .iter()
+                .map(|s| format!("<set><setSpec>{s}</setSpec><setName>{s}</setName></set>"))
+                .collect();
+            return (
+                200,
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+<responseDate>2026-12-10T00:00:00Z</responseDate><ListSets>{sets}</ListSets></OAI-PMH>"#
+                ),
+            );
+        }
+        if !target.contains("2026-12-03") {
+            return (404, String::new());
+        }
+        let records = if target.contains("cs%3Acs%3AAI") {
+            oai_record("2612.00001", true)
+                + &oai_record("2612.00002", true)
+                + &oai_record("2612.00009", false)
+        } else if target.contains("cs%3Acs%3ADC") {
+            oai_record("2612.00003", true)
+        } else if target.contains("physics") {
+            oai_record("2612.00004", true) + &oai_record("2612.00005", true)
+        } else {
+            // The whole set's first page: records, so the subsets are
+            // requested.
+            oai_record("2612.00001", true)
+        };
+        (200, page(records))
+    });
+    let until = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+    same_tables_direct_and_through_serve(dir.path(), |db, writes| {
+        let plan = FetchPlan {
+            sets: vec!["cs".into(), "physics".into()],
+            from: Some(until - chrono::Duration::days(600)),
+            until,
+            refresh_days: 3,
+            accept_skipped: true,
+            writes,
+        };
+        let h = Harvester::new(&url, Duration::ZERO)
+            .unwrap()
+            .with_retry_base(Duration::from_millis(1));
+        let r = run_fetch(db, &h, &plan, until).unwrap();
+        assert!(r.aborted.is_some(), "{r:?}");
+        r.writes
+    });
+    let path = dir.path().join("direct.db");
+    // The rows this is meant to cover are there: two sets on 600 days not
+    // attempted, less `cs` on the stop day, whose probe has its row.
+    assert_eq!(
+        scalar(&path, "SELECT count(*) FROM harvests WHERE attempts = 0"),
+        2 * 600 - 1
+    );
+    assert_eq!(
+        scalar(
+            &path,
+            "SELECT count(*) FROM harvest_subsets WHERE records = 2 AND skipped = 1"
+        ),
+        1
+    );
+    assert_eq!(scalar(&path, "SELECT count(*) FROM oai_sets"), 4);
+}
+
+/// An Atom fetch that harvests one day and stops at the next on a 404:
+/// through `serve` it leaves every table as a direct fetch does.
+#[test]
+fn an_atom_fetch_through_serve_leaves_the_tables_a_direct_fetch_leaves() {
+    use chrono::NaiveDate;
+    use researcher::atom_fetch::{AtomFetchPlan, AtomHarvester, run_atom_fetch};
+    let dir = short_dir();
+    let feed = atom_feed(&[
+        ("2612.00001", "one".to_string()),
+        ("2612.00002", "two".to_string()),
+    ]);
+    let url = http_server(move |target| {
+        if target.contains("202612030000") {
+            (200, feed.clone())
+        } else {
+            (404, String::new())
+        }
+    });
+    let until = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+    same_tables_direct_and_through_serve(dir.path(), |db, writes| {
+        let plan = AtomFetchPlan {
+            sets: vec!["cs".into(), "math".into()],
+            from: Some(until - chrono::Duration::days(3)),
+            until,
+            refresh_days: 3,
+            accept_skipped: false,
+            skip_days: Default::default(),
+            writes,
+        };
+        let h = AtomHarvester::new(&url, Duration::ZERO)
+            .unwrap()
+            .with_retry_base(Duration::from_millis(1));
+        let r = run_atom_fetch(db, &h, &plan, until).unwrap();
+        assert!(r.aborted.is_some(), "{r:?}");
+        r.writes
+    });
+    let path = dir.path().join("direct.db");
+    assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 2);
+    assert_eq!(
+        scalar(
+            &path,
+            "SELECT count(*) FROM harvests WHERE as_of IS NOT NULL"
+        ),
+        2
+    );
+    assert!(scalar(&path, "SELECT count(*) FROM harvests WHERE attempts = 0") > 0);
+}
+
+/// An RSS day: through `serve` it leaves every table as a direct fetch
+/// does.
+#[test]
+fn an_rss_fetch_through_serve_leaves_the_tables_a_direct_fetch_leaves() {
+    use researcher::rss_fetch::{RssFetchPlan, RssFetcher, run_rss_fetch};
+    let dir = short_dir();
+    let item = |id: &str| {
+        format!(
+            r#"<item><title>Paper {id}</title><link>https://arxiv.org/abs/{id}</link>
+<description>arXiv:{id}v1 Announce Type: new
+Abstract: short</description>
+<guid isPermaLink="false">oai:arXiv.org:{id}v1</guid><category>cs.DC</category>
+<pubDate>Wed, 02 Dec 2026 00:00:00 -0500</pubDate>
+<arxiv:announce_type>new</arxiv:announce_type><dc:creator>A</dc:creator></item>"#
+        )
+    };
+    let rss = format!(
+        r#"<?xml version='1.0' encoding='UTF-8'?>
+<rss xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns:dc="http://purl.org/dc/elements/1.1/" version="2.0">
+<channel><title>cs</title><lastBuildDate>Wed, 02 Dec 2026 05:00:00 +0000</lastBuildDate>
+<pubDate>Wed, 02 Dec 2026 00:00:00 -0500</pubDate>{}{}</channel></rss>"#,
+        item("2612.00001"),
+        item("2612.00002")
+    );
+    // Only the first paper is enriched over Atom; the second keeps its RSS
+    // metadata.
+    let atom = atom_feed(&[("2612.00001", "enriched".to_string())]);
+    let url = http_server(move |target| {
+        if target.contains("id_list") {
+            (200, atom.clone())
+        } else {
+            (200, rss.clone())
+        }
+    });
+    same_tables_direct_and_through_serve(dir.path(), |db, writes| {
+        let fetcher =
+            RssFetcher::new(&format!("{url}/rss"), &format!("{url}/api"), Duration::ZERO).unwrap();
+        let plan = RssFetchPlan {
+            sets: vec!["cs".into()],
+            atom_batch_size: 10,
+            accept_skipped: false,
+            writes,
+        };
+        run_rss_fetch(db, &fetcher, &plan, chrono::Utc::now())
+            .unwrap()
+            .writes
+    });
+    let path = dir.path().join("direct.db");
+    assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 2);
+    assert_eq!(scalar(&path, "SELECT count(*) FROM harvests"), 1);
+}
+
+/// Two pulls of one producer under two URLs, then the first URL's cursor
+/// forgotten: through `serve` this leaves every table as it does directly.
+#[test]
+fn a_pull_and_a_forget_through_serve_leave_the_tables_a_direct_pull_leaves() {
+    use researcher::fetch_write::FetchWriter;
+    let dir = short_dir();
+    let (_producer, url) = stream_producer(dir.path(), 1500);
+    let other = url.replace("127.0.0.1", "localhost");
+    same_tables_direct_and_through_serve(dir.path(), |db, writes| {
+        let mut w = FetchWriter::new(writes.clone());
+        for source in [&url, &other] {
+            let r = researcher::stream::pull_to(db, &mut w, &pull_plan(source, writes.clone()))
+                .unwrap();
+            assert_eq!(r.to, 1500);
+        }
+        assert!(w.stream_forget(db, &url).unwrap());
+        w.counts()
+    });
+    let path = dir.path().join("direct.db");
+    assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 1500);
+    assert_eq!(scalar(&path, "SELECT count(*) FROM stream_cursors"), 1);
+}
+
+/// `serve` refuses a fetch write it must not store, as `invalid`, and
+/// stores nothing: a `harvests.put` with both or neither of `as_of` and
+/// `error`, more than `MAX_ROWS` rows or set days, and a datestamp that is
+/// not `YYYY-MM-DD`.
+#[test]
+fn serve_refuses_a_fetch_write_that_breaks_its_checks() {
+    use researcher::write::{MAX_ROWS, PaperRow, RecordRow, StreamRow};
+    let dir = short_dir();
+    let (path, listener) = fetch_db(dir.path(), None);
+    let socket = listener.socket().to_path_buf();
+    let at = "2026-12-18T12:00:00Z";
+    let record = |id: usize, datestamp: &str| RecordRow {
+        id: format!("2612.{id:05}"),
+        datestamp: datestamp.into(),
+        deleted: false,
+        submitted: None,
+        latest_version: None,
+        latest_posted: None,
+        title: Some("T".into()),
+        authors: Some("A".into()),
+        abstract_text: None,
+        comments: None,
+        license: None,
+        categories: vec!["cs.DC".into()],
+    };
+    let paper = |id: usize, datestamp: &str| PaperRow {
+        id: format!("2612.{id:05}"),
+        datestamp: datestamp.into(),
+        submitted: None,
+        submitted_is_fallback: false,
+        latest_version: None,
+        latest_posted: None,
+        categories: vec!["cs.DC".into()],
+        title: "T".into(),
+        authors: "A".into(),
+        abstract_text: "B".into(),
+        comments: None,
+        license: None,
+    };
+    let row = |id: usize| StreamRow {
+        id: format!("2612.{id:05}"),
+        datestamp: "2026-12-01".into(),
+        submitted: None,
+        latest_version: None,
+        latest_posted: None,
+        primary_category: None,
+        title: Some("T".into()),
+        authors: Some("A".into()),
+        abstract_text: None,
+        comments: None,
+        license: None,
+        deleted: 0,
+        harvested_at: at.into(),
+        categories: vec![],
+    };
+    let harvest = |as_of: Option<&str>, error: Option<&str>| {
+        json!({"set": "cs", "subset": null, "day": "2026-12-01", "records": 1,
+               "skipped": 0, "as_of": as_of, "error": error, "at": at})
+    };
+    let over = MAX_ROWS + 1;
+    let refused = [
+        ("harvests.put", harvest(Some(at), Some("x"))),
+        ("harvests.put", harvest(None, None)),
+        (
+            "papers.upsert_records",
+            json!({"records": (0..over).map(|i| record(i, "2026-12-01")).collect::<Vec<_>>(),
+                   "at": at}),
+        ),
+        (
+            "papers.upsert_records",
+            json!({"records": [record(1, "2026-12-1")], "at": at}),
+        ),
+        (
+            "papers.upsert",
+            json!({"papers": (0..over).map(|i| paper(i, "2026-12-01")).collect::<Vec<_>>(),
+                   "at": at}),
+        ),
+        (
+            "papers.upsert",
+            json!({"papers": [paper(1, "2026-13-01")], "at": at}),
+        ),
+        (
+            "stream.apply",
+            json!({"source": "http://p", "papers": (0..over).map(row).collect::<Vec<_>>(),
+                   "end": null, "at": at}),
+        ),
+        (
+            "harvests.not_attempted",
+            json!({"sets": ["cs", "math"], "days": (0..(MAX_ROWS / 2 + 1))
+                       .map(|d| (chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
+                                 + chrono::Duration::days(d as i64)).to_string())
+                       .collect::<Vec<_>>(),
+                   "error": "not attempted", "at": at}),
+        ),
+    ];
+    for (n, (op, args)) in refused.into_iter().enumerate() {
+        let reply = send_op(&socket, &id(n as u32 + 1), op, args);
+        assert_eq!(kind_of(&reply), Some("invalid"), "{op} {n}: {reply:?}");
+    }
+    for t in ["papers", "harvests", "harvest_subsets", "stream_cursors"] {
+        assert_eq!(
+            scalar(&path, &format!("SELECT count(*) FROM {t}")),
+            0,
+            "{t}"
+        );
+    }
+    // The same requests within the limits are written: the checks above
+    // refused them for the reason named, not for their form.
+    let ok = [
+        ("harvests.put", harvest(Some(at), None)),
+        ("harvests.put", harvest(None, Some("x"))),
+        (
+            "papers.upsert_records",
+            json!({"records": (0..MAX_ROWS).map(|i| record(i, "2026-12-01")).collect::<Vec<_>>(),
+                   "at": at}),
+        ),
+        (
+            "papers.upsert",
+            json!({"papers": [paper(1, "2026-12-01")], "at": at}),
+        ),
+        (
+            "stream.apply",
+            json!({"source": "http://p", "papers": (0..MAX_ROWS).map(row).collect::<Vec<_>>(),
+                   "end": null, "at": at}),
+        ),
+        (
+            "harvests.not_attempted",
+            json!({"sets": ["cs", "math"], "days": (0..(MAX_ROWS / 2))
+                       .map(|d| (chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap()
+                                 + chrono::Duration::days(d as i64)).to_string())
+                       .collect::<Vec<_>>(),
+                   "error": "not attempted", "at": at}),
+        ),
+    ];
+    for (n, (op, args)) in ok.into_iter().enumerate() {
+        let reply = send_op(&socket, &id(n as u32 + 100), op, args);
+        assert!(reply.ok, "{op} {n}: {reply:?}");
+    }
+}
+
+/// A `harvests.put` that `serve` refuses fails the day, for OAI-PMH and
+/// Atom, and fails an RSS fetch: no day is reported complete and no row
+/// says it is.
+#[test]
+fn a_refused_harvest_row_fails_the_day_for_each_source() {
+    use chrono::{NaiveDate, Utc};
+    use researcher::atom_fetch::{AtomFetchPlan, AtomHarvester, run_atom_fetch};
+    use researcher::harvest::{FetchPlan, Harvester, run_fetch};
+    use researcher::rss_fetch::{RssFetchPlan, RssFetcher, run_rss_fetch};
+    let refuse = || {
+        hook_on("harvests.put", |_| {
+            Err(sqlite_error(rusqlite::ffi::SQLITE_CONSTRAINT))
+        })
+    };
+    let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+
+    // OAI-PMH.
+    let dir = short_dir();
+    let (path, listener) = fetch_db(dir.path(), Some(refuse()));
+    let page = oai_page(&["2612.00001"]);
+    let url = http_server(move |_| (200, page.clone()));
+    let mut db = Db::open(&path).unwrap();
+    db.store_listed_sets(&url, &["cs".to_string()], Utc::now())
+        .unwrap();
+    let plan = FetchPlan {
+        sets: vec!["cs".into()],
+        from: Some(day),
+        until: day,
+        refresh_days: 3,
+        accept_skipped: false,
+        writes: via(listener.socket().to_path_buf()),
+    };
+    let r = run_fetch(
+        &mut db,
+        &Harvester::new(&url, Duration::ZERO).unwrap(),
+        &plan,
+        day,
+    )
+    .unwrap();
+    assert_eq!(r.incomplete.len(), 1, "{r:?}");
+    assert!(r.completed.is_empty(), "{r:?}");
+    assert_eq!(harvest_of(&path, "cs", "2026-12-01"), None);
+    drop(listener);
+
+    // Atom.
+    let dir = short_dir();
+    let (path, listener) = fetch_db(dir.path(), Some(refuse()));
+    let feed = atom_feed(&[("2612.00001", "one".to_string())]);
+    let url = http_server(move |_| (200, feed.clone()));
+    let mut db = Db::open(&path).unwrap();
+    let plan = AtomFetchPlan {
+        sets: vec!["cs".into()],
+        from: Some(day),
+        until: day,
+        refresh_days: 3,
+        accept_skipped: false,
+        skip_days: Default::default(),
+        writes: via(listener.socket().to_path_buf()),
+    };
+    let h = AtomHarvester::new(&url, Duration::ZERO).unwrap();
+    let r = run_atom_fetch(&mut db, &h, &plan, day).unwrap();
+    assert_eq!(r.incomplete.len(), 1, "{r:?}");
+    assert_eq!(harvest_of(&path, "cs", "2026-12-01"), None);
+    drop(listener);
+
+    // RSS.
+    let dir = short_dir();
+    let (path, listener) = fetch_db(dir.path(), Some(refuse()));
+    let rss = r#"<?xml version='1.0' encoding='UTF-8'?>
+<rss xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns:dc="http://purl.org/dc/elements/1.1/" version="2.0">
+<channel><title>cs</title><lastBuildDate>Wed, 02 Dec 2026 05:00:00 +0000</lastBuildDate>
+<pubDate>Wed, 02 Dec 2026 00:00:00 -0500</pubDate><item><title>Paper</title>
+<link>https://arxiv.org/abs/2612.00001</link><description>arXiv:2612.00001v1 Announce Type: new
+Abstract: short</description><guid isPermaLink="false">oai:arXiv.org:2612.00001v1</guid>
+<category>cs.DC</category><pubDate>Wed, 02 Dec 2026 00:00:00 -0500</pubDate>
+<arxiv:announce_type>new</arxiv:announce_type><dc:creator>A</dc:creator></item></channel></rss>"#;
+    let atom = atom_feed(&[("2612.00001", "one".to_string())]);
+    let url = http_server(move |target| {
+        if target.contains("id_list") {
+            (200, atom.clone())
+        } else {
+            (200, rss.to_string())
+        }
+    });
+    let mut db = Db::open(&path).unwrap();
+    let fetcher =
+        RssFetcher::new(&format!("{url}/rss"), &format!("{url}/api"), Duration::ZERO).unwrap();
+    let plan = RssFetchPlan {
+        sets: vec!["cs".into()],
+        atom_batch_size: 10,
+        accept_skipped: false,
+        writes: via(listener.socket().to_path_buf()),
+    };
+    let e = run_rss_fetch(&mut db, &fetcher, &plan, Utc::now()).unwrap_err();
+    assert!(format!("{e:#}").contains("harvests.put"), "{e:#}");
+    assert_eq!(scalar(&path, "SELECT count(*) FROM harvests"), 0);
+}
+
+/// A reply whose `written` is not the number of rows sent fails the write,
+/// for each operation that answers `written`.
+#[test]
+fn a_reply_with_the_wrong_written_fails_the_write() {
+    use chrono::{NaiveDate, Utc};
+    use researcher::db::PaperUpsert;
+    use researcher::fetch_write::FetchWriter;
+    let dir = short_dir();
+    let path = dir.path().join("f.db");
+    let socket = socket_of_new(&path);
+    // Parses the request as `serve` does, and answers one row fewer than
+    // it was sent.
+    let _fake = fake_serve(&socket, |req| {
+        let args = &req["args"];
+        let n = ["records", "papers", "sets"]
+            .iter()
+            .find_map(|k| args[k].as_array().map(Vec::len))
+            .expect("rows");
+        assert_eq!(req["v"], PROTOCOL);
+        Some(format!(
+            r#"{{"ok":true,"result":{{"written":{}}}}}"#,
+            n.saturating_sub(1)
+        ))
+    });
+    let mut db = Db::open(&path).unwrap();
+    let mut w = FetchWriter::new(via(socket));
+    let paper = PaperUpsert {
+        id: "2612.00001".into(),
+        datestamp: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+        submitted: None,
+        submitted_is_fallback: false,
+        latest_version: None,
+        latest_posted: None,
+        categories: vec!["cs.DC".into()],
+        title: "T".into(),
+        authors: "A".into(),
+        abstract_text: "B".into(),
+        comments: None,
+        license: None,
+    };
+    let e = w.upsert_papers(&mut db, &[paper], Utc::now()).unwrap_err();
+    assert!(format!("{e:#}").contains("for 1 rows"), "{e:#}");
+    let e = w
+        .store_listed_sets(
+            &mut db,
+            "http://x",
+            &["cs".into(), "math".into()],
+            Utc::now(),
+        )
+        .unwrap_err();
+    assert!(format!("{e:#}").contains("for 2 rows"), "{e:#}");
+}
+
+/// `fetch` on the command line writes through the `serve` listening on its
+/// database, and directly with `RESEARCHER_WRITES=direct`.
+#[test]
+fn the_fetch_command_writes_through_serve() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = short_dir();
+    let (_producer, url) = stream_producer(dir.path(), 10);
+    let sub = dir.path().join("consumer");
+    std::fs::create_dir(&sub).unwrap();
+    let applied = std::sync::Arc::new(AtomicUsize::new(0));
+    let hook = {
+        let applied = applied.clone();
+        hook_on("stream.apply", move |_| {
+            applied.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    };
+    let (path, _listener) = fetch_db(&sub, Some(hook));
+    succeeded(
+        &researcher(&path)
+            .args(["fetch", "--from", &url])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(applied.load(Ordering::SeqCst), 1);
+    assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 10);
+
+    succeeded(
+        &researcher(&path)
+            .args(["fetch", "--from", &url, "--restart"])
+            .env(researcher::write::WRITES_ENV, "direct")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(applied.load(Ordering::SeqCst), 1);
+    assert_eq!(stream_cursor(&path, &url), Some(10));
+}
+
+/// A refused write of the papers on the whole set's first page is the
+/// probe's failure: it is logged as one, and the subsets are requested.
+#[test]
+fn a_refused_write_of_the_probe_page_is_logged_and_the_subsets_are_requested() {
+    use chrono::{NaiveDate, Utc};
+    use researcher::harvest::{FetchPlan, Harvester, run_fetch};
+    let dir = short_dir();
+    // The probe's write is the first; the subsets' are let through.
+    let hook = hook_on("papers.upsert_records", |n| match n {
+        0 => Err(sqlite_error(rusqlite::ffi::SQLITE_CONSTRAINT)),
+        _ => Ok(()),
+    });
+    let (path, listener) = fetch_db(dir.path(), Some(hook));
+    let page = oai_page(&["2612.00001"]);
+    let url = http_server(move |_| (200, page.clone()));
+    let mut db = Db::open(&path).unwrap();
+    db.store_listed_sets(
+        &url,
+        &["cs".to_string(), "cs:cs:AI".to_string()],
+        Utc::now(),
+    )
+    .unwrap();
+    let day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let plan = FetchPlan {
+        sets: vec!["cs".into()],
+        from: Some(day),
+        until: day,
+        refresh_days: 3,
+        accept_skipped: false,
+        writes: via(listener.socket().to_path_buf()),
+    };
+    let h = Harvester::new(&url, Duration::ZERO).unwrap();
+    let (r, log) = logged(|| run_fetch(&mut db, &h, &plan, day));
+    let r = r.unwrap();
+    assert!(
+        log.contains("first page of the whole set failed; requesting the subsets"),
+        "{log}"
+    );
+    assert!(log.contains("refused by the test"), "{log}");
+    assert_eq!(r.completed, [("cs".to_string(), day)], "{r:?}");
+    assert_eq!(
+        scalar(
+            &path,
+            "SELECT count(*) FROM harvest_subsets WHERE subset = 'cs:cs:AI'"
+        ),
+        1
+    );
+}
