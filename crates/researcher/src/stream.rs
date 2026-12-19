@@ -919,6 +919,12 @@ pub fn pull(db: &mut Db, plan: &PullPlan) -> Result<PullReport> {
 /// `fetch --restart` makes its `stream.forget` and the pull's writes with
 /// one writer. The report's counts are `w`'s.
 pub fn pull_to(db: &mut Db, w: &mut FetchWriter, plan: &PullPlan) -> Result<PullReport> {
+    let r = pull_with(db, w, plan);
+    w.log_counts_on_error(r)
+}
+
+/// [`pull_to`] but for logging the counts of a pull that fails.
+fn pull_with(db: &mut Db, w: &mut FetchWriter, plan: &PullPlan) -> Result<PullReport> {
     let client = reqwest::blocking::Client::builder()
         .user_agent(concat!("researcher/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(300))

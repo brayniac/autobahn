@@ -658,7 +658,8 @@ pub fn run_fetch(
     today: NaiveDate,
 ) -> Result<FetchReport> {
     let mut w = FetchWriter::new(plan.writes.clone());
-    run_fetch_to(db, &mut w, harvester, plan, today)
+    let r = run_fetch_to(db, &mut w, harvester, plan, today);
+    w.log_counts_on_error(r)
 }
 
 /// [`run_fetch`], writing with `w` in place of a writer for
@@ -710,6 +711,9 @@ fn run_days(
     let mut sent = false;
     // The day an aborted run stopped at.
     let mut stopped_at = None;
+    // The error of a write that used up its retries: `serve` is stalled,
+    // so the walk stops and the run fails.
+    let mut stalled: Option<anyhow::Error> = None;
     'days: for day in days_newest_first(from, plan.until) {
         for set in &plan.sets {
             let row = db.harvest_row(set, day)?;
@@ -815,6 +819,13 @@ fn run_days(
                         stopped_at = Some(day);
                         break 'days;
                     }
+                    Err(e) if w.retries_used_up() => {
+                        error!(set, %day, error = format!("{e:#}"), "day failed");
+                        report.incomplete.push(format!("{set} {day}: {e:#}"));
+                        stalled = Some(e);
+                        stopped_at = Some(day);
+                        break 'days;
+                    }
                     Err(e) => {
                         warn!(set, %day, error = format!("{e:#}"), "first page of the whole set failed; requesting the subsets");
                     }
@@ -850,6 +861,11 @@ fn run_days(
                         report.incomplete.push(format!("{name} {day}: {e:#}"));
                         if e.downcast_ref::<Unreachable>().is_some() {
                             report.aborted = Some(format!("{e:#}"));
+                            aborted = true;
+                            break;
+                        }
+                        if w.retries_used_up() {
+                            stalled = Some(e);
                             aborted = true;
                             break;
                         }
@@ -906,13 +922,26 @@ fn run_days(
         // The stop day is included: its other sets, and a set whose ListSets
         // request failed, have no row yet. A set whose whole-set first page
         // ended the run already has its row, which this leaves as it is.
-        w.record_not_attempted(
+        let written = w.record_not_attempted(
             db,
             &plan.sets,
             &days_newest_first(from, stop),
             &format!("not attempted: run stopped at {stop}"),
             Utc::now(),
-        )?;
+        );
+        // A stalled run fails with the write that stopped it.
+        match (written, &stalled) {
+            (Err(e), Some(_)) => {
+                error!(
+                    error = format!("{e:#}"),
+                    "could not record the days not attempted"
+                )
+            }
+            (r, _) => r?,
+        }
+    }
+    if let Some(e) = stalled {
+        return Err(e.context("stopped early: a write used up its retries"));
     }
     Ok(())
 }

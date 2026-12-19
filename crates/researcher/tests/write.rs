@@ -3270,3 +3270,121 @@ Abstract: short</description>
     assert_eq!(scalar(&path, "SELECT count(*) FROM harvests"), 0);
     assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 1);
 }
+
+/// An OAI-PMH `ListRecords` page dated now with one record of `id` per
+/// entry of `ids`, and no resumption token.
+fn oai_page(ids: &[&str]) -> String {
+    let records: String = ids
+        .iter()
+        .map(|id| {
+            format!(
+                r#"<record><header><identifier>oai:arXiv.org:{id}</identifier>
+<datestamp>2026-12-01</datestamp><setSpec>cs</setSpec></header>
+<metadata><arXivRaw xmlns="http://arxiv.org/OAI/arXivRaw/"><id>{id}</id>
+<version version="v1"><date>Mon, 30 Nov 2026 10:00:00 GMT</date></version>
+<title>Paper {id}</title><authors>A</authors><categories>cs.DC</categories>
+<abstract>Abstract of {id}</abstract></arXivRaw></metadata></record>"#
+            )
+        })
+        .collect();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+<responseDate>{}</responseDate><ListRecords>{records}</ListRecords></OAI-PMH>"#,
+        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    )
+}
+
+/// The timings of a stalled-`serve` run: a write is retried for 2 s and an
+/// attempt waits 200 ms for its reply.
+fn stall_retry() -> Retry {
+    Retry {
+        retry_for: Duration::from_secs(2),
+        reply_timeout: Duration::from_millis(200),
+        ..short_retry()
+    }
+}
+
+/// Check a run against a `serve` that never answers: it failed with the
+/// stop, took at least one `retry_for` and less than two, and after the
+/// write that used up its retries sent each later write once.
+fn check_stalled_run(
+    e: anyhow::Error,
+    took: Duration,
+    fake: &FakeServe,
+    papers_op: &str,
+    retry: Retry,
+) {
+    let e = format!("{e:#}");
+    assert!(e.contains("used up its retries"), "{e}");
+    assert!(took >= retry.retry_for, "took {took:?}");
+    assert!(took < retry.retry_for * 2, "took {took:?}");
+    let ops = fake.ops.lock().unwrap().clone();
+    // Only the first day's papers were sent: the walk stopped there.
+    assert!(fake.count(papers_op) > 1, "retried: {ops:?}");
+    // The day's incomplete row, then the rows of the days not attempted,
+    // one attempt each.
+    assert_eq!(fake.count("harvests.put"), 1, "{ops:?}");
+    assert_eq!(fake.count("harvests.not_attempted"), 1, "{ops:?}");
+}
+
+/// An OAI-PMH fetch of three days whose `serve` never answers stops at the
+/// first day whose write used up its retries, and fails within two
+/// `retry_for`.
+#[test]
+fn an_oai_fetch_against_a_serve_that_never_answers_stops_after_one_retry_for() {
+    use chrono::{NaiveDate, Utc};
+    use researcher::harvest::{FetchPlan, Harvester, run_fetch};
+    let dir = short_dir();
+    let path = dir.path().join("f.db");
+    let socket = socket_of_new(&path);
+    let fake = fake_serve(&socket, |_| None);
+    let page = oai_page(&["2612.00001"]);
+    let url = http_server(move |_| (200, page.clone()));
+    let mut db = Db::open(&path).unwrap();
+    db.store_listed_sets(&url, &["cs".to_string()], Utc::now())
+        .unwrap();
+    let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+    let retry = stall_retry();
+    let plan = FetchPlan {
+        sets: vec!["cs".into()],
+        from: Some(day(1)),
+        until: day(3),
+        refresh_days: 3,
+        accept_skipped: false,
+        writes: via_with(socket, retry),
+    };
+    let harvester = Harvester::new(&url, Duration::ZERO).unwrap();
+    let t = std::time::Instant::now();
+    let e = run_fetch(&mut db, &harvester, &plan, day(3)).unwrap_err();
+    check_stalled_run(e, t.elapsed(), &fake, "papers.upsert_records", retry);
+}
+
+/// The same for an Atom fetch.
+#[test]
+fn an_atom_fetch_against_a_serve_that_never_answers_stops_after_one_retry_for() {
+    use chrono::NaiveDate;
+    use researcher::atom_fetch::{AtomFetchPlan, AtomHarvester, run_atom_fetch};
+    let dir = short_dir();
+    let path = dir.path().join("f.db");
+    let socket = socket_of_new(&path);
+    let fake = fake_serve(&socket, |_| None);
+    let feed = atom_feed(&[("2612.00001", "short".to_string())]);
+    let url = http_server(move |_| (200, feed.clone()));
+    let mut db = Db::open(&path).unwrap();
+    let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+    let retry = stall_retry();
+    let plan = AtomFetchPlan {
+        sets: vec!["cs".into()],
+        from: Some(day(1)),
+        until: day(3),
+        refresh_days: 3,
+        accept_skipped: false,
+        skip_days: Default::default(),
+        writes: via_with(socket, retry),
+    };
+    let harvester = AtomHarvester::new(&url, Duration::ZERO).unwrap();
+    let t = std::time::Instant::now();
+    let e = run_atom_fetch(&mut db, &harvester, &plan, day(3)).unwrap_err();
+    check_stalled_run(e, t.elapsed(), &fake, "papers.upsert", retry);
+}

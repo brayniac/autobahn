@@ -22,7 +22,7 @@ use crate::oai::Record;
 use crate::stream::{self, End, Paper};
 use crate::write::{
     self, Client, Counts, HarvestPutArgs, MAX_ROWS, NotAttemptedArgs, OaiSetsArgs, PaperRow,
-    RecordRow, StreamRow, Target,
+    RecordRow, Retry, StreamRow, Target,
 };
 
 /// One fetch run's writes. Each call is decided on its own, as
@@ -57,6 +57,31 @@ impl FetchWriter {
         self.client.counts()
     }
 
+    /// `r`, after logging the run's write counts if it is an error. A run
+    /// that succeeds has its counts printed by its caller.
+    pub fn log_counts_on_error<T>(&self, r: Result<T>) -> Result<T> {
+        if r.is_err() {
+            tracing::info!("{}", self.counts().summary());
+        }
+        r
+    }
+
+    /// Whether a write of this run was retried until its `retry_for`
+    /// passed. `serve` is then taken as stalled: the OAI-PMH and Atom walks
+    /// stop, and every later write of the run has one attempt.
+    pub fn retries_used_up(&self) -> bool {
+        self.client.retries_used_up
+    }
+
+    /// The timings of the next write through `serve`: one attempt once a
+    /// write has used up its retries, else the target's.
+    fn retry(&self) -> Option<Retry> {
+        match self.client.target() {
+            Target::Serve(s) if self.client.retries_used_up => Some(s.retry.once()),
+            _ => None,
+        }
+    }
+
     /// `rows` as the requests they go in: split through `serve`, whole
     /// when writing directly.
     fn runs<'a, T: Serialize>(&self, rows: &'a [T]) -> Vec<&'a [T]> {
@@ -78,10 +103,11 @@ impl FetchWriter {
             if run.is_empty() {
                 continue;
             }
+            let retry = self.retry();
             self.client.write(
                 "papers.upsert_records",
                 json!({"records": run, "at": at(now)}),
-                None,
+                retry,
                 || db.upsert_record_rows(run, now),
                 |r| written(r, run.len()),
             )?;
@@ -101,10 +127,11 @@ impl FetchWriter {
             if run.is_empty() {
                 continue;
             }
+            let retry = self.retry();
             self.client.write(
                 "papers.upsert",
                 json!({"papers": run, "at": at(now)}),
-                None,
+                retry,
                 || db.upsert_paper_rows(run, now),
                 |r| written(r, run.len()),
             )?;
@@ -139,10 +166,11 @@ impl FetchWriter {
             error: error.map(str::to_string),
             at: at(now),
         };
+        let retry = self.retry();
         self.client.write(
             "harvests.put",
             args,
-            None,
+            retry,
             || db.put_harvest(slot, day, records, skipped, as_of, error, now),
             |r| match r["attempts"].as_i64() {
                 Some(_) => Ok(()),
@@ -163,10 +191,11 @@ impl FetchWriter {
         now: DateTime<Utc>,
     ) -> Result<()> {
         if let Target::Direct = self.client.target() {
+            let retry = self.retry();
             return self.client.write(
                 "harvests.not_attempted",
                 (),
-                None,
+                retry,
                 || db.record_not_attempted(sets, days, error, now),
                 |_| Ok(()),
             );
@@ -179,10 +208,11 @@ impl FetchWriter {
                     error: error.to_string(),
                     at: at(now),
                 };
+                let retry = self.retry();
                 self.client.write(
                     "harvests.not_attempted",
                     args,
-                    None,
+                    retry,
                     || db.record_not_attempted(sets, days, error, now),
                     |r| match r["inserted"].as_u64() {
                         Some(_) => Ok(()),
@@ -208,10 +238,11 @@ impl FetchWriter {
             sets: sets.to_vec(),
             at: at(now),
         };
+        let retry = self.retry();
         self.client.write(
             "oai_sets.replace",
             args,
-            None,
+            retry,
             || db.store_listed_sets(base_url, sets, now),
             |r| written(r, sets.len()),
         )
@@ -234,10 +265,11 @@ impl FetchWriter {
         let last = runs.len() - 1;
         for (i, run) in runs.into_iter().enumerate() {
             let end = (i == last).then(|| stream::cursor_of(end));
+            let retry = self.retry();
             self.client.write(
                 "stream.apply",
                 json!({"source": source, "papers": run, "end": end, "at": at(now)}),
-                None,
+                retry,
                 || stream::apply_rows(db, source, run, end.as_ref(), now),
                 |r| written(r, run.len()),
             )?;
@@ -248,10 +280,11 @@ impl FetchWriter {
     /// `stream.forget`, or [`stream::forget_cursor`] directly: whether a
     /// cursor was stored.
     pub fn stream_forget(&mut self, db: &Db, source: &str) -> Result<bool> {
+        let retry = self.retry();
         self.client.write(
             "stream.forget",
             json!({ "source": source }),
-            None,
+            retry,
             || stream::forget_cursor(db, source),
             |r| match r["removed"].as_bool() {
                 Some(b) => Ok(b),

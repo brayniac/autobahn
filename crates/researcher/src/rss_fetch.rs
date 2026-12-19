@@ -274,8 +274,20 @@ pub fn run_rss_fetch(
         );
     }
 
-    let mut report = RssFetchReport::default();
     let mut w = FetchWriter::new(plan.writes.clone());
+    let r = rss_fetch_to(db, &mut w, fetcher, plan, now);
+    w.log_counts_on_error(r)
+}
+
+/// [`run_rss_fetch`] after its checks, writing with `w`.
+fn rss_fetch_to(
+    db: &mut Db,
+    w: &mut FetchWriter,
+    fetcher: &RssFetcher,
+    plan: &RssFetchPlan,
+    now: DateTime<Utc>,
+) -> Result<RssFetchReport> {
+    let mut report = RssFetchReport::default();
     let mut set_fetches: Vec<SetFetch> = Vec::new();
     let mut order: Vec<String> = Vec::new();
     let mut dedup: HashMap<String, DedupItem> = HashMap::new();
@@ -291,17 +303,7 @@ pub fn run_rss_fetch(
                 let msg = format!("{e:#}");
                 error!(set, error = %msg, "RSS fetch failed");
                 report.failed_sets.push(format!("{set}: {msg}"));
-                record_rss_harvest(
-                    db,
-                    &mut w,
-                    set,
-                    now.date_naive(),
-                    0,
-                    0,
-                    None,
-                    Some(&msg),
-                    now,
-                )?;
+                record_rss_harvest(db, w, set, now.date_naive(), 0, 0, None, Some(&msg), now)?;
                 continue;
             }
         };
@@ -479,7 +481,7 @@ pub fn run_rss_fetch(
             let as_of = sf.last_build_date.or(sf.pub_date).unwrap_or(now);
             record_rss_harvest(
                 db,
-                &mut w,
+                w,
                 &sf.set,
                 sf.announce_day,
                 sf.item_ids.len(),
@@ -501,7 +503,7 @@ pub fn run_rss_fetch(
             let msg = reasons.join("; ");
             record_rss_harvest(
                 db,
-                &mut w,
+                w,
                 &sf.set,
                 sf.announce_day,
                 sf.item_ids.len(),

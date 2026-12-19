@@ -447,7 +447,8 @@ pub fn run_atom_fetch(
     today: NaiveDate,
 ) -> Result<AtomFetchReport> {
     let mut w = FetchWriter::new(plan.writes.clone());
-    run_atom_fetch_to(db, &mut w, harvester, plan, today)
+    let r = run_atom_fetch_to(db, &mut w, harvester, plan, today);
+    w.log_counts_on_error(r)
 }
 
 /// [`run_atom_fetch`], writing with `w` in place of a writer for
@@ -482,6 +483,8 @@ pub fn run_atom_fetch_to(
     };
     let mut sent = false;
     let mut stopped_at: Option<NaiveDate> = None;
+    // As in the OAI-PMH walk: a write that used up its retries stops it.
+    let mut stalled: Option<anyhow::Error> = None;
 
     'days: for day in days_newest_first(from, plan.until) {
         for set in &plan.sets {
@@ -527,19 +530,37 @@ pub fn run_atom_fetch_to(
                         stopped_at = Some(day);
                         break 'days;
                     }
+                    if w.retries_used_up() {
+                        stalled = Some(e);
+                        stopped_at = Some(day);
+                        break 'days;
+                    }
                 }
             }
         }
     }
 
     if let Some(stop) = stopped_at {
-        w.record_not_attempted(
+        let written = w.record_not_attempted(
             db,
             &plan.sets,
             &days_newest_first(from, stop),
             &format!("not attempted: run stopped at {stop}"),
             Utc::now(),
-        )?;
+        );
+        // A stalled run fails with the write that stopped it.
+        match (written, &stalled) {
+            (Err(e), Some(_)) => {
+                error!(
+                    error = format!("{e:#}"),
+                    "could not record the days not attempted"
+                )
+            }
+            (r, _) => r?,
+        }
+    }
+    if let Some(e) = stalled {
+        return Err(e.context("stopped early: a write used up its retries"));
     }
 
     report.writes = w.counts();
@@ -586,7 +607,20 @@ pub fn run_fetch_with_atom_fallback(
     today: NaiveDate,
 ) -> Result<FallbackFetchReport> {
     let mut w = FetchWriter::new(plan.writes.clone());
-    let oai_report = run_fetch_to(db, &mut w, oai, plan, today)?;
+    let r = fallback_to(db, &mut w, oai, atom, plan, today);
+    w.log_counts_on_error(r)
+}
+
+/// [`run_fetch_with_atom_fallback`], writing with `w`.
+fn fallback_to(
+    db: &mut Db,
+    w: &mut FetchWriter,
+    oai: &Harvester,
+    atom: Option<&AtomHarvester>,
+    plan: &FetchPlan,
+    today: NaiveDate,
+) -> Result<FallbackFetchReport> {
+    let oai_report = run_fetch_to(db, w, oai, plan, today)?;
     if let (Some(reason), Some(atom_harvester)) = (oai_report.aborted.as_deref(), atom) {
         warn!(
             error = %reason,
@@ -601,7 +635,7 @@ pub fn run_fetch_with_atom_fallback(
             skip_days: oai_report.completed.iter().cloned().collect(),
             writes: plan.writes.clone(),
         };
-        let atom_report = run_atom_fetch_to(db, &mut w, atom_harvester, &atom_plan, today)?;
+        let atom_report = run_atom_fetch_to(db, w, atom_harvester, &atom_plan, today)?;
         return Ok(FallbackFetchReport {
             oai: oai_report,
             atom: Some(atom_report),
