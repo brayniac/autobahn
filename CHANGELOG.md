@@ -16,13 +16,13 @@ package when that version is new.
   `researcher-serve` is stopped but its socket file is left waits 60 s at
   its start before it judges without claims; set `RESEARCHER_WRITES=direct`
   for a judge on such a host to skip the wait.
-- researcher (the release after 0.9.7): run `match post`, `match feedback`
-  and `match digest` as the user `serve` runs as (`researcher` for the
-  package), as 0.9.7 asked for `match judge`: they now write through its
-  socket, which is mode 0600, and fail if they may not open it. Until
-  `researcher-serve` is restarted on the new release, they write directly,
-  with one warning a run naming it. To keep them off `serve`, set
-  `RESEARCHER_WRITES=direct`.
+- researcher (the release after 0.9.7): run `fetch`, `match post`,
+  `match feedback` and `match digest` as the user `serve` runs as
+  (`researcher` for the package), as 0.9.7 asked for `match judge`: they now
+  write through its socket, which is mode 0600, and fail if they may not
+  open it. Until `researcher-serve` is restarted on the new release, they
+  write directly, with one warning a run naming it. To keep them off
+  `serve`, set `RESEARCHER_WRITES=direct`.
 
 ### Added
 
@@ -49,6 +49,18 @@ package when that version is new.
   writes went through `serve`, how many directly and how many retries it
   made; `match digest` prints it only when it sent its pairs to `serve` or
   tried to (AB-1627).
+- researcher (the release after 0.9.7): `fetch` writes through `serve` in
+  the same way, for OAI-PMH, RSS, Atom and a pull from another instance. A
+  page's papers are written in parts of at most 1,000 papers or 1 MiB, each
+  in its own transaction, also when no `serve` listens; with
+  `RESEARCHER_WRITES=direct` a page is one transaction, as before. The
+  page's harvest row, or a pull's cursor, is written after the last part,
+  so a pull stopped partway can leave papers of a page stored with the
+  cursor before them, and the next pull writes them again. Once a write has
+  been retried for its 10 minutes, an OAI-PMH or Atom fetch stops walking
+  its days, sends each later write once, and fails. `fetch` prints how many
+  writes went through `serve`, how many directly and how many retries it
+  made, also when it fails (AB-1628).
 
 ### Changed
 
@@ -88,6 +100,13 @@ package when that version is new.
   just before sending the newline counts that attempt as not sent, so it
   could not know the request may have been written. `serve` now refuses
   such a line (AB-1627).
+- researcher 0.9.7: a write through `serve` whose request was over 4 MiB
+  and too large to send before `serve` refused it was retried for 10
+  minutes and then failed: `serve` closed the connection while the client
+  was still sending, and the client took the closed connection for one to
+  retry. A request only just over 4 MiB was answered `invalid` and failed
+  at once. A request over 4 MiB now fails at once without being sent, or
+  is written directly if no `serve` listens (AB-1628).
 
 ## 0.1.32 - 2026-12-18
 

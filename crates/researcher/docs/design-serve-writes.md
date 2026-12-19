@@ -1,7 +1,7 @@
 # Design: every timer writer writes through `serve`
 
-Status: tasks 1 (AB-1624), 2 (AB-1625), 3 (AB-1626) and 4 (AB-1627)
-implemented, tasks 5 and 6 proposed, 2026-12-18 (AB-1530), revised after
+Status: tasks 1 (AB-1624), 2 (AB-1625), 3 (AB-1626), 4 (AB-1627) and 5
+(AB-1628) implemented, task 6 proposed, 2026-12-18 (AB-1530), revised after
 review. The code is split
 into the tasks under "Implementation tasks". This design extends
 [design-write-api.md](design-write-api.md) (AB-565), which moved only the
@@ -166,8 +166,9 @@ writes its files, then sends the rows in one request:
 - A definite refusal (`invalid`, `storage`, or a direct write after
   `schema`, `protocol` or no `serve` that fails): the files are removed,
   but only if no earlier attempt of the same request had an unknown
-  outcome (a reply timeout, or the connection closed after the request was
-  sent). Such an attempt may still commit in `serve`, so its files are
+  outcome: after the request was sent, no reply within the reply timeout,
+  the connection closed, a reply that cannot be read, or an `ok` with no
+  result. Such an attempt may still commit in `serve`, so its files are
   kept.
 - Retries used up: the outcome is unknown. The files are kept and
   `match digest` exits with an error that says so. If the rows did not
@@ -267,9 +268,18 @@ minute.
   `digested.record`, and `MAX_LINE` stays 4 MiB.
 - The client splits a write over 1,000 rows, or whose JSON is over 1 MiB,
   into several requests, each in its own transaction and with its own
-  `id`. 1 MiB leaves room under `MAX_LINE` for a row whose author list runs
-  to tens of kilobytes. A single row over `MAX_LINE` is `invalid`, and the
-  write fails.
+  `id`. It splits also when no `serve` listens and each request is written
+  directly; only with `RESEARCHER_WRITES=direct` is each call one
+  transaction. 1 MiB leaves room under `MAX_LINE` for a row whose author
+  list runs to tens of kilobytes. The client does not send a request over
+  `MAX_LINE`: `serve` answers `invalid` and closes after `MAX_LINE` bytes,
+  and a client still sending then sees a closed connection, which it
+  retries for `RETRY_FOR`. Such a write fails at once, or is written
+  directly if no `serve` listens.
+- `oai_sets.replace` is never split: the old list is deleted and the new
+  one inserted in one transaction. arXiv lists a few hundred sets, far
+  under `MAX_LINE`. `harvests.not_attempted` is split so that no request
+  names more than 1,000 set days.
 - Splitting is safe because every row operation is an upsert, and each
   writer writes its completion record after its rows, as today: a page's
   `harvests` row after its `papers` (`harvest.rs`, `rss_fetch.rs`). The
@@ -278,6 +288,20 @@ minute.
   to 10,000 papers (`stream::MAX_LIMIT`); an RSS day goes in one
   `upsert_papers` call today. A fetch killed between chunks leaves papers
   with no harvest row or cursor, which the next fetch writes again.
+- A `stream.apply` has no guard against a request that lands late. If
+  `serve` stalls for longer than `RETRY_FOR` with a pull's request queued,
+  the pull fails; a second pull during the stall can then write a newer
+  copy of a paper and a later cursor. Should `serve` grant the first pull's
+  request after the second's, the older copy replaces the newer one. If that
+  request was its page's last, the cursor goes back with it, and the next
+  pull writes the newer copy again. If it was an earlier one, it carries no
+  cursor: the cursor stays past the paper, and the older copy stays until
+  the producer changes that paper again. It needs a stall of over 10
+  minutes, a second fetch during it, and writes granted out of order. Ruled
+  out in AB-1628: a guard is not built. It would have to be on every
+  request, such as the cursor the pull started from, refused when the stored
+  one differs. Reopen if a pulled paper differs from the producer's while
+  the cursor is past it.
 - `digested.record` is never split and takes up to 20,000 rows; see "The
   digest's rows and files".
 - `MAX_CONNECTIONS` goes from 8 to 32. A write connection is short-lived,
@@ -396,9 +420,9 @@ So no run can be cut by the unit between `create_task` and
 direct write, which can wait the 30 s busy timeout as well. If that happens to
 both a late `posted.prepare` and the last `posted.set_task_ref`, the run ends
 near 10:00 and may be cut before the ref is written; a later run then finds
-the task by its title and link. The 1 min left covers `post.sh` before the binary starts,
-including its `instance get post-from`, whose own database open can wait
-up to the 30 s busy timeout.
+the task by its title and link. The 1 min left covers `post.sh` before the
+binary starts, including its `instance get post-from`, whose own database
+open can wait up to the 30 s busy timeout.
 
 Reaching the deadline is not a failure: the run prints how many pairs it left,
 does not set `stopped`, and exits 0 unless a pair failed. A pair whose next
@@ -433,7 +457,7 @@ What a failed write does is what a failed direct write does today:
 | judge `runs.start` | the run ends before its first request, as today |
 | judge `runs.finish` | the run ends with the error |
 | `run start daily` | `daily.sh` goes on without a run row, as today |
-| `fetch` | `fetch` fails; `daily.sh` logs it and goes on to the judge, as today. An OAI-PMH page write that retries more than 5 min also trips `MAX_PAGE_LAG` (`harvest.rs`): the day is recorded incomplete and fetched again by the next run |
+| `fetch` | `fetch` fails at the first write whose retries run out: the OAI-PMH and Atom walks stop there, and the rows written after it get one attempt each. `daily.sh` logs it and goes on to the judge, as today. An OAI-PMH page write that retries more than 5 min also trips `MAX_PAGE_LAG` (`harvest.rs`): the day is recorded incomplete and fetched again by the next run |
 | `digest` | see "The digest's rows and files" |
 | `match post` | the pair counts as failed and is tried again by a later run |
 | `match feedback` | the task counts as failed and is read again next run |
@@ -1203,6 +1227,35 @@ Existing tests that change: every test in `tests/oai.rs`, `tests/rss.rs`,
 (`FetchPlan`, the RSS and Atom plans, `PullPlan`) gets a `writes` field;
 the tests that call `Db::upsert_records`, `Db::store_listed_sets` or
 `Db::put_harvest` directly stay, since those stay the direct path.
+
+As built (AB-1628): the wire rows are `RecordRow`, `PaperRow` and
+`StreamRow` in `write.rs`, with `write::split`. The SQL of each operation
+is one function on a `&Connection`: `db::upsert_record_rows`,
+`db::upsert_paper_rows`, `db::put_harvest`, `db::record_not_attempted`,
+`db::replace_listed_sets`, `stream::apply_rows_on` and `stream::forget_on`;
+the `Db` methods of the same names, and `stream::apply_page`, wrap them in
+a transaction. `fetch_write::FetchWriter` sends them, splitting unless
+the target is `Target::Direct` (`RESEARCHER_WRITES=direct`), where each
+call is one transaction, as before; with no `serve` listening each request
+is written directly, still split. `run_fetch`, `run_atom_fetch`,
+`run_rss_fetch` and `stream::pull` write through their plan's `writes`; `Harvester::harvest_day`,
+`harvest_slot`, `first_page_if_empty` and `AtomHarvester::harvest_day`,
+which tests call, keep their signatures and write directly. An OAI-PMH or
+Atom page whose write fails leaves the day's row incomplete with the
+error, as a failed direct write did; an RSS fetch writes no row. Each
+report carries `writes`, the counts `fetch` logs; an OAI-PMH run that
+falls back to Atom, and a `fetch --restart` with its `stream.forget`, use
+one writer, so a `serve` that cannot take them is warned about once.
+`write::send` refuses a request over `MAX_LINE` before sending it, for
+every operation. Once a write has used up its retries
+(`FetchWriter::retries_used_up`), the OAI-PMH and Atom walks stop, every
+later write of the run (an incomplete row, the days not attempted) gets
+one attempt, and the run fails, as the judge does; a `serve` that accepts
+and never answers costs a run one `RETRY_FOR`, not two for each set-day.
+`Db::put_harvest` writes in an explicit transaction: `INSERT ... RETURNING`
+read with `query_row` in autocommit commits when the statement is reset,
+and rusqlite drops that error, so a direct fetch whose row failed to
+commit exited 0.
 
 ### 6. Documentation
 

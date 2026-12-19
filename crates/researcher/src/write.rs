@@ -15,7 +15,7 @@
 
 use crate::db::{Db, SCHEMA_VERSION};
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rusqlite::{Connection, OpenFlags, ffi, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -358,6 +358,196 @@ pub struct DigestedRecordArgs {
 /// (docs/design-serve-writes.md, "The digest's rows and files").
 pub const MAX_DIGEST_ROWS: usize = 20_000;
 
+/// One OAI-PMH record as `papers.upsert_records` writes it: the `papers`
+/// columns and the categories, not the parser's [`crate::oai::Record`], so
+/// a parser change does not change the protocol. Times are RFC 3339 as
+/// stored. A deleted record carries only `id` and `datestamp`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordRow {
+    pub id: String,
+    /// `YYYY-MM-DD`.
+    pub datestamp: String,
+    pub deleted: bool,
+    pub submitted: Option<String>,
+    pub latest_version: Option<String>,
+    pub latest_posted: Option<String>,
+    pub title: Option<String>,
+    pub authors: Option<String>,
+    #[serde(rename = "abstract")]
+    pub abstract_text: Option<String>,
+    pub comments: Option<String>,
+    pub license: Option<String>,
+    /// In order; the first is the primary category.
+    pub categories: Vec<String>,
+}
+
+/// Arguments of `papers.upsert_records`. Its result is `written`, the
+/// number of rows sent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertRecordsArgs {
+    pub records: Vec<RecordRow>,
+    /// RFC 3339, set by the client: the rows' `harvested_at`.
+    pub at: String,
+}
+
+/// One paper from RSS or Atom as `papers.upsert` writes it: the columns of
+/// [`crate::db::PaperUpsert`], times as RFC 3339 strings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PaperRow {
+    pub id: String,
+    /// `YYYY-MM-DD`.
+    pub datestamp: String,
+    pub submitted: Option<String>,
+    pub submitted_is_fallback: bool,
+    pub latest_version: Option<String>,
+    pub latest_posted: Option<String>,
+    pub categories: Vec<String>,
+    pub title: String,
+    pub authors: String,
+    #[serde(rename = "abstract")]
+    pub abstract_text: String,
+    pub comments: Option<String>,
+    pub license: Option<String>,
+}
+
+/// Arguments of `papers.upsert`. Its result is `written`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertPapersArgs {
+    pub papers: Vec<PaperRow>,
+    /// RFC 3339, set by the client: the rows' `harvested_at`.
+    pub at: String,
+}
+
+/// Arguments of `harvests.put`: one attempt at a set's day (`subset`
+/// null, a `harvests` row) or a subset's (a `harvest_subsets` row),
+/// complete when `as_of` is set. Its result is `attempts`, the row's count
+/// after the write.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarvestPutArgs {
+    pub set: String,
+    pub subset: Option<String>,
+    /// `YYYY-MM-DD`.
+    pub day: String,
+    pub records: u64,
+    pub skipped: u64,
+    /// RFC 3339.
+    pub as_of: Option<String>,
+    pub error: Option<String>,
+    /// RFC 3339, set by the client.
+    pub at: String,
+}
+
+/// Arguments of `harvests.not_attempted`: a row with no attempts for each
+/// of `sets` on each of `days` that has none. Its result is `inserted`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotAttemptedArgs {
+    pub sets: Vec<String>,
+    /// `YYYY-MM-DD` each.
+    pub days: Vec<String>,
+    pub error: String,
+    /// RFC 3339, set by the client.
+    pub at: String,
+}
+
+/// Arguments of `oai_sets.replace`: the `ListSets` answer of `base_url`.
+/// Its result is `written`. Never split: the old list is deleted and the
+/// new one inserted in one transaction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OaiSetsArgs {
+    pub base_url: String,
+    pub sets: Vec<String>,
+    /// RFC 3339, set by the client.
+    pub at: String,
+}
+
+/// One category of a [`StreamRow`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamCategory {
+    pub category: String,
+    pub is_primary: i64,
+}
+
+/// One paper of a stream page as `stream.apply` writes it: every `papers`
+/// column but `seq`, which the consumer's triggers assign, and its
+/// categories. Not [`crate::stream::Paper`], which carries the producer's
+/// `seq`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamRow {
+    pub id: String,
+    pub datestamp: String,
+    pub submitted: Option<String>,
+    pub latest_version: Option<String>,
+    pub latest_posted: Option<String>,
+    pub primary_category: Option<String>,
+    pub title: Option<String>,
+    pub authors: Option<String>,
+    #[serde(rename = "abstract")]
+    pub abstract_text: Option<String>,
+    pub comments: Option<String>,
+    pub license: Option<String>,
+    pub deleted: i64,
+    pub harvested_at: String,
+    pub categories: Vec<StreamCategory>,
+}
+
+/// Where a stream cursor moves: the producer's id and its last `seq`
+/// applied.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamCursor {
+    pub producer: String,
+    pub last: i64,
+}
+
+/// Arguments of `stream.apply`: papers pulled from `source` and, in the
+/// last request of a page only, the cursor (`end`). Its result is
+/// `written`, the number of papers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamApplyArgs {
+    pub source: String,
+    pub papers: Vec<StreamRow>,
+    pub end: Option<StreamCursor>,
+    /// RFC 3339, set by the client: the cursor's `pulled_at`.
+    pub at: String,
+}
+
+/// Arguments of `stream.forget`. Its result is `removed`, whether a cursor
+/// was stored.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StreamForgetArgs {
+    pub source: String,
+}
+
+/// A client splits a write of rows into requests of at most this many
+/// rows ([`MAX_ROWS`]) ...
+pub const SPLIT_ROWS: usize = MAX_ROWS;
+/// ... and at most this many bytes of rows' JSON, which leaves room under
+/// [`MAX_LINE`] for a row of tens of kilobytes
+/// (docs/design-serve-writes.md, "Limits").
+pub const SPLIT_BYTES: usize = 1 << 20;
+
+/// `rows` split into runs of at most [`SPLIT_ROWS`] rows and, unless one
+/// row is larger alone, at most [`SPLIT_BYTES`] bytes of JSON, in order.
+/// No rows give one empty run, so a write with no rows still sends one
+/// request.
+pub fn split<T: Serialize>(rows: &[T]) -> Vec<&[T]> {
+    let mut runs = Vec::new();
+    // A run's JSON is its rows, a comma after each but the last, and the
+    // brackets: one byte more than the rows and their commas.
+    let (mut start, mut bytes) = (0, 1);
+    for (i, row) in rows.iter().enumerate() {
+        let size = serde_json::to_vec(row).map_or(0, |v| v.len()) + 1;
+        if i > start && (i - start == SPLIT_ROWS || bytes + size > SPLIT_BYTES) {
+            runs.push(&rows[start..i]);
+            (start, bytes) = (i, 1);
+        }
+        bytes += size;
+    }
+    if start < rows.len() || runs.is_empty() {
+        runs.push(&rows[start..]);
+    }
+    runs
+}
+
 /// What an insert that may meet its own earlier row found:
 /// `posted.insert` and `feedback.record`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -406,6 +596,30 @@ enum Op {
     PostedRaise(PostedRaiseArgs),
     FeedbackRecord(FeedbackRecordArgs),
     DigestedRecord(DigestedRecordArgs),
+    UpsertRecords(Vec<RecordRow>, DateTime<Utc>),
+    UpsertPapers(Vec<PaperRow>, DateTime<Utc>),
+    HarvestPut(HarvestPut),
+    NotAttempted {
+        sets: Vec<String>,
+        days: Vec<NaiveDate>,
+        error: String,
+        at: DateTime<Utc>,
+    },
+    OaiSetsReplace(OaiSetsArgs, DateTime<Utc>),
+    StreamApply(StreamApplyArgs, DateTime<Utc>),
+    StreamForget(String),
+}
+
+/// `harvests.put`'s arguments, checked.
+struct HarvestPut {
+    set: String,
+    subset: Option<String>,
+    day: NaiveDate,
+    records: usize,
+    skipped: usize,
+    as_of: Option<DateTime<Utc>>,
+    error: Option<String>,
+    at: DateTime<Utc>,
 }
 
 impl Op {
@@ -429,6 +643,27 @@ impl Op {
                     Kind::Invalid,
                     format!("paper_id and profile must not be empty: {paper_id:?} {profile:?}"),
                 ));
+            }
+            Ok(())
+        }
+        fn day(d: &str) -> std::result::Result<NaiveDate, (Kind, String)> {
+            NaiveDate::parse_from_str(d, "%Y-%m-%d")
+                .ok()
+                .filter(|p| p.to_string() == d)
+                .ok_or_else(|| (Kind::Invalid, format!("day {d:?} is not YYYY-MM-DD")))
+        }
+        fn rows<T>(n: &[T]) -> std::result::Result<(), (Kind, String)> {
+            if n.len() > MAX_ROWS {
+                return Err((
+                    Kind::Invalid,
+                    format!("{} rows; at most {MAX_ROWS}", n.len()),
+                ));
+            }
+            Ok(())
+        }
+        fn named(what: &str, v: &str) -> std::result::Result<(), (Kind, String)> {
+            if v.is_empty() {
+                return Err((Kind::Invalid, format!("{what} must not be empty")));
             }
             Ok(())
         }
@@ -516,6 +751,107 @@ impl Op {
                 }
                 Ok(Op::DigestedRecord(a))
             }
+            "papers.upsert_records" => {
+                let a: UpsertRecordsArgs = args_of(op, args)?;
+                rows(&a.records)?;
+                for r in &a.records {
+                    named("id", &r.id)?;
+                    day(&r.datestamp)?;
+                    if !r.deleted && (r.title.is_none() || r.authors.is_none()) {
+                        return Err((
+                            Kind::Invalid,
+                            format!("record {:?} is live and has no title or authors", r.id),
+                        ));
+                    }
+                }
+                let at = time(&a.at)?;
+                Ok(Op::UpsertRecords(a.records, at))
+            }
+            "papers.upsert" => {
+                let a: UpsertPapersArgs = args_of(op, args)?;
+                rows(&a.papers)?;
+                for p in &a.papers {
+                    named("id", &p.id)?;
+                    day(&p.datestamp)?;
+                }
+                let at = time(&a.at)?;
+                Ok(Op::UpsertPapers(a.papers, at))
+            }
+            "harvests.put" => {
+                let a: HarvestPutArgs = args_of(op, args)?;
+                named("set", &a.set)?;
+                if let Some(s) = &a.subset {
+                    named("subset", s)?;
+                }
+                let as_of = a.as_of.as_deref().map(time).transpose()?;
+                if as_of.is_none() == a.error.is_none() {
+                    return Err((
+                        Kind::Invalid,
+                        "exactly one of as_of and error must be given".into(),
+                    ));
+                }
+                Ok(Op::HarvestPut(HarvestPut {
+                    day: day(&a.day)?,
+                    at: time(&a.at)?,
+                    set: a.set,
+                    subset: a.subset,
+                    records: a.records as usize,
+                    skipped: a.skipped as usize,
+                    as_of,
+                    error: a.error,
+                }))
+            }
+            "harvests.not_attempted" => {
+                let a: NotAttemptedArgs = args_of(op, args)?;
+                if a.sets.len().saturating_mul(a.days.len()) > MAX_ROWS {
+                    return Err((
+                        Kind::Invalid,
+                        format!(
+                            "{} sets on {} days; at most {MAX_ROWS} rows",
+                            a.sets.len(),
+                            a.days.len()
+                        ),
+                    ));
+                }
+                for s in &a.sets {
+                    named("set", s)?;
+                }
+                let days = a
+                    .days
+                    .iter()
+                    .map(|d| day(d))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(Op::NotAttempted {
+                    sets: a.sets,
+                    days,
+                    error: a.error,
+                    at: time(&a.at)?,
+                })
+            }
+            "oai_sets.replace" => {
+                let a: OaiSetsArgs = args_of(op, args)?;
+                named("base_url", &a.base_url)?;
+                let at = time(&a.at)?;
+                Ok(Op::OaiSetsReplace(a, at))
+            }
+            "stream.apply" => {
+                let a: StreamApplyArgs = args_of(op, args)?;
+                named("source", &a.source)?;
+                rows(&a.papers)?;
+                for p in &a.papers {
+                    named("id", &p.id)?;
+                }
+                if let Some(end) = &a.end {
+                    named("producer", &end.producer)?;
+                }
+                let at = time(&a.at)?;
+                Ok(Op::StreamApply(a, at))
+            }
+            "stream.forget" => {
+                let a: StreamForgetArgs = args_of(op, args)?;
+                named("source", &a.source)?;
+                Ok(Op::StreamForget(a.source))
+            }
             _ => Err((
                 Kind::Protocol,
                 format!("unknown operation {op:?} in protocol version {PROTOCOL}"),
@@ -536,6 +872,13 @@ impl Op {
             Op::PostedRaise(_) => "posted.raise",
             Op::FeedbackRecord(_) => "feedback.record",
             Op::DigestedRecord(_) => "digested.record",
+            Op::UpsertRecords(..) => "papers.upsert_records",
+            Op::UpsertPapers(..) => "papers.upsert",
+            Op::HarvestPut(_) => "harvests.put",
+            Op::NotAttempted { .. } => "harvests.not_attempted",
+            Op::OaiSetsReplace(..) => "oai_sets.replace",
+            Op::StreamApply(..) => "stream.apply",
+            Op::StreamForget(_) => "stream.forget",
         }
     }
 
@@ -543,6 +886,11 @@ impl Op {
         match self {
             Op::Upsert(rows) => rows.len(),
             Op::DigestedRecord(a) => a.rows.len(),
+            Op::UpsertRecords(rows, _) => rows.len(),
+            Op::UpsertPapers(rows, _) => rows.len(),
+            Op::NotAttempted { sets, days, .. } => sets.len() * days.len(),
+            Op::OaiSetsReplace(a, _) => a.sets.len(),
+            Op::StreamApply(a, _) => a.papers.len(),
             _ => 1,
         }
     }
@@ -584,6 +932,54 @@ impl Op {
             Op::DigestedRecord(a) => {
                 crate::digest::insert_rows(conn, &a.rows, &a.digest)?;
                 json!({ "written": a.rows.len() })
+            }
+            Op::UpsertRecords(rows, at) => {
+                crate::db::upsert_record_rows(conn, rows, *at)?;
+                json!({ "written": rows.len() })
+            }
+            Op::UpsertPapers(rows, at) => {
+                crate::db::upsert_paper_rows(conn, rows, *at)?;
+                json!({ "written": rows.len() })
+            }
+            Op::HarvestPut(h) => {
+                let slot = match &h.subset {
+                    None => crate::db::Slot::Set(&h.set),
+                    Some(subset) => crate::db::Slot::Subset {
+                        set: &h.set,
+                        subset,
+                    },
+                };
+                let attempts = crate::db::put_harvest(
+                    conn,
+                    slot,
+                    h.day,
+                    h.records,
+                    h.skipped,
+                    h.as_of,
+                    h.error.as_deref(),
+                    h.at,
+                )?;
+                json!({ "attempts": attempts })
+            }
+            Op::NotAttempted {
+                sets,
+                days,
+                error,
+                at,
+            } => {
+                let n = crate::db::record_not_attempted(conn, sets, days, error, *at)?;
+                json!({ "inserted": n })
+            }
+            Op::OaiSetsReplace(a, at) => {
+                crate::db::replace_listed_sets(conn, &a.base_url, &a.sets, *at)?;
+                json!({ "written": a.sets.len() })
+            }
+            Op::StreamApply(a, at) => {
+                crate::stream::apply_rows_on(conn, &a.source, &a.papers, a.end.as_ref(), *at)?;
+                json!({ "written": a.papers.len() })
+            }
+            Op::StreamForget(source) => {
+                json!({ "removed": crate::stream::forget_on(conn, source)? })
             }
         })
     }
@@ -814,9 +1210,9 @@ pub struct Failed {
     pub error: String,
     /// The write was retried until its `retry_for` passed.
     pub retries_used_up: bool,
-    /// An attempt may have been written: it had no reply within
-    /// `reply_timeout`, or its connection closed after the request was
-    /// sent.
+    /// An attempt may have been written: after the request was sent, it
+    /// had no reply within `reply_timeout`, its connection closed, its
+    /// reply could not be read, or the reply was `ok` with no result.
     pub unknown_outcome: bool,
 }
 
@@ -1035,6 +1431,27 @@ pub fn send(
         retries_used_up,
         unknown_outcome,
     };
+    // `serve` refuses a line over MAX_LINE and closes the connection while
+    // the client may still be sending, which the client would see as a lost
+    // connection and retry for `retry_for`. Such a request is not sent; it
+    // fails at once, unless no `serve` listens, when it is written directly.
+    if line.len() > MAX_LINE {
+        return match connect(socket) {
+            Err(Unreached::NoServe(e)) => Ok(Sent::Direct {
+                why: Direct::NoServe(format!("connecting to {}: {e}", socket.display())),
+                unknown_outcome: false,
+            }),
+            Err(Unreached::Broken(error)) => Err(fail(error, false, false)),
+            Ok(_) => Err(fail(
+                format!(
+                    "a request of {} bytes, over the {MAX_LINE} bytes serve reads; not sent",
+                    line.len()
+                ),
+                false,
+                false,
+            )),
+        };
+    }
     loop {
         // The last error, and the text to log with a retry: a refusal is
         // logged by its kind, so a retried `database` does not log
@@ -1143,9 +1560,10 @@ pub struct Client {
     /// Whether a write was retried until its `retry_for` passed.
     pub retries_used_up: bool,
     /// Whether the last write that returned an error may have been written
-    /// all the same: an attempt through `serve` had no reply or lost its
-    /// connection after the request was sent, or `serve` answered `ok` with
-    /// a result the caller could not read.
+    /// all the same: after an attempt through `serve` sent its request, it
+    /// had no reply, lost its connection, got a reply that could not be read
+    /// or an `ok` with no result, or `serve` answered `ok` with a result the
+    /// caller could not read.
     pub may_have_written: bool,
     told_no_serve: bool,
     warned_cannot: bool,

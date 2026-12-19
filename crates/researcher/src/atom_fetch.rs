@@ -12,11 +12,13 @@ use tracing::{error, info, warn};
 
 use crate::atom::{self, date_window_query};
 use crate::db::{Db, PaperUpsert, Slot};
+use crate::fetch_write::FetchWriter;
 use crate::harvest::{
     DEFAULT_MAX_WAIT, DayResult, FetchPlan, FetchReport, Harvester, Unreachable, parse_retry_after,
-    run_fetch,
+    run_fetch_to,
 };
 use crate::plan::{DayState, day_state, days_newest_first, fetch_from};
+use crate::write::{Counts, Target};
 
 /// Default number of entries requested per Atom API date-window page.
 pub const DEFAULT_ATOM_PAGE_SIZE: usize = 500;
@@ -112,7 +114,8 @@ impl AtomHarvester {
     /// `start + returned >= totalResults` (splitting the day into narrower
     /// minute sub-windows if `totalResults` exceeds `max_window_results`),
     /// persisting each page non-destructively to SQLite, and updating the
-    /// `harvests` row for `(set, day)`.
+    /// `harvests` row for `(set, day)` after the day's pages. This writes
+    /// directly; [`run_atom_fetch`] writes through its plan's target.
     pub fn harvest_day(
         &self,
         db: &mut Db,
@@ -121,12 +124,14 @@ impl AtomHarvester {
         accept_skipped: bool,
     ) -> Result<DayResult> {
         let mut sent = false;
-        self.harvest_day_paced(db, set, day, accept_skipped, &mut sent)
+        let mut w = FetchWriter::new(Target::Direct);
+        self.harvest_day_paced(db, &mut w, set, day, accept_skipped, &mut sent)
     }
 
     fn harvest_day_paced(
         &self,
         db: &mut Db,
+        w: &mut FetchWriter,
         set: &str,
         day: NaiveDate,
         accept_skipped: bool,
@@ -135,6 +140,7 @@ impl AtomHarvester {
         let mut result = DayResult::default();
         let outcome = self.harvest_window(
             db,
+            w,
             set,
             day,
             DAY_START_MINUTE,
@@ -147,7 +153,8 @@ impl AtomHarvester {
         match outcome {
             Ok(()) if skipped == 0 || accept_skipped => {
                 let as_of = result.as_of.unwrap_or(now);
-                db.put_harvest(
+                w.put_harvest(
+                    db,
                     Slot::Set(set),
                     day,
                     records,
@@ -161,14 +168,30 @@ impl AtomHarvester {
             }
             Ok(()) => {
                 let msg = format!("{skipped} records skipped");
-                db.put_harvest(Slot::Set(set), day, records, skipped, None, Some(&msg), now)?;
+                w.put_harvest(
+                    db,
+                    Slot::Set(set),
+                    day,
+                    records,
+                    skipped,
+                    None,
+                    Some(&msg),
+                    now,
+                )?;
                 Ok(result)
             }
             Err(e) => {
                 let msg = format!("{e:#}");
-                if let Err(db_err) =
-                    db.put_harvest(Slot::Set(set), day, records, skipped, None, Some(&msg), now)
-                {
+                if let Err(db_err) = w.put_harvest(
+                    db,
+                    Slot::Set(set),
+                    day,
+                    records,
+                    skipped,
+                    None,
+                    Some(&msg),
+                    now,
+                ) {
                     error!(
                         set,
                         %day,
@@ -185,6 +208,7 @@ impl AtomHarvester {
     fn harvest_window(
         &self,
         db: &mut Db,
+        w: &mut FetchWriter,
         set: &str,
         day: NaiveDate,
         start_minute: u16,
@@ -221,8 +245,8 @@ impl AtomHarvester {
                         limit = self.max_window_results,
                         "Atom window exceeds pagination limit; splitting day window"
                     );
-                    self.harvest_window(db, set, day, start_minute, mid, sent, result)?;
-                    self.harvest_window(db, set, day, mid + 1, end_minute, sent, result)?;
+                    self.harvest_window(db, w, set, day, start_minute, mid, sent, result)?;
+                    self.harvest_window(db, w, set, day, mid + 1, end_minute, sent, result)?;
                     return Ok(());
                 }
                 bail!(
@@ -248,7 +272,7 @@ impl AtomHarvester {
             if !feed.entries.is_empty() {
                 let upserts: Vec<PaperUpsert> =
                     feed.entries.into_iter().map(entry_to_upsert).collect();
-                db.upsert_papers(&upserts, Utc::now())?;
+                w.upsert_papers(db, &upserts, Utc::now())?;
             }
             info!(
                 set,
@@ -387,6 +411,8 @@ pub struct AtomFetchPlan {
     /// example by OAI-PMH before it became unreachable) and therefore skipped
     /// even when younger than `refresh_days`.
     pub skip_days: BTreeSet<(String, NaiveDate)>,
+    /// Where the run writes: through `serve`, or directly.
+    pub writes: Target,
 }
 
 #[derive(Debug, Default)]
@@ -402,6 +428,8 @@ pub struct AtomFetchReport {
     pub stale: Vec<(String, NaiveDate)>,
     /// Set when the Atom run ended early because the endpoint was unreachable.
     pub aborted: Option<String>,
+    /// How the run's writes went.
+    pub writes: Counts,
 }
 
 /// Harvest every set-day in `plan` that still needs harvesting over arXiv's
@@ -411,9 +439,26 @@ pub struct AtomFetchReport {
 /// Already-`Final` days in `harvests` and any `(set, day)` in `plan.skip_days`
 /// are skipped without sending a request. A day that fails is recorded as
 /// incomplete and the run moves on, except on [`Unreachable`], which aborts
-/// the run and records remaining older set-days with [`Db::record_not_attempted`].
+/// the run and records remaining older set-days with
+/// [`Db::record_not_attempted`]. A write that used up its retries ends the
+/// walk in the same way, and the run then fails, as in
+/// [`crate::harvest::run_fetch`].
 pub fn run_atom_fetch(
     db: &mut Db,
+    harvester: &AtomHarvester,
+    plan: &AtomFetchPlan,
+    today: NaiveDate,
+) -> Result<AtomFetchReport> {
+    let mut w = FetchWriter::new(plan.writes.clone());
+    let r = run_atom_fetch_to(db, &mut w, harvester, plan, today);
+    w.log_counts_on_error(r)
+}
+
+/// [`run_atom_fetch`], writing with `w` in place of a writer for
+/// `plan.writes`. The report's counts are `w`'s.
+pub fn run_atom_fetch_to(
+    db: &mut Db,
+    w: &mut FetchWriter,
     harvester: &AtomHarvester,
     plan: &AtomFetchPlan,
     today: NaiveDate,
@@ -441,6 +486,8 @@ pub fn run_atom_fetch(
     };
     let mut sent = false;
     let mut stopped_at: Option<NaiveDate> = None;
+    // As in the OAI-PMH walk: a write that used up its retries stops it.
+    let mut stalled: Option<anyhow::Error> = None;
 
     'days: for day in days_newest_first(from, plan.until) {
         for set in &plan.sets {
@@ -452,7 +499,7 @@ pub fn run_atom_fetch(
                 continue;
             }
             report.days_attempted += 1;
-            match harvester.harvest_day_paced(db, set, day, plan.accept_skipped, &mut sent) {
+            match harvester.harvest_day_paced(db, w, set, day, plan.accept_skipped, &mut sent) {
                 Ok(r) => {
                     info!(
                         set,
@@ -486,20 +533,40 @@ pub fn run_atom_fetch(
                         stopped_at = Some(day);
                         break 'days;
                     }
+                    if w.retries_used_up() {
+                        stalled = Some(e);
+                        stopped_at = Some(day);
+                        break 'days;
+                    }
                 }
             }
         }
     }
 
     if let Some(stop) = stopped_at {
-        db.record_not_attempted(
+        let written = w.record_not_attempted(
+            db,
             &plan.sets,
             &days_newest_first(from, stop),
             &format!("not attempted: run stopped at {stop}"),
             Utc::now(),
-        )?;
+        );
+        // A stalled run fails with the write that stopped it.
+        match (written, &stalled) {
+            (Err(e), Some(_)) => {
+                error!(
+                    error = format!("{e:#}"),
+                    "could not record the days not attempted"
+                )
+            }
+            (r, _) => r?,
+        }
+    }
+    if let Some(e) = stalled {
+        return Err(e.context("stopped early: a write used up its retries"));
     }
 
+    report.writes = w.counts();
     Ok(report)
 }
 
@@ -509,6 +576,9 @@ pub struct FallbackFetchReport {
     pub oai: FetchReport,
     /// Present when OAI-PMH aborted with [`Unreachable`] and Atom fallback ran.
     pub atom: Option<AtomFetchReport>,
+    /// The writes of both, made with one writer, so a `serve` that cannot
+    /// take them is warned about once.
+    pub writes: Counts,
 }
 
 impl FallbackFetchReport {
@@ -539,7 +609,21 @@ pub fn run_fetch_with_atom_fallback(
     plan: &FetchPlan,
     today: NaiveDate,
 ) -> Result<FallbackFetchReport> {
-    let oai_report = run_fetch(db, oai, plan, today)?;
+    let mut w = FetchWriter::new(plan.writes.clone());
+    let r = fallback_to(db, &mut w, oai, atom, plan, today);
+    w.log_counts_on_error(r)
+}
+
+/// [`run_fetch_with_atom_fallback`], writing with `w`.
+fn fallback_to(
+    db: &mut Db,
+    w: &mut FetchWriter,
+    oai: &Harvester,
+    atom: Option<&AtomHarvester>,
+    plan: &FetchPlan,
+    today: NaiveDate,
+) -> Result<FallbackFetchReport> {
+    let oai_report = run_fetch_to(db, w, oai, plan, today)?;
     if let (Some(reason), Some(atom_harvester)) = (oai_report.aborted.as_deref(), atom) {
         warn!(
             error = %reason,
@@ -552,16 +636,19 @@ pub fn run_fetch_with_atom_fallback(
             refresh_days: plan.refresh_days,
             accept_skipped: plan.accept_skipped,
             skip_days: oai_report.completed.iter().cloned().collect(),
+            writes: plan.writes.clone(),
         };
-        let atom_report = run_atom_fetch(db, atom_harvester, &atom_plan, today)?;
+        let atom_report = run_atom_fetch_to(db, w, atom_harvester, &atom_plan, today)?;
         return Ok(FallbackFetchReport {
             oai: oai_report,
             atom: Some(atom_report),
+            writes: w.counts(),
         });
     }
     Ok(FallbackFetchReport {
         oai: oai_report,
         atom: None,
+        writes: w.counts(),
     })
 }
 

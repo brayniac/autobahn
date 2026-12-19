@@ -6,6 +6,7 @@ use researcher::db::{Db, Slot};
 use researcher::harvest::{FetchPlan, Harvester, first_page_query, run_fetch};
 use researcher::oai::{ParseError, parse_list_records, parse_list_sets};
 use researcher::plan::{gaps, leaf_subsets};
+use researcher::write::Target;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -479,6 +480,7 @@ fn plan(sets: &[&str], from: Option<NaiveDate>, until: NaiveDate) -> FetchPlan {
         until,
         refresh_days: 3,
         accept_skipped: false,
+        writes: Target::Direct,
     }
 }
 

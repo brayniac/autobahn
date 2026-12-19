@@ -497,8 +497,8 @@ written, or the pairs are refused, the files this run wrote are removed and
 the pairs are left for the next digest. If `serve` may still record the pairs,
 as after a request that timed out, the files are kept and the command fails. A
 digest of more than 20,000 pairs fails before it writes a file, unless
-`RESEARCHER_WRITES=direct` is set. An existing `--out` file is an error, and nothing
-is recorded. `--by-profile` also writes each profile's flags to
+`RESEARCHER_WRITES=direct` is set. An existing `--out` file is an error, and
+nothing is recorded. `--by-profile` also writes each profile's flags to
 `<dir>/<profile>/<name>`, where `<dir>` and `<name>` are `--out`'s directory
 and file name, for the profiles with flags. An existing profile file, or a
 profile name that is not a valid directory name, fails the run the same
@@ -1195,13 +1195,15 @@ the same on a plain `fetch`.
 
 It requests pages of 10,000 rows (`--page-size`) after the cursor it stored
 for that URL, 0 the first time, until the end line says no more rows remain.
-Each page is applied in one transaction, together with the new cursor: each
-paper replaces the stored row of its id, its categories replace the stored
-ones, and deletions carry over. A page whose end line is missing is not
-applied. An interrupted pull therefore resumes after the last page that
-committed, without gaps or repeats, and a pull with nothing new writes
-nothing. The consumer's `papers` and `paper_categories` rows equal the
-producer's in every column but `seq`: the consumer numbers rows by its own
+A page is written in parts of at most 1,000 papers or 1 MiB of JSON, each in
+its own transaction, and the new cursor is written with the last part; with
+`RESEARCHER_WRITES=direct` a page is one transaction. Each paper replaces the
+stored row of its id, its categories replace the stored ones, and deletions
+carry over. A page whose end line is missing is not applied. An interrupted
+pull resumes after the last page whose cursor was stored, without gaps. Papers
+of the page it stopped in may be stored with the cursor before them; the next
+pull writes them again. A pull with nothing new writes nothing. The consumer's
+`papers` and `paper_categories` rows equal the producer's in every column but `seq`: the consumer numbers rows by its own
 writes, so it could serve a stream in turn. The cursor is kept per URL in the
 `stream_cursors` table, so a new URL for the same producer starts again from
 0; applying the same rows again is harmless. The harvest options (`--set`,

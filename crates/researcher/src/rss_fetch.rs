@@ -11,9 +11,11 @@ use tracing::{error, info, warn};
 
 use crate::atom;
 use crate::db::{Db, PaperUpsert, Slot};
+use crate::fetch_write::FetchWriter;
 use crate::harvest::{DEFAULT_MAX_WAIT, DEFAULT_REFRESH_DAYS, Unreachable, parse_retry_after};
 use crate::plan::{DayState, day_state};
 use crate::rss::{self, AnnounceType};
+use crate::write::{Counts, Target};
 
 pub const DEFAULT_RSS_BASE_URL: &str = "https://rss.arxiv.org/rss";
 pub const DEFAULT_ATOM_BASE_URL: &str = "https://export.arxiv.org/api/query";
@@ -206,6 +208,8 @@ pub struct RssFetchPlan {
     pub atom_batch_size: usize,
     /// Record a set's day complete even if some RSS items failed to parse.
     pub accept_skipped: bool,
+    /// Where the run writes: through `serve`, or directly.
+    pub writes: Target,
 }
 
 #[derive(Debug, Default)]
@@ -227,6 +231,8 @@ pub struct RssFetchReport {
     pub atom_failed_batches: usize,
     /// `"<set>: <reason>"` for each set whose RSS fetch or parse failed.
     pub failed_sets: Vec<String>,
+    /// How the run's writes went.
+    pub writes: Counts,
 }
 
 struct SetFetch {
@@ -268,6 +274,19 @@ pub fn run_rss_fetch(
         );
     }
 
+    let mut w = FetchWriter::new(plan.writes.clone());
+    let r = rss_fetch_to(db, &mut w, fetcher, plan, now);
+    w.log_counts_on_error(r)
+}
+
+/// [`run_rss_fetch`] after its checks, writing with `w`.
+fn rss_fetch_to(
+    db: &mut Db,
+    w: &mut FetchWriter,
+    fetcher: &RssFetcher,
+    plan: &RssFetchPlan,
+    now: DateTime<Utc>,
+) -> Result<RssFetchReport> {
     let mut report = RssFetchReport::default();
     let mut set_fetches: Vec<SetFetch> = Vec::new();
     let mut order: Vec<String> = Vec::new();
@@ -284,7 +303,7 @@ pub fn run_rss_fetch(
                 let msg = format!("{e:#}");
                 error!(set, error = %msg, "RSS fetch failed");
                 report.failed_sets.push(format!("{set}: {msg}"));
-                record_rss_harvest(db, set, now.date_naive(), 0, 0, None, Some(&msg), now)?;
+                record_rss_harvest(db, w, set, now.date_naive(), 0, 0, None, Some(&msg), now)?;
                 continue;
             }
         };
@@ -394,7 +413,8 @@ pub fn run_rss_fetch(
         }
     }
 
-    // Build non-destructive PaperUpsert rows and persist them in one transaction.
+    // Build non-destructive PaperUpsert rows and persist them: in requests of
+    // at most 1,000 papers or 1 MiB, unless `RESEARCHER_WRITES=direct` is set.
     let mut upserts = Vec::with_capacity(order.len());
     let mut fallback_ids: HashSet<String> = HashSet::new();
     for id in &order {
@@ -444,8 +464,9 @@ pub fn run_rss_fetch(
         }
     }
 
+    // Every paper is stored before any set's row says its day is done.
     if !upserts.is_empty() {
-        db.upsert_papers(&upserts, now)?;
+        w.upsert_papers(db, &upserts, now)?;
     }
     report.unique_papers = upserts.len();
 
@@ -461,6 +482,7 @@ pub fn run_rss_fetch(
             let as_of = sf.last_build_date.or(sf.pub_date).unwrap_or(now);
             record_rss_harvest(
                 db,
+                w,
                 &sf.set,
                 sf.announce_day,
                 sf.item_ids.len(),
@@ -482,6 +504,7 @@ pub fn run_rss_fetch(
             let msg = reasons.join("; ");
             record_rss_harvest(
                 db,
+                w,
                 &sf.set,
                 sf.announce_day,
                 sf.item_ids.len(),
@@ -493,12 +516,14 @@ pub fn run_rss_fetch(
         }
     }
 
+    report.writes = w.counts();
     Ok(report)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn record_rss_harvest(
     db: &Db,
+    w: &mut FetchWriter,
     set: &str,
     day: NaiveDate,
     records: usize,
@@ -511,7 +536,7 @@ fn record_rss_harvest(
     if day_state(existing.as_ref(), DEFAULT_REFRESH_DAYS) == DayState::Final {
         return Ok(());
     }
-    db.put_harvest(Slot::Set(set), day, records, skipped, as_of, error, now)
+    w.put_harvest(db, Slot::Set(set), day, records, skipped, as_of, error, now)
 }
 
 fn merge_rss_item(target: &mut rss::Item, other: rss::Item) {

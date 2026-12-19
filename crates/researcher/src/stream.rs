@@ -14,7 +14,7 @@
 //! applies none of it.
 
 use anyhow::{Context, Result, bail};
-use chrono::{SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::ffi::c_int;
@@ -26,7 +26,9 @@ use tracing::{info, warn};
 
 use crate::api::{self, ApiRoute, JsonResponse};
 use crate::db::{Db, SCHEMA_VERSION};
+use crate::fetch_write::FetchWriter;
 use crate::portal::{self, Portal};
+use crate::write::{Counts, StreamCategory, StreamCursor, StreamRow, Target};
 
 /// Default `serve --listen` address.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8095";
@@ -691,48 +693,112 @@ fn respond(
 /// to `end.last` with the producer id `end.producer`. The cursor commits
 /// with the page or not at all.
 pub fn apply_page(db: &mut Db, source: &str, papers: &[Paper], end: &End) -> Result<()> {
+    let rows: Vec<StreamRow> = papers.iter().map(StreamRow::from).collect();
+    apply_rows(db, source, &rows, Some(&cursor_of(end)), Utc::now())
+}
+
+/// [`apply_page`] of rows in their wire form, with the cursor only if
+/// `end` is given, in one transaction: what `stream.apply` writes.
+pub fn apply_rows(
+    db: &mut Db,
+    source: &str,
+    rows: &[StreamRow],
+    end: Option<&StreamCursor>,
+    at: DateTime<Utc>,
+) -> Result<()> {
     let tx = db
         .conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    {
-        let mut put = tx.prepare_cached(
-            "INSERT INTO papers (id, datestamp, submitted, latest_version, latest_posted,
-                 primary_category, title, authors, abstract, comments, license, deleted, harvested_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-             ON CONFLICT (id) DO UPDATE SET
-                 datestamp = excluded.datestamp, submitted = excluded.submitted,
-                 latest_version = excluded.latest_version, latest_posted = excluded.latest_posted,
-                 primary_category = excluded.primary_category, title = excluded.title,
-                 authors = excluded.authors, abstract = excluded.abstract,
-                 comments = excluded.comments, license = excluded.license,
-                 deleted = excluded.deleted, harvested_at = excluded.harvested_at",
-        )?;
-        let mut clear = tx.prepare_cached("DELETE FROM paper_categories WHERE paper_id = ?1")?;
-        let mut cat = tx.prepare_cached(
-            "INSERT INTO paper_categories (paper_id, category, is_primary) VALUES (?1, ?2, ?3)",
-        )?;
-        for p in papers {
-            put.execute(params![
-                p.id,
-                p.datestamp,
-                p.submitted,
-                p.latest_version,
-                p.latest_posted,
-                p.primary_category,
-                p.title,
-                p.authors,
-                p.abstract_text,
-                p.comments,
-                p.license,
-                p.deleted,
-                p.harvested_at,
-            ])?;
-            clear.execute(params![p.id])?;
-            for c in &p.categories {
-                cat.execute(params![p.id, c.category, c.is_primary])?;
-            }
+    apply_rows_on(&tx, source, rows, end, at)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The cursor a page's end line moves to.
+pub fn cursor_of(end: &End) -> StreamCursor {
+    StreamCursor {
+        producer: end.producer.clone(),
+        last: end.last,
+    }
+}
+
+impl From<&Paper> for StreamRow {
+    fn from(p: &Paper) -> Self {
+        StreamRow {
+            id: p.id.clone(),
+            datestamp: p.datestamp.clone(),
+            submitted: p.submitted.clone(),
+            latest_version: p.latest_version.clone(),
+            latest_posted: p.latest_posted.clone(),
+            primary_category: p.primary_category.clone(),
+            title: p.title.clone(),
+            authors: p.authors.clone(),
+            abstract_text: p.abstract_text.clone(),
+            comments: p.comments.clone(),
+            license: p.license.clone(),
+            deleted: p.deleted,
+            harvested_at: p.harvested_at.clone(),
+            categories: p
+                .categories
+                .iter()
+                .map(|c| StreamCategory {
+                    category: c.category.clone(),
+                    is_primary: c.is_primary,
+                })
+                .collect(),
         }
-        tx.execute(
+    }
+}
+
+/// Write `rows` and, if `end` is given, the cursor of `source` on `conn`,
+/// in the caller's transaction: the SQL of `stream.apply`, for `serve` and
+/// the direct path. `at` is the cursor's `pulled_at`.
+pub(crate) fn apply_rows_on(
+    conn: &Connection,
+    source: &str,
+    rows: &[StreamRow],
+    end: Option<&StreamCursor>,
+    at: DateTime<Utc>,
+) -> Result<()> {
+    let mut put = conn.prepare_cached(
+        "INSERT INTO papers (id, datestamp, submitted, latest_version, latest_posted,
+             primary_category, title, authors, abstract, comments, license, deleted, harvested_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT (id) DO UPDATE SET
+             datestamp = excluded.datestamp, submitted = excluded.submitted,
+             latest_version = excluded.latest_version, latest_posted = excluded.latest_posted,
+             primary_category = excluded.primary_category, title = excluded.title,
+             authors = excluded.authors, abstract = excluded.abstract,
+             comments = excluded.comments, license = excluded.license,
+             deleted = excluded.deleted, harvested_at = excluded.harvested_at",
+    )?;
+    let mut clear = conn.prepare_cached("DELETE FROM paper_categories WHERE paper_id = ?1")?;
+    let mut cat = conn.prepare_cached(
+        "INSERT INTO paper_categories (paper_id, category, is_primary) VALUES (?1, ?2, ?3)",
+    )?;
+    for p in rows {
+        put.execute(params![
+            p.id,
+            p.datestamp,
+            p.submitted,
+            p.latest_version,
+            p.latest_posted,
+            p.primary_category,
+            p.title,
+            p.authors,
+            p.abstract_text,
+            p.comments,
+            p.license,
+            p.deleted,
+            p.harvested_at,
+        ])?;
+        clear.execute(params![p.id])?;
+        for c in &p.categories {
+            cat.execute(params![p.id, c.category, c.is_primary])?;
+        }
+    }
+    if let Some(end) = end {
+        conn.execute(
             "INSERT INTO stream_cursors (source, producer, after, pulled_at) VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT (source) DO UPDATE SET producer = excluded.producer,
                  after = excluded.after, pulled_at = excluded.pulled_at",
@@ -740,11 +806,10 @@ pub fn apply_page(db: &mut Db, source: &str, papers: &[Paper], end: &End) -> Res
                 source,
                 end.producer,
                 end.last,
-                Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+                at.to_rfc3339_opts(SecondsFormat::Millis, true)
             ],
         )?;
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -778,7 +843,12 @@ pub fn sources(db: &Db) -> Result<Vec<String>> {
 /// `after=0` and accepts whatever producer id it finds. Returns whether a
 /// cursor was stored.
 pub fn forget_cursor(db: &Db, source: &str) -> Result<bool> {
-    Ok(db.conn.execute(
+    forget_on(&db.conn, source)
+}
+
+/// Delete the cursor of `source` on `conn`: the SQL of `stream.forget`.
+pub(crate) fn forget_on(conn: &Connection, source: &str) -> Result<bool> {
+    Ok(conn.execute(
         "DELETE FROM stream_cursors WHERE source = ?1",
         params![source],
     )? > 0)
@@ -811,6 +881,8 @@ pub struct PullPlan {
     pub limit: u64,
     /// Stop after this many pages (for tests; `None` in normal use).
     pub max_pages: Option<usize>,
+    /// Where the pull writes: through `serve`, or directly.
+    pub writes: Target,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -821,12 +893,18 @@ pub struct PullReport {
     /// The cursor before and after the run.
     pub from: i64,
     pub to: i64,
+    /// How the run's writes went.
+    pub writes: Counts,
 }
 
 /// Pull pages from `<source>/stream` after the stored cursor until the
-/// producer reports no more rows, applying each page in its own
-/// transaction. An error leaves the pages applied so far, and their
-/// cursor, in place.
+/// producer reports no more rows, applying each page with
+/// [`FetchWriter::stream_apply`]: in one transaction with
+/// [`Target::Direct`] (`RESEARCHER_WRITES=direct`), and otherwise in
+/// requests of at most 1,000 papers or 1 MiB, the cursor in the last, also
+/// when no `serve` listens and each is written directly. An error leaves
+/// the pages applied so far, and their cursor, in place; papers of the
+/// page it stopped in may be stored, with the cursor before them.
 ///
 /// Fails without applying the page if the producer's id differs from the
 /// one stored with the cursor (its database was created again, or another
@@ -835,6 +913,19 @@ pub struct PullReport {
 /// earlier copy). In both cases the rows it changes from then on would
 /// have `seq` values at or below the cursor, and would never be pulled.
 pub fn pull(db: &mut Db, plan: &PullPlan) -> Result<PullReport> {
+    pull_to(db, &mut FetchWriter::new(plan.writes.clone()), plan)
+}
+
+/// [`pull`], writing with `w` in place of a writer for `plan.writes`, so a
+/// `fetch --restart` makes its `stream.forget` and the pull's writes with
+/// one writer. The report's counts are `w`'s.
+pub fn pull_to(db: &mut Db, w: &mut FetchWriter, plan: &PullPlan) -> Result<PullReport> {
+    let r = pull_with(db, w, plan);
+    w.log_counts_on_error(r)
+}
+
+/// [`pull_to`] but for logging the counts of a pull that fails.
+fn pull_with(db: &mut Db, w: &mut FetchWriter, plan: &PullPlan) -> Result<PullReport> {
     let client = reqwest::blocking::Client::builder()
         .user_agent(concat!("researcher/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(300))
@@ -905,7 +996,7 @@ pub fn pull(db: &mut Db, plan: &PullPlan) -> Result<PullReport> {
         // An empty page that does not move the cursor writes nothing, so a
         // pull with nothing new leaves the database as it was.
         if !papers.is_empty() || end.last != after {
-            apply_page(db, &plan.source, &papers, &end)?;
+            w.stream_apply(db, &plan.source, &papers, &end, Utc::now())?;
         }
         report.pages += 1;
         report.papers += papers.len();
@@ -919,6 +1010,7 @@ pub fn pull(db: &mut Db, plan: &PullPlan) -> Result<PullReport> {
             bail!("GET {url}: an empty page says more rows remain");
         }
     }
+    report.writes = w.counts();
     Ok(report)
 }
 

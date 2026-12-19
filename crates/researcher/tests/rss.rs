@@ -7,6 +7,7 @@ use researcher::db::Db;
 use researcher::oai::{Metadata, Record, Version};
 use researcher::plan::{DayState, day_state};
 use researcher::rss_fetch::{RssFetchPlan, RssFetcher, run_rss_fetch};
+use researcher::write::Target;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -256,6 +257,7 @@ Abstract: Old style paper in second set.</description>
         sets: vec!["cs".into(), "stat".into()],
         atom_batch_size: 4,
         accept_skipped: false,
+        writes: Target::Direct,
     };
     let now = Utc.with_ymd_and_hms(2026, 12, 17, 16, 10, 0).unwrap();
     let report = run_rss_fetch(&mut db, &fetcher, &plan, now).unwrap();
@@ -437,6 +439,7 @@ fn retry_waits_on_429_and_503_are_floored_at_delay_even_when_retry_after_is_zero
         sets: vec!["cs".into()],
         atom_batch_size: 50,
         accept_skipped: false,
+        writes: Target::Direct,
     };
     let start = Instant::now();
     let report = run_rss_fetch(&mut db, &fetcher, &plan, Utc::now()).unwrap();
@@ -513,6 +516,7 @@ fn atom_unreachable_falls_back_to_rss_metadata_and_stops_retrying_remaining_batc
         sets: vec!["cs".into()],
         atom_batch_size: 4,
         accept_skipped: false,
+        writes: Target::Direct,
     };
     let report = run_rss_fetch(&mut db, &fetcher, &plan, Utc::now()).unwrap();
 
@@ -618,6 +622,7 @@ fn rss_fetch_never_downgrades_an_existing_final_oai_harvest_row() {
         sets: vec!["cs".into()],
         atom_batch_size: 50,
         accept_skipped: false,
+        writes: Target::Direct,
     };
     run_rss_fetch(&mut db, &fetcher, &plan, Utc::now()).unwrap();
 
@@ -643,6 +648,7 @@ fn bad_rss_archive_400_surfaces_arxiv_error_message() {
         sets: vec!["bogus_set_xyz".into()],
         atom_batch_size: 50,
         accept_skipped: false,
+        writes: Target::Direct,
     };
     let report = run_rss_fetch(&mut db, &fetcher, &plan, Utc::now()).unwrap();
     assert_eq!(report.failed_sets.len(), 1);

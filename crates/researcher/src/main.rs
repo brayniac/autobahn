@@ -12,6 +12,7 @@ use researcher::autobahn;
 use researcher::db::Db;
 use researcher::digest;
 use researcher::extract::{self, ExtractPlan};
+use researcher::fetch_write::FetchWriter;
 use researcher::gcs::{DEFAULT_DOWNLOAD_URL, DEFAULT_LIST_URL};
 use researcher::harvest::{DEFAULT_BASE_URL, DEFAULT_REFRESH_DAYS, FetchPlan, Harvester};
 use researcher::instance::{self, Overrides, Settings, Source};
@@ -81,10 +82,12 @@ enum Command {
     /// `submitted`, and `comments` columns are preserved on upsert.
     ///
     /// Pulling: requests <URL>/stream after the cursor stored for that URL
-    /// until the producer reports no more rows. Each page is applied in one
-    /// transaction together with the new cursor, so an interrupted pull
-    /// resumes where it stopped. The harvest options below (--set, --until,
-    /// a date --from, ...) do not apply to a pull.
+    /// until the producer reports no more rows. A page is written in parts
+    /// of at most 1,000 papers or 1 MiB, the new cursor with the last part
+    /// (one transaction with RESEARCHER_WRITES=direct), so an interrupted
+    /// pull resumes after the last page whose cursor was stored, and writes
+    /// again any papers of the page it stopped in. The harvest options below
+    /// (--set, --until, a date --from, ...) do not apply to a pull.
     ///
     /// Harvesting (OAI-PMH, `--source oai` or default):
     /// Works one datestamp day at a time (the day a record last changed, which
@@ -900,6 +903,7 @@ fn main() -> Result<()> {
             restart,
         } => {
             let _lock = mirror::lock_runs(&db_path, "fetch")?;
+            let writes = Writes::from_env(None)?.target(&db_path)?;
             let (mode, from) = match (cli_source, from) {
                 (Some(_), Some(FetchFrom::Url(_))) => {
                     bail!("cannot combine --source with a stream URL in --from");
@@ -960,7 +964,12 @@ fn main() -> Result<()> {
                 if no_fallback {
                     bail!("--no-fallback applies only to OAI-PMH harvests");
                 }
-                if restart && stream::forget_cursor(&db, &url)? {
+                let mut w = FetchWriter::new(writes.clone());
+                let forgot = restart && {
+                    let r = w.stream_forget(&db, &url);
+                    w.log_counts_on_error(r)?
+                };
+                if forgot {
                     eprintln!("forgot the cursor for {url}; pulling from seq 0");
                 }
                 let started = std::time::Instant::now();
@@ -968,8 +977,10 @@ fn main() -> Result<()> {
                     source: url.clone(),
                     limit: page_size,
                     max_pages: None,
+                    writes,
                 };
-                let r = stream::pull(&mut db, &plan)?;
+                let r = stream::pull_to(&mut db, &mut w, &plan)?;
+                info!("{}", r.writes.summary());
                 println!(
                     "pulled {} papers in {} page(s), {} bytes, from {url} (seq {} to {}) in {:.1} s; \
                      database holds {} papers",
@@ -1008,8 +1019,10 @@ fn main() -> Result<()> {
                     sets: sets.clone(),
                     atom_batch_size,
                     accept_skipped,
+                    writes,
                 };
                 let report = run_rss_fetch(&mut db, &fetcher, &plan, Utc::now())?;
+                info!("{}", report.writes.summary());
                 println!(
                     "ingested {} unique papers ({} enriched via Atom, {} from RSS fallback) from \
                      {} RSS item(s) across {} set(s); database holds {} papers",
@@ -1060,8 +1073,10 @@ fn main() -> Result<()> {
                     refresh_days,
                     accept_skipped,
                     skip_days: BTreeSet::new(),
+                    writes,
                 };
                 let report = run_atom_fetch(&mut db, &harvester, &plan, today)?;
+                info!("{}", report.writes.summary());
                 println!(
                     "harvested {} records over {} set-day(s) via Atom from {}; database holds {} \
                      papers",
@@ -1119,6 +1134,7 @@ fn main() -> Result<()> {
                 until: until.unwrap_or(today),
                 refresh_days,
                 accept_skipped,
+                writes,
             };
             let combined = run_fetch_with_atom_fallback(
                 &mut db,
@@ -1127,6 +1143,7 @@ fn main() -> Result<()> {
                 &plan,
                 today,
             )?;
+            info!("{}", combined.writes.summary());
             if let Some(atom_report) = &combined.atom {
                 if let Some(reason) = &combined.oai.aborted {
                     eprintln!(
