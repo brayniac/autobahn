@@ -1,7 +1,7 @@
 # Design: every timer writer writes through `serve`
 
-Status: tasks 1 (AB-1624) and 2 (AB-1625) implemented, tasks 3 to 6
-proposed, 2026-12-18 (AB-1530), revised after review. The code is split
+Status: tasks 1 (AB-1624), 2 (AB-1625) and 3 (AB-1626) implemented, tasks
+4 to 6 proposed, 2026-12-18 (AB-1530), revised after review. The code is split
 into the tasks under "Implementation tasks". This design extends
 [design-write-api.md](design-write-api.md) (AB-565), which moved only the
 judge's verdicts, and replaces that doc's fallback rule ("When `serve` is
@@ -569,15 +569,16 @@ SQLite write lock, so `database is locked` can come only from `serve`
 itself (answered as `database` and retried), from a direct write when no
 `serve` is listening, or from `Db::open`.
 
-The SQLite lock is not the only lock. Today `match judge` takes
-`<db>.judge-lock` and fails at once if another judge holds it
-(`mirror::lock_runs`, called in `main.rs` before the judge opens its
+The SQLite lock is not the only lock. Before task 3, `match judge` took
+`<db>.judge-lock` exclusive and failed at once if another judge held it
+(`mirror::lock_runs`, called in `main.rs` before the judge opened its
 plan). A November backfill judge on the instance's database therefore
-makes the daily judge fail with `another judge run is using this
-database`, whatever path the writes take. The lock exists so two judges do
+made the daily judge fail with `another judge run is using this
+database`, whatever path the writes took. The lock exists so two judges do
 not judge the same pair at once (design-realtime.md, section 1). This
 design replaces it with claims per pair, held by `serve`; see "Judge
-claims".
+claims". Since task 3, `judge::run_judge` takes the lock, shared or
+exclusive, after its start probe.
 
 The two ranges in the owner's example do not overlap when the daily run
 sets `START`: `daily.sh` judges from the later of today minus
@@ -653,6 +654,11 @@ are free at once. There is no expiry, no renewal and no holder id.
 Both are idempotent for their connection: a `claims.take` sent twice
 grants the same pairs, and a `claims.release` of pairs not held releases
 nothing. The start probe is a `claims.take` with no pairs.
+
+A connection's first request decides what it carries. A connection that
+has carried a write answers a later `claims.*` request `invalid`, as a
+claims connection answers a write: a write connection is not kept open, and
+claims taken on it would be dropped when it closes.
 
 ### Slices
 
@@ -1060,6 +1066,24 @@ that each fail without the code they cover:
 
 And `cargo test -p researcher --lib runs` passes with a new test of
 `load_slot`: an older running row and a newer finished one fill both slots.
+
+As built (AB-1626): the claims table and the judge's claims connection are
+in `src/claims.rs` (`Table`, `probe`, `ClaimsConn`); the connection sends
+with `write::exchange`, the piecewise send and reply of `write::attempt`.
+`run_judge` now takes `<db>.judge-lock` itself, so tests can run two judges
+in one process: `JudgePlan` gained `lock`, the database whose lock it takes
+(`None` for a database in memory), and `waits`, a `ClaimWaits` with
+`probe_for`, `claim_wait` and `recheck_every`, the minute between passes
+over deferred pairs, which tests shorten too. The deferred pairs get their
+first pass as soon as the range ends. Pairs found judged at step 3 are
+released with the rest of the slice after its flush, not at once, and are
+taken off the run's `total`. At the end of a window, so are the pairs
+another judge finished before this run read their chunk. A run that shares a
+window then finishes with `done` equal to `total`; held pairs stay in it.
+A holder whose model server hangs can go over an hour without a verdict (4
+tries of 600 s for each request), and fails the others as a hung one does.
+`JudgeReport` gained `claims`, `deferred`, `held` and `without_claims`, and
+`JudgeReport::error` gives the error `match judge` exits with.
 
 Existing tests that change: every `JudgePlan` literal (`src/judge.rs`,
 `tests/write.rs`, `tests/autobahn.rs`) gets the new fields.

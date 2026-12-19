@@ -4,7 +4,7 @@ opened: 2026-12-18
 updated: 2026-12-18
 task: AB-1530
 branch: task/ab-1530
-prs: [242, 243, 244]
+prs: [242, 243, 244, 246]
 ---
 
 # researcher: every timer writer writes through `serve` (design)
@@ -19,8 +19,9 @@ entry, [writes through serve](2026-12-17-researcher-writes-through-serve.md),
 which moved only the judge's verdicts.
 
 Outcome open: the design is written
-(`crates/researcher/docs/design-serve-writes.md`); tasks 1 (AB-1624) and
-2 (AB-1625) are implemented, below, and tasks 3 to 6 are not.
+(`crates/researcher/docs/design-serve-writes.md`); tasks 1 (AB-1624),
+2 (AB-1625) and 3 (AB-1626) are implemented, below, and tasks 4 to 6 are
+not.
 
 ## Evidence
 
@@ -409,8 +410,67 @@ and leave an older `done` on the finished row. It needs a stall at the end
 of a run and changes only what the runs page shows. Reopen if a finished run
 shows a wrong count.
 
+## Task 3: judge claims (AB-1626)
+
+Branch `task/ab-1626`. `serve` answers `claims.take` and `claims.release`
+from a table in memory (`claims::Table` in `src/claims.rs`), each claim
+owned by the connection that took it and dropped when that connection's
+thread ends. A connection whose first request is a `claims.*` request has
+no read timeout; `IDLE_TIMEOUT` is `Settings::idle_timeout`. The judge
+(`judge::run_judge`) sends the start probe (`claims::probe`), takes
+`<db>.judge-lock` shared with claims and exclusive without, takes claims a
+slice of 512 pending pairs at a time (`judge_claimed`), and goes back over
+the pairs another judge held (`judge_deferred`). `write::upsert` is
+`ON CONFLICT DO NOTHING`. `runs::load_slot` keeps an older running row
+when a newer one has finished.
+
+Decisions:
+
+- The judge lock moved from `main.rs` into `run_judge`, because its mode
+  depends on the probe and the tests run judges in one process.
+  `JudgePlan::lock` names the database; `None` takes no lock, for the unit
+  tests' databases in memory.
+- `ClaimWaits` has a third field, `recheck_every` (1 min), the time
+  between passes over deferred pairs: the tests of a held pair need it
+  shorter than a minute, and the design named only `probe_for` and
+  `CLAIM_WAIT` as fields.
+- A connection's role is fixed by its first request: `claims.*` on a
+  connection that has carried a write is `invalid`. Claims taken on a
+  write connection would be dropped when the writer closes it.
+- Pairs found judged after a take are released with the rest of the slice
+  and taken off the run's `total`, and at the end of a window so are the
+  pairs another judge finished before their chunk was read. A window two
+  judges share then finishes each row with `done` equal to `total`.
+- The claims connection reuses `write::exchange` (split out of
+  `write::attempt`), so its sends go in 4 KiB pieces with the time left
+  set for each, as task 2 found a large send needs.
+
+Verification: `cargo test -p researcher --test write` passes with twelve
+new tests, `--lib` with five (`load_slot`, the shared lock, two for the
+claims table, the first verdict kept). 20 mutations of the code they cover, each
+run against its test, all failed; the list is in the AB-1626 handoff.
+`a_reply_is_read_when_the_peer_has_already_closed` sends 10,000 times only
+on macOS, where the race it covers exists, and 100 times elsewhere.
+
+The review of 7ecd483d ran a real 0.9.7 `serve` and found that a new judge
+exited at its start against it: `claims.*` requests left `id` out, 0.9.7
+cannot parse a request without it, and its `invalid` was an error where
+`protocol` means "no claims". The worker's fake `serve` answered `protocol`
+without parsing. `id` is now always sent, and a fake that requires it tests
+this. Also fixed: `total` did not count down for pairs judged before their
+chunk was read; ten newer finished rows hid a running judge; a stop during a
+pass over held pairs reported none held; a `serve` that hung before its
+restart used up the probe's 60 s window. Six tests were added and two
+extended. The second review, of 1f549494, measured that window at about 32 s:
+the probe stopped when its next doubled wait would pass 60 s. The last wait
+now ends with the window, and a unit test checks its length.
+
+Not done: the README, `backfill.sh`, `design-realtime.md` and
+`match judge --help` still describe the exclusive judge lock; task 6
+updates them.
+
 ## Left to do
 
-- Implementation tasks 3 to 6 in the design; tasks 1 and 2 in one release.
+- Implementation tasks 4 to 6 in the design; tasks 1 and 2 in one release.
 - After task 1 ships, count `database is locked` over 7 days before and
   after, as the design's "Showing it works" says.

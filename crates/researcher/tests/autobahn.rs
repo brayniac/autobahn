@@ -3345,6 +3345,8 @@ fn the_judge_and_the_poster_run_at_once() {
         jobs: 4,
         limit: None,
         writes: researcher::write::Target::Direct,
+        lock: None,
+        waits: researcher::judge::ClaimWaits::default(),
     };
     let judge_once = |path: &Path| {
         let server = Server::new(&base, "judge-model").unwrap();

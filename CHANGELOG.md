@@ -7,6 +7,41 @@ package when that version is new.
 
 ## Unreleased
 
+### Upgrading
+
+- researcher (the release after 0.9.7): a `match judge` from before this
+  release holds `<db>.judge-lock` exclusive, so it and a new judge exclude
+  each other until it ends; the new one fails with `another judge run is
+  using this database`, as before. A new judge started while
+  `researcher-serve` is stopped but its socket file is left waits 60 s at
+  its start before it judges without claims; set `RESEARCHER_WRITES=direct`
+  for a judge on such a host to skip the wait.
+
+### Added
+
+- researcher (the release after 0.9.7): several `match judge` runs can run
+  on one database at once, such as a backfill beside the daily run. Each
+  takes a claim from `serve` on a (paper, profile, model, prompt) pair
+  before it asks the model, 512 pairs at a time, and holds its claims on
+  one connection that `serve` drops when the judge exits. A pair another
+  judge holds is judged after the rest of the range, once it is free, or
+  skipped if that judge wrote it. A run whose waiting pairs stay held for an
+  hour without their number falling ends with an error naming how many,
+  and its `runs` row is `failed`. With claims a judge holds
+  `<db>.judge-lock` shared; with no `serve` listening, or a `serve` from
+  before this release, it holds it exclusive as before. If `serve` stops
+  partway, the run goes on without claims, with one warning. `match judge`
+  prints a line with the pairs it found held. The runs page shows a running
+  judge even when a newer judge run, such as a backfill day, has finished
+  (AB-1626).
+
+### Changed
+
+- researcher (the release after 0.9.7): a second verdict for a pair keeps
+  the first, on the direct path and in `serve`; before, it replaced it. Two
+  judges write the same pair only when one of them had no claims, such as
+  during a `serve` restart (AB-1626).
+
 ## 0.1.32 - 2026-12-18
 
 Only researcher changes in this release. autobahn-server, autobahn-client and

@@ -1285,7 +1285,6 @@ fn main() -> Result<()> {
             limit,
             writes,
         }) => {
-            let _lock = mirror::lock_runs(&db_path, "judge")?;
             let writes = Writes::from_env(writes.map(|w| match w {
                 JudgeWrites::Direct => Writes::Direct,
                 JudgeWrites::Serve => Writes::Serve,
@@ -1327,11 +1326,15 @@ fn main() -> Result<()> {
             check_token(&url, token.as_deref())?;
             let model_name = judge_model(&settings, model.model.as_deref())?;
             let server = judge::Server::new(&url, &model_name)?.with_token(token);
+            // The judge lock is taken in run_judge, shared or exclusive by
+            // whether serve takes claims.
             let plan = judge::JudgePlan {
                 scope,
                 jobs,
                 limit,
                 writes,
+                lock: Some(db_path.clone()),
+                waits: judge::ClaimWaits::default(),
             };
             let r = judge::run_judge(&mut db, &server, &prompts, &plan)?;
             println!(
@@ -1347,15 +1350,15 @@ fn main() -> Result<()> {
                 "verdicts written: {} through serve, {} directly; {} retries",
                 r.via_serve, r.direct, r.retries
             );
-            if r.stopped {
-                bail!(
-                    "stopped after 10 consecutive failed requests to {}; last error: {}",
-                    url,
-                    r.last_error.unwrap_or_default()
+            if r.claims {
+                println!(
+                    "claims: {} pairs another judge held, {} still held at the end; \
+                     {} slices without claims",
+                    r.deferred, r.held, r.without_claims
                 );
             }
-            if r.failed > 0 {
-                bail!("{} requests failed; run match judge again", r.failed);
+            if let Some(e) = r.error(&url) {
+                bail!("{e}");
             }
         }
         Command::Match(MatchCommand::Eval { model, labels }) => {
