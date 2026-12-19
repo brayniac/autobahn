@@ -3361,40 +3361,114 @@ fn an_oai_fetch_against_a_serve_that_never_answers_stops_after_one_retry_for() {
     check_stalled_run(e, t.elapsed(), &fake, "papers.upsert_records", retry);
 }
 
-/// A `serve` that stalls on one operation and answers the others: whichever
-/// write of the OAI-PMH walk uses up its retries, the walk stops and the
-/// days not attempted are recorded. The cases: the row of a set-day with no
-/// records, the rows of a set-day's subsets and then its own, and the set
-/// list.
-#[test]
-fn an_oai_walk_stopped_by_any_write_records_the_days_not_attempted() {
+/// How [`oai_walk`] sets up the database and the OAI-PMH server.
+struct OaiWalk {
+    /// The status and body of every `ListRecords` answer.
+    status: u16,
+    page: String,
+    /// Whether the set list is stored before the run; without it, the run
+    /// asks for it and writes it.
+    sets_stored: bool,
+    /// Whether both subsets of each day are stored complete, with records,
+    /// so the run requests nothing and writes only each set-day's row.
+    subsets_done: bool,
+}
+
+/// An OAI-PMH fetch of `cs` (two subsets) for 2026-12-01 to 2026-12-03,
+/// through a fake `serve` that answers each request with `answer`: the
+/// run's error and the fake.
+fn oai_walk(
+    walk: OaiWalk,
+    answer: impl Fn(&Value) -> Option<String> + Send + Sync + 'static,
+) -> (anyhow::Error, FakeServe) {
     use chrono::{NaiveDate, SecondsFormat, Utc};
+    use researcher::db::Slot;
     use researcher::harvest::{FetchPlan, Harvester, run_fetch};
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-    let oai = |body: &str| {
-        format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
-<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
-<responseDate>{now}</responseDate>{body}</OAI-PMH>"#
-        )
-    };
-    let empty = oai(r#"<error code="noRecordsMatch">none</error>"#);
     let sets = ["cs", "cs:cs:AI", "cs:cs:PF"].map(String::from);
-    let list = oai(&format!(
-        "<ListSets>{}</ListSets>",
+    let list = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+<responseDate>{now}</responseDate><ListSets>{}</ListSets></OAI-PMH>"#,
         sets.iter()
             .map(|s| format!("<set><setSpec>{s}</setSpec><setName>n</setName></set>"))
             .collect::<String>()
-    ));
-    for (stalls, page) in [
-        ("harvests.put", empty.clone()),
-        ("harvests.put", oai_page(&["2612.00001"])),
-        ("oai_sets.replace", empty.clone()),
+    );
+    let dir = short_dir();
+    let path = dir.path().join("f.db");
+    let socket = socket_of_new(&path);
+    let fake = fake_serve(&socket, answer);
+    let OaiWalk {
+        status,
+        page,
+        sets_stored,
+        subsets_done,
+    } = walk;
+    let url = http_server(move |target| {
+        if target.contains("verb=ListSets") {
+            (200, list.clone())
+        } else {
+            (status, page.clone())
+        }
+    });
+    let mut db = Db::open(&path).unwrap();
+    if sets_stored {
+        db.store_listed_sets(&url, &sets, Utc::now()).unwrap();
+    }
+    let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+    if subsets_done {
+        for d in 1..=3 {
+            for subset in ["cs:cs:AI", "cs:cs:PF"] {
+                let slot = Slot::Subset { set: "cs", subset };
+                let t = Utc::now();
+                db.put_harvest(slot, day(d), 1, 0, Some(t), None, t)
+                    .unwrap();
+            }
+        }
+    }
+    let plan = FetchPlan {
+        sets: vec!["cs".into()],
+        from: Some(day(1)),
+        until: day(3),
+        refresh_days: 3,
+        accept_skipped: false,
+        writes: via_with(socket, stall_retry()),
+    };
+    let harvester = Harvester::new(&url, Duration::ZERO).unwrap();
+    let e = run_fetch(&mut db, &harvester, &plan, day(3)).unwrap_err();
+    (e, fake)
+}
+
+/// A `serve` that stalls on one operation and answers the others: whichever
+/// write of the OAI-PMH walk uses up its retries, the walk stops and the
+/// days not attempted are recorded. The cases: the row of a set-day with no
+/// records; the rows of a set-day's subsets and then its own; the row of a
+/// set-day whose whole-set first page answered 404; the row of a set-day
+/// whose subsets were complete already; and the set list.
+#[test]
+fn an_oai_walk_stopped_by_any_write_records_the_days_not_attempted() {
+    use chrono::{SecondsFormat, Utc};
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let empty = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+<responseDate>{now}</responseDate><error code="noRecordsMatch">none</error></OAI-PMH>"#
+    );
+    let walk = |status, page: &str, sets_stored, subsets_done| OaiWalk {
+        status,
+        page: page.to_string(),
+        sets_stored,
+        subsets_done,
+    };
+    for (stalls, walk) in [
+        ("harvests.put", walk(200, &empty, true, false)),
+        ("harvests.put", walk(200, &oai_page(&["2612.00001"]), true, false)),
+        ("harvests.put", walk(404, "not here", true, false)),
+        ("harvests.put", walk(200, &empty, true, true)),
+        ("oai_sets.replace", walk(200, &empty, false, false)),
     ] {
-        let dir = short_dir();
-        let path = dir.path().join("f.db");
-        let socket = socket_of_new(&path);
-        let fake = fake_serve(&socket, move |req| {
+        let (status, done) = (walk.status, walk.subsets_done);
+        let (e, fake) = oai_walk(walk, move |req| {
             if req["op"] == stalls {
                 return None;
             }
@@ -3402,37 +3476,51 @@ fn an_oai_walk_stopped_by_any_write_records_the_days_not_attempted() {
             let written = n("records") + n("sets");
             Some(json!({"ok": true, "result": {"written": written, "inserted": 1}}).to_string())
         });
-        let list = list.clone();
-        let url = http_server(move |target| {
-            if target.contains("verb=ListSets") {
-                (200, list.clone())
-            } else {
-                (200, page.clone())
-            }
-        });
-        let mut db = Db::open(&path).unwrap();
-        if stalls != "oai_sets.replace" {
-            db.store_listed_sets(&url, &sets, Utc::now()).unwrap();
-        }
-        let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
-        let plan = FetchPlan {
-            sets: vec!["cs".into()],
-            from: Some(day(1)),
-            until: day(3),
-            refresh_days: 3,
-            accept_skipped: false,
-            writes: via_with(socket, stall_retry()),
-        };
-        let harvester = Harvester::new(&url, Duration::ZERO).unwrap();
-        let e = run_fetch(&mut db, &harvester, &plan, day(3)).unwrap_err();
         let ops = fake.ops.lock().unwrap().clone();
+        let case = format!("{stalls}, status {status}, subsets done {done}");
         assert!(
             format!("{e:#}").contains("stopped early: a write used up its retries"),
-            "{e:#}"
+            "{case}: {e:#}"
         );
-        assert!(fake.count(stalls) > 1, "{ops:?}");
-        assert_eq!(fake.count("harvests.not_attempted"), 1, "{ops:?}");
+        assert!(fake.count(stalls) > 1, "{case}: {ops:?}");
+        assert_eq!(
+            fake.count("harvests.not_attempted"),
+            1,
+            "{case}: {ops:?}"
+        );
     }
+}
+
+/// A row of the OAI-PMH walk that `serve` refuses ends the run at once with
+/// that refusal: it is not retried, it is not taken as a stall, and no days
+/// are recorded as not attempted.
+#[test]
+fn an_oai_walk_whose_row_is_refused_fails_without_recording_days() {
+    use chrono::{SecondsFormat, Utc};
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    let empty = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+<responseDate>{now}</responseDate><error code="noRecordsMatch">none</error></OAI-PMH>"#
+    );
+    let walk = OaiWalk {
+        status: 200,
+        page: empty,
+        sets_stored: true,
+        subsets_done: false,
+    };
+    let (e, fake) = oai_walk(walk, |req| {
+        if req["op"] == "harvests.put" {
+            return Some(r#"{"ok":false,"kind":"invalid","error":"a refused row"}"#.into());
+        }
+        Some(json!({"ok": true, "result": {"written": 0, "inserted": 0}}).to_string())
+    });
+    let ops = fake.ops.lock().unwrap().clone();
+    let e = format!("{e:#}");
+    assert!(e.contains("a refused row"), "{e}");
+    assert!(!e.contains("stopped early"), "{e}");
+    assert_eq!(fake.count("harvests.put"), 1, "{ops:?}");
+    assert_eq!(fake.count("harvests.not_attempted"), 0, "{ops:?}");
 }
 
 /// An Atom fetch of three days whose `serve` never answers stops and fails
@@ -3823,6 +3911,10 @@ fn a_pull_and_a_forget_through_serve_leave_the_tables_a_direct_pull_leaves() {
         .upsert_records(&[deleted], since)
         .unwrap();
     let other = url.replace("127.0.0.1", "localhost");
+    // `since` lets the producer's older `harvested_at` through
+    // `times_within`; the cursor's `pulled_at` is checked against the run's
+    // own start below.
+    let start = chrono::Utc::now();
     same_tables_direct_and_through_serve(dir.path(), Some(since), |db, writes| {
         let mut w = FetchWriter::new(writes.clone());
         for source in [&url, &other] {
@@ -3833,7 +3925,22 @@ fn a_pull_and_a_forget_through_serve_leave_the_tables_a_direct_pull_leaves() {
         assert!(w.stream_forget(db, &url).unwrap());
         w.counts()
     });
+    let end = chrono::Utc::now();
     let path = dir.path().join("direct.db");
+    let served = dir.path().join("serve").join("f.db");
+    for db in [&path, &served] {
+        let pulled: String = Connection::open(db)
+            .unwrap()
+            .query_row("SELECT pulled_at FROM stream_cursors", [], |r| r.get(0))
+            .unwrap();
+        let at = chrono::DateTime::parse_from_rfc3339(&pulled).unwrap();
+        let slack = chrono::Duration::seconds(1);
+        assert!(
+            at >= start - slack && at <= end + slack,
+            "{}: pulled_at {pulled} not in {start}..{end}",
+            db.display()
+        );
+    }
     assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 1500);
     assert_eq!(scalar(&path, "SELECT count(*) FROM stream_cursors"), 1);
     assert_eq!(
@@ -3852,7 +3959,6 @@ fn a_pull_and_a_forget_through_serve_leave_the_tables_a_direct_pull_leaves() {
             .unwrap()
     };
     assert_eq!(harvested(&path), harvested(&producer));
-    let served = dir.path().join("serve").join("f.db");
     assert_eq!(harvested(&served), harvested(&producer));
 }
 
