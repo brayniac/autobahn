@@ -144,10 +144,15 @@ pub fn is_antigravity(agent: &str) -> bool {
     agent.eq_ignore_ascii_case("antigravity") || agent.eq_ignore_ascii_case("agy")
 }
 
-/// The list last fetched, with when it was fetched. An empty list is a fetch
+/// A read of `agy models`, with when it happened. An empty list is a read
 /// that returned nothing, kept so that a machine with no `agy` is asked
 /// again no sooner than [`RETRY_AFTER`].
-static LIST: OnceLock<Mutex<Option<(Instant, Vec<Model>)>>> = OnceLock::new();
+struct Fetched {
+    at: Instant,
+    list: Vec<Model>,
+}
+
+static LIST: OnceLock<Mutex<Option<Fetched>>> = OnceLock::new();
 
 /// The model id to record for a session of agent `agent` that gave `model`.
 ///
@@ -176,17 +181,30 @@ pub async fn model_id(agent: &str, model: &str) -> String {
     }
 }
 
-/// agy's model list, fetched at most once per [`TTL`] per process.
+/// agy's model list, fetched at most once per [`TTL`] per process. A tool
+/// call must not fail because of this cache, so a poisoned lock is taken
+/// as-is.
 async fn models() -> Vec<Model> {
     let slot = LIST.get_or_init(Default::default);
-    if let Some((at, list)) = slot.lock().unwrap().as_ref() {
-        let after = if list.is_empty() { RETRY_AFTER } else { TTL };
-        if at.elapsed() < after {
-            return list.clone();
+    {
+        let cached = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(fetched) = cached.as_ref() {
+            let after = if fetched.list.is_empty() {
+                RETRY_AFTER
+            } else {
+                TTL
+            };
+            if fetched.at.elapsed() < after {
+                return fetched.list.clone();
+            }
         }
     }
     let list = fetch().await;
-    *slot.lock().unwrap() = Some((Instant::now(), list.clone()));
+    let fetched = Fetched {
+        at: Instant::now(),
+        list: list.clone(),
+    };
+    *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(fetched);
     list
 }
 

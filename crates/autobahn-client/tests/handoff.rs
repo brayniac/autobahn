@@ -935,11 +935,13 @@ fn codex_meta_model(model: &str) -> Value {
 
 /// A stand-in `agy` that prints rows in the shape `agy models` prints them
 /// (captured 2026-12-19): one `<id>\t<display name>` line per model on
-/// stdout, and nothing else. One row is invented, so that a run on a machine
-/// with a real agy cannot pass on that machine's own list.
+/// stdout. It counts the times it was asked, and one row is invented, so
+/// that a run on a machine with a real agy cannot pass on that machine's own
+/// list.
 const FAKE_AGY: &str = concat!(
     "#!/bin/sh\n",
     "[ \"$1\" = models ] || exit 1\n",
+    "printf 'x\\n' >> \"$(dirname \"$0\")/asked\"\n",
     "printf 'gemini-4-hydrogen-high\tGemini Hydrogen (High)\\n'\n",
     "printf 'gemini-4-neon-high\tGemini Neon (High)\\n'\n",
     "printf 'tungsten-x9-high\tTungsten X9 (High)\\n'\n",
@@ -1022,6 +1024,10 @@ async fn an_agy_session_records_the_model_id_not_the_name_agy_shows() {
         .map(|data| data["agent"]["agent"].clone())
         .collect();
     assert_eq!(agents, vec![json!("antigravity"); claimed.len()]);
+    // and agy was asked for its list once for the session, not once per call
+    // that named a model: four of these rounds named one by name.
+    let asked = std::fs::read_to_string(bin.path().join("asked")).unwrap();
+    assert_eq!(asked.lines().count(), 1);
 }
 
 /// Make an uncommitted change on a task branch in alice's clone and return
