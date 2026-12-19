@@ -899,11 +899,12 @@ pub struct PullReport {
 
 /// Pull pages from `<source>/stream` after the stored cursor until the
 /// producer reports no more rows, applying each page with
-/// [`FetchWriter::stream_apply`]: in one transaction when writing
-/// directly, and through `serve` in requests of at most 1,000 papers or
-/// 1 MiB, the cursor in the last. An error leaves the pages applied so
-/// far, and their cursor, in place; papers of the page it stopped in may
-/// be stored, with the cursor before them.
+/// [`FetchWriter::stream_apply`]: in one transaction with
+/// [`Target::Direct`] (`RESEARCHER_WRITES=direct`), and otherwise in
+/// requests of at most 1,000 papers or 1 MiB, the cursor in the last, also
+/// when no `serve` listens and each is written directly. An error leaves
+/// the pages applied so far, and their cursor, in place; papers of the
+/// page it stopped in may be stored, with the cursor before them.
 ///
 /// Fails without applying the page if the producer's id differs from the
 /// one stored with the cursor (its database was created again, or another

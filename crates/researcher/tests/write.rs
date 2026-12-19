@@ -2886,9 +2886,13 @@ fn a_stream_request_refused_until_retry_for_leaves_the_cursor_and_is_pulled_agai
         })
     };
     let (path, _listener) = fetch_db(dir.path(), Some(hook));
+    // A reply timeout well past retry_for, so that on a loaded machine an
+    // attempt that is slow to be answered still ends with serve's refusal,
+    // not with no reply; either way the write fails.
     let retry_for = Duration::from_secs(1);
     let retry = Retry {
         retry_for,
+        reply_timeout: Duration::from_secs(30),
         ..short_retry()
     };
     let mut db = Db::open(&path).unwrap();
@@ -2896,7 +2900,7 @@ fn a_stream_request_refused_until_retry_for_leaves_the_cursor_and_is_pulled_agai
     let t = std::time::Instant::now();
     let e = researcher::stream::pull(&mut db, &plan).unwrap_err();
     let took = t.elapsed();
-    assert!(format!("{e:#}").contains("database"), "{e:#}");
+    assert!(format!("{e:#}").contains("stream.apply"), "{e:#}");
     assert!(took >= retry_for, "gave up after {took:?}");
     // The first request's papers are stored; the cursor is not.
     assert_eq!(scalar(&path, "SELECT count(*) FROM papers"), 1000);

@@ -439,7 +439,10 @@ pub struct AtomFetchReport {
 /// Already-`Final` days in `harvests` and any `(set, day)` in `plan.skip_days`
 /// are skipped without sending a request. A day that fails is recorded as
 /// incomplete and the run moves on, except on [`Unreachable`], which aborts
-/// the run and records remaining older set-days with [`Db::record_not_attempted`].
+/// the run and records remaining older set-days with
+/// [`Db::record_not_attempted`]. A write that used up its retries ends the
+/// walk in the same way, and the run then fails, as in
+/// [`crate::harvest::run_fetch`].
 pub fn run_atom_fetch(
     db: &mut Db,
     harvester: &AtomHarvester,

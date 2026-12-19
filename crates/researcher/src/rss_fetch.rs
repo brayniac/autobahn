@@ -413,7 +413,8 @@ fn rss_fetch_to(
         }
     }
 
-    // Build non-destructive PaperUpsert rows and persist them in one transaction.
+    // Build non-destructive PaperUpsert rows and persist them: in requests of
+    // at most 1,000 papers or 1 MiB, unless the writes are direct.
     let mut upserts = Vec::with_capacity(order.len());
     let mut fallback_ids: HashSet<String> = HashSet::new();
     for id in &order {

@@ -623,7 +623,8 @@ pub const SET_LIST_MAX_AGE: chrono::Duration = chrono::Duration::hours(24);
 /// Harvest every day in the plan that needs it. The days are walked from
 /// `--until` back to `--from`, newest first, so that a run stopped early leaves
 /// the newest days done. A day that fails is recorded as incomplete and the run
-/// moves on, except on [`Unreachable`], which ends the run. A run ended that
+/// moves on, except on [`Unreachable`], which ends the run, and a write
+/// that used up its retries (below), which fails it. A run ended that
 /// way writes a row with zero attempts for each set on each day from `--from`
 /// to the day it stopped at that has none ([`Db::record_not_attempted`]), so
 /// that the next run's default `--from` reaches them. The day whose
@@ -649,8 +650,12 @@ pub const SET_LIST_MAX_AGE: chrono::Duration = chrono::Duration::hours(24);
 /// `noRecordsMatch` (a weekend), the set's day is recorded complete, as of
 /// that page's `responseDate`, with no subset rows, and no subset is
 /// requested. A cached `noRecordsMatch` is first retried, as in
-/// [`Harvester::harvest_slot`]. If it has records, they are stored and the subsets are
-/// harvested as usual.
+/// [`Harvester::harvest_slot`]. If it has records, they are stored and the
+/// subsets are harvested as usual.
+///
+/// Once a write has used up its retries ([`FetchWriter::retries_used_up`]),
+/// `serve` is taken as stalled: the walk stops as on [`Unreachable`], the
+/// rows written after that have one attempt each, and the run fails.
 pub fn run_fetch(
     db: &mut Db,
     harvester: &Harvester,

@@ -82,10 +82,12 @@ enum Command {
     /// `submitted`, and `comments` columns are preserved on upsert.
     ///
     /// Pulling: requests <URL>/stream after the cursor stored for that URL
-    /// until the producer reports no more rows. Each page is applied in one
-    /// transaction together with the new cursor, so an interrupted pull
-    /// resumes where it stopped. The harvest options below (--set, --until,
-    /// a date --from, ...) do not apply to a pull.
+    /// until the producer reports no more rows. A page is written in parts
+    /// of at most 1,000 papers or 1 MiB, the new cursor with the last part
+    /// (one transaction with RESEARCHER_WRITES=direct), so an interrupted
+    /// pull resumes after the last page whose cursor was stored, and writes
+    /// again any papers of the page it stopped in. The harvest options below
+    /// (--set, --until, a date --from, ...) do not apply to a pull.
     ///
     /// Harvesting (OAI-PMH, `--source oai` or default):
     /// Works one datestamp day at a time (the day a record last changed, which

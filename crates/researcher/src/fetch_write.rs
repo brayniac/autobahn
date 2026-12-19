@@ -3,14 +3,16 @@
 //! retry rule, or directly when no `serve` listens or the one listening
 //! cannot take them.
 //!
-//! Through `serve`, a write of rows is split into requests of at most
-//! [`write::SPLIT_ROWS`] rows or [`write::SPLIT_BYTES`] of JSON
-//! ([`write::split`]), each written in its own transaction. Each caller
-//! writes its completion record after its rows, as before: a page's
-//! `harvests` row after its papers, and a stream page's cursor only with
-//! its last request. A run that stops between requests leaves papers with
-//! no harvest row or cursor, which the next fetch writes again. With
-//! [`Target::Direct`] nothing is split: each call is one transaction.
+//! Unless the target is [`Target::Direct`] (`RESEARCHER_WRITES=direct`), a
+//! write of rows is split into requests of at most [`write::SPLIT_ROWS`]
+//! rows or [`write::SPLIT_BYTES`] of JSON ([`write::split`]), each written
+//! in its own transaction: through `serve`, or directly when no `serve`
+//! listens or it cannot take them. Each caller writes its completion record
+//! after its rows, as before: a page's `harvests` row after its papers, and
+//! a stream page's cursor only with its last request. A run that stops
+//! between requests leaves papers with no harvest row or cursor, which the
+//! next fetch writes again. With [`Target::Direct`] nothing is split: each
+//! call is one transaction.
 
 use anyhow::{Result, bail};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
@@ -82,8 +84,9 @@ impl FetchWriter {
         }
     }
 
-    /// `rows` as the requests they go in: split through `serve`, whole
-    /// when writing directly.
+    /// `rows` as the requests they go in: whole for [`Target::Direct`],
+    /// otherwise split, also when each request is then written directly
+    /// because no `serve` listens.
     fn runs<'a, T: Serialize>(&self, rows: &'a [T]) -> Vec<&'a [T]> {
         match self.client.target() {
             Target::Direct => vec![rows],
