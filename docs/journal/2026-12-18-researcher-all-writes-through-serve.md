@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-18
 updated: 2026-12-18
 task: AB-1530
@@ -664,8 +664,61 @@ tests gained a deleted paper, a paper with an older `harvested_at` and one
 whose stored submission date an RSS fallback must keep. No test covers the
 write counts logged by a run that fails.
 
+Correction (AB-1629): the paper with an older `harvested_at` made the pull
+test take its time window from an hour back, so after the second review the
+mutation "`pulled_at` an hour early" no longer failed it, and three
+mutations of `write_or_stop!` in `run_days` (`src/harvest.rs`) survived.
+See task 6.
+
+## Task 6: documentation (AB-1629)
+
+The README section "Verdicts written through serve" became "Writes through
+serve": the commands that write through `serve` (`fetch`, `match judge`,
+`match digest`, `match post`, `match feedback`, `run start` and
+`run finish`), the retry rule, `RESEARCHER_WRITES` for all of them, and a
+subsection "Judge claims and the judge lock". The daily and backfill
+sections no longer say a second judge always fails on `<db>.judge-lock`: a
+judge with claims holds it shared, one without holds it exclusive, and only
+a judge without claims meets the lock. The "Upgrading" section gained the
+upgrade paragraph: `researcher-serve` restarted by the package, an older
+judge still holding the lock exclusive, the 60 s probe wait while `serve`
+is stopped. `match judge --help` (`src/main.rs`), the comments of
+`researcher-serve.service` and `researcher-daily.service`, the header of
+`scripts/backfill.sh` and sections 1 and 5 of `design-realtime.md` say the
+same. The last two had said the judge lock keeps two judges from judging
+one pair; claims make that rare, and the first verdict is kept
+(`write::upsert`).
+
+Leftovers from the review of PR #248: the design's guard against a late
+`stream.apply` compares the cursor the page started from (the pull's
+starting cursor would refuse every page after the first), and the doc
+comment of `FetchWriter::record_not_attempted` (`src/fetch_write.rs`) says
+it splits by set days, not through `FetchWriter::runs`.
+
+Tests (`tests/write.rs`), each seen red under its mutation, applied by a
+script and reverted:
+
+- `a_pull_and_a_forget_through_serve_leave_the_tables_a_direct_pull_leaves`
+  checks `stream_cursors.pulled_at` in both databases against the run's own
+  start, and keeps the producer's older `harvested_at`. Mutation:
+  `stream_apply` sends `at(now - 1 h)`.
+- `an_oai_walk_stopped_by_any_write_records_the_days_not_attempted` gained
+  two cases: the whole-set first page answers 404 (`Unreachable`), and both
+  subsets of each day are stored complete, so the run writes only each
+  set-day's own row. Mutations: the `Unreachable` probe's row, or the row
+  of a complete set-day, written with `?` instead of `write_or_stop!`; each
+  fails its case on "stopped early".
+- `an_oai_walk_whose_row_is_refused_fails_without_recording_days` (new):
+  `serve` answers `invalid` to `harvests.put`; the run fails with that
+  error after one request and sends no `harvests.not_attempted`. Mutation:
+  the macro's `if !w.retries_used_up() { return Err(e); }` removed, so the
+  refusal counts as a stall.
+
+All six tasks are merged. Tasks 1 and 2 were released in researcher 0.9.7
+(autobahn 0.1.32); tasks 3 to 6 are not released.
+
 ## Left to do
 
-- Implementation task 6 in the design.
-- After task 1 ships, count `database is locked` over 7 days before and
-  after, as the design's "Showing it works" says.
+- Release tasks 3 to 6, and install the release.
+- Once it is installed, count `database is locked` over 7 days before and after, as
+  the design's "Showing it works" says.
