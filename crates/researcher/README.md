@@ -923,16 +923,15 @@ database is upgraded to schema version 9, its existing rows are numbered in
 
 Unless started with `--read-only`, `serve` listens on a Unix socket at
 `<db>.write.sock` beside the database (the path with symlinks resolved), with
-mode 0600. The socket is not reachable from the LAN. Every command a timer
-runs writes through it: `fetch` (OAI-PMH, RSS, Atom, a pull from another
-instance, and the cursor `fetch --restart` forgets), `match judge` (its
-verdicts and its `runs` row), `match digest` (the pairs it records),
-`match post` (its `posted` rows), `match feedback` (the answers) and
-`run start` and `run finish`. `serve` writes each request in one
-transaction on its one read-write connection, so these commands do not
-meet `database is locked` from each other. Run them as the user `serve`
-runs as (`researcher` for the package): a socket the user may not open
-fails the write. The design is
+mode 0600. The socket is not reachable from the LAN. Every command a timer runs
+writes through it: `fetch` (OAI-PMH, RSS, Atom, a pull from another instance,
+and the cursor `fetch --restart` forgets), `match judge` (its verdicts and its
+`runs` row), `match digest` (the pairs it records), `match post` (its `posted`
+rows), `match feedback` (the answers) and `run start` and `run finish`. `serve`
+writes each request in one transaction on its one read-write connection, so the
+writes of these commands do not contend with each other for the database's write
+lock. Run them as the user `serve` runs as (`researcher` for the package): a
+socket the user may not open fails the write. The design is
 [docs/design-serve-writes.md](docs/design-serve-writes.md), which extends
 [docs/design-write-api.md](docs/design-write-api.md).
 
