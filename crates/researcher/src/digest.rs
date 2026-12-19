@@ -954,6 +954,283 @@ mod tests {
         assert!(pending(&db, "m").unwrap().is_empty(), "recorded");
     }
 
+    /// A database file with one weak flag, in a directory with a short
+    /// path (a socket path is limited to 104 bytes on macOS).
+    fn flagged_db() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::Builder::new()
+            .prefix("rd")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let path = dir.path().join("r.db");
+        let db = Db::open(&path).unwrap();
+        paper(&db, "1", "2026-12-02T00:00:00Z", "One");
+        judged(&db, "1", "a", "h1", "weak", "2026-12-04T00:00:00Z");
+        (dir, path)
+    }
+
+    fn digested(path: &Path) -> i64 {
+        Db::open(path)
+            .unwrap()
+            .conn
+            .query_row("SELECT count(*) FROM digested", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// A listener on `path` whose `digested.record` calls `hook` before it
+    /// commits, with the hook's call count.
+    fn listener(
+        path: &Path,
+        hook: impl Fn(usize) -> rusqlite::Result<()> + Send + Sync + 'static,
+    ) -> (
+        write::Listener,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let hook: write::Hook = Arc::new(move |op| {
+            if op != "digested.record" {
+                return Ok(());
+            }
+            hook(counted.fetch_add(1, Ordering::SeqCst))
+        });
+        let l = write::Listener::start_with(
+            path,
+            write::Settings {
+                before_commit: Some(hook),
+                ..write::Settings::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        (l, calls)
+    }
+
+    fn sqlite(code: std::os::raw::c_int) -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            Some("refused by the test".into()),
+        )
+    }
+
+    fn through(l: &write::Listener, retry: write::Retry) -> Target {
+        Target::Serve(write::Serve {
+            socket: l.socket().to_path_buf(),
+            retry,
+        })
+    }
+
+    fn retry(reply_ms: u64, first_wait_ms: u64, retry_for_ms: u64) -> write::Retry {
+        write::Retry {
+            retry_for: std::time::Duration::from_millis(retry_for_ms),
+            reply_timeout: std::time::Duration::from_millis(reply_ms),
+            first_wait: std::time::Duration::from_millis(first_wait_ms),
+            max_wait: std::time::Duration::from_millis(first_wait_ms * 4),
+        }
+    }
+
+    /// Through serve the files are written, then the rows; `ok` keeps both.
+    #[test]
+    fn a_digest_through_serve_writes_its_files_then_its_rows() {
+        let (dir, path) = flagged_db();
+        let (l, calls) = listener(&path, |_| Ok(()));
+        let out = dir.path().join("out/d.md");
+        let writes = through(&l, retry(20_000, 50, 20_000));
+        let f = run(
+            &mut Db::open(&path).unwrap(),
+            "m",
+            Some(&out),
+            true,
+            false,
+            Utc::now(),
+            &writes,
+        )
+        .unwrap();
+        assert_eq!(f.len(), 1);
+        assert!(out.exists() && dir.path().join("out/a/d.md").exists());
+        assert_eq!(digested(&path), 1);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A refusal that wrote nothing (`invalid`) removes the files. Red with
+    /// the files kept on every error.
+    #[test]
+    fn a_digest_refused_invalid_removes_its_files() {
+        let (dir, path) = flagged_db();
+        let (l, _) = listener(&path, |_| Err(sqlite(rusqlite::ffi::SQLITE_CONSTRAINT)));
+        let out = dir.path().join("d.md");
+        let writes = through(&l, retry(20_000, 50, 20_000));
+        let e = run(
+            &mut Db::open(&path).unwrap(),
+            "m",
+            Some(&out),
+            true,
+            false,
+            Utc::now(),
+            &writes,
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("(invalid)"), "{e:#}");
+        assert!(!out.exists() && !dir.path().join("a/d.md").exists());
+        assert_eq!(digested(&path), 0);
+    }
+
+    /// A write held past every attempt's reply timeout: the outcome is
+    /// unknown, so the files are kept and the command fails; the rows land
+    /// once the write is let go. Red with the files removed on every error.
+    #[test]
+    fn a_digest_whose_write_times_out_keeps_its_files() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (dir, path) = flagged_db();
+        let release = Arc::new(AtomicBool::new(false));
+        let held = release.clone();
+        let (l, _) = listener(&path, move |_| {
+            while !held.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(())
+        });
+        let out = dir.path().join("d.md");
+        let writes = through(&l, retry(300, 50, 1_500));
+        let e = run(
+            &mut Db::open(&path).unwrap(),
+            "m",
+            Some(&out),
+            false,
+            false,
+            Utc::now(),
+            &writes,
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("files are kept"), "{e:#}");
+        assert!(out.exists());
+        release.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while digested(&path) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the held write never landed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// The first attempt times out and the retry is refused `invalid`: the
+    /// first may still have been written, so the files are kept. Red with
+    /// the unknown outcome of an earlier attempt forgotten.
+    #[test]
+    fn a_refusal_after_a_timed_out_attempt_keeps_the_files() {
+        let (dir, path) = flagged_db();
+        let (l, calls) = listener(&path, |n| {
+            if n == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+            }
+            Err(sqlite(rusqlite::ffi::SQLITE_CONSTRAINT))
+        });
+        let out = dir.path().join("d.md");
+        // Attempt 1 times out at 0.3 s; serve refuses it at about 1 s; the
+        // retry starts at about 2.3 s and is refused at once.
+        let writes = through(&l, retry(300, 2_000, 2_500));
+        let e = run(
+            &mut Db::open(&path).unwrap(),
+            "m",
+            Some(&out),
+            false,
+            false,
+            Utc::now(),
+            &writes,
+        )
+        .unwrap_err();
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("(invalid)") && e.contains("files are kept"),
+            "{e}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(out.exists());
+        assert_eq!(digested(&path), 0);
+    }
+
+    /// Every attempt refused `database` until the retries run out: nothing
+    /// was recorded, which is a definite refusal, so the files are removed
+    /// and the command fails. Red with retries used up taken as an unknown
+    /// outcome.
+    #[test]
+    fn a_digest_refused_database_until_its_retries_run_out_removes_its_files() {
+        let (dir, path) = flagged_db();
+        let (l, calls) = listener(&path, |_| Err(sqlite(rusqlite::ffi::SQLITE_BUSY)));
+        let out = dir.path().join("d.md");
+        let writes = through(&l, retry(20_000, 50, 1_000));
+        let t = std::time::Instant::now();
+        let e = run(
+            &mut Db::open(&path).unwrap(),
+            "m",
+            Some(&out),
+            false,
+            false,
+            Utc::now(),
+            &writes,
+        )
+        .unwrap_err();
+        assert!(t.elapsed() >= std::time::Duration::from_millis(1000));
+        assert!(format!("{e:#}").contains("(database)"), "{e:#}");
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) > 1);
+        assert!(!out.exists());
+        assert_eq!(digested(&path), 0);
+    }
+
+    /// A digest of more than 20,000 pairs through serve fails before it
+    /// writes a file, and says to run it with `RESEARCHER_WRITES=direct`.
+    /// Red with the check moved after the files are written.
+    #[test]
+    fn a_digest_over_the_row_limit_writes_no_file() {
+        let (dir, path) = flagged_db();
+        {
+            let mut db = Db::open(&path).unwrap();
+            let tx = db.conn.transaction().unwrap();
+            for i in 0..MAX_DIGEST_ROWS {
+                let id = format!("2612.{i:05}");
+                tx.execute(
+                    "INSERT INTO papers (id, datestamp, submitted, primary_category, title,
+                                         authors, harvested_at)
+                     VALUES (?1, '2026-12-01', '2026-12-02T00:00:00Z', 'cs.DC', 'P', 'A', 'x')",
+                    params![id],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO judgements VALUES (?1, 'a', 'm', 'h1', 'weak', '[]', 'r', 1.0,
+                                                    '2026-12-04T00:00:00Z', NULL)",
+                    params![id],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let (l, calls) = listener(&path, |_| Ok(()));
+        let out = dir.path().join("d.md");
+        let writes = through(&l, retry(20_000, 50, 20_000));
+        let e = run(
+            &mut Db::open(&path).unwrap(),
+            "m",
+            Some(&out),
+            true,
+            false,
+            Utc::now(),
+            &writes,
+        )
+        .unwrap_err();
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("20001 flags") && e.contains("RESEARCHER_WRITES=direct"),
+            "{e}"
+        );
+        assert!(!out.exists());
+        assert!(!dir.path().join("a").exists());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn render_puts_strong_papers_first_and_groups_weak_ones() {
         let flag = |id: &str, profile: &str, verdict: &str, problem: &str, title: &str| Flag {

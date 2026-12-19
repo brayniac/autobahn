@@ -1751,6 +1751,45 @@ mod tests {
         }
     }
 
+    /// A digest waits for another digest run's lock: it gets the lock once
+    /// the other drops it, and fails with the usual error once the wait has
+    /// passed. Red with `lock_runs_waiting` not waiting (the first thread
+    /// fails at once) or stopping before the wait ends.
+    #[test]
+    fn a_digest_waits_for_the_digest_lock() {
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("r.db");
+        std::fs::write(&db, b"").unwrap();
+        let first = lock_runs(&db, "digest").unwrap();
+        let waiter = {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                let t = Instant::now();
+                let lock = lock_runs_waiting(&db, "digest", Duration::from_secs(10));
+                (lock.map(drop), t.elapsed())
+            })
+        };
+        sleep(Duration::from_millis(500));
+        drop(first);
+        let (got, waited) = waiter.join().unwrap();
+        got.unwrap();
+        assert!(waited >= Duration::from_millis(450), "{waited:?}");
+
+        let _held = lock_runs(&db, "digest").unwrap();
+        let wait = Duration::from_millis(1500);
+        let t = Instant::now();
+        let e = lock_runs_waiting(&db, "digest", wait).unwrap_err();
+        let took = t.elapsed();
+        assert!(took >= wait, "gave up after {took:?}");
+        assert!(took < wait + Duration::from_secs(2), "{took:?}");
+        assert!(
+            e.to_string()
+                .starts_with("another digest run is using this database"),
+            "{e}"
+        );
+    }
+
     #[test]
     fn shared_judge_locks_exclude_only_an_exclusive_one() {
         let dir = tempfile::tempdir().unwrap();

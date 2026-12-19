@@ -582,8 +582,13 @@ struct Setup {
 }
 
 impl Setup {
+    /// In a directory with a short path: macOS limits a socket path to 104
+    /// bytes, and its default temporary directory is long.
     fn new() -> Setup {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("ra")
+            .tempdir_in("/tmp")
+            .unwrap();
         let path = dir.path().join("r.db");
         Db::open(&path).unwrap();
         Setup {
@@ -3998,4 +4003,368 @@ fn a_ref_write_blocked_past_the_busy_timeout_is_retried() {
     });
     assert_eq!((r.created, r.failed), (1, 0));
     assert_eq!(s.task_ref(FIVE[0], "scheduler").as_deref(), Some("SCHED-1"));
+}
+
+// --- Writes through serve (docs/design-serve-writes.md, task 4) ---
+
+use researcher::write::{
+    self as wr, Hook, Inserted, Listener, Retry, Sent, Serve, Settings, Target,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Retry timings for these tests: an attempt waits `reply` for its reply,
+/// retries wait 50 ms doubling to 200 ms, and a write is retried for
+/// `retry_for`.
+fn retry(reply: Duration, retry_for: Duration) -> Retry {
+    Retry {
+        retry_for,
+        reply_timeout: reply,
+        first_wait: Duration::from_millis(50),
+        max_wait: Duration::from_millis(200),
+    }
+}
+
+fn through(listener: &Listener, retry: Retry) -> Target {
+    Target::Serve(Serve {
+        socket: listener.socket().to_path_buf(),
+        retry,
+    })
+}
+
+/// A listener on `s`'s database whose writes call `hook` before they
+/// commit.
+fn listener(s: &Setup, hook: Option<Hook>) -> Listener {
+    Listener::start_with(
+        &s.path,
+        Settings {
+            before_commit: hook,
+            ..Settings::default()
+        },
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// The operations a listener's hook saw, in order.
+type Seen = Arc<Mutex<Vec<(String, Instant)>>>;
+
+/// A hook that records each operation, and holds a write of `op` until
+/// `release` is set.
+fn holding(op: &'static str) -> (Hook, Seen, Arc<AtomicBool>) {
+    let seen: Seen = Arc::default();
+    let release = Arc::new(AtomicBool::new(false));
+    let hook: Hook = {
+        let (seen, release) = (seen.clone(), release.clone());
+        Arc::new(move |o| {
+            seen.lock().unwrap().push((o.to_string(), Instant::now()));
+            if o == op {
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Ok(())
+        })
+    };
+    (hook, seen, release)
+}
+
+fn ops(seen: &Seen) -> Vec<String> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .map(|(o, _)| o.clone())
+        .collect()
+}
+
+fn posted_count(s: &Setup) -> i64 {
+    s.conn()
+        .query_row("SELECT count(*) FROM posted", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn post_plan(writes: Target, deadline: Option<Instant>, ref_retry_for: Duration) -> PostPlan {
+    PostPlan {
+        writes,
+        deadline,
+        ref_retry_for,
+        ..plan("2026-12-15")
+    }
+}
+
+/// Every `posted` row of a run is written by serve, and a second run
+/// creates no task again. Red with `PostWrites::insert_row` writing
+/// directly.
+#[test]
+fn match_post_writes_every_posted_row_through_serve() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00002", "gpukern", "strong", "2026-12-16");
+    let (hook, seen, _release) = holding("none");
+    let l = listener(&s, Some(hook));
+    let plan = post_plan(
+        through(&l, retry(Duration::from_secs(20), Duration::from_secs(60))),
+        None,
+        post::REF_RETRY_FOR,
+    );
+    let r = post_at(&s, &fake, &plan, t0());
+    assert_eq!((r.created, r.failed), (2, 0));
+    assert_eq!(r.writes.direct, 0, "{:?}", r.writes);
+    assert_eq!(r.writes.via_serve, 6, "{:?}", r.writes);
+    let mut seen = ops(&seen);
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            "posted.insert",
+            "posted.insert",
+            "posted.prepare",
+            "posted.prepare",
+            "posted.set_task_ref",
+            "posted.set_task_ref"
+        ]
+    );
+    assert!(s.task_ref("2612.00001", "scheduler").is_some());
+    assert!(s.task_ref("2612.00002", "gpukern").is_some());
+    // A later run creates nothing again.
+    let r = post_at(&s, &fake, &plan, t0() + TimeDelta::hours(1));
+    assert_eq!(r.created, 0);
+    assert_eq!(fake.calls("create_task").len(), 2);
+}
+
+/// A listener that stops answering after `posted.prepare`: the pair whose
+/// `create_task` ran gets its full `set_task_ref` retry, past the deadline,
+/// and no other pair starts after the deadline. Red with the task ref's
+/// write bounded by the deadline (it ends at about 1 s, not 3 s).
+#[test]
+fn the_task_ref_gets_its_full_retry_past_the_deadline() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00002", "scheduler", "weak", "2026-12-16");
+    s.flag("2612.00003", "gpukern", "strong", "2026-12-16");
+    let (hook, seen, release) = holding("posted.set_task_ref");
+    let l = listener(&s, Some(hook));
+    let ref_retry_for = Duration::from_secs(3);
+    let start = Instant::now();
+    let plan = post_plan(
+        through(
+            &l,
+            retry(Duration::from_millis(300), Duration::from_secs(60)),
+        ),
+        Some(start + Duration::from_secs(1)),
+        ref_retry_for,
+    );
+    let r = post::run_post(&mut s.db(), || Ok(fake.client()), &plan, t0).unwrap();
+    let took = start.elapsed();
+    release.store(true, Ordering::SeqCst);
+    assert!(
+        took >= ref_retry_for,
+        "the task ref was retried for {took:?}"
+    );
+    assert!(
+        took < ref_retry_for + Duration::from_secs(5),
+        "the run took {took:?}"
+    );
+    assert_eq!(fake.calls("create_task").len(), 1);
+    assert_eq!((r.created, r.failed, r.left), (0, 1, 2), "{r:?}");
+    let seen = ops(&seen);
+    assert_eq!(
+        seen,
+        ["posted.insert", "posted.prepare", "posted.set_task_ref"],
+        "no write of another pair"
+    );
+    assert_eq!(posted_count(&s), 1, "no other pair started");
+}
+
+/// A deadline that passes while the first pair's `create_task` runs: that
+/// pair is finished, no pair starts after it, and the run, on the direct
+/// path, prints how many pairs it left and has no error, so `match post`
+/// exits 0. Red with the pair-start check in `run_post` removed.
+#[test]
+fn a_run_past_its_deadline_starts_no_pair_and_exits_0() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00002", "scheduler", "weak", "2026-12-16");
+    s.flag("2612.00003", "gpukern", "strong", "2026-12-16");
+    fake.state.lock().unwrap().hold_create = true;
+    let held = fake.state.clone();
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(500);
+    std::thread::spawn(move || {
+        while held.lock().unwrap().holding == 0 || Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        held.lock().unwrap().hold_create = false;
+    });
+    let plan = post_plan(Target::Direct, Some(deadline), post::REF_RETRY_FOR);
+    let r = post::run_post(&mut s.db(), || Ok(fake.client()), &plan, t0).unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(700));
+    assert_eq!((r.created, r.failed, r.left), (1, 0, 2), "{r:?}");
+    assert_eq!(fake.calls("create_task").len(), 1);
+    assert!(s.task_ref("2612.00001", "scheduler").is_some());
+    assert_eq!(posted_count(&s), 1, "no pair started after the deadline");
+    let line = r.summary("m");
+    assert!(
+        line.ends_with("the run's deadline passed, leaving 2 pairs to a later run"),
+        "{line}"
+    );
+    assert_eq!(r.error(&fake.url), None, "exits 0");
+}
+
+/// A `posted.insert` that ends after the deadline: no `posted.prepare` is
+/// attempted after it, so the pair does not reach `create_task`, and it
+/// counts as left, not failed. Red with `PostWrites::prepare` not bounded
+/// by the deadline.
+#[test]
+fn no_prepare_is_attempted_after_the_deadline() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00002", "gpukern", "strong", "2026-12-16");
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(500);
+    let seen: Seen = Arc::default();
+    let hook: Hook = {
+        let seen = seen.clone();
+        Arc::new(move |o| {
+            seen.lock().unwrap().push((o.to_string(), Instant::now()));
+            if o == "posted.insert" {
+                std::thread::sleep(Duration::from_millis(1000));
+            }
+            Ok(())
+        })
+    };
+    let l = listener(&s, Some(hook));
+    let plan = post_plan(
+        through(&l, retry(Duration::from_secs(20), Duration::from_secs(60))),
+        Some(deadline),
+        post::REF_RETRY_FOR,
+    );
+    let r = post::run_post(&mut s.db(), || Ok(fake.client()), &plan, t0).unwrap();
+    assert_eq!(ops(&seen), ["posted.insert"]);
+    assert!(seen.lock().unwrap()[0].1 < deadline);
+    assert_eq!(fake.calls("create_task").len(), 0);
+    assert_eq!((r.created, r.failed, r.left), (0, 0, 2), "{r:?}");
+    assert_eq!(r.error(&fake.url), None);
+    // The pair's row is there with no task: a later run looks for it.
+    assert_eq!(s.task_ref("2612.00001", "scheduler"), None);
+    assert_eq!(posted_count(&s), 1);
+}
+
+/// `match feedback` against a listener that never answers: the run stops
+/// once its budget is spent, after one task. Red with the budget unchecked
+/// (the run then reads all five tasks, each write retried for 20 s).
+#[test]
+fn feedback_stops_once_its_budget_is_spent() {
+    let (s, fake) = five_posted();
+    for t in fake.tasks() {
+        fake.complete(&t.reference, &["relevant"], "Bears on it.");
+    }
+    let (hook, seen, release) = holding("feedback.record");
+    let l = listener(&s, Some(hook));
+    let budget = Duration::from_millis(1500);
+    let writes = through(
+        &l,
+        retry(Duration::from_millis(300), Duration::from_secs(20)),
+    );
+    let start = Instant::now();
+    let r = post::run_feedback(&mut s.db(), &mut fake.client(), t0(), writes, budget).unwrap();
+    let took = start.elapsed();
+    release.store(true, Ordering::SeqCst);
+    assert!(took >= budget, "{took:?}");
+    assert!(took < budget + Duration::from_secs(3), "{took:?}");
+    assert!(r.budget_spent, "{r:?}");
+    assert_eq!((r.read, r.failed, r.relevant), (1, 1, 0), "{r:?}");
+    assert_eq!(fake.calls("get_task").len(), 1);
+    assert_eq!(ops(&seen), ["feedback.record"]);
+    let e = r.error(&fake.url).unwrap();
+    assert!(e.contains("writes took"), "{e}");
+}
+
+/// A `posted.insert` and a `feedback.record` sent again after `serve`
+/// restarted, so its id cache is empty: the identical row is `same: true`
+/// and nothing is written twice; a differing row is `conflict`. Red with
+/// `posted_insert` or `feedback_record` answering a conflict for an
+/// identical row.
+#[test]
+fn a_replay_after_a_restart_is_same_and_a_different_row_is_a_conflict() {
+    let s = Setup::new();
+    let insert = json!({"paper_id": "2612.00001", "profile": "scheduler", "verdict": "weak",
+                        "prompt": "hash1", "posted_at": "2026-12-16T06:00:00Z"});
+    let set_ref = json!({"paper_id": "2612.00001", "profile": "scheduler",
+                         "task_ref": "SCHED-1", "verdict": "weak"});
+    let answer = json!({"paper_id": "2612.00001", "profile": "scheduler",
+                        "source": "lead", "answer": "relevant", "reason": "Bears on it.",
+                        "task_ref": "SCHED-1", "answered_at": "2026-12-16T07:00:00Z"});
+    let r = retry(Duration::from_secs(20), Duration::from_secs(20));
+    let send =
+        |l: &Listener, op: &str, args: &Value| wr::send(l.socket(), op, args, &r, &mut 0).unwrap();
+    let written = |sent: Sent| match sent {
+        Sent::Written(v) => Inserted::from_result(&v).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let first = listener(&s, None);
+    assert_eq!(
+        written(send(&first, "posted.insert", &insert)),
+        Inserted::New
+    );
+    assert!(matches!(
+        send(&first, "posted.set_task_ref", &set_ref),
+        Sent::Written(_)
+    ));
+    assert_eq!(
+        written(send(&first, "feedback.record", &answer)),
+        Inserted::New
+    );
+    first.stop();
+
+    let second = listener(&s, None);
+    // The insert's row now has a task ref: a replay of it is a conflict,
+    // so no second task is created for the pair.
+    assert!(matches!(
+        send(&second, "posted.insert", &insert),
+        Sent::Conflict(_)
+    ));
+    assert_eq!(
+        written(send(&second, "feedback.record", &answer)),
+        Inserted::Same
+    );
+    let mut other = answer.clone();
+    other["answer"] = json!("not-relevant");
+    match send(&second, "feedback.record", &other) {
+        Sent::Conflict(e) => assert!(e.contains("SCHED-1 already has an answer"), "{e}"),
+        o => panic!("{o:?}"),
+    }
+    // An insert replayed before its task ref was set is the same row.
+    let insert2 = json!({"paper_id": "2612.00002", "profile": "scheduler", "verdict": "weak",
+                         "prompt": "hash1", "posted_at": "2026-12-16T06:00:00Z"});
+    assert_eq!(
+        written(send(&second, "posted.insert", &insert2)),
+        Inserted::New
+    );
+    second.stop();
+    let third = listener(&s, None);
+    assert_eq!(
+        written(send(&third, "posted.insert", &insert2)),
+        Inserted::Same
+    );
+    let mut later = insert2.clone();
+    later["posted_at"] = json!("2026-12-16T06:30:00Z");
+    assert!(matches!(
+        send(&third, "posted.insert", &later),
+        Sent::Conflict(_)
+    ));
+    // A task ref another pair has is a conflict.
+    let taken = json!({"paper_id": "2612.00002", "profile": "scheduler",
+                       "task_ref": "SCHED-1", "verdict": "weak"});
+    assert!(matches!(
+        send(&third, "posted.set_task_ref", &taken),
+        Sent::Conflict(_)
+    ));
+    assert_eq!(posted_count(&s), 2);
+    assert_eq!(s.feedback().len(), 1);
 }
