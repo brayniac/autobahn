@@ -938,4 +938,67 @@ mod tests {
         );
         assert_eq!(parse_retry_after("soon"), None);
     }
+
+    /// A direct harvest whose `harvests` row cannot be committed fails the
+    /// day and leaves no row. Before the row was written in an explicit
+    /// transaction, the failed commit was dropped and the day passed.
+    #[test]
+    fn a_harvest_row_that_cannot_be_committed_fails_the_day() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/oai", listener.local_addr().unwrap());
+        let stamp = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let body = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <OAI-PMH xmlns=\"http://www.openarchives.org/OAI/2.0/\">\
+             <responseDate>{stamp}</responseDate>\
+             <request verb=\"ListRecords\">x</request>\
+             <error code=\"noRecordsMatch\">none</error></OAI-PMH>"
+        );
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                if h == "\r\n" || h.is_empty() {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/xml\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+
+        let mut db = Db::open_in_memory().unwrap();
+        // Refuse the commit of any transaction that wrote to `harvests`.
+        let touched = Arc::new(AtomicBool::new(false));
+        let t = touched.clone();
+        db.conn
+            .update_hook(Some(
+                move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+                    if table == "harvests" {
+                        t.store(true, Ordering::SeqCst);
+                    }
+                },
+            ))
+            .unwrap();
+        db.conn
+            .commit_hook(Some(move || touched.swap(false, Ordering::SeqCst)))
+            .unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let h = Harvester::new(&url, Duration::ZERO).unwrap();
+        let r = h.harvest_day(&mut db, "cs", day, false);
+        server.join().unwrap();
+        assert!(r.is_err(), "the day passed: {r:?}");
+        db.conn.commit_hook(None::<fn() -> bool>).unwrap();
+        assert_eq!(db.harvest_row("cs", day).unwrap(), None);
+    }
 }

@@ -740,7 +740,12 @@ impl Db {
         error: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        put_harvest(&self.conn, slot, day, records, skipped, as_of, error, now)?;
+        // An explicit transaction, so a failed commit is an error. In
+        // autocommit, `INSERT ... RETURNING` read with `query_row` commits
+        // when the statement is reset, and rusqlite drops that reset's error.
+        let tx = self.conn.unchecked_transaction()?;
+        put_harvest(&tx, slot, day, records, skipped, as_of, error, now)?;
+        tx.commit()?;
         Ok(())
     }
 
