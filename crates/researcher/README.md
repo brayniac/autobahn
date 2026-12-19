@@ -1193,25 +1193,25 @@ the same on a plain `fetch`.
 ../../target/release/researcher --db work.db fetch --from http://producer.example:8095
 ```
 
-It requests pages of 10,000 rows (`--page-size`) after the cursor it stored
-for that URL, 0 the first time, until the end line says no more rows remain.
-A page is written in parts of at most 1,000 papers or 1 MiB of JSON, each in
-its own transaction, and the new cursor is written with the last part; with
+It requests pages of 10,000 rows (`--page-size`) after the cursor it stored for
+that URL, 0 the first time, until the end line says no more rows remain. A page
+is written in parts of at most 1,000 papers or 1 MiB of JSON, each in its own
+transaction, and the new cursor is written with the last part; with
 `RESEARCHER_WRITES=direct` a page is one transaction. Each paper replaces the
 stored row of its id, its categories replace the stored ones, and deletions
-carry over. A page whose end line is missing is not applied. An interrupted
-pull resumes after the last page whose cursor was stored, without gaps. Papers
-of the page it stopped in may be stored with the cursor before them; the next
-pull writes them again. A pull with nothing new writes nothing. The consumer's
-`papers` and `paper_categories` rows equal the producer's in every column but `seq`: the consumer numbers rows by its own
-writes, so it could serve a stream in turn. The cursor is kept per URL in the
-`stream_cursors` table, so a new URL for the same producer starts again from
-0; applying the same rows again is harmless. The harvest options (`--set`,
-`--until`, a date `--from`, ...) do not apply to a pull, and a date `--from`
-or `--until` with a stream source is an error. A pull fills only `papers`
-and `paper_categories`; `stats` needs the harvest log, which a pull does not
-copy, so run it on the producer. Takes the same `<db>.fetch-lock` as a
-harvest.
+carry over. A page whose end line is missing is not applied. An interrupted pull
+resumes after the last page whose cursor was stored, without gaps. Papers of the
+page it stopped in may be stored with the cursor before them; the next pull
+writes them again. A pull with nothing new writes nothing. The consumer's
+`papers` and `paper_categories` rows equal the producer's in every column but
+`seq`: the consumer numbers rows by its own writes, so it could serve a stream
+in turn. The cursor is kept per URL in the `stream_cursors` table, so a new URL
+for the same producer starts again from 0; applying the same rows again is
+harmless. The harvest options (`--set`, `--until`, a date `--from`, ...) do not
+apply to a pull, and a date `--from` or `--until` with a stream source is an
+error. A pull fills only `papers` and `paper_categories`; `stats` needs the
+harvest log, which a pull does not copy, so run it on the producer. Takes the
+same `<db>.fetch-lock` as a harvest.
 
 The cursor is stored with the producer's id. A pull fails, and applies
 nothing, if the producer's id has changed (its database was created again)

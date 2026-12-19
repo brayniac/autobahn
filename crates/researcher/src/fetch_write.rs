@@ -183,8 +183,10 @@ impl FetchWriter {
     }
 
     /// `harvests.not_attempted`, or [`Db::record_not_attempted`] directly.
-    /// Split as [`FetchWriter::runs`] says, so that no request names more
-    /// than [`MAX_ROWS`] set days.
+    /// Unless the target is [`Target::Direct`], split by set days, so that
+    /// no request names more than [`MAX_ROWS`] of them: at most `MAX_ROWS`
+    /// sets a request, and as many days as keep sets times days within it.
+    /// With [`Target::Direct`], one transaction.
     pub fn record_not_attempted(
         &mut self,
         db: &mut Db,
