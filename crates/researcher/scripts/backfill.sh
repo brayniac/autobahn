@@ -25,11 +25,19 @@
 # that day's digest is still written, and no further day starts.
 #
 # A day whose judge or digest fails does not end the walk: the failure is
-# logged, the walk goes on, and the script exits 1 at the end. A judge that
-# fails because another judge run holds the lock ends the walk, since every
-# later day would fail the same way; its digest is still written. The lock
-# is released while each day's digest runs, so a daily run whose judge
-# starts in that gap ends the walk.
+# logged, the walk goes on, and the script exits 1 at the end.
+#
+# Each day's judge holds <db>.judge-lock: shared when the researcher serve
+# on the database takes claims, exclusive when it has none (no serve
+# listening, a serve that cannot take claims, or RESEARCHER_WRITES=direct).
+# Judges that hold it shared run at once, such as this walk beside the daily
+# run, and claim their pairs from serve. A judge that needs the lock
+# exclusive fails at its start while another judge holds it, and a judge
+# fails while another holds it exclusive. A day's judge that fails that way
+# ends the walk, since the later days would fail the same way while that
+# run lasts; its digest is still written. The lock is released while each
+# day's digest runs, so a judge without claims that starts in that gap ends
+# the walk.
 #
 # Output of the whole walk is appended to one log, $LOG_DIR/<SINCE>.log.
 # Run from anywhere; paths are relative to the directory above scripts/. URL, MODEL,
@@ -171,8 +179,9 @@ while true; do
     elif [ "$rc" -ne 0 ]; then
         echo "== match judge failed for $day"
         status=1
-        # Another judge run holds the lock: every later day would fail the
-        # same way.
+        # Another judge run holds the lock in a mode that excludes this one
+        # (exclusive, or at all when this one has no claims): the later days
+        # would fail the same way while it runs.
         if grep -q "another judge run is using this database" "$tmp"; then
             echo "== judge lock is held; stopping"
             stopped=1

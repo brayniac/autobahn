@@ -409,12 +409,24 @@ enum MatchCommand {
     /// listed in --labels. A pair already judged by this model with the
     /// current profile is skipped; editing a profile changes its prompt, so
     /// its pairs are judged again. Stops after 10 consecutive failed
-    /// requests. Takes a lock on <db>.judge-lock. If the environment
-    /// variable RESEARCHER_LLM_TOKEN is set and not blank, its trimmed value
-    /// is sent as a bearer token, as the inference gateway requires;
-    /// otherwise the contents of the instance's [judge] token_file, if set.
-    /// Against the default URL, the gateway, a run with no token fails
-    /// before its first request.
+    /// requests. If the environment variable RESEARCHER_LLM_TOKEN is set
+    /// and not blank, its trimmed value is sent as a bearer token, as the
+    /// inference gateway requires; otherwise the contents of the instance's
+    /// [judge] token_file, if set. Against the default URL, the gateway, a
+    /// run with no token fails before its first request.
+    ///
+    /// When the serve the run writes through answers its first request
+    /// (a refused connect is tried again for 60 s), the run takes claims
+    /// from it: each pair is claimed before its request, 512 pairs at a
+    /// time, and a pair another judge holds is judged after the rest, once
+    /// it is free, or skipped if that judge wrote it. The run fails if
+    /// those pairs stay held for an hour without their number falling.
+    /// With claims, the run holds <db>.judge-lock shared, so several judges
+    /// with claims run at once; without them (--writes direct, no serve
+    /// listening, or a serve that cannot take claims) it holds it
+    /// exclusive. The run fails at its start, with "another judge run is
+    /// using this database", when another judge holds the lock exclusive,
+    /// or when this run needs it exclusive and another judge holds it.
     Judge {
         #[command(flatten)]
         model: ModelArgs,
@@ -437,13 +449,15 @@ enum MatchCommand {
         /// --labels, pairs are taken in file order.
         #[arg(long)]
         limit: Option<usize>,
-        /// Where verdicts and the run's `runs` row are written. serve: in
-        /// batches through the `researcher serve` listening on
-        /// <db>.write.sock, retried for up to 10 minutes while serve is
-        /// busy, and written directly when no serve listens or the one
-        /// listening cannot take them; each write is decided on its own.
-        /// direct: each verdict on this process's own connection. Default:
-        /// RESEARCHER_WRITES, else serve.
+        /// Where verdicts and the run's `runs` row are written, and whether
+        /// the run takes claims. serve: in batches through the `researcher
+        /// serve` listening on <db>.write.sock, retried for up to 10
+        /// minutes while serve is busy or does not answer, and written
+        /// directly when no serve listens or the one listening cannot take
+        /// them; each write is decided on its own. The run takes claims
+        /// when that serve answers its first request. direct: each verdict
+        /// on this process's own connection, with no claims and the judge
+        /// lock exclusive. Default: RESEARCHER_WRITES, else serve.
         #[arg(long, value_enum, env = "RESEARCHER_JUDGE_WRITES")]
         writes: Option<JudgeWrites>,
     },
