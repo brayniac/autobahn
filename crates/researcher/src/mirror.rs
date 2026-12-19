@@ -68,6 +68,34 @@ pub fn lock_runs(db_path: &Path, what: &str) -> Result<File> {
     }
 }
 
+/// [`lock_runs`], waiting up to `wait` for a lock another run holds: the
+/// lock is tried every second, or every `wait / 10` if that is shorter, and
+/// once more as `wait` ends. `match digest` waits this way, since a backfill
+/// digest and the daily one can meet and each holds the lock for seconds
+/// (docs/design-serve-writes.md, "Running at once"). Past `wait` it fails
+/// with [`lock_runs`]'s error.
+pub fn lock_runs_waiting(db_path: &Path, what: &str, wait: Duration) -> Result<File> {
+    let path = lock_path(db_path, what)?;
+    let file = open_lock(&path)?;
+    let every = Duration::from_secs(1)
+        .min(wait / 10)
+        .max(Duration::from_millis(1));
+    let start = std::time::Instant::now();
+    loop {
+        if lock_taken(file.try_lock(), &path)? {
+            return Ok(file);
+        }
+        let Some(left) = wait.checked_sub(start.elapsed()).filter(|l| !l.is_zero()) else {
+            bail!(
+                "another {what} run is using this database ({} is locked; waited {} s)",
+                path.display(),
+                wait.as_secs()
+            );
+        };
+        sleep(every.min(left));
+    }
+}
+
 /// [`lock_runs`] with a shared lock: shared holders do not exclude each
 /// other, and exclude an exclusive holder. A `match judge` with claims
 /// takes `judge` this way (docs/design-serve-writes.md, "No `serve`
@@ -1721,6 +1749,46 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "lock not released");
             sleep(Duration::from_millis(10));
         }
+    }
+
+    /// A digest waits for another digest run's lock: it gets the lock once
+    /// the other drops it, and fails with the usual error once the wait has
+    /// passed. Red with `lock_runs_waiting` not waiting (the first thread
+    /// fails at once) or stopping before the wait ends.
+    #[test]
+    fn a_digest_waits_for_the_digest_lock() {
+        use std::time::Instant;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("r.db");
+        std::fs::write(&db, b"").unwrap();
+        let first = lock_runs(&db, "digest").unwrap();
+        let waiter = {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                let t = Instant::now();
+                let lock = lock_runs_waiting(&db, "digest", Duration::from_secs(10));
+                (lock.map(drop), t.elapsed())
+            })
+        };
+        sleep(Duration::from_millis(500));
+        drop(first);
+        let (got, waited) = waiter.join().unwrap();
+        got.unwrap();
+        assert!(waited >= Duration::from_millis(450), "{waited:?}");
+
+        // Retried briefly, as in the test above.
+        let _held = lock_runs_waiting(&db, "digest", Duration::from_secs(10)).unwrap();
+        let wait = Duration::from_millis(1500);
+        let t = Instant::now();
+        let e = lock_runs_waiting(&db, "digest", wait).unwrap_err();
+        let took = t.elapsed();
+        assert!(took >= wait, "gave up after {took:?}");
+        assert!(took < wait + Duration::from_secs(2), "{took:?}");
+        assert!(
+            e.to_string()
+                .starts_with("another digest run is using this database"),
+            "{e}"
+        );
     }
 
     #[test]

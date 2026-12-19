@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use crate::db::Db;
 use crate::profile::is_name;
+use crate::write::{self, DigestedRecordArgs, DigestedRow, MAX_DIGEST_ROWS, Target};
 
 /// One flagged (paper, profile) pair with the paper's metadata.
 #[derive(Debug, Clone, PartialEq)]
@@ -138,13 +139,36 @@ pub(crate) fn pending_for_profiles(
 }
 
 fn insert(conn: &rusqlite::Connection, flags: &[Flag], digest: &str) -> Result<()> {
-    let mut stmt = conn.prepare(
+    insert_rows(conn, &rows(flags), digest)
+}
+
+/// The `digested` rows of `flags`.
+fn rows(flags: &[Flag]) -> Vec<DigestedRow> {
+    flags
+        .iter()
+        .map(|f| DigestedRow {
+            paper_id: f.paper_id.clone(),
+            profile: f.profile.clone(),
+            verdict: f.verdict.clone(),
+        })
+        .collect()
+}
+
+/// `digested.record` on `conn`, in the caller's transaction: record `rows`
+/// as reported by the digest named `digest`. Writing the same rows again
+/// stores the same values.
+pub(crate) fn insert_rows(
+    conn: &rusqlite::Connection,
+    rows: &[DigestedRow],
+    digest: &str,
+) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO digested (paper_id, profile, verdict, digest) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (paper_id, profile) DO UPDATE SET
              verdict = excluded.verdict, digest = excluded.digest",
     )?;
-    for f in flags {
-        stmt.execute(params![f.paper_id, f.profile, f.verdict, digest])?;
+    for r in rows {
+        stmt.execute(params![r.paper_id, r.profile, r.verdict, digest])?;
     }
     Ok(())
 }
@@ -162,16 +186,26 @@ fn record(db: &mut Db, flags: &[Flag], digest: &str) -> Result<()> {
 }
 
 /// Render the pending flags of `model`. With `out`, write the digest
-/// there and record its pairs under the digest name `now`'s UTC date, in a
-/// transaction that commits only after the file is written, so a failed
-/// write records nothing and a failed insert writes nothing. With
+/// there and record its pairs under the digest name `now`'s UTC date. With
 /// `by_profile` as well, also write each profile's flags to
 /// `<out's directory>/<profile>/<out's file name>`, for the profiles that
-/// have flags. If a profile name is not a valid directory name, a write
-/// fails or the commit fails, the files this run wrote, `out` included, are
-/// removed and nothing is recorded. Without `out`, print the digest and
-/// record nothing. With `skip_empty` and `out`, a digest with no flags
-/// writes no file and records nothing. Returns the flags in the digest.
+/// have flags. Without `out`, print the digest and record nothing. With
+/// `skip_empty` and `out`, a digest with no flags writes no file and
+/// records nothing. Returns the flags in the digest.
+///
+/// With [`Target::Direct`] the pairs are inserted in a transaction that
+/// commits only after the files are written; if a profile name is not a
+/// valid directory name, a write fails or the commit fails, the files this
+/// run wrote, `out` included, are removed and nothing is recorded.
+///
+/// With [`Target::Serve`] (docs/design-serve-writes.md, "The digest's rows
+/// and files"), a digest of more than [`MAX_DIGEST_ROWS`] pairs fails before
+/// it writes a file, whether or not a `serve` listens. The files are written, then the pairs are sent in one
+/// `digested.record`. A refusal that wrote nothing removes the files; one
+/// after an attempt that may have been written keeps them, and so does a
+/// write whose retries ran out with such an attempt, since its rows may
+/// still land: a flag reported twice is better than one recorded as
+/// reported and in no file.
 pub fn run(
     db: &mut Db,
     model: &str,
@@ -179,19 +213,24 @@ pub fn run(
     by_profile: bool,
     skip_empty: bool,
     now: DateTime<Utc>,
+    writes: &Target,
 ) -> Result<Vec<Flag>> {
     let flags = pending(db, model)?;
     if skip_empty && out.is_some() && flags.is_empty() {
         return Ok(flags);
     }
-    let text = render(&flags, model, now, None);
     let Some(path) = out else {
         use std::io::Write;
+        let text = render(&flags, model, now, None);
         let mut stdout = std::io::stdout().lock();
         stdout.write_all(text.as_bytes())?;
         stdout.flush()?;
         return Ok(flags);
     };
+    if let Target::Serve(_) = writes {
+        return run_through_serve(db, model, path, by_profile, now, writes, flags);
+    }
+    let text = render(&flags, model, now, None);
     let tx = db
         .conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -206,6 +245,70 @@ pub fn run(
     .and_then(|()| tx.commit().map_err(anyhow::Error::from));
     match done {
         Ok(()) => Ok(flags),
+        Err(e) => Err(remove_written(&written, e)),
+    }
+}
+
+/// [`run`] with `out` through `serve`: the files first, then the rows.
+fn run_through_serve(
+    db: &mut Db,
+    model: &str,
+    path: &Path,
+    by_profile: bool,
+    now: DateTime<Utc>,
+    writes: &Target,
+    flags: Vec<Flag>,
+) -> Result<Vec<Flag>> {
+    anyhow::ensure!(
+        flags.len() <= MAX_DIGEST_ROWS,
+        "{} flags to report, more than the {MAX_DIGEST_ROWS} that serve records in one \
+         request; no file was written. Run this one digest with {}=direct",
+        flags.len(),
+        write::WRITES_ENV
+    );
+    let text = render(&flags, model, now, None);
+    write_file(path, &text)?;
+    let mut written = vec![path.to_path_buf()];
+    if by_profile && let Err(e) = write_profiles(&flags, model, now, path, &mut written) {
+        return Err(remove_written(&written, e));
+    }
+    if flags.is_empty() {
+        return Ok(flags);
+    }
+    let args = DigestedRecordArgs {
+        digest: now.format("%Y-%m-%d").to_string(),
+        rows: rows(&flags),
+    };
+    let mut client = write::Client::new(writes.clone());
+    let n = args.rows.len();
+    let recorded = client.write(
+        "digested.record",
+        &args,
+        None,
+        || {
+            let tx = db
+                .conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            insert_rows(&tx, &args.rows, &args.digest)?;
+            tx.commit()?;
+            Ok(())
+        },
+        |r| match r["written"].as_u64() {
+            Some(w) if w as usize == n => Ok(()),
+            _ => anyhow::bail!("serve answered {r} for {n} rows"),
+        },
+    );
+    tracing::info!("{}", client.summary());
+    match recorded {
+        Ok(()) => Ok(flags),
+        Err(e) if client.may_have_written => {
+            let kept: Vec<String> = written.iter().map(|p| p.display().to_string()).collect();
+            Err(e.context(format!(
+                "the digest's rows may still be recorded by serve, so its files are kept: {}. \
+                 If the rows did not land, the next digest reports these flags again",
+                kept.join(", ")
+            )))
+        }
         Err(e) => Err(remove_written(&written, e)),
     }
 }
@@ -608,24 +711,43 @@ mod tests {
 
         let taken = dir.path().join("taken.md");
         std::fs::write(&taken, "earlier").unwrap();
-        assert!(run(&mut db, "m", Some(&taken), false, false, now).is_err());
+        assert!(
+            run(
+                &mut db,
+                "m",
+                Some(&taken),
+                false,
+                false,
+                now,
+                &Target::Direct
+            )
+            .is_err()
+        );
         assert_eq!(digested(&db), 0, "a failed write records nothing");
         assert_eq!(std::fs::read_to_string(&taken).unwrap(), "earlier");
 
-        let f = run(&mut db, "m", None, false, false, now).unwrap();
+        let f = run(&mut db, "m", None, false, false, now, &Target::Direct).unwrap();
         assert_eq!(f.len(), 1);
         assert_eq!(digested(&db), 0, "printing records nothing");
 
         let out = dir.path().join("d.md");
-        let f = run(&mut db, "m", Some(&out), false, false, now).unwrap();
+        let f = run(&mut db, "m", Some(&out), false, false, now, &Target::Direct).unwrap();
         assert_eq!(f.len(), 1);
         assert_eq!(digested(&db), 1);
         assert!(std::fs::read_to_string(&out).unwrap().contains("One"));
         let again = dir.path().join("again.md");
         assert!(
-            run(&mut db, "m", Some(&again), false, false, now)
-                .unwrap()
-                .is_empty()
+            run(
+                &mut db,
+                "m",
+                Some(&again),
+                false,
+                false,
+                now,
+                &Target::Direct
+            )
+            .unwrap()
+            .is_empty()
         );
     }
 
@@ -636,7 +758,7 @@ mod tests {
         let now = Utc::now();
         let empty = dir.path().join("empty.md");
         assert!(
-            run(&mut db, "m", Some(&empty), true, true, now)
+            run(&mut db, "m", Some(&empty), true, true, now, &Target::Direct)
                 .unwrap()
                 .is_empty()
         );
@@ -650,7 +772,7 @@ mod tests {
         judged(&db, "1", "a", "h1", "weak", "2026-12-04T00:00:00Z");
         let out = dir.path().join("d.md");
         assert_eq!(
-            run(&mut db, "m", Some(&out), true, true, now)
+            run(&mut db, "m", Some(&out), true, true, now, &Target::Direct)
                 .unwrap()
                 .len(),
             1
@@ -687,7 +809,7 @@ mod tests {
         let out = dir.path().join("d.md");
         std::fs::create_dir_all(dir.path().join("b-c")).unwrap();
         std::fs::write(dir.path().join("b-c/d.md"), "earlier").unwrap();
-        assert!(run(&mut db, "m", Some(&out), true, false, now).is_err());
+        assert!(run(&mut db, "m", Some(&out), true, false, now, &Target::Direct).is_err());
         assert_eq!(digested(&db), 0);
         assert!(!out.exists());
         assert!(!dir.path().join("a/d.md").exists());
@@ -697,7 +819,7 @@ mod tests {
         );
 
         let out = dir.path().join("e.md");
-        run(&mut db, "m", Some(&out), true, false, now).unwrap();
+        run(&mut db, "m", Some(&out), true, false, now, &Target::Direct).unwrap();
         assert_eq!(digested(&db), 2);
         let all = std::fs::read_to_string(&out).unwrap();
         assert!(all.contains("Alpha paper") && all.contains("Beta paper"));
@@ -735,7 +857,18 @@ mod tests {
             .unwrap();
         for by_profile in [false, true] {
             let out = dir.path().join("d.md");
-            assert!(run(&mut db, "m", Some(&out), by_profile, false, Utc::now()).is_err());
+            assert!(
+                run(
+                    &mut db,
+                    "m",
+                    Some(&out),
+                    by_profile,
+                    false,
+                    Utc::now(),
+                    &Target::Direct
+                )
+                .is_err()
+            );
             assert!(!out.exists(), "by_profile {by_profile}");
             assert!(!dir.path().join("a/d.md").exists());
         }
@@ -772,7 +905,18 @@ mod tests {
         paper(&db, "1", "2026-12-02T00:00:00Z", "One");
         judged(&db, "1", "../x", "h1", "weak", "2026-12-04T00:00:00Z");
         let out = dir.path().join("sub/d.md");
-        assert!(run(&mut db, "m", Some(&out), true, false, Utc::now()).is_err());
+        assert!(
+            run(
+                &mut db,
+                "m",
+                Some(&out),
+                true,
+                false,
+                Utc::now(),
+                &Target::Direct
+            )
+            .is_err()
+        );
         assert!(!out.exists());
         assert!(!dir.path().join("x").exists());
     }
@@ -794,11 +938,369 @@ mod tests {
             "2026-12-04T00:00:00Z",
         );
         let out = dir.path().join("d.md");
-        run(&mut db, "m", Some(&out), true, false, Utc::now()).unwrap();
+        run(
+            &mut db,
+            "m",
+            Some(&out),
+            true,
+            false,
+            Utc::now(),
+            &Target::Direct,
+        )
+        .unwrap();
         assert!(out.exists());
         let own = dir.path().join("flag/d.md");
         assert!(std::fs::read_to_string(own).unwrap().contains("One"));
         assert!(pending(&db, "m").unwrap().is_empty(), "recorded");
+    }
+
+    /// A database file with one weak flag, in a directory with a short
+    /// path (a socket path is limited to 104 bytes on macOS).
+    fn flagged_db() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::Builder::new()
+            .prefix("rd")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let path = dir.path().join("r.db");
+        let db = Db::open(&path).unwrap();
+        paper(&db, "1", "2026-12-02T00:00:00Z", "One");
+        judged(&db, "1", "a", "h1", "weak", "2026-12-04T00:00:00Z");
+        (dir, path)
+    }
+
+    fn digested(path: &Path) -> i64 {
+        Db::open(path)
+            .unwrap()
+            .conn
+            .query_row("SELECT count(*) FROM digested", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// A listener on `path` whose `digested.record` calls `hook` before it
+    /// commits, with the hook's call count.
+    fn listener(
+        path: &Path,
+        hook: impl Fn(usize) -> rusqlite::Result<()> + Send + Sync + 'static,
+    ) -> (
+        write::Listener,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let hook: write::Hook = Arc::new(move |op| {
+            if op != "digested.record" {
+                return Ok(());
+            }
+            hook(counted.fetch_add(1, Ordering::SeqCst))
+        });
+        let l = write::Listener::start_with(
+            path,
+            write::Settings {
+                before_commit: Some(hook),
+                ..write::Settings::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        (l, calls)
+    }
+
+    fn sqlite(code: std::os::raw::c_int) -> rusqlite::Error {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            Some("refused by the test".into()),
+        )
+    }
+
+    fn through(l: &write::Listener, retry: write::Retry) -> Target {
+        Target::Serve(write::Serve {
+            socket: l.socket().to_path_buf(),
+            retry,
+        })
+    }
+
+    fn retry(reply_ms: u64, first_wait_ms: u64, retry_for_ms: u64) -> write::Retry {
+        write::Retry {
+            retry_for: std::time::Duration::from_millis(retry_for_ms),
+            reply_timeout: std::time::Duration::from_millis(reply_ms),
+            first_wait: std::time::Duration::from_millis(first_wait_ms),
+            max_wait: std::time::Duration::from_millis(first_wait_ms * 4),
+        }
+    }
+
+    /// Through serve the files are written, then the rows; `ok` keeps both.
+    #[test]
+    fn a_digest_through_serve_writes_its_files_then_its_rows() {
+        let (dir, path) = flagged_db();
+        let (l, calls) = listener(&path, |_| Ok(()));
+        let out = dir.path().join("out/d.md");
+        let writes = through(&l, retry(20_000, 50, 20_000));
+        let f = run(
+            &mut Db::open(&path).unwrap(),
+            "m",
+            Some(&out),
+            true,
+            false,
+            Utc::now(),
+            &writes,
+        )
+        .unwrap();
+        assert_eq!(f.len(), 1);
+        assert!(out.exists() && dir.path().join("out/a/d.md").exists());
+        assert_eq!(digested(&path), 1);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A refusal that wrote nothing (`invalid`) removes the files. Red with
+    /// the files kept on every error.
+    #[test]
+    fn a_digest_refused_invalid_removes_its_files() {
+        let (dir, path) = flagged_db();
+        let (l, _) = listener(&path, |_| Err(sqlite(rusqlite::ffi::SQLITE_CONSTRAINT)));
+        let out = dir.path().join("d.md");
+        let writes = through(&l, retry(20_000, 50, 20_000));
+        let e = run(
+            &mut Db::open(&path).unwrap(),
+            "m",
+            Some(&out),
+            true,
+            false,
+            Utc::now(),
+            &writes,
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("(invalid)"), "{e:#}");
+        assert!(!out.exists() && !dir.path().join("a/d.md").exists());
+        assert_eq!(digested(&path), 0);
+    }
+
+    /// A write held past every attempt's reply timeout: the outcome is
+    /// unknown, so the files are kept and the command fails; the rows land
+    /// once the write is let go. Red with the files removed on every error.
+    #[test]
+    fn a_digest_whose_write_times_out_keeps_its_files() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (dir, path) = flagged_db();
+        let release = Arc::new(AtomicBool::new(false));
+        let held = release.clone();
+        let (l, _) = listener(&path, move |_| {
+            while !held.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(())
+        });
+        let out = dir.path().join("d.md");
+        let writes = through(&l, retry(300, 50, 1_500));
+        let e = run(
+            &mut Db::open(&path).unwrap(),
+            "m",
+            Some(&out),
+            false,
+            false,
+            Utc::now(),
+            &writes,
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("files are kept"), "{e:#}");
+        assert!(out.exists());
+        release.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while digested(&path) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the held write never landed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// A reply that says nothing about the rows, after the whole request was
+    /// sent: the rows may be recorded, so the files are kept. Red with
+    /// either reply taken as a refusal.
+    #[test]
+    fn a_reply_that_cannot_be_read_keeps_the_files() {
+        use std::io::{BufRead, BufReader, Write};
+        for reply in ["garbage\n", "{\"ok\":true}\n"] {
+            let (dir, path) = flagged_db();
+            let socket = dir.path().join("s");
+            let l = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let fake = std::thread::spawn(move || {
+                let (mut c, _) = l.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&c).read_line(&mut line).unwrap();
+                c.write_all(reply.as_bytes()).unwrap();
+            });
+            let out = dir.path().join("d.md");
+            let writes = Target::Serve(write::Serve {
+                socket,
+                retry: retry(20_000, 50, 1_000),
+            });
+            let e = run(
+                &mut Db::open(&path).unwrap(),
+                "m",
+                Some(&out),
+                false,
+                false,
+                Utc::now(),
+                &writes,
+            )
+            .unwrap_err();
+            fake.join().unwrap();
+            assert!(format!("{e:#}").contains("files are kept"), "{e:#}");
+            assert!(out.exists(), "{reply}");
+        }
+    }
+
+    /// The first attempt times out, then no `serve` listens and the direct
+    /// write fails on the lock the first still holds: its rows land later,
+    /// so the files are kept. Red with the direct write's failure taken as
+    /// the whole outcome.
+    #[test]
+    fn a_direct_write_that_fails_after_a_timed_out_attempt_keeps_the_files() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (dir, path) = flagged_db();
+        let release = Arc::new(AtomicBool::new(false));
+        let held = release.clone();
+        let socket = write::socket_path(&path).unwrap();
+        let (l, _) = listener(&path, move |_| {
+            std::fs::remove_file(&socket).unwrap();
+            while !held.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(())
+        });
+        let out = dir.path().join("d.md");
+        let writes = through(&l, retry(1_000, 50, 20_000));
+        let mut db = Db::open(&path).unwrap();
+        db.conn
+            .busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+        let e = run(&mut db, "m", Some(&out), false, false, Utc::now(), &writes).unwrap_err();
+        release.store(true, Ordering::SeqCst);
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("no serve listening") && e.contains("files are kept"),
+            "{e}"
+        );
+        assert!(out.exists());
+    }
+
+    /// The first attempt times out and the retry is refused `invalid`: the
+    /// first may still have been written, so the files are kept. Red with
+    /// the unknown outcome of an earlier attempt forgotten.
+    #[test]
+    fn a_refusal_after_a_timed_out_attempt_keeps_the_files() {
+        let (dir, path) = flagged_db();
+        let (l, calls) = listener(&path, |n| {
+            if n == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+            }
+            Err(sqlite(rusqlite::ffi::SQLITE_CONSTRAINT))
+        });
+        let out = dir.path().join("d.md");
+        // Attempt 1 times out at 0.3 s; serve refuses it at about 1 s; the
+        // retry starts at about 2.3 s and is refused at once.
+        let writes = through(&l, retry(300, 2_000, 2_500));
+        let e = run(
+            &mut Db::open(&path).unwrap(),
+            "m",
+            Some(&out),
+            false,
+            false,
+            Utc::now(),
+            &writes,
+        )
+        .unwrap_err();
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("(invalid)") && e.contains("files are kept"),
+            "{e}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(out.exists());
+        assert_eq!(digested(&path), 0);
+    }
+
+    /// Every attempt refused `database` until the retries run out: nothing
+    /// was recorded, which is a definite refusal, so the files are removed
+    /// and the command fails. Red with retries used up taken as an unknown
+    /// outcome.
+    #[test]
+    fn a_digest_refused_database_until_its_retries_run_out_removes_its_files() {
+        let (dir, path) = flagged_db();
+        let (l, calls) = listener(&path, |_| Err(sqlite(rusqlite::ffi::SQLITE_BUSY)));
+        let out = dir.path().join("d.md");
+        let writes = through(&l, retry(20_000, 50, 1_000));
+        let t = std::time::Instant::now();
+        let e = run(
+            &mut Db::open(&path).unwrap(),
+            "m",
+            Some(&out),
+            false,
+            false,
+            Utc::now(),
+            &writes,
+        )
+        .unwrap_err();
+        assert!(t.elapsed() >= std::time::Duration::from_millis(1000));
+        assert!(format!("{e:#}").contains("(database)"), "{e:#}");
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) > 1);
+        assert!(!out.exists());
+        assert_eq!(digested(&path), 0);
+    }
+
+    /// A digest of more than 20,000 pairs through serve fails before it
+    /// writes a file, and says to run it with `RESEARCHER_WRITES=direct`.
+    /// Red with the check moved after the files are written.
+    #[test]
+    fn a_digest_over_the_row_limit_writes_no_file() {
+        let (dir, path) = flagged_db();
+        {
+            let mut db = Db::open(&path).unwrap();
+            let tx = db.conn.transaction().unwrap();
+            for i in 0..MAX_DIGEST_ROWS {
+                let id = format!("2612.{i:05}");
+                tx.execute(
+                    "INSERT INTO papers (id, datestamp, submitted, primary_category, title,
+                                         authors, harvested_at)
+                     VALUES (?1, '2026-12-01', '2026-12-02T00:00:00Z', 'cs.DC', 'P', 'A', 'x')",
+                    params![id],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO judgements VALUES (?1, 'a', 'm', 'h1', 'weak', '[]', 'r', 1.0,
+                                                    '2026-12-04T00:00:00Z', NULL)",
+                    params![id],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let (l, calls) = listener(&path, |_| Ok(()));
+        let out = dir.path().join("d.md");
+        let writes = through(&l, retry(20_000, 50, 20_000));
+        let e = run(
+            &mut Db::open(&path).unwrap(),
+            "m",
+            Some(&out),
+            true,
+            false,
+            Utc::now(),
+            &writes,
+        )
+        .unwrap_err();
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("20001 flags") && e.contains("RESEARCHER_WRITES=direct"),
+            "{e}"
+        );
+        assert!(!out.exists());
+        assert!(!dir.path().join("a").exists());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

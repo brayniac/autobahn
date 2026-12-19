@@ -127,8 +127,7 @@ pub struct Request {
     pub id: String,
     /// The operation, such as `runs.start`.
     pub op: String,
-    /// The operation's arguments: [`UpsertArgs`], [`RunsStartArgs`],
-    /// [`RunsProgressArgs`], [`RunsFinishArgs`] or
+    /// The operation's arguments, one of this module's `*Args` types or
     /// [`crate::claims::ClaimsArgs`].
     pub args: Value,
     /// Always sent, and empty: a version 1 `serve` needs the field to parse
@@ -230,10 +229,14 @@ pub fn error_kind(e: &rusqlite::Error) -> Kind {
     }
 }
 
-/// The `kind` for an operation's error: [`error_kind`] for a SQLite error,
-/// and `invalid` for an argument the operation refused, which is the only
-/// other error an operation returns.
+/// The `kind` for an operation's error: `conflict` for the operation's own
+/// refusal ([`Conflict`]), [`error_kind`] for a SQLite error, and `invalid`
+/// for an argument the operation refused, which is the only other error an
+/// operation returns.
 fn op_error_kind(e: &anyhow::Error) -> Kind {
+    if e.downcast_ref::<Conflict>().is_some() {
+        return Kind::Conflict;
+    }
     match e.chain().find_map(|c| c.downcast_ref::<rusqlite::Error>()) {
         Some(e) => error_kind(e),
         None => Kind::Invalid,
@@ -281,6 +284,114 @@ pub struct RunsFinishArgs {
     pub at: String,
 }
 
+/// Arguments of `posted.insert` and `posted.prepare`: the pair's `posted`
+/// row as `match post` writes it before `create_task`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostedRowArgs {
+    pub paper_id: String,
+    pub profile: String,
+    pub verdict: String,
+    pub prompt: String,
+    /// RFC 3339, set by the client.
+    pub posted_at: String,
+}
+
+/// Arguments of `posted.stamp`. Its result is `changed`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostedStampArgs {
+    pub paper_id: String,
+    pub profile: String,
+    /// RFC 3339, set by the client.
+    pub posted_at: String,
+}
+
+/// Arguments of `posted.set_task_ref`. Its result is `changed`; a
+/// `task_ref` already on another pair is `conflict`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostedSetTaskRefArgs {
+    pub paper_id: String,
+    pub profile: String,
+    pub task_ref: String,
+    pub verdict: String,
+}
+
+/// Arguments of `posted.raise`. Its result is `changed`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostedRaiseArgs {
+    pub paper_id: String,
+    pub profile: String,
+}
+
+/// Arguments of `feedback.record`: one answer read from a task. Its result
+/// is `inserted` and `same`; a different row for the `task_ref` is
+/// `conflict`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FeedbackRecordArgs {
+    pub paper_id: String,
+    pub profile: String,
+    pub source: String,
+    pub answer: String,
+    pub reason: Option<String>,
+    pub task_ref: Option<String>,
+    /// RFC 3339.
+    pub answered_at: String,
+}
+
+/// One row of `digested.record`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DigestedRow {
+    pub paper_id: String,
+    pub profile: String,
+    pub verdict: String,
+}
+
+/// Arguments of `digested.record`: the pairs the digest named `digest` (its
+/// UTC date) reported, at most [`MAX_DIGEST_ROWS`]. Its result is
+/// `written`, the number of rows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DigestedRecordArgs {
+    pub digest: String,
+    pub rows: Vec<DigestedRow>,
+}
+
+/// Most rows of one `digested.record`, which is never split
+/// (docs/design-serve-writes.md, "The digest's rows and files").
+pub const MAX_DIGEST_ROWS: usize = 20_000;
+
+/// What an insert that may meet its own earlier row found:
+/// `posted.insert` and `feedback.record`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Inserted {
+    /// The row was inserted.
+    New,
+    /// An identical row was there: this request written before, its reply
+    /// lost. Nothing was written.
+    Same,
+    /// A different row was there: the operation's own refusal.
+    Conflict(String),
+}
+
+impl Inserted {
+    /// The `result` of an `ok` reply: `New` or `Same`.
+    fn result(&self) -> Value {
+        json!({"inserted": *self == Inserted::New, "same": *self == Inserted::Same})
+    }
+
+    /// Read an `ok` reply's `result`.
+    pub fn from_result(r: &Value) -> Result<Self> {
+        match (r["inserted"].as_bool(), r["same"].as_bool()) {
+            (Some(true), Some(false)) => Ok(Inserted::New),
+            (Some(false), Some(true)) => Ok(Inserted::Same),
+            _ => bail!("no inserted and same in {r}"),
+        }
+    }
+}
+
+/// An operation's own refusal, answered `conflict`.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Conflict(pub String);
+
 /// One write operation with its checked arguments. [`Op::apply`] runs the
 /// function the direct path also calls, so the SQL exists once.
 enum Op {
@@ -288,6 +399,13 @@ enum Op {
     RunsStart(RunsStartArgs, DateTime<Utc>),
     RunsProgress(RunsProgressArgs, DateTime<Utc>),
     RunsFinish(RunsFinishArgs, DateTime<Utc>),
+    PostedInsert(PostedRowArgs),
+    PostedStamp(PostedStampArgs),
+    PostedPrepare(PostedRowArgs),
+    PostedSetTaskRef(PostedSetTaskRefArgs),
+    PostedRaise(PostedRaiseArgs),
+    FeedbackRecord(FeedbackRecordArgs),
+    DigestedRecord(DigestedRecordArgs),
 }
 
 impl Op {
@@ -304,6 +422,21 @@ impl Op {
             DateTime::parse_from_rfc3339(at)
                 .map(|t| t.with_timezone(&Utc))
                 .map_err(|e| (Kind::Invalid, format!("at {at:?}: {e}")))
+        }
+        fn pair(paper_id: &str, profile: &str) -> std::result::Result<(), (Kind, String)> {
+            if paper_id.is_empty() || profile.is_empty() {
+                return Err((
+                    Kind::Invalid,
+                    format!("paper_id and profile must not be empty: {paper_id:?} {profile:?}"),
+                ));
+            }
+            Ok(())
+        }
+        fn flag(verdict: &str) -> std::result::Result<(), (Kind, String)> {
+            match verdict {
+                "strong" | "weak" => Ok(()),
+                _ => Err((Kind::Invalid, format!("verdict {verdict:?} is not a flag"))),
+            }
         }
         match op {
             "judgements.upsert" => {
@@ -326,6 +459,63 @@ impl Op {
                 let at = time(&a.at)?;
                 Ok(Op::RunsFinish(a, at))
             }
+            "posted.insert" | "posted.prepare" => {
+                let a: PostedRowArgs = args_of(op, args)?;
+                pair(&a.paper_id, &a.profile)?;
+                flag(&a.verdict)?;
+                time(&a.posted_at)?;
+                Ok(if op == "posted.insert" {
+                    Op::PostedInsert(a)
+                } else {
+                    Op::PostedPrepare(a)
+                })
+            }
+            "posted.stamp" => {
+                let a: PostedStampArgs = args_of(op, args)?;
+                pair(&a.paper_id, &a.profile)?;
+                time(&a.posted_at)?;
+                Ok(Op::PostedStamp(a))
+            }
+            "posted.set_task_ref" => {
+                let a: PostedSetTaskRefArgs = args_of(op, args)?;
+                pair(&a.paper_id, &a.profile)?;
+                flag(&a.verdict)?;
+                if a.task_ref.is_empty() {
+                    return Err((Kind::Invalid, "task_ref must not be empty".into()));
+                }
+                Ok(Op::PostedSetTaskRef(a))
+            }
+            "posted.raise" => {
+                let a: PostedRaiseArgs = args_of(op, args)?;
+                pair(&a.paper_id, &a.profile)?;
+                Ok(Op::PostedRaise(a))
+            }
+            "feedback.record" => {
+                let a: FeedbackRecordArgs = args_of(op, args)?;
+                pair(&a.paper_id, &a.profile)?;
+                if !matches!(a.answer.as_str(), "relevant" | "not-relevant" | "none") {
+                    return Err((Kind::Invalid, format!("unknown answer {:?}", a.answer)));
+                }
+                time(&a.answered_at)?;
+                Ok(Op::FeedbackRecord(a))
+            }
+            "digested.record" => {
+                let a: DigestedRecordArgs = args_of(op, args)?;
+                if a.rows.len() > MAX_DIGEST_ROWS {
+                    return Err((
+                        Kind::Invalid,
+                        format!("{} rows; at most {MAX_DIGEST_ROWS}", a.rows.len()),
+                    ));
+                }
+                if a.digest.is_empty() {
+                    return Err((Kind::Invalid, "digest must not be empty".into()));
+                }
+                for r in &a.rows {
+                    pair(&r.paper_id, &r.profile)?;
+                    flag(&r.verdict)?;
+                }
+                Ok(Op::DigestedRecord(a))
+            }
             _ => Err((
                 Kind::Protocol,
                 format!("unknown operation {op:?} in protocol version {PROTOCOL}"),
@@ -339,12 +529,20 @@ impl Op {
             Op::RunsStart(..) => "runs.start",
             Op::RunsProgress(..) => "runs.progress",
             Op::RunsFinish(..) => "runs.finish",
+            Op::PostedInsert(_) => "posted.insert",
+            Op::PostedStamp(_) => "posted.stamp",
+            Op::PostedPrepare(_) => "posted.prepare",
+            Op::PostedSetTaskRef(_) => "posted.set_task_ref",
+            Op::PostedRaise(_) => "posted.raise",
+            Op::FeedbackRecord(_) => "feedback.record",
+            Op::DigestedRecord(_) => "digested.record",
         }
     }
 
     fn rows(&self) -> usize {
         match self {
             Op::Upsert(rows) => rows.len(),
+            Op::DigestedRecord(a) => a.rows.len(),
             _ => 1,
         }
     }
@@ -368,6 +566,24 @@ impl Op {
             Op::RunsFinish(a, at) => {
                 let changed = runs::finish_on(conn, a.id, a.done, a.total, &a.status, *at)?;
                 json!({ "changed": changed })
+            }
+            Op::PostedInsert(a) => match crate::post::posted_insert(conn, a)? {
+                Inserted::Conflict(e) => return Err(Conflict(e).into()),
+                done => done.result(),
+            },
+            Op::PostedStamp(a) => json!({ "changed": crate::post::posted_stamp(conn, a)? }),
+            Op::PostedPrepare(a) => json!({ "changed": crate::post::posted_prepare(conn, a)? }),
+            Op::PostedSetTaskRef(a) => {
+                json!({ "changed": crate::post::posted_set_task_ref(conn, a)? })
+            }
+            Op::PostedRaise(a) => json!({ "changed": crate::post::posted_raise(conn, a)? }),
+            Op::FeedbackRecord(a) => match crate::post::feedback_record(conn, a)? {
+                Inserted::Conflict(e) => return Err(Conflict(e).into()),
+                done => done.result(),
+            },
+            Op::DigestedRecord(a) => {
+                crate::digest::insert_rows(conn, &a.rows, &a.digest)?;
+                json!({ "written": a.rows.len() })
             }
         })
     }
@@ -573,8 +789,10 @@ pub enum Sent {
     Written(Value),
     /// `serve` answered `conflict`, the operation's own refusal; its error.
     Conflict(String),
-    /// The caller writes it directly.
-    Direct(Direct),
+    /// The caller writes it directly. `unknown_outcome`: an earlier attempt
+    /// may have been written, as in [`Failed::unknown_outcome`]; a direct
+    /// write then writes it again.
+    Direct { why: Direct, unknown_outcome: bool },
 }
 
 /// Why a write goes directly.
@@ -614,8 +832,12 @@ pub(crate) enum Attempt {
         sent: bool,
     },
     /// Neither a reply nor a reason to retry: another connect error, such
-    /// as `EACCES`, or a malformed reply.
-    Broken(String),
+    /// as `EACCES`, or a reply that cannot be read. `sent` as in
+    /// [`Attempt::Lost`].
+    Broken {
+        error: String,
+        sent: bool,
+    },
 }
 
 /// 128 random bits in hex, from the system's random source. Should that
@@ -656,7 +878,7 @@ fn attempt(socket: &Path, line: &[u8], timeout: Duration) -> Attempt {
     match connect(socket) {
         Ok(stream) => exchange(&stream, line, timeout),
         Err(Unreached::NoServe(e)) => Attempt::NoServe(e),
-        Err(Unreached::Broken(e)) => Attempt::Broken(e),
+        Err(Unreached::Broken(error)) => Attempt::Broken { error, sent: false },
     }
 }
 
@@ -750,7 +972,10 @@ pub(crate) fn exchange(stream: &UnixStream, line: &[u8], timeout: Duration) -> A
                     break;
                 }
                 if reply.len() > MAX_REPLY {
-                    return Attempt::Broken(format!("a reply longer than {MAX_REPLY} bytes"));
+                    return Attempt::Broken {
+                        error: format!("a reply longer than {MAX_REPLY} bytes"),
+                        sent: true,
+                    };
                 }
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -767,17 +992,21 @@ pub(crate) fn exchange(stream: &UnixStream, line: &[u8], timeout: Duration) -> A
     }
     match serde_json::from_slice::<Reply>(&reply) {
         Ok(r) => Attempt::Reply(r),
-        Err(e) => Attempt::Broken(format!(
-            "a malformed reply ({e}): {:?}",
-            String::from_utf8_lossy(&reply)
-        )),
+        Err(e) => Attempt::Broken {
+            error: format!(
+                "a malformed reply ({e}): {:?}",
+                String::from_utf8_lossy(&reply)
+            ),
+            sent: true,
+        },
     }
 }
 
 /// Send operation `op` with `args` to the `serve` listening on `socket`
 /// and apply the retry rule (docs/design-serve-writes.md, "The retry
 /// rule"): retry `database`, `pending`, a reply timeout and a closed
-/// connection with the same request id until `retry.retry_for` has passed;
+/// connection with the same request id until `retry.retry_for` has passed,
+/// the last wait cut so that one attempt starts as it ends;
 /// answer [`Sent::Direct`] when no `serve` listens or the one listening
 /// cannot take it; fail on any other refusal. `retries` counts the retries
 /// made.
@@ -812,12 +1041,14 @@ pub fn send(
         // serve's "database is locked".
         let (error, logged) = match attempt(socket, &line, retry.reply_timeout) {
             Attempt::NoServe(e) => {
-                return Ok(Sent::Direct(Direct::NoServe(format!(
-                    "connecting to {}: {e}",
-                    socket.display()
-                ))));
+                return Ok(Sent::Direct {
+                    why: Direct::NoServe(format!("connecting to {}: {e}", socket.display())),
+                    unknown_outcome,
+                });
             }
-            Attempt::Broken(e) => return Err(fail(e, false, unknown_outcome)),
+            Attempt::Broken { error, sent } => {
+                return Err(fail(error, false, unknown_outcome || sent));
+            }
             Attempt::Lost { error, sent } => {
                 unknown_outcome |= sent;
                 (error.clone(), error)
@@ -825,11 +1056,7 @@ pub fn send(
             Attempt::Reply(r) if r.ok => {
                 return match r.result {
                     Some(result) => Ok(Sent::Written(result)),
-                    None => Err(fail(
-                        "an ok reply with no result".into(),
-                        false,
-                        unknown_outcome,
-                    )),
+                    None => Err(fail("an ok reply with no result".into(), false, true)),
                 };
             }
             Attempt::Reply(r) => {
@@ -838,28 +1065,64 @@ pub fn send(
                 let refused = format!("serve refused it ({kind}): {error}");
                 match kind.as_str() {
                     "database" | "pending" => (refused, format!("serve answered {kind}")),
-                    "schema" | "protocol" => return Ok(Sent::Direct(Direct::Cannot(refused))),
+                    "schema" | "protocol" => {
+                        return Ok(Sent::Direct {
+                            why: Direct::Cannot(refused),
+                            unknown_outcome,
+                        });
+                    }
                     // A version 1 serve's answer to a version 2 request.
                     "invalid" if error.starts_with("protocol version") => {
-                        return Ok(Sent::Direct(Direct::Cannot(refused)));
+                        return Ok(Sent::Direct {
+                            why: Direct::Cannot(refused),
+                            unknown_outcome,
+                        });
                     }
                     "conflict" => return Ok(Sent::Conflict(error)),
                     _ => return Err(fail(refused, false, unknown_outcome)),
                 }
             }
         };
-        if first.elapsed() + wait > retry.retry_for {
+        // The wait is cut to the time left, so the last attempt starts as
+        // `retry_for` ends rather than up to one wait before it.
+        let Some(left) = retry
+            .retry_for
+            .checked_sub(first.elapsed())
+            .filter(|l| !l.is_zero())
+        else {
             return Err(fail(error, !retry.retry_for.is_zero(), unknown_outcome));
-        }
+        };
+        let this_wait = wait.min(left);
         warn!(
             op,
             error = logged,
-            wait_ms = wait.as_millis() as u64,
+            wait_ms = this_wait.as_millis() as u64,
             "retrying a write"
         );
-        std::thread::sleep(wait);
+        std::thread::sleep(this_wait);
         wait = (wait * 2).min(retry.max_wait);
         *retries += 1;
+    }
+}
+
+/// How many writes a command made, and how: what a run prints at its end.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Counts {
+    /// Writes `serve` took.
+    pub via_serve: usize,
+    /// Writes made on the command's own connection.
+    pub direct: usize,
+    /// Retries of writes through `serve`.
+    pub retries: usize,
+}
+
+impl Counts {
+    /// The line a command logs at the end of its run.
+    pub fn summary(&self) -> String {
+        format!(
+            "writes: {} through serve, {} directly, {} retries",
+            self.via_serve, self.direct, self.retries
+        )
     }
 }
 
@@ -879,6 +1142,11 @@ pub struct Client {
     pub no_serve: usize,
     /// Whether a write was retried until its `retry_for` passed.
     pub retries_used_up: bool,
+    /// Whether the last write that returned an error may have been written
+    /// all the same: an attempt through `serve` had no reply or lost its
+    /// connection after the request was sent, or `serve` answered `ok` with
+    /// a result the caller could not read.
+    pub may_have_written: bool,
     told_no_serve: bool,
     warned_cannot: bool,
 }
@@ -892,6 +1160,7 @@ impl Client {
             retries: 0,
             no_serve: 0,
             retries_used_up: false,
+            may_have_written: false,
             told_no_serve: false,
             warned_cannot: false,
         }
@@ -901,10 +1170,32 @@ impl Client {
         &self.target
     }
 
+    /// The counts a run prints at its end.
+    pub fn counts(&self) -> Counts {
+        Counts {
+            via_serve: self.via_serve,
+            direct: self.direct,
+            retries: self.retries,
+        }
+    }
+
+    /// The timings a write through `serve` uses, with `retry_for` in place
+    /// of the target's; `None` for [`Target::Direct`].
+    pub fn retry_for(&self, retry_for: Duration) -> Option<Retry> {
+        match &self.target {
+            Target::Serve(s) => Some(Retry {
+                retry_for,
+                ..s.retry
+            }),
+            Target::Direct => None,
+        }
+    }
+
     /// Write `op` with `args`: through `serve` under the retry rule, with
     /// `retry` in place of the target's timings if given, and `result`
     /// reading `serve`'s result; or with `direct` when the target is
-    /// [`Target::Direct`] or `serve` says to write directly.
+    /// [`Target::Direct`] or `serve` says to write directly. A `conflict`
+    /// reply is an error.
     pub fn write<T>(
         &mut self,
         op: &str,
@@ -913,6 +1204,23 @@ impl Client {
         direct: impl FnOnce() -> Result<T>,
         result: impl FnOnce(Value) -> Result<T>,
     ) -> Result<T> {
+        self.write_or_conflict(op, args, retry, direct, result, |error| {
+            bail!("{op}: serve refused it (conflict): {error}")
+        })
+    }
+
+    /// [`Client::write`], with a `conflict` reply, the operation's own
+    /// refusal, passed to `conflict` with its error.
+    pub fn write_or_conflict<T>(
+        &mut self,
+        op: &str,
+        args: impl Serialize,
+        retry: Option<Retry>,
+        direct: impl FnOnce() -> Result<T>,
+        result: impl FnOnce(Value) -> Result<T>,
+        conflict: impl FnOnce(String) -> Result<T>,
+    ) -> Result<T> {
+        self.may_have_written = false;
         let Target::Serve(serve) = &self.target else {
             let t = direct()?;
             self.direct += 1;
@@ -921,15 +1229,21 @@ impl Client {
         let args = serde_json::to_value(args)?;
         let retry = retry.unwrap_or(serve.retry);
         let sent = send(&serve.socket, op, &args, &retry, &mut self.retries);
-        let why = match sent {
+        let (why, unknown_outcome) = match sent {
             Ok(Sent::Written(r)) => {
                 self.via_serve += 1;
-                return result(r).with_context(|| format!("{op}: serve's result"));
+                let read = result(r).with_context(|| format!("{op}: serve's result"));
+                self.may_have_written = read.is_err();
+                return read;
             }
-            Ok(Sent::Conflict(error)) => bail!("{op}: serve refused it (conflict): {error}"),
-            Ok(Sent::Direct(why)) => why,
+            Ok(Sent::Conflict(error)) => return conflict(error),
+            Ok(Sent::Direct {
+                why,
+                unknown_outcome,
+            }) => (why, unknown_outcome),
             Err(e) => {
                 self.retries_used_up |= e.retries_used_up;
+                self.may_have_written = e.unknown_outcome;
                 return Err(e.into());
             }
         };
@@ -953,17 +1267,21 @@ impl Client {
                 "serve cannot take it"
             }
         };
-        let t = direct().with_context(|| format!("{op}, written directly ({reason})"))?;
-        self.direct += 1;
-        Ok(t)
+        match direct().with_context(|| format!("{op}, written directly ({reason})")) {
+            Ok(t) => {
+                self.direct += 1;
+                Ok(t)
+            }
+            Err(e) => {
+                self.may_have_written = unknown_outcome;
+                Err(e)
+            }
+        }
     }
 
     /// The line a command logs at the end of its run.
     pub fn summary(&self) -> String {
-        format!(
-            "writes: {} through serve, {} directly, {} retries",
-            self.via_serve, self.direct, self.retries
-        )
+        self.counts().summary()
     }
 }
 
@@ -1582,10 +1900,19 @@ fn handle(stream: UnixStream, shared: &Shared, conn: u64) {
             return;
         }
         let too_long = line.len() > MAX_LINE;
+        // A version 2 line that ends at the connection's close is not
+        // written: its client may have run out of time just before the
+        // newline, and then counts the attempt as not sent.
+        let unterminated = !too_long && line.last() != Some(&b'\n') && is_v2(&line);
         let mut text = if too_long {
             serde_json::to_vec(&ReplyV1::refused(
                 "invalid",
                 format!("a request line longer than {MAX_LINE} bytes"),
+            ))
+        } else if unterminated {
+            serde_json::to_vec(&Reply::refused(
+                Kind::Invalid,
+                "a request with no newline: the connection closed before its end",
             ))
         } else {
             let was = holder.role;
@@ -1603,10 +1930,22 @@ fn handle(stream: UnixStream, shared: &Shared, conn: u64) {
         }
         .expect("a reply serialises");
         text.push(b'\n');
-        if out.write_all(&text).is_err() || too_long {
+        if out.write_all(&text).is_err() || too_long || unterminated {
             return;
         }
     }
+}
+
+/// Whether `line` is a version 2 request, by its `v`.
+fn is_v2(line: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Version {
+        v: u32,
+    }
+    matches!(
+        serde_json::from_slice::<Version>(line),
+        Ok(Version { v: PROTOCOL })
+    )
 }
 
 /// The reply line, without its newline, to one request line on connection

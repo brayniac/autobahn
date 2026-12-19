@@ -465,10 +465,16 @@ enum MatchCommand {
     /// verdict on a pair counts. Papers with a strong verdict come first,
     /// with each of their pairs in this digest; the rest are grouped by
     /// profile and by the first problem or implementation the verdict names.
-    /// The pairs are recorded in a transaction that commits only after the
-    /// file is written. If the write or the commit fails, the files this run
-    /// wrote are removed and the pairs are reported in the next digest.
-    /// Takes a lock on <db>.digest-lock.
+    /// The pairs are recorded once the files are written: through serve in
+    /// one request, or, with RESEARCHER_WRITES=direct or no serve listening,
+    /// in a transaction that commits after the files are written. If a file
+    /// cannot be written, or the pairs are refused and were not recorded,
+    /// the files this run wrote are removed and the pairs are reported in
+    /// the next digest. If serve may still record them (a request that
+    /// timed out), the files are kept and the command fails. A digest of
+    /// more than 20,000 pairs fails before it writes a file, with or without
+    /// a serve listening; run it with RESEARCHER_WRITES=direct. Takes a lock on
+    /// <db>.digest-lock, waiting up to 10 minutes for another digest run.
     Digest {
         /// Model whose verdicts to report. Default: the instance's [judge]
         /// model.
@@ -476,7 +482,8 @@ enum MatchCommand {
         model: Option<String>,
         /// Write the digest to this file (its directory is created) and
         /// record its pairs. An existing file is an error, and nothing is
-        /// recorded. If the commit fails, the file is removed.
+        /// recorded. If the pairs are refused, the file is removed; if
+        /// serve may still record them, it is kept.
         #[arg(long)]
         out: Option<PathBuf>,
         /// Also write each profile's flags to <dir>/<profile>/<name>, where
@@ -521,7 +528,11 @@ enum MatchCommand {
     /// token_file and post_from. Takes a lock on <db>.post-lock; if another
     /// run holds it, the command does nothing and exits 1, or 3 with
     /// --if-free. Without the judgements_flags index, which opening the
-    /// database creates, it warns and reads every judgement.
+    /// database creates, it warns and reads every judgement. The `posted`
+    /// rows are written through serve (RESEARCHER_WRITES). No pair starts
+    /// once 3 minutes have passed since the command started, and no write
+    /// but recording a created task's ref, which has 180 s of its own; the
+    /// run prints how many pairs it left, and exits 0 if nothing failed.
     Post {
         /// Model whose flags to post: the one the judge uses. Flags from
         /// other models are counted in the summary line and not posted.
@@ -563,6 +574,8 @@ enum MatchCommand {
     /// [autobahn] url and token_file (post_from is not needed). Takes a lock
     /// on <db>.feedback-lock, so it can run beside match post; if another run
     /// holds it, the command does nothing and exits 1, or 3 with --if-free.
+    /// The answers are written through serve (RESEARCHER_WRITES); once the
+    /// run's writes have taken 10 minutes, it stops and exits 1.
     Feedback {
         /// Exit 3, not 1, if another match feedback run holds the lock.
         /// For the timer and daily.sh, which treat it as a skipped run.
@@ -787,7 +800,13 @@ fn post_lock(db_path: &Path, what: &str, if_free: bool) -> Result<std::fs::File>
     }
 }
 
+/// How long `match digest` waits for another digest run's lock.
+const DIGEST_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 fn main() -> Result<()> {
+    // `match post`'s deadline counts from here, so opening the database,
+    // taking the post lock and loading profiles count against it.
+    let started = std::time::Instant::now();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -837,7 +856,7 @@ fn main() -> Result<()> {
             } else {
                 match researcher::write::Listener::start(&settings.db) {
                     Ok(Some(l)) => {
-                        eprintln!("taking the judge's verdicts on {}", l.socket().display());
+                        eprintln!("taking writes on {}", l.socket().display());
                         Some(l)
                     }
                     Ok(None) => {
@@ -1397,8 +1416,9 @@ fn main() -> Result<()> {
             by_profile,
             skip_empty,
         }) => {
-            let _lock = mirror::lock_runs(&db_path, "digest")?;
+            let _lock = mirror::lock_runs_waiting(&db_path, "digest", DIGEST_LOCK_WAIT)?;
             let model = judge_model(&settings, model.as_deref())?;
+            let writes = Writes::from_env(None)?.target(&db_path)?;
             let flags = digest::run(
                 &mut db,
                 &model,
@@ -1406,6 +1426,7 @@ fn main() -> Result<()> {
                 by_profile,
                 skip_empty,
                 Utc::now(),
+                &writes,
             )?;
             let strong = flags.iter().filter(|f| f.verdict == "strong").count();
             let weak = flags.len() - strong;
@@ -1448,6 +1469,9 @@ fn main() -> Result<()> {
                 model,
                 skip_old,
                 dry_run,
+                writes: Writes::from_env(None)?.target(&db_path)?,
+                deadline: Some(started + post::POST_DEADLINE),
+                ref_retry_for: post::REF_RETRY_FOR,
             };
             let connect = || autobahn::Client::connect(&ab.url, &token);
             let r = post::run_post(&mut db, connect, &plan, Utc::now)?;
@@ -1460,38 +1484,10 @@ fn main() -> Result<()> {
                 );
                 return Ok(());
             }
-            println!(
-                "created {} tasks, found {} created by an earlier run, raised {} to priority 2 \
-                 ({} already at 2 or lower, {} not found); {} failed, {} raises failed; \
-                 {} pairs flagged by models other than {} are not posted",
-                r.created,
-                r.recovered,
-                r.raised,
-                r.already_high,
-                r.missing,
-                r.failed,
-                r.raise_failed,
-                r.other_model,
-                plan.model
-            );
-            if r.stopped {
-                bail!(
-                    "stopped after 3 consecutive pairs could not reach {}; {} pairs failed. A \
-                     later match post tries the pairs not reached at once and the failed ones \
-                     after 30 minutes. Last error: {}",
-                    ab.url,
-                    r.failed + r.raise_failed,
-                    r.last_error.unwrap_or_default()
-                );
-            }
-            if r.failed + r.raise_failed > 0 {
-                bail!(
-                    "{} pairs failed against {}; run match post again in 30 minutes or later. \
-                     Last error: {}",
-                    r.failed + r.raise_failed,
-                    ab.url,
-                    r.last_error.unwrap_or_default()
-                );
+            println!("{}", r.summary(&plan.model));
+            info!("{}", r.writes.summary());
+            if let Some(e) = r.error(&ab.url) {
+                bail!("{e}");
             }
         }
         Command::Match(MatchCommand::Feedback { if_free }) => {
@@ -1499,30 +1495,22 @@ fn main() -> Result<()> {
             let ab = autobahn_settings(&settings, "url and token_file")?;
             let mut client =
                 autobahn::Client::connect(&ab.url, &instance::read_token(&ab.token_file)?)?;
-            let r = post::run_feedback(&mut db, &mut client, Utc::now())?;
+            let writes = Writes::from_env(None)?.target(&db_path)?;
+            let r = post::run_feedback(
+                &mut db,
+                &mut client,
+                Utc::now(),
+                writes,
+                post::FEEDBACK_BUDGET,
+            )?;
             println!(
                 "read {} tasks: {} relevant, {} not relevant, {} no answer, {} still open; \
                  {} not found (recorded as no answer); {} failed",
                 r.read, r.relevant, r.not_relevant, r.none, r.open, r.missing, r.failed
             );
-            if r.stopped {
-                bail!(
-                    "stopped after 3 consecutive tasks could not reach {}; {} tasks could not be \
-                     read or recorded, and the ones after them were not tried; run match feedback again. \
-                     Last error: {}",
-                    ab.url,
-                    r.failed,
-                    r.last_error.unwrap_or_default()
-                );
-            }
-            if r.failed > 0 {
-                bail!(
-                    "{} tasks could not be read from {} or recorded; run match feedback again. \
-                     Last error: {}",
-                    r.failed,
-                    ab.url,
-                    r.last_error.unwrap_or_default()
-                );
+            info!("{}", r.writes.summary());
+            if let Some(e) = r.error(&ab.url) {
+                bail!("{e}");
             }
         }
         Command::Match(MatchCommand::Labels { from_feedback, out }) => {

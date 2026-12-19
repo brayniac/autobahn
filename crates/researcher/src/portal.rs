@@ -1356,6 +1356,10 @@ fn awaiting_for_context(
         model: ctx.model.to_string(),
         skip_old: false,
         dry_run: true,
+        // Read only: nothing is written.
+        writes: crate::write::Target::Direct,
+        deadline: None,
+        ref_retry_for: post::REF_RETRY_FOR,
     };
     post::awaiting_task(db, &plan, today)
 }

@@ -2506,3 +2506,232 @@ fn a_probe_that_got_no_reply_still_waits_out_a_restart() {
     let _listener = Listener::start(&db).unwrap().unwrap();
     assert!(ok(judge.join().unwrap()).claims);
 }
+
+fn count(db_path: &Path, table: &str) -> i64 {
+    Connection::open(db_path)
+        .unwrap()
+        .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+fn posted_row(paper: &str, posted_at: &str) -> Value {
+    json!({"paper_id": paper, "profile": "valuecache", "verdict": "weak",
+           "prompt": "h", "posted_at": posted_at})
+}
+
+/// The operations of `match post`, `match feedback` and `match digest`,
+/// each written and answered with its result.
+#[test]
+fn the_post_feedback_and_digest_operations_are_written_and_answered() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 2);
+    let listener = Listener::start(&db).unwrap().unwrap();
+    let socket = listener.socket().to_path_buf();
+    let c = || Connection::open(&db).unwrap();
+    let posted = || -> (Option<String>, String, String) {
+        c().query_row(
+            "SELECT task_ref, verdict, posted_at FROM posted WHERE paper_id = '2611.00000'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+
+    let r = send_op(
+        &socket,
+        &id(1),
+        "posted.insert",
+        posted_row("2611.00000", "2026-12-18T12:00:00Z"),
+    );
+    assert_eq!(
+        r.result,
+        Some(json!({"inserted": true, "same": false})),
+        "{r:?}"
+    );
+    let r = send_op(
+        &socket,
+        &id(2),
+        "posted.stamp",
+        json!({"paper_id": "2611.00000", "profile": "valuecache",
+               "posted_at": "2026-12-18T12:30:00Z"}),
+    );
+    assert_eq!(r.result, Some(json!({"changed": 1})), "{r:?}");
+    let mut prepare = posted_row("2611.00000", "2026-12-18T13:00:00Z");
+    prepare["verdict"] = json!("strong");
+    let r = send_op(&socket, &id(3), "posted.prepare", prepare);
+    assert_eq!(r.result, Some(json!({"changed": 1})), "{r:?}");
+    assert_eq!(
+        posted(),
+        (None, "strong".into(), "2026-12-18T13:00:00Z".into())
+    );
+    let r = send_op(
+        &socket,
+        &id(4),
+        "posted.set_task_ref",
+        json!({"paper_id": "2611.00000", "profile": "valuecache",
+               "task_ref": "NET-1", "verdict": "weak"}),
+    );
+    assert_eq!(r.result, Some(json!({"changed": 1})), "{r:?}");
+    let r = send_op(
+        &socket,
+        &id(5),
+        "posted.raise",
+        json!({"paper_id": "2611.00000", "profile": "valuecache"}),
+    );
+    assert_eq!(r.result, Some(json!({"changed": 1})), "{r:?}");
+    assert_eq!(
+        posted(),
+        (
+            Some("NET-1".into()),
+            "strong".into(),
+            "2026-12-18T13:00:00Z".into()
+        )
+    );
+
+    let answer = json!({"paper_id": "2611.00000", "profile": "valuecache",
+                        "source": "lead", "answer": "relevant", "reason": null,
+                        "task_ref": "NET-1", "answered_at": "2026-12-18T14:00:00Z"});
+    let r = send_op(&socket, &id(6), "feedback.record", answer.clone());
+    assert_eq!(
+        r.result,
+        Some(json!({"inserted": true, "same": false})),
+        "{r:?}"
+    );
+    let r = send_op(&socket, &id(7), "feedback.record", answer);
+    assert_eq!(
+        r.result,
+        Some(json!({"inserted": false, "same": true})),
+        "{r:?}"
+    );
+    assert_eq!(count(&db, "feedback"), 1);
+
+    let rows = json!([{"paper_id": "2611.00000", "profile": "valuecache", "verdict": "weak"},
+                      {"paper_id": "2611.00001", "profile": "valuecache", "verdict": "strong"}]);
+    let r = send_op(
+        &socket,
+        &id(8),
+        "digested.record",
+        json!({"digest": "2026-12-18", "rows": rows}),
+    );
+    assert_eq!(r.result, Some(json!({"written": 2})), "{r:?}");
+    assert_eq!(count(&db, "digested"), 2);
+
+    // Checks: a verdict that is not a flag, an unknown answer, more rows
+    // than a digest may send.
+    let mut bad = posted_row("2611.00001", "2026-12-18T12:00:00Z");
+    bad["verdict"] = json!("none");
+    assert_eq!(
+        kind_of(&send_op(&socket, &id(9), "posted.insert", bad)),
+        Some("invalid")
+    );
+    let r = send_op(
+        &socket,
+        &id(10),
+        "feedback.record",
+        json!({"paper_id": "2611.00001", "profile": "valuecache", "source": "lead",
+               "answer": "maybe", "reason": null, "task_ref": "NET-2",
+               "answered_at": "2026-12-18T14:00:00Z"}),
+    );
+    assert_eq!(kind_of(&r), Some("invalid"));
+    let many: Vec<Value> = (0..=researcher::write::MAX_DIGEST_ROWS)
+        .map(|i| json!({"paper_id": format!("2612.{i:05}"), "profile": "p", "verdict": "weak"}))
+        .collect();
+    let r = send_op(
+        &socket,
+        &id(11),
+        "digested.record",
+        json!({"digest": "2026-12-18", "rows": many}),
+    );
+    assert_eq!(kind_of(&r), Some("invalid"));
+    assert_eq!(count(&db, "digested"), 2);
+}
+
+/// A `conflict` reply is kept for its id like an `ok`: a retry of the
+/// request gets it again and nothing is written, even once the row that
+/// caused it is gone. Red with `Replays::end` keeping only `ok`.
+#[test]
+fn a_conflict_is_kept_for_its_id() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 1);
+    let listener = Listener::start(&db).unwrap().unwrap();
+    let socket = listener.socket().to_path_buf();
+    let r = send_op(
+        &socket,
+        &id(1),
+        "posted.insert",
+        posted_row("2611.00000", "2026-12-18T12:00:00Z"),
+    );
+    assert!(r.ok, "{r:?}");
+    let later = posted_row("2611.00000", "2026-12-18T12:30:00Z");
+    let first = send_op(&socket, &id(2), "posted.insert", later.clone());
+    assert_eq!(kind_of(&first), Some("conflict"));
+    Connection::open(&db)
+        .unwrap()
+        .execute("DELETE FROM posted", [])
+        .unwrap();
+    let again = send_op(&socket, &id(2), "posted.insert", later.clone());
+    assert_eq!(again, first, "answered from memory");
+    assert_eq!(count(&db, "posted"), 0, "nothing written by the retry");
+    // A new id is written as new.
+    let r = send_op(&socket, &id(3), "posted.insert", later);
+    assert!(r.ok, "{r:?}");
+    assert_eq!(count(&db, "posted"), 1);
+}
+
+/// A version 2 request whose line ends at the connection's close, with no
+/// newline, is refused and not written: its client may have run out of
+/// time before the newline and counted the attempt as not sent. Red with
+/// the `unterminated` check in `handle` removed.
+#[test]
+fn a_version_2_line_with_no_newline_is_not_written() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 1);
+    let listener = Listener::start(&db).unwrap().unwrap();
+    let mut s = UnixStream::connect(listener.socket()).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    s.write_all(request(&id(1), "runs.start", start_args("judge")).as_bytes())
+        .unwrap();
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut reply = String::new();
+    BufReader::new(s).read_line(&mut reply).unwrap();
+    let reply: Reply = serde_json::from_str(&reply).unwrap();
+    assert_eq!(kind_of(&reply), Some("invalid"), "{reply:?}");
+    assert!(runs(&db).is_empty());
+    // The same request with its newline is written.
+    let r = send_op(listener.socket(), &id(1), "runs.start", start_args("judge"));
+    assert!(r.ok, "{r:?}");
+    assert_eq!(runs(&db).len(), 1);
+}
+
+/// A write refused `database` on every attempt is retried until its
+/// `retry_for` has passed, not until the next doubled wait would pass it,
+/// which ends it early. Red with the old check (`elapsed + wait >
+/// retry_for`): it gives up at about 1.5 s of 2 s.
+#[test]
+fn a_write_is_retried_for_its_whole_retry_for() {
+    let dir = short_dir();
+    let db = judge_db(dir.path(), 1);
+    let (hook, calls) = failing_hook("runs.start", rusqlite::ffi::SQLITE_BUSY, |_| true);
+    let listener = listener_with(&db, hook);
+    let retry_for = Duration::from_secs(2);
+    let retry = Retry {
+        retry_for,
+        reply_timeout: Duration::from_secs(20),
+        first_wait: Duration::from_millis(100),
+        max_wait: Duration::from_secs(10),
+    };
+    let t = std::time::Instant::now();
+    let e = researcher::write::send(
+        listener.socket(),
+        "runs.start",
+        &start_args("judge"),
+        &retry,
+        &mut 0,
+    )
+    .unwrap_err();
+    let took = t.elapsed();
+    assert!(e.retries_used_up && !e.unknown_outcome, "{e}");
+    assert!(took >= retry_for, "gave up after {took:?}");
+    assert!(took < retry_for + Duration::from_secs(2), "{took:?}");
+    assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+}

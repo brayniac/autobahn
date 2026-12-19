@@ -582,8 +582,13 @@ struct Setup {
 }
 
 impl Setup {
+    /// In a directory with a short path: macOS limits a socket path to 104
+    /// bytes, and its default temporary directory is long.
     fn new() -> Setup {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("ra")
+            .tempdir_in("/tmp")
+            .unwrap();
         let path = dir.path().join("r.db");
         Db::open(&path).unwrap();
         Setup {
@@ -654,6 +659,9 @@ fn plan(post_from: &str) -> PostPlan {
         model: "m".to_string(),
         skip_old: false,
         dry_run: false,
+        writes: researcher::write::Target::Direct,
+        deadline: None,
+        ref_retry_for: post::REF_RETRY_FOR,
     }
 }
 
@@ -686,7 +694,14 @@ fn post_at(s: &Setup, fake: &Fake, plan: &PostPlan, now: DateTime<Utc>) -> post:
 
 fn feedback_once(s: &Setup, fake: &Fake) -> post::FeedbackReport {
     let now = Utc.with_ymd_and_hms(2026, 12, 17, 6, 0, 0).unwrap();
-    post::run_feedback(&mut s.db(), &mut fake.client(), now).unwrap()
+    post::run_feedback(
+        &mut s.db(),
+        &mut fake.client(),
+        now,
+        researcher::write::Target::Direct,
+        post::FEEDBACK_BUDGET,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -755,6 +770,9 @@ fn a_project_two_profiles_post_to_names_the_profile() {
         model: "m".to_string(),
         skip_old: false,
         dry_run: false,
+        writes: researcher::write::Target::Direct,
+        deadline: None,
+        ref_retry_for: post::REF_RETRY_FOR,
     };
     // One paper both SCHED profiles flag, and one GPU's own.
     s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
@@ -1282,6 +1300,9 @@ fn recovery_does_not_take_another_pairs_task() {
         model: "m".to_string(),
         skip_old: false,
         dry_run: false,
+        writes: researcher::write::Target::Direct,
+        deadline: None,
+        ref_retry_for: post::REF_RETRY_FOR,
     };
     // P: scheduler's create response is lost (SCHED-1).
     // Q: both profiles' create responses are lost (SCHED-2 gpukern, SCHED-3
@@ -1369,6 +1390,9 @@ fn recovery_does_not_take_a_removed_profiles_task() {
         model: "m".to_string(),
         skip_old: false,
         dry_run: false,
+        writes: researcher::write::Target::Direct,
+        deadline: None,
+        ref_retry_for: post::REF_RETRY_FOR,
     };
     s.flag("2612.00001", "gpukern", "weak", "2026-12-15");
     s.conn()
@@ -1480,6 +1504,9 @@ fn a_label_that_only_starts_with_a_profiles_is_not_another_profiles() {
         model: "m".to_string(),
         skip_old: false,
         dry_run: false,
+        writes: researcher::write::Target::Direct,
+        deadline: None,
+        ref_retry_for: post::REF_RETRY_FOR,
     };
     s.flag("2612.00001", "gpukern", "weak", "2026-12-15");
     fake.state.lock().unwrap().lose_create_response = true;
@@ -1505,6 +1532,9 @@ fn a_label_that_only_starts_with_a_profiles_is_not_another_profiles() {
         model: "m".to_string(),
         skip_old: false,
         dry_run: false,
+        writes: researcher::write::Target::Direct,
+        deadline: None,
+        ref_retry_for: post::REF_RETRY_FOR,
     };
     let r = post_with(&s, &fake, &both);
     assert_eq!((r.created, r.recovered, r.failed), (0, 1, 0));
@@ -1585,7 +1615,12 @@ fn a_lost_strong_task_is_recovered_strong() {
 /// against `url`: a token file, `[autobahn]` with post_from, and a profile
 /// `valuecache` posting to SCHED.
 fn post_instance(url: &str) -> (tempfile::TempDir, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    // A short path, so a write socket beside the database fits in
+    // `sockaddr_un` on macOS too.
+    let dir = tempfile::Builder::new()
+        .prefix("ra")
+        .tempdir_in("/tmp")
+        .unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
     std::fs::write(root.join("token"), format!("{TOKEN}\n")).unwrap();
     std::fs::write(
@@ -3369,6 +3404,9 @@ fn the_judge_and_the_poster_run_at_once() {
         model: "judge-model".to_string(),
         skip_old: false,
         dry_run: false,
+        writes: researcher::write::Target::Direct,
+        deadline: None,
+        ref_retry_for: post::REF_RETRY_FOR,
     };
     let done = std::sync::atomic::AtomicBool::new(false);
     let mut runs = 0;
@@ -3720,7 +3758,14 @@ fn a_hanging_autobahn_ends_feedback_after_three_tasks() {
     let (s, fake) = five_posted();
     fake.state.lock().unwrap().outage = Some(Outage::Hang);
     let mut c = Client::connect_with_timeout(&fake.url, TOKEN, IMPATIENT).unwrap();
-    let r = post::run_feedback(&mut s.db(), &mut c, t0()).unwrap();
+    let r = post::run_feedback(
+        &mut s.db(),
+        &mut c,
+        t0(),
+        researcher::write::Target::Direct,
+        post::FEEDBACK_BUDGET,
+    )
+    .unwrap();
     assert_eq!((r.stopped, r.read, r.failed), (true, 0, 3));
     assert_eq!(fake.calls("get_task").len(), 3);
 
@@ -3737,7 +3782,14 @@ fn only_a_read_task_resets_the_unreachable_count_of_feedback() {
         let mut all = vec![Reply::Ok, Reply::Ok];
         all.extend_from_slice(replies);
         let mut c = Client::connect_with_timeout(&scripted(&all), TOKEN, SHORT).unwrap();
-        let r = post::run_feedback(&mut s.db(), &mut c, t0()).unwrap();
+        let r = post::run_feedback(
+            &mut s.db(),
+            &mut c,
+            t0(),
+            researcher::write::Target::Direct,
+            post::FEEDBACK_BUDGET,
+        )
+        .unwrap();
         (r.stopped, r.read, r.failed)
     };
     let down = Reply::Status(503);
@@ -3812,7 +3864,14 @@ fn a_failed_feedback_insert_leaves_the_unreachable_count_alone() {
         let mut all = vec![Reply::Ok, Reply::Ok];
         all.extend_from_slice(replies);
         let mut c = Client::connect_with_timeout(&scripted(&all), TOKEN, SHORT).unwrap();
-        let r = post::run_feedback(&mut s.db(), &mut c, t0()).unwrap();
+        let r = post::run_feedback(
+            &mut s.db(),
+            &mut c,
+            t0(),
+            researcher::write::Target::Direct,
+            post::FEEDBACK_BUDGET,
+        )
+        .unwrap();
         (r.stopped, r.read, r.failed)
     };
     let (down, gone, none, open) = (
@@ -3949,4 +4008,544 @@ fn a_ref_write_blocked_past_the_busy_timeout_is_retried() {
     });
     assert_eq!((r.created, r.failed), (1, 0));
     assert_eq!(s.task_ref(FIVE[0], "scheduler").as_deref(), Some("SCHED-1"));
+}
+
+// --- Writes through serve (docs/design-serve-writes.md, task 4) ---
+
+use researcher::write::{
+    self as wr, Hook, Inserted, Listener, Retry, Sent, Serve, Settings, Target,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Retry timings for these tests: an attempt waits `reply` for its reply,
+/// retries wait 50 ms doubling to 200 ms, and a write is retried for
+/// `retry_for`.
+fn retry(reply: Duration, retry_for: Duration) -> Retry {
+    Retry {
+        retry_for,
+        reply_timeout: reply,
+        first_wait: Duration::from_millis(50),
+        max_wait: Duration::from_millis(200),
+    }
+}
+
+fn through(listener: &Listener, retry: Retry) -> Target {
+    Target::Serve(Serve {
+        socket: listener.socket().to_path_buf(),
+        retry,
+    })
+}
+
+/// A listener on `s`'s database whose writes call `hook` before they
+/// commit. Retried briefly after an earlier one stopped: a child process
+/// another test is starting holds a copy of every open file until its exec,
+/// and with it the `serve` lock.
+fn listener(s: &Setup, hook: Option<Hook>) -> Listener {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let settings = Settings {
+            before_commit: hook.clone(),
+            ..Settings::default()
+        };
+        if let Some(l) = Listener::start_with(&s.path, settings).unwrap() {
+            return l;
+        }
+        assert!(Instant::now() < deadline, "the serve lock is still held");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The operations a listener's hook saw, in order.
+type Seen = Arc<Mutex<Vec<(String, Instant)>>>;
+
+/// A hook that records each operation, and holds a write of `op` until
+/// `release` is set.
+fn holding(op: &'static str) -> (Hook, Seen, Arc<AtomicBool>) {
+    let seen: Seen = Arc::default();
+    let release = Arc::new(AtomicBool::new(false));
+    let hook: Hook = {
+        let (seen, release) = (seen.clone(), release.clone());
+        Arc::new(move |o| {
+            seen.lock().unwrap().push((o.to_string(), Instant::now()));
+            if o == op {
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Ok(())
+        })
+    };
+    (hook, seen, release)
+}
+
+fn ops(seen: &Seen) -> Vec<String> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .map(|(o, _)| o.clone())
+        .collect()
+}
+
+fn posted_count(s: &Setup) -> i64 {
+    s.conn()
+        .query_row("SELECT count(*) FROM posted", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn post_plan(writes: Target, deadline: Option<Instant>, ref_retry_for: Duration) -> PostPlan {
+    PostPlan {
+        writes,
+        deadline,
+        ref_retry_for,
+        ..plan("2026-12-15")
+    }
+}
+
+/// Every `posted` row of a run is written by serve, and a second run
+/// creates no task again. Red with `run_post`'s write client made
+/// `Target::Direct`.
+#[test]
+fn match_post_writes_every_posted_row_through_serve() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00002", "gpukern", "strong", "2026-12-16");
+    let (hook, seen, _release) = holding("none");
+    let l = listener(&s, Some(hook));
+    let plan = post_plan(
+        through(&l, retry(Duration::from_secs(20), Duration::from_secs(60))),
+        None,
+        post::REF_RETRY_FOR,
+    );
+    let r = post_at(&s, &fake, &plan, t0());
+    assert_eq!((r.created, r.failed), (2, 0));
+    assert_eq!(r.writes.direct, 0, "{:?}", r.writes);
+    assert_eq!(r.writes.via_serve, 6, "{:?}", r.writes);
+    let mut seen = ops(&seen);
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            "posted.insert",
+            "posted.insert",
+            "posted.prepare",
+            "posted.prepare",
+            "posted.set_task_ref",
+            "posted.set_task_ref"
+        ]
+    );
+    assert!(s.task_ref("2612.00001", "scheduler").is_some());
+    assert!(s.task_ref("2612.00002", "gpukern").is_some());
+    // A later run creates nothing again.
+    let r = post_at(&s, &fake, &plan, t0() + TimeDelta::hours(1));
+    assert_eq!(r.created, 0);
+    assert_eq!(fake.calls("create_task").len(), 2);
+}
+
+/// A listener that stops answering after `posted.prepare`: the pair whose
+/// `create_task` ran gets its full `set_task_ref` retry, past the deadline,
+/// and no other pair starts after the deadline. Red with the task ref's
+/// write bounded by the deadline (it ends at about 1 s, not 3 s).
+#[test]
+fn the_task_ref_gets_its_full_retry_past_the_deadline() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00002", "scheduler", "weak", "2026-12-16");
+    s.flag("2612.00003", "gpukern", "strong", "2026-12-16");
+    let (hook, seen, release) = holding("posted.set_task_ref");
+    let l = listener(&s, Some(hook));
+    let ref_retry_for = Duration::from_secs(3);
+    let start = Instant::now();
+    let plan = post_plan(
+        through(
+            &l,
+            retry(Duration::from_millis(300), Duration::from_secs(60)),
+        ),
+        Some(start + Duration::from_secs(1)),
+        ref_retry_for,
+    );
+    let r = post::run_post(&mut s.db(), || Ok(fake.client()), &plan, t0).unwrap();
+    let took = start.elapsed();
+    release.store(true, Ordering::SeqCst);
+    assert!(
+        took >= ref_retry_for,
+        "the task ref was retried for {took:?}"
+    );
+    assert!(
+        took < ref_retry_for + Duration::from_secs(5),
+        "the run took {took:?}"
+    );
+    assert_eq!(fake.calls("create_task").len(), 1);
+    assert_eq!((r.created, r.failed, r.left), (0, 1, 2), "{r:?}");
+    let seen = ops(&seen);
+    assert_eq!(
+        seen,
+        ["posted.insert", "posted.prepare", "posted.set_task_ref"],
+        "no write of another pair"
+    );
+    assert_eq!(posted_count(&s), 1, "no other pair started");
+}
+
+/// A deadline that passes while the first pair's `create_task` runs: that
+/// pair is finished, no pair starts after it, and the run, on the direct
+/// path, prints how many pairs it left and has no error, so `match post`
+/// exits 0. Red with the pair-start check in `run_post` and the deadline
+/// bound of `PostWrites::insert_row` both removed; either alone stops the
+/// next pair before its first write.
+#[test]
+fn a_run_past_its_deadline_starts_no_pair_and_exits_0() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00002", "scheduler", "weak", "2026-12-16");
+    s.flag("2612.00003", "gpukern", "strong", "2026-12-16");
+    fake.state.lock().unwrap().hold_create = true;
+    let held = fake.state.clone();
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(500);
+    std::thread::spawn(move || {
+        while held.lock().unwrap().holding == 0 || Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        held.lock().unwrap().hold_create = false;
+    });
+    let plan = post_plan(Target::Direct, Some(deadline), post::REF_RETRY_FOR);
+    let r = post::run_post(&mut s.db(), || Ok(fake.client()), &plan, t0).unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(700));
+    assert_eq!((r.created, r.failed, r.left), (1, 0, 2), "{r:?}");
+    assert_eq!(fake.calls("create_task").len(), 1);
+    assert!(s.task_ref("2612.00001", "scheduler").is_some());
+    assert_eq!(posted_count(&s), 1, "no pair started after the deadline");
+    let line = r.summary("m");
+    assert!(
+        line.ends_with("the run's deadline passed, leaving 2 pairs to a later run"),
+        "{line}"
+    );
+    assert_eq!(r.error(&fake.url), None, "exits 0");
+}
+
+/// A `posted.insert` that ends after the deadline: no `posted.prepare` is
+/// attempted after it, so the pair does not reach `create_task`, and it
+/// counts as left, not failed. Red with `PostWrites::prepare` not bounded
+/// by the deadline.
+#[test]
+fn no_prepare_is_attempted_after_the_deadline() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    s.flag("2612.00002", "gpukern", "strong", "2026-12-16");
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(500);
+    let seen: Seen = Arc::default();
+    let hook: Hook = {
+        let seen = seen.clone();
+        Arc::new(move |o| {
+            seen.lock().unwrap().push((o.to_string(), Instant::now()));
+            if o == "posted.insert" {
+                std::thread::sleep(Duration::from_millis(1000));
+            }
+            Ok(())
+        })
+    };
+    let l = listener(&s, Some(hook));
+    let plan = post_plan(
+        through(&l, retry(Duration::from_secs(20), Duration::from_secs(60))),
+        Some(deadline),
+        post::REF_RETRY_FOR,
+    );
+    let r = post::run_post(&mut s.db(), || Ok(fake.client()), &plan, t0).unwrap();
+    assert_eq!(ops(&seen), ["posted.insert"]);
+    assert!(seen.lock().unwrap()[0].1 < deadline);
+    assert_eq!(fake.calls("create_task").len(), 0);
+    assert_eq!((r.created, r.failed, r.left), (0, 0, 2), "{r:?}");
+    assert_eq!(r.error(&fake.url), None);
+    // The pair's row is there with no task: a later run looks for it.
+    assert_eq!(s.task_ref("2612.00001", "scheduler"), None);
+    assert_eq!(posted_count(&s), 1);
+}
+
+/// A row for the pair that appears between the candidate read and
+/// `posted.insert` is a conflict: no task is created, through serve or
+/// directly. Red with `PostWrites::insert_row` taking a conflict as written.
+#[test]
+fn a_pair_another_run_inserted_gets_no_task() {
+    for direct in [false, true] {
+        let s = Setup::new();
+        let fake = Fake::start();
+        s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+        let l = listener(&s, None);
+        let writes = if direct {
+            Target::Direct
+        } else {
+            through(&l, retry(Duration::from_secs(20), Duration::from_secs(20)))
+        };
+        let plan = post_plan(writes, None, post::REF_RETRY_FOR);
+        // `run_post` connects after it has read its candidates.
+        let connect = || {
+            s.conn()
+                .execute(
+                    "INSERT INTO posted (paper_id, profile, task_ref, kind, verdict, prompt,
+                                         posted_at)
+                     VALUES ('2612.00001', 'scheduler', NULL, 'flag', 'weak', 'hash1',
+                             '2026-12-16T05:59:00Z')",
+                    [],
+                )
+                .unwrap();
+            Ok(fake.client())
+        };
+        let r = post::run_post(&mut s.db(), connect, &plan, t0).unwrap();
+        assert_eq!((r.created, r.failed), (0, 1), "{r:?}");
+        assert_eq!(fake.calls("create_task").len(), 0, "direct: {direct}");
+    }
+}
+
+/// `serve` refuses every `posted.insert` with `database`: its retries end
+/// with the run's deadline. Red with `PostWrites::bounded` returning the
+/// target's own `retry_for`.
+#[test]
+fn retries_through_serve_end_with_the_deadline() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
+    let hook: Hook = Arc::new(|_| {
+        Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        ))
+    });
+    let l = listener(&s, Some(hook));
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(1);
+    let plan = post_plan(
+        through(&l, retry(Duration::from_secs(20), Duration::from_secs(15))),
+        Some(deadline),
+        post::REF_RETRY_FOR,
+    );
+    let r = post::run_post(&mut s.db(), || Ok(fake.client()), &plan, t0).unwrap();
+    assert!(Instant::now() >= deadline);
+    assert!(start.elapsed() < Duration::from_secs(10), "{r:?}");
+    assert_eq!((r.created, r.failed), (0, 1), "{r:?}");
+    assert_eq!(fake.calls("create_task").len(), 0);
+}
+
+/// A pair judged over 7 days ago that the deadline left was not attempted.
+#[test]
+fn an_old_pair_the_deadline_left_is_not_counted_as_attempted() {
+    let s = Setup::new();
+    let fake = Fake::start();
+    s.flag("2612.00001", "scheduler", "weak", "2026-12-01");
+    s.conn()
+        .execute(
+            "INSERT INTO posted (paper_id, profile, task_ref, kind, verdict, prompt, posted_at)
+             VALUES ('2612.00001', 'scheduler', NULL, 'flag', 'weak', 'hash1',
+                     '2026-12-02T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    let plan = post_plan(Target::Direct, Some(Instant::now()), post::REF_RETRY_FOR);
+    let r = post::run_post(&mut s.db(), || Ok(fake.client()), &plan, t0).unwrap();
+    assert_eq!((r.left, r.old, r.old_attempted), (1, 1, 0), "{r:?}");
+}
+
+/// `match feedback` against a listener that never answers: the run stops
+/// once its budget is spent, after one task. Red with the budget unchecked
+/// (the run then reads all five tasks, each write retried for 20 s).
+#[test]
+fn feedback_stops_once_its_budget_is_spent() {
+    let (s, fake) = five_posted();
+    for t in fake.tasks() {
+        fake.complete(&t.reference, &["relevant"], "Bears on it.");
+    }
+    let (hook, seen, release) = holding("feedback.record");
+    let l = listener(&s, Some(hook));
+    let budget = Duration::from_millis(1500);
+    let writes = through(
+        &l,
+        retry(Duration::from_millis(300), Duration::from_secs(20)),
+    );
+    let start = Instant::now();
+    let r = post::run_feedback(&mut s.db(), &mut fake.client(), t0(), writes, budget).unwrap();
+    let took = start.elapsed();
+    release.store(true, Ordering::SeqCst);
+    assert!(took >= budget, "{took:?}");
+    assert!(took < budget + Duration::from_secs(3), "{took:?}");
+    assert!(r.budget_spent, "{r:?}");
+    assert_eq!((r.read, r.failed, r.relevant), (1, 1, 0), "{r:?}");
+    assert_eq!(fake.calls("get_task").len(), 1);
+    assert_eq!(ops(&seen), ["feedback.record"]);
+    let e = r.error(&fake.url).unwrap();
+    assert!(e.contains("writes took"), "{e}");
+}
+
+/// A `posted.insert` and a `feedback.record` sent again after `serve`
+/// restarted, so its id cache is empty: the identical row is `same: true`
+/// and nothing is written twice; a differing row is `conflict`. Red with
+/// `posted_insert` or `feedback_record` answering a conflict for an
+/// identical row.
+#[test]
+fn a_replay_after_a_restart_is_same_and_a_different_row_is_a_conflict() {
+    let s = Setup::new();
+    let insert = json!({"paper_id": "2612.00001", "profile": "scheduler", "verdict": "weak",
+                        "prompt": "hash1", "posted_at": "2026-12-16T06:00:00Z"});
+    let set_ref = json!({"paper_id": "2612.00001", "profile": "scheduler",
+                         "task_ref": "SCHED-1", "verdict": "weak"});
+    let answer = json!({"paper_id": "2612.00001", "profile": "scheduler",
+                        "source": "lead", "answer": "relevant", "reason": "Bears on it.",
+                        "task_ref": "SCHED-1", "answered_at": "2026-12-16T07:00:00Z"});
+    let r = retry(Duration::from_secs(20), Duration::from_secs(20));
+    let send =
+        |l: &Listener, op: &str, args: &Value| wr::send(l.socket(), op, args, &r, &mut 0).unwrap();
+    let written = |sent: Sent| match sent {
+        Sent::Written(v) => Inserted::from_result(&v).unwrap(),
+        other => panic!("{other:?}"),
+    };
+    let first = listener(&s, None);
+    assert_eq!(
+        written(send(&first, "posted.insert", &insert)),
+        Inserted::New
+    );
+    assert!(matches!(
+        send(&first, "posted.set_task_ref", &set_ref),
+        Sent::Written(_)
+    ));
+    assert_eq!(
+        written(send(&first, "feedback.record", &answer)),
+        Inserted::New
+    );
+    first.stop();
+
+    let second = listener(&s, None);
+    // The insert's row now has a task ref: a replay of it is a conflict,
+    // so no second task is created for the pair.
+    assert!(matches!(
+        send(&second, "posted.insert", &insert),
+        Sent::Conflict(_)
+    ));
+    assert_eq!(
+        written(send(&second, "feedback.record", &answer)),
+        Inserted::Same
+    );
+    let mut other = answer.clone();
+    other["answer"] = json!("not-relevant");
+    match send(&second, "feedback.record", &other) {
+        Sent::Conflict(e) => assert!(e.contains("SCHED-1 already has an answer"), "{e}"),
+        o => panic!("{o:?}"),
+    }
+    // An insert replayed before its task ref was set is the same row.
+    let insert2 = json!({"paper_id": "2612.00002", "profile": "scheduler", "verdict": "weak",
+                         "prompt": "hash1", "posted_at": "2026-12-16T06:00:00Z"});
+    assert_eq!(
+        written(send(&second, "posted.insert", &insert2)),
+        Inserted::New
+    );
+    second.stop();
+    let third = listener(&s, None);
+    assert_eq!(
+        written(send(&third, "posted.insert", &insert2)),
+        Inserted::Same
+    );
+    let mut later = insert2.clone();
+    later["posted_at"] = json!("2026-12-16T06:30:00Z");
+    assert!(matches!(
+        send(&third, "posted.insert", &later),
+        Sent::Conflict(_)
+    ));
+    // A task ref another pair has is a conflict.
+    let taken = json!({"paper_id": "2612.00002", "profile": "scheduler",
+                       "task_ref": "SCHED-1", "verdict": "weak"});
+    assert!(matches!(
+        send(&third, "posted.set_task_ref", &taken),
+        Sent::Conflict(_)
+    ));
+    assert_eq!(posted_count(&s), 2);
+    assert_eq!(s.feedback().len(), 1);
+}
+
+/// The new `match digest`, `match post` and `match feedback` against the
+/// `serve` of an earlier release, whose path is in `RESEARCHER_OLD_BIN`.
+/// Run by hand: `RESEARCHER_OLD_BIN=<path> cargo test -p researcher --test
+/// autobahn -- --ignored against_an_older_serve`. Against 0.9.7, which has
+/// protocol 2 but none of these operations, `serve` answers `protocol`, and
+/// each command writes directly, warns once naming researcher-serve, and
+/// exits 0.
+#[test]
+#[ignore]
+fn against_an_older_serve() {
+    let old = std::env::var("RESEARCHER_OLD_BIN").expect("RESEARCHER_OLD_BIN");
+    let fake = Fake::start();
+    let (_dir, root) = post_instance(&fake.url);
+    let db = root.join("researcher.db");
+    cli_flag(&db, "2612.00001", "valuecache", "weak", "2026-12-15");
+    cli_flag(&db, "2612.00002", "valuecache", "strong", "2026-12-15");
+    // Not reported yet, so the digest has a row to record.
+    Connection::open(&db)
+        .unwrap()
+        .execute("DELETE FROM digested WHERE paper_id = '2612.00002'", [])
+        .unwrap();
+    let socket = wr::socket_path(&db).unwrap();
+    /// Stops the serve this test started, by its process, on a panic too.
+    struct Stop(std::process::Child);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _serve = Stop(
+        std::process::Command::new(&old)
+            .arg("--instance")
+            .arg(&root)
+            .args(["serve", "--listen", "127.0.0.1:0"])
+            .env_remove("RESEARCHER_INSTANCE")
+            .env_remove("RESEARCHER_DB")
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "serve placed no socket");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let check = |o: &std::process::Output| {
+        let err = String::from_utf8_lossy(&o.stderr);
+        println!("{}{err}", String::from_utf8_lossy(&o.stdout));
+        assert_eq!(exit_code(o), 0, "{err}");
+        assert!(
+            err.contains("serve cannot take this command's writes"),
+            "{err}"
+        );
+        assert_eq!(err.matches("serve cannot take").count(), 1, "{err}");
+    };
+    // The digest first: `match post` leaves out a pair a digest dated
+    // before post_from reported, and this digest is dated today.
+    let out = root.join("digest/d.md");
+    check(&researcher(
+        &root,
+        &["match", "digest", "--out", out.to_str().unwrap()],
+    ));
+    assert!(out.exists());
+    let digested: i64 = Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM digested WHERE digest != '2026-12-15'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(digested, 1);
+    check(&researcher(&root, &["match", "post"]));
+    assert_eq!(fake.tasks().len(), 2);
+    for t in fake.tasks() {
+        fake.complete(&t.reference, &["relevant"], "Bears on it.");
+    }
+    check(&researcher(&root, &["match", "feedback"]));
+    let answers: i64 = Connection::open(&db)
+        .unwrap()
+        .query_row("SELECT count(*) FROM feedback", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(answers, 2);
 }
