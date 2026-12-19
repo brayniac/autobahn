@@ -555,10 +555,12 @@ Branch `task/ab-1628`. `serve` answers `papers.upsert_records`,
 function the direct path calls (`db.rs`, `stream::apply_rows_on`,
 `stream::forget_on`). The rows travel as `RecordRow`, `PaperRow` and
 `StreamRow` (`write.rs`), not the parser types. `fetch_write::FetchWriter`
-sends them; through `serve` it splits rows with `write::split` at 1,000
-rows or 1 MiB of JSON, and a stream page's cursor goes only in its last
-request. With `Target::Direct` nothing is split. The four fetch plans gain
-`writes`, and their reports `writes` counts, which `fetch` logs.
+sends them; it splits rows with `write::split` at 1,000 rows or 1 MiB of
+JSON, also when no `serve` listens and each request is written directly,
+and a stream page's cursor goes only in its last request. Only with
+`Target::Direct` (`RESEARCHER_WRITES=direct`) is nothing split. The four
+fetch plans gain `writes`, and their reports `writes` counts, which
+`fetch` logs, also when the run fails.
 
 Decisions:
 
@@ -586,12 +588,23 @@ Decisions:
   `harvests.not_attempted` is split so no request names more than 1,000
   set days.
 - `harvests.put` reads the new `attempts` with `RETURNING`, which the
-  bundled SQLite supports.
+  bundled SQLite supports. `Db::put_harvest` runs it in an explicit
+  transaction (9f844286): in autocommit, `query_row` on
+  `INSERT ... RETURNING` commits when the statement is reset, and rusqlite
+  drops that reset's error, so a direct fetch whose row failed to commit
+  exited 0 with no row where 0.9.7 exits 1. It is the only `RETURNING` in
+  the crate, and no other `query_row` writes.
+- Once a write has used up its retries, the OAI-PMH and Atom walks stop,
+  each later write of the run (an incomplete row, the days not attempted)
+  gets one attempt, and the run fails (b065efa1), as the judge does. Before,
+  a `serve` that accepted and never answered cost two full `RETRY_FOR` for
+  each set-day or category-day, and the walk went on.
 
 Verification: `cargo test -p researcher --test oai --test rss --test
 atom_fetch --test stream` passes with only `writes: Target::Direct` added
-to each plan literal. `cargo test -p researcher` passes, with 8 new tests
-in `tests/write.rs` and 1 in `src/fetch_write.rs`. Nine mutations, each
+to each plan literal. `cargo test -p researcher` passes, with 19 new tests
+in `tests/write.rs`, 1 in `src/fetch_write.rs` and 1 in `src/harvest.rs`.
+The first nine mutations, each
 turning its test red, are listed in the AB-1628 handoff: no split, the
 cursor in every request, a page write's error ignored in each of the
 OAI-PMH, Atom and RSS paths, the cursor left out of a direct write, no
@@ -606,6 +619,41 @@ the day complete. A pull from that `serve`'s `/stream` into a second
 database, with a 0.9.7 `serve` on it, did the same for `stream.apply`, and
 `--restart` for `stream.forget`. With the new `serve` on the second
 database, the same pull went through it.
+
+The review of 8a14eb5d compared databases fetched by 0.9.7, by the new
+binary directly, through `serve` and with no `serve`, for OAI-PMH, the Atom
+fallback, Atom, RSS and pulls; every table matched, killing and restarting
+`serve` during fetches lost nothing, and it found no way for a cursor or a
+complete `harvests` row to claim papers that are not stored. Its verdict
+was "fix first" for the autocommit commit and the stalled walk above, a
+flaky test, text that said a pulled page is one transaction and that
+splitting happens only through `serve`, and 17 of its 24 mutations
+surviving. The added tests (be58d856) fetch from one fake source directly
+and through `serve` and compare every table, for OAI-PMH (subsets, a
+skipped record, a stop with 1,199 set days not attempted, so more than one
+`harvests.not_attempted`), Atom, RSS and two pulls and a `stream.forget`,
+and check every `_at` time through `serve` falls in the run. Others cover
+`serve`'s refusals (`as_of` with `error`, `MAX_ROWS`, set days, the
+datestamp), a refused `harvests.put` for each source, a `written` that does
+not match, a refused probe write, the `fetch` command reaching `serve`, and
+a run against a `serve` that never answers taking between one and two
+`retry_for`. 18 mutations, each applied by a script that edits the code,
+rebuilds and runs the test meant to catch it, each turned that test red:
+the final harvest row's error ignored for OAI-PMH, Atom and RSS;
+the probe's paper write ignored (seen only in its log line, since the
+subsets are requested either way); `stream.forget`, `harvests.not_attempted`
+and `oai_sets.replace` made no-ops in `serve`; a subset row stored as a set
+row; `records` and `skipped` swapped; `not_attempted` dropping its later
+chunks; each of `serve`'s four checks removed; the client's `written` check
+removed; `pulled_at` an hour early; `fetch` hard-wired to
+`Target::Direct`; and `Db::put_harvest` back in autocommit. The `write`
+binary passed 24 runs, 8 at once, at `ulimit -n 1024`, after two tests were
+made to hold under that load (2a76c4ed).
+
+Ruled out: a guard in `stream.apply` against a request that lands after a
+newer pull's (the review's finding 7). It needs a stall of over 10 minutes,
+a second fetch during it, and writes granted out of order; the design's
+"Limits" records when it can happen and the reopen condition.
 
 ## Left to do
 
