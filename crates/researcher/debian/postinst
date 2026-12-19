@@ -23,8 +23,8 @@ if [ "$1" = "configure" ]; then
     else
         install -d -o researcher -g researcher -m 0750 /var/lib/researcher
     fi
-    # For daily.env (START, JOBS, WINDOW_DAYS), which the package does not
-    # ship.
+    # For daily.env (START, JOBS, WINDOW_DAYS, RESEARCHER_WRITES), which the
+    # package does not ship.
     install -d -m 0755 /etc/researcher
 fi
 

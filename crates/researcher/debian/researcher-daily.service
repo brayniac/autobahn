@@ -25,8 +25,9 @@ Environment=INSTANCE=/var/lib/researcher
 # /var/lib/researcher, or the checkout's core.sshCommand must name the key
 # and UserKnownHostsFile under /var/lib/researcher.
 Environment=HOME=/var/lib/researcher
-# Host settings for daily.sh (START, JOBS, WINDOW_DAYS). Not shipped by the
-# package, so upgrades never touch it.
+# Host settings for daily.sh (START, JOBS, WINDOW_DAYS), and
+# RESEARCHER_WRITES=direct to keep every command off researcher-serve. Not
+# shipped by the package, so upgrades never touch it.
 EnvironmentFile=-/etc/researcher/daily.env
 # Update the profiles before the run, for at most 10 minutes:
 # pull-profiles.sh runs git pull --ff-only in the git checkout that holds

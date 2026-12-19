@@ -24,8 +24,10 @@ RestartSec=5
 
 NoNewPrivileges=yes
 ProtectSystem=strict
-# serve writes the judge's verdicts on a read-write connection, and creates
-# its write socket (researcher.db.write.sock) and lock beside the database.
+# serve writes, on a read-write connection, what fetch, match judge, match
+# digest, match post, match feedback and run start/finish send to its write
+# socket, and creates that socket (researcher.db.write.sock) and its lock
+# beside the database.
 # SQLite also writes researcher.db-wal and -shm there, even for a reader.
 ReadWritePaths=/var/lib/researcher
 ProtectHome=yes
