@@ -561,11 +561,18 @@ Findings:
   run that succeeded, so it is intermittent and has not been reproduced.
   Reopen it if a worker reports missing files that exist.
 - The interactive MCP round trip (AB-533) recorded the model as the display
-  name ("Gemini 4 Hydrogen (High)"). Headless attempts record the id; AB-544's
-  attempt has `gemini-4-neon-high`. Recording the id on the interactive path
-  is AB-1393. A headless agy attempt records the stream-json
-  `conversation_id` as its `agent_session_id` (AB-1394); `agy --conversation
-  <id>` resumes it.
+  name ("Gemini 4 Hydrogen (High)"): agy sends no model in a tool call's
+  `_meta` and sets none in the environment of the MCP server it starts, so the
+  `model` argument is the name the model was told. Headless attempts record the
+  id; AB-544's attempt has `gemini-4-neon-high`. Since AB-1393 a client
+  started with `--agent antigravity` maps what the session gave against
+  `agy models` (one `<id>\t<display name>` row per model on stdout, about
+  0.9 s; cached for 30 minutes) and records the id, keeping the text as given
+  when no single row matches it; `crates/autobahn-client/src/agy_models.rs`
+  and `docs/journal/2026-12-19-agy-model-id.md`. The names move: the same
+  model shows as "Gemini Hydrogen (High)" on 2026-12-19. A headless agy
+  attempt records the stream-json `conversation_id` as its
+  `agent_session_id` (AB-1394); `agy --conversation <id>` resumes it.
 - agy also routes to Claude models: `agy models` lists
   `claude-opus-5-5-{low,medium,high}` and `claude-sonnet-5-5-{low,medium,high}`,
   on a separate "Claude and GPT models" quota in `agy usage`. `model` may be
