@@ -4098,8 +4098,8 @@ fn post_plan(writes: Target, deadline: Option<Instant>, ref_retry_for: Duration)
 }
 
 /// Every `posted` row of a run is written by serve, and a second run
-/// creates no task again. Red with `PostWrites::insert_row` writing
-/// directly.
+/// creates no task again. Red with `run_post`'s write client made
+/// `Target::Direct`.
 #[test]
 fn match_post_writes_every_posted_row_through_serve() {
     let s = Setup::new();

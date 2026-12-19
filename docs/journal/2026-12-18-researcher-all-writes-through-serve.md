@@ -20,8 +20,8 @@ which moved only the judge's verdicts.
 
 Outcome open: the design is written
 (`crates/researcher/docs/design-serve-writes.md`); tasks 1 (AB-1624),
-2 (AB-1625) and 3 (AB-1626) are implemented, below, and tasks 4 to 6 are
-not.
+2 (AB-1625), 3 (AB-1626) and 4 (AB-1627) are implemented, below, and tasks
+5 and 6 are not.
 
 ## Evidence
 
@@ -469,8 +469,74 @@ Not done: the README, `backfill.sh`, `design-realtime.md` and
 `match judge --help` still describe the exclusive judge lock; task 6
 updates them.
 
+## Task 4: `match post`, `match feedback` and `match digest` (AB-1627)
+
+Branch `task/ab-1627`. `serve` answers `posted.insert`, `posted.stamp`,
+`posted.prepare`, `posted.set_task_ref`, `posted.raise`, `feedback.record`
+and `digested.record`, each running the function the direct path calls
+(`post.rs`, `digest::insert_rows`). `run_post` writes through
+`PostWrites`, which bounds every write but the task ref's by
+`PostPlan::deadline`; `main` sets it to process start plus 3 min.
+`run_feedback` writes through `FeedbackWrites`, which counts every write's
+time against a budget of 10 min. `digest::run` through `serve` checks the
+20,000-row cap, writes its files, then sends one `digested.record`.
+`match digest` takes its lock with `mirror::lock_runs_waiting`.
+
+What tasks 1 and 2 left, done here:
+
+- `Sent::Direct` carries `unknown_outcome`, and `write::Client` sets
+  `may_have_written` when a failed write may have landed: an attempt with
+  no reply, then a direct write that failed. The digest keeps its files
+  then.
+- `serve` refuses a version 2 line that ends at the connection's close
+  with no newline (`handle` in `write.rs`). Its client may have run out of
+  time before the newline and counted the attempt as not sent.
+- `Client::write_or_conflict` returns a `conflict` to its caller; an
+  operation's own refusal is the error type `write::Conflict`.
+- A test sends a conflicting `posted.insert` twice with one id, with the
+  conflicting row deleted between, and gets the stored `conflict` and no
+  row.
+
+Decisions:
+
+- `write::send` cut its last wait to the time left instead of stopping when
+  the next wait would pass `retry_for`. Before, a 10 min write gave up up to
+  30 s early, and a short `retry_for` with uncapped doubling ended near half
+  of it, which would have cut `set_task_ref`'s 180 s and the tests' shortened
+  times. This changes the judge's writes too; the design's retry rule says
+  so now.
+- `posted.insert` answers `inserted: false, same: true` for an identical
+  row, not `inserted: true` as the design's table had; the table is
+  corrected. An identical row is only a replay of the same request, since
+  both post runs hold `<db>.post-lock`.
+- `match feedback` stops before reading the next task once its budget is
+  spent, rather than reading it and failing its write; the design said the
+  latter, and is corrected. The stop is an error (exit 1).
+- A pair is checked against the deadline before it starts and before each
+  write. Every pair's first action is a write (`posted.insert` or
+  `posted.stamp`), so either check alone stops it; the test of the pair
+  start is red only with both removed.
+- `PostReport::summary` and `PostReport::error`, and
+  `FeedbackReport::error`, hold what `main` printed and exited with, so a
+  test checks the exit decision of a run its deadline ended without
+  running the binary for 3 minutes.
+- The digest's lock is tried every second, or every tenth of the wait if
+  that is shorter, and once more as the wait ends.
+
+Verification: `cargo test -p researcher` passes, with 7 new tests in
+`tests/autobahn.rs` (one `#[ignore]`d), 6 in `src/digest.rs`, 1 in
+`src/mirror.rs` and 4 in `tests/write.rs`. 19 mutations of the code they
+cover each turned its test red; the list is in the AB-1627 handoff.
+
+Against a real 0.9.7 `serve` (built from `v0.1.32`), the ignored test
+`against_an_older_serve` runs the new `match digest`, `match post` and
+`match feedback`: 0.9.7 answers each new operation `protocol`
+(`unknown operation "posted.insert" in protocol version 2`), each command
+writes directly, warns once naming `researcher-serve`, and exits 0. Against
+the new `serve` the same commands write through it.
+
 ## Left to do
 
-- Implementation tasks 4 to 6 in the design; tasks 1 and 2 in one release.
+- Implementation tasks 5 and 6 in the design; tasks 1 and 2 in one release.
 - After task 1 ships, count `database is locked` over 7 days before and
   after, as the design's "Showing it works" says.

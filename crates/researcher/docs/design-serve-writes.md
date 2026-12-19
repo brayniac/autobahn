@@ -1,7 +1,8 @@
 # Design: every timer writer writes through `serve`
 
-Status: tasks 1 (AB-1624), 2 (AB-1625) and 3 (AB-1626) implemented, tasks
-4 to 6 proposed, 2026-12-18 (AB-1530), revised after review. The code is split
+Status: tasks 1 (AB-1624), 2 (AB-1625), 3 (AB-1626) and 4 (AB-1627)
+implemented, tasks 5 and 6 proposed, 2026-12-18 (AB-1530), revised after
+review. The code is split
 into the tasks under "Implementation tasks". This design extends
 [design-write-api.md](design-write-api.md) (AB-565), which moved only the
 judge's verdicts, and replaces that doc's fallback rule ("When `serve` is
@@ -125,7 +126,7 @@ Post (`post.rs`, `run_post`):
 
 | Operation | Arguments | Reply | Today |
 | --- | --- | --- | --- |
-| `posted.insert` | `paper_id`, `profile`, `verdict`, `prompt`, `posted_at` | `inserted`: true; `same`: true if an identical row was there; a different row is `conflict` | `insert_row` |
+| `posted.insert` | `paper_id`, `profile`, `verdict`, `prompt`, `posted_at` | `inserted`: true and `same`: false, or `inserted`: false and `same`: true if an identical row was there; a different row is `conflict` | `insert_row` |
 | `posted.stamp` | `paper_id`, `profile`, `posted_at` | `changed` | `stamp` |
 | `posted.prepare` | `paper_id`, `profile`, `verdict`, `prompt`, `posted_at` | `changed` | the update in `create` before `create_task` |
 | `posted.set_task_ref` | `paper_id`, `profile`, `task_ref`, `verdict` | `changed`; a `task_ref` already on another pair is `conflict` | `set_task_ref` |
@@ -135,7 +136,7 @@ Feedback (`post.rs`, `run_feedback`):
 
 | Operation | Arguments | Reply | Today |
 | --- | --- | --- | --- |
-| `feedback.record` | `paper_id`, `profile`, `source`, `answer`, `reason`, `task_ref`, `answered_at` | `inserted`: bool, `same`: bool; a different row for the `task_ref` is `conflict` | `record` |
+| `feedback.record` | `paper_id`, `profile`, `source`, `answer`, `reason`, `task_ref`, `answered_at` | `inserted`: bool, `same`: bool, as for `posted.insert`; a different row for the `task_ref` is `conflict` | `record` |
 
 Each write operation is one function taking a `&mut Db` (or a transaction
 on it) and its arguments. `serve` calls it on its write connection and the
@@ -328,7 +329,11 @@ timer commands.
 
 The wait: 0.5 s before the first retry, doubling to at most 30 s. No attempt
 starts once `RETRY_FOR` has passed since the first, and the write fails with
-the last error. An attempt started just before that can take `REPLY_TIMEOUT`
+the last error. A wait that would pass `RETRY_FOR` is cut to the time left,
+so the last attempt starts as `RETRY_FOR` ends. (Tasks 2 and 3 stopped
+instead when the next wait would pass it, which ended a write up to one
+wait early, and a short `RETRY_FOR` with uncapped doubling at about half;
+task 4 changed `write::send`.) An attempt started just before that can take `REPLY_TIMEOUT`
 more, so one write takes at most `RETRY_FOR` plus 60 s.
 
 `RETRY_FOR` per writer:
@@ -346,7 +351,8 @@ more, so one write takes at most `RETRY_FOR` plus 60 s.
 In `match feedback`, `RETRY_FOR` is a budget for the whole run, not for each
 write. All time spent in writes counts against it: every attempt, including
 writes that succeed, and every wait between attempts. Once the budget is
-spent, the next write is not attempted; it fails at once and the run stops.
+spent, the run stops before it reads the next task, and exits with an
+error.
 Otherwise a `serve` that never answers would cost a run minutes for each
 task it read.
 
@@ -1138,6 +1144,24 @@ Acceptance: `cargo test -p researcher --test autobahn`,
 - in `src/mirror.rs`, two threads taking the digest lock with the waiting
   function: the second gets it after the first drops it; a lock held past
   a shortened wait fails with `another digest run is using this database`.
+
+As built (AB-1627): the operations' SQL is in `post.rs` (`posted_insert`,
+`posted_stamp`, `posted_prepare`, `posted_set_task_ref`, `posted_raise`,
+`feedback_record`) and `digest::insert_rows`. An operation's own refusal is
+the error type `write::Conflict`, which `serve` answers `conflict`.
+`Client::write_or_conflict` returns a `conflict` to the caller, and
+`Sent::Direct` carries `unknown_outcome`; `Client::may_have_written` says
+whether a failed write may have landed, which the digest reads. `PostPlan`
+gained `writes`, `deadline` (`None` for no deadline; `main` sets the
+process start plus `POST_DEADLINE`) and `ref_retry_for`; `run_feedback`
+takes the target and the budget as arguments. `PostReport::left` counts
+pairs the deadline stopped, and `PostReport::error` is `None` when only the
+deadline ended the run. A pair is stopped both before it starts and before
+each write, since every pair's first action is a write. The waiting lock is
+`mirror::lock_runs_waiting`. `serve` refuses a version 2 line that ends at
+the connection's close with no newline, since its client may have counted
+it as not sent. A digest with no flags and no `--skip-empty` writes its
+file and sends no request.
 
 Existing tests that change: the tests in `tests/autobahn.rs` that build a
 `PostPlan` or call `run_feedback` (a new `writes` field or argument, set

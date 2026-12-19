@@ -465,10 +465,16 @@ enum MatchCommand {
     /// verdict on a pair counts. Papers with a strong verdict come first,
     /// with each of their pairs in this digest; the rest are grouped by
     /// profile and by the first problem or implementation the verdict names.
-    /// The pairs are recorded in a transaction that commits only after the
-    /// file is written. If the write or the commit fails, the files this run
-    /// wrote are removed and the pairs are reported in the next digest.
-    /// Takes a lock on <db>.digest-lock.
+    /// The pairs are recorded once the files are written: through serve in
+    /// one request, or, with RESEARCHER_WRITES=direct or no serve listening,
+    /// in a transaction that commits after the files are written. If a file
+    /// cannot be written, or the pairs are refused and were not recorded,
+    /// the files this run wrote are removed and the pairs are reported in
+    /// the next digest. If serve may still record them (a request that
+    /// timed out), the files are kept and the command fails. Through serve,
+    /// a digest of more than 20,000 pairs fails before it writes a file;
+    /// run it with RESEARCHER_WRITES=direct. Takes a lock on
+    /// <db>.digest-lock, waiting up to 10 minutes for another digest run.
     Digest {
         /// Model whose verdicts to report. Default: the instance's [judge]
         /// model.
@@ -521,7 +527,11 @@ enum MatchCommand {
     /// token_file and post_from. Takes a lock on <db>.post-lock; if another
     /// run holds it, the command does nothing and exits 1, or 3 with
     /// --if-free. Without the judgements_flags index, which opening the
-    /// database creates, it warns and reads every judgement.
+    /// database creates, it warns and reads every judgement. The `posted`
+    /// rows are written through serve (RESEARCHER_WRITES). No pair starts
+    /// once 3 minutes have passed since the command started, and no write
+    /// but recording a created task's ref, which has 180 s of its own; the
+    /// run prints how many pairs it left, and exits 0 if nothing failed.
     Post {
         /// Model whose flags to post: the one the judge uses. Flags from
         /// other models are counted in the summary line and not posted.
@@ -563,6 +573,8 @@ enum MatchCommand {
     /// [autobahn] url and token_file (post_from is not needed). Takes a lock
     /// on <db>.feedback-lock, so it can run beside match post; if another run
     /// holds it, the command does nothing and exits 1, or 3 with --if-free.
+    /// The answers are written through serve (RESEARCHER_WRITES); once the
+    /// run's writes have taken 10 minutes, it stops and exits 1.
     Feedback {
         /// Exit 3, not 1, if another match feedback run holds the lock.
         /// For the timer and daily.sh, which treat it as a skipped run.

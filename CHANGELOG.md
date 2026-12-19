@@ -16,6 +16,13 @@ package when that version is new.
   `researcher-serve` is stopped but its socket file is left waits 60 s at
   its start before it judges without claims; set `RESEARCHER_WRITES=direct`
   for a judge on such a host to skip the wait.
+- researcher (the release after 0.9.7): run `match post`, `match feedback`
+  and `match digest` as the user `serve` runs as (`researcher` for the
+  package), as 0.9.7 asked for `match judge`: they now write through its
+  socket, which is mode 0600, and fail if they may not open it. Until
+  `researcher-serve` is restarted on the new release, they write directly,
+  with one warning a run naming it. To keep them off `serve`, set
+  `RESEARCHER_WRITES=direct`.
 
 ### Added
 
@@ -35,12 +42,51 @@ package when that version is new.
   judge even when a newer judge run, such as a backfill day, has finished
   (AB-1626).
 
+- researcher (the release after 0.9.7): `match post`, `match feedback` and
+  `match digest` write through `serve` under the retry rule `match judge`
+  uses, and directly only when no `serve` listens or it cannot take the
+  write; `RESEARCHER_WRITES` chooses for them too. Each prints how many
+  writes went through `serve`, how many directly and how many retries it
+  made (AB-1627).
+
 ### Changed
 
+- researcher (the release after 0.9.7): `match post` starts no pair, and no
+  write but recording a created task's ref, once 3 minutes have passed since
+  it started. Recording the ref keeps 180 s of retries of its own. The run
+  prints how many pairs it left for the next one, and a run that only the
+  deadline ended exits 0 (AB-1627).
+- researcher (the release after 0.9.7): `match feedback` stops, and exits 1,
+  once its writes have taken 10 minutes, retries and waits included, so a
+  `serve` that does not answer costs one run 10 minutes, not 10 for each
+  task (AB-1627).
+- researcher (the release after 0.9.7): `match digest` writes its files
+  first and then records its pairs. If `serve` refuses them without
+  recording them, the files are removed as before; if `serve` may still
+  record them (a request that timed out), the files are kept and the
+  command fails, so a flag is at worst reported twice, never recorded as
+  reported and in no file. Through `serve`, a digest of more than 20,000
+  pairs fails before it writes a file, and says to run it with
+  `RESEARCHER_WRITES=direct` (AB-1627).
+- researcher (the release after 0.9.7): `match digest` waits up to 10
+  minutes for another digest run's `<db>.digest-lock`, as when a backfill
+  digest meets the daily one; it failed at once before (AB-1627).
 - researcher (the release after 0.9.7): a second verdict for a pair keeps
   the first, on the direct path and in `serve`; before, it replaced it. Two
   judges write the same pair only when one of them had no claims, such as
   during a `serve` restart (AB-1626).
+
+### Fixed
+
+- researcher 0.9.7: a write through `serve` (`match judge`, `run start`,
+  `run finish`) stopped retrying when its next wait would pass its 10
+  minutes, so it gave up up to 30 s early. The last attempt now starts as
+  the 10 minutes end (AB-1627).
+- researcher 0.9.7: `serve` wrote a version 2 request whose line ended at
+  the connection's close with no newline. A client that ran out of time
+  just before sending the newline counts that attempt as not sent, so it
+  could not know the request may have been written. `serve` now refuses
+  such a line (AB-1627).
 
 ## 0.1.32 - 2026-12-18
 
