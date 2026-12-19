@@ -654,6 +654,9 @@ fn plan(post_from: &str) -> PostPlan {
         model: "m".to_string(),
         skip_old: false,
         dry_run: false,
+        writes: researcher::write::Target::Direct,
+        deadline: None,
+        ref_retry_for: post::REF_RETRY_FOR,
     }
 }
 
@@ -686,7 +689,14 @@ fn post_at(s: &Setup, fake: &Fake, plan: &PostPlan, now: DateTime<Utc>) -> post:
 
 fn feedback_once(s: &Setup, fake: &Fake) -> post::FeedbackReport {
     let now = Utc.with_ymd_and_hms(2026, 12, 17, 6, 0, 0).unwrap();
-    post::run_feedback(&mut s.db(), &mut fake.client(), now).unwrap()
+    post::run_feedback(
+        &mut s.db(),
+        &mut fake.client(),
+        now,
+        researcher::write::Target::Direct,
+        post::FEEDBACK_BUDGET,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -755,6 +765,9 @@ fn a_project_two_profiles_post_to_names_the_profile() {
         model: "m".to_string(),
         skip_old: false,
         dry_run: false,
+        writes: researcher::write::Target::Direct,
+        deadline: None,
+        ref_retry_for: post::REF_RETRY_FOR,
     };
     // One paper both SCHED profiles flag, and one GPU's own.
     s.flag("2612.00001", "scheduler", "weak", "2026-12-15");
@@ -1282,6 +1295,9 @@ fn recovery_does_not_take_another_pairs_task() {
         model: "m".to_string(),
         skip_old: false,
         dry_run: false,
+        writes: researcher::write::Target::Direct,
+        deadline: None,
+        ref_retry_for: post::REF_RETRY_FOR,
     };
     // P: scheduler's create response is lost (SCHED-1).
     // Q: both profiles' create responses are lost (SCHED-2 gpukern, SCHED-3
@@ -1369,6 +1385,9 @@ fn recovery_does_not_take_a_removed_profiles_task() {
         model: "m".to_string(),
         skip_old: false,
         dry_run: false,
+        writes: researcher::write::Target::Direct,
+        deadline: None,
+        ref_retry_for: post::REF_RETRY_FOR,
     };
     s.flag("2612.00001", "gpukern", "weak", "2026-12-15");
     s.conn()
@@ -1480,6 +1499,9 @@ fn a_label_that_only_starts_with_a_profiles_is_not_another_profiles() {
         model: "m".to_string(),
         skip_old: false,
         dry_run: false,
+        writes: researcher::write::Target::Direct,
+        deadline: None,
+        ref_retry_for: post::REF_RETRY_FOR,
     };
     s.flag("2612.00001", "gpukern", "weak", "2026-12-15");
     fake.state.lock().unwrap().lose_create_response = true;
@@ -1505,6 +1527,9 @@ fn a_label_that_only_starts_with_a_profiles_is_not_another_profiles() {
         model: "m".to_string(),
         skip_old: false,
         dry_run: false,
+        writes: researcher::write::Target::Direct,
+        deadline: None,
+        ref_retry_for: post::REF_RETRY_FOR,
     };
     let r = post_with(&s, &fake, &both);
     assert_eq!((r.created, r.recovered, r.failed), (0, 1, 0));
@@ -3369,6 +3394,9 @@ fn the_judge_and_the_poster_run_at_once() {
         model: "judge-model".to_string(),
         skip_old: false,
         dry_run: false,
+        writes: researcher::write::Target::Direct,
+        deadline: None,
+        ref_retry_for: post::REF_RETRY_FOR,
     };
     let done = std::sync::atomic::AtomicBool::new(false);
     let mut runs = 0;
@@ -3720,7 +3748,14 @@ fn a_hanging_autobahn_ends_feedback_after_three_tasks() {
     let (s, fake) = five_posted();
     fake.state.lock().unwrap().outage = Some(Outage::Hang);
     let mut c = Client::connect_with_timeout(&fake.url, TOKEN, IMPATIENT).unwrap();
-    let r = post::run_feedback(&mut s.db(), &mut c, t0()).unwrap();
+    let r = post::run_feedback(
+        &mut s.db(),
+        &mut c,
+        t0(),
+        researcher::write::Target::Direct,
+        post::FEEDBACK_BUDGET,
+    )
+    .unwrap();
     assert_eq!((r.stopped, r.read, r.failed), (true, 0, 3));
     assert_eq!(fake.calls("get_task").len(), 3);
 
@@ -3737,7 +3772,14 @@ fn only_a_read_task_resets_the_unreachable_count_of_feedback() {
         let mut all = vec![Reply::Ok, Reply::Ok];
         all.extend_from_slice(replies);
         let mut c = Client::connect_with_timeout(&scripted(&all), TOKEN, SHORT).unwrap();
-        let r = post::run_feedback(&mut s.db(), &mut c, t0()).unwrap();
+        let r = post::run_feedback(
+            &mut s.db(),
+            &mut c,
+            t0(),
+            researcher::write::Target::Direct,
+            post::FEEDBACK_BUDGET,
+        )
+        .unwrap();
         (r.stopped, r.read, r.failed)
     };
     let down = Reply::Status(503);
@@ -3812,7 +3854,14 @@ fn a_failed_feedback_insert_leaves_the_unreachable_count_alone() {
         let mut all = vec![Reply::Ok, Reply::Ok];
         all.extend_from_slice(replies);
         let mut c = Client::connect_with_timeout(&scripted(&all), TOKEN, SHORT).unwrap();
-        let r = post::run_feedback(&mut s.db(), &mut c, t0()).unwrap();
+        let r = post::run_feedback(
+            &mut s.db(),
+            &mut c,
+            t0(),
+            researcher::write::Target::Direct,
+            post::FEEDBACK_BUDGET,
+        )
+        .unwrap();
         (r.stopped, r.read, r.failed)
     };
     let (down, gone, none, open) = (

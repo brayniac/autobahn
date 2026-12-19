@@ -787,7 +787,13 @@ fn post_lock(db_path: &Path, what: &str, if_free: bool) -> Result<std::fs::File>
     }
 }
 
+/// How long `match digest` waits for another digest run's lock.
+const DIGEST_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 fn main() -> Result<()> {
+    // `match post`'s deadline counts from here, so opening the database,
+    // taking the post lock and loading profiles count against it.
+    let started = std::time::Instant::now();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1397,8 +1403,9 @@ fn main() -> Result<()> {
             by_profile,
             skip_empty,
         }) => {
-            let _lock = mirror::lock_runs(&db_path, "digest")?;
+            let _lock = mirror::lock_runs_waiting(&db_path, "digest", DIGEST_LOCK_WAIT)?;
             let model = judge_model(&settings, model.as_deref())?;
+            let writes = Writes::from_env(None)?.target(&db_path)?;
             let flags = digest::run(
                 &mut db,
                 &model,
@@ -1406,6 +1413,7 @@ fn main() -> Result<()> {
                 by_profile,
                 skip_empty,
                 Utc::now(),
+                &writes,
             )?;
             let strong = flags.iter().filter(|f| f.verdict == "strong").count();
             let weak = flags.len() - strong;
@@ -1448,6 +1456,9 @@ fn main() -> Result<()> {
                 model,
                 skip_old,
                 dry_run,
+                writes: Writes::from_env(None)?.target(&db_path)?,
+                deadline: Some(started + post::POST_DEADLINE),
+                ref_retry_for: post::REF_RETRY_FOR,
             };
             let connect = || autobahn::Client::connect(&ab.url, &token);
             let r = post::run_post(&mut db, connect, &plan, Utc::now)?;
@@ -1460,38 +1471,10 @@ fn main() -> Result<()> {
                 );
                 return Ok(());
             }
-            println!(
-                "created {} tasks, found {} created by an earlier run, raised {} to priority 2 \
-                 ({} already at 2 or lower, {} not found); {} failed, {} raises failed; \
-                 {} pairs flagged by models other than {} are not posted",
-                r.created,
-                r.recovered,
-                r.raised,
-                r.already_high,
-                r.missing,
-                r.failed,
-                r.raise_failed,
-                r.other_model,
-                plan.model
-            );
-            if r.stopped {
-                bail!(
-                    "stopped after 3 consecutive pairs could not reach {}; {} pairs failed. A \
-                     later match post tries the pairs not reached at once and the failed ones \
-                     after 30 minutes. Last error: {}",
-                    ab.url,
-                    r.failed + r.raise_failed,
-                    r.last_error.unwrap_or_default()
-                );
-            }
-            if r.failed + r.raise_failed > 0 {
-                bail!(
-                    "{} pairs failed against {}; run match post again in 30 minutes or later. \
-                     Last error: {}",
-                    r.failed + r.raise_failed,
-                    ab.url,
-                    r.last_error.unwrap_or_default()
-                );
+            println!("{}", r.summary(&plan.model));
+            info!("{}", r.writes.summary());
+            if let Some(e) = r.error(&ab.url) {
+                bail!("{e}");
             }
         }
         Command::Match(MatchCommand::Feedback { if_free }) => {
@@ -1499,30 +1482,22 @@ fn main() -> Result<()> {
             let ab = autobahn_settings(&settings, "url and token_file")?;
             let mut client =
                 autobahn::Client::connect(&ab.url, &instance::read_token(&ab.token_file)?)?;
-            let r = post::run_feedback(&mut db, &mut client, Utc::now())?;
+            let writes = Writes::from_env(None)?.target(&db_path)?;
+            let r = post::run_feedback(
+                &mut db,
+                &mut client,
+                Utc::now(),
+                writes,
+                post::FEEDBACK_BUDGET,
+            )?;
             println!(
                 "read {} tasks: {} relevant, {} not relevant, {} no answer, {} still open; \
                  {} not found (recorded as no answer); {} failed",
                 r.read, r.relevant, r.not_relevant, r.none, r.open, r.missing, r.failed
             );
-            if r.stopped {
-                bail!(
-                    "stopped after 3 consecutive tasks could not reach {}; {} tasks could not be \
-                     read or recorded, and the ones after them were not tried; run match feedback again. \
-                     Last error: {}",
-                    ab.url,
-                    r.failed,
-                    r.last_error.unwrap_or_default()
-                );
-            }
-            if r.failed > 0 {
-                bail!(
-                    "{} tasks could not be read from {} or recorded; run match feedback again. \
-                     Last error: {}",
-                    r.failed,
-                    ab.url,
-                    r.last_error.unwrap_or_default()
-                );
+            info!("{}", r.writes.summary());
+            if let Some(e) = r.error(&ab.url) {
+                bail!("{e}");
             }
         }
         Command::Match(MatchCommand::Labels { from_feedback, out }) => {

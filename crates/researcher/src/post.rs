@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 
 use crate::autobahn::{CallError, Client};
 use crate::db::Db;
+use crate::write::{
+    self, Conflict, Counts, FeedbackRecordArgs, Inserted, PostedRaiseArgs, PostedRowArgs,
+    PostedSetTaskRefArgs, PostedStampArgs, Retry, Target,
+};
 
 /// Label every posted task carries.
 pub const FLAG_LABEL: &str = "research-flag";
@@ -29,10 +33,22 @@ const OLD_AFTER: TimeDelta = TimeDelta::days(7);
 /// docs/design-realtime.md, section 2.
 const MAX_CONSECUTIVE_UNREACHABLE: usize = 3;
 
-/// How long [`set_task_ref`] retries a write refused because the database is
-/// locked, counted from its first try. Each try also waits the connection's
-/// busy timeout, so the last one can end that much later.
-const REF_RETRY_FOR: Duration = Duration::from_secs(180);
+/// How long [`set_task_ref`] retries its write, counted from its first try,
+/// past [`POST_DEADLINE`] too: through `serve` under the retry rule, and on
+/// the direct path while the database is locked. A write that turns direct
+/// partway gives the direct path only what is left. On the direct path each
+/// try also waits the connection's busy timeout, so the last one can end
+/// that much later.
+pub const REF_RETRY_FOR: Duration = Duration::from_secs(180);
+
+/// How long after the process starts `match post` starts a pair or a write
+/// other than [`set_task_ref`] (docs/design-serve-writes.md, "The retry
+/// rule"): the unit allows 10 minutes, and the timer starts a run every 2.
+pub const POST_DEADLINE: Duration = Duration::from_secs(3 * 60);
+
+/// How long `match feedback` may spend in writes over its whole run, every
+/// attempt and every wait between attempts counted, before it stops.
+pub const FEEDBACK_BUDGET: Duration = Duration::from_secs(10 * 60);
 
 /// The wait between those tries.
 const REF_RETRY_WAIT: Duration = Duration::from_millis(200);
@@ -79,6 +95,14 @@ pub struct PostPlan {
     /// Count what would be created, recovered and raised, and make no call
     /// and no write.
     pub dry_run: bool,
+    /// Where the run writes its `posted` rows.
+    pub writes: Target,
+    /// No pair starts after this, and no write but the task ref's starts an
+    /// attempt after it: [`POST_DEADLINE`] after the process started. None
+    /// for no deadline.
+    pub deadline: Option<Instant>,
+    /// How long the task ref's write is retried: [`REF_RETRY_FOR`].
+    pub ref_retry_for: Duration,
 }
 
 impl PostPlan {
@@ -145,6 +169,374 @@ pub struct PostReport {
     /// autobahn unreachable. The pairs after them were not attempted.
     pub stopped: bool,
     pub last_error: Option<String>,
+    /// Pairs the run would have acted on and did not start, or whose next
+    /// write it did not start, because [`PostPlan::deadline`] had passed.
+    /// They are not failures: a later run takes them.
+    pub left: usize,
+    /// The run's writes.
+    pub writes: Counts,
+}
+
+impl PostReport {
+    /// The line `match post` prints at the end of a run that is not a dry
+    /// run.
+    pub fn summary(&self, model: &str) -> String {
+        let mut s = format!(
+            "created {} tasks, found {} created by an earlier run, raised {} to priority 2 \
+             ({} already at 2 or lower, {} not found); {} failed, {} raises failed; \
+             {} pairs flagged by models other than {model} are not posted",
+            self.created,
+            self.recovered,
+            self.raised,
+            self.already_high,
+            self.missing,
+            self.failed,
+            self.raise_failed,
+            self.other_model,
+        );
+        if self.left > 0 {
+            let _ = std::fmt::Write::write_fmt(
+                &mut s,
+                format_args!(
+                    "; the run's deadline passed, leaving {} pairs to a later run",
+                    self.left
+                ),
+            );
+        }
+        s
+    }
+
+    /// The error `match post` exits with, or None. A run that only its
+    /// deadline ended has none.
+    pub fn error(&self, url: &str) -> Option<String> {
+        let last = self.last_error.as_deref().unwrap_or_default();
+        if self.stopped {
+            return Some(format!(
+                "stopped after 3 consecutive pairs could not reach {url}; {} pairs failed. A \
+                 later match post tries the pairs not reached at once and the failed ones \
+                 after 30 minutes. Last error: {last}",
+                self.failed + self.raise_failed,
+            ));
+        }
+        if self.failed + self.raise_failed > 0 {
+            return Some(format!(
+                "{} pairs failed against {url}; run match post again in 30 minutes or later. \
+                 Last error: {last}",
+                self.failed + self.raise_failed,
+            ));
+        }
+        None
+    }
+}
+
+/// A write `match post` did not start because its deadline had passed.
+#[derive(Debug, thiserror::Error)]
+#[error("the run's deadline passed; not starting this write")]
+struct DeadlinePassed;
+
+fn deadline_stopped(e: &CallError) -> bool {
+    match e {
+        CallError::Transport(e) | CallError::Unreachable(e) => {
+            e.downcast_ref::<DeadlinePassed>().is_some()
+        }
+        _ => false,
+    }
+}
+
+/// `match post`'s writes: through `serve` or directly, bounded by the run's
+/// deadline, except the task ref's.
+struct PostWrites<'a> {
+    client: write::Client,
+    db: &'a Db,
+    deadline: Option<Instant>,
+    ref_retry_for: Duration,
+}
+
+impl PostWrites<'_> {
+    fn passed(&self) -> bool {
+        self.deadline.is_some_and(|d| Instant::now() >= d)
+    }
+
+    /// The timings of a write bounded by the deadline: no attempt starts
+    /// after it. [`DeadlinePassed`] once it has passed.
+    fn bounded(&self) -> Result<Option<Retry>> {
+        let Some(deadline) = self.deadline else {
+            return Ok(None);
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(DeadlinePassed.into());
+        }
+        Ok(match self.client.target() {
+            Target::Serve(s) => Some(Retry {
+                retry_for: left.min(s.retry.retry_for),
+                ..s.retry
+            }),
+            Target::Direct => None,
+        })
+    }
+
+    /// The pair's `posted` row with `task_ref` NULL, written before
+    /// `create_task`. It is the row that stops a second task for the pair,
+    /// so a run whose write failed, or found another row, sends nothing: a
+    /// later run posts the pair, and writes its row first.
+    fn insert_row(&mut self, c: &Candidate, prompt: &str, now: DateTime<Utc>) -> Result<()> {
+        let retry = self.bounded()?;
+        let args = PostedRowArgs {
+            paper_id: c.paper_id.clone(),
+            profile: c.profile.clone(),
+            verdict: c.verdict.clone().unwrap_or_default(),
+            prompt: prompt.to_string(),
+            posted_at: rfc3339(now),
+        };
+        let db = self.db;
+        let got = self
+            .client
+            .write_or_conflict(
+                "posted.insert",
+                &args,
+                retry,
+                || posted_insert(&db.conn, &args),
+                |r| Inserted::from_result(&r),
+                |e| Ok(Inserted::Conflict(e)),
+            )
+            .context("writing the pair's posted row")?;
+        match got {
+            Inserted::New | Inserted::Same => Ok(()),
+            Inserted::Conflict(e) => bail!("writing the pair's posted row: {e}"),
+        }
+    }
+
+    /// Record the time of an attempt on the pair's row.
+    fn stamp(&mut self, c: &Candidate, now: DateTime<Utc>) -> Result<()> {
+        let retry = self.bounded()?;
+        let args = PostedStampArgs {
+            paper_id: c.paper_id.clone(),
+            profile: c.profile.clone(),
+            posted_at: rfc3339(now),
+        };
+        let db = self.db;
+        self.client.write(
+            "posted.stamp",
+            &args,
+            retry,
+            || posted_stamp(&db.conn, &args).map(drop),
+            |_| Ok(()),
+        )
+    }
+
+    /// Set the row's verdict, prompt and time before `create_task`.
+    fn prepare(&mut self, args: &PostedRowArgs) -> Result<()> {
+        let retry = self.bounded()?;
+        let db = self.db;
+        self.client.write(
+            "posted.prepare",
+            args,
+            retry,
+            || posted_prepare(&db.conn, args).map(drop),
+            |_| Ok(()),
+        )
+    }
+
+    /// Record that the pair's task is at priority 2 or needs no raise.
+    fn raised(&mut self, c: &Candidate) -> Result<()> {
+        let retry = self.bounded()?;
+        let args = PostedRaiseArgs {
+            paper_id: c.paper_id.clone(),
+            profile: c.profile.clone(),
+        };
+        let db = self.db;
+        self.client.write(
+            "posted.raise",
+            &args,
+            retry,
+            || posted_raise(&db.conn, &args).map(drop),
+            |_| Ok(()),
+        )
+    }
+
+    /// Record the pair's task and the verdict its priority was set for,
+    /// retried for [`PostPlan::ref_retry_for`] from the first try, past the
+    /// deadline too: the task exists by now, and without its ref a later
+    /// run has to search for it.
+    fn set_task_ref(&mut self, c: &Candidate, task_ref: &str, verdict: &str) -> Result<()> {
+        let first = Instant::now();
+        let allowance = self.ref_retry_for;
+        let args = PostedSetTaskRefArgs {
+            paper_id: c.paper_id.clone(),
+            profile: c.profile.clone(),
+            task_ref: task_ref.to_string(),
+            verdict: verdict.to_string(),
+        };
+        let retry = self.client.retry_for(allowance);
+        let db = self.db;
+        self.client
+            .write(
+                "posted.set_task_ref",
+                &args,
+                retry,
+                || {
+                    if let Some(e) = task_ref_holder(&db.conn, &args)? {
+                        return Err(Conflict(e).into());
+                    }
+                    // What is left of the one allowance.
+                    let left = allowance.saturating_sub(first.elapsed());
+                    retry_busy(left, || update_task_ref(&db.conn, &args))?;
+                    Ok(())
+                },
+                |_| Ok(()),
+            )
+            .with_context(|| format!("recording {task_ref}"))
+    }
+}
+
+/// `posted.insert` on `conn`: insert the pair's row with `task_ref` NULL.
+/// A row identical to `a` (`task_ref` NULL, kind `flag`, the same verdict,
+/// prompt and time) is this request written before, and is
+/// [`Inserted::Same`]; any other row for the pair is a conflict.
+pub(crate) fn posted_insert(conn: &rusqlite::Connection, a: &PostedRowArgs) -> Result<Inserted> {
+    let there: Option<(Option<String>, String, String, String, String)> = conn
+        .query_row(
+            "SELECT task_ref, kind, verdict, prompt, posted_at FROM posted
+             WHERE paper_id = ?1 AND profile = ?2",
+            params![a.paper_id, a.profile],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    match there {
+        Some((None, kind, verdict, prompt, at))
+            if kind == "flag"
+                && verdict == a.verdict
+                && prompt == a.prompt
+                && at == a.posted_at =>
+        {
+            Ok(Inserted::Same)
+        }
+        Some((task_ref, ..)) => Ok(Inserted::Conflict(format!(
+            "{} {} already has a posted row ({})",
+            a.paper_id,
+            a.profile,
+            task_ref.as_deref().unwrap_or("no task ref")
+        ))),
+        None => {
+            conn.execute(
+                "INSERT INTO posted (paper_id, profile, task_ref, kind, verdict, prompt, posted_at)
+                 VALUES (?1, ?2, NULL, 'flag', ?3, ?4, ?5)",
+                params![a.paper_id, a.profile, a.verdict, a.prompt, a.posted_at],
+            )?;
+            Ok(Inserted::New)
+        }
+    }
+}
+
+/// `posted.stamp` on `conn`: the rows changed.
+pub(crate) fn posted_stamp(conn: &rusqlite::Connection, a: &PostedStampArgs) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE posted SET posted_at = ?3 WHERE paper_id = ?1 AND profile = ?2",
+        params![a.paper_id, a.profile, a.posted_at],
+    )?)
+}
+
+/// `posted.prepare` on `conn`: the rows changed.
+pub(crate) fn posted_prepare(conn: &rusqlite::Connection, a: &PostedRowArgs) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE posted SET verdict = ?3, prompt = ?4, posted_at = ?5
+         WHERE paper_id = ?1 AND profile = ?2",
+        params![a.paper_id, a.profile, a.verdict, a.prompt, a.posted_at],
+    )?)
+}
+
+/// `posted.raise` on `conn`: the rows changed.
+pub(crate) fn posted_raise(conn: &rusqlite::Connection, a: &PostedRaiseArgs) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE posted SET verdict = 'strong' WHERE paper_id = ?1 AND profile = ?2",
+        params![a.paper_id, a.profile],
+    )?)
+}
+
+/// `posted.set_task_ref` on `conn`: the rows changed. A `task_ref` another
+/// pair has is a [`Conflict`].
+pub(crate) fn posted_set_task_ref(
+    conn: &rusqlite::Connection,
+    a: &PostedSetTaskRefArgs,
+) -> Result<usize> {
+    if let Some(e) = task_ref_holder(conn, a)? {
+        return Err(Conflict(e).into());
+    }
+    Ok(update_task_ref(conn, a)?)
+}
+
+/// Why `a.task_ref` cannot be recorded for its pair: another pair has it.
+fn task_ref_holder(
+    conn: &rusqlite::Connection,
+    a: &PostedSetTaskRefArgs,
+) -> rusqlite::Result<Option<String>> {
+    let other: Option<(String, String)> = conn
+        .query_row(
+            "SELECT paper_id, profile FROM posted
+             WHERE task_ref = ?3 AND NOT (paper_id = ?1 AND profile = ?2)",
+            params![a.paper_id, a.profile, a.task_ref],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(other.map(|(p, f)| format!("{} is already the task of {p} {f}", a.task_ref)))
+}
+
+fn update_task_ref(
+    conn: &rusqlite::Connection,
+    a: &PostedSetTaskRefArgs,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE posted SET task_ref = ?3, verdict = ?4 WHERE paper_id = ?1 AND profile = ?2",
+        params![a.paper_id, a.profile, a.task_ref, a.verdict],
+    )
+}
+
+/// `feedback.record` on `conn`: insert one answer. A row for the same
+/// `task_ref` identical to `a` is this request written before, and is
+/// [`Inserted::Same`]; any other row for it is a conflict.
+pub(crate) fn feedback_record(
+    conn: &rusqlite::Connection,
+    a: &FeedbackRecordArgs,
+) -> Result<Inserted> {
+    if let Some(task_ref) = &a.task_ref {
+        let there: Option<(FeedbackRecordArgs, bool)> = conn
+            .query_row(
+                "SELECT paper_id, profile, source, answer, reason, task_ref, answered_at,
+                        client IS NULL
+                 FROM feedback WHERE task_ref = ?1",
+                params![task_ref],
+                |r| {
+                    let row = FeedbackRecordArgs {
+                        paper_id: r.get(0)?,
+                        profile: r.get(1)?,
+                        source: r.get(2)?,
+                        answer: r.get(3)?,
+                        reason: r.get(4)?,
+                        task_ref: r.get(5)?,
+                        answered_at: r.get(6)?,
+                    };
+                    Ok((row, r.get(7)?))
+                },
+            )
+            .optional()?;
+        match there {
+            Some((row, true)) if row == *a => return Ok(Inserted::Same),
+            Some((row, _)) => {
+                return Ok(Inserted::Conflict(format!(
+                    "{task_ref} already has an answer: {} from {} at {}",
+                    row.answer, row.source, row.answered_at
+                )));
+            }
+            None => {}
+        }
+    }
+    conn.execute(
+        "INSERT INTO feedback (paper_id, profile, source, answer, reason, task_ref, client, answered_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+        params![a.paper_id, a.profile, a.source, a.answer, a.reason, a.task_ref, a.answered_at],
+    )?;
+    Ok(Inserted::New)
 }
 
 /// The statement that creates the partial index the candidate query uses.
@@ -462,6 +854,12 @@ fn other_models(
 ///
 /// `connect` is called before the first pair that needs a call, and not at
 /// all if none does. Its error ends the run with no row written.
+///
+/// The `posted` rows are written to [`PostPlan::writes`]. Once
+/// [`PostPlan::deadline`] has passed, no pair starts and no write but the
+/// task ref's starts an attempt; such pairs are counted in
+/// [`PostReport::left`], not as failures. The task ref's write has
+/// [`PostPlan::ref_retry_for`] of its own, past the deadline too.
 pub fn run_post(
     db: &mut Db,
     connect: impl FnOnce() -> Result<Client, CallError>,
@@ -499,6 +897,13 @@ pub fn run_post(
     let mut connect = Some(connect);
     let mut session = None;
     let mut unreachable = 0;
+    let db: &Db = db;
+    let mut w = PostWrites {
+        client: write::Client::new(plan.writes.clone()),
+        db,
+        deadline: plan.deadline,
+        ref_retry_for: plan.ref_retry_for,
+    };
     for c in candidates(db, plan, today)? {
         let Some(project) = plan.projects.get(&c.profile) else {
             continue;
@@ -530,21 +935,28 @@ pub fn run_post(
             }
             continue;
         }
+        // No pair starts once the deadline has passed.
+        if w.passed() {
+            r.left += 1;
+            continue;
+        }
         let client = match &mut session {
             Some(client) => client,
             None => session.insert(connect.take().context("connected twice")?()?),
         };
         let outcome = match &c.action {
-            Action::Create => insert_row(db, &c, prompt, clock())
+            Action::Create => w
+                .insert_row(&c, prompt, clock())
                 .map_err(CallError::from)
-                .and_then(|()| create(db, client, project, &c, prompt, named, clock()))
+                .and_then(|()| create(&mut w, client, project, &c, prompt, named, clock()))
                 .map(|()| r.created += 1),
-            Action::Recover => stamp(db, &c, clock())
+            Action::Recover => w
+                .stamp(&c, clock())
                 .map_err(CallError::from)
                 .and_then(|()| find(db, client, project, &plan.projects, &c))
                 .and_then(|found| match found {
                     Some(task_ref) => {
-                        set_task_ref(db, &c, &task_ref, stored_verdict(&c))?;
+                        w.set_task_ref(&c, &task_ref, stored_verdict(&c))?;
                         tracing::info!(
                             "{} {}: found {task_ref}, created by an earlier run",
                             c.paper_id,
@@ -554,7 +966,7 @@ pub fn run_post(
                         Ok(())
                     }
                     None if c.verdict.is_some() => {
-                        create(db, client, project, &c, prompt, named, clock())
+                        create(&mut w, client, project, &c, prompt, named, clock())
                             .map(|()| r.created += 1)
                     }
                     None => Err(CallError::Transport(anyhow!(
@@ -564,9 +976,10 @@ pub fn run_post(
                         plan.model
                     ))),
                 }),
-            Action::Raise(task_ref) => stamp(db, &c, clock())
+            Action::Raise(task_ref) => w
+                .stamp(&c, clock())
                 .map_err(CallError::from)
-                .and_then(|()| raise(db, client, &mut projects, &c, task_ref))
+                .and_then(|()| raise(&mut w, client, &mut projects, &c, task_ref))
                 .map(|done| match done {
                     Raise::Raised => r.raised += 1,
                     Raise::AlreadyHigh => r.already_high += 1,
@@ -577,6 +990,16 @@ pub fn run_post(
             unreachable = 0;
             continue;
         };
+        // A write the deadline stopped leaves the pair to a later run.
+        if deadline_stopped(&e) {
+            tracing::info!(
+                "{} {}: the run's deadline passed before its next write",
+                c.paper_id,
+                c.profile
+            );
+            r.left += 1;
+            continue;
+        }
         match &c.action {
             Action::Raise(task_ref) => tracing::warn!("raising {task_ref} to priority 2: {e:#}"),
             _ => tracing::warn!("posting {} {}: {e:#}", c.paper_id, c.profile),
@@ -607,6 +1030,13 @@ pub fn run_post(
             }
         }
     }
+    if r.left > 0 {
+        tracing::warn!(
+            "the run's deadline passed; {} pairs are left to a later run",
+            r.left
+        );
+    }
+    r.writes = w.client.counts();
     if r.old > 0 {
         tracing::warn!(
             "{} pairs to retry or raise were judged more than 7 days ago: {} attempted, {} failed{}",
@@ -623,30 +1053,6 @@ pub fn run_post(
     Ok(r)
 }
 
-/// The `posted` row of a pair with no row yet, with `task_ref` NULL, written
-/// before `create_task`. It is the row that stops a second task for the pair,
-/// so a run whose write failed sends nothing: a later run posts the pair, and
-/// writes its row first.
-fn insert_row(db: &Db, c: &Candidate, prompt: &str, now: DateTime<Utc>) -> Result<()> {
-    db.conn
-        .execute(
-            "INSERT INTO posted (paper_id, profile, task_ref, kind, verdict, prompt, posted_at)
-             VALUES (?1, ?2, NULL, 'flag', ?3, ?4, ?5)",
-            params![c.paper_id, c.profile, c.verdict, prompt, rfc3339(now)],
-        )
-        .context("writing the pair's posted row")?;
-    Ok(())
-}
-
-/// Record the time of an attempt on the pair's row.
-fn stamp(db: &Db, c: &Candidate, now: DateTime<Utc>) -> Result<()> {
-    db.conn.execute(
-        "UPDATE posted SET posted_at = ?3 WHERE paper_id = ?1 AND profile = ?2",
-        params![c.paper_id, c.profile, rfc3339(now)],
-    )?;
-    Ok(())
-}
-
 /// The verdict the pair's last `create_task` was sent with: [`create`]
 /// writes it to `posted.verdict` before each call.
 fn stored_verdict(c: &Candidate) -> &str {
@@ -654,20 +1060,6 @@ fn stored_verdict(c: &Candidate) -> &str {
         .as_deref()
         .or(c.verdict.as_deref())
         .unwrap_or("weak")
-}
-
-/// Record the pair's task and the verdict its priority was set for. A locked
-/// database is retried for [`REF_RETRY_FOR`]: the task exists by now, and
-/// without its ref a later run has to search for it.
-fn set_task_ref(db: &Db, c: &Candidate, task_ref: &str, verdict: &str) -> Result<()> {
-    retry_busy(REF_RETRY_FOR, || {
-        db.conn.execute(
-            "UPDATE posted SET task_ref = ?3, verdict = ?4 WHERE paper_id = ?1 AND profile = ?2",
-            params![c.paper_id, c.profile, task_ref, verdict],
-        )
-    })
-    .with_context(|| format!("recording {task_ref}"))?;
-    Ok(())
 }
 
 /// Run `write` until it returns something other than `SQLITE_BUSY`, or
@@ -705,7 +1097,7 @@ enum Raise {
 /// not lowered. In every case but an error, `posted.verdict` becomes
 /// `strong` and the raise is not tried again.
 fn raise(
-    db: &Db,
+    w: &mut PostWrites,
     client: &mut Client,
     projects: &mut Projects,
     c: &Candidate,
@@ -739,12 +1131,7 @@ fn raise(
             c.profile
         );
     }
-    db.conn
-        .execute(
-            "UPDATE posted SET verdict = 'strong' WHERE paper_id = ?1 AND profile = ?2",
-            params![c.paper_id, c.profile],
-        )
-        .map_err(anyhow::Error::from)?;
+    w.raised(c)?;
     Ok(outcome)
 }
 
@@ -811,7 +1198,7 @@ impl Projects {
 /// A held actor's task comes back proposed, in backlog; its ref is recorded
 /// the same way.
 fn create(
-    db: &Db,
+    w: &mut PostWrites,
     client: &mut Client,
     project: &str,
     c: &Candidate,
@@ -823,13 +1210,13 @@ fn create(
         .verdict
         .as_deref()
         .context("creating a task for no flag")?;
-    db.conn
-        .execute(
-            "UPDATE posted SET verdict = ?3, prompt = ?4, posted_at = ?5
-             WHERE paper_id = ?1 AND profile = ?2",
-            params![c.paper_id, c.profile, verdict, prompt, rfc3339(now)],
-        )
-        .map_err(anyhow::Error::from)?;
+    w.prepare(&PostedRowArgs {
+        paper_id: c.paper_id.clone(),
+        profile: c.profile.clone(),
+        verdict: verdict.to_string(),
+        prompt: prompt.to_string(),
+        posted_at: rfc3339(now),
+    })?;
     let ack = client.call(
         "create_task",
         json!({
@@ -846,7 +1233,7 @@ fn create(
         .get("ref")
         .and_then(Value::as_str)
         .with_context(|| format!("create_task returned no ref: {ack}"))?;
-    set_task_ref(db, c, task_ref, verdict)?;
+    w.set_task_ref(c, task_ref, verdict)?;
     if ack.get("proposed").and_then(Value::as_bool) == Some(true) {
         tracing::info!(
             "{} {}: created {task_ref}, proposed (the actor is held)",
@@ -1202,7 +1589,85 @@ pub struct FeedbackReport {
     /// The run ended early, after 3 consecutive tasks that each failed with
     /// autobahn unreachable. The tasks after them were not read.
     pub stopped: bool,
+    /// The run ended early because its writes had spent the budget given to
+    /// [`run_feedback`]. The tasks after it were not read.
+    pub budget_spent: bool,
     pub last_error: Option<String>,
+    /// The run's writes.
+    pub writes: Counts,
+}
+
+impl FeedbackReport {
+    /// The error `match feedback` exits with, or None.
+    pub fn error(&self, url: &str) -> Option<String> {
+        let last = self.last_error.as_deref().unwrap_or_default();
+        if self.stopped {
+            return Some(format!(
+                "stopped after 3 consecutive tasks could not reach {url}; {} tasks could not be \
+                 read or recorded, and the ones after them were not tried; run match feedback \
+                 again. Last error: {last}",
+                self.failed,
+            ));
+        }
+        if self.budget_spent {
+            return Some(format!(
+                "stopped after the run's writes took {} s; {} tasks could not be read or \
+                 recorded, and the ones after them were not tried; run match feedback again \
+                 once researcher-serve answers. Last error: {last}",
+                FEEDBACK_BUDGET.as_secs(),
+                self.failed,
+            ));
+        }
+        if self.failed > 0 {
+            return Some(format!(
+                "{} tasks could not be read from {url} or recorded; run match feedback again. \
+                 Last error: {last}",
+                self.failed,
+            ));
+        }
+        None
+    }
+}
+
+/// `match feedback`'s writes, and the time they may take over the run.
+struct FeedbackWrites<'a> {
+    client: write::Client,
+    db: &'a Db,
+    budget: Duration,
+    spent: Duration,
+}
+
+impl FeedbackWrites<'_> {
+    fn spent(&self) -> bool {
+        self.spent >= self.budget
+    }
+
+    /// Record one answer, with the retry rule bounded by what is left of
+    /// the budget, and count the time it took against it.
+    fn record(&mut self, args: &FeedbackRecordArgs) -> Result<()> {
+        if self.spent() {
+            bail!(
+                "the run's writes have taken their {} ms",
+                self.budget.as_millis()
+            );
+        }
+        let retry = self.client.retry_for(self.budget - self.spent);
+        let db = self.db;
+        let started = Instant::now();
+        let got = self.client.write_or_conflict(
+            "feedback.record",
+            args,
+            retry,
+            || feedback_record(&db.conn, args),
+            |r| Inserted::from_result(&r),
+            |e| Ok(Inserted::Conflict(e)),
+        );
+        self.spent += started.elapsed();
+        match got.context("writing the task's feedback row")? {
+            Inserted::New | Inserted::Same => Ok(()),
+            Inserted::Conflict(e) => bail!("writing the task's feedback row: {e}"),
+        }
+    }
 }
 
 /// Read every posted task that has no answer recorded under its ref, and
@@ -1220,10 +1685,17 @@ pub struct FeedbackReport {
 /// recorded as missing, resets the count; any other failure leaves it as it
 /// is. A task whose `feedback` insert fails is skipped and counted as failed
 /// ([`FeedbackReport::failed`]), and the run goes on.
+///
+/// The answers are written to `writes`. Every write, its attempts and the
+/// waits between them, counts against `budget`; once it is spent the run
+/// stops before the next task ([`FeedbackReport::budget_spent`]), so a
+/// `serve` that never answers costs one budget, not one per task.
 pub fn run_feedback(
     db: &mut Db,
     client: &mut Client,
     now: DateTime<Utc>,
+    writes: Target,
+    budget: Duration,
 ) -> Result<FeedbackReport> {
     let pending: Vec<(String, String, String)> = {
         let mut stmt = db.conn.prepare(
@@ -1238,7 +1710,22 @@ pub fn run_feedback(
     let mut r = FeedbackReport::default();
     let mut projects = Projects::default();
     let mut unreachable = 0;
+    let mut w = FeedbackWrites {
+        client: write::Client::new(writes),
+        db,
+        budget,
+        spent: Duration::ZERO,
+    };
     for (paper_id, profile, task_ref) in pending {
+        if w.spent() {
+            tracing::warn!(
+                "stopping: the run's writes have taken {} ms of their {} ms",
+                w.spent.as_millis(),
+                w.budget.as_millis()
+            );
+            r.budget_spent = true;
+            break;
+        }
         // Ok(None): the task is absent from a project the actor can see.
         let got = match client.call("get_task", json!({"task": task_ref})) {
             Err(e) if is_not_found(&e) => projects.visible(client, &task_ref).map(|()| None),
@@ -1275,7 +1762,7 @@ pub fn run_feedback(
                 reason: None,
                 answered_at: rfc3339(now),
             };
-            match record(db, &paper_id, &profile, &task_ref, &a) {
+            match w.record(&record_args(&paper_id, &profile, &task_ref, &a)) {
                 Ok(()) => {
                     unreachable = 0;
                     r.missing += 1;
@@ -1290,7 +1777,7 @@ pub fn run_feedback(
             r.open += 1;
             continue;
         };
-        if let Err(e) = record(db, &paper_id, &profile, &task_ref, &a) {
+        if let Err(e) = w.record(&record_args(&paper_id, &profile, &task_ref, &a)) {
             feedback_write_failed(&mut r, &task_ref, &e);
             continue;
         }
@@ -1301,6 +1788,7 @@ pub fn run_feedback(
             _ => r.none += 1,
         }
     }
+    r.writes = w.client.counts();
     Ok(r)
 }
 
@@ -1316,14 +1804,16 @@ fn feedback_write_failed(r: &mut FeedbackReport, task_ref: &str, e: &anyhow::Err
 /// The `feedback.source` of a task absent from a project the actor can see.
 pub const MISSING_SOURCE: &str = "missing";
 
-fn record(db: &Db, paper_id: &str, profile: &str, task_ref: &str, a: &Answer) -> Result<()> {
-    db.conn.execute(
-        "INSERT INTO feedback (paper_id, profile, source, answer, reason, task_ref, client, answered_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
-        params![paper_id, profile, a.source, a.answer, a.reason, task_ref, a.answered_at],
-    )
-    .context("writing the task's feedback row")?;
-    Ok(())
+fn record_args(paper_id: &str, profile: &str, task_ref: &str, a: &Answer) -> FeedbackRecordArgs {
+    FeedbackRecordArgs {
+        paper_id: paper_id.to_string(),
+        profile: profile.to_string(),
+        source: a.source.clone(),
+        answer: a.answer.to_string(),
+        reason: a.reason.clone(),
+        task_ref: Some(task_ref.to_string()),
+        answered_at: a.answered_at.clone(),
+    }
 }
 
 /// The `posted` row of a pair: its task ref (None if NULL), if there is a
@@ -1708,6 +2198,9 @@ mod tests {
             model: "m".to_string(),
             skip_old: false,
             dry_run: false,
+            writes: Target::Direct,
+            deadline: None,
+            ref_retry_for: REF_RETRY_FOR,
         };
         assert_eq!(
             plan.names_profile("paging", "NET"),

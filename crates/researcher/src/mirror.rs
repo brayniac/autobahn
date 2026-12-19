@@ -68,6 +68,34 @@ pub fn lock_runs(db_path: &Path, what: &str) -> Result<File> {
     }
 }
 
+/// [`lock_runs`], waiting up to `wait` for a lock another run holds: the
+/// lock is tried every second, or every `wait / 10` if that is shorter, and
+/// once more as `wait` ends. `match digest` waits this way, since a backfill
+/// digest and the daily one can meet and each holds the lock for seconds
+/// (docs/design-serve-writes.md, "Running at once"). Past `wait` it fails
+/// with [`lock_runs`]'s error.
+pub fn lock_runs_waiting(db_path: &Path, what: &str, wait: Duration) -> Result<File> {
+    let path = lock_path(db_path, what)?;
+    let file = open_lock(&path)?;
+    let every = Duration::from_secs(1)
+        .min(wait / 10)
+        .max(Duration::from_millis(1));
+    let start = std::time::Instant::now();
+    loop {
+        if lock_taken(file.try_lock(), &path)? {
+            return Ok(file);
+        }
+        let Some(left) = wait.checked_sub(start.elapsed()).filter(|l| !l.is_zero()) else {
+            bail!(
+                "another {what} run is using this database ({} is locked; waited {} s)",
+                path.display(),
+                wait.as_secs()
+            );
+        };
+        sleep(every.min(left));
+    }
+}
+
 /// [`lock_runs`] with a shared lock: shared holders do not exclude each
 /// other, and exclude an exclusive holder. A `match judge` with claims
 /// takes `judge` this way (docs/design-serve-writes.md, "No `serve`

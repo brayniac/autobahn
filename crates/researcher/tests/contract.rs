@@ -239,6 +239,9 @@ impl Finder {
             model: "m".to_string(),
             skip_old: false,
             dry_run: false,
+            writes: researcher::write::Target::Direct,
+            deadline: None,
+            ref_retry_for: post::REF_RETRY_FOR,
         }
     }
 
@@ -253,7 +256,14 @@ impl Finder {
 
     fn feedback(&self, server: &Server) -> FeedbackReport {
         let mut db = Db::open(&self.path).unwrap();
-        post::run_feedback(&mut db, &mut server.finder(), t0()).unwrap()
+        post::run_feedback(
+            &mut db,
+            &mut server.finder(),
+            t0(),
+            researcher::write::Target::Direct,
+            post::FEEDBACK_BUDGET,
+        )
+        .unwrap()
     }
 
     fn task_ref(&self, id: &str) -> Option<String> {

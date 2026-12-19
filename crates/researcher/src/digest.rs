@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use crate::db::Db;
 use crate::profile::is_name;
+use crate::write::{self, DigestedRecordArgs, DigestedRow, MAX_DIGEST_ROWS, Target};
 
 /// One flagged (paper, profile) pair with the paper's metadata.
 #[derive(Debug, Clone, PartialEq)]
@@ -138,13 +139,36 @@ pub(crate) fn pending_for_profiles(
 }
 
 fn insert(conn: &rusqlite::Connection, flags: &[Flag], digest: &str) -> Result<()> {
-    let mut stmt = conn.prepare(
+    insert_rows(conn, &rows(flags), digest)
+}
+
+/// The `digested` rows of `flags`.
+fn rows(flags: &[Flag]) -> Vec<DigestedRow> {
+    flags
+        .iter()
+        .map(|f| DigestedRow {
+            paper_id: f.paper_id.clone(),
+            profile: f.profile.clone(),
+            verdict: f.verdict.clone(),
+        })
+        .collect()
+}
+
+/// `digested.record` on `conn`, in the caller's transaction: record `rows`
+/// as reported by the digest named `digest`. Writing the same rows again
+/// stores the same values.
+pub(crate) fn insert_rows(
+    conn: &rusqlite::Connection,
+    rows: &[DigestedRow],
+    digest: &str,
+) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
         "INSERT INTO digested (paper_id, profile, verdict, digest) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (paper_id, profile) DO UPDATE SET
              verdict = excluded.verdict, digest = excluded.digest",
     )?;
-    for f in flags {
-        stmt.execute(params![f.paper_id, f.profile, f.verdict, digest])?;
+    for r in rows {
+        stmt.execute(params![r.paper_id, r.profile, r.verdict, digest])?;
     }
     Ok(())
 }
@@ -162,16 +186,26 @@ fn record(db: &mut Db, flags: &[Flag], digest: &str) -> Result<()> {
 }
 
 /// Render the pending flags of `model`. With `out`, write the digest
-/// there and record its pairs under the digest name `now`'s UTC date, in a
-/// transaction that commits only after the file is written, so a failed
-/// write records nothing and a failed insert writes nothing. With
+/// there and record its pairs under the digest name `now`'s UTC date. With
 /// `by_profile` as well, also write each profile's flags to
 /// `<out's directory>/<profile>/<out's file name>`, for the profiles that
-/// have flags. If a profile name is not a valid directory name, a write
-/// fails or the commit fails, the files this run wrote, `out` included, are
-/// removed and nothing is recorded. Without `out`, print the digest and
-/// record nothing. With `skip_empty` and `out`, a digest with no flags
-/// writes no file and records nothing. Returns the flags in the digest.
+/// have flags. Without `out`, print the digest and record nothing. With
+/// `skip_empty` and `out`, a digest with no flags writes no file and
+/// records nothing. Returns the flags in the digest.
+///
+/// With [`Target::Direct`] the pairs are inserted in a transaction that
+/// commits only after the files are written; if a profile name is not a
+/// valid directory name, a write fails or the commit fails, the files this
+/// run wrote, `out` included, are removed and nothing is recorded.
+///
+/// Through `serve` (docs/design-serve-writes.md, "The digest's rows and
+/// files"), a digest of more than [`MAX_DIGEST_ROWS`] pairs fails before it
+/// writes a file. The files are written, then the pairs are sent in one
+/// `digested.record`. A refusal that wrote nothing removes the files; one
+/// after an attempt that may have been written keeps them, and so does a
+/// write whose retries ran out with such an attempt, since its rows may
+/// still land: a flag reported twice is better than one recorded as
+/// reported and in no file.
 pub fn run(
     db: &mut Db,
     model: &str,
@@ -179,19 +213,24 @@ pub fn run(
     by_profile: bool,
     skip_empty: bool,
     now: DateTime<Utc>,
+    writes: &Target,
 ) -> Result<Vec<Flag>> {
     let flags = pending(db, model)?;
     if skip_empty && out.is_some() && flags.is_empty() {
         return Ok(flags);
     }
-    let text = render(&flags, model, now, None);
     let Some(path) = out else {
         use std::io::Write;
+        let text = render(&flags, model, now, None);
         let mut stdout = std::io::stdout().lock();
         stdout.write_all(text.as_bytes())?;
         stdout.flush()?;
         return Ok(flags);
     };
+    if let Target::Serve(_) = writes {
+        return run_through_serve(db, model, path, by_profile, now, writes, flags);
+    }
+    let text = render(&flags, model, now, None);
     let tx = db
         .conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -206,6 +245,70 @@ pub fn run(
     .and_then(|()| tx.commit().map_err(anyhow::Error::from));
     match done {
         Ok(()) => Ok(flags),
+        Err(e) => Err(remove_written(&written, e)),
+    }
+}
+
+/// [`run`] with `out` through `serve`: the files first, then the rows.
+fn run_through_serve(
+    db: &mut Db,
+    model: &str,
+    path: &Path,
+    by_profile: bool,
+    now: DateTime<Utc>,
+    writes: &Target,
+    flags: Vec<Flag>,
+) -> Result<Vec<Flag>> {
+    anyhow::ensure!(
+        flags.len() <= MAX_DIGEST_ROWS,
+        "{} flags to report, more than the {MAX_DIGEST_ROWS} that serve records in one \
+         request; no file was written. Run this one digest with {}=direct",
+        flags.len(),
+        write::WRITES_ENV
+    );
+    let text = render(&flags, model, now, None);
+    write_file(path, &text)?;
+    let mut written = vec![path.to_path_buf()];
+    if by_profile && let Err(e) = write_profiles(&flags, model, now, path, &mut written) {
+        return Err(remove_written(&written, e));
+    }
+    if flags.is_empty() {
+        return Ok(flags);
+    }
+    let args = DigestedRecordArgs {
+        digest: now.format("%Y-%m-%d").to_string(),
+        rows: rows(&flags),
+    };
+    let mut client = write::Client::new(writes.clone());
+    let n = args.rows.len();
+    let recorded = client.write(
+        "digested.record",
+        &args,
+        None,
+        || {
+            let tx = db
+                .conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            insert_rows(&tx, &args.rows, &args.digest)?;
+            tx.commit()?;
+            Ok(())
+        },
+        |r| match r["written"].as_u64() {
+            Some(w) if w as usize == n => Ok(()),
+            _ => anyhow::bail!("serve answered {r} for {n} rows"),
+        },
+    );
+    tracing::info!("{}", client.summary());
+    match recorded {
+        Ok(()) => Ok(flags),
+        Err(e) if client.may_have_written => {
+            let kept: Vec<String> = written.iter().map(|p| p.display().to_string()).collect();
+            Err(e.context(format!(
+                "the digest's rows may still be recorded by serve, so its files are kept: {}. \
+                 If the rows did not land, the next digest reports these flags again",
+                kept.join(", ")
+            )))
+        }
         Err(e) => Err(remove_written(&written, e)),
     }
 }
@@ -608,24 +711,43 @@ mod tests {
 
         let taken = dir.path().join("taken.md");
         std::fs::write(&taken, "earlier").unwrap();
-        assert!(run(&mut db, "m", Some(&taken), false, false, now).is_err());
+        assert!(
+            run(
+                &mut db,
+                "m",
+                Some(&taken),
+                false,
+                false,
+                now,
+                &Target::Direct
+            )
+            .is_err()
+        );
         assert_eq!(digested(&db), 0, "a failed write records nothing");
         assert_eq!(std::fs::read_to_string(&taken).unwrap(), "earlier");
 
-        let f = run(&mut db, "m", None, false, false, now).unwrap();
+        let f = run(&mut db, "m", None, false, false, now, &Target::Direct).unwrap();
         assert_eq!(f.len(), 1);
         assert_eq!(digested(&db), 0, "printing records nothing");
 
         let out = dir.path().join("d.md");
-        let f = run(&mut db, "m", Some(&out), false, false, now).unwrap();
+        let f = run(&mut db, "m", Some(&out), false, false, now, &Target::Direct).unwrap();
         assert_eq!(f.len(), 1);
         assert_eq!(digested(&db), 1);
         assert!(std::fs::read_to_string(&out).unwrap().contains("One"));
         let again = dir.path().join("again.md");
         assert!(
-            run(&mut db, "m", Some(&again), false, false, now)
-                .unwrap()
-                .is_empty()
+            run(
+                &mut db,
+                "m",
+                Some(&again),
+                false,
+                false,
+                now,
+                &Target::Direct
+            )
+            .unwrap()
+            .is_empty()
         );
     }
 
@@ -636,7 +758,7 @@ mod tests {
         let now = Utc::now();
         let empty = dir.path().join("empty.md");
         assert!(
-            run(&mut db, "m", Some(&empty), true, true, now)
+            run(&mut db, "m", Some(&empty), true, true, now, &Target::Direct)
                 .unwrap()
                 .is_empty()
         );
@@ -650,7 +772,7 @@ mod tests {
         judged(&db, "1", "a", "h1", "weak", "2026-12-04T00:00:00Z");
         let out = dir.path().join("d.md");
         assert_eq!(
-            run(&mut db, "m", Some(&out), true, true, now)
+            run(&mut db, "m", Some(&out), true, true, now, &Target::Direct)
                 .unwrap()
                 .len(),
             1
@@ -687,7 +809,7 @@ mod tests {
         let out = dir.path().join("d.md");
         std::fs::create_dir_all(dir.path().join("b-c")).unwrap();
         std::fs::write(dir.path().join("b-c/d.md"), "earlier").unwrap();
-        assert!(run(&mut db, "m", Some(&out), true, false, now).is_err());
+        assert!(run(&mut db, "m", Some(&out), true, false, now, &Target::Direct).is_err());
         assert_eq!(digested(&db), 0);
         assert!(!out.exists());
         assert!(!dir.path().join("a/d.md").exists());
@@ -697,7 +819,7 @@ mod tests {
         );
 
         let out = dir.path().join("e.md");
-        run(&mut db, "m", Some(&out), true, false, now).unwrap();
+        run(&mut db, "m", Some(&out), true, false, now, &Target::Direct).unwrap();
         assert_eq!(digested(&db), 2);
         let all = std::fs::read_to_string(&out).unwrap();
         assert!(all.contains("Alpha paper") && all.contains("Beta paper"));
@@ -735,7 +857,18 @@ mod tests {
             .unwrap();
         for by_profile in [false, true] {
             let out = dir.path().join("d.md");
-            assert!(run(&mut db, "m", Some(&out), by_profile, false, Utc::now()).is_err());
+            assert!(
+                run(
+                    &mut db,
+                    "m",
+                    Some(&out),
+                    by_profile,
+                    false,
+                    Utc::now(),
+                    &Target::Direct
+                )
+                .is_err()
+            );
             assert!(!out.exists(), "by_profile {by_profile}");
             assert!(!dir.path().join("a/d.md").exists());
         }
@@ -772,7 +905,18 @@ mod tests {
         paper(&db, "1", "2026-12-02T00:00:00Z", "One");
         judged(&db, "1", "../x", "h1", "weak", "2026-12-04T00:00:00Z");
         let out = dir.path().join("sub/d.md");
-        assert!(run(&mut db, "m", Some(&out), true, false, Utc::now()).is_err());
+        assert!(
+            run(
+                &mut db,
+                "m",
+                Some(&out),
+                true,
+                false,
+                Utc::now(),
+                &Target::Direct
+            )
+            .is_err()
+        );
         assert!(!out.exists());
         assert!(!dir.path().join("x").exists());
     }
@@ -794,7 +938,16 @@ mod tests {
             "2026-12-04T00:00:00Z",
         );
         let out = dir.path().join("d.md");
-        run(&mut db, "m", Some(&out), true, false, Utc::now()).unwrap();
+        run(
+            &mut db,
+            "m",
+            Some(&out),
+            true,
+            false,
+            Utc::now(),
+            &Target::Direct,
+        )
+        .unwrap();
         assert!(out.exists());
         let own = dir.path().join("flag/d.md");
         assert!(std::fs::read_to_string(own).unwrap().contains("One"));
