@@ -799,23 +799,22 @@ is also the gateway's class, so `MODEL` must be a class the gateway serves,
 as the default is, and one the token's classes in the gateway's
 `tokens.toml` include.
 
-At about 1.66 s per pair with two requests in flight (measured over the
-3,965 pairs of 2026-11-27, with a second model server sharing the GPU), a
-day of papers (about 686, by 13 profiles) takes about 4.1 h. With the default
-`START`, the first run judges the papers from 7 days before the install day
-through the day of the run, about 8 days or 33 h. The window grows by a day
-each day, up to 60 days. Editing a profile re-judges that profile's pairs in
-the window: about 2.5 h on the first run, up to about 19 h at 60 days. A
-change to the judge's instructions re-judges every pair: about 33 h on the
-first run, up to about 10 days at 60 days. A new profile is judged over the
-whole window on the next run, the same cost as editing one. These figures scale the 1.66 s
-measurement; the time the mechanism sentence adds per reply has not been
-measured. While a judge runs, the next day's judge runs beside it if both
-have claims from `serve`, and judges last the pairs the first holds,
-skipping those the first writes; if either has none, the next day's judge fails on
-the lock and the script exits 1. A judge that is stopped loses only the
-verdicts it had not yet written (see "Writes through serve"), and the next
-run judges those pairs.
+At about 1.66 s per pair with two requests in flight (measured over the 3,965
+pairs of 2026-11-27, with a second model server sharing the GPU), a day of
+papers (about 686, by 13 profiles) takes about 4.1 h. With the default `START`,
+the first run judges the papers from 7 days before the install day through the
+day of the run, about 8 days or 33 h. The window grows by a day each day, up to
+60 days. Editing a profile re-judges that profile's pairs in the window: about
+2.5 h on the first run, up to about 19 h at 60 days. A change to the judge's
+instructions re-judges every pair: about 33 h on the first run, up to about 10
+days at 60 days. A new profile is judged over the whole window on the next run,
+the same cost as editing one. These figures scale the 1.66 s measurement; the
+time the mechanism sentence adds per reply has not been measured. While a judge
+runs, the next day's judge runs beside it if both have claims from `serve`, and
+judges last the pairs the first holds, skipping those the first writes; if
+either has none, the next day's judge fails on the lock and the script exits 1.
+A judge that is stopped loses only the verdicts it had not yet written (see
+"Writes through serve"), and the next run judges those pairs.
 
 ```sh
 # Run it every day at 06:00 local time (HOUR and MINUTE change the time).
