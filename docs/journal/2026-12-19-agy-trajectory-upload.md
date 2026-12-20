@@ -1,10 +1,10 @@
 ---
 status: no-go
 opened: 2026-12-19
-updated: 2026-12-19
+updated: 2026-12-20
 task: AB-1395
 branch: task/ab-1395
-prs: []
+prs: [253]
 ---
 # Upload Antigravity (agy) trajectories for the training export: no-go pending owner consent
 

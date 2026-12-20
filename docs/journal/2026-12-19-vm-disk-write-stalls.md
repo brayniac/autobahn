@@ -1,10 +1,10 @@
 ---
 status: open
 opened: 2026-12-19
-updated: 2026-12-19
+updated: 2026-12-20
 task: AB-1638
 branch: task/ab-1638
-prs: []
+prs: [252]
 ---
 
 # What stalls writes on the research VM's disks
