@@ -1,7 +1,7 @@
-//! A lead session's token usage, read from its Claude Code transcript, as
+//! A lead session's token usage, read from its session transcript, as
 //! windows of one UTC day and one model (AB-151).
 //!
-//! A lead session's transcript (`<profile>/projects/<project dir>/<session
+//! A Claude Code lead transcript (`<profile>/projects/<project dir>/<session
 //! id>.jsonl`) has one `assistant` line per content block, and the lines of
 //! one response share `message.id` and carry the same `usage`. A message's
 //! time is the `timestamp` of its first line. [`LeadWindows`] keeps the
@@ -9,6 +9,15 @@
 //! recorded window), sums their usage, and groups them by UTC day and model,
 //! so a session that ran for days is split by message time and a usage read
 //! per day needs no further splitting.
+//!
+//! A pi session transcript (`<agent dir>/sessions/<cwd slug>/<time>_<session
+//! id>.jsonl`, AB-2226) has one `message` line per message, an assistant
+//! message's usage under `message.usage` with pi's field names, and its
+//! model under `message.model`. [`LeadWindows::pi`] reads that layout;
+//! per-line usage comes from [`crate::usage::extract`] with the `PI_SESSION`
+//! format, so the field mapping lives in one place. Marking and dedup work
+//! the same for both layouts: a message is one line in a pi transcript, so
+//! its line id is its message id.
 //!
 //! In the session file only the main thread is counted: lines with
 //! `isSidechain: true` (older Claude Code wrote subagent turns into the
@@ -27,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::turns::{count, list_cost_usd};
-use crate::usage::{MAX_COUNT, Usage};
+use crate::usage::{MAX_COST_USD, MAX_COUNT, Usage};
 
 /// Milliseconds in a day.
 pub const DAY_MS: i64 = 86_400_000;
@@ -52,7 +61,9 @@ pub struct LeadWindow {
     pub model: Option<String>,
     /// Summed counts; `turns` is the number of messages. `cost_usd` is
     /// notional (list prices) and absent for a model whose price is not
-    /// known. `api_ms` is absent: a transcript does not record it.
+    /// known; for a pi transcript it is instead the sum of the costs the
+    /// transcript reports. `api_ms` is absent: a transcript does not
+    /// record it.
     pub usage: Usage,
 }
 
@@ -65,6 +76,20 @@ struct Message {
     cache_read: i64,
     cache_write: i64,
     cache_write_1h: i64,
+    /// Pi: the cost the transcript reports for this message; Claude Code
+    /// lines report none, and its windows price at list instead.
+    cost: Option<f64>,
+}
+
+/// The transcript layout [`LeadWindows`] is fed.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// A Claude Code session transcript: main-thread `assistant` lines.
+    Claude,
+    /// A Claude Code subagent transcript: every line is sidechain.
+    Sidechain,
+    /// A pi session transcript: one `message` line per message.
+    Pi,
 }
 
 /// Feed a transcript's lines in order, then [`LeadWindows::finish`].
@@ -77,9 +102,7 @@ pub struct LeadWindows {
     /// The time of the latest main-thread assistant message with a model
     /// call behind it, whether or not it is after the mark.
     last: Option<i64>,
-    /// Count `isSidechain: true` lines: set for a subagent's own transcript,
-    /// where every line has it.
-    sidechain: bool,
+    kind: Kind,
 }
 
 impl LeadWindows {
@@ -91,7 +114,7 @@ impl LeadWindows {
             kept: HashMap::new(),
             skipped: HashSet::new(),
             last: None,
-            sidechain: false,
+            kind: Kind::Claude,
         }
     }
 
@@ -99,7 +122,19 @@ impl LeadWindows {
     /// (`subagents/agent-<id>.jsonl`), whose lines are all sidechain lines.
     pub fn subagent(after: Option<i64>) -> Self {
         Self {
-            sidechain: true,
+            kind: Kind::Sidechain,
+            ..Self::new(after)
+        }
+    }
+
+    /// As [`LeadWindows::new`], for a pi session transcript
+    /// (`<agent dir>/sessions/<cwd slug>/<time>_<session id>.jsonl`),
+    /// whose assistant lines are `{"type":"message",
+    /// "message":{"role":"assistant",...}}` (AB-2226). One line is one
+    /// message, identified by its line id.
+    pub fn pi(after: Option<i64>) -> Self {
+        Self {
+            kind: Kind::Pi,
             ..Self::new(after)
         }
     }
@@ -112,13 +147,25 @@ impl LeadWindows {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return;
         };
-        if v["type"] != "assistant" || (v["isSidechain"] == true && !self.sidechain) {
-            return;
-        }
-        let m = &v["message"];
-        let Some(id) = m["id"].as_str() else {
-            return;
+        // The message id and the object carrying its model, read per
+        // layout; the timestamp is top level in both.
+        let id = match self.kind {
+            Kind::Claude | Kind::Sidechain => {
+                if v["type"] != "assistant"
+                    || (v["isSidechain"] == true && self.kind != Kind::Sidechain)
+                {
+                    return;
+                }
+                v["message"]["id"].as_str()
+            }
+            Kind::Pi => {
+                if v["type"] != "message" || v["message"]["role"] != "assistant" {
+                    return;
+                }
+                v["id"].as_str()
+            }
         };
+        let Some(id) = id else { return };
         if self.skipped.contains(id) {
             return;
         }
@@ -128,7 +175,7 @@ impl LeadWindows {
                 let Some(at) = v["timestamp"].as_str().and_then(parse_ms) else {
                     return;
                 };
-                let model = m["model"].as_str().map(str::to_string);
+                let model = v["message"]["model"].as_str().map(str::to_string);
                 // "<synthetic>" marks a message Claude Code wrote itself,
                 // with no model call behind it.
                 let synthetic = model.as_deref().is_some_and(|m| m.starts_with('<'));
@@ -146,15 +193,31 @@ impl LeadWindows {
                 })
             }
         };
-        let u = &m["usage"];
-        if u.is_object() {
-            // Every line of a message carries the same usage, except that
-            // output can grow; keep the largest.
-            msg.input = count(&u["input_tokens"]);
-            msg.cache_read = count(&u["cache_read_input_tokens"]);
-            msg.cache_write = count(&u["cache_creation_input_tokens"]);
-            msg.cache_write_1h = count(&u["cache_creation"]["ephemeral_1h_input_tokens"]);
-            msg.output = msg.output.max(count(&u["output_tokens"]));
+        match self.kind {
+            Kind::Claude | Kind::Sidechain => {
+                let u = &v["message"]["usage"];
+                if u.is_object() {
+                    // Every line of a message carries the same usage,
+                    // except that output can grow; keep the largest.
+                    msg.input = count(&u["input_tokens"]);
+                    msg.cache_read = count(&u["cache_read_input_tokens"]);
+                    msg.cache_write = count(&u["cache_creation_input_tokens"]);
+                    msg.cache_write_1h = count(&u["cache_creation"]["ephemeral_1h_input_tokens"]);
+                    msg.output = msg.output.max(count(&u["output_tokens"]));
+                }
+            }
+            Kind::Pi => {
+                // One line is one message; its counts come from the one
+                // tested mapping of pi's usage field names, so they are
+                // not duplicated here.
+                if let Some(u) = crate::usage::extract(Some(crate::PI_SESSION), line) {
+                    msg.input = u.input_tokens.unwrap_or(0);
+                    msg.cache_read = u.cache_read_tokens.unwrap_or(0);
+                    msg.cache_write = u.cache_write_tokens.unwrap_or(0);
+                    msg.output = msg.output.max(u.output_tokens.unwrap_or(0));
+                    msg.cost = u.cost_usd;
+                }
+            }
         }
     }
 
@@ -177,7 +240,10 @@ impl LeadWindows {
             cache_read: i64,
             cache_write: i64,
             cache_write_1h: i64,
+            cost: f64,
+            cost_seen: bool,
         }
+        let kind = self.kind;
         let mut by: BTreeMap<(i64, Option<String>), Acc> = BTreeMap::new();
         for m in self.kept.into_values() {
             let a = by.entry((m.at.div_euclid(DAY_MS), m.model)).or_insert(Acc {
@@ -193,6 +259,10 @@ impl LeadWindows {
             a.cache_read = a.cache_read.saturating_add(m.cache_read);
             a.cache_write = a.cache_write.saturating_add(m.cache_write);
             a.cache_write_1h = a.cache_write_1h.saturating_add(m.cache_write_1h);
+            if let Some(c) = m.cost {
+                a.cost = (a.cost + c).min(MAX_COST_USD);
+                a.cost_seen = true;
+            }
         }
         by.into_iter()
             .map(|((_, model), a)| LeadWindow {
@@ -205,16 +275,22 @@ impl LeadWindows {
                     cache_write_tokens: Some(a.cache_write.min(MAX_COUNT)),
                     turns: Some(a.n.min(MAX_COUNT)),
                     api_ms: None,
-                    cost_usd: model.as_deref().and_then(|m| {
-                        list_cost_usd(
-                            m,
-                            a.input,
-                            a.output,
-                            a.cache_read,
-                            a.cache_write,
-                            a.cache_write_1h,
-                        )
-                    }),
+                    // A pi transcript reports its own cost, and pi model
+                    // ids are not in the list-price table; a Claude Code
+                    // transcript reports none and prices at list.
+                    cost_usd: match kind {
+                        Kind::Pi => a.cost_seen.then_some(a.cost),
+                        _ => model.as_deref().and_then(|m| {
+                            list_cost_usd(
+                                m,
+                                a.input,
+                                a.output,
+                                a.cache_read,
+                                a.cache_write,
+                                a.cache_write_1h,
+                            )
+                        }),
+                    },
                 },
                 model,
             })
@@ -438,5 +514,115 @@ mod tests {
         }
         assert_eq!(lw.last_message(), Some(last));
         assert_eq!(LeadWindows::new(None).last_message(), None);
+    }
+
+    /// One assistant line of a pi session transcript (AB-2226): the shape
+    /// pi writes, with its usage field names.
+    fn pi_line(id: &str, ts: &str, model: &str, input: i64, output: i64, cost: &str) -> String {
+        format!(
+            r#"{{"type":"message","id":"{id}","parentId":null,"timestamp":"{ts}","message":{{"role":"assistant","content":[{{"type":"toolCall","name":"bash"}}],"model":"{model}","usage":{{"input":{input},"output":{output},"cacheRead":100,"cacheWrite":10,"reasoning":3,"totalTokens":{},"cost":{{"total":{cost}}}}}}}}}"#,
+            input + output + 113,
+        )
+    }
+
+    fn pi_transcript() -> String {
+        [
+            r#"{"type":"session","version":3,"id":"s-1","timestamp":"2026-12-08T20:00:00.000Z","cwd":"/w"}"#.to_string(),
+            r#"{"type":"message","id":"u1","timestamp":"2026-12-08T20:00:01.000Z","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}"#.to_string(),
+            pi_line("a1", "2026-12-08T21:00:00.000Z", "claude-opus-5-5", 1, 2, "0.25"),
+            pi_line("a2", "2026-12-09T01:00:00.000Z", "claude-opus-5-5", 3, 4, "0.5"),
+            pi_line("a3", "2026-12-09T02:00:00.000Z", "qwen-3", 5, 6, "0.125"),
+            r#"{"type":"model_change","id":"mc","timestamp":"2026-12-09T03:00:00.000Z","modelId":"qwen-3"}"#.to_string(),
+        ]
+        .join("\n")
+    }
+
+    fn feed_pi(transcript: &str, after: Option<i64>) -> Vec<LeadWindow> {
+        let mut w = LeadWindows::pi(after);
+        for line in transcript.lines() {
+            w.feed(line);
+        }
+        w.finish()
+    }
+
+    #[test]
+    fn pi_lines_split_by_day_and_model_and_sum_pi_counts() {
+        let w = feed_pi(&pi_transcript(), None);
+        assert_eq!(w.len(), 3, "{w:?}");
+        let day8 = &w[0];
+        assert_eq!(day8.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(day8.usage.turns, Some(1));
+        assert_eq!(day8.usage.input_tokens, Some(1));
+        assert_eq!(day8.usage.output_tokens, Some(2));
+        assert_eq!(day8.usage.cache_read_tokens, Some(100));
+        assert_eq!(day8.usage.cache_write_tokens, Some(10));
+        // A pi window's cost is the cost the transcript reports, not a
+        // list price.
+        assert_eq!(day8.usage.cost_usd, Some(0.25));
+        let opus9 = &w[1];
+        assert_eq!(opus9.started_at, opus9.ended_at);
+        assert_eq!(opus9.usage.input_tokens, Some(3));
+        assert_eq!(opus9.usage.cost_usd, Some(0.5));
+        // A model with no list price still has a cost: pi names it.
+        let qwen = &w[2];
+        assert_eq!(qwen.model.as_deref(), Some("qwen-3"));
+        assert_eq!(qwen.usage.input_tokens, Some(5));
+        assert_eq!(qwen.usage.output_tokens, Some(6));
+        assert_eq!(qwen.usage.cost_usd, Some(0.125));
+    }
+
+    #[test]
+    fn pi_marks_never_count_a_message_twice() {
+        let mark = parse_ms("2026-12-08T21:00:00Z").unwrap();
+        let w = feed_pi(&pi_transcript(), Some(mark));
+        let turns: i64 = w.iter().map(|w| w.usage.turns.unwrap()).sum();
+        assert_eq!(turns, 2, "{w:?}");
+        let last = w.iter().map(|w| w.ended_at).max().unwrap();
+        assert!(feed_pi(&pi_transcript(), Some(last)).is_empty());
+        // The latest message's time is reported with or without a mark.
+        let mut lw = LeadWindows::pi(Some(last));
+        for line in pi_transcript().lines() {
+            lw.feed(line);
+        }
+        assert_eq!(lw.last_message(), Some(last));
+        // A message fed twice (a line rewritten, a retried read) is kept
+        // once, and a second assistant line with no usage adds no counts.
+        let dup = format!("{}\n{}", pi_line("a1", "2026-12-08T21:00:00.000Z", "claude-opus-5-5", 1, 2, "0.25"),
+            pi_line("a1", "2026-12-08T21:00:00.500Z", "claude-opus-5-5", 1, 9, "0.25"));
+        let w = feed_pi(&dup, None);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].usage.turns, Some(1));
+        assert_eq!(w[0].usage.output_tokens, Some(9), "the larger output wins");
+        assert_eq!(w[0].usage.cost_usd, Some(0.25), "one message, one cost");
+    }
+
+    #[test]
+    fn pi_window_without_a_reported_cost_has_none() {
+        let line = r#"{"type":"message","id":"a1","timestamp":"2026-12-09T01:00:00.000Z","message":{"role":"assistant","content":[],"model":"qwen-3","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0}}}"#;
+        let w = feed_pi(line, None);
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].usage.cost_usd, None);
+        assert_eq!(w[0].usage.turns, Some(1));
+        // A message with no usage object at all is still a turn.
+        let no_usage = r#"{"type":"message","id":"a2","timestamp":"2026-12-09T01:00:00.000Z","message":{"role":"assistant","content":[]}}"#;
+        let w = feed_pi(no_usage, None);
+        assert_eq!(w[0].usage.turns, Some(1));
+        assert_eq!(w[0].usage.input_tokens, Some(0));
+    }
+
+    /// Claude's reader ignores pi lines and pi's ignores Claude's, so a
+    /// wrong-layout read cannot mix counts or invent turns.
+    #[test]
+    fn readers_only_count_their_own_layout() {
+        let mut claude = LeadWindows::new(None);
+        for line in pi_transcript().lines() {
+            claude.feed(line);
+        }
+        assert!(claude.finish().is_empty());
+        let mut pi = LeadWindows::pi(None);
+        for line in transcript().lines() {
+            pi.feed(line);
+        }
+        assert!(pi.finish().is_empty());
     }
 }
