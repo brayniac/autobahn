@@ -1,9 +1,16 @@
-//! A lead session's token usage, read from its Claude Code transcript and
+//! A lead session's token usage, read from its session transcript and
 //! recorded with the server's `record_lead_usage` (AB-151).
 //!
 //! Claude Code writes a session's transcript to
 //! `<profile>/projects/<project dir>/<session id>.jsonl`, where `<profile>`
-//! is `CLAUDE_CONFIG_DIR`, else `~/.claude`. The client asks the server for
+//! is `CLAUDE_CONFIG_DIR`, else `~/.claude`. Pi, whose leads this client
+//! also serves, writes to
+//! `<agent dir>/sessions/<cwd slug>/<time>_<session id>.jsonl`, where
+//! `<agent dir>` is `PI_CODING_AGENT_DIR`, else `~/.pi/agent` (AB-2226);
+//! [`PiSessions`] names those places and pi's `PI_SESSION_FILE` hint.
+//! Resolution tries the Claude layout first and the pi layout second, and
+//! the reader the layout selects counts the right line shape. The client
+//! asks the server for
 //! the session's mark (the time of the last message it has recorded), reads
 //! the messages after it with [`autobahn_types::lead::LeadWindows`], and
 //! sends one window per UTC day and model. Only counts leave this machine.
@@ -238,6 +245,169 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Where pi session files live (AB-2226). Pi writes a session to
+/// `<agent dir>/sessions/<cwd slug>/<time>_<session id>.jsonl` and sets
+/// `PI_SESSION_FILE` and `PI_SESSION_ID` in the environment of the agent
+/// it runs.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PiSessions {
+    /// Where to glob for `*_<session id>.jsonl`:
+    /// `PI_CODING_AGENT_SESSION_DIR`, else `PI_CODING_AGENT_DIR` joined
+    /// with `sessions`, else `~/.pi/agent/sessions`. `None` when no
+    /// environment variable names one.
+    pub dir: Option<PathBuf>,
+    /// `PI_SESSION_FILE`: the live file of the session this process was
+    /// started in. Only honoured when its file name holds the session id
+    /// being resolved, since one client process can serve several
+    /// sessions over its lifetime.
+    pub hint: Option<PathBuf>,
+}
+
+impl PiSessions {
+    /// From this process's environment. `None` when nothing pi-related is
+    /// set, so a pure Claude Code process does no pi lookups.
+    pub fn from_env() -> Option<PiSessions> {
+        Self::from_env_with(&|k| std::env::var(k).ok())
+    }
+
+    /// As [`PiSessions::from_env`], reading through `get` (empty means
+    /// unset), so a test injects an environment of its own.
+    pub fn from_env_with(get: &impl Fn(&str) -> Option<String>) -> Option<PiSessions> {
+        let set = |k: &str| get(k).filter(|v| !v.is_empty());
+        let dir = set("PI_CODING_AGENT_SESSION_DIR")
+            .map(PathBuf::from)
+            .or_else(|| set("PI_CODING_AGENT_DIR").map(|d| PathBuf::from(d).join("sessions")))
+            .or_else(|| set("HOME").map(|h| PathBuf::from(h).join(".pi/agent/sessions")));
+        let hint = set("PI_SESSION_FILE").map(PathBuf::from);
+        (dir.is_some() || hint.is_some()).then_some(PiSessions { dir, hint })
+    }
+}
+
+/// Whether `name`, the file name of a pi session file, is
+/// `<time>_<session_id>.jsonl` for `session_id`. Pi's time carries no `_`,
+/// and its session ids are UUIDs, so a suffix match with a non-empty time
+/// part is the file's id being the one asked for.
+fn pi_name_holds(name: &str, session_id: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".jsonl") else {
+        return false;
+    };
+    let suffix = format!("_{session_id}");
+    stem.len() > suffix.len() && stem.ends_with(&suffix)
+}
+
+/// Whether the first line of the pi session file at `path` contradicts
+/// `session_id`: pi writes `{"type":"session","version":3,"id":"..."}` as
+/// the file's first line, so a candidate whose header parses and names
+/// another id is not this session's file. A file whose header cannot be
+/// read or parsed is not rejected: pi has written it at creation.
+fn pi_header_contradicts(path: &Path, session_id: &str) -> bool {
+    use std::io::BufRead;
+    let Ok(f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut line = String::new();
+    match std::io::BufReader::new(f).read_line(&mut line) {
+        Ok(0) | Err(_) => false,
+        Ok(_) => serde_json::from_str::<serde_json::Value>(line.trim_end())
+            .ok()
+            .and_then(|v| v["id"].as_str().map(str::to_string))
+            .is_some_and(|id| id != session_id),
+    }
+}
+
+/// The transcript of pi session `session_id` (AB-2226). `PI_SESSION_FILE`
+/// answers when its file name holds that id (a hint for another session
+/// is ignored, so a client that served several sessions does not record
+/// the wrong one); otherwise `dir/*` is globbed for `*_<id>.jsonl`, and a
+/// candidate whose session header names another id is dropped. An error
+/// when none or several are found, as for the Claude layout.
+pub fn find_pi_session_transcript(pi: &PiSessions, session_id: &str) -> Result<PathBuf> {
+    if !valid_id(session_id) {
+        bail!("session_id must be 1-64 letters, digits, '-' or '_': {session_id:?}");
+    }
+    if let Some(h) = &pi.hint
+        && h.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| pi_name_holds(n, session_id))
+        && h.is_file()
+    {
+        return Ok(h.clone());
+    }
+    let mut found = Vec::new();
+    if let Some(dir) = &pi.dir {
+        for slug in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            for e in std::fs::read_dir(slug.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let name = e.file_name().into_string().unwrap_or_default();
+                if pi_name_holds(&name, session_id)
+                    && e.path().is_file()
+                    && !pi_header_contradicts(&e.path(), session_id)
+                {
+                    found.push(e.path());
+                }
+            }
+        }
+    }
+    match found.as_slice() {
+        [] => bail!(
+            "no pi session transcript *_{session_id}.jsonl under {}",
+            pi.dir
+                .as_deref()
+                .map(|d| d.display().to_string())
+                .unwrap_or_else(|| "(no session dir: PI_CODING_AGENT_SESSION_DIR, \
+                                   PI_CODING_AGENT_DIR and HOME are unset)"
+                    .into())
+        ),
+        [p] => Ok(p.clone()),
+        many => bail!(
+            "{} pi session transcripts for session {session_id}: {many:?}",
+            many.len()
+        ),
+    }
+}
+
+/// The transcript of session `session_id`: Claude Code's layout under
+/// `profile` first, then pi's (`pi`, when the client may be a lead under
+/// pi; see [`PiSessions`]). Returns the path and whether it is a pi
+/// transcript, which selects the line reader. Several transcripts under
+/// the Claude layout is an error on its own and not masked by a pi hit;
+/// with `pi` unset the Claude lookup decides alone.
+pub fn find_session_transcript_any(
+    profile: &Path,
+    session_id: &str,
+    pi: Option<&PiSessions>,
+) -> Result<(PathBuf, bool)> {
+    match find_session_transcript(profile, session_id) {
+        Ok(p) => return Ok((p, false)),
+        // Several transcripts under the Claude layout is an error on its
+        // own; a pi hit must not mask it.
+        Err(e) if format!("{e:#}").contains("transcripts for session") => Err(e),
+        Err(ce) => {
+            let Some(pi) = pi else {
+                return Err(ce);
+            };
+            // A profile with no projects directory (a pi lead whose
+            // ~/.claude does not exist) reads as "not there", not as a
+            // failed read.
+            let ce = if profile.join("projects").is_dir() {
+                format!("{ce:#}")
+            } else {
+                format!(
+                    "no transcript {session_id}.jsonl under {}/projects/*",
+                    profile.display()
+                )
+            };
+            match find_pi_session_transcript(pi, session_id) {
+                Ok(p) => Ok((p, true)),
+                Err(pe) => bail!("{ce}; and {pe:#}"),
+            }
+        }
+    }
+}
+
 /// The transcript of session `session_id` under `profile`. An error if none
 /// or more than one is found.
 pub fn find_session_transcript(profile: &Path, session_id: &str) -> Result<PathBuf> {
@@ -294,6 +464,13 @@ pub fn subagent_transcripts(session: &Path) -> Result<Vec<(String, PathBuf)>> {
 /// line, and the time of its latest message.
 pub fn read_windows(path: &Path, after: Option<i64>) -> Result<(Vec<LeadWindow>, Option<i64>)> {
     read_with(path, LeadWindows::new(after))
+}
+
+/// As [`read_windows`], for a pi session transcript, whose assistant
+/// lines are `"type":"message"` with `message.role` `assistant`
+/// (AB-2226).
+pub fn read_pi_windows(path: &Path, after: Option<i64>) -> Result<(Vec<LeadWindow>, Option<i64>)> {
+    read_with(path, LeadWindows::pi(after))
 }
 
 /// As [`read_windows`], for a subagent's transcript, whose lines are all
@@ -654,14 +831,35 @@ fn first_call(mut windows: Vec<LeadWindow>) -> (Vec<LeadWindow>, bool) {
 
 impl Client {
     /// Record lead session `session_id`'s usage since its mark for
-    /// `project`, reading its transcript under `profile`.
+    /// `project`, reading its transcript under `profile`, or, when it is
+    /// not there, under this process's pi session locations
+    /// ([`PiSessions::from_env`]).
     pub async fn record_lead_usage(
         &self,
         profile: &Path,
         project: &str,
         session_id: &str,
     ) -> Result<LeadUsageResult> {
-        Ok(self.record_one(profile, project, session_id).await?.1)
+        self.record_lead_usage_at(
+            profile,
+            project,
+            session_id,
+            PiSessions::from_env().as_ref(),
+        )
+        .await
+    }
+
+    /// As [`Client::record_lead_usage`], with the pi session locations
+    /// passed in rather than read from the environment, so a test sets
+    /// none in this process's environment.
+    pub async fn record_lead_usage_at(
+        &self,
+        profile: &Path,
+        project: &str,
+        session_id: &str,
+        pi: Option<&PiSessions>,
+    ) -> Result<LeadUsageResult> {
+        Ok(self.record_one(profile, project, session_id, pi).await?.1)
     }
 
     /// As [`Client::record_lead_usage`], for a call that named no session:
@@ -681,8 +879,28 @@ impl Client {
         default: &str,
         tool_use_id: Option<&str>,
     ) -> Result<LeadUsageResult> {
+        self.record_lead_usage_default_at(
+            profile,
+            project,
+            default,
+            tool_use_id,
+            PiSessions::from_env().as_ref(),
+        )
+        .await
+    }
+
+    /// As [`Client::record_lead_usage_default`], with the pi session
+    /// locations passed in (see [`Client::record_lead_usage_at`]).
+    pub async fn record_lead_usage_default_at(
+        &self,
+        profile: &Path,
+        project: &str,
+        default: &str,
+        tool_use_id: Option<&str>,
+        pi: Option<&PiSessions>,
+    ) -> Result<LeadUsageResult> {
         let Some(tid) = tool_use_id else {
-            let mut r = self.record_one(profile, project, default).await?.1;
+            let mut r = self.record_one(profile, project, default, pi).await?.1;
             if r.windows.is_empty() {
                 r.note.push_str(
                     "; this call carried no Claude Code tool-use id, so the session recorded is \
@@ -698,9 +916,11 @@ impl Client {
             tokio::task::spawn_blocking(move || transcripts_holding_tool_use(&prof, &t)).await??;
         let (id, path) = match owners.as_slice() {
             [(id, p)] if id != default => (id.clone(), p.clone()),
-            [_] => return Ok(self.record_one(profile, project, default).await?.1),
+            [_] => {
+                return Ok(self.record_one(profile, project, default, pi).await?.1);
+            }
             others => {
-                let mut r = self.record_one(profile, project, default).await?.1;
+                let mut r = self.record_one(profile, project, default, pi).await?.1;
                 r.note.push_str(&if others.is_empty() {
                     format!(
                         "; no session transcript under {}/projects holds this call (tool use \
@@ -718,7 +938,7 @@ impl Client {
                 return Ok(r);
             }
         };
-        let before = match self.record_one(profile, project, default).await {
+        let before = match self.record_one(profile, project, default, pi).await {
             Ok((_, r)) => DefaultSessionUsage {
                 session_id: default.to_string(),
                 recorded: r.recorded,
@@ -734,7 +954,7 @@ impl Client {
                 error: Some(format!("{e:#}")),
             },
         };
-        let mut r = self.record_one(profile, project, &id).await?.1;
+        let mut r = self.record_one(profile, project, &id, pi).await?.1;
         let tail = match &before.error {
             Some(e) => format!("its own messages could not be recorded ({e})"),
             None if before.more => format!(
@@ -763,16 +983,22 @@ impl Client {
         profile: &Path,
         project: &str,
         session_id: &str,
+        pi: Option<&PiSessions>,
     ) -> Result<(PathBuf, LeadUsageResult)> {
-        let path = find_session_transcript(profile, session_id)?;
-        let main = self.record_stream(&path, project, session_id, None).await?;
+        let (path, is_pi) = find_session_transcript_any(profile, session_id, pi)?;
+        let main = self
+            .record_stream(&path, project, session_id, None, is_pi)
+            .await?;
         let mut subagents = Vec::new();
         let mut subagent_errors = Vec::new();
         let p = path.clone();
         let agents = tokio::task::spawn_blocking(move || subagent_transcripts(&p)).await??;
         for (agent, apath) in agents {
+            // Subagent transcripts are Claude Code's layout: pi writes
+            // none, and `subagent_transcripts` finds none under a pi
+            // session file.
             match self
-                .record_stream(&apath, project, session_id, Some(&agent))
+                .record_stream(&apath, project, session_id, Some(&agent), false)
                 .await
             {
                 Ok(r) if r.windows.is_empty() => {}
@@ -811,13 +1037,14 @@ impl Client {
     }
 
     /// Record one transcript, the session's own or subagent `agent`'s,
-    /// after its mark.
+    /// after its mark, reading it as a pi transcript when `pi`.
     async fn record_stream(
         &self,
         path: &Path,
         project: &str,
         session_id: &str,
         agent: Option<&str>,
+        pi: bool,
     ) -> Result<Recorded> {
         // A recording that commits between this call's mark and its send (the
         // background timer, another call, or for a subagent a review) moves
@@ -826,7 +1053,7 @@ impl Client {
         let mut retried = false;
         loop {
             let r = self
-                .record_from_mark(path, project, session_id, agent)
+                .record_from_mark(path, project, session_id, agent, pi)
                 .await;
             match r {
                 Err(e) if !retried && format!("{e:#}").contains(STRADDLE) => retried = true,
@@ -841,6 +1068,7 @@ impl Client {
         project: &str,
         session_id: &str,
         agent: Option<&str>,
+        pi: bool,
     ) -> Result<Recorded> {
         let mut args = json!({"project": project, "session_id": session_id});
         if let Some(a) = agent {
@@ -858,6 +1086,8 @@ impl Client {
         let (windows, last) = tokio::task::spawn_blocking(move || {
             if sub {
                 read_subagent_windows(&p, since)
+            } else if pi {
+                read_pi_windows(&p, since)
             } else {
                 read_windows(&p, since)
             }
@@ -922,6 +1152,250 @@ mod tests {
         for bad in ["../s1", "a/b", ""] {
             assert!(find_session_transcript(t.path(), bad).is_err(), "{bad}");
         }
+    }
+
+    /// Write a pi session file `<time>_<id>.jsonl` under
+    /// `sessions/<slug>/` with pi's session header, and return its path.
+    fn pi_file(sessions: &Path, slug: &str, time: &str, id: &str, header_id: &str) -> PathBuf {
+        let dir = sessions.join(slug);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(format!("{time}_{id}.jsonl"));
+        std::fs::write(
+            &p,
+            format!(r#"{{"type":"session","version":3,"id":"{header_id}","cwd":"/w"}}"#) + "\n",
+        )
+        .unwrap();
+        p
+    }
+
+    /// A pi-layout session file is found by session id; zero matches and
+    /// several matches both error, as for the Claude layout; a candidate
+    /// whose header names another session is dropped; and a hint naming
+    /// another session's id is ignored.
+    #[test]
+    fn finds_a_pi_session_transcript_by_session_id() {
+        let t = tempfile::tempdir().unwrap();
+        let sessions = t.path().join("agent/sessions");
+        let pi = PiSessions {
+            dir: Some(sessions.clone()),
+            hint: None,
+        };
+        assert!(
+            find_pi_session_transcript(&pi, "s-1").is_err(),
+            "zero matches"
+        );
+        let want = pi_file(
+            &sessions,
+            "--work--",
+            "2026-12-20T06-14-18-219Z",
+            "s-1",
+            "s-1",
+        );
+        assert_eq!(find_pi_session_transcript(&pi, "s-1").unwrap(), want);
+        // The same session resumed in another directory: two files, and
+        // the call cannot pick one.
+        pi_file(
+            &sessions,
+            "--other--",
+            "2026-12-20T07-00-00-000Z",
+            "s-1",
+            "s-1",
+        );
+        assert!(
+            find_pi_session_transcript(&pi, "s-1").is_err(),
+            "several matches"
+        );
+        // A file named for the session whose session header names another
+        // id is not the session's file.
+        pi_file(
+            &sessions,
+            "--x--",
+            "2026-12-20T08-00-00-000Z",
+            "s-2",
+            "other",
+        );
+        assert!(find_pi_session_transcript(&pi, "s-2").is_err());
+        for bad in ["../s1", "a/b", ""] {
+            assert!(find_pi_session_transcript(&pi, bad).is_err(), "{bad}");
+        }
+    }
+
+    /// `PI_SESSION_FILE` counts only when its file name holds the session
+    /// id asked for: it then answers even outside the sessions directory
+    /// (a dispatched job's trajectory dir) and picks one file out of
+    /// several; when it names another session it is ignored, and the glob
+    /// answers or nothing is found.
+    #[test]
+    fn the_pi_hint_counts_only_when_its_session_id_matches() {
+        let t = tempfile::tempdir().unwrap();
+        let sessions = t.path().join("sessions");
+        let asked = pi_file(&sessions, "--w--", "2026-12-20T01-00-00-000Z", "s-1", "s-1");
+        // The live file, outside the sessions dir, as a dispatched job
+        // keeps it.
+        let hint = t
+            .path()
+            .join("job/trajectory/2026-12-20T02-00-00-000Z_s-1.jsonl");
+        std::fs::create_dir_all(hint.parent().unwrap()).unwrap();
+        std::fs::write(&hint, "").unwrap();
+        let pi = |hint: Option<PathBuf>| PiSessions {
+            dir: Some(sessions.clone()),
+            hint,
+        };
+        // Two glob matches, but the hint names the live file.
+        let second = pi_file(&sessions, "--v--", "2026-12-20T03-00-00-000Z", "s-1", "s-1");
+        assert_eq!(
+            find_pi_session_transcript(&pi(Some(hint.clone())), "s-1").unwrap(),
+            hint
+        );
+        // Without the hint the same lookup has several matches and fails;
+        // with only one match the hint is not needed.
+        std::fs::remove_file(&second).unwrap();
+        assert_eq!(find_pi_session_transcript(&pi(None), "s-1").unwrap(), asked);
+        // A hint naming another session is ignored: the glob answers.
+        let other = t.path().join("2026-12-20T04-00-00-000Z_s-9.jsonl");
+        std::fs::write(&other, "").unwrap();
+        assert_eq!(
+            find_pi_session_transcript(&pi(Some(other.clone())), "s-1").unwrap(),
+            asked
+        );
+        // ... and does not stand in for a session with no file at all.
+        assert!(find_pi_session_transcript(&pi(Some(other)), "s-5").is_err());
+        // A hint whose file does not exist is ignored too.
+        assert!(
+            find_pi_session_transcript(
+                &pi(Some(t.path().join("2026-12-20T05-00-00-000Z_s-5.jsonl"))),
+                "s-5",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pi_session_locations_come_from_the_environment() {
+        let env = |pairs: &[(&str, &str)]| {
+            PiSessions::from_env_with(&|k| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            })
+        };
+        assert_eq!(env(&[]), None, "a plain Claude Code process");
+        assert_eq!(
+            env(&[
+                ("PI_CODING_AGENT_SESSION_DIR", "/s"),
+                ("PI_CODING_AGENT_DIR", "/a"),
+                ("HOME", "/h"),
+            ]),
+            Some(PiSessions {
+                dir: Some("/s".into()),
+                hint: None,
+            }),
+            "the session-dir override wins"
+        );
+        assert_eq!(
+            env(&[("PI_CODING_AGENT_DIR", "/a"), ("HOME", "/h")]),
+            Some(PiSessions {
+                dir: Some("/a/sessions".into()),
+                hint: None,
+            })
+        );
+        assert_eq!(
+            env(&[("HOME", "/h")]),
+            Some(PiSessions {
+                dir: Some("/h/.pi/agent/sessions".into()),
+                hint: None,
+            }),
+            "pi's default agent dir"
+        );
+        // An empty value is unset, and a hint alone is enough.
+        assert_eq!(
+            env(&[("HOME", ""), ("PI_SESSION_FILE", "/f")]),
+            Some(PiSessions {
+                dir: None,
+                hint: Some("/f".into()),
+            })
+        );
+    }
+
+    /// The pi fixture's five assistant lines, one model and one day: one
+    /// window with pi's usage names summed, and the mark cutting the same
+    /// read where it cuts a Claude read.
+    #[test]
+    fn read_pi_windows_counts_the_fixture_and_honours_the_mark() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("2026-12-15T05-54-34-461Z_s.jsonl");
+        std::fs::write(
+            &p,
+            include_str!("../tests/fixtures/pi-mcp-tool-calls.jsonl"),
+        )
+        .unwrap();
+        let (w, last) = read_pi_windows(&p, None).unwrap();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(w[0].model.as_deref(), Some("stub"));
+        assert_eq!(w[0].usage.turns, Some(5));
+        assert_eq!(w[0].usage.input_tokens, Some(5));
+        assert_eq!(w[0].usage.output_tokens, Some(5));
+        assert_eq!(w[0].usage.cache_read_tokens, Some(0));
+        assert_eq!(w[0].usage.cost_usd, Some(0.0), "pi reports its cost");
+        assert_eq!(last, Some(w[0].ended_at));
+        let (after, last_after) = read_pi_windows(&p, Some(w[0].started_at)).unwrap();
+        assert_eq!(
+            after.iter().map(|w| w.usage.turns).sum::<Option<i64>>(),
+            Some(4),
+            "the first message is at or before the mark"
+        );
+        assert_eq!(last_after, last);
+        // A Claude reader over the same file sees no assistant line: the
+        // layouts do not mix.
+        let (cw, _) = read_windows(&p, None).unwrap();
+        assert!(cw.is_empty());
+    }
+
+    /// Resolution tries the Claude layout first and the pi layout second,
+    /// and says which it found; a miss in both names both, and several
+    /// Claude transcripts are not masked by a pi hit.
+    #[test]
+    fn resolution_finds_claude_first_and_pi_second() {
+        let t = tempfile::tempdir().unwrap();
+        let profile = t.path().join("profile");
+        let sessions = t.path().join("agent/sessions");
+        let pi = PiSessions {
+            dir: Some(sessions.clone()),
+            hint: None,
+        };
+        // No profile at all (a pi lead whose ~/.claude does not exist):
+        // the pi file resolves, marked as pi.
+        let p = pi_file(&sessions, "--w--", "2026-12-20T06-00-00-000Z", "s-1", "s-1");
+        assert_eq!(
+            find_session_transcript_any(&profile, "s-1", Some(&pi)).unwrap(),
+            (p, true)
+        );
+        // A miss in both names both places.
+        let e = find_session_transcript_any(&profile, "s-2", Some(&pi)).unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains("no transcript s-2.jsonl"), "{e}");
+        assert!(e.contains("no pi session transcript *_s-2.jsonl"), "{e}");
+        // Claude wins, and is marked as not pi.
+        let dir = profile.join("projects/-w");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("s-3.jsonl"), msg("a", "2026-12-20T01:00:00Z")).unwrap();
+        assert_eq!(
+            find_session_transcript_any(&profile, "s-3", Some(&pi))
+                .unwrap()
+                .1,
+            false
+        );
+        // Several Claude transcripts stay an error even with a pi hit.
+        let dir2 = profile.join("projects/-w2");
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(dir.join("s-1.jsonl"), "").unwrap();
+        std::fs::write(dir2.join("s-1.jsonl"), "").unwrap();
+        let e = format!(
+            "{}",
+            find_session_transcript_any(&profile, "s-1", Some(&pi)).unwrap_err()
+        );
+        assert!(e.contains("transcripts for session s-1"), "{e}");
     }
 
     #[test]
