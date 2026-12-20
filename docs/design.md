@@ -1913,7 +1913,10 @@ questions and How to verify, plus `code` (repo, branch, commit) and `agent`
 `pickup` or `checkpoint` carries `_meta["x-codex-turn-metadata"].session_id`
 (Codex sends it), the client records that as the session id in place of the
 caller's `session_id` argument (AB-71). It does the same for
-`_meta["x-codex-turn-metadata"].model` and the `model` argument (AB-93).
+`_meta["x-codex-turn-metadata"].model` and the `model` argument (AB-93). For
+a client started with `--agent antigravity`, a `model` that looks like the
+name agy shows its model is mapped to the id `agy models` gives it, and kept
+as given when no single row matches it (AB-1393).
 
 - `release_task` takes an optional handoff and stores it in the same
   transaction as the release. An invalid handoff fails the whole release.

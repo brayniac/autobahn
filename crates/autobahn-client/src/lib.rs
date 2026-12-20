@@ -16,6 +16,7 @@
 //! Doing both halves in one call means a handoff is never recorded for a
 //! commit that was not pushed.
 
+pub mod agy_models;
 pub mod brief;
 pub mod checkpoints;
 pub mod complete;

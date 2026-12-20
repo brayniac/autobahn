@@ -7,6 +7,18 @@ package when that version is new.
 
 ## Unreleased
 
+### Changed
+
+- An Antigravity (`agy`) session's claim and handoff record the model id, not
+  the name agy shows the model. `pickup`, `checkpoint`, `complete` and
+  `select_attempt` on a client started with `--agent antigravity` map what the
+  session gave against `agy models` (one `<id>\t<display name>` row per
+  model, read at most once per 30 minutes), and keep the text as given when no
+  single row matches it. A Codex, Claude Code or pi session is unaffected, and
+  so is an agy session that passes its id: only a value that looks like a name
+  asks agy. Headless workers already recorded the `model` of their
+  `client.toml` entry (AB-1393).
+
 ## 0.1.33 - 2026-12-19
 
 Only researcher changes in this release. autobahn-server, autobahn-client and
