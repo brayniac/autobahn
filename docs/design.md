@@ -11040,7 +11040,7 @@ review mark.
 
 #### Lead-session usage
 
-A lead session (the Claude Code session that dispatches, reviews and merges
+A lead session (the Claude Code or pi session that dispatches, reviews and merges
 a project's tasks) spans many tasks, so its usage is stored per project in
 `lead_usage` (migration 0015), not per task. Each row is one window of one
 session: the session's messages of one UTC day and one model, with
@@ -11050,18 +11050,30 @@ message, the session id, the model, the recording actor, and the token,
 does not record it). It holds counts only.
 
 autobahn-client's `record_lead_usage` tool records it. It takes a project
-key and a session id, defaulting to `CLAUDE_CODE_SESSION_ID`, which Claude
-Code sets in the environment of the MCP servers it starts. It finds
-`<profile>/projects/*/<session id>.jsonl`, asks the server for the
+key and a session id, defaulting to `CLAUDE_CODE_SESSION_ID` or, when that
+is unset, `PI_SESSION_ID`, which Claude Code and pi set in the environment
+of the MCP servers they start. It finds
+`<profile>/projects/*/<session id>.jsonl` and, when the profile holds no
+such file, the pi session file `PI_SESSION_FILE` when its name holds the
+session id, else
+`<agent dir>/sessions/*/*_<session id>.jsonl` (agent dir
+`PI_CODING_AGENT_SESSION_DIR`, else `PI_CODING_AGENT_DIR` joined with
+`sessions`, else `~/.pi/agent/sessions`; a candidate whose session header
+names another id is dropped). It asks the server for the
 session's mark with `lead_usage_mark` (the latest `ended_at` of the
 session's windows, in any project), reads the transcript a line at a time,
 and keeps the main-thread `assistant` messages whose first line's
 `timestamp` is after the mark (`autobahn_types::lead`). A message is a
 distinct `message.id`; lines with `isSidechain: true` and messages whose
-model starts with `<` (`<synthetic>`) are skipped. The windows go to the
+model starts with `<` (`<synthetic>`) are skipped. A pi transcript's
+assistant lines are `"type":"message"` with `message.role` `assistant`
+and the usage under `message.usage` (`input`, `output`, `cacheRead`,
+`cacheWrite`, `cost.total`), mapped onto the same windows.
+The windows go to the
 server's `record_lead_usage` in one call (at most 732; later days wait for
 the next call). The cost is notional, from the list
-prices `subagent_usage` uses, and absent for other models. Reading a 38 MB
+prices `subagent_usage` uses, and absent for other models; for a pi
+transcript it is the cost pi reports. Reading a 38 MB
 transcript of 1,139 messages over three days took 25 ms in a release build.
 
 Recording a session again sends only the messages after its mark. The

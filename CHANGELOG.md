@@ -19,6 +19,23 @@ package when that version is new.
   asks agy. Headless workers already recorded the `model` of their
   `client.toml` entry (AB-1393).
 
+### Fixed
+
+- `record_lead_usage` now records a lead session running under pi
+  (AB-2226). The session transcript is looked for under Claude Code's
+  layout first and then under pi's: `PI_SESSION_FILE` when its file name
+  holds the session id, else
+  `<agent dir>/sessions/*/*_<session id>.jsonl` with the agent dir from
+  `PI_CODING_AGENT_SESSION_DIR`, else `PI_CODING_AGENT_DIR` joined with
+  `sessions`, else `~/.pi/agent/sessions`. Pi's assistant lines
+  (`"type":"message"` with the usage under `message.usage`, named
+  `input`, `output`, `cacheRead`, `cacheWrite`) are counted like Claude's
+  into the same day and model windows, and a window's `cost_usd` is the
+  cost pi itself reports, not a list-price figure. A call with no
+  `session_id` defaults to `PI_SESSION_ID` when
+  `CLAUDE_CODE_SESSION_ID` is unset. A Claude Code session is recorded
+  exactly as before.
+
 ## 0.1.33 - 2026-12-19
 
 Only researcher changes in this release. autobahn-server, autobahn-client and
