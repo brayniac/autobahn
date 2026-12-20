@@ -5,6 +5,7 @@
 use std::io::Write;
 
 use autobahn_client::Client;
+use autobahn_client::lead_usage::PiSessions;
 use autobahn_client::tracker::Tracker;
 use autobahn_server::api;
 use autobahn_server::service::Service;
@@ -111,6 +112,142 @@ async fn recording_twice_sends_only_new_messages() {
         lead,
         [("2026-12-09".to_string(), 1), ("2026-12-10".to_string(), 6)]
     );
+}
+
+/// A pi session line, as pi writes it: `"type":"message"` with the usage
+/// under `message.usage` and pi's own names, below the session header.
+fn pi_msg(id: &str, ts: &str, input: i64) -> String {
+    format!(
+        r##"{{"type":"message","id":"{id}","timestamp":"{ts}","message":{{"role":"assistant","content":[{{"type":"text","text":"the text is not sent"}}],"model":"qwen-test","usage":{{"input":{input},"output":1,"cacheRead":7,"cacheWrite":2,"cost":{{"total":0.5}}}}}}}}"##
+    ) + "\n"
+}
+
+fn pi_header(id: &str) -> String {
+    format!(r#"{{"type":"session","version":3,"id":"{id}","cwd":"/work"}}"#) + "\n"
+}
+
+/// A lead session running under pi (AB-2226): its transcript is
+/// `<agent dir>/sessions/<cwd slug>/<time>_<session id>.jsonl`, and
+/// `record_lead_usage` finds it by session id although the Claude profile
+/// holds nothing (and may not exist), records it with pi's usage names
+/// mapped onto the recorded counts and the cost pi reports, and a second
+/// call sends only the new messages - a pi line is never counted twice.
+#[tokio::test]
+async fn a_pi_lead_session_is_recorded_and_never_counted_twice() {
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let app = api::router(
+        svc.clone(),
+        api::Config {
+            allowed_hosts: vec![],
+            metrics_exclude_projects: vec![],
+            ui_exclude_projects: vec![],
+            researcher_url: None,
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "WEB", "Website", "", None)
+        .await
+        .unwrap();
+    let (_, tok) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let client = Client {
+        tracker: Tracker::new(&base, &tok),
+        agent: "claude-code".into(),
+        default_dir: tmp.path().to_path_buf(),
+        machine: None,
+        state_dir: None,
+    };
+
+    // No Claude profile at all: a pi lead's machine may have none.
+    let profile = tmp.path().join("no-claude-profile");
+    let sessions = tmp.path().join("agent/sessions");
+    let slug = sessions.join("--work-repo--");
+    std::fs::create_dir_all(&slug).unwrap();
+    let path = slug.join("2026-12-09T22-00-00-000Z_pi-1.jsonl");
+    std::fs::write(
+        &path,
+        pi_header("pi-1")
+            + &pi_msg("a1", "2026-12-09T23:00:00Z", 1)
+            + &pi_msg("a2", "2026-12-10T01:00:00Z", 2),
+    )
+    .unwrap();
+    let pi = PiSessions {
+        dir: Some(sessions.clone()),
+        hint: None,
+    };
+
+    let r = client
+        .record_lead_usage_at(&profile, "WEB", "pi-1", Some(&pi))
+        .await
+        .unwrap();
+    assert_eq!((r.recorded, r.skipped, r.windows.len()), (2, 0, 2), "{r:?}");
+    assert!(
+        r.transcript
+            .ends_with("2026-12-09T22-00-00-000Z_pi-1.jsonl"),
+        "{}",
+        r.transcript
+    );
+    assert_eq!(r.windows[0].model.as_deref(), Some("qwen-test"));
+    assert_eq!(r.windows[0].usage.input_tokens, Some(1));
+    assert_eq!(r.windows[0].usage.cache_read_tokens, Some(7));
+    assert_eq!(
+        r.windows[0].usage.cost_usd,
+        Some(0.5),
+        "the cost pi reports"
+    );
+
+    let again = client
+        .record_lead_usage_at(&profile, "WEB", "pi-1", Some(&pi))
+        .await
+        .unwrap();
+    assert_eq!((again.recorded, again.windows.len()), (0, 0));
+    assert_eq!(again.last_message_at, r.mark);
+
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(pi_msg("a3", "2026-12-10T02:00:00Z", 4).as_bytes())
+        .unwrap();
+    let third = client
+        .record_lead_usage_at(&profile, "WEB", "pi-1", Some(&pi))
+        .await
+        .unwrap();
+    assert_eq!((third.recorded, third.windows.len()), (1, 1));
+    assert_eq!(third.since, r.mark);
+
+    let p = svc.project_usage(&alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.turns, 3);
+    assert_eq!(p.lead.totals.input_tokens, 7);
+    let days = svc.usage_by_day(&alice, "WEB", None, None).await.unwrap();
+    let lead: Vec<(String, i64)> = days
+        .days
+        .iter()
+        .map(|d| (d.day.clone(), d.lead.input_tokens))
+        .collect();
+    assert_eq!(
+        lead,
+        [("2026-12-09".to_string(), 1), ("2026-12-10".to_string(), 6)]
+    );
+
+    // A session id with no file in either layout fails naming both places.
+    let e = format!(
+        "{}",
+        client
+            .record_lead_usage_at(&profile, "WEB", "nope", Some(&pi))
+            .await
+            .unwrap_err()
+    );
+    assert!(e.contains("no transcript nope.jsonl"), "{e}");
+    assert!(e.contains("no pi session transcript *_nope.jsonl"), "{e}");
 }
 
 /// A recording that commits between a call's mark and its send (the
@@ -877,6 +1014,48 @@ async fn the_mcp_tool_records_the_calling_session_unless_one_is_named() {
     assert_eq!(r["structuredContent"]["switched_from"], "lead-1");
     let p = svc.project_usage(&alice, "WEB").await.unwrap();
     assert_eq!(p.lead.totals.input_tokens, 5);
+}
+
+/// A lead running under pi (AB-2226), over stdio: with no
+/// `CLAUDE_CODE_SESSION_ID` the tool's session is `PI_SESSION_ID`, and
+/// its transcript is found under `PI_CODING_AGENT_SESSION_DIR`, although
+/// the Claude profile holds no such session.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mcp_tool_defaults_to_the_pi_session_id_and_dir() {
+    let (svc, alice, client, profile, tmp) = serve_with(|app, _, _| app).await;
+    let (_, tok) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let sessions = tmp.path().join("pi-sessions");
+    let slug = sessions.join("--work--");
+    std::fs::create_dir_all(&slug).unwrap();
+    std::fs::write(
+        slug.join("2026-12-09T22-00-00-000Z_pi-1.jsonl"),
+        pi_header("pi-1") + &pi_msg("a1", "2026-12-09T23:00:00Z", 2),
+    )
+    .unwrap();
+    let results = mcp_stdio_calls(
+        client.tracker.base(),
+        &tok,
+        tmp.path(),
+        &[
+            ("CLAUDE_CONFIG_DIR", profile.to_str().unwrap()),
+            ("PI_CODING_AGENT_SESSION_DIR", sessions.to_str().unwrap()),
+            ("PI_SESSION_ID", "pi-1"),
+        ],
+        &[(
+            "record_lead_usage",
+            serde_json::json!({"project": "WEB"}),
+            None,
+        )],
+    );
+    let r = &results[0];
+    assert_ne!(r["isError"], true, "{r}");
+    assert_eq!(r["structuredContent"]["session_id"], "pi-1");
+    assert_eq!(r["structuredContent"]["recorded"], 1);
+    let p = svc.project_usage(&alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.input_tokens, 2);
 }
 
 /// Run the client binary as an MCP server over stdio with `env` set for it,
