@@ -706,13 +706,34 @@ async fn pickup_after_a_project_rename_continues_the_old_branch() {
 /// Run the client binary as bob's codex agent over stdio, send each
 /// `(tool, arguments, _meta)` call, and return each response's `result`.
 async fn stdio_calls(s: &Setup, calls: Vec<(&'static str, Value, Value)>) -> Vec<Value> {
-    let (base, tok, dir) = (s.base.clone(), s.bob_tok.clone(), s.bob_dir.clone());
+    let tok = s.bob_tok.clone();
+    stdio_calls_as(s, "codex", &tok, None, calls).await
+}
+
+/// [`stdio_calls`] with the `--agent` the client works for and the token it
+/// is given, and with `bin` prepended to its `PATH` for a test that puts a
+/// stand-in for another program where it looks programs up.
+async fn stdio_calls_as(
+    s: &Setup,
+    agent: &str,
+    tok: &str,
+    bin: Option<&Path>,
+    calls: Vec<(&'static str, Value, Value)>,
+) -> Vec<Value> {
+    let (base, dir) = (s.base.clone(), s.bob_dir.clone());
+    let (agent, tok) = (agent.to_string(), tok.to_string());
+    let path = bin.map(|b| {
+        let mut p = b.as_os_str().to_os_string();
+        p.push(":");
+        p.push(std::env::var_os("PATH").unwrap_or_default());
+        p
+    });
     tokio::task::spawn_blocking(move || {
         let state = tempfile::tempdir().unwrap();
         let config = state.path().join("client.toml");
         std::fs::write(&config, "").unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_autobahn-client"))
-            .args(["--agent", "codex", "--machine", "desktop", "--token", &tok])
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_autobahn-client"));
+        cmd.args(["--agent", &agent, "--machine", "desktop", "--token", &tok])
             .args(["--server", &base])
             .arg("--config")
             .arg(&config)
@@ -722,9 +743,11 @@ async fn stdio_calls(s: &Setup, calls: Vec<(&'static str, Value, Value)>) -> Vec
             .arg(&dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::null());
+        if let Some(p) = &path {
+            cmd.env("PATH", p);
+        }
+        let mut child = cmd.spawn().unwrap();
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut send = |v: Value| writeln!(stdin, "{v}").unwrap();
@@ -908,6 +931,103 @@ fn codex_meta_model(model: &str) -> Value {
     let mut m = codex_meta("thread");
     m["x-codex-turn-metadata"]["model"] = json!(model);
     m
+}
+
+/// A stand-in `agy` that prints rows in the shape `agy models` prints them
+/// (captured 2026-12-19): one `<id>\t<display name>` line per model on
+/// stdout. It counts the times it was asked, and one row is invented, so
+/// that a run on a machine with a real agy cannot pass on that machine's own
+/// list.
+const FAKE_AGY: &str = concat!(
+    "#!/bin/sh\n",
+    "[ \"$1\" = models ] || exit 1\n",
+    "printf 'x\\n' >> \"$(dirname \"$0\")/asked\"\n",
+    "printf 'gemini-4-hydrogen-high\tGemini Hydrogen (High)\\n'\n",
+    "printf 'gemini-4-neon-high\tGemini Neon (High)\\n'\n",
+    "printf 'tungsten-x9-high\tTungsten X9 (High)\\n'\n",
+);
+
+/// An interactive Antigravity session is told its model by the name agy
+/// shows it and writes that name in the `model` argument, so AB-533's round
+/// trip recorded "Gemini 4 Hydrogen (High)" on its claim and its handoff
+/// (docs/agents.md). The client now maps the name to the id `agy models`
+/// gives it (AB-1393).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agy_session_records_the_model_id_not_the_name_agy_shows() {
+    let s = setup().await;
+    let (_, agy_tok) = s
+        .svc
+        .create_token("bob", Some("antigravity"), "")
+        .await
+        .unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    write_exe::write_exe(&bin.path().join("agy"), FAKE_AGY);
+    git(&s.bob_dir, &["switch", "--quiet", "-c", "login"]);
+    std::fs::write(s.bob_dir.join("login.rs"), "fn login() {}\n").unwrap();
+    // Each round is a pickup and a checkpoint with release naming the model
+    // the way the session was told it: (what it sent, what is recorded).
+    let rounds = [
+        // The name agy shows today.
+        ("Gemini Hydrogen (High)", "gemini-4-hydrogen-high"),
+        // The name agy showed when AB-533 ran, no longer in its list; the id
+        // still carries the 4 that name quoted.
+        ("Gemini 4 Hydrogen (High)", "gemini-4-hydrogen-high"),
+        // A name only this stand-in's list has, so the round fails if the
+        // machine's own agy answered instead.
+        ("Tungsten X9 (High)", "tungsten-x9-high"),
+        // The id itself, recorded as it stands.
+        ("gemini-4-hydrogen-high", "gemini-4-hydrogen-high"),
+        // A name the list does not name, kept as given rather than dropped.
+        ("Gemini Lithium (High)", "Gemini Lithium (High)"),
+    ];
+    let mut calls = Vec::new();
+    for (given, _) in rounds {
+        calls.push((
+            "pickup",
+            json!({"task": "WEB-1", "model": given}),
+            json!({}),
+        ));
+        calls.push((
+            "checkpoint",
+            json!({"task": "WEB-1", "body": "## Goal\nlogin", "model": given,
+                   "include_untracked": true, "release": true}),
+            json!({}),
+        ));
+    }
+    let r = stdio_calls_as(&s, "antigravity", &agy_tok, Some(bin.path()), calls).await;
+    for v in &r {
+        assert_ne!(v["isError"], true, "{v}");
+    }
+    let want: Vec<Value> = rounds.iter().map(|(_, id)| json!(id)).collect();
+    let handoffs: Vec<Value> = (0..rounds.len())
+        .map(|i| r[2 * i + 1]["structuredContent"]["handoff"]["agent"]["model"].clone())
+        .collect();
+    assert_eq!(handoffs, want);
+
+    let viewer = s.svc.create_user("viewer", "V", true).await.unwrap();
+    let d = s.svc.get_task(&viewer, "WEB-1").await.unwrap();
+    let claimed: Vec<&Value> = d
+        .history
+        .iter()
+        .filter(|e| e.kind == "task_claimed")
+        .map(|e| &e.data)
+        .collect();
+    let claims: Vec<Value> = claimed
+        .iter()
+        .map(|data| data["agent"]["model"].clone())
+        .collect();
+    assert_eq!(claimed.len(), rounds.len());
+    assert_eq!(claims, want);
+    // and it is the antigravity actor that recorded them.
+    let agents: Vec<Value> = claimed
+        .iter()
+        .map(|data| data["agent"]["agent"].clone())
+        .collect();
+    assert_eq!(agents, vec![json!("antigravity"); claimed.len()]);
+    // and agy was asked for its list once for the session, not once per call
+    // that named a model: four of these rounds named one by name.
+    let asked = std::fs::read_to_string(bin.path().join("asked")).unwrap();
+    assert_eq!(asked.lines().count(), 1);
 }
 
 /// Make an uncommitted change on a task branch in alice's clone and return
