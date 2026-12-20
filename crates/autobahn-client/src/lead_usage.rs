@@ -381,7 +381,7 @@ pub fn find_session_transcript_any(
     pi: Option<&PiSessions>,
 ) -> Result<(PathBuf, bool)> {
     match find_session_transcript(profile, session_id) {
-        Ok(p) => return Ok((p, false)),
+        Ok(p) => Ok((p, false)),
         // Several transcripts under the Claude layout is an error on its
         // own; a pi hit must not mask it.
         Err(e) if format!("{e:#}").contains("transcripts for session") => Err(e),
@@ -1380,11 +1380,11 @@ mod tests {
         let dir = profile.join("projects/-w");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("s-3.jsonl"), msg("a", "2026-12-20T01:00:00Z")).unwrap();
-        assert_eq!(
-            find_session_transcript_any(&profile, "s-3", Some(&pi))
+        assert!(
+            !find_session_transcript_any(&profile, "s-3", Some(&pi))
                 .unwrap()
                 .1,
-            false
+            "the Claude layout is marked as Claude"
         );
         // Several Claude transcripts stay an error even with a pi hit.
         let dir2 = profile.join("projects/-w2");

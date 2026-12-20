@@ -587,8 +587,25 @@ mod tests {
         assert_eq!(lw.last_message(), Some(last));
         // A message fed twice (a line rewritten, a retried read) is kept
         // once, and a second assistant line with no usage adds no counts.
-        let dup = format!("{}\n{}", pi_line("a1", "2026-12-08T21:00:00.000Z", "claude-opus-5-5", 1, 2, "0.25"),
-            pi_line("a1", "2026-12-08T21:00:00.500Z", "claude-opus-5-5", 1, 9, "0.25"));
+        let dup = format!(
+            "{}\n{}",
+            pi_line(
+                "a1",
+                "2026-12-08T21:00:00.000Z",
+                "claude-opus-5-5",
+                1,
+                2,
+                "0.25"
+            ),
+            pi_line(
+                "a1",
+                "2026-12-08T21:00:00.500Z",
+                "claude-opus-5-5",
+                1,
+                9,
+                "0.25"
+            )
+        );
         let w = feed_pi(&dup, None);
         assert_eq!(w.len(), 1);
         assert_eq!(w[0].usage.turns, Some(1));
