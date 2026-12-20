@@ -4,8 +4,8 @@ opened: 2026-12-20
 updated: 2026-12-20
 task: AB-2226
 branch: task/ab-2226
-prs: []
-commits: [f00f0f24, 067bafb8, 8d4d9073, 7555e6e5]
+prs: [254]
+commits: [f00f0f24, 067bafb8, 8d4d9073, 7555e6e5, dccf3db1]
 ---
 # record_lead_usage works for a lead session under pi
 
