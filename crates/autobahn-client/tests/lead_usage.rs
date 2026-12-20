@@ -1016,6 +1016,48 @@ async fn the_mcp_tool_records_the_calling_session_unless_one_is_named() {
     assert_eq!(p.lead.totals.input_tokens, 5);
 }
 
+/// A lead running under pi (AB-2226), over stdio: with no
+/// `CLAUDE_CODE_SESSION_ID` the tool's session is `PI_SESSION_ID`, and
+/// its transcript is found under `PI_CODING_AGENT_SESSION_DIR`, although
+/// the Claude profile holds no such session.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mcp_tool_defaults_to_the_pi_session_id_and_dir() {
+    let (svc, alice, client, profile, tmp) = serve_with(|app, _, _| app).await;
+    let (_, tok) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    let sessions = tmp.path().join("pi-sessions");
+    let slug = sessions.join("--work--");
+    std::fs::create_dir_all(&slug).unwrap();
+    std::fs::write(
+        slug.join("2026-12-09T22-00-00-000Z_pi-1.jsonl"),
+        pi_header("pi-1") + &pi_msg("a1", "2026-12-09T23:00:00Z", 2),
+    )
+    .unwrap();
+    let results = mcp_stdio_calls(
+        client.tracker.base(),
+        &tok,
+        tmp.path(),
+        &[
+            ("CLAUDE_CONFIG_DIR", profile.to_str().unwrap()),
+            ("PI_CODING_AGENT_SESSION_DIR", sessions.to_str().unwrap()),
+            ("PI_SESSION_ID", "pi-1"),
+        ],
+        &[(
+            "record_lead_usage",
+            serde_json::json!({"project": "WEB"}),
+            None,
+        )],
+    );
+    let r = &results[0];
+    assert_ne!(r["isError"], true, "{r}");
+    assert_eq!(r["structuredContent"]["session_id"], "pi-1");
+    assert_eq!(r["structuredContent"]["recorded"], 1);
+    let p = svc.project_usage(&alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.input_tokens, 2);
+}
+
 /// Run the client binary as an MCP server over stdio with `env` set for it,
 /// call each tool in `calls`, and return each response's `result`.
 fn mcp_stdio_calls(
