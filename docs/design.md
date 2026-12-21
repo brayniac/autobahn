@@ -10618,19 +10618,19 @@ it decided whether the Integrator went first, and the owner has decided that
    built for a worker whose `set_env` holds `GIT_CONFIG_COUNT` and
    `AUTOBAHN_WORKER` (assembled without the load check) carries dispatch's
    values for both, and a `set_env` `HOME` replaces the client's; a `set_env`
-   `GIT_DIR` is refused; a `set_env` `CLAUDE_CONFIG_DIR` reaches the worker; an empty
-   or short held token value refuses the role; a renamed autobahn entry is still
-   rewritten; a listed entry with an
-   `AUTOBAHN_TOKEN` env key, and a file holding the value of a worker's
-   configured token in any field, are refused; dispatch refuses a role for each
-   refusal shape listed in "How the worker gets its token", including an
-   unlisted entry, a listed entry running `sh -c` with `autobahn-client` in its
-   arguments, a `headersHelper` on any entry, an autobahn-client entry passing
-   `--token` or an `AUTOBAHN_URL` for another server, and a worker `env` naming
-   a tracker token variable; a lower-case `authorization` header is replaced,
-   leaving one; dispatch revokes the tokens after a failed claim; `service
-   install` writes every `[roles.<role>].token_env`; recovery with the token
-   files gone re-mints and revokes; a `tracker`-profile role worker whose
+   `GIT_DIR` is refused; a `set_env` `CLAUDE_CONFIG_DIR` reaches the worker; an
+   empty or short held token value refuses the role; a renamed autobahn entry is
+   still rewritten; a listed entry with an `AUTOBAHN_TOKEN` env key, and a file
+   holding the value of a worker's configured token in any field, are refused;
+   dispatch refuses a role for each refusal shape listed in "How the worker gets
+   its token", including an unlisted entry, a listed entry running `sh -c` with
+   `autobahn-client` in its arguments, a `headersHelper` on any entry, an
+   autobahn-client entry passing `--token` or an `AUTOBAHN_URL` for another
+   server, and a worker `env` naming a tracker token variable; a lower-case
+   `authorization` header is replaced, leaving one; dispatch revokes the tokens
+   after a failed claim; `service install` writes every
+   `[roles.<role>].token_env`; recovery with the token files gone re-mints and
+   revokes; a `tracker`-profile role worker whose
    `--mcp-config` names only the autobahn HTTP server gets memories; one job's
    suppressing lease does not hide memories from another job of the same role.
 2. Ledger: `usage_ledger`, the copy with the backfill (migration step 1, one
