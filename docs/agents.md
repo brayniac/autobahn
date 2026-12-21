@@ -129,6 +129,13 @@ does not show changes made by a `-p` profile's own file.
 pi keeps MCP servers in `mcp.json` inside `PI_CODING_AGENT_DIR` (default
 `~/.pi/agent`). Run the script once per value.
 
+pi does not give the MCP servers it starts the id of its session. A lead
+session under pi must pass `session_id` to autobahn-client's
+`record_lead_usage`: run `echo $PI_SESSION_ID` with pi's shell tool and pass
+the result. A session kept outside `PI_CODING_AGENT_SESSION_DIR` or the
+default sessions directory, with `--session-dir` or the `sessionDir`
+setting, is not found.
+
 ### Antigravity
 
 Antigravity keeps MCP servers in `~/.gemini/config/mcp_config.json` and

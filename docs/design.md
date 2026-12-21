@@ -11050,16 +11050,23 @@ message, the session id, the model, the recording actor, and the token,
 does not record it). It holds counts only.
 
 autobahn-client's `record_lead_usage` tool records it. It takes a project
-key and a session id, defaulting to `CLAUDE_CODE_SESSION_ID` or, when that
-is unset, `PI_SESSION_ID`, which Claude Code and pi set in the environment
-of the MCP servers they start. It finds
+key and a session id, defaulting to `CLAUDE_CODE_SESSION_ID`, which Claude
+Code sets in the environment of the MCP servers it starts. Under pi the
+session id must be passed: pi sets `PI_SESSION_ID` and `PI_SESSION_FILE`
+only for the commands its shell tool runs, so either one in the client's
+environment was inherited from another pi session, and the client reads
+neither (AB-2241). A call with no session id and no
+`CLAUDE_CODE_SESSION_ID` fails, and the error says to run
+`echo $PI_SESSION_ID` with the shell tool. The tool finds
 `<profile>/projects/*/<session id>.jsonl` and, when the profile holds no
-such file, the pi session file `PI_SESSION_FILE` when its name holds the
-session id, else
-`<agent dir>/sessions/*/*_<session id>.jsonl` (agent dir
-`PI_CODING_AGENT_SESSION_DIR`, else `PI_CODING_AGENT_DIR` joined with
-`sessions`, else `~/.pi/agent/sessions`; a candidate whose session header
-names another id is dropped). It asks the server for the
+such file, the pi session file `*_<session id>.jsonl`. When
+`PI_CODING_AGENT_SESSION_DIR` is set, it looks directly in that directory,
+where pi writes the file, and one level down. Otherwise it looks one level
+down in `$PI_CODING_AGENT_DIR/sessions`, else `~/.pi/agent/sessions`. A
+candidate whose session header names another id is dropped, and several
+matches are an error. A session stored elsewhere with pi's `--session-dir`
+or `sessionDir` setting is not found, because the client cannot see either;
+the error names the directories searched. It asks the server for the
 session's mark with `lead_usage_mark` (the latest `ended_at` of the
 session's windows, in any project), reads the transcript a line at a time,
 and keeps the main-thread `assistant` messages whose first line's
