@@ -513,14 +513,39 @@ async fn a_dead_role_job_waits_for_a_client_with_the_roles_token() {
     );
     without.recover_dead_jobs().await;
     without.job(&id).await.unwrap();
+    let j = without.job(&id).await.unwrap();
     assert_eq!(state(s, &id)["phase"], "running");
     assert_eq!(task(s, "WEB-1").await["task"]["state"], "in_progress");
+    // The reason is in the job's warnings, once however often it is looked at.
+    let why = |w: &String| w.contains("not recovered") && w.contains("role integrator");
+    assert_eq!(j.warnings.iter().filter(|w| why(w)).count(), 1, "{j:?}");
 
     let d2 = r.d(r.gated()).build(s);
     assert!(d2.recover_dead_jobs_with_tokens().await.is_empty());
     wait_done(&d2, &id, 60).await;
     assert_eq!(task(s, "WEB-1").await["task"]["state"], "review");
     r.assert_revoked(&id).await;
+}
+
+/// A dead role job that no client can recover ends when it is canceled, with
+/// its task left leased.
+#[tokio::test]
+async fn an_unrecoverable_role_job_can_be_canceled() {
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let d = r.d(r.gated()).build(s);
+    let id = r.start(&d, "WEB-1").await;
+    kill_supervisor_and_finish(s, &id).await;
+    std::fs::remove_file(ctl(s, &id).join("tokens.json")).unwrap();
+    let mut without = r.d(r.gated());
+    without.extra_env.clear();
+    let without = without.build(s);
+    without.recover_dead_jobs().await;
+    let j = without.cancel(&id).await.unwrap();
+    assert_eq!(state(s, &id)["phase"], "done");
+    let e = j.error.unwrap_or_default();
+    assert!(e.contains("canceled") && e.contains("stays leased"), "{e}");
+    assert_eq!(task(s, "WEB-1").await["task"]["state"], "in_progress");
 }
 
 /// A kept release and attempt of a role job are completed with its stored

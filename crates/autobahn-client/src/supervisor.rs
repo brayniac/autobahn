@@ -662,14 +662,10 @@ pub async fn start_recovery(
     let ctl = layout.ctl(id);
     // Without a token the recovery would give up on the push, the release and
     // the upload for good, and another client may have the role's token.
-    if let Some(role) = &st.role
+    if let Some(role) = st.role.clone()
         && !JobAuth::of(&ctl, &st, || None, |r| role_tokens.get(r).cloned()).resolves()
     {
-        tracing::warn!(
-            "job {id} is not recovered: its token files are gone and this process has no token \
-             for role {role}"
-        );
-        return Ok(st);
+        return leave_unrecoverable(&ctl, id, &role, st);
     }
     let task_lock = match task_lock {
         Some(l) => Some(l),
@@ -2377,6 +2373,34 @@ async fn try_slots(sup: &mut Sup, max: u32) -> Result<SlotTry> {
         return Ok(SlotTry::Took);
     }
     Ok(SlotTry::Wait)
+}
+
+/// A dead role job that this process cannot recover: its token files are
+/// gone and it has no token for `role`. The reason goes into the job's
+/// warnings once. A `cancel_job` ends the job here, with nothing pushed,
+/// released or uploaded: the task stays leased until its lease ends.
+fn leave_unrecoverable(ctl: &Path, id: &str, role: &str, mut st: State) -> Result<State> {
+    if ctl.join(CANCEL_FILE).exists() {
+        let error = format!(
+            "canceled while no client had a token for role {role}: nothing was pushed, released \
+             or uploaded, and the task stays leased until its lease ends"
+        );
+        tracing::warn!("job {id}: {error}");
+        finish_done(&mut st, End::Canceled, Some(error));
+        jobfiles::write_state(ctl, &mut st, false)?;
+        return Ok(st);
+    }
+    let why = format!(
+        "not recovered: its token files are gone and the client that found it has no token for \
+         role {role}; a client with [roles.{role}].token_env set recovers it, or cancel_job ends \
+         it with its task left leased"
+    );
+    if !st.job.warnings.contains(&why) {
+        tracing::warn!("job {id}: {why}");
+        st.job.warnings.push(why);
+        jobfiles::write_state(ctl, &mut st, false)?;
+    }
+    Ok(st)
 }
 
 /// If job `id`'s owner is dead and `pred` holds for its state, start its

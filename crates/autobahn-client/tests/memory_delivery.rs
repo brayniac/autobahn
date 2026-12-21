@@ -1741,10 +1741,10 @@ async fn a_role_worker_with_only_the_autobahn_server_gets_memories() {
     let claude = |mcp: String| {
         let command = [
             &bin.display().to_string(),
-            "-p",
             "--strict-mcp-config",
             "--mcp-config",
             &mcp,
+            "-p",
             "--verbose",
             "{prompt}",
         ];
