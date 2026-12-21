@@ -1,13 +1,20 @@
 ---
 status: shipped
 opened: 2026-12-20
-updated: 2026-12-20
+updated: 2026-12-21
 task: AB-2226
 branch: task/ab-2226
 prs: [254]
 commits: [f00f0f24, 067bafb8, 8d4d9073, 7555e6e5, dccf3db1]
 ---
 # record_lead_usage works for a lead session under pi
+
+Corrected 2026-12-21 by
+[2026-12-21-lead-usage-pi-session-id.md](2026-12-21-lead-usage-pi-session-id.md)
+(AB-2241), before any release: this work took pi's `PI_SESSION_ID` and
+`PI_SESSION_FILE` to be set in the environment of an MCP server, and a custom
+session directory to have a subdirectory per working directory. Neither is
+so in pi 1.5.0. The passages below marked AB-2241 are corrected.
 
 ## Goal
 
@@ -41,14 +48,14 @@ attempt transcripts.
   `cost.total` instead of the list-price table (pi model ids are not in
   it); a pi transcript reporting no cost leaves `cost_usd` `None`.
 - `crates/autobahn-client/src/lead_usage.rs` (067bafb8):
-  - `PiSessions { dir, hint }`: from `PI_CODING_AGENT_SESSION_DIR`, else
-    `PI_CODING_AGENT_DIR/sessions`, else `~/.pi/agent/sessions`, and
-    `PI_SESSION_FILE`; `from_env` answers `None` when nothing
-    pi-related is set, so a plain Claude Code process does no pi lookup.
-  - `find_pi_session_transcript`: `PI_SESSION_FILE` when its file name
-    holds the session id being resolved (a hint for another session is
-    ignored; a client process can outlive a `/clear`-like restart), else
-    `<dir>/*/*_<id>.jsonl`, dropping a candidate whose first line
+  - `PiSessions`: the directory from `PI_CODING_AGENT_SESSION_DIR`, else
+    `PI_CODING_AGENT_DIR/sessions`, else `~/.pi/agent/sessions`. It also
+    held a `PI_SESSION_FILE` hint, removed by AB-2241. `from_env` answers
+    `None` only when none of these and no `HOME` is set, so a Claude Code
+    process whose session has no Claude transcript does look for a pi one.
+  - `find_pi_session_transcript`: `<dir>/*/*_<id>.jsonl`, and since AB-2241
+    also `<dir>/*_<id>.jsonl` when `<dir>` is
+    `PI_CODING_AGENT_SESSION_DIR`, dropping a candidate whose first line
     (`{"type":"session","version":3,"id":...}`) names another id. Zero
     or several matches error, as for Claude.
   - `find_session_transcript_any(profile, id, pi)`: Claude layout first,
@@ -63,15 +70,16 @@ attempt transcripts.
     argument, so tests inject a layout without touching this process's
     environment.
 - `crates/autobahn-client/src/mcp.rs` (067bafb8): the handler's default
-  session is `CLAUDE_CODE_SESSION_ID`, else `PI_SESSION_ID`; the tool
+  session is `CLAUDE_CODE_SESSION_ID`. It fell back to `PI_SESSION_ID`
+  until AB-2241; under pi `session_id` must now be passed. The tool
   description names the pi places and the reported cost.
-- Tests: unit tests in `lead_usage.rs` (resolver, hint id rule, header
+- Tests: unit tests in `lead_usage.rs` (resolver, header
   check, env precedence, fixture read and mark, layout precedence);
   `lead.rs` unit tests (day/model split, dedup, missing cost, the two
   readers on the two layouts); `tests/lead_usage.rs`: e2e record of a pi
   session with no Claude profile, second call sends nothing, third only
-  the appended message; and a stdio MCP call with only `PI_SESSION_ID`
-  and `PI_CODING_AGENT_SESSION_DIR` set.
+  the appended message. The tests that set `PI_SESSION_ID` or
+  `PI_SESSION_FILE` on the client were replaced by AB-2241.
 - Docs: CHANGELOG (Unreleased/Fixed); `docs/design.md`
   "Lead-session usage" names the pi file, line shape and reported cost.
 
@@ -86,11 +94,10 @@ attempt transcripts.
   leave every pi window costless. The column already mixes a notional
   list-price figure with a reported one nowhere else, so the note in the
   tool description says "the cost pi reports".
-- The `PI_SESSION_FILE` hint is trusted only when its file name's
-  `_`-suffix is the session id asked for. The env var describes the
-  session this process started with, which is exactly what is wanted when
-  it matches and wrong when a long-lived client serves several sessions;
-  the glob answers in that case.
+- Refuted by AB-2241: a `PI_SESSION_FILE` hint, trusted when its file name
+  held the session id asked for, on the reasoning that the variable describes
+  the session the client was started with. pi sets it only for commands of
+  its shell tool, so on a client it was inherited from another session.
 - The session-header check exists because a `<time>_<id>.jsonl` name is
   pi's only link between a file and a session id; the header is what pi
   writes at creation. A header that cannot be parsed does not reject the
@@ -101,10 +108,8 @@ attempt transcripts.
 
 ## Ruled out
 
-- Resolve only from `PI_SESSION_FILE`. A lead resumed with `pi --session`
-  or run without the env vars has no hint; and the hint goes stale for a
-  client process that outlives its session. Reopen: no condition; the
-  glob is the fallback.
+- Resolve only from `PI_SESSION_FILE`. pi does not set it for an MCP server
+  (AB-2241). Reopen if pi sets it there.
 - Count pi's `reasoning` tokens somewhere new. They are inside
   `output`'s budget for pi's own cost; nothing records them today.
   Reopen if the server grows a reasoning column.
@@ -115,9 +120,9 @@ attempt transcripts.
 
 ## Left to do
 
-- A pi session resumed into a second directory glob-matches two files and
-  errors until a `PI_SESSION_FILE` (or a `session_id` naming the live
-  file's directory) picks one; the error lists both paths.
+- Two files with the same session id under the directory searched are an
+  error that lists both paths; the call has no way to pick one (AB-2241
+  removed the `PI_SESSION_FILE` hint).
 - `subagent_transcripts` knows only Claude's
   `<session>/subagents/agent-*.jsonl`. pi writes no such files today; if
   it does, `record_one` needs a pi subagent layout and a per-layout
@@ -135,9 +140,7 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 Mutations each turning a test red (checked 2026-12-20): routing pi lines
 through the Claude extractor (`lead.rs`, pi unit tests); dropping the
 session-header check (`finds_a_pi_session_transcript_by_session_id`);
-honouring `PI_SESSION_FILE` without the id check
-(`the_pi_hint_counts_only_when_its_session_id_matches`); reading a pi
-file with the Claude reader in `record_from_mark`
-(`a_pi_lead_session_is_recorded_and_never_counted_twice`); removing the
-`PI_SESSION_ID` fallback in `mcp.rs`
-(`the_mcp_tool_defaults_to_the_pi_session_id_and_dir`).
+reading a pi file with the Claude reader in `record_from_mark`
+(`a_pi_lead_session_is_recorded_and_never_counted_twice`). Two more covered
+the hint and the `PI_SESSION_ID` fallback, which AB-2241 removed with their
+tests.

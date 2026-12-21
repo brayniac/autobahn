@@ -11050,25 +11050,41 @@ message, the session id, the model, the recording actor, and the token,
 does not record it). It holds counts only.
 
 autobahn-client's `record_lead_usage` tool records it. It takes a project
-key and a session id, defaulting to `CLAUDE_CODE_SESSION_ID` or, when that
-is unset, `PI_SESSION_ID`, which Claude Code and pi set in the environment
-of the MCP servers they start. It finds
+key and a session id, defaulting to `CLAUDE_CODE_SESSION_ID`, which Claude
+Code sets in the environment of the MCP servers it starts. Under pi the
+session id must be passed: pi sets `PI_SESSION_ID` and `PI_SESSION_FILE`
+only for the commands its shell tool runs, so either one in the client's
+environment was not set by the current session, and the client reads
+neither (AB-2241). A `CLAUDE_CODE_SESSION_ID` there can be inherited too,
+from the Claude Code session whose shell started pi. The client does not
+default to it when it runs with `--agent pi`, or when `PI_CODING_AGENT`,
+which pi sets for its children, is set and the call carries no Claude Code
+tool-use id. A call with no session id
+and no default fails, and the error says to run `echo $PI_SESSION_ID` with
+the shell tool. The tool finds
 `<profile>/projects/*/<session id>.jsonl` and, when the profile holds no
-such file, the pi session file `PI_SESSION_FILE` when its name holds the
-session id, else
-`<agent dir>/sessions/*/*_<session id>.jsonl` (agent dir
-`PI_CODING_AGENT_SESSION_DIR`, else `PI_CODING_AGENT_DIR` joined with
-`sessions`, else `~/.pi/agent/sessions`; a candidate whose session header
-names another id is dropped). It asks the server for the
-session's mark with `lead_usage_mark` (the latest `ended_at` of the
-session's windows, in any project), reads the transcript a line at a time,
+such file, the pi session file `*_<session id>.jsonl`. When
+`PI_CODING_AGENT_SESSION_DIR` is set, it looks directly in that directory,
+where pi writes the file, and one level down. Otherwise it looks one level
+down in `$PI_CODING_AGENT_DIR/sessions`, else `~/.pi/agent/sessions`. A
+candidate whose session header names another id is dropped, and several
+matches are an error. A session stored elsewhere with pi's `--session-dir`
+or `sessionDir` setting is not found, because the client cannot see either;
+the error names the directories searched and says to set
+`PI_CODING_AGENT_SESSION_DIR` in the client's `mcp.json` entry. It asks the
+server for the session's mark with `lead_usage_mark` (the latest `ended_at` of
+the session's windows, in any project), reads the transcript a line at a time,
 and keeps the main-thread `assistant` messages whose first line's
 `timestamp` is after the mark (`autobahn_types::lead`). A message is a
 distinct `message.id`; lines with `isSidechain: true` and messages whose
 model starts with `<` (`<synthetic>`) are skipped. A pi transcript's
 assistant lines are `"type":"message"` with `message.role` `assistant`
 and the usage under `message.usage` (`input`, `output`, `cacheRead`,
-`cacheWrite`, `cost.total`), mapped onto the same windows.
+`cacheWrite`, `cost.total`), mapped onto the same windows. pi starts a
+forked session's file with copies of the parent's lines, under the same ids
+and times, and a header that names `parentSession` and has the time of the
+fork; only messages after that time are kept. The copied messages count when
+the session they came from is recorded.
 The windows go to the
 server's `record_lead_usage` in one call (at most 732; later days wait for
 the next call). The cost is notional, from the list
@@ -11126,9 +11142,9 @@ then that session's; the result names the session recorded in
 in `default_session`, and the background timer moves from the default to the
 session recorded. With no tool-use id in the request, or no transcript or
 several holding it, the call records the default and the note says which
-case it was. A transcript is never taken for being newer: two Claude Code
-sessions open in one directory are common, and the newer one need not be
-the caller. The lead-resume
+case it was; under pi there is no default and the call fails. A transcript is
+never taken for being newer: two Claude Code sessions open in one directory are
+common, and the newer one need not be the caller. The lead-resume
 skill calls the tool at the start of a lead session and the lead-suspend
 skill at the end, so a session's usage is in the tracker within 30 minutes
 and up to date at suspend. A worker's process (`AUTOBAHN_WORKER` set)

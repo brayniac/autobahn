@@ -21,20 +21,23 @@ package when that version is new.
 
 ### Fixed
 
-- `record_lead_usage` now records a lead session running under pi
-  (AB-2226). The session transcript is looked for under Claude Code's
-  layout first and then under pi's: `PI_SESSION_FILE` when its file name
-  holds the session id, else
-  `<agent dir>/sessions/*/*_<session id>.jsonl` with the agent dir from
-  `PI_CODING_AGENT_SESSION_DIR`, else `PI_CODING_AGENT_DIR` joined with
-  `sessions`, else `~/.pi/agent/sessions`. Pi's assistant lines
-  (`"type":"message"` with the usage under `message.usage`, named
-  `input`, `output`, `cacheRead`, `cacheWrite`) are counted like Claude's
-  into the same day and model windows, and a window's `cost_usd` is the
-  cost pi itself reports, not a list-price figure. A call with no
-  `session_id` defaults to `PI_SESSION_ID` when
-  `CLAUDE_CODE_SESSION_ID` is unset. A Claude Code session is recorded
-  exactly as before.
+- `record_lead_usage` now records a lead session running under pi. It failed
+  before, because it read only Claude Code transcripts. Under pi, pass
+  `session_id` on every call: run `echo $PI_SESSION_ID` with pi's shell tool
+  and use the result. A call without it fails with an error that says so. The
+  transcript is looked for in `PI_CODING_AGENT_SESSION_DIR` and one level
+  below it when that is set, else one level below
+  `$PI_CODING_AGENT_DIR/sessions`, else `~/.pi/agent/sessions`. A session
+  stored elsewhere with pi's `--session-dir` or its `sessionDir` setting is
+  not found unless `PI_CODING_AGENT_SESSION_DIR` names its directory in the
+  `env` of autobahn-client's entry in pi's `mcp.json`. In a forked session,
+  the messages copied from its parent are not counted; they count when the
+  session they came from is recorded. The cost recorded is the one pi reports,
+  not a list-price figure. A Claude Code session is recorded as before. The
+  `lead-resume` and `lead-suspend` skills say how to get the id. pi reads them
+  from the autobahn checkout, so `git pull` there is enough; for Claude Code,
+  then run `claude plugin update autobahn-skills@autobahn` (0.4.16) and start
+  a new session (AB-2226, AB-2241).
 
 ## 0.1.33 - 2026-12-19
 

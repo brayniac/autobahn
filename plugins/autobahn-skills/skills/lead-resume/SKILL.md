@@ -57,9 +57,14 @@ First call `record_lead_usage` with the project key. It records this
 session's token usage so far as a project-level row, with that of its
 subagents (reviewers, watchers, searches) other than what a review has
 already recorded, and from then on the client records it again every 30
-minutes without blocking a turn. The
-session id defaults to the session making the call; pass `session_id`
-only if the call says it is missing or the note below applies. If the call fails, say
+minutes without blocking a turn.
+
+Under pi, pass `session_id` on the call: run `echo $PI_SESSION_ID` with the
+shell tool and use the result. pi does not give its MCP servers the session
+id, so a call without it fails.
+
+In Claude Code the session id defaults to the session making the call; pass
+`session_id` only if the call says it is missing or the note below applies. If the call fails, say
 so and carry on; lead-suspend records it again. At the start of a session
 0 windows is normal when the session has not made a model call yet.
 A call with no `session_id` records the session whose transcript holds
