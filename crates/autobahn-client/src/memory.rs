@@ -820,6 +820,8 @@ mod tests {
             token: Some(TOKEN.into()),
             token_env: None,
             env: vec![],
+            set_env: Default::default(),
+            set_env_from_file: Default::default(),
             max_minutes: None,
             idle_timeout_minutes: None,
             result_grace_seconds: None,

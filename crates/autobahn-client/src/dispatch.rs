@@ -19,6 +19,7 @@
 //! phase the supervisor died in and on the state the task was dispatched
 //! from (`docs/design.md`, "Job supervisors", subsection 2).
 
+use std::collections::BTreeMap;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,6 +39,7 @@ use crate::git::{PushTarget, Repo, ScopedValue, normalize_url};
 use crate::groups::GroupFile;
 use crate::jobfiles::{self, CANCEL_FILE, LOCK_FILE, Layout, Owner, Phase, Spec, State};
 use crate::procs;
+use crate::roles::{self, JobAuth, RoleDispatch, StoredTokens};
 use crate::shared_state::{self, Isolation};
 use crate::supervisor::{self, Hooks, Payload};
 use crate::tracker::{RetryPolicy, Tracker};
@@ -224,6 +226,9 @@ pub struct Job {
     pub group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_slot: Option<i64>,
+    /// The factory role the job was dispatched with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     /// Why the job ended, once `done`: `succeeded`, `failed`, `timed_out`,
     /// `canceled`, `start_failed`, `terminated` or `supervisor_lost`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -382,6 +387,12 @@ pub struct JobOptions {
     /// Override `[memory] enabled` from `client.toml` for this job (used by
     /// the Stage 1 replay harness and tests without enabling live delivery).
     pub memory_enabled: Option<bool>,
+    /// The factory role the job runs with (docs/design.md, "Tokens and
+    /// authorization by role"): its two tokens are minted with
+    /// `[roles.<role>].token_env`'s token. Unset: the job uses its worker's
+    /// own token. Refused for an attempt group and for a worker that is not
+    /// Claude Code.
+    pub role: Option<String>,
 }
 
 /// A slot of an attempt group to dispatch, with the group's file.
@@ -446,6 +457,9 @@ pub struct Options {
     /// which win over client.toml: a later change to the file's `server`
     /// is then ignored.
     pub server_pinned: bool,
+    /// The client's own token (`--token` or AUTOBAHN_TOKEN). A role's worker
+    /// is refused when its configuration holds it.
+    pub own_token: Option<String>,
 }
 
 /// What `list_workers` returns.
@@ -477,6 +491,8 @@ pub struct Dispatcher {
     /// The URL came from `--server` or AUTOBAHN_URL, which win over the
     /// file, so a change to the file's `server` is ignored.
     server_pinned: bool,
+    /// The client's own token, for [`crate::roles::Held`].
+    own_token: Option<String>,
     state_dir: PathBuf,
     /// The client process's environment, captured once. Workers get a
     /// filtered copy.
@@ -613,6 +629,7 @@ impl Dispatcher {
             // Compared with the server a pending file names, so one spelling.
             start_server: server.trim_end_matches('/').to_string(),
             server_pinned: opts.server_pinned,
+            own_token: opts.own_token.filter(|t| !t.is_empty()),
             state_dir,
             parent_env,
             machine,
@@ -999,15 +1016,108 @@ impl Dispatcher {
         // (docs/design.md, "Stage 2", S11).
         crate::procs::check_kernel()?;
         let w = cfg.check_dispatch(worker)?.clone();
+        // `set_env` and the files of `set_env_from_file`, read before the
+        // claim, so a file that cannot be read leaves the task unchanged.
+        let fixed_env = w.fixed_env(worker).map_err(Refusal::of)?;
+        let id = new_job_id();
+        let Some(role) = opts.role.clone() else {
+            return self
+                .dispatch_job(
+                    cfg, server, task, worker, w, repo_dir, opts, id, fixed_env, None,
+                )
+                .await;
+        };
+        if opts.group.is_some() {
+            return Err(Refusal::of(anyhow!(
+                "an attempt group takes no role; dispatch {task} to one worker"
+            )));
+        }
+        let mut passed = self.worker_env(&w);
+        passed.extend(fixed_env.iter().cloned());
+        let checked = RoleDispatch::check(
+            cfg,
+            worker,
+            &role,
+            server,
+            &self.parent_env,
+            &passed,
+            self.own_token.as_deref(),
+        )
+        .map_err(Refusal::of)?;
+        // The role's token may only mint and revoke, so the job's tokens
+        // come before every other call.
+        let minter = Tracker::new(server, &checked.role_token);
+        if !minter.has_tool(roles::MINT_TOOL).await? {
+            bail!(
+                "the server at {server} has no {} tool, so it cannot limit a job to role {role}; \
+                 upgrade it",
+                roles::MINT_TOOL
+            );
+        }
+        let tokens = roles::mint(&minter, task, &id)
+            .await
+            .with_context(|| format!("minting the tokens of a job with role {role}"))?;
+        let auth = JobAuth {
+            token: Some(tokens.supervisor_token.clone()),
+            role_token: Some(checked.role_token.clone()),
+        };
+        let job = RoleJob { checked, tokens };
+        let r = self
+            .dispatch_job(
+                cfg,
+                server,
+                task,
+                worker,
+                w,
+                repo_dir,
+                opts,
+                id.clone(),
+                fixed_env,
+                Some(job),
+            )
+            .await;
+        // With its control directory gone, the job is over and nothing will
+        // revoke its tokens later. A directory that is still there belongs
+        // to a supervisor or a recovery, which does.
+        let ctl = self.layout().ctl(&id);
+        if r.is_err() && !ctl.exists() {
+            roles::revoke(server, &auth, RetryPolicy::INTERACTIVE, &id, &ctl, None).await;
+        }
+        r
+    }
+
+    /// [`Self::dispatch_with`] once a role's tokens are minted, or with no
+    /// role. `id` is the job's, `fixed_env` its worker's `set_env` and
+    /// `set_env_from_file` values.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_job(
+        self: &Arc<Self>,
+        cfg: &Config,
+        server: &str,
+        task: &str,
+        worker: &str,
+        w: WorkerConfig,
+        repo_dir: &Path,
+        opts: JobOptions,
+        id: String,
+        fixed_env: Vec<(String, String)>,
+        role: Option<RoleJob>,
+    ) -> Result<Job> {
         let missing_env_msg = self.missing_env_message(worker, &w);
         if opts.require_env
             && let Some(m) = &missing_env_msg
         {
             return Err(Refusal::of(anyhow!("{m}; {MISSING_ENV_FIX}")));
         }
-        let token = w
-            .resolve_token(worker, &self.parent_env)
-            .map_err(Refusal::of)?;
+        // The job's supervisor token for a role, else the worker's own.
+        let own_token = w.resolve_token(worker, &self.parent_env);
+        let token = match &role {
+            Some(r) => r.tokens.supervisor_token.clone(),
+            None => own_token
+                .as_ref()
+                .map_err(|e| Refusal::of(anyhow!("{e:#}")))?
+                .clone(),
+        };
         // A `gateway = true` worker's inference goes to the `[gateway]`
         // endpoint. Resolve the URL and read the token file here, before
         // the claim, so a missing or unreadable token file fails the
@@ -1028,6 +1138,8 @@ impl Dispatcher {
         // worker whose actor still has can_accept = true is refused before
         // taking a lease.
         crate::memory::check_worker_can_accept(worker, &who).map_err(Refusal::of)?;
+        roles::check_role(worker, &who, role.as_ref().map(|r| r.checked.role.as_str()))
+            .map_err(Refusal::of)?;
         let memory_enabled = opts.memory_enabled.unwrap_or(cfg.memory.enabled);
         let layout = self.layout();
         std::fs::create_dir_all(layout.locks())
@@ -1112,7 +1224,6 @@ impl Dispatcher {
             .await?;
         }
         // 5.
-        let id = new_job_id();
         let job_dir = layout.job_dir(&id);
         let worktree = job_dir.join("worktree");
         let handoff_path = worktree.join(HANDOFF_FILE);
@@ -1148,6 +1259,7 @@ impl Dispatcher {
             stopped_after_result: false,
             group: None,
             group_slot: None,
+            role: None,
         };
         let mut st = State::new(job, prior_state.clone(), worker_actor.clone());
         st.dispatcher = self.dispatcher_id().map(|mut d| {
@@ -1160,7 +1272,10 @@ impl Dispatcher {
         if let Some(g) = &opts.group {
             st.set_group(&g.file.id, g.slot);
         }
-        let ctl_lock = self.create_ctl(&id, &mut st)?;
+        if let Some(r) = &role {
+            st.set_role(&r.checked.role);
+        }
+        let ctl_lock = self.create_ctl(&id, &mut st, role.as_ref().map(|r| &r.tokens))?;
         let ctl = layout.ctl(&id);
         let abandon = |id: &str| {
             let _ = std::fs::remove_dir_all(layout.job_dir(id));
@@ -1170,6 +1285,27 @@ impl Dispatcher {
             abandon(&id);
             return Err(e).with_context(|| format!("creating {}", job_dir.display()));
         }
+        // The command as the worker runs it, and the token its MCP servers
+        // have: for a role, those of the job's own MCP file.
+        let (run, worker_token) = match &role {
+            None => (w.clone(), token.clone()),
+            Some(r) => {
+                let t = r.tokens.worker_token.clone().unwrap_or_default();
+                match r.checked.mcp.write(&ctl, &t, &w.command) {
+                    Ok(command) => (
+                        WorkerConfig {
+                            command,
+                            ..w.clone()
+                        },
+                        t,
+                    ),
+                    Err(e) => {
+                        abandon(&id);
+                        return Err(e);
+                    }
+                }
+            }
+        };
         if cfg!(debug_assertions) && self.dispatch_hooks.stop_before_claim {
             bail!("dispatch stopped before its claim (test hook)");
         }
@@ -1241,7 +1377,7 @@ impl Dispatcher {
             };
             self.prepare(
                 &repo,
-                &w,
+                &run,
                 worker,
                 task,
                 &claim,
@@ -1252,7 +1388,7 @@ impl Dispatcher {
                 opts.group.as_ref().map(|g| g.file.as_ref()),
                 &tracker,
                 server,
-                &token,
+                &worker_token,
                 memory_enabled,
             )
             .await
@@ -1337,47 +1473,22 @@ impl Dispatcher {
         }
         crate::faults::pause("dispatch_before_start").await?;
         // 8.
-        let mut worker_env = self.worker_env(&w);
-        worker_env.extend(prepared.isolation_env.iter().cloned());
-        worker_env.push((
-            "AUTOBAHN_HANDOFF_PATH".into(),
-            handoff_path.display().to_string(),
-        ));
-        worker_env.push(("AUTOBAHN_JOB_DIR".into(), job_dir.display().to_string()));
-        // Cargo builds into the job directory, which the job's end removes,
-        // so a kept worktree carries no build (docs/design.md, "Job
-        // directories"). A value the worker's `env` passes through wins.
-        if !worker_env.iter().any(|(k, _)| k == CARGO_TARGET_DIR_ENV) {
-            worker_env.push((
-                CARGO_TARGET_DIR_ENV.into(),
-                job_dir.join(JOB_TARGET_DIR).display().to_string(),
-            ));
-        }
-        // The worker's own client looks its job up here (`extend_job`,
-        // `job_status`); without it, that client uses the default state
-        // directory, which is the wrong one when this client is not using it.
-        // Absolute, because the worker runs in its worktree.
-        worker_env.retain(|(k, _)| k != STATE_DIR_ENV);
-        worker_env.push((
-            STATE_DIR_ENV.into(),
-            std::path::absolute(&self.state_dir)
-                .unwrap_or_else(|_| self.state_dir.clone())
-                .display()
-                .to_string(),
-        ));
-        // Set after the allowlist so it cannot be dropped. The client the
-        // worker starts reads it and refuses pickup, checkpoint and
-        // dispatch (see mcp.rs).
-        worker_env.push((WORKER_ENV.into(), id.clone()));
-        // The server's ref for the task, after the allowlist: pi's tagging
-        // headers read it (docs/inference-gateway.md, A3).
-        worker_env.push((TASK_ENV.into(), task.to_string()));
-        // After the allowlist, like WORKER_ENV, so the worker's `env` list
-        // and the billing filter cannot drop them (docs/inference-gateway.md,
-        // A2).
-        worker_env.extend(gateway_env);
+        let worker_env = assemble_worker_env(
+            self.worker_env(&w),
+            fixed_env,
+            &prepared.isolation_env,
+            &JobVars {
+                id: &id,
+                task,
+                job_dir: &job_dir,
+                handoff_path: &handoff_path,
+                state_dir: &self.state_dir,
+            },
+            gateway_env,
+        );
         let payload = Payload {
-            token: Some(token),
+            token: own_token.ok(),
+            role_tokens: roles::role_tokens(&self.current(), &self.parent_env),
             worker_env,
             supervisor_fd: Some(3),
             task_fd: Some(4),
@@ -1469,7 +1580,13 @@ impl Dispatcher {
 
     /// Create the control directory for `id` under its temporary name, lock
     /// it, write the first `state.json`, and rename it into place.
-    fn create_ctl(&self, id: &str, st: &mut State) -> Result<std::fs::File> {
+    /// With `tokens`, they are in it from the start, so a recovery finds them.
+    fn create_ctl(
+        &self,
+        id: &str,
+        st: &mut State,
+        tokens: Option<&StoredTokens>,
+    ) -> Result<std::fs::File> {
         let layout = self.layout();
         let tmp = layout.ctl_tmp(id);
         std::fs::create_dir_all(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
@@ -1485,6 +1602,12 @@ impl Dispatcher {
             },
         });
         jobfiles::write_state(&tmp, st, false)?;
+        if let Some(t) = tokens
+            && let Err(e) = roles::write_tokens(&tmp, t)
+        {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(e);
+        }
         std::fs::rename(&tmp, layout.ctl(id))?;
         Ok(lock)
     }
@@ -1609,6 +1732,60 @@ impl Dispatcher {
         }
     }
 
+    /// `worker`'s own token, when it resolves.
+    fn worker_token(&self, worker: &str) -> Option<String> {
+        self.worker_config(worker)?
+            .resolve_token(worker, &self.parent_env)
+            .ok()
+    }
+
+    /// Every role's token that resolves: from the current client.toml, else
+    /// from the one at start.
+    fn role_tokens(&self) -> BTreeMap<String, String> {
+        for w in self.refresh() {
+            tracing::warn!("{w}");
+        }
+        let mut t = roles::role_tokens(&self.config, &self.parent_env);
+        t.extend(roles::role_tokens(&self.current(), &self.parent_env));
+        t
+    }
+
+    /// What this client acts for the job in `ctl` with. `worker` is the
+    /// job's, or `None` when it is not known.
+    fn job_auth(&self, ctl: &Path, st: &State, worker: Option<&str>) -> JobAuth {
+        JobAuth::of(
+            ctl,
+            st,
+            || self.worker_token(worker?),
+            |r| self.role_tokens().remove(r),
+        )
+    }
+
+    /// Revoke the tokens of role jobs that are done with nothing pending and
+    /// whose owner did not (the server did not answer, or a kept release or
+    /// attempt was completed since), and remove their files.
+    pub async fn revoke_finished_jobs(&self, policy: RetryPolicy) {
+        let layout = self.layout();
+        for id in layout.job_ids() {
+            let ctl = layout.ctl(&id);
+            if !ctl.join(roles::TOKENS_FILE).exists() && !ctl.join(roles::MCP_FILE).exists() {
+                continue;
+            }
+            let CtlLock::Held(_lock) = lock_ctl(&ctl) else {
+                continue;
+            };
+            let Ok(st) = jobfiles::read_state(&ctl) else {
+                continue;
+            };
+            // Minted by the server the job was dispatched with.
+            let server = jobfiles::read_spec(&ctl)
+                .map(|s| s.server)
+                .unwrap_or_else(|_| self.server());
+            let auth = self.job_auth(&ctl, &st, None);
+            roles::revoke_finished(&server, &auth, policy, &st, &ctl, None).await;
+        }
+    }
+
     /// Act as a finder for a job whose owner is dead.
     async fn find(
         &self,
@@ -1617,10 +1794,7 @@ impl Dispatcher {
         task_lock: Option<std::fs::File>,
         st: State,
     ) -> Result<State> {
-        let token = self
-            .worker_config(&st.job.worker)
-            .as_ref()
-            .and_then(|w| w.resolve_token(&st.job.worker, &self.parent_env).ok());
+        let token = self.worker_token(&st.job.worker);
         supervisor::start_recovery(
             &self.supervisor_program,
             &self.layout(),
@@ -1629,6 +1803,7 @@ impl Dispatcher {
             task_lock,
             st,
             token,
+            &self.role_tokens(),
             &self.server(),
             &self.hooks,
         )
@@ -1906,7 +2081,8 @@ impl Dispatcher {
     }
 
     /// [`Self::recover_dead_jobs`] for the service (docs/design.md, "The
-    /// client service"): a job whose worker's token does not resolve from
+    /// client service"): a job whose worker's token (for a job with a role,
+    /// neither its own stored token nor its role's) does not resolve from
     /// this process's config and environment is not recovered here, since a
     /// recovery without the token gives up on pushing, releasing and
     /// uploading for good, and an MCP client that has the token would never
@@ -1935,10 +2111,7 @@ impl Dispatcher {
             {
                 continue;
             }
-            let token = self
-                .worker_config(&st.job.worker)
-                .and_then(|w| w.resolve_token(&st.job.worker, &self.parent_env).ok());
-            if token.is_none() {
+            if !self.job_auth(&ctl, &st, Some(&st.job.worker)).resolves() {
                 left.push(id);
                 continue;
             }
@@ -2377,6 +2550,7 @@ impl Dispatcher {
         loop {
             tokio::time::sleep(every).await;
             if !self.has_pending_releases() {
+                self.revoke_finished_jobs(policy).await;
                 continue;
             }
             for what in self.resume_releases(policy).await {
@@ -2386,6 +2560,7 @@ impl Dispatcher {
             if !ids.is_empty() {
                 tracing::info!("recorded {} pending attempt(s): {ids:?}", ids.len());
             }
+            self.revoke_finished_jobs(policy).await;
         }
     }
 
@@ -2454,7 +2629,8 @@ impl Dispatcher {
     async fn resume_release(&self, id: &str, ctl: &Path, policy: RetryPolicy) -> Option<String> {
         let server = self.server();
         let file = ctl.join(supervisor::PENDING_RELEASE_FILE);
-        if !file.is_file() || !jobfiles::read_state(ctl).is_ok_and(|s| s.phase == Phase::Done) {
+        let st = jobfiles::read_state(ctl).ok()?;
+        if !file.is_file() || st.phase != Phase::Done {
             return None;
         }
         let p: supervisor::PendingRelease = match std::fs::read(&file)
@@ -2477,18 +2653,17 @@ impl Dispatcher {
             );
             return None;
         }
-        let tracker = match self.worker_config(&p.worker) {
-            Some(cfg) => match cfg.resolve_token(&p.worker, &self.parent_env) {
-                Ok(t) => Tracker::with_policy(&server, &t, policy),
-                Err(e) => {
-                    tracing::warn!("{}: no token for the worker: {e:#}", file.display());
-                    return None;
-                }
-            },
-            None => {
-                tracing::warn!("{}: its worker is not in the config", file.display());
-                return None;
-            }
+        let Some(tracker) = self
+            .job_auth(ctl, &st, Some(&p.worker))
+            .tracker(&server, policy, ctl, &p.task, id, None)
+        else {
+            tracing::warn!(
+                "{}: no token for worker {}{}",
+                file.display(),
+                p.worker,
+                for_role(&st)
+            );
+            return None;
         };
         match supervisor::complete_pending_release(&tracker, ctl, &p).await {
             Ok(what) => {
@@ -2623,21 +2798,34 @@ impl Dispatcher {
                     continue;
                 }
             };
-            let token = attempt
-                .worker
-                .as_deref()
-                .and_then(|w| self.worker_config(w).map(|cfg| (w, cfg)))
-                .map(|(w, cfg)| cfg.resolve_token(w, &self.parent_env));
-            let tracker = match token {
-                Some(Ok(t)) => Tracker::with_policy(&server_now, &t, policy),
-                Some(Err(e)) => {
-                    tracing::warn!("{}: no token for the worker: {e:#}", file.display());
+            let worker = attempt.worker.as_deref();
+            // A directory with no state.json is from before supervisors, so
+            // its job has no role.
+            let st = match jobfiles::read_state(&dir) {
+                Ok(st) => Some(st),
+                Err(_) if !dir.join(jobfiles::STATE_FILE).exists() => None,
+                Err(e) => {
+                    tracing::warn!("{}: left: {e:#}", file.display());
                     continue;
                 }
-                None => {
-                    tracing::warn!("{}: its worker is not in the config", file.display());
-                    continue;
-                }
+            };
+            let auth = match &st {
+                Some(st) => self.job_auth(&dir, st, worker),
+                None => JobAuth {
+                    token: worker.and_then(|w| self.worker_token(w)),
+                    role_token: None,
+                },
+            };
+            let job = attempt.job_id.as_deref().unwrap_or_default();
+            let Some(tracker) = auth.tracker(&server_now, policy, &dir, &attempt.task, job, None)
+            else {
+                tracing::warn!(
+                    "{}: no token for worker {}{}",
+                    file.display(),
+                    worker.unwrap_or("(none)"),
+                    st.as_ref().map(for_role).unwrap_or_default()
+                );
+                continue;
             };
             match upload_attempt(
                 &tracker,
@@ -2655,6 +2843,71 @@ impl Dispatcher {
         }
         recorded
     }
+}
+
+/// The names and paths of a job that its worker's environment holds.
+struct JobVars<'a> {
+    id: &'a str,
+    task: &'a str,
+    job_dir: &'a Path,
+    handoff_path: &'a Path,
+    state_dir: &'a Path,
+}
+
+/// The worker's whole environment: `passed` (the allowlist and `env`), the
+/// worker's fixed values, and then what dispatch sets, each name once with
+/// its last value. So a fixed value replaces a passed one such as `HOME`,
+/// and nothing replaces a variable dispatch sets (docs/design.md, "Fixed
+/// environment values").
+fn assemble_worker_env(
+    passed: Vec<(String, String)>,
+    fixed: Vec<(String, String)>,
+    isolation: &[(String, String)],
+    job: &JobVars,
+    gateway: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut env: BTreeMap<String, String> = passed.into_iter().chain(fixed).collect();
+    // Cargo builds into the job directory, which the job's end removes, so a
+    // kept worktree carries no build (docs/design.md, "Job directories"). A
+    // value from the worker's configuration wins.
+    env.entry(CARGO_TARGET_DIR_ENV.into())
+        .or_insert_with(|| job.job_dir.join(JOB_TARGET_DIR).display().to_string());
+    env.extend(isolation.iter().cloned());
+    let path = |p: &Path| p.display().to_string();
+    env.extend([
+        ("AUTOBAHN_HANDOFF_PATH".into(), path(job.handoff_path)),
+        ("AUTOBAHN_JOB_DIR".into(), path(job.job_dir)),
+        // The worker's own client looks its job up here (`extend_job`,
+        // `job_status`); without it, that client uses the default state
+        // directory, which is the wrong one when this client is not using
+        // it. Absolute, because the worker runs in its worktree.
+        (
+            STATE_DIR_ENV.into(),
+            path(&std::path::absolute(job.state_dir).unwrap_or_else(|_| job.state_dir.into())),
+        ),
+        // The client the worker starts reads it and refuses pickup,
+        // checkpoint and dispatch (see mcp.rs).
+        (WORKER_ENV.into(), job.id.to_string()),
+        // The server's ref for the task: pi's tagging headers read it
+        // (docs/inference-gateway.md, A3).
+        (TASK_ENV.into(), job.task.to_string()),
+    ]);
+    env.extend(gateway);
+    env.into_iter().collect()
+}
+
+/// `", role <role>"` for a job with one.
+fn for_role(st: &State) -> String {
+    st.role
+        .as_ref()
+        .map(|r| format!(", role {r}"))
+        .unwrap_or_default()
+}
+
+/// A dispatch with a role: what it checked, and the job's tokens.
+struct RoleJob {
+    checked: RoleDispatch,
+    tokens: StoredTokens,
 }
 
 /// How often a running client looks for kept releases
@@ -4649,6 +4902,74 @@ pub(crate) fn new_job_id() -> String {
 mod tests {
     use super::*;
 
+    /// Each name once: a fixed value replaces a passed one, and dispatch's
+    /// own replaces both, even for names `WorkerConfig::check` refuses.
+    #[test]
+    fn the_worker_environment_keeps_dispatchs_own_values() {
+        let v = |l: &[(&str, &str)]| -> Vec<(String, String)> {
+            l.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let job = JobVars {
+            id: "the-job",
+            task: "WEB-1",
+            job_dir: Path::new("/s/jobs/j"),
+            handoff_path: Path::new("/s/jobs/j/h.md"),
+            state_dir: Path::new("/s"),
+        };
+        let run = |fixed: &[(&str, &str)]| -> BTreeMap<String, String> {
+            let out = assemble_worker_env(
+                v(&[
+                    ("HOME", "/home/a"),
+                    ("CLAUDE_CONFIG_DIR", "/p"),
+                    ("PATH", "/bin"),
+                ]),
+                v(fixed),
+                &v(&[("GIT_CONFIG_COUNT", "2")]),
+                &job,
+                v(&[(GATEWAY_URL_ENV, "http://gw")]),
+            );
+            let n = out.len();
+            let m: BTreeMap<_, _> = out.into_iter().collect();
+            assert_eq!(m.len(), n, "a name is there twice");
+            m
+        };
+        let m = run(&[]);
+        assert_eq!(m["HOME"], "/home/a");
+        assert_eq!(
+            m[CARGO_TARGET_DIR_ENV],
+            format!("/s/jobs/j/{JOB_TARGET_DIR}")
+        );
+        let m = run(&[
+            ("HOME", "/fixed"),
+            ("CLAUDE_CONFIG_DIR", "/fixed-p"),
+            (CARGO_TARGET_DIR_ENV, "/fixed-t"),
+            ("GIT_CONFIG_COUNT", "9"),
+            (WORKER_ENV, "x"),
+            (TASK_ENV, "x"),
+            (STATE_DIR_ENV, "x"),
+            ("AUTOBAHN_JOB_DIR", "x"),
+            ("AUTOBAHN_HANDOFF_PATH", "x"),
+            (GATEWAY_URL_ENV, "x"),
+        ]);
+        for (k, want) in [
+            ("HOME", "/fixed"),
+            ("CLAUDE_CONFIG_DIR", "/fixed-p"),
+            ("PATH", "/bin"),
+            (CARGO_TARGET_DIR_ENV, "/fixed-t"),
+            ("GIT_CONFIG_COUNT", "2"),
+            (WORKER_ENV, "the-job"),
+            (TASK_ENV, "WEB-1"),
+            (STATE_DIR_ENV, "/s"),
+            ("AUTOBAHN_JOB_DIR", "/s/jobs/j"),
+            ("AUTOBAHN_HANDOFF_PATH", "/s/jobs/j/h.md"),
+            (GATEWAY_URL_ENV, "http://gw"),
+        ] {
+            assert_eq!(m[k], want, "{k}");
+        }
+    }
+
     /// Different tasks render different prompts from one template version.
     #[test]
     fn template_version_ignores_the_task() {
@@ -5478,6 +5799,7 @@ mod tests {
             stopped_after_result: false,
             group: None,
             group_slot: None,
+            role: None,
         }
     }
 

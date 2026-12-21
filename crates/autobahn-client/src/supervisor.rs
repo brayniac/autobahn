@@ -11,6 +11,7 @@
 //! starts `run-job <id> --recover`: recovery kills what is left of the job,
 //! and may release the task and upload the attempt.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::future::Future;
 use std::io::{Read, Write};
@@ -44,6 +45,7 @@ use crate::procs::{self, ProcRead, SUPERVISOR_ENV};
 use crate::progress::{
     CLAUDE_STREAM_JSON, Deadline, Kind, PROGRESS_EVERY, Probe, ResultEvent, ResultWatch, TERM_GRACE,
 };
+use crate::roles::JobAuth;
 use crate::shared_state::{self, Snapshot};
 use crate::tracker::{RetryPolicy, Tracker, is_refusal, is_unreachable};
 
@@ -329,9 +331,16 @@ fn watch_owner(owner: i32, ctl: PathBuf, id: String) {
 
 /// What `dispatch` or a finder passes on the supervisor's stdin: what must
 /// not be on disk.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Payload {
+    /// The worker's own token. A job with a role does not use it: its tokens
+    /// are in its control directory ([`crate::roles`]).
     pub token: Option<String>,
+    /// The token of each role the dispatching client or finder has one for,
+    /// by role name, to mint another supervisor token for this job, or for a
+    /// dead job this one finds in its queue.
+    #[serde(default)]
+    pub role_tokens: BTreeMap<String, String>,
     #[serde(default)]
     pub worker_env: Vec<(String, String)>,
     pub supervisor_fd: Option<RawFd>,
@@ -342,6 +351,18 @@ pub struct Payload {
     pub server: Option<String>,
     #[serde(default)]
     pub hooks: Hooks,
+}
+
+impl Payload {
+    /// What this process acts for the job `st` with.
+    fn auth(&self, ctl: &Path, st: &State) -> JobAuth {
+        JobAuth::of(
+            ctl,
+            st,
+            || self.token.clone(),
+            |r| self.role_tokens.get(r).cloned(),
+        )
+    }
 }
 
 /// The program supervisors and gates are started from: this binary.
@@ -498,11 +519,34 @@ pub fn run_job_main(args: &[String]) -> i32 {
         watch_owner(owner, layout.ctl(&id), id.clone());
     }
     rt.block_on(async move {
+        let ctl = layout.ctl(&id);
+        let p = payload.clone();
         let r = if recover {
             recover_main(layout, id.clone(), payload).await
         } else {
             supervise_main(layout, id.clone(), payload).await
         };
+        // After `done` and with the job's locks free, so that neither a
+        // waiting client nor a new dispatch of the task waits for this call.
+        if let Ok(st) = jobfiles::read_state(&ctl)
+            && st.role.is_some()
+        {
+            let hooks = &p.hooks;
+            let server = jobfiles::read_spec(&ctl)
+                .map(|s| s.server)
+                .ok()
+                .or(p.server.clone())
+                .unwrap_or_default();
+            crate::roles::revoke_finished(
+                &server,
+                &p.auth(&ctl, &st),
+                hooks.supervisor_policy(),
+                &st,
+                &ctl,
+                hooks.server_unreachable_while.clone(),
+            )
+            .await;
+        }
         if let Err(e) = r {
             tracing::error!("job {id}: {e:#}");
             return 1;
@@ -611,10 +655,22 @@ pub async fn start_recovery(
     task_lock: Option<File>,
     mut st: State,
     token: Option<String>,
+    role_tokens: &BTreeMap<String, String>,
     server: &str,
     hooks: &Hooks,
 ) -> Result<State> {
     let ctl = layout.ctl(id);
+    // Without a token the recovery would give up on the push, the release and
+    // the upload for good, and another client may have the role's token.
+    if let Some(role) = &st.role
+        && !JobAuth::of(&ctl, &st, || None, |r| role_tokens.get(r).cloned()).resolves()
+    {
+        tracing::warn!(
+            "job {id} is not recovered: its token files are gone and this process has no token \
+             for role {role}"
+        );
+        return Ok(st);
+    }
     let task_lock = match task_lock {
         Some(l) => Some(l),
         None => procs::try_lock(&layout.task_lock(&st.job.task))
@@ -639,6 +695,7 @@ pub async fn start_recovery(
     }
     let payload = Payload {
         token,
+        role_tokens: role_tokens.clone(),
         worker_env: Vec::new(),
         supervisor_fd: Some(3),
         task_fd: task_lock.as_ref().map(|_| 4),
@@ -790,7 +847,7 @@ pub const REJECTED_RELEASE_FILE: &str = "release.rejected.json";
 pub struct PendingRelease {
     /// The server it is for.
     pub server: String,
-    /// The worker config, for its token.
+    /// The worker config, for its token when the job has no role.
     pub worker: String,
     pub task: String,
     /// The job id, for the lease check.
@@ -1128,7 +1185,10 @@ struct Sup {
     layout: Layout,
     ctl: PathBuf,
     spec: Spec,
+    /// The worker's own token and the roles' tokens, for the recovery of
+    /// another job of this worker (`Payload`).
     token: Option<String>,
+    role_tokens: BTreeMap<String, String>,
     tracker: Option<Arc<Tracker>>,
     hooks: Hooks,
     state: Arc<Mutex<State>>,
@@ -1573,12 +1633,17 @@ fn load(layout: Layout, id: &str, payload: &Payload) -> Result<Sup> {
         }
         (Err(e), _) => return Err(e),
     };
-    let tracker = payload.token.as_deref().map(|t| {
-        Arc::new(
-            Tracker::with_policy(&spec.server, t, payload.hooks.supervisor_policy())
-                .with_unreachable_while(payload.hooks.server_unreachable_while.clone()),
+    let tracker = payload
+        .auth(&ctl, &st)
+        .tracker(
+            &spec.server,
+            payload.hooks.supervisor_policy(),
+            &ctl,
+            &spec.task,
+            id,
+            payload.hooks.server_unreachable_while.clone(),
         )
-    });
+        .map(Arc::new);
     // Every handoff a stage-2 job writes is tagged with the job id, so a
     // later owner finds the job's own handoffs in the history (S1).
     let agent = AgentInfo {
@@ -1593,6 +1658,7 @@ fn load(layout: Layout, id: &str, payload: &Payload) -> Result<Sup> {
         ctl,
         spec,
         token: payload.token.clone(),
+        role_tokens: payload.role_tokens.clone(),
         tracker,
         hooks: if cfg!(debug_assertions) {
             payload.hooks.clone()
@@ -1695,7 +1761,7 @@ impl Renewer {
                     budget,
                 )
                 .await;
-            // S4: a renewal whose response names another holder, or that
+            // S4: a renewal whose response names another holder or job, or that
             // the server refuses as expired, runs S2 at once: an `Own`
             // lease is re-claimed, a touched one is lost.
             let lost = match &r {
@@ -1704,13 +1770,10 @@ impl Renewer {
                         *lease_until.lock().unwrap_or_else(|e| e.into_inner()) =
                             tokio::time::Instant::now() + left;
                     }
-                    secure
-                        .as_ref()
-                        .is_some_and(|s| t["lease_holder"].as_str() != Some(&s.who.worker_actor))
+                    secure.as_ref().is_some_and(|s| !lease::holds(t, &s.who))
                 }
                 Err(e) => {
-                    let expired =
-                        is_refusal(e) && format!("{e:#}").contains("expired; claim_task again");
+                    let expired = lease::is_lease_refusal(e);
                     if !expired {
                         tracing::warn!(
                             "job {job}: lease renewal failed; the worker keeps running, and the \
@@ -2192,6 +2255,7 @@ async fn try_slots(sup: &mut Sup, max: u32) -> Result<SlotTry> {
                         None,
                         s,
                         token,
+                        &sup.role_tokens,
                         &sup.spec.server,
                         &sup.hooks,
                     )
@@ -2242,10 +2306,11 @@ async fn try_slots(sup: &mut Sup, max: u32) -> Result<SlotTry> {
                     )
                     .await
                 {
-                    Ok(t) if t["lease_holder"].as_str() == Some(st.worker_actor.as_str()) => None,
+                    Ok(t) if lease::holds(&t, &lease::Who::of(&sup.id, &st)) => None,
                     Ok(t) => Some(format!(
-                        "the lease holder is {}",
-                        t["lease_holder"].as_str().unwrap_or("nobody")
+                        "the lease holder is {} (session {})",
+                        t["lease_holder"].as_str().unwrap_or("nobody"),
+                        t["lease_session_id"].as_str().unwrap_or("none")
                     )),
                     Err(e) if is_refusal(&e) => Some(format!("{e:#}")),
                     Err(_) => {
@@ -2286,7 +2351,7 @@ async fn try_slots(sup: &mut Sup, max: u32) -> Result<SlotTry> {
 }
 
 /// If job `id`'s owner is dead and `pred` holds for its state, start its
-/// recovery with this supervisor's token.
+/// recovery with the tokens this supervisor was given.
 async fn find_if_dead(sup: &Sup, id: &str, pred: impl Fn(&State) -> bool) {
     let ctl = sup.layout.ctl(id);
     let Ok(Some(lock)) = procs::try_lock_existing(&ctl.join(LOCK_FILE)) else {
@@ -2310,6 +2375,7 @@ async fn find_if_dead(sup: &Sup, id: &str, pred: impl Fn(&State) -> bool) {
         None,
         s,
         sup.token.clone(),
+        &sup.role_tokens,
         &sup.spec.server,
         &sup.hooks,
     )

@@ -40,6 +40,7 @@ pub mod procs;
 pub mod progress;
 pub mod review_tier;
 pub mod review_usage;
+pub mod roles;
 pub mod service;
 pub mod shared_state;
 pub mod sibling_refs;
@@ -442,7 +443,7 @@ impl Client {
         // committed or pushed. The server checks again when the handoff is
         // recorded; this keeps a mistyped reference or a lost lease from
         // producing a push.
-        if let Some(why) = checkpoints::refusal(&detail, &me, release) {
+        if let Some(why) = checkpoints::refusal(&detail, &me, a.session_id.as_deref(), release) {
             let e = refused(why);
             // A retry of a call that recorded its handoff (a release leaves
             // no lease, so the check refuses it): return what was recorded.

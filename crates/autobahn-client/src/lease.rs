@@ -358,8 +358,27 @@ pub struct Secure {
     pub pause_after_reclaim: Option<PathBuf>,
 }
 
+/// Whether the server refused a `log_progress` because the job's lease ended:
+/// it expired, or, for a call with a job token, the sweeper has cleared it.
 fn is_expired_refusal(e: &anyhow::Error) -> bool {
-    is_refusal(e) && format!("{e:#}").contains("expired; claim_task again")
+    let m = format!("{e:#}");
+    is_refusal(e) && (m.contains("expired; claim_task again") || m.contains("holds no lease on"))
+}
+
+/// Whether the server refused a `log_progress` because the lease is not the
+/// job's now: [`is_expired_refusal`], or another job or session holds it.
+pub fn is_lease_refusal(e: &anyhow::Error) -> bool {
+    is_expired_refusal(e) || (is_refusal(e) && format!("{e:#}").contains(" is held for "))
+}
+
+/// Whether the task `t` is leased by `who`'s job: its actor holds the lease,
+/// and the lease's session, which a server from before leases recorded it
+/// does not send, is the job.
+pub fn holds(t: &Value, who: &Who) -> bool {
+    t["lease_holder"].as_str() == Some(who.worker_actor.as_str())
+        && t["lease_session_id"]
+            .as_str()
+            .is_none_or(|s| s == who.job_id)
 }
 
 /// `lease_expires_at` of a task (RFC 3339) in ms since the epoch.
@@ -515,7 +534,7 @@ impl Secure {
                 // Another pass decides it.
                 _ => continue,
             }
-            if response["lease_holder"].as_str() != Some(self.who.worker_actor.as_str()) {
+            if !holds(&response, &self.who) {
                 continue;
             }
             if check_margin {

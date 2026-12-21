@@ -255,3 +255,33 @@ fn install_reads_the_token_from_stdin() {
 
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
+
+/// Every role's token variable is written, so that the service can act for a
+/// role job another client dispatched, and none is printed.
+#[test]
+fn install_writes_every_roles_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("client.toml"),
+        "[roles.integrator]\ntoken_env = \"I_TOKEN\"\n[roles.auditor]\ntoken_env = \"A_TOKEN\"\n\
+         [roles.planner]\n",
+    )
+    .unwrap();
+    let vars = [
+        ("I_TOKEN", "integrator-secret"),
+        ("A_TOKEN", "auditor-secret"),
+    ];
+    let o = install(tmp.path(), &["--print", "--kind", "systemd"], &vars);
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+    for l in ["I_TOKEN=<redacted>", "A_TOKEN=<redacted>"] {
+        assert!(out.lines().any(|x| x == l), "{l} missing from\n{out}");
+    }
+    assert!(!out.contains("-secret"), "{out}");
+    let o = install(tmp.path(), &["--kind", "systemd"], &vars);
+    assert!(o.status.success(), "{}", text(&o));
+    let env = std::fs::read_to_string(tmp.path().join("state/autobahn-work/service/env")).unwrap();
+    for l in ["I_TOKEN=integrator-secret", "A_TOKEN=auditor-secret"] {
+        assert!(env.lines().any(|x| x == l), "{l} missing from\n{env}");
+    }
+}

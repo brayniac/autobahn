@@ -150,6 +150,7 @@ async fn serve() -> Result<()> {
         autobahn_client::dispatch::Options {
             config_path,
             server_pinned,
+            own_token: Some(cli.token.clone()),
             ..Default::default()
         },
     );

@@ -262,6 +262,8 @@ fn base_worker(agent: &str, command: Vec<String>, token_env: &str) -> WorkerConf
         token: None,
         token_env: Some(token_env.into()),
         env: vec![],
+        set_env: Default::default(),
+        set_env_from_file: Default::default(),
         max_minutes: Some(1),
         idle_timeout_minutes: None,
         result_grace_seconds: None,

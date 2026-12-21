@@ -182,6 +182,7 @@ mod tests {
             stopped_after_result: false,
             group: None,
             group_slot: None,
+            role: None,
         }
     }
 
