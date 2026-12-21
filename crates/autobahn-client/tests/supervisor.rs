@@ -8471,7 +8471,6 @@ async fn a_stage1_owners_release_is_found_released() {
     o.remove("stage1_owned");
     std::fs::write(&p, serde_json::to_vec(&st).unwrap()).unwrap();
     let head = git(&s.repo, &["rev-parse", "HEAD"]);
-    leases_without_session(&s).await;
     let _: Value = worker_tracker(&s)
         .call(
             "release_task",
@@ -8480,6 +8479,7 @@ async fn a_stage1_owners_release_is_found_released() {
                 "state": "review",
                 "handoff": {
                     "body": "stage-1 release",
+                    "agent": { "agent": "pi-local", "session_id": id },
                     "code": { "repo": s.remote.display().to_string(), "commit": head },
                 },
             }),
