@@ -787,13 +787,14 @@ sudo autobahn-admin token-revoke <token>
 ```
 
 `token-list` prints a header line, then one tab-separated line per active
-token (with `--all`, revoked ones too): its id, user, agent (`human` for
-the user's own token), label, and when it was created, last used and
-revoked. `-` stands for no label and for a time that has not happened. It
+token (with `--all`, revoked and expired ones too): its id, user, agent
+(`human` for the user's own token), label, and when it was created, last
+used, expires and was revoked. Only a dispatched job's token expires. `-`
+stands for no label, for a time that has not happened and for no expiry. It
 never prints a token. `last used` is updated at most once a minute, so it
 can be up to a minute behind.
 
 `token-revoke --label` refuses an empty label, and refuses when more than
-one active token has the label, listing their ids. Revoke those by
+one unrevoked token has the label, listing their ids. Revoke those by
 `--id`. The script revokes a profile's previous token when it replaces it,
 passing the token itself.

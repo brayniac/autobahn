@@ -1,6 +1,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::error::{Error, Result};
+
 /// Timestamps are stored as Unix milliseconds and serialized as RFC 3339.
 pub mod ts {
     use chrono::{DateTime, SecondsFormat};
@@ -45,6 +47,27 @@ pub struct Actor {
     /// Whether claim_task is open to this actor. An actor with this off
     /// (e.g. a held research finder) can propose tasks but not work on any.
     pub can_claim: bool,
+    /// The actor's factory role, which decides the three settings above and
+    /// whether it may record reviews and complete tasks. Null: none.
+    pub role: Option<Role>,
+    /// The job the caller's token is bound to, for a job token.
+    #[serde(flatten)]
+    pub job: Option<TokenJob>,
+    /// The id of the token the caller authenticated with; `None` for an actor
+    /// read some other way.
+    #[serde(skip)]
+    pub token_id: Option<String>,
+}
+
+/// The dispatched job a job token authenticates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct TokenJob {
+    pub job_id: String,
+    /// The task's reference, e.g. "WEB-12".
+    pub task: String,
+    /// The same task's internal id.
+    pub task_id: String,
+    pub job_side: JobSide,
 }
 
 impl Actor {
@@ -53,6 +76,104 @@ impl Actor {
     pub fn is_held(&self) -> bool {
         self.intake == INTAKE_HELD
     }
+
+    /// The job id of the caller's job token.
+    pub fn token_job(&self) -> Option<&str> {
+        self.job.as_ref().map(|j| j.job_id.as_str())
+    }
+
+    /// Whether the caller's token is the long-lived token of a role whose
+    /// work runs as jobs. It may call only `whoami`, `mint_job_token`,
+    /// `revoke_job_token` and `GET /api/me`; `mcp.rs` and `api.rs` refuse it
+    /// everything else.
+    pub fn only_mints(&self) -> bool {
+        self.job.is_none() && self.role.is_some_and(Role::runs_jobs)
+    }
+
+    /// Refuse a token that may only mint ([`Actor::only_mints`]).
+    pub(crate) fn refuse_only_mints(&self) -> Result<()> {
+        match self.only_mints() {
+            true => Err(Error::Forbidden(format!(
+                "the token of {} may call only whoami, mint_job_token and revoke_job_token; \
+                 a job of the role uses the token minted for it",
+                self.display
+            ))),
+            false => Ok(()),
+        }
+    }
+
+    /// Refuse a job token a call that names a task other than its own.
+    pub(crate) fn check_job_task(&self, task: &Task) -> Result<()> {
+        match &self.job {
+            Some(j) if j.task_id != task.id => Err(Error::Forbidden(format!(
+                "this token is for job {} on another task, not {}",
+                j.job_id, task.reference
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuse a job token a call that names another job, in `agent.session_id`
+    /// or a `job` argument. A session id that has not a job id's form names no
+    /// job.
+    pub(crate) fn check_job_id(&self, named: Option<&str>) -> Result<()> {
+        match (&self.job, session_id(named)) {
+            (Some(j), Some(n)) if n != j.job_id && autobahn_types::is_job_id(n) => Err(
+                Error::Forbidden(format!("this token is for job {}, not {n}", j.job_id)),
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuse the worker side of a job a call only its supervisor makes.
+    pub(crate) fn refuse_job_worker(&self, call: &str) -> Result<()> {
+        match &self.job {
+            Some(j) if j.job_side == JobSide::Worker => Err(Error::Forbidden(format!(
+                "a job's worker cannot call {call}; the supervisor of job {} does",
+                j.job_id
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// `agent` as a call with this token records it: for a job token, with the
+    /// job's id as the session id, whatever the call named or left out.
+    pub(crate) fn recorded_agent(&self, agent: Option<&AgentInfo>) -> Option<AgentInfo> {
+        let Some(job) = self.token_job() else {
+            return agent.cloned();
+        };
+        let given = agent.cloned().unwrap_or_else(|| AgentInfo {
+            agent: self.display.clone(),
+            model: None,
+            session_id: None,
+            machine: None,
+        });
+        Some(AgentInfo {
+            session_id: Some(job.to_string()),
+            ..given
+        })
+    }
+
+    /// The session id of a call: the token's job id, else the one the call
+    /// names.
+    pub(crate) fn call_session<'a>(&'a self, named: Option<&'a str>) -> Option<&'a str> {
+        self.token_job().or(session_id(named))
+    }
+}
+
+/// A session id as given, trimmed; an empty one is none.
+pub(crate) fn session_id(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|s| !s.is_empty())
+}
+
+impl Task {
+    /// The job whose lease this is, live or lapsed and not yet swept: the
+    /// lease's session id when it has a job id's form.
+    pub(crate) fn lease_job(&self) -> Option<&str> {
+        self.lease_session_id
+            .as_deref()
+            .filter(|s| autobahn_types::is_job_id(s))
+    }
 }
 
 /// The intake setting of an actor whose tasks are created as today.
@@ -60,13 +181,14 @@ pub const INTAKE_TRUSTED: &str = "trusted";
 /// The intake setting of an actor whose tasks wait for acceptance.
 pub const INTAKE_HELD: &str = "held";
 
+pub use crate::service::roles::Role;
 pub use autobahn_types::memory::{
     MemoryAuthority, MemoryScope, MemorySourceKind, MemoryStatus, MemoryType,
 };
 pub use autobahn_types::{
-    AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Detail, Handoff, HandoffAck,
-    NewAttempt, NewHandoff, NewReview, ProjectStatus, Review, ReviewAck, SelectionAck, SiblingRef,
-    TaskState, TextSource, Verdict,
+    AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Detail, Handoff, HandoffAck, JobSide,
+    JobTokens, NewAttempt, NewHandoff, NewReview, ProjectStatus, Review, ReviewAck, SelectionAck,
+    SiblingRef, TaskState, TextSource, Verdict,
 };
 
 #[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]
@@ -139,6 +261,9 @@ pub struct Task {
     #[serde(serialize_with = "ts::ser_opt")]
     #[schemars(with = "Option<String>")]
     pub lease_expires_at: Option<i64>,
+    /// The session id of the claim that holds the lease: a dispatched job's
+    /// id, or the agent session's.
+    pub lease_session_id: Option<String>,
     pub created_by: String,
     /// True while the task, created by a held actor, waits for a trusted
     /// actor to accept it (accept_task) or decline it (update_task with

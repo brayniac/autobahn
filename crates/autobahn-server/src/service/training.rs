@@ -20,7 +20,8 @@ use super::{Service, content, new_id};
 use crate::error::{Error, Result, after_commit};
 use crate::model::{
     Actor, AgentInfo, Attempt, AttemptOutcome, ClaimCheck, CodeRef, Customer, GroupState,
-    NewAttempt, NewReview, Project, Review, Selection, SiblingRef, TextSource, Verdict, ts,
+    NewAttempt, NewReview, Project, Review, Selection, SiblingRef, TextSource, Verdict, session_id,
+    ts,
 };
 use crate::usage::Usage;
 
@@ -349,7 +350,13 @@ impl Service {
     /// Record a headless worker's run. The caller must be able to see the
     /// task; autobahn-client records it as the worker's actor.
     pub async fn record_attempt(&self, actor: &Actor, a: &NewAttempt) -> Result<Attempt> {
+        actor.refuse_job_worker("record_attempt")?;
+        for named in [&a.job_id, &a.agent.session_id, &a.idempotency_key] {
+            actor.check_job_id(named.as_deref())?;
+        }
+        let job_id = actor.token_job().or(a.job_id.as_deref());
         let task = self.resolve_task(actor, &a.task).await?;
+        actor.check_job_task(&task)?;
         validate_agent(Some(&a.agent))?;
         let code = a.code.as_ref().map(validate_code).transpose()?;
         let base = a.base_commit.trim().to_ascii_lowercase();
@@ -495,6 +502,37 @@ impl Service {
                 task.reference
             )));
         }
+        // The claim above is the actor's, and jobs can share an actor. For a
+        // job token, and against a job's lease, the attempt's job must also
+        // hold the lease or have claimed the task. A claim over the actor's
+        // own live lease is recorded as a renewal.
+        let ours = task.lease_actor_id.as_deref() == Some(actor.id.as_str());
+        let job_claimed = match session_id(job_id) {
+            _ if actor.job.is_none() && !(ours && task.lease_job().is_some()) => true,
+            None => false,
+            Some(job) if ours && task.lease_session_id.as_deref() == Some(job) => true,
+            Some(job) => {
+                sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM events WHERE task_id = ? AND actor_id = ? \
+                     AND kind IN ('task_claimed', 'lease_renewed') \
+                     AND TRIM(json_extract(data, '$.agent.session_id')) = ?)",
+                )
+                .bind(&task.id)
+                .bind(&actor.id)
+                .bind(job)
+                .fetch_one(&mut *tx)
+                .await?
+            }
+        };
+        if !job_claimed {
+            return Err(Error::Forbidden(match job_id {
+                Some(job) => format!("job {job} has not claimed {}", task.reference),
+                None => format!(
+                    "{} is leased for a job; an attempt recorded now needs its job_id",
+                    task.reference
+                ),
+            }));
+        }
         if let Some(h) = &a.handoff_id {
             let ok: Option<i64> = sqlx::query_scalar(
                 "SELECT 1 FROM handoffs WHERE id = ? AND task_id = ? AND actor_id = ?",
@@ -561,7 +599,7 @@ impl Service {
         }
         // The attempt's group comes from its job id (docs/design.md,
         // "Attempt groups"), not from an argument.
-        let slot = match &a.job_id {
+        let slot = match job_id {
             Some(j) => super::groups::slot_of_job(&mut tx, &task.id, j).await?,
             None => None,
         };
@@ -647,7 +685,7 @@ impl Service {
         .bind(usage.cost_usd)
         .bind(&a.prompt_template)
         .bind(&a.prompt_template_version)
-        .bind(&a.job_id)
+        .bind(job_id)
         .bind(served_models)
         .bind(&group_id)
         .bind(sibling_refs)
@@ -672,18 +710,20 @@ impl Service {
             .await?;
         }
         // The job's attempt ends its slot when no handoff did.
-        if let Some(j) = &a.job_id {
+        if let Some(j) = job_id {
             super::groups::end_job_slot(&mut tx, &task.id, j, self.clock.now()).await?;
         }
         // The actor that records an attempt is the token a worker runs
         // with. A worker may not accept proposed tasks (AB-155), so this
         // applies migration 0014's rule to actors created after it ran.
         // actor-accept allow lifts it until the actor records another
-        // attempt.
-        sqlx::query("UPDATE actors SET can_accept = 0 WHERE id = ? AND can_accept != 0")
-            .bind(&actor.id)
-            .execute(&mut *tx)
-            .await?;
+        // attempt. A role actor's settings are its role's.
+        sqlx::query(
+            "UPDATE actors SET can_accept = 0 WHERE id = ? AND can_accept != 0 AND role IS NULL",
+        )
+        .bind(&actor.id)
+        .execute(&mut *tx)
+        .await?;
         if let Some(b) = &breakdown {
             sqlx::query("INSERT INTO attempt_turns (attempt_id, breakdown) VALUES (?, ?)")
                 .bind(&id)
@@ -699,7 +739,7 @@ impl Service {
             json!({
                 "attempt_id": id,
                 "outcome": a.outcome.as_str(),
-                "agent": a.agent,
+                "agent": actor.recorded_agent(Some(&a.agent)),
                 "content_stored": opted_in,
             }),
         )
@@ -831,6 +871,15 @@ impl Service {
         attempt: &str,
         r: &NewReview,
     ) -> Result<Review> {
+        if let Some(role) = actor.role
+            && !role.policy().can_review
+        {
+            return Err(Error::Forbidden(format!(
+                "{} cannot record reviews: its role {} may not; a lead records them",
+                actor.display,
+                role.as_str()
+            )));
+        }
         let task = self.resolve_task(actor, reference).await?;
         if r.agent
             .as_ref()

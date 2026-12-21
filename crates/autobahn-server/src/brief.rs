@@ -45,6 +45,8 @@ pub struct TaskAck {
     #[serde(serialize_with = "ts::ser_opt")]
     #[schemars(with = "Option<String>")]
     pub lease_expires_at: Option<i64>,
+    /// The session id of the claim that holds the lease.
+    pub lease_session_id: Option<String>,
     #[serde(serialize_with = "ts::ser")]
     #[schemars(with = "String")]
     pub updated_at: i64,
@@ -68,6 +70,7 @@ impl From<Task> for TaskAck {
             labels: t.labels,
             lease_holder: t.lease_holder,
             lease_expires_at: t.lease_expires_at,
+            lease_session_id: t.lease_session_id,
             updated_at: t.updated_at,
             proposed: t.proposed,
             changed: Vec::new(),

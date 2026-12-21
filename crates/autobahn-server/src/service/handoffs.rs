@@ -5,10 +5,10 @@ use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
 use super::groups::{end_job_slot, slot_of_job};
-use super::tasks::{fetch_task, scope};
+use super::tasks::{extend_job_tokens, fetch_task, job_lease_conflict, other_jobs_lease, scope};
 use super::{Service, new_id};
 use crate::error::{Error, Result, after_commit};
-use crate::model::{Actor, AgentInfo, CodeRef, Handoff, NewHandoff, Task, ts};
+use crate::model::{Actor, AgentInfo, CodeRef, Handoff, NewHandoff, Task, session_id, ts};
 use crate::service::projects::normalize_repo;
 use crate::service::tasks::{DEFAULT_LEASE_MINUTES, MINUTE_MS};
 
@@ -172,7 +172,8 @@ async fn fetch_handoff(conn: &mut SqliteConnection, id: &str) -> Result<Handoff>
 }
 
 /// Insert a validated handoff for `task` and record a `handoff_written`
-/// event. The caller checks the lease and owns the transaction.
+/// event. The caller checks the lease and owns the transaction. A handoff
+/// written with a job token is stored with the job's id as its session id.
 ///
 /// The handoff is a group handoff when its author's job is a job of one of
 /// the task's attempt groups: the job is `agent.session_id`, or, when that
@@ -186,7 +187,8 @@ pub(crate) async fn insert_handoff(
     h: &NewHandoff,
     job: Option<&str>,
 ) -> Result<Handoff> {
-    let h = validate(h)?;
+    let mut h = validate(h)?;
+    h.agent = actor.recorded_agent(h.agent.as_ref());
     let id = new_id();
     let code = h.code.as_ref();
     let agent = h.agent.as_ref();
@@ -267,24 +269,31 @@ pub(crate) async fn newest_claim_session(
 /// Whether `actor` made the most recent claim on `task` and nobody holds a
 /// live lease now. This lets a worker whose lease expired (and was possibly
 /// swept) still save its handoff, as long as no one else has claimed the
-/// task since.
+/// task since. A claim made for a dispatched job counts only for a call with
+/// that job's id as its `session`.
 async fn last_claimant_without_successor(
     conn: &mut SqliteConnection,
     task: &Task,
     actor: &Actor,
+    session: Option<&str>,
     now: i64,
 ) -> Result<bool> {
     if task.lease_actor_id.is_some() && task.lease_expires_at.is_some_and(|e| e > now) {
         return Ok(false);
     }
-    let last: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT actor_id FROM events WHERE task_id = ? AND kind = 'task_claimed' \
-         ORDER BY id DESC LIMIT 1",
+    let last: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT actor_id, json_extract(data, '$.agent.session_id') FROM events \
+         WHERE task_id = ? AND kind = 'task_claimed' ORDER BY id DESC LIMIT 1",
     )
     .bind(&task.id)
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(last.flatten().as_deref() == Some(actor.id.as_str()))
+    let Some((claimant, claimed_for)) = last else {
+        return Ok(false);
+    };
+    let claimed_for = session_id(claimed_for.as_deref());
+    let for_a_job = actor.job.is_some() || claimed_for.is_some_and(autobahn_types::is_job_id);
+    Ok(claimant.as_deref() == Some(actor.id.as_str()) && (!for_a_job || claimed_for == session))
 }
 
 impl Service {
@@ -296,9 +305,14 @@ impl Service {
         reference: &str,
         handoff: &NewHandoff,
     ) -> Result<Handoff> {
+        let named = handoff.agent.as_ref().and_then(|a| a.session_id.as_deref());
+        actor.refuse_job_worker("write_handoff")?;
+        actor.check_job_id(named)?;
+        let session = actor.call_session(named);
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let task = fetch_task(&mut tx, &id).await?;
+        actor.check_job_task(&task)?;
         if matches!(task.state.as_str(), "done" | "canceled") {
             return Err(Error::Conflict(format!(
                 "{} is {}; a closed task takes no handoff. Reopen it with update_task",
@@ -308,6 +322,9 @@ impl Service {
         let now = self.clock.now();
         let holds = task.lease_actor_id.as_deref() == Some(actor.id.as_str())
             && task.lease_expires_at.is_some_and(|e| e > now);
+        if holds && other_jobs_lease(&task, actor, session) {
+            return Err(job_lease_conflict(&task, session));
+        }
         if holds {
             sqlx::query(
                 "UPDATE tasks SET lease_expires_at = MAX(lease_expires_at, ?) WHERE id = ?",
@@ -316,9 +333,11 @@ impl Service {
             .bind(&id)
             .execute(&mut *tx)
             .await?;
-        } else if !last_claimant_without_successor(&mut tx, &task, actor, now).await? {
+            extend_job_tokens(&mut tx, &id).await?;
+        } else if !last_claimant_without_successor(&mut tx, &task, actor, session, now).await? {
             return Err(Error::Conflict(format!(
-                "you do not hold the lease on {} and were not its last holder; claim_task first",
+                "you do not hold the lease on {} and were not its last holder (a dispatched \
+                 job's lease needs that job's id as agent.session_id); claim_task first",
                 task.reference
             )));
         }
@@ -331,7 +350,7 @@ impl Service {
         // A handoff naming a group's job ends the job's slot. One that only
         // the claim ties to the job does not: it may be a stray checkpoint
         // made while the job runs.
-        if let Some(job) = handoff.agent.as_ref().and_then(|a| a.session_id.as_deref()) {
+        if let Some(job) = actor.token_job().or(named) {
             end_job_slot(&mut tx, &task.id, job, now).await?;
         }
         tx.commit().await?;

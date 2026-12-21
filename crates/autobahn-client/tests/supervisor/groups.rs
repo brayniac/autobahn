@@ -863,6 +863,11 @@ async fn an_interrupted_dispatch_returns_its_slot() {
 /// An older client that settles an interrupted dispatch of a group job
 /// releases with neither `job` nor `job_outcome` and drops `group` from
 /// state.json. The slot returns to `planned`, and this client goes on.
+///
+/// This covers only a lease taken before the server's migration 0027. On a
+/// later one the server refuses such a release, which clients up to 0.1.27
+/// make: it names no job (CHANGELOG.md, the upgrade notes for that
+/// migration).
 #[tokio::test]
 async fn an_older_client_settling_a_group_dispatch_returns_the_slot() {
     let s = setup().await;
@@ -876,6 +881,7 @@ async fn an_older_client_settling_a_group_dispatch_returns_the_slot() {
     let id = only_job(&s);
     let mut st = state(&s, &id);
     let g = st["group"].as_str().unwrap().to_string();
+    leases_without_session(&s).await;
     let _: Value = worker_tracker(&s)
         .call(
             "release_task",

@@ -15,13 +15,15 @@ use super::projects::{ProjectRef, push_key_match, refuse_merged};
 use super::workstreams::{normalize_labels, normalize_slug, set_labels};
 use super::{EventScope, OPEN_PROPOSED, Service, fts_query, new_id, push_visible};
 use crate::error::{Error, Result};
-use crate::model::{Actor, AgentInfo, JobOutcome, NewHandoff, Task, TaskDetail, TaskState, ts};
+use crate::model::{
+    Actor, AgentInfo, JobOutcome, NewHandoff, Task, TaskDetail, TaskState, session_id, ts,
+};
 
 const TASK_SELECT: &str = "SELECT p.key || '-' || t.number AS ref, t.id, t.project_id, p.customer_id, \
     p.key AS project, t.title, t.body, t.acceptance, t.state, t.priority, \
     an.display AS assignee, w.slug AS workstream, \
     (SELECT json_group_array(label) FROM (SELECT label FROM task_labels l WHERE l.task_id = t.id ORDER BY label)) AS labels, \
-    ln.display AS lease_holder, t.lease_actor_id, t.lease_expires_at, \
+    ln.display AS lease_holder, t.lease_actor_id, t.lease_expires_at, t.lease_session_id, \
     cn.display AS created_by, t.proposed, t.created_at, t.updated_at \
     FROM tasks t JOIN projects p ON p.id = t.project_id \
     LEFT JOIN actor_names an ON an.id = t.assignee_actor_id \
@@ -35,8 +37,7 @@ const MAX_LEASE_MINUTES: i64 = 8 * 60;
 pub(crate) const MINUTE_MS: i64 = 60_000;
 
 /// Assignments that end a lease, after another one in an `UPDATE tasks`.
-const LEASE_CLEARED: &str =
-    ", lease_actor_id = NULL, lease_expires_at = NULL, lease_suppress_memories = 0";
+const LEASE_CLEARED: &str = ", lease_actor_id = NULL, lease_expires_at = NULL, lease_session_id = NULL, lease_suppress_memories = 0";
 
 #[derive(Debug, Default, Clone)]
 pub struct NewTask {
@@ -319,14 +320,76 @@ fn foreign_lease(task: &Task, actor: &Actor, now: i64) -> Option<String> {
     }
 }
 
+/// Move the expiry of the unrevoked tokens of the job that holds `task_id`'s
+/// lease to the lease's, if that is later. Run in every transaction that sets
+/// or extends a lease, whoever made the call, so a job's worker token stays
+/// valid while only its supervisor renews.
+pub(crate) async fn extend_job_tokens(conn: &mut SqliteConnection, task_id: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE tokens SET expires_at = MAX(tokens.expires_at, t.lease_expires_at) \
+         FROM tasks t WHERE t.id = ?1 AND tokens.task_id = t.id \
+         AND tokens.job_id = t.lease_session_id AND tokens.actor_id = t.lease_actor_id \
+         AND tokens.revoked_at IS NULL AND t.lease_expires_at IS NOT NULL",
+    )
+    .bind(task_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The error for a call on a job's lease by the lease's actor with another
+/// job's or session's id, or with none.
+pub(crate) fn job_lease_conflict(task: &Task, session: Option<&str>) -> Error {
+    Error::Conflict(format!(
+        "the lease on {} is held for {}, and this call is from {}",
+        task.reference,
+        match &task.lease_session_id {
+            Some(s) if autobahn_types::is_job_id(s) => format!("job {s}"),
+            Some(s) => format!("session {s}"),
+            None => "no session".into(),
+        },
+        match session {
+            Some(s) => format!("session {s}"),
+            None => "a caller that gave no session id".into(),
+        }
+    ))
+}
+
+/// Whether a call by the lease's own actor with `session` is for another job
+/// than the lease. A lease that is no job's is any session's of its actor,
+/// except for a job token, which acts only on its own job's lease.
+pub(crate) fn other_jobs_lease(task: &Task, actor: &Actor, session: Option<&str>) -> bool {
+    (actor.job.is_some() || task.lease_job().is_some())
+        && task.lease_session_id.as_deref() != session
+}
+
 /// Whether a claim by `actor` continues a lease of theirs that hides memories.
 /// The sweeper clears an expired lease's holder and keeps its flag, so then
 /// the holder is the actor of the newest claim.
+///
+/// For a job token the lease must also be the job's: every job of a role has
+/// the role's one actor.
 async fn memories_stay_suppressed(
     conn: &mut SqliteConnection,
     task_id: &str,
     actor: &Actor,
 ) -> Result<bool> {
+    if let Some(job) = actor.token_job() {
+        return Ok(sqlx::query_scalar(
+            "SELECT t.lease_suppress_memories = 1 AND CASE \
+             WHEN t.lease_actor_id IS NOT NULL \
+             THEN t.lease_actor_id = ?2 AND t.lease_session_id IS ?3 \
+             ELSE COALESCE((SELECT e.actor_id = ?2 \
+              AND json_extract(e.data, '$.agent.session_id') IS ?3 FROM events e \
+              WHERE e.task_id = t.id AND e.kind = 'task_claimed' \
+              ORDER BY e.id DESC LIMIT 1), 0) END FROM tasks t WHERE t.id = ?1",
+        )
+        .bind(task_id)
+        .bind(&actor.id)
+        .bind(job)
+        .fetch_one(conn)
+        .await?);
+    }
     Ok(sqlx::query_scalar(
         "SELECT t.lease_suppress_memories = 1 AND ?2 IS COALESCE(t.lease_actor_id, \
          (SELECT e.actor_id FROM events e WHERE e.task_id = t.id AND e.kind = 'task_claimed' \
@@ -522,6 +585,7 @@ impl Service {
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
+        actor.check_job_task(&before)?;
         let now = self.clock.now();
         let overridden = foreign_lease(&before, actor, now);
         let held = actor.is_held();
@@ -920,6 +984,11 @@ impl Service {
             group,
             suppress_memories,
         } = *options;
+        actor.refuse_job_worker("claim_task")?;
+        actor.check_job_id(agent.and_then(|a| a.session_id.as_deref()))?;
+        let agent = actor.recorded_agent(agent);
+        let agent = agent.as_ref();
+        let lease_session = session_id(agent.and_then(|a| a.session_id.as_deref()));
         let session = match group {
             None => None,
             Some(_) => {
@@ -954,6 +1023,7 @@ impl Service {
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
+        actor.check_job_task(&before)?;
         if before.proposed {
             return Err(proposed_conflict(&before));
         }
@@ -969,12 +1039,19 @@ impl Service {
             }
         };
         let now = self.clock.now();
+        if before.lease_actor_id.as_deref() == Some(actor.id.as_str())
+            && before.lease_expires_at.is_some_and(|e| e > now)
+            && before.lease_job().is_some_and(|j| lease_session != Some(j))
+        {
+            return Err(job_lease_conflict(&before, lease_session));
+        }
         let suppress = suppress_memories || memories_stay_suppressed(&mut tx, &id, actor).await?;
         let n = sqlx::query(
             "UPDATE tasks SET lease_actor_id = ?1, lease_expires_at = ?2, assignee_actor_id = ?1, \
              in_progress_from = CASE WHEN state IN ('backlog', 'ready', 'review') THEN state ELSE in_progress_from END, \
              state = CASE WHEN state IN ('backlog', 'ready', 'review') THEN 'in_progress' ELSE state END, \
-             updated_at = MAX(updated_at, ?3), lease_suppress_memories = ?5 \
+             updated_at = MAX(updated_at, ?3), lease_suppress_memories = ?5, \
+             lease_session_id = ?6 \
              WHERE id = ?4 AND state NOT IN ('done', 'canceled') \
              AND (lease_actor_id IS NULL OR lease_expires_at <= ?3 OR lease_actor_id = ?1)",
         )
@@ -983,6 +1060,7 @@ impl Service {
         .bind(now)
         .bind(&id)
         .bind(suppress)
+        .bind(lease_session)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -991,6 +1069,7 @@ impl Service {
                 .unwrap_or_else(|| format!("{} is {}", before.reference, before.state));
             return Err(Error::Conflict(reason));
         }
+        extend_job_tokens(&mut tx, &id).await?;
         if let (Some(SlotClaim::First), Some(gc), Some(job)) = (&slot_claim, group, session) {
             fill_slot(&mut tx, &gc.group, gc.slot, job, now).await?;
         }
@@ -1035,6 +1114,17 @@ impl Service {
         // claim_task, which records the claim; progress does not revive it,
         // whether or not the sweeper has run yet.
         let before = fetch_task(&mut tx, &id).await?;
+        actor.check_job_task(&before)?;
+        if actor.job.is_some() && other_jobs_lease(&before, actor, actor.token_job()) {
+            return Err(match before.lease_actor_id {
+                Some(_) => job_lease_conflict(&before, actor.token_job()),
+                None => Error::Conflict(format!(
+                    "job {} holds no lease on {}",
+                    actor.token_job().unwrap_or("?"),
+                    before.reference
+                )),
+            });
+        }
         if before.lease_actor_id.as_deref() == Some(actor.id.as_str())
             && before.lease_expires_at.is_some_and(|e| e <= now)
         {
@@ -1049,6 +1139,7 @@ impl Service {
             .bind(&actor.id)
             .execute(&mut *tx)
             .await?;
+        extend_job_tokens(&mut tx, &id).await?;
         let task = fetch_task(&mut tx, &id).await?;
         self.record(
             &mut tx,
@@ -1097,6 +1188,10 @@ impl Service {
         if let Some(j) = job {
             super::handoffs::check_len("job", j)?;
         }
+        let session = handoff.and_then(|h| h.agent.as_ref()?.session_id.as_deref());
+        actor.refuse_job_worker("release_task")?;
+        actor.check_job_id(job)?;
+        actor.check_job_id(session)?;
         let state = state.unwrap_or(TaskState::Ready);
         if state == TaskState::InProgress {
             return Err(Error::Invalid(
@@ -1106,6 +1201,7 @@ impl Service {
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
+        actor.check_job_task(&before)?;
         if before.proposed {
             return Err(proposed_conflict(&before));
         }
@@ -1146,13 +1242,18 @@ impl Service {
             };
             return Err(Error::Conflict(msg));
         }
+        // A job's lease is released for that job. `force` by a trusted actor
+        // overrides this, as it does another actor's lease.
+        let caller = actor.call_session(job.or(session));
+        if mine && other_jobs_lease(&before, actor, caller) && (!force || actor.is_held()) {
+            return Err(job_lease_conflict(&before, caller));
+        }
         if state == TaskState::Done {
             refuse_done(&mut tx, &before).await?;
         }
         // The releasing job: the first of the `job` field, the handoff's
         // session id and, for the holder, the session of its newest claim
         // that fills a slot of the task's groups.
-        let session = handoff.and_then(|h| h.agent.as_ref()?.session_id.as_deref());
         let claimed = if mine {
             newest_claim_session(&mut tx, &id, &actor.id).await?
         } else {
@@ -1182,7 +1283,7 @@ impl Service {
         }
         sqlx::query(
             "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, \
-             lease_suppress_memories = 0, state = ?1, \
+             lease_session_id = NULL, lease_suppress_memories = 0, state = ?1, \
              assignee_actor_id = CASE WHEN ?1 IN ('ready', 'backlog') THEN NULL ELSE assignee_actor_id END, \
              updated_at = MAX(updated_at, ?2) WHERE id = ?3",
         )
@@ -1228,9 +1329,21 @@ impl Service {
             return Err(Error::Invalid("summary is required".into()));
         }
         validate_agent(agent)?;
+        if let Some(role) = actor.role
+            && !role.policy().can_complete
+        {
+            return Err(Error::Forbidden(format!(
+                "{} cannot complete tasks: its role {} may not, even on a task it holds the \
+                 lease of",
+                actor.display,
+                role.as_str()
+            )));
+        }
+        actor.check_job_id(agent.and_then(|a| a.session_id.as_deref()))?;
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
+        actor.check_job_task(&before)?;
         if before.proposed {
             return Err(proposed_conflict(&before));
         }
@@ -1262,7 +1375,7 @@ impl Service {
         }
         sqlx::query(
             "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, \
-             lease_suppress_memories = 0, state = ?, \
+             lease_session_id = NULL, lease_suppress_memories = 0, state = ?, \
              assignee_actor_id = COALESCE(assignee_actor_id, ?), updated_at = MAX(updated_at, ?) \
              WHERE id = ?",
         )
@@ -1320,6 +1433,7 @@ impl Service {
             // `memories_stay_suppressed`.
             sqlx::query(
                 "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, \
+                 lease_session_id = NULL, \
                  assignee_actor_id = CASE WHEN state = 'in_progress' AND in_progress_from IS NOT 'review' \
                  THEN NULL ELSE assignee_actor_id END, \
                  state = CASE WHEN state != 'in_progress' THEN state \
@@ -1802,7 +1916,7 @@ impl Service {
                     let stamp = next_proposed_updated_at(c.updated_at, now);
                     sqlx::query(concat!(
                         "UPDATE tasks SET proposed = 1, state = 'backlog', updated_at = ?1",
-                        ", lease_actor_id = NULL, lease_expires_at = NULL, lease_suppress_memories = 0",
+                        ", lease_actor_id = NULL, lease_expires_at = NULL, lease_session_id = NULL, lease_suppress_memories = 0",
                         " WHERE id = ?2"
                     ))
                     .bind(stamp)

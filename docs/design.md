@@ -54,8 +54,13 @@ same audit record whichever interface it came through.
   false. Each actor also has `can_claim` (`actors.can_claim`, migration
   0014): whether `claim_task` is open to it. New and existing actors can
   claim; `token-create --no-claim` creates one that cannot, and
-  `actor-claim` changes an existing one.
-- **token**: a bearer token for one actor. Only the SHA-256 hash is stored.
+  `actor-claim` changes an existing one. An actor may have a role
+  (`actors.role`, migration 0027), which decides these settings and who may
+  review and complete; see "Roles and job tokens" below.
+- **token**: a bearer token for one actor. Only the SHA-256 hash is stored. A
+  job token is also bound to one dispatched job, its task and one side of the
+  job, and expires with the job's lease (`tokens.job_id`, `task_id`,
+  `job_side`, `expires_at`, migration 0027).
 - **customer**: the top-level access boundary. A non-admin user sees a customer
   only if they are in `customer_members`.
 - **project**: belongs to one customer. Has a globally unique short `key`
@@ -1779,6 +1784,103 @@ State transitions, by call:
 Leases apply to humans too. Once the web UI accepts writes, it will renew a
 lease while the task is open and assigned to the viewer.
 
+A claim also sets `lease_session_id` (migration 0027), returned with the
+lease: the job id of a claim made with a job token, else the claim's
+`agent.session_id`. autobahn-client's dispatch claims with the job id as the
+session id. A lease whose session id has a job id's form is a job lease, and
+the lease's own actor is refused these calls on it, with a conflict:
+
+- `claim_task` while the lease is live, when the call's session id differs or
+  is missing;
+- `release_task` and `write_handoff`, when the call's session id differs or is
+  missing. The session id of a `release_task` is its `job`, else its
+  handoff's `agent.session_id`. `force` by a trusted actor overrides this;
+- `write_handoff` after the lease ended, by the actor that last claimed the
+  task, when that claim was a job's and the call's session id is not its id;
+- `record_attempt`, while the actor holds the lease, for a job that neither
+  holds it nor has claimed the task (a forbidden error).
+
+`log_progress` and `complete_task` have no session rule without a job token.
+A lease taken with any other session id, or with none, is any session's of
+its actor, so a lead's `pickup` from a new session renews it.
+
+A lease taken before migration 0027 has no session id, so while it is live any
+session of its actor may claim, release or write a handoff on it. Its next
+claim sets the session id. If it lapses first, the rule for a `write_handoff`
+after the lease ended applies to it too: that rule reads the session id from
+the last `task_claimed` event, which was recorded before the migration as
+well. A handoff that does not name the job that claimed is then refused.
+
+## Roles and job tokens
+
+This is the server's half of stage 1 of "Factory roles" (AB-2239).
+autobahn-client does not use it yet (AB-1284). The rules and their reasons are
+in "Tokens and authorization by role"; this section says what is built.
+
+Roles. `service/roles.rs` holds the table of what each role may do.
+`autobahn-admin token-create HANDLE --agent NAME --role ROLE` creates an actor
+with a role and prints a role token, and `actor-role HANDLE [--agent NAME]
+ROLE` sets the role of an existing actor. Both write the role's row into
+`intake`, `can_accept`, `can_claim` and `files_flags`. `actor-intake`,
+`actor-accept`, `actor-claim` and `actor-flags` refuse an actor with a role,
+and `record_attempt` does not change its `can_accept`. `actor-role ... none`
+clears the role and leaves the settings as they are. A change of role revokes
+the actor's job tokens. `review_attempt` and `complete_task` are refused to a
+role that does not have them, `complete_task` also when the actor holds the
+lease. A token whose actor has a stored role the server does not know is
+refused. An actor with no role has only its own `intake`, `can_accept`,
+`can_claim` and `files_flags` settings, and none of these checks by role
+applies to it.
+
+Job tokens. `mint_job_token` takes a task and a job id and returns a
+supervisor token and a worker token of the calling role token's actor. Called
+again for the same job, it revokes the supervisor token, returns a new one
+and returns `worker_token` null, because only the hash of the worker's is
+stored; the worker token's expiry is left alone. `revoke_job_token` revokes
+the job's tokens and returns how many; it takes the job's supervisor token or
+a role token of the same user and role. The role token of a role that runs
+jobs (each role except `lead` and `researcher`) may call only `whoami` and
+these two tools, and `GET /api/me`; every other tool and `/api` route refuses
+it. For tools the check is in `Mcp::call_tool`, against a list of the three
+names, before the arguments are parsed. `lead` and `researcher` tokens cannot
+mint.
+
+Expiry. A new job token expires at the later of 30 minutes from now and the
+end of the job's live lease. `claim_task`, `log_progress` and `write_handoff`
+move the expiry of the job's unrevoked tokens forward to the lease's, in the
+same transaction, whichever side called. `token-list` shows the expiry and
+leaves an expired token out unless `--all` is given. The next claim by the
+token's job makes an expired token valid again, so `token-revoke` still takes
+its id or label.
+
+Changes of role. `mint_job_token` and `revoke_job_token` read the caller's
+role and token again in their write transaction, and refuse if `actor-role`
+changed the role or the token was revoked since the request authenticated.
+`authenticate` also refuses a job token whose actor's present role runs no
+jobs.
+
+Binding. With a job token:
+
+- `claim_task`, `log_progress`, `release_task`, `write_handoff`,
+  `update_task`, `record_attempt`, `complete_task` and `write_memory` are
+  refused for a task that is not the token's, and `add_group_jobs` and
+  `abandon_group` for a group of another task, whoever created the group.
+  Reads of other tasks are allowed;
+- a `job`, `job_id`, `idempotency_key` or `agent.session_id` that is another
+  job's id is refused. One that does not have a job id's form (an agent's own
+  session id), or none, is replaced by the token's job id in the lease, the
+  claim and attempt events and the stored handoff. `record_attempt` also
+  stores the token's job id as the attempt's `job_id`;
+- `log_progress` is refused unless the job holds the task's lease, so also
+  after the lease was released or swept;
+- the worker's token is refused `claim_task`, `release_task`,
+  `write_handoff`, `record_attempt` and `revoke_job_token`;
+- `suppress_memories` hides memories from the job that claimed with it, and
+  from no other job of the role.
+
+`whoami` reports the token's `job_id`, `task` (the reference), `task_id` (the
+internal id) and `job_side` under `actor`, and the actor's `role`.
+
 ## Intake gate
 
 Agents the owner did not start (a paper finder, the maintainer's triage
@@ -1857,7 +1959,9 @@ it.
   its first recorded attempt (it can still accept during that first run).
   `actor-accept HANDLE [--agent NAME] allow|deny` changes an existing
   actor; allow lasts until its next recorded attempt. `whoami` shows
-  `can_accept`.
+  `can_accept`. For an actor with a role the role decides this setting,
+  `can_claim` and the intake setting, and the commands that change them are
+  refused ("Roles and job tokens").
 - `claim_task` is refused, with an error naming the `can_claim` setting,
   for an actor whose `can_claim` is false; autobahn-client's `dispatch` and
   `pickup` return that error. Holding is separate from claiming. A held
@@ -1957,7 +2061,11 @@ models.
   rules for `write_handoff` and `release_task`; the client checks them
   first with `get_task` and `whoami`, so a refused checkpoint pushes
   nothing. If either call fails (the server is unreachable), checkpoint
-  refuses and nothing is committed or pushed.
+  refuses and nothing is committed or pushed. The client's check compares
+  actors only, not the session id a job's lease requires ("Task leases"): a
+  session of the worker's own actor that checkpoints a task a job holds, or
+  held last, commits and pushes, and the server then refuses the handoff.
+  AB-1284 adds the comparison.
 - Refuses before committing if the branch is `main` or `master`, HEAD is
   detached, a merge, cherry-pick, revert, rebase or `git am` is in progress, a
   range cherry-pick or revert has picks left in `.git/sequencer`, or the
@@ -8249,8 +8357,10 @@ blocked list; that is the lead's view of what is waiting on the lab.
 Design for AB-1237: who does which kind of work, what each may touch, how its
 spend is recorded, and how its results are measured. Revised in AB-1282 to the
 owner's answers of 2026-12-18 ("Owner answers (2026-12-18)" at the end of this
-section). Status: decided, not implemented. Nothing in this section describes
-current behaviour unless it cites the code that does it. Journal:
+section). Status: decided. The server's half of rollout stage 1 is implemented
+("Roles and job tokens" describes it); the client's half (AB-1284) and the
+later stages are not. Nothing else in this section describes current behaviour
+unless it cites the code that does it. Journal:
 `docs/journal/2026-12-17-factory-roles.md`.
 
 ### Why
@@ -14169,7 +14279,8 @@ a copy of a live database rather than the live file.
 
 | Tool | Purpose |
 |---|---|
-| `whoami` | The calling actor and the customers it can see. |
+| `whoami` | The calling actor, with its role and, for a job token, its job, and the customers it can see. |
+| `mint_job_token`, `revoke_job_token` | Issue and revoke a dispatched job's supervisor and worker tokens. See "Roles and job tokens". |
 | `list_projects` | Projects visible to the caller, with open task counts. |
 | `project_brief` | One call for orientation: summary, open tasks, their refs grouped by workstream (paused workstreams separately), recent events, doc index, the shared memories that apply. `detail` brief (default) or full. |
 | `create_customer`, `create_project`, `update_project` | Setup. `create_customer` is admin-only. `update_project` sets `repos`, the GitHub repositories the maintainer sweeps. Writes are refused for held actors; see "Intake gate". |
@@ -14200,7 +14311,7 @@ Write tools return an acknowledgement and never the text the caller sent:
 
 | Tool | Result |
 |---|---|
-| `create_task`, `complete_task`, `accept_task` | `ref`, `project`, `title`, `state`, `priority`, `assignee`, `workstream`, `labels`, `lease_holder`, `lease_expires_at`, `updated_at`, `proposed`. No `body`, no `acceptance`. |
+| `create_task`, `complete_task`, `accept_task` | `ref`, `project`, `title`, `state`, `priority`, `assignee`, `workstream`, `labels`, `lease_holder`, `lease_expires_at`, `lease_session_id`, `updated_at`, `proposed`. No `body`, no `acceptance`. |
 | `update_task` | The same, and `changed`: the names of the fields the call set. |
 | `write_handoff` | `id`, `task`, `author`, `code`, `agent`, `created_at`. No `body`. |
 | `select_attempt` | `id`, `group`, `task`, `chosen`, `ranking`, `handoff_id`, `task_state`, `created_at`. No reason. |

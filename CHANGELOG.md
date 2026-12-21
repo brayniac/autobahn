@@ -7,6 +7,81 @@ package when that version is new.
 
 ## Unreleased
 
+### Upgrading from 0.1.34
+
+- Back up the server's database first, with the backup snippet under
+  "Upgrading from 0.1.25" below and `v=0.1.34`. This release adds migration
+  0027. On the migrated database a 0.1.34 `autobahn-server` refuses to start,
+  `serve` and every `autobahn-admin` command included, so going back needs
+  the backup and the rollback snippet there, also with `v=0.1.34`.
+- To go back without losing what was written since the upgrade, stop the
+  service, run this on the database as root with sqlite3, and install 0.1.34.
+  It deletes the job tokens, which 0.1.34 would accept with no expiry and no
+  limit to their job. Actors that had a role keep the settings it gave them,
+  but 0.1.34 does not check the role, so revoke their tokens too if they
+  should not be used.
+
+  ```sql
+  BEGIN;
+  DELETE FROM tokens WHERE job_id IS NOT NULL;
+  DROP INDEX tokens_job_side;
+  ALTER TABLE tokens DROP COLUMN job_id;
+  ALTER TABLE tokens DROP COLUMN task_id;
+  ALTER TABLE tokens DROP COLUMN job_side;
+  ALTER TABLE tokens DROP COLUMN expires_at;
+  ALTER TABLE actors DROP COLUMN role;
+  ALTER TABLE tasks DROP COLUMN lease_session_id;
+  DELETE FROM _sqlx_migrations WHERE version = 27;
+  COMMIT;
+  ```
+
+- Dispatch, `pickup`, `checkpoint` and `complete` of clients of 0.1.28 and
+  later work with the new server, with one case to avoid: a session that uses
+  the worker's own token and calls `checkpoint` on a task that one of that
+  worker's jobs holds, or held last, commits and pushes, and the server then
+  refuses the handoff.
+- A client older than 0.1.28 does not name the job when it releases a job
+  that has no handoff (a job canceled while queued), so the server refuses
+  the release and the task stays leased until the lease ends. Upgrade such a
+  client first.
+
+### Added
+
+- autobahn-server: an actor can have a role, which decides its intake, accept,
+  claim and flags settings and whether it may record reviews and complete
+  tasks. Set it with `autobahn-admin token-create --role ROLE` or
+  `actor-role HANDLE [--agent NAME] ROLE|none`; the commands that change one
+  setting refuse an actor with a role. `whoami` shows `role`. Existing actors
+  have none and keep their settings (AB-2239).
+- autobahn-server: tools `mint_job_token` and `revoke_job_token`. A role's
+  token issues two short-lived tokens for one dispatched job, for its
+  supervisor and its worker, which expire with the job's lease. On any other
+  task they are refused `claim_task`, `log_progress`, `release_task`,
+  `write_handoff`, `update_task`, `record_attempt`, `complete_task`,
+  `write_memory`, `add_group_jobs` and `abandon_group`. A call that names
+  another job in `job`, `job_id`, `idempotency_key` or `agent.session_id` is
+  refused. Reading other tasks is allowed. The worker's token is
+  also refused `claim_task`, `release_task`, `write_handoff`,
+  `record_attempt` and `revoke_job_token` on its own task. `whoami` shows the
+  token's `job_id`, `task`, `task_id` and `job_side`. autobahn-client does
+  not use them yet (AB-2239).
+
+### Changed
+
+- autobahn-server: a task's lease records the session id it was claimed with,
+  returned as `lease_session_id`. A lease held for a dispatched job now
+  refuses a `claim_task`, `release_task` or `write_handoff` by the same actor
+  that names another session or none, which used to renew, release or write
+  over the running job's lease. `release_task` with `force` by a trusted
+  actor still works, and a lease taken by `pickup` is still renewed from any
+  session. After a job's lease lapses, `write_handoff` by the actor that held
+  it also has to name the job in `agent.session_id`. While an actor holds a
+  job's lease, its `record_attempt` is refused unless `job_id` is that job or
+  one that has claimed the task (AB-2239).
+- autobahn-server: `token-list` has a new column `expires`, before `revoked`.
+  It is `-` for every token but a job's. An expired token is listed only with
+  `--all` (AB-2239).
+
 ## 0.1.34 - 2026-12-21
 
 autobahn-client changes in this release, and autobahn-skills goes to 0.4.16
