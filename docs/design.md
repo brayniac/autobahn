@@ -11057,8 +11057,9 @@ only for the commands its shell tool runs, so either one in the client's
 environment was not set by the current session, and the client reads
 neither (AB-2241). A `CLAUDE_CODE_SESSION_ID` there can be inherited too,
 from the Claude Code session whose shell started pi. The client does not
-default to it when `PI_CODING_AGENT`, which pi sets for its children, is set
-and the call carries no Claude Code tool-use id. A call with no session id
+default to it when it runs with `--agent pi`, or when `PI_CODING_AGENT`,
+which pi sets for its children, is set and the call carries no Claude Code
+tool-use id. A call with no session id
 and no default fails, and the error says to run `echo $PI_SESSION_ID` with
 the shell tool. The tool finds
 `<profile>/projects/*/<session id>.jsonl` and, when the profile holds no
@@ -11070,8 +11071,8 @@ candidate whose session header names another id is dropped, and several
 matches are an error. A session stored elsewhere with pi's `--session-dir`
 or `sessionDir` setting is not found, because the client cannot see either;
 the error names the directories searched and says to set
-`PI_CODING_AGENT_SESSION_DIR` in the client's `mcp.json` entry. It asks the server for the
-session's mark with `lead_usage_mark` (the latest `ended_at` of the
+`PI_CODING_AGENT_SESSION_DIR` in the client's `mcp.json` entry. It asks the
+server for the session's mark with `lead_usage_mark` (the latest `ended_at` of the
 session's windows, in any project), reads the transcript a line at a time,
 and keeps the main-thread `assistant` messages whose first line's
 `timestamp` is after the mark (`autobahn_types::lead`). A message is a
@@ -11082,7 +11083,8 @@ and the usage under `message.usage` (`input`, `output`, `cacheRead`,
 `cacheWrite`, `cost.total`), mapped onto the same windows. pi starts a
 forked session's file with copies of the parent's lines, under the same ids
 and times, and a header that names `parentSession` and has the time of the
-fork; only messages after that time are kept.
+fork; only messages after that time are kept. The copied messages count when
+the parent session is recorded.
 The windows go to the
 server's `record_lead_usage` in one call (at most 732; later days wait for
 the next call). The cost is notional, from the list
@@ -11140,7 +11142,7 @@ then that session's; the result names the session recorded in
 in `default_session`, and the background timer moves from the default to the
 session recorded. With no tool-use id in the request, or no transcript or
 several holding it, the call records the default and the note says which
-case it was. A transcript is never taken for being newer: two Claude Code
+case it was; under pi there is no default and the call fails. A transcript is never taken for being newer: two Claude Code
 sessions open in one directory are common, and the newer one need not be
 the caller. The lead-resume
 skill calls the tool at the start of a lead session and the lead-suspend

@@ -1079,6 +1079,26 @@ async fn the_mcp_tool_does_not_default_to_an_inherited_pi_session_id() {
     let text = r["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("echo $PI_SESSION_ID"), "{text}");
 
+    // Nor for a client registered for pi, without PI_CODING_AGENT.
+    let r = mcp_stdio_calls_as(
+        "pi",
+        client.tracker.base(),
+        &tok,
+        tmp.path(),
+        &[
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CLAUDE_CONFIG_DIR", profile.to_str().unwrap()),
+            ("CLAUDE_CODE_SESSION_ID", "lead-1"),
+        ],
+        &[(
+            "record_lead_usage",
+            serde_json::json!({"project": "WEB"}),
+            None,
+        )],
+    )
+    .remove(0);
+    assert_eq!(r["isError"], true, "{r}");
+
     // A Claude Code started from pi's shell inherits PI_CODING_AGENT; its
     // calls carry a tool-use id, and its own session is the default.
     let r = call(
@@ -1196,6 +1216,18 @@ fn mcp_stdio_calls(
     env: &[(&str, &str)],
     calls: &[(&str, serde_json::Value, Option<serde_json::Value>)],
 ) -> Vec<serde_json::Value> {
+    mcp_stdio_calls_as("claude-code", base, tok, dir, env, calls)
+}
+
+/// As [`mcp_stdio_calls`], with the client registered as `--agent <agent>`.
+fn mcp_stdio_calls_as(
+    agent: &str,
+    base: &str,
+    tok: &str,
+    dir: &std::path::Path,
+    env: &[(&str, &str)],
+    calls: &[(&str, serde_json::Value, Option<serde_json::Value>)],
+) -> Vec<serde_json::Value> {
     use std::process::Stdio;
 
     let state = tempfile::tempdir().unwrap();
@@ -1204,7 +1236,7 @@ fn mcp_stdio_calls(
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_autobahn-client"))
         .args([
             "--agent",
-            "claude-code",
+            agent,
             "--token",
             tok,
             "--server",

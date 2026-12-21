@@ -5,7 +5,7 @@ updated: 2026-12-21
 task: AB-2241
 branch: task/ab-2241
 prs: []
-commits: [9412abca]
+commits: [9412abca, 49f90902]
 ---
 # record_lead_usage under pi needs session_id, and reads custom session dirs
 
@@ -20,7 +20,8 @@ custom session directory has a subdirectory per working directory.
 ## What pi does
 
 Read in the installed pi 1.5.0 (`@earendil-works/pi-coding-agent`) on
-2026-12-21; no pi session was run.
+2026-12-21. The review confirmed the first two points by starting pi with a
+stub MCP server.
 
 - `dist/core/tools/bash.js`, `resolveSpawnContext`, deletes `PI_SESSION_ID`
   and `PI_SESSION_FILE` from the environment and sets them again for the one
@@ -47,10 +48,11 @@ Read in the installed pi 1.5.0 (`@earendil-works/pi-coding-agent`) on
   `find_pi_session_transcript` then looks directly in the directory as well
   as one level down. A miss names the directories searched and says that a
   session stored elsewhere is not found.
-- `mcp.rs` also ignores `CLAUDE_CODE_SESSION_ID` when `PI_CODING_AGENT` is
-  set and the call has no Claude Code tool-use id. The review started pi 1.5.0
-  with a Claude Code session's id in its environment: a call without
-  `session_id` recorded that Claude Code session.
+- `mcp.rs` also ignores `CLAUDE_CODE_SESSION_ID` when the client runs with
+  `--agent pi`, or when `PI_CODING_AGENT` is set and the call has no Claude
+  Code tool-use id. The review found that pi 1.5.0 passes an inherited
+  `CLAUDE_CODE_SESSION_ID` to its MCP servers, and that the client, given that
+  environment and no `session_id`, recorded the Claude Code session.
 - `crates/autobahn-types/src/lead.rs`: a pi session with a `parentSession` is
   counted from its header's time. pi's `forkFrom` and `createBranchedSession`
   copy the parent's entries with their ids and times. The review recorded a
