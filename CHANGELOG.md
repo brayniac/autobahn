@@ -39,9 +39,11 @@ package when that version is new.
   later work with the new server, with one case to avoid: a session that uses
   the worker's own token and calls `checkpoint` on a task that one of that
   worker's jobs holds, or held last, commits and pushes, and the server then
-  refuses the handoff. An older client's release of a job that has no handoff (a job
-  canceled while queued) does not name the job, so the server refuses it and
-  the task stays leased until the lease ends. Upgrade such a client first.
+  refuses the handoff.
+- A client older than 0.1.28 does not name the job when it releases a job
+  that has no handoff (a job canceled while queued), so the server refuses
+  the release and the task stays leased until the lease ends. Upgrade such a
+  client first.
 
 ### Added
 

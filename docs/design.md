@@ -1842,7 +1842,8 @@ a role token of the same user and role. The role token of a role that runs
 jobs (each role except `lead` and `researcher`) may call only `whoami` and
 these two tools, and `GET /api/me`; every other tool and `/api` route refuses
 it. For tools the check is in `Mcp::call_tool`, against a list of the three
-names, before the arguments are parsed. `lead` and `researcher` tokens cannot mint.
+names, before the arguments are parsed. `lead` and `researcher` tokens cannot
+mint.
 
 Expiry. A new job token expires at the later of 30 minutes from now and the
 end of the job's live lease. `claim_task`, `log_progress` and `write_handoff`
@@ -2064,8 +2065,8 @@ models.
   refuses and nothing is committed or pushed. The client's check compares
   actors only, not the session id a job's lease requires ("Task leases"): a
   session of the worker's own actor that checkpoints a task a job holds, or
-  held last, commits and pushes, and the server then refuses the handoff. AB-1284 adds
-  the comparison.
+  held last, commits and pushes, and the server then refuses the handoff.
+  AB-1284 adds the comparison.
 - Refuses before committing if the branch is `main` or `master`, HEAD is
   detached, a merge, cherry-pick, revert, rebase or `git am` is in progress, a
   range cherry-pick or revert has picks left in `.git/sequencer`, or the
