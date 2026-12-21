@@ -1075,7 +1075,10 @@ async fn a_queued_supervisor_recovers_a_dead_role_job_with_the_roles_token() {
         .dispatch_opts("WEB-2", "pi-local", &s.repo, integrator())
         .await
         .unwrap();
-    wait_done(&d, &a, 60).await;
+    // From the state file: this test's client, which has the role's token,
+    // would recover the job itself when asked for it.
+    let st = wait_done_record(s, &a, 60).await;
+    assert_eq!(st["owner"]["kind"], "recovery", "{st}");
     assert_eq!(task(s, "WEB-1").await["task"]["state"], "review");
     r.started(&b.id).await;
     r.go(&b.id);
