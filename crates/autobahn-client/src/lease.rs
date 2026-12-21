@@ -586,6 +586,31 @@ impl Secure {
 mod tests {
     use super::*;
 
+    /// The server's refusals of `log_progress`, as `service/tasks.rs` words
+    /// them, and the same text from something that is not a refusal.
+    #[test]
+    fn lease_refusals_are_read_from_the_servers_words() {
+        let refusal = |m: &str| anyhow::Error::new(crate::tracker::ToolError(m.into()));
+        let expired = [
+            "your lease on WEB-1 expired; claim_task again",
+            "job 19a2b3c4-100-1-0a1b2c3d holds no lease on WEB-1",
+        ];
+        for m in expired {
+            assert!(is_expired_refusal(&refusal(m)), "{m}");
+            assert!(is_lease_refusal(&refusal(m)), "{m}");
+        }
+        let held = "the lease on WEB-1 is held for w (session x), and this call is from w";
+        assert!(!is_expired_refusal(&refusal(held)));
+        assert!(is_lease_refusal(&refusal(held)));
+        for m in expired.iter().chain([&held]) {
+            assert!(
+                !is_lease_refusal(&anyhow::anyhow!("{m}")),
+                "not a refusal: {m}"
+            );
+        }
+        assert!(!is_lease_refusal(&refusal("task WEB-1 not found")));
+    }
+
     fn ev(id: i64, kind: &str, actor: Option<&str>, data: Value) -> Value {
         json!({ "id": id, "kind": kind, "actor": actor, "data": data })
     }

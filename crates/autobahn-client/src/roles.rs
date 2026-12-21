@@ -1206,6 +1206,18 @@ mod tests {
         assert!(t.refused().contains("Authorization header"));
     }
 
+    /// The client's own `AUTOBAHN_TOKEN`, from its environment, is held.
+    #[test]
+    fn the_clients_own_token_variable_is_held() {
+        let own = "own-env-token-0123456789";
+        let mut t = t(Some(json!({ "command": "lab", "env": { "K": own } })));
+        t.check().unwrap();
+        t.env.push(("AUTOBAHN_TOKEN".into(), own.into()));
+        let e = t.refused();
+        assert!(e.contains("this client's token (AUTOBAHN_TOKEN)"), "{e}");
+        assert!(!e.contains(own), "{e}");
+    }
+
     /// A held value too short to search for refuses the role, an unset
     /// variable does not.
     #[test]
