@@ -7,8 +7,62 @@ package when that version is new.
 
 ## Unreleased
 
+### Upgrading from 0.1.33
+
+- Back up the server's database first, with the backup snippet under
+  "Upgrading from 0.1.25" below and `v=0.1.33`. This release adds migration
+  0027. On the migrated database a 0.1.33 `autobahn-server` refuses to start,
+  `serve` and every `autobahn-admin` command included, so going back needs
+  the backup and the rollback snippet there, also with `v=0.1.33`.
+- To go back without losing what was written since the upgrade, stop the
+  service, run this on the database as root with sqlite3, and install 0.1.33.
+  It deletes the job tokens, which 0.1.33 would accept with no expiry and no
+  limit to their job. Actors that had a role keep the settings it gave them,
+  but 0.1.33 does not check the role, so revoke their tokens too if they
+  should not be used.
+
+  ```sql
+  BEGIN;
+  DELETE FROM tokens WHERE job_id IS NOT NULL;
+  DROP INDEX tokens_job_side;
+  ALTER TABLE tokens DROP COLUMN job_id;
+  ALTER TABLE tokens DROP COLUMN task_id;
+  ALTER TABLE tokens DROP COLUMN job_side;
+  ALTER TABLE tokens DROP COLUMN expires_at;
+  ALTER TABLE actors DROP COLUMN role;
+  ALTER TABLE tasks DROP COLUMN lease_session_id;
+  DELETE FROM _sqlx_migrations WHERE version = 27;
+  COMMIT;
+  ```
+
+- Clients of 0.1.28 and later work with the new server unchanged. An older
+  client's release of a job that has no handoff (a job canceled while queued)
+  does not name the job, so the server refuses it and the task stays leased
+  until the lease ends. Upgrade such a client first.
+
+### Added
+
+- autobahn-server: an actor can have a role, which decides its intake, accept,
+  claim and flags settings and whether it may record reviews and complete
+  tasks. Set it with `autobahn-admin token-create --role ROLE` or
+  `actor-role HANDLE [--agent NAME] ROLE|none`; the commands that change one
+  setting refuse an actor with a role. `whoami` shows `role`. Existing actors
+  have none and keep their settings (AB-2239).
+- autobahn-server: tools `mint_job_token` and `revoke_job_token`. A role's
+  token issues two short-lived tokens for one dispatched job, for its
+  supervisor and its worker. They are refused on any other task or job, and
+  expire with the job's lease. autobahn-client does not use them yet
+  (AB-2239).
+
 ### Changed
 
+- autobahn-server: a task's lease records the session id it was claimed with,
+  returned as `lease_session_id`. A lease held for a dispatched job now
+  refuses a `claim_task`, `release_task` or `write_handoff` by the same actor
+  that names another session or none, which used to renew, release or write
+  over the running job's lease. `release_task` with `force` by a trusted
+  actor still works, and a lease taken by `pickup` is still renewed from any
+  session (AB-2239).
 - An Antigravity (`agy`) session's claim and handoff record the model id, not
   the name agy shows the model. `pickup`, `checkpoint`, `complete` and
   `select_attempt` on a client started with `--agent antigravity` map what the

@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-17
-updated: 2026-12-18
+updated: 2026-12-21
 task: AB-1237
 branch: task/ab-1237
 prs: []
@@ -475,6 +475,10 @@ supervisor-side merge through the `cs` hook script with the canary
 
 ## Left to do
 
+- Stage 1 was split on 2026-12-21: its server half is AB-2239
+  (`2026-12-21-role-and-job-tokens.md`), and AB-1284 keeps the client half,
+  which starts after it. That entry lists the stage's tests AB-1284 has to
+  write.
 - Build the rollout stages, filed on 2026-12-18 UTC as AB tasks in order: stage
   1 AB-1284, 2 AB-1285, 3 AB-1286, 4 AB-1287, 5 AB-1288, 6 AB-1289, 7
   AB-1290, 8 AB-1291, 9 AB-1292 (in the `cs` plugin's repository), 10
