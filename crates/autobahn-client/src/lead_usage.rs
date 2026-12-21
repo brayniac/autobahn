@@ -6,8 +6,9 @@
 //! is `CLAUDE_CONFIG_DIR`, else `~/.claude`. Pi, whose leads this client
 //! also serves, writes to
 //! `<agent dir>/sessions/<cwd slug>/<time>_<session id>.jsonl`, where
-//! `<agent dir>` is `PI_CODING_AGENT_DIR`, else `~/.pi/agent` (AB-2226);
-//! [`PiSessions`] names those places and pi's `PI_SESSION_FILE` hint.
+//! `<agent dir>` is `PI_CODING_AGENT_DIR`, else `~/.pi/agent` (AB-2226),
+//! or directly in `PI_CODING_AGENT_SESSION_DIR` when that is set (AB-2241);
+//! [`PiSessions`] names the directory.
 //! Resolution tries the Claude layout first and the pi layout second, and
 //! the reader the layout selects counts the right line shape. The client
 //! asks the server for
@@ -246,26 +247,29 @@ fn valid_id(id: &str) -> bool {
 }
 
 /// Where pi session files live (AB-2226). Pi writes a session to
-/// `<agent dir>/sessions/<cwd slug>/<time>_<session id>.jsonl` and sets
-/// `PI_SESSION_FILE` and `PI_SESSION_ID` in the environment of the agent
-/// it runs.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// `<agent dir>/sessions/<cwd slug>/<time>_<session id>.jsonl`, or, with a
+/// custom session directory, to `<time>_<session id>.jsonl` directly in it
+/// (`dist/core/session-manager.js`, pi 1.5.0; AB-2241).
+///
+/// A custom directory given with pi's `--session-dir` or its `sessionDir`
+/// setting is not visible to this process, so a session there is not found.
+/// `PI_SESSION_ID` and `PI_SESSION_FILE` are not read: pi sets them for the
+/// commands its shell tool runs, not for the MCP servers it starts, so a
+/// value here was inherited from another pi session.
+#[derive(Debug, Clone, PartialEq)]
 pub struct PiSessions {
-    /// Where to glob for `*_<session id>.jsonl`:
+    /// Where to look for `*_<session id>.jsonl`:
     /// `PI_CODING_AGENT_SESSION_DIR`, else `PI_CODING_AGENT_DIR` joined
-    /// with `sessions`, else `~/.pi/agent/sessions`. `None` when no
-    /// environment variable names one.
-    pub dir: Option<PathBuf>,
-    /// `PI_SESSION_FILE`: the live file of the session this process was
-    /// started in. Only honoured when its file name holds the session id
-    /// being resolved, since one client process can serve several
-    /// sessions over its lifetime.
-    pub hint: Option<PathBuf>,
+    /// with `sessions`, else `~/.pi/agent/sessions`.
+    pub dir: PathBuf,
+    /// Whether `dir` is `PI_CODING_AGENT_SESSION_DIR`: files directly in it
+    /// count then, as well as those one level down.
+    pub custom: bool,
 }
 
 impl PiSessions {
-    /// From this process's environment. `None` when nothing pi-related is
-    /// set, so a pure Claude Code process does no pi lookups.
+    /// From this process's environment. `None` when no variable names a
+    /// directory (`HOME` is unset too).
     pub fn from_env() -> Option<PiSessions> {
         Self::from_env_with(&|k| std::env::var(k).ok())
     }
@@ -273,13 +277,14 @@ impl PiSessions {
     /// As [`PiSessions::from_env`], reading through `get` (empty means
     /// unset), so a test injects an environment of its own.
     pub fn from_env_with(get: &impl Fn(&str) -> Option<String>) -> Option<PiSessions> {
-        let set = |k: &str| get(k).filter(|v| !v.is_empty());
-        let dir = set("PI_CODING_AGENT_SESSION_DIR")
-            .map(PathBuf::from)
-            .or_else(|| set("PI_CODING_AGENT_DIR").map(|d| PathBuf::from(d).join("sessions")))
-            .or_else(|| set("HOME").map(|h| PathBuf::from(h).join(".pi/agent/sessions")));
-        let hint = set("PI_SESSION_FILE").map(PathBuf::from);
-        (dir.is_some() || hint.is_some()).then_some(PiSessions { dir, hint })
+        let set = |k: &str| get(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        if let Some(dir) = set("PI_CODING_AGENT_SESSION_DIR") {
+            return Some(PiSessions { dir, custom: true });
+        }
+        set("PI_CODING_AGENT_DIR")
+            .map(|d| d.join("sessions"))
+            .or_else(|| set("HOME").map(|h| h.join(".pi/agent/sessions")))
+            .map(|dir| PiSessions { dir, custom: false })
     }
 }
 
@@ -315,52 +320,46 @@ fn pi_header_contradicts(path: &Path, session_id: &str) -> bool {
     }
 }
 
-/// The transcript of pi session `session_id` (AB-2226). `PI_SESSION_FILE`
-/// answers when its file name holds that id (a hint for another session
-/// is ignored, so a client that served several sessions does not record
-/// the wrong one); otherwise `dir/*` is globbed for `*_<id>.jsonl`, and a
-/// candidate whose session header names another id is dropped. An error
-/// when none or several are found, as for the Claude layout.
+/// The transcript of pi session `session_id` (AB-2226): the file
+/// `*_<id>.jsonl` one level down in `pi.dir`, or directly in it when it is a
+/// custom session directory. A candidate whose session header names another
+/// id is dropped. An error when none or several are found, as for the
+/// Claude layout.
 pub fn find_pi_session_transcript(pi: &PiSessions, session_id: &str) -> Result<PathBuf> {
     if !valid_id(session_id) {
         bail!("session_id must be 1-64 letters, digits, '-' or '_': {session_id:?}");
     }
-    if let Some(h) = &pi.hint
-        && h.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| pi_name_holds(n, session_id))
-        && h.is_file()
-    {
-        return Ok(h.clone());
-    }
+    let entries = |dir: &Path| std::fs::read_dir(dir).into_iter().flatten().flatten();
     let mut found = Vec::new();
-    if let Some(dir) = &pi.dir {
-        for slug in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            for e in std::fs::read_dir(slug.path())
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
-                let name = e.file_name().into_string().unwrap_or_default();
-                if pi_name_holds(&name, session_id)
-                    && e.path().is_file()
-                    && !pi_header_contradicts(&e.path(), session_id)
-                {
-                    found.push(e.path());
-                }
-            }
+    let mut consider = |e: std::fs::DirEntry| {
+        let name = e.file_name().into_string().unwrap_or_default();
+        let path = e.path();
+        if pi_name_holds(&name, session_id)
+            && path.is_file()
+            && !pi_header_contradicts(&path, session_id)
+        {
+            found.push(path);
+        }
+    };
+    for top in entries(&pi.dir) {
+        entries(&top.path()).for_each(&mut consider);
+        if pi.custom {
+            consider(top);
         }
     }
     match found.as_slice() {
-        [] => bail!(
-            "no pi session transcript *_{session_id}.jsonl under {}",
-            pi.dir
-                .as_deref()
-                .map(|d| d.display().to_string())
-                .unwrap_or_else(|| "(no session dir: PI_CODING_AGENT_SESSION_DIR, \
-                                   PI_CODING_AGENT_DIR and HOME are unset)"
-                    .into())
-        ),
+        [] => {
+            let dir = pi.dir.display();
+            let searched = if pi.custom {
+                format!("in {dir} or {dir}/*")
+            } else {
+                format!("in {dir}/*")
+            };
+            bail!(
+                "no pi session transcript *_{session_id}.jsonl {searched} (a pi session stored \
+                 elsewhere, with --session-dir or the sessionDir setting, is not found)"
+            )
+        }
         [p] => Ok(p.clone()),
         many => bail!(
             "{} pi session transcripts for session {session_id}: {many:?}",
@@ -1170,15 +1169,14 @@ mod tests {
 
     /// A pi-layout session file is found by session id; zero matches and
     /// several matches both error, as for the Claude layout; a candidate
-    /// whose header names another session is dropped; and a hint naming
-    /// another session's id is ignored.
+    /// whose header names another session is dropped.
     #[test]
     fn finds_a_pi_session_transcript_by_session_id() {
         let t = tempfile::tempdir().unwrap();
         let sessions = t.path().join("agent/sessions");
         let pi = PiSessions {
-            dir: Some(sessions.clone()),
-            hint: None,
+            dir: sessions.clone(),
+            custom: false,
         };
         assert!(
             find_pi_session_transcript(&pi, "s-1").is_err(),
@@ -1220,54 +1218,64 @@ mod tests {
         }
     }
 
-    /// `PI_SESSION_FILE` counts only when its file name holds the session
-    /// id asked for: it then answers even outside the sessions directory
-    /// (a dispatched job's trajectory dir) and picks one file out of
-    /// several; when it names another session it is ignored, and the glob
-    /// answers or nothing is found.
+    /// In a custom session directory pi writes the file directly, with no
+    /// subdirectory; a file one level down is found too, the header check
+    /// holds at both levels, and one match at each level is an error
+    /// (AB-2241). In the default directory a file at the top is not a
+    /// session's.
     #[test]
-    fn the_pi_hint_counts_only_when_its_session_id_matches() {
+    fn a_custom_session_dir_holds_transcripts_directly_or_one_level_down() {
         let t = tempfile::tempdir().unwrap();
-        let sessions = t.path().join("sessions");
-        let asked = pi_file(&sessions, "--w--", "2026-12-20T01-00-00-000Z", "s-1", "s-1");
-        // The live file, outside the sessions dir, as a dispatched job
-        // keeps it.
-        let hint = t
-            .path()
-            .join("job/trajectory/2026-12-20T02-00-00-000Z_s-1.jsonl");
-        std::fs::create_dir_all(hint.parent().unwrap()).unwrap();
-        std::fs::write(&hint, "").unwrap();
-        let pi = |hint: Option<PathBuf>| PiSessions {
-            dir: Some(sessions.clone()),
-            hint,
+        let dir = t.path().join("custom");
+        let pi = PiSessions {
+            dir: dir.clone(),
+            custom: true,
         };
-        // Two glob matches, but the hint names the live file.
-        let second = pi_file(&sessions, "--v--", "2026-12-20T03-00-00-000Z", "s-1", "s-1");
+        let time = "2026-12-20T01-00-00-000Z";
+        let direct = pi_file(&dir, "", time, "s-1", "s-1");
+        assert_eq!(find_pi_session_transcript(&pi, "s-1").unwrap(), direct);
+        let below = pi_file(&dir, "--w--", time, "s-2", "s-2");
+        assert_eq!(find_pi_session_transcript(&pi, "s-2").unwrap(), below);
+
+        pi_file(&dir, "", time, "s-3", "other");
+        pi_file(&dir, "--w--", time, "s-3", "other");
+        assert!(find_pi_session_transcript(&pi, "s-3").is_err());
+
+        pi_file(&dir, "--w--", time, "s-1", "s-1");
+        let e = find_pi_session_transcript(&pi, "s-1").unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains("2 pi session transcripts"), "{e}");
+
+        let default = PiSessions {
+            dir: dir.clone(),
+            custom: false,
+        };
         assert_eq!(
-            find_pi_session_transcript(&pi(Some(hint.clone())), "s-1").unwrap(),
-            hint
+            find_pi_session_transcript(&default, "s-2").unwrap(),
+            below,
+            "one level down only"
         );
-        // Without the hint the same lookup has several matches and fails;
-        // with only one match the hint is not needed.
-        std::fs::remove_file(&second).unwrap();
-        assert_eq!(find_pi_session_transcript(&pi(None), "s-1").unwrap(), asked);
-        // A hint naming another session is ignored: the glob answers.
-        let other = t.path().join("2026-12-20T04-00-00-000Z_s-9.jsonl");
-        std::fs::write(&other, "").unwrap();
-        assert_eq!(
-            find_pi_session_transcript(&pi(Some(other.clone())), "s-1").unwrap(),
-            asked
-        );
-        // ... and does not stand in for a session with no file at all.
-        assert!(find_pi_session_transcript(&pi(Some(other)), "s-5").is_err());
-        // A hint whose file does not exist is ignored too.
-        assert!(
-            find_pi_session_transcript(
-                &pi(Some(t.path().join("2026-12-20T05-00-00-000Z_s-5.jsonl"))),
-                "s-5",
-            )
-            .is_err()
-        );
+        pi_file(&dir, "", time, "s-4", "s-4");
+        assert!(find_pi_session_transcript(&default, "s-4").is_err());
+    }
+
+    /// A miss names each directory searched and says which sessions are not
+    /// found (AB-2241).
+    #[test]
+    fn a_pi_miss_names_the_directories_searched() {
+        let miss = |custom| {
+            let pi = PiSessions {
+                dir: "/no/such".into(),
+                custom,
+            };
+            format!("{:#}", find_pi_session_transcript(&pi, "s-1").unwrap_err())
+        };
+        let e = miss(true);
+        assert!(e.contains("in /no/such or /no/such/* "), "{e}");
+        assert!(e.contains("--session-dir"), "{e}");
+        assert!(e.contains("sessionDir setting"), "{e}");
+        let e = miss(false);
+        assert!(e.contains("in /no/such/* "), "{e}");
     }
 
     #[test]
@@ -1280,41 +1288,30 @@ mod tests {
                     .map(|(_, v)| v.to_string())
             })
         };
-        assert_eq!(env(&[]), None, "a plain Claude Code process");
+        let at = |dir: &str, custom| {
+            Some(PiSessions {
+                dir: dir.into(),
+                custom,
+            })
+        };
+        assert_eq!(env(&[]), None);
         assert_eq!(
             env(&[
                 ("PI_CODING_AGENT_SESSION_DIR", "/s"),
                 ("PI_CODING_AGENT_DIR", "/a"),
                 ("HOME", "/h"),
             ]),
-            Some(PiSessions {
-                dir: Some("/s".into()),
-                hint: None,
-            }),
+            at("/s", true),
             "the session-dir override wins"
         );
         assert_eq!(
             env(&[("PI_CODING_AGENT_DIR", "/a"), ("HOME", "/h")]),
-            Some(PiSessions {
-                dir: Some("/a/sessions".into()),
-                hint: None,
-            })
+            at("/a/sessions", false)
         );
         assert_eq!(
-            env(&[("HOME", "/h")]),
-            Some(PiSessions {
-                dir: Some("/h/.pi/agent/sessions".into()),
-                hint: None,
-            }),
-            "pi's default agent dir"
-        );
-        // An empty value is unset, and a hint alone is enough.
-        assert_eq!(
-            env(&[("HOME", ""), ("PI_SESSION_FILE", "/f")]),
-            Some(PiSessions {
-                dir: None,
-                hint: Some("/f".into()),
-            })
+            env(&[("PI_CODING_AGENT_SESSION_DIR", ""), ("HOME", "/h")]),
+            at("/h/.pi/agent/sessions", false),
+            "an empty value is unset; pi's default agent dir"
         );
     }
 
@@ -1361,8 +1358,8 @@ mod tests {
         let profile = t.path().join("profile");
         let sessions = t.path().join("agent/sessions");
         let pi = PiSessions {
-            dir: Some(sessions.clone()),
-            hint: None,
+            dir: sessions.clone(),
+            custom: false,
         };
         // No profile at all (a pi lead whose ~/.claude does not exist):
         // the pi file resolves, marked as pi.
