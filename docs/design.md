@@ -8733,11 +8733,13 @@ relative path, or with more than one value, or passes, before any `--`, in the
 `--flag value` or `--flag=value` form:
 
 - `--plugin-dir` or `--plugin-url`, which load a plugin and its MCP servers;
-- `--agents`, as JSON or a file: an agent's `mcpServers` start under
-  `--strict-mcp-config` once the agent runs (Claude Code 2.1.353, init event
-  `source: "agent"`). A project's `.claude/agents/*.md` with `mcpServers` did
-  not start a server under that flag (one run), so dispatch does not read
-  them;
+- `--agents`, as JSON or a file: with `--agent` naming one of them, its
+  `mcpServers` start under `--strict-mcp-config` (Claude Code 2.1.353 and
+  2.1.354, init event `source: "agent"`). An agent in a project's
+  `.claude/agents/*.md` with `mcpServers`, named by `--agent`, started no
+  server with or without the flag in a run with no model request (2.1.354),
+  so whether its servers start once the agent runs is not known. Dispatch
+  does not read those files;
 - `--settings`, as JSON or a file: a settings object's `env` reaches the MCP
   servers Claude Code starts, which gets around both the refused
   `AUTOBAHN_` names and the held-token check below.
