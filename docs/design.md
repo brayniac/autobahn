@@ -11054,10 +11054,13 @@ key and a session id, defaulting to `CLAUDE_CODE_SESSION_ID`, which Claude
 Code sets in the environment of the MCP servers it starts. Under pi the
 session id must be passed: pi sets `PI_SESSION_ID` and `PI_SESSION_FILE`
 only for the commands its shell tool runs, so either one in the client's
-environment was inherited from another pi session, and the client reads
-neither (AB-2241). A call with no session id and no
-`CLAUDE_CODE_SESSION_ID` fails, and the error says to run
-`echo $PI_SESSION_ID` with the shell tool. The tool finds
+environment was not set by the current session, and the client reads
+neither (AB-2241). A `CLAUDE_CODE_SESSION_ID` there can be inherited too,
+from the Claude Code session whose shell started pi. The client does not
+default to it when `PI_CODING_AGENT`, which pi sets for its children, is set
+and the call carries no Claude Code tool-use id. A call with no session id
+and no default fails, and the error says to run `echo $PI_SESSION_ID` with
+the shell tool. The tool finds
 `<profile>/projects/*/<session id>.jsonl` and, when the profile holds no
 such file, the pi session file `*_<session id>.jsonl`. When
 `PI_CODING_AGENT_SESSION_DIR` is set, it looks directly in that directory,
@@ -11066,7 +11069,8 @@ down in `$PI_CODING_AGENT_DIR/sessions`, else `~/.pi/agent/sessions`. A
 candidate whose session header names another id is dropped, and several
 matches are an error. A session stored elsewhere with pi's `--session-dir`
 or `sessionDir` setting is not found, because the client cannot see either;
-the error names the directories searched. It asks the server for the
+the error names the directories searched and says to set
+`PI_CODING_AGENT_SESSION_DIR` in the client's `mcp.json` entry. It asks the server for the
 session's mark with `lead_usage_mark` (the latest `ended_at` of the
 session's windows, in any project), reads the transcript a line at a time,
 and keeps the main-thread `assistant` messages whose first line's
@@ -11075,7 +11079,10 @@ distinct `message.id`; lines with `isSidechain: true` and messages whose
 model starts with `<` (`<synthetic>`) are skipped. A pi transcript's
 assistant lines are `"type":"message"` with `message.role` `assistant`
 and the usage under `message.usage` (`input`, `output`, `cacheRead`,
-`cacheWrite`, `cost.total`), mapped onto the same windows.
+`cacheWrite`, `cost.total`), mapped onto the same windows. pi starts a
+forked session's file with copies of the parent's lines, under the same ids
+and times, and a header that names `parentSession` and has the time of the
+fork; only messages after that time are kept.
 The windows go to the
 server's `record_lead_usage` in one call (at most 732; later days wait for
 the next call). The cost is notional, from the list

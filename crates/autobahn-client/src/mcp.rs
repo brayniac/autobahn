@@ -737,7 +737,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Record this lead session's token usage for a project: reads the session's transcript - Claude Code's under the profile (CLAUDE_CONFIG_DIR, else ~/.claude), or, for a lead running under pi, pi's session file (*_<session id>.jsonl in PI_CODING_AGENT_SESSION_DIR or one level down when that is set, else in <agent dir>/sessions/*/ with the agent dir from PI_CODING_AGENT_DIR, else ~/.pi/agent; a session stored elsewhere with pi's --session-dir or sessionDir setting is not found) - after the last message already recorded, and the transcripts of its subagents (<session>/subagents/agent-*.jsonl: reviewers, watchers, searches), each after its own mark, and sends counts only, one window per UTC day and model, as project-level rows. A subagent's messages already counted on one of its reviews are not counted again, and a review recorded later takes back the agent's windows it covers. Calling it again sends only newer messages, so it never counts a message twice. After the first call, this server records the session again every 30 minutes in the background until it exits, for the project of the latest call. A session_id given is recorded as given. Under pi, session_id is required: run `echo $PI_SESSION_ID` with the shell tool and pass the result, because pi does not give its MCP servers the session id. With none, the default session is CLAUDE_CODE_SESSION_ID, and the session recorded is the one whose transcript holds this call (Claude Code sends the call's tool-use id), and when that is not the default (after /clear), the default's new messages are recorded first and the result names it in switched_from. With no tool-use id, or no single transcript holding it, the default is recorded and the note says so. The background recorder follows the session recorded. Call it at the start of a lead session and at lead-suspend. cost_usd is notional, from list prices; for a pi transcript it is the cost pi reports."
+        description = "Record this lead session's token usage for a project: reads the session's transcript - Claude Code's under the profile (CLAUDE_CONFIG_DIR, else ~/.claude), or, for a lead running under pi, pi's session file (*_<session id>.jsonl in PI_CODING_AGENT_SESSION_DIR or one level down when that is set, else in <agent dir>/sessions/*/ with the agent dir from PI_CODING_AGENT_DIR, else ~/.pi/agent; a session stored elsewhere with pi's --session-dir or sessionDir setting is not found) - after the last message already recorded, and the transcripts of its subagents (<session>/subagents/agent-*.jsonl: reviewers, watchers, searches), each after its own mark, and sends counts only, one window per UTC day and model, as project-level rows. A subagent's messages already counted on one of its reviews are not counted again, and a review recorded later takes back the agent's windows it covers. Calling it again sends only newer messages, so it never counts a message twice; in a forked pi session, the messages copied from its parent are not counted. After the first call, this server records the session again every 30 minutes in the background until it exits, for the project of the latest call. A session_id given is recorded as given. Under pi, session_id is required: run `echo $PI_SESSION_ID` with the shell tool and pass the result, because pi does not give its MCP servers the session id. With none, the default session is CLAUDE_CODE_SESSION_ID, and the session recorded is the one whose transcript holds this call (Claude Code sends the call's tool-use id), and when that is not the default (after /clear), the default's new messages are recorded first and the result names it in switched_from. With no tool-use id, or no single transcript holding it, the default is recorded and the note says so. The background recorder follows the session recorded. Call it at the start of a lead session and at lead-suspend. cost_usd is notional, from list prices; for a pi transcript it is the cost pi reports."
     )]
     async fn record_lead_usage(
         &self,
@@ -754,7 +754,14 @@ impl Mcp {
         // Not PI_SESSION_ID: pi sets it for the commands its shell tool
         // runs, not for the MCP servers it starts, so one set here was
         // inherited from another pi session (AB-2241).
-        let env_session = std::env::var("CLAUDE_CODE_SESSION_ID").ok();
+        //
+        // A pi started from a Claude Code shell also inherits that session's
+        // CLAUDE_CODE_SESSION_ID. pi sets PI_CODING_AGENT for its children,
+        // and a call from Claude Code carries a tool-use id, so a call under
+        // pi without one has no default session.
+        let set = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let from_pi = set("PI_CODING_AGENT").is_some() && claude_tool_use_id(&meta).is_none();
+        let env_session = set("CLAUDE_CODE_SESSION_ID").filter(|_| !from_pi);
         self.record_lead_usage_with(profile, env_session, &meta, p)
             .await
     }
@@ -806,8 +813,8 @@ impl Mcp {
             .clone()
             .or_else(|| env_session.filter(|s| !s.is_empty()))
             .ok_or(
-                "no session_id given and CLAUDE_CODE_SESSION_ID is not set; under pi, run \
-                 `echo $PI_SESSION_ID` with the shell tool and pass the result as session_id",
+                "no session_id given, and there is no Claude Code session to default to; under \
+                 pi, run `echo $PI_SESSION_ID` with the shell tool and pass the result as session_id",
             )?;
         // A session id from the environment is the session this process
         // started with, which stops being the one Claude Code writes after

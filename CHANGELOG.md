@@ -29,10 +29,13 @@ package when that version is new.
   below it when that is set, else one level below
   `$PI_CODING_AGENT_DIR/sessions`, else `~/.pi/agent/sessions`. A session
   stored elsewhere with pi's `--session-dir` or its `sessionDir` setting is
-  not found. The cost recorded is the one pi reports, not a list-price
+  not found unless `PI_CODING_AGENT_SESSION_DIR` names its directory in the
+  `env` of autobahn-client's entry in pi's `mcp.json`. In a forked session,
+  the messages copied from its parent are not counted. The cost recorded is the one pi reports, not a list-price
   figure. A Claude Code session is recorded as before. The `lead-resume` and
-  `lead-suspend` skills say how to get the id (autobahn-skills 0.4.16)
-  (AB-2226, AB-2241).
+  `lead-suspend` skills say how to get the id; for these run
+  `claude plugin update autobahn-skills@autobahn` (0.4.16) (AB-2226,
+  AB-2241).
 
 ## 0.1.33 - 2026-12-19
 

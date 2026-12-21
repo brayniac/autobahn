@@ -356,8 +356,10 @@ pub fn find_pi_session_transcript(pi: &PiSessions, session_id: &str) -> Result<P
                 format!("in {dir}/*")
             };
             bail!(
-                "no pi session transcript *_{session_id}.jsonl {searched} (a pi session stored \
-                 elsewhere, with --session-dir or the sessionDir setting, is not found)"
+                "no pi session transcript *_{session_id}.jsonl {searched} (a session run with \
+                 --no-session has no file; one stored elsewhere, with --session-dir or the \
+                 sessionDir setting, is found only if PI_CODING_AGENT_SESSION_DIR names its \
+                 directory in the env of autobahn-client's entry in pi's mcp.json)"
             )
         }
         [p] => Ok(p.clone()),
@@ -1270,12 +1272,18 @@ mod tests {
             };
             format!("{:#}", find_pi_session_transcript(&pi, "s-1").unwrap_err())
         };
-        let e = miss(true);
-        assert!(e.contains("in /no/such or /no/such/* "), "{e}");
-        assert!(e.contains("--session-dir"), "{e}");
-        assert!(e.contains("sessionDir setting"), "{e}");
-        let e = miss(false);
-        assert!(e.contains("in /no/such/* "), "{e}");
+        assert!(miss(true).contains("in /no/such or /no/such/* "));
+        assert!(miss(false).contains("in /no/such/* "));
+        for e in [miss(true), miss(false)] {
+            for want in [
+                "--no-session",
+                "--session-dir",
+                "sessionDir setting",
+                "PI_CODING_AGENT_SESSION_DIR",
+            ] {
+                assert!(e.contains(want), "{want}: {e}");
+            }
+        }
     }
 
     #[test]

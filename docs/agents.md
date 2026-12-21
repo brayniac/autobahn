@@ -132,9 +132,9 @@ pi keeps MCP servers in `mcp.json` inside `PI_CODING_AGENT_DIR` (default
 pi does not give the MCP servers it starts the id of its session. A lead
 session under pi must pass `session_id` to autobahn-client's
 `record_lead_usage`: run `echo $PI_SESSION_ID` with pi's shell tool and pass
-the result. A session kept outside `PI_CODING_AGENT_SESSION_DIR` or the
-default sessions directory, with `--session-dir` or the `sessionDir`
-setting, is not found.
+the result. For a session kept in another directory with `--session-dir` or
+the `sessionDir` setting, set `PI_CODING_AGENT_SESSION_DIR` to that directory
+in the `env` of autobahn-client's `mcp.json` entry and restart pi.
 
 ### Antigravity
 

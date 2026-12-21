@@ -47,6 +47,14 @@ Read in the installed pi 1.5.0 (`@earendil-works/pi-coding-agent`) on
   `find_pi_session_transcript` then looks directly in the directory as well
   as one level down. A miss names the directories searched and says that a
   session stored elsewhere is not found.
+- `mcp.rs` also ignores `CLAUDE_CODE_SESSION_ID` when `PI_CODING_AGENT` is
+  set and the call has no Claude Code tool-use id. The review started pi 1.5.0
+  with a Claude Code session's id in its environment: a call without
+  `session_id` recorded that Claude Code session.
+- `crates/autobahn-types/src/lead.rs`: a pi session with a `parentSession` is
+  counted from its header's time. pi's `forkFrom` and `createBranchedSession`
+  copy the parent's entries with their ids and times. The review recorded a
+  parent and its fork and got 11 input tokens where 6 were used.
 - `lead-resume` and `lead-suspend` say how to get the id under pi; the
   plugin goes to 0.4.16 in both manifests.
 - `docs/design.md` ("Lead-session usage"), `docs/agents.md` (pi), the
@@ -58,6 +66,10 @@ Read in the installed pi 1.5.0 (`@earendil-works/pi-coding-agent`) on
   wrong session, and its usage would be recorded under this project.
 - One level down is still searched in a custom directory, so pointing the
   variable at a default-layout `sessions` directory works.
+- `PI_CODING_AGENT` alone does not decide: a Claude Code started from pi's
+  shell inherits it, and its calls carry a tool-use id.
+- Messages copied into a fork are left to the parent session. If the parent
+  is never recorded, they are not counted.
 - In the default directory a file at the top is not taken: pi does not write
   one there.
 
@@ -69,9 +81,6 @@ Read in the installed pi 1.5.0 (`@earendil-works/pi-coding-agent`) on
 
 ## Left to do
 
-- A pi started from a Claude Code shell inherits `CLAUDE_CODE_SESSION_ID`,
-  and a call without `session_id` then records that Claude Code session. The
-  skills tell a pi lead to pass `session_id` always.
 - pi expands a leading `~` in `PI_CODING_AGENT_SESSION_DIR` and
   `PI_CODING_AGENT_DIR`; the client does not, so a value with a literal `~`
   finds nothing, and the error shows it.
