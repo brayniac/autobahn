@@ -10618,8 +10618,9 @@ it decided whether the Integrator went first, and the owner has decided that
    built for a worker whose `set_env` holds `GIT_CONFIG_COUNT` and
    `AUTOBAHN_WORKER` (assembled without the load check) carries dispatch's
    values for both, and a `set_env` `HOME` replaces the client's; a `set_env`
-   `GIT_DIR` is refused; a `set_env` `CLAUDE_CONFIG_DIR` reaches the worker; an empty or short held token value refuses the role; a
-   renamed autobahn entry is still rewritten; a listed entry with an
+   `GIT_DIR` is refused; a `set_env` `CLAUDE_CONFIG_DIR` reaches the worker; an empty
+   or short held token value refuses the role; a renamed autobahn entry is still
+   rewritten; a listed entry with an
    `AUTOBAHN_TOKEN` env key, and a file holding the value of a worker's
    configured token in any field, are refused; dispatch refuses a role for each
    refusal shape listed in "How the worker gets its token", including an

@@ -125,7 +125,7 @@ All on 2026-12-21, macOS, one run each.
   against the tests for that guard. A test failed for each.
 - Not tested: a role worker under a real Claude Code with a real server, and a
   0.1.34 server. The dispatch to a server without `mint_job_token` is tested
-  with that tool hidden.
+  with a stub server that lists only `claim_task`.
 
 The larger dispatch future overflowed the 2 MiB stack of a test thread in a
 debug build. `dispatch_with`, `dispatch_job` and the tracker's calls are boxed
