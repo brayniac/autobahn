@@ -354,8 +354,9 @@ pub struct McpConfig {
 impl McpConfig {
     /// Read the file that `w`'s command names and check command and file
     /// against the rules of docs/design.md, "How the worker gets its token".
-    /// `extra` is the role's `extra_mcp_servers`.
-    pub fn read(w: &WorkerConfig, server: &str, extra: &[String]) -> Result<Self> {
+    /// `extra` is the role's `extra_mcp_servers`. A held token in the file is
+    /// looked for first, so no later message can quote one.
+    pub fn read(w: &WorkerConfig, server: &str, extra: &[String], held: &Held) -> Result<Self> {
         let (arg, path) = config_path(&w.command)?;
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading the --mcp-config file {path}"))?;
@@ -366,6 +367,7 @@ impl McpConfig {
             .as_object()
             .with_context(|| format!("{path} has no mcpServers object"))?
             .clone();
+        check_held(&servers, held)?;
         let mut out = Self {
             servers,
             http: Vec::new(),
@@ -399,19 +401,6 @@ impl McpConfig {
             }
         }
         Ok(out)
-    }
-
-    /// Fail when a string of the copy, before the worker token is written
-    /// into it, contains a held token.
-    pub fn check_held(&self, held: &Held) -> Result<()> {
-        for (name, e) in &self.servers {
-            let mut all = vec![name.as_str()];
-            strings(e, &mut all);
-            if let Some(what) = all.iter().find_map(|s| held.within(s)) {
-                bail!("MCP server {name:?} in the worker's --mcp-config file contains {what}");
-            }
-        }
-        Ok(())
     }
 
     /// Write the copy with `worker_token` into `ctl` and return `command`
@@ -450,14 +439,58 @@ impl McpConfig {
     }
 }
 
+/// Options of claude that load MCP servers, or environment variables for
+/// them, from somewhere other than the `--mcp-config` file: a plugin, an
+/// agent's `mcpServers`, or a settings object's `env`.
+pub const REFUSED_FLAGS: [&str; 4] = ["--plugin-dir", "--plugin-url", "--agents", "--settings"];
+
+/// The option name of `arg`, without an `=value`.
+fn flag(arg: &str) -> &str {
+    arg.split_once('=').map_or(arg, |(f, _)| f)
+}
+
+/// Fail when a string of `servers`, names included, contains a held token.
+/// The message names neither.
+fn check_held(servers: &Map<String, Value>, held: &Held) -> Result<()> {
+    for (n, (name, e)) in servers.iter().enumerate() {
+        // The values the worker token replaces are left out: an autobahn
+        // entry's are replaced, and an entry of another kind that has one is
+        // refused.
+        let mut e = e.clone();
+        if let Some(h) = e.get_mut("headers").and_then(Value::as_object_mut) {
+            for (k, v) in h.iter_mut() {
+                if k.eq_ignore_ascii_case("authorization") {
+                    *v = Value::Null;
+                }
+            }
+        }
+        if let Some(v) = e.get_mut("env").and_then(|x| x.get_mut("AUTOBAHN_TOKEN")) {
+            *v = Value::Null;
+        }
+        let mut all = vec![name.as_str()];
+        strings(&e, &mut all);
+        if let Some(what) = all.iter().find_map(|s| held.within(s)) {
+            bail!(
+                "MCP server number {} in the worker's --mcp-config file contains {what}",
+                n + 1
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The index and the path of the one `--mcp-config` value of a Claude Code
 /// worker's command, whose other arguments must load no further MCP server.
+/// The command must start `claude --strict-mcp-config --mcp-config <file>`:
+/// claude reads the argument after an option that takes a value as that
+/// value, even when it starts with `-`, so a `--strict-mcp-config` anywhere
+/// else could be another option's value.
 fn config_path(command: &[String]) -> Result<(usize, String)> {
     let program = command.first().map(String::as_str).unwrap_or_default();
     if Path::new(program).file_name().and_then(|f| f.to_str()) != Some("claude") {
         bail!(
-            "its command runs {program:?}, not claude, so its MCP servers cannot be checked; a \
-             wrapper script's variables go in set_env and set_env_from_file"
+            "its command does not run claude, so its MCP servers cannot be checked; a wrapper \
+             script's variables go in set_env and set_env_from_file"
         );
     }
     // Only flags before `--` are options to claude.
@@ -466,17 +499,23 @@ fn config_path(command: &[String]) -> Result<(usize, String)> {
         .position(|a| a == "--")
         .unwrap_or(command.len());
     let args = &command[..end];
-    if let Some(a) = args.iter().find(|a| {
-        let flag = a.split_once('=').map_or(a.as_str(), |(f, _)| f);
-        matches!(flag, "--plugin-dir" | "--plugin-url")
-    }) {
-        bail!("its command passes {a}, which can load further MCP servers");
+    if let Some(f) = args[1..]
+        .iter()
+        .map(|a| flag(a))
+        .find(|f| REFUSED_FLAGS.contains(f))
+    {
+        bail!("its command passes {f}, which can load further MCP servers or their environment");
+    }
+    let starts = args.get(1).is_some_and(|a| a == "--strict-mcp-config")
+        && args.get(2).is_some_and(|a| flag(a) == "--mcp-config");
+    if !starts {
+        bail!(
+            "its command does not start with claude --strict-mcp-config --mcp-config <file>; \
+             without --strict-mcp-config as an option of its own the profile's MCP servers load"
+        );
     }
     if args.iter().filter(|a| *a == "--strict-mcp-config").count() != 1 {
-        bail!(
-            "its command does not pass --strict-mcp-config once; without it the profile's MCP \
-             servers load"
-        );
+        bail!("its command passes --strict-mcp-config more than once");
     }
     let mut values = Vec::new();
     for (i, a) in args.iter().enumerate() {
@@ -657,9 +696,18 @@ impl RoleDispatch {
                     .context(refuse()),
             );
         }
-        let mcp = McpConfig::read(w, server, &table.extra_mcp_servers).with_context(refuse)?;
+        // Before anything that can quote the command or the file.
         let held = Held::collect(cfg, env, own).with_context(refuse)?;
-        mcp.check_held(&held).with_context(refuse)?;
+        if let Some((i, what)) = w
+            .command
+            .iter()
+            .enumerate()
+            .find_map(|(i, a)| Some((i, held.within(a)?)))
+        {
+            return Err(
+                anyhow::anyhow!("argument {i} of its command contains {what}").context(refuse()),
+            );
+        }
         for (k, v) in worker_env {
             if let Some(what) = held.within(v) {
                 return Err(
@@ -667,6 +715,8 @@ impl RoleDispatch {
                 );
             }
         }
+        let mcp =
+            McpConfig::read(w, server, &table.extra_mcp_servers, &held).with_context(refuse)?;
         Ok(Self {
             role: role.to_string(),
             role_token,
@@ -736,8 +786,8 @@ mod tests {
         .unwrap();
         let toml = format!(
             "[workers.w]\nagent = \"claude-code\"\nbilling = \"subscription\"\n\
-             command = [\"/usr/bin/claude\", \"-p\", \"--strict-mcp-config\", \
-             \"--mcp-config\", {:?}, \"--verbose\", \"--\", \"{{prompt}}\"]\n\
+             command = [\"/usr/bin/claude\", \"--strict-mcp-config\", \"--mcp-config\", \
+             {:?}, \"-p\", \"--verbose\", \"--\", \"{{prompt}}\"]\n\
              token_env = \"W_TOKEN\"\n\
              [roles.integrator]\ntoken_env = \"R_TOKEN\"\nextra_mcp_servers = [\"other\"]\n",
             file.display().to_string()
@@ -794,7 +844,7 @@ mod tests {
     /// names the copy.
     #[test]
     fn the_copy_holds_the_jobs_token_and_no_other() {
-        let lab = json!({ "type": "http", "url": "http://delta:8090/mcp",
+        let lab = json!({ "type": "http", "url": "http://lab.example:8090/mcp",
             "headers": { "X-Lab": "k" } });
         let t = t(Some(lab.clone()));
         let c = t.check().unwrap();
@@ -803,8 +853,8 @@ mod tests {
         let before = &t.cfg.workers["w"].command;
         let command = c.mcp.write(&ctl, WT, before).unwrap();
         let file = ctl.join(MCP_FILE);
-        assert_eq!(command[4], file.display().to_string());
-        assert_eq!((&command[..4], &command[5..]), (&before[..4], &before[5..]));
+        assert_eq!(command[3], file.display().to_string());
+        assert_eq!((&command[..3], &command[4..]), (&before[..3], &before[4..]));
         let v: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(
             v,
@@ -848,40 +898,74 @@ mod tests {
     #[test]
     fn a_command_that_could_load_other_servers_is_refused() {
         type Edit = fn(&mut Vec<String>);
-        let cases: [(&str, Edit); 13] = [
-            ("not claude", |c| c[0] = "/opt/bin/claude-wrapper".into()),
-            ("not claude", |c| {
+        let cases: [(&str, Edit); 20] = [
+            ("does not run claude", |c| {
+                c[0] = "/opt/bin/claude-wrapper".into()
+            }),
+            ("does not run claude", |c| {
                 c.splice(0..1, ["sh".into(), "-c".into()]);
             }),
-            ("--strict-mcp-config once", |c| {
-                c.remove(2);
+            ("does not start with", |c| {
+                c.remove(1);
             }),
-            ("--strict-mcp-config once", |c| {
-                c.insert(2, "--strict-mcp-config".into());
+            ("more than once", |c| {
+                c.insert(4, "--strict-mcp-config".into());
             }),
             // After `--` it is part of the prompt.
-            ("--strict-mcp-config once", |c| {
-                let s = c.remove(2);
+            ("does not start with", |c| {
+                let s = c.remove(1);
                 c.push(s);
             }),
-            ("inline JSON", |c| c[4] = " {\"mcpServers\":{}}".into()),
-            ("not an absolute path", |c| c[4] = "mcp.json".into()),
+            // The value of another option: claude then loads the project's
+            // `.mcp.json`.
+            ("does not start with", |c| {
+                c.insert(1, "--append-system-prompt".into());
+            }),
+            ("does not start with", |c| {
+                c.swap(1, 2);
+                c.swap(2, 3);
+            }),
+            ("inline JSON", |c| c[3] = " {\"mcpServers\":{}}".into()),
+            ("not an absolute path", |c| c[3] = "mcp.json".into()),
             ("passes 2 --mcp-config", |c| {
-                c.insert(5, "/etc/second.json".into());
+                c.insert(4, "/etc/second.json".into());
             }),
             ("passes 2 --mcp-config", |c| {
-                c.insert(5, "--mcp-config=/etc/second.json".into());
+                c.insert(4, "--mcp-config=/etc/second.json".into());
             }),
             ("passes 0 --mcp-config", |c| {
-                c.drain(3..5);
+                c.remove(3);
             }),
-            ("--plugin-dir", |c| {
+            ("passes --plugin-dir", |c| {
                 c.splice(1..1, ["--plugin-dir".into(), "/p".into()]);
             }),
-            ("--plugin-dir", |c| c.insert(1, "--plugin-dir=/p".into())),
-            ("--plugin-url", |c| {
-                c.splice(1..1, ["--plugin-url".into(), "http://p".into()]);
+            ("passes --plugin-dir", |c| {
+                c.insert(4, "--plugin-dir=/p".into())
             }),
+            ("passes --plugin-url", |c| {
+                c.splice(4..4, ["--plugin-url".into(), "http://p".into()]);
+            }),
+            // An agent's `mcpServers` start under --strict-mcp-config.
+            ("passes --agents", |c| {
+                c.splice(4..4, ["--agents".into(), "{\"x\":{}}".into()]);
+            }),
+            ("passes --agents", |c| {
+                c.insert(4, "--agents=/etc/agents.json".into())
+            }),
+            // A settings object's `env` reaches the MCP servers.
+            ("passes --settings", |c| {
+                c.splice(4..4, ["--settings".into(), "/etc/s.json".into()]);
+            }),
+            ("passes --settings", |c| {
+                c.insert(4, "--settings={\"env\":{\"A\":\"b\"}}".into());
+            }),
+            // Ahead of the rest, so no message quotes the argument.
+            (
+                "argument 4 of its command contains [workers.w].token_env",
+                |c| {
+                    c.insert(4, format!("--plugin-url=http://p/{HELD}"));
+                },
+            ),
         ];
         for (want, edit) in cases {
             let mut t = t(None);
@@ -891,18 +975,40 @@ mod tests {
         }
     }
 
+    /// A held token in any argument is refused, whatever the option.
+    #[test]
+    fn a_held_token_in_the_command_is_refused() {
+        for arg in [
+            format!("--settings={{\"env\":{{\"AUTOBAHN_TOKEN\":\"{HELD}\"}}}}"),
+            format!("--append-system-prompt={ROLE}"),
+            format!("x{HELD}x"),
+        ] {
+            let mut t = t(None);
+            t.command().insert(4, arg.clone());
+            let e = t.refused();
+            assert!(
+                e.contains("argument 4 of its command contains"),
+                "{arg}: {e}"
+            );
+        }
+        // After `--` too: the prompt reaches the process list and spec.json.
+        let mut t = t(None);
+        t.command().push(HELD.into());
+        assert!(t.refused().contains("of its command contains"));
+    }
+
     /// `--mcp-config=<path>` is the same option.
     #[test]
     fn the_equals_form_is_rewritten() {
         let mut t = t(None);
         let c = t.command();
-        let path = c.remove(4);
-        c[3] = format!("--mcp-config={path}");
+        let path = c.remove(3);
+        c[2] = format!("--mcp-config={path}");
         let before = c.clone();
         let c = t.check().unwrap();
         let command = c.mcp.write(t.dir.path(), WT, &before).unwrap();
         let copy = t.dir.path().join(MCP_FILE);
-        assert_eq!(command[3], format!("--mcp-config={}", copy.display()));
+        assert_eq!(command[2], format!("--mcp-config={}", copy.display()));
         assert_eq!(command.len(), before.len());
     }
 
@@ -1080,6 +1186,24 @@ mod tests {
             assert!(m.contains("contains"), "{e}: {m}");
             assert!(!m.contains("0123"), "{m}");
         }
+    }
+
+    /// A held token in a server's name, or in an Authorization header of an
+    /// entry that is not the autobahn server's, is never quoted.
+    #[test]
+    fn a_held_token_is_not_quoted_from_the_file() {
+        let t = t(None);
+        std::fs::write(
+            t.dir.path().join("mcp-src.json"),
+            json!({ "mcpServers": { HELD: { "command": "lab" } } }).to_string(),
+        )
+        .unwrap();
+        assert!(t.refused().contains("server number 1"));
+        let t = self::t(Some(
+            json!({ "type": "http", "url": "http://lab.example/mcp",
+            "headers": { "authorization": format!("Bearer {HELD}") } }),
+        ));
+        assert!(t.refused().contains("Authorization header"));
     }
 
     /// A held value too short to search for refuses the role, an unset
