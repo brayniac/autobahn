@@ -17,7 +17,9 @@
 //! per-line usage comes from [`crate::usage::extract`] with the `PI_SESSION`
 //! format, so the field mapping lives in one place. Marking and dedup work
 //! the same for both layouts: a message is one line in a pi transcript, so
-//! its line id is its message id.
+//! its line id is its message id. A forked pi session's file starts with
+//! copies of its parent's lines, with their ids and times; those are not
+//! counted, because they are the parent session's usage.
 //!
 //! In the session file only the main thread is counted: lines with
 //! `isSidechain: true` (older Claude Code wrote subagent turns into the
@@ -131,7 +133,10 @@ impl LeadWindows {
     /// (`<agent dir>/sessions/<cwd slug>/<time>_<session id>.jsonl`),
     /// whose assistant lines are `{"type":"message",
     /// "message":{"role":"assistant",...}}` (AB-2226). One line is one
-    /// message, identified by its line id.
+    /// message, identified by its line id. When the session header names a
+    /// `parentSession`, only messages after the header's time are kept: pi
+    /// copies the parent's lines into a fork's file and gives the header the
+    /// time of the fork.
     pub fn pi(after: Option<i64>) -> Self {
         Self {
             kind: Kind::Pi,
@@ -140,6 +145,9 @@ impl LeadWindows {
     }
 
     pub fn feed(&mut self, line: &str) {
+        if self.kind == Kind::Pi && line.contains("\"parentSession\"") {
+            self.feed_pi_header(line);
+        }
         // Cheap pre-check before parsing.
         if !line.contains("\"assistant\"") {
             return;
@@ -218,6 +226,18 @@ impl LeadWindows {
                     msg.cost = u.cost_usd;
                 }
             }
+        }
+    }
+
+    /// Move the mark to the fork time if `line` is the header of a pi
+    /// session with a parent.
+    fn feed_pi_header(&mut self, line: &str) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        if v["type"] == "session" && v["parentSession"].is_string() {
+            let forked = v["timestamp"].as_str().and_then(parse_ms);
+            self.after = self.after.max(forked);
         }
     }
 
@@ -611,6 +631,30 @@ mod tests {
         assert_eq!(w[0].usage.turns, Some(1));
         assert_eq!(w[0].usage.output_tokens, Some(9), "the larger output wins");
         assert_eq!(w[0].usage.cost_usd, Some(0.25), "one message, one cost");
+    }
+
+    /// A fork's file holds its parent's lines, then its own.
+    #[test]
+    fn a_pi_fork_does_not_count_the_lines_copied_from_its_parent() {
+        let fork = |parent: &str| {
+            let header = format!(
+                r#"{{"type":"session","version":3,"id":"s-2","timestamp":"2026-12-09T01:30:00.000Z","cwd":"/w"{parent}}}"#
+            );
+            let copied = pi_transcript();
+            let copied: Vec<&str> = copied.lines().skip(1).take(3).collect();
+            let own = pi_line("b1", "2026-12-09T02:00:00.000Z", "qwen-3", 7, 1, "0.125");
+            format!("{header}\n{}\n{own}", copied.join("\n"))
+        };
+        let input = |t: &str, after| -> i64 {
+            let w = feed_pi(t, after);
+            w.iter().map(|w| w.usage.input_tokens.unwrap()).sum()
+        };
+        let forked = fork(r#","parentSession":"/s/parent.jsonl""#);
+        assert_eq!(input(&forked, None), 7);
+        // A mark later than the fork still holds.
+        assert_eq!(input(&forked, parse_ms("2026-12-09T02:00:00Z")), 0);
+        // Without a parent the header's time is not a mark.
+        assert_eq!(input(&fork(""), None), 1 + 3 + 7);
     }
 
     #[test]

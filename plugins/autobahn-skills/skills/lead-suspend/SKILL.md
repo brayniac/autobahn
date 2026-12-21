@@ -238,8 +238,12 @@ error in step 5 and do not retry it in a loop. It can be recorded later
 from this machine by calling `record_lead_usage` with this session's id as
 `session_id`; give the id in step 5.
 
-A call with no `session_id` records the session whose transcript holds
-the call, found by the tool-use id Claude Code sends with it, so it follows
+Under pi, pass `session_id` on the call: run `echo $PI_SESSION_ID` with the
+shell tool and use the result. pi does not give its MCP servers the session
+id, so a call without it fails.
+
+In Claude Code, a call with no `session_id` records the session whose
+transcript holds the call, found by the tool-use id Claude Code sends with it, so it follows
 `/clear`; the result's `session_id` names the session recorded, and
 `switched_from` names the one the client started with when they differ.
 When the note says the call carried no tool-use id, or that no transcript

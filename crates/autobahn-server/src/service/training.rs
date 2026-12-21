@@ -739,7 +739,7 @@ impl Service {
             json!({
                 "attempt_id": id,
                 "outcome": a.outcome.as_str(),
-                "agent": a.agent,
+                "agent": actor.recorded_agent(Some(&a.agent)),
                 "content_stored": opted_in,
             }),
         )

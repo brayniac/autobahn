@@ -1085,8 +1085,14 @@ async fn a_job_tokens_claim_is_recorded_for_its_job() {
         };
         let s = &p.supervisor;
         let written = w.svc.write_handoff(s, &t, &h).await.unwrap();
+        let mut a = attempt(&t, None);
+        a.agent.session_id = h.agent.as_ref().and_then(|a| a.session_id.clone());
+        w.svc.record_attempt(s, &a).await.unwrap();
         w.release(s, &t, None, Some(&h), false).await.unwrap();
         let released = w.svc.get_task(&w.alice, &t).await.unwrap();
+        let e = released.history.iter();
+        let e = e.rev().find(|e| e.kind == "attempt_recorded").unwrap();
+        assert_eq!(e.data["agent"]["session_id"], job(n as u32).as_str());
         for stored in [written, released.latest_handoff.unwrap()] {
             let a = stored.agent.unwrap();
             assert_eq!(a.session_id, Some(job(n as u32)));

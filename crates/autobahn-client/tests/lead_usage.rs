@@ -180,8 +180,8 @@ async fn a_pi_lead_session_is_recorded_and_never_counted_twice() {
     )
     .unwrap();
     let pi = PiSessions {
-        dir: Some(sessions.clone()),
-        hint: None,
+        dir: sessions.clone(),
+        custom: false,
     };
 
     let r = client
@@ -1016,51 +1016,212 @@ async fn the_mcp_tool_records_the_calling_session_unless_one_is_named() {
     assert_eq!(p.lead.totals.input_tokens, 5);
 }
 
-/// A lead running under pi (AB-2226), over stdio: with no
-/// `CLAUDE_CODE_SESSION_ID` the tool's session is `PI_SESSION_ID`, and
-/// its transcript is found under `PI_CODING_AGENT_SESSION_DIR`, although
-/// the Claude profile holds no such session.
+/// With `PI_SESSION_ID` set and no `session_id`, the call fails and says how
+/// to get the id, although that session's transcript exists: pi does not set
+/// the variable for its MCP servers, so it names another session (AB-2241).
+/// With `CLAUDE_CODE_SESSION_ID` set too, that is still the default.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_mcp_tool_defaults_to_the_pi_session_id_and_dir() {
+async fn the_mcp_tool_does_not_default_to_an_inherited_pi_session_id() {
     let (svc, alice, client, profile, tmp) = serve_with(|app, _, _| app).await;
     let (_, tok) = svc
         .create_token("alice", Some("claude-code"), "")
         .await
         .unwrap();
-    let sessions = tmp.path().join("pi-sessions");
-    let slug = sessions.join("--work--");
+    std::fs::write(
+        profile.join("projects/-Users-x-repo/lead-1.jsonl"),
+        msg("m0", "2026-12-09T01:00:00Z", 2),
+    )
+    .unwrap();
+    let slug = tmp.path().join(".pi/agent/sessions/--work--");
     std::fs::create_dir_all(&slug).unwrap();
     std::fs::write(
         slug.join("2026-12-09T22-00-00-000Z_pi-1.jsonl"),
-        pi_header("pi-1") + &pi_msg("a1", "2026-12-09T23:00:00Z", 2),
+        pi_header("pi-1") + &pi_msg("a1", "2026-12-09T23:00:00Z", 5),
     )
     .unwrap();
-    let results = mcp_stdio_calls(
+    let call = |env: &[(&str, &str)], meta: Option<serde_json::Value>| {
+        let mut all = vec![
+            ("HOME", tmp.path().to_str().unwrap()),
+            ("CLAUDE_CONFIG_DIR", profile.to_str().unwrap()),
+            ("PI_SESSION_ID", "pi-1"),
+        ];
+        all.extend_from_slice(env);
+        mcp_stdio_calls(
+            client.tracker.base(),
+            &tok,
+            tmp.path(),
+            &all,
+            &[(
+                "record_lead_usage",
+                serde_json::json!({"project": "WEB"}),
+                meta,
+            )],
+        )
+        .remove(0)
+    };
+
+    let r = call(&[], None);
+    assert_eq!(r["isError"], true, "{r}");
+    let text = r["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("echo $PI_SESSION_ID"), "{text}");
+    assert!(text.contains("session_id"), "{text}");
+
+    // Under pi an inherited CLAUDE_CODE_SESSION_ID is not the default
+    // either: pi was started from that Claude Code session's shell.
+    let r = call(
+        &[
+            ("CLAUDE_CODE_SESSION_ID", "lead-1"),
+            ("PI_CODING_AGENT", "true"),
+        ],
+        None,
+    );
+    assert_eq!(r["isError"], true, "{r}");
+    let text = r["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("echo $PI_SESSION_ID"), "{text}");
+
+    // Nor for a client registered for pi, without PI_CODING_AGENT.
+    let r = mcp_stdio_calls_as(
+        "pi",
         client.tracker.base(),
         &tok,
         tmp.path(),
         &[
+            ("HOME", tmp.path().to_str().unwrap()),
             ("CLAUDE_CONFIG_DIR", profile.to_str().unwrap()),
-            ("PI_CODING_AGENT_SESSION_DIR", sessions.to_str().unwrap()),
-            ("PI_SESSION_ID", "pi-1"),
+            ("CLAUDE_CODE_SESSION_ID", "lead-1"),
         ],
         &[(
             "record_lead_usage",
             serde_json::json!({"project": "WEB"}),
             None,
         )],
+    )
+    .remove(0);
+    assert_eq!(r["isError"], true, "{r}");
+
+    // A Claude Code started from pi's shell inherits PI_CODING_AGENT; its
+    // calls carry a tool-use id, and its own session is the default.
+    let r = call(
+        &[
+            ("CLAUDE_CODE_SESSION_ID", "lead-1"),
+            ("PI_CODING_AGENT", "true"),
+        ],
+        Some(serde_json::json!({"claudecode/toolUseId": "toolu_1"})),
     );
-    let r = &results[0];
     assert_ne!(r["isError"], true, "{r}");
-    assert_eq!(r["structuredContent"]["session_id"], "pi-1");
-    assert_eq!(r["structuredContent"]["recorded"], 1);
+    assert_eq!(r["structuredContent"]["session_id"], "lead-1");
+
+    let r = call(&[("CLAUDE_CODE_SESSION_ID", "lead-1")], None);
+    assert_ne!(r["isError"], true, "{r}");
+    assert_eq!(r["structuredContent"]["session_id"], "lead-1");
     let p = svc.project_usage(&alice, "WEB").await.unwrap();
     assert_eq!(p.lead.totals.input_tokens, 2);
+}
+
+/// A lead under pi that passes its `session_id`, over stdio with the
+/// environment pi gives an MCP server (AB-2241): the transcript is found
+/// directly in `PI_CODING_AGENT_SESSION_DIR`, one level down in it, and,
+/// with only `HOME` set, in `~/.pi/agent/sessions/<cwd>/`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mcp_tool_finds_a_named_pi_session_where_pi_stores_it() {
+    let (svc, alice, client, profile, tmp) = serve_with(|app, _, _| app).await;
+    let (_, tok) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    std::fs::write(
+        profile.join("projects/-Users-x-repo/lead-1.jsonl"),
+        msg("m0", "2026-12-09T01:00:00Z", 100),
+    )
+    .unwrap();
+    let home = tmp.path().join("home");
+    let custom = tmp.path().join("pi-sessions");
+    let custom_env = ("PI_CODING_AGENT_SESSION_DIR", custom.to_str().unwrap());
+    let cases = [
+        ("pi-1", custom.clone(), Some(custom_env)),
+        ("pi-2", custom.join("--work--"), Some(custom_env)),
+        ("pi-3", home.join(".pi/agent/sessions/--work--"), None),
+    ];
+    for (id, dir, env) in cases {
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("2026-12-09T22-00-00-000Z_{id}.jsonl"));
+        std::fs::write(
+            &path,
+            pi_header(id) + &pi_msg(&format!("a-{id}"), "2026-12-09T23:00:00Z", 2),
+        )
+        .unwrap();
+        // The Claude Code session pi was started from is not recorded in
+        // place of the one named.
+        let mut all = vec![
+            ("HOME", home.to_str().unwrap()),
+            ("CLAUDE_CONFIG_DIR", profile.to_str().unwrap()),
+            ("CLAUDE_CODE_SESSION_ID", "lead-1"),
+            ("PI_CODING_AGENT", "true"),
+        ];
+        all.extend(env);
+        let r = mcp_stdio_calls(
+            client.tracker.base(),
+            &tok,
+            tmp.path(),
+            &all,
+            &[(
+                "record_lead_usage",
+                serde_json::json!({"project": "WEB", "session_id": id}),
+                None,
+            )],
+        )
+        .remove(0);
+        assert_ne!(r["isError"], true, "{id}: {r}");
+        let got = &r["structuredContent"];
+        assert_eq!(got["session_id"], id);
+        assert_eq!(got["recorded"], 1);
+        assert_eq!(got["transcript"], path.display().to_string());
+    }
+    let p = svc.project_usage(&alice, "WEB").await.unwrap();
+    assert_eq!(p.lead.totals.input_tokens, 6);
+
+    // PI_SESSION_FILE is not read, although it names a matching file.
+    let file = tmp.path().join("2026-12-09T22-00-00-000Z_pi-4.jsonl");
+    std::fs::write(
+        &file,
+        pi_header("pi-4") + &pi_msg("a-pi-4", "2026-12-09T23:00:00Z", 2),
+    )
+    .unwrap();
+    let r = mcp_stdio_calls(
+        client.tracker.base(),
+        &tok,
+        tmp.path(),
+        &[
+            ("HOME", home.to_str().unwrap()),
+            ("PI_SESSION_FILE", file.to_str().unwrap()),
+        ],
+        &[(
+            "record_lead_usage",
+            serde_json::json!({"project": "WEB", "session_id": "pi-4"}),
+            None,
+        )],
+    )
+    .remove(0);
+    assert_eq!(r["isError"], true, "{r}");
+    let text = r["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("PI_CODING_AGENT_SESSION_DIR"), "{text}");
 }
 
 /// Run the client binary as an MCP server over stdio with `env` set for it,
 /// call each tool in `calls`, and return each response's `result`.
 fn mcp_stdio_calls(
+    base: &str,
+    tok: &str,
+    dir: &std::path::Path,
+    env: &[(&str, &str)],
+    calls: &[(&str, serde_json::Value, Option<serde_json::Value>)],
+) -> Vec<serde_json::Value> {
+    mcp_stdio_calls_as("claude-code", base, tok, dir, env, calls)
+}
+
+/// As [`mcp_stdio_calls`], with the client registered as `--agent <agent>`.
+fn mcp_stdio_calls_as(
+    agent: &str,
     base: &str,
     tok: &str,
     dir: &std::path::Path,
@@ -1075,7 +1236,7 @@ fn mcp_stdio_calls(
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_autobahn-client"))
         .args([
             "--agent",
-            "claude-code",
+            agent,
             "--token",
             tok,
             "--server",

@@ -7,18 +7,18 @@ package when that version is new.
 
 ## Unreleased
 
-### Upgrading from 0.1.33
+### Upgrading from 0.1.34
 
 - Back up the server's database first, with the backup snippet under
-  "Upgrading from 0.1.25" below and `v=0.1.33`. This release adds migration
-  0027. On the migrated database a 0.1.33 `autobahn-server` refuses to start,
+  "Upgrading from 0.1.25" below and `v=0.1.34`. This release adds migration
+  0027. On the migrated database a 0.1.34 `autobahn-server` refuses to start,
   `serve` and every `autobahn-admin` command included, so going back needs
-  the backup and the rollback snippet there, also with `v=0.1.33`.
+  the backup and the rollback snippet there, also with `v=0.1.34`.
 - To go back without losing what was written since the upgrade, stop the
-  service, run this on the database as root with sqlite3, and install 0.1.33.
-  It deletes the job tokens, which 0.1.33 would accept with no expiry and no
+  service, run this on the database as root with sqlite3, and install 0.1.34.
+  It deletes the job tokens, which 0.1.34 would accept with no expiry and no
   limit to their job. Actors that had a role keep the settings it gave them,
-  but 0.1.33 does not check the role, so revoke their tokens too if they
+  but 0.1.34 does not check the role, so revoke their tokens too if they
   should not be used.
 
   ```sql
@@ -58,8 +58,9 @@ package when that version is new.
   supervisor and its worker, which expire with the job's lease. On any other
   task they are refused `claim_task`, `log_progress`, `release_task`,
   `write_handoff`, `update_task`, `record_attempt`, `complete_task`,
-  `write_memory`, `add_group_jobs` and `abandon_group`, and any call that
-  names another job; reading other tasks is allowed. The worker's token is
+  `write_memory`, `add_group_jobs` and `abandon_group`. A call that names
+  another job in `job`, `job_id`, `idempotency_key` or `agent.session_id` is
+  refused. Reading other tasks is allowed. The worker's token is
   also refused `claim_task`, `release_task`, `write_handoff`,
   `record_attempt` and `revoke_job_token` on its own task. `whoami` shows the
   token's `job_id`, `task`, `task_id` and `job_side`. autobahn-client does
@@ -80,32 +81,52 @@ package when that version is new.
 - autobahn-server: `token-list` has a new column `expires`, before `revoked`.
   It is `-` for every token but a job's. An expired token is listed only with
   `--all` (AB-2239).
-- An Antigravity (`agy`) session's claim and handoff record the model id, not
-  the name agy shows the model. `pickup`, `checkpoint`, `complete` and
-  `select_attempt` on a client started with `--agent antigravity` map what the
-  session gave against `agy models` (one `<id>\t<display name>` row per
-  model, read at most once per 30 minutes), and keep the text as given when no
-  single row matches it. A Codex, Claude Code or pi session is unaffected, and
-  so is an agy session that passes its id: only a value that looks like a name
-  asks agy. Headless workers already recorded the `model` of their
-  `client.toml` entry (AB-1393).
+
+## 0.1.34 - 2026-12-21
+
+autobahn-client changes in this release, and autobahn-skills goes to 0.4.16
+with new instructions for lead sessions under pi. autobahn-server has no change
+in behaviour, and researcher stays at 0.9.8.
+
+### Upgrading from 0.1.33
+
+- Install the client on each machine that runs agents, then restart the agent
+  sessions there: a session keeps the client it started with. A server at
+  0.1.33 needs no change.
+- autobahn-skills 0.4.16 tells a lead session under pi how to get its session
+  id. pi reads the skills from the autobahn checkout, so run `git pull` there
+  before restarting pi. The Claude Code instructions do not change in
+  substance; to update that copy too, run
+  `claude plugin update autobahn-skills@autobahn` after the pull.
+
+### Changed
+
+- On a client started with `--agent antigravity`, `pickup`, `checkpoint`,
+  `complete` and `select_attempt` record the model id when the session passes
+  the name agy shows for the model. The client looks the name up in the output
+  of `agy models`, which it keeps for 30 minutes, and records the name
+  unchanged when no single model matches. A Codex, Claude Code or pi session is
+  unaffected, and so is an agy session that passes its id: only a value that
+  looks like a name asks agy. Headless workers already recorded the `model` of
+  their `client.toml` entry (AB-1393).
 
 ### Fixed
 
-- `record_lead_usage` now records a lead session running under pi
-  (AB-2226). The session transcript is looked for under Claude Code's
-  layout first and then under pi's: `PI_SESSION_FILE` when its file name
-  holds the session id, else
-  `<agent dir>/sessions/*/*_<session id>.jsonl` with the agent dir from
-  `PI_CODING_AGENT_SESSION_DIR`, else `PI_CODING_AGENT_DIR` joined with
-  `sessions`, else `~/.pi/agent/sessions`. Pi's assistant lines
-  (`"type":"message"` with the usage under `message.usage`, named
-  `input`, `output`, `cacheRead`, `cacheWrite`) are counted like Claude's
-  into the same day and model windows, and a window's `cost_usd` is the
-  cost pi itself reports, not a list-price figure. A call with no
-  `session_id` defaults to `PI_SESSION_ID` when
-  `CLAUDE_CODE_SESSION_ID` is unset. A Claude Code session is recorded
-  exactly as before.
+- `record_lead_usage` now records a lead session running under pi. It failed
+  before, because it read only Claude Code transcripts. Under pi, pass
+  `session_id` on every call: run `echo $PI_SESSION_ID` with pi's shell tool
+  and use the result. A call without it fails with an error that says so. The
+  transcript is looked for in `PI_CODING_AGENT_SESSION_DIR` and one level
+  below it when that is set, else one level below
+  `$PI_CODING_AGENT_DIR/sessions`, else `~/.pi/agent/sessions`. A session
+  stored elsewhere with pi's `--session-dir` or its `sessionDir` setting is
+  not found unless `PI_CODING_AGENT_SESSION_DIR` names its directory in the
+  `env` of autobahn-client's entry in pi's `mcp.json`. In a forked session,
+  the messages copied from its parent are not counted; they count when the
+  session they came from is recorded. The cost recorded is the one pi reports,
+  not a list-price figure. A Claude Code session is recorded as before, except
+  that one started from pi's shell must pass `session_id` if its version sends
+  no tool-use id (AB-2226, AB-2241).
 
 ## 0.1.33 - 2026-12-19
 

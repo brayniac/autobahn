@@ -4,7 +4,7 @@ opened: 2026-12-21
 updated: 2026-12-21
 task: AB-2239
 branch: task/ab-2239
-prs: []
+prs: [257]
 commits: [2f0841cd, ae577492]
 ---
 # Role tokens, job tokens and leases by session: the server's half
@@ -53,10 +53,9 @@ In 2f0841cd, with the review's fixes in ae577492; "Roles and job tokens" and
   move the expiry.
 - "Names another job" means a value with a job id's form
   (`autobahn_types::is_job_id`) that is not the token's. An agent's own
-  session id is not refused, because agents pass one by habit. The claim and
-  the stored handoff get the token's job id in its place: the client finds a
-  job's handoff by that field. An attempt keeps the agent's, which names its
-  transcript.
+  session id is not refused, because agents pass one by habit. The claim,
+  the stored handoff and the attempt's event get the token's job id in its
+  place: the client finds a job's handoff by that field.
 - `mint_job_token` and `revoke_job_token` read the actor's role and the
   calling token again inside their write transaction. The review showed that a
   mint which had authenticated before an `actor-role` committed returned
@@ -68,8 +67,8 @@ In 2f0841cd, with the review's fixes in ae577492; "Roles and job tokens" and
   first. `create_group` and `select_attempt` refuse every held actor, and a
   claim checks that the group is the task's.
 - In `record_attempt`, a `lease_renewed` event that names the job counts as
-  its claim. A dispatch over the actor's own `pickup` lease is recorded that
-  way, and the client reads both kinds as the job's claim (`Who::is_claim`,
+  its claim. A dispatch is recorded that way when a `pickup` by the same actor
+  takes the task between dispatch's check for a lease and its claim, and the client reads both kinds as the job's claim (`Who::is_claim`,
   `crates/autobahn-client/src/lease.rs`). Reopen if a renewal can name a job
   that did not make the call.
 - `token-list` leaves out expired tokens, but `token-revoke` takes them: the
