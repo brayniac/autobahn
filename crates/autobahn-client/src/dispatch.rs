@@ -2640,7 +2640,7 @@ impl Dispatcher {
     /// Complete job `id`'s kept release, with its lock held.
     async fn resume_release(&self, id: &str, ctl: &Path, policy: RetryPolicy) -> Option<String> {
         let server = self.server();
-        let file = supervisor::pending_release_in(&ctl);
+        let file = supervisor::pending_release_in(ctl);
         let st = jobfiles::read_state(ctl).ok()?;
         if !file.is_file() || st.phase != Phase::Done {
             return None;
