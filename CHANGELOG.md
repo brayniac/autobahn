@@ -35,10 +35,13 @@ package when that version is new.
   COMMIT;
   ```
 
-- Clients of 0.1.28 and later work with the new server unchanged. An older
-  client's release of a job that has no handoff (a job canceled while queued)
-  does not name the job, so the server refuses it and the task stays leased
-  until the lease ends. Upgrade such a client first.
+- Dispatch, `pickup`, `checkpoint` and `complete` of clients of 0.1.28 and
+  later work with the new server, with one case to avoid: a session that uses
+  the worker's own token and calls `checkpoint` on a task that one of that
+  worker's jobs holds, or held last, commits and pushes, and the server then
+  refuses the handoff. An older client's release of a job that has no handoff (a job
+  canceled while queued) does not name the job, so the server refuses it and
+  the task stays leased until the lease ends. Upgrade such a client first.
 
 ### Added
 
@@ -50,9 +53,15 @@ package when that version is new.
   have none and keep their settings (AB-2239).
 - autobahn-server: tools `mint_job_token` and `revoke_job_token`. A role's
   token issues two short-lived tokens for one dispatched job, for its
-  supervisor and its worker. They are refused on any other task or job, and
-  expire with the job's lease. autobahn-client does not use them yet
-  (AB-2239).
+  supervisor and its worker, which expire with the job's lease. On any other
+  task they are refused `claim_task`, `log_progress`, `release_task`,
+  `write_handoff`, `update_task`, `record_attempt`, `complete_task`,
+  `write_memory`, `add_group_jobs` and `abandon_group`, and any call that
+  names another job; reading other tasks is allowed. The worker's token is
+  also refused `claim_task`, `release_task`, `write_handoff`,
+  `record_attempt` and `revoke_job_token` on its own task. `whoami` shows the
+  token's `job_id`, `task`, `task_id` and `job_side`. autobahn-client does
+  not use them yet (AB-2239).
 
 ### Changed
 
@@ -62,7 +71,13 @@ package when that version is new.
   that names another session or none, which used to renew, release or write
   over the running job's lease. `release_task` with `force` by a trusted
   actor still works, and a lease taken by `pickup` is still renewed from any
-  session (AB-2239).
+  session. After a job's lease lapses, `write_handoff` by the actor that held
+  it also has to name the job in `agent.session_id`. While an actor holds a
+  job's lease, its `record_attempt` is refused unless `job_id` is that job or
+  one that has claimed the task (AB-2239).
+- autobahn-server: `token-list` has a new column `expires`, before `revoked`.
+  It is `-` for every token but a job's. An expired token is listed only with
+  `--all` (AB-2239).
 - An Antigravity (`agy`) session's claim and handoff record the model id, not
   the name agy shows the model. `pickup`, `checkpoint`, `complete` and
   `select_attempt` on a client started with `--agent antigravity` map what the

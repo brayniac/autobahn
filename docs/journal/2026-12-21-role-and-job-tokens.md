@@ -5,7 +5,7 @@ updated: 2026-12-21
 task: AB-2239
 branch: task/ab-2239
 prs: []
-commits: [2f0841cd]
+commits: [2f0841cd, ae577492]
 ---
 # Role tokens, job tokens and leases by session: the server's half
 
@@ -21,8 +21,8 @@ still has to test.
 
 ## What changed
 
-All in 2f0841cd; "Roles and job tokens" and "Task leases" in `docs/design.md`
-describe the result.
+In 2f0841cd, with the review's fixes in ae577492; "Roles and job tokens" and
+"Task leases" in `docs/design.md` describe the result.
 
 - Migration 0027: `actors.role`; `tokens.job_id`, `task_id`, `job_side` and
   `expires_at`; `tasks.lease_session_id`.
@@ -45,14 +45,35 @@ describe the result.
 - `token-create --role` refuses an existing actor without that role, as
   `--held` and `--worker` refuse one with the other setting.
 - The limit on a role token (only `whoami`, mint and revoke) is checked where
-  requests come in, in `Mcp::actor` and the API's middleware, not in each
-  service method. A new tool that calls `actor()` is covered.
+  requests come in, in `Mcp::call_tool` and the API's middleware, not in each
+  service method. `call_tool` runs before the arguments are parsed and has a
+  list of the three open tools, so a new tool is refused by default.
 - A re-mint returns `worker_token` null and leaves its expiry alone. The
   server has only its hash, and the design has the supervisor's next claim
   move the expiry.
 - "Names another job" means a value with a job id's form
-  (`autobahn_types::is_job_id`) that is not the token's. A worker agent's own
-  session id is ignored, because agents pass one by habit.
+  (`autobahn_types::is_job_id`) that is not the token's. An agent's own
+  session id is not refused, because agents pass one by habit. The claim and
+  the stored handoff get the token's job id in its place: the client finds a
+  job's handoff by that field. An attempt keeps the agent's, which names its
+  transcript.
+- `mint_job_token` and `revoke_job_token` read the actor's role and the
+  calling token again inside their write transaction. The review showed that a
+  mint which had authenticated before an `actor-role` committed returned
+  tokens for the new role. `authenticate` also refuses a job token whose
+  actor's role runs no jobs. The other statements that write tokens or roles
+  read what they depend on in the same transaction or statement.
+- A group's creator may change the group, so a job token of that actor could
+  abandon a group on another task. `may_manage` now checks the token's task
+  first. `create_group` and `select_attempt` refuse every held actor, and a
+  claim checks that the group is the task's.
+- In `record_attempt`, a `lease_renewed` event that names the job counts as
+  its claim. A dispatch over the actor's own `pickup` lease is recorded that
+  way, and the client reads both kinds as the job's claim (`Who::is_claim`,
+  `crates/autobahn-client/src/lease.rs`). Reopen if a renewal can name a job
+  that did not make the call.
+- `token-list` leaves out expired tokens, but `token-revoke` takes them: the
+  job's next claim makes an expired token valid again.
 - `record_attempt`'s job check applies to a caller with no job token only
   while that actor holds a job's lease. The design lists it under "Against a
   job lease", and an actor with no role is to behave as today.
@@ -64,8 +85,10 @@ describe the result.
   the server does not know refuses the token, so it is not read as no role.
 - The table's `flag.` labels column is left to stage 12, which adds the rule
   that reads it.
-- No backfill of `lease_session_id`. A lease live at the upgrade behaves as
-  before until its next claim, which sets it.
+- No backfill of `lease_session_id`. While a lease live at the upgrade lasts,
+  its actor's calls need not name a session; its next claim sets one. After it
+  lapses, `write_handoff` compares the last claim event's session id, which
+  was recorded before the migration too.
 
 ## Compatibility with a client built from main
 
@@ -83,16 +106,25 @@ call sends.
   a job id's form, so their leases are not job leases.
 - `log_progress` and `complete_task` have no session rule without a job token.
 
-None of them sends no session id against a job lease, so the rule did not have
-to be weakened. `job` on `release_task` came with 54a0adc6 (#174, v0.1.28);
-the CHANGELOG has a note for older clients.
+None of the calls a job's supervisor or dispatch makes omits the job id, so
+the rule did not have to be weakened. `job` on `release_task` came with
+54a0adc6 (#174, v0.1.28); the CHANGELOG has a note for older clients.
+
+One call by another session is refused later than it should be. `refusal` in
+`crates/autobahn-client/src/checkpoints.rs` is `checkpoint`'s check before it
+commits, and it compares only the actor. A session that uses the worker's own
+actor and checkpoints a task that a job of that worker holds, or held last,
+passes it, commits and pushes, and the server then refuses the handoff. The
+server's refusal is what the design asks for. AB-1284 adds the comparison of
+session ids to the client.
 
 The client's source is unchanged. Five of its supervisor tests changed
 (`tests/supervisor.rs`, `tests/supervisor/groups.rs`): each made a raw
 `claim_task` or `release_task` with no session id, or another one, against a
-running job's lease, and the rule refuses exactly that. They now clear
+running job's lease, and the rule refuses exactly that. Four now clear
 `lease_session_id` first, which is the state of a lease taken before the
-migration.
+migration. The fifth, `a_stage1_owners_release_is_found_released`, names the
+job in its handoff.
 
 ## Ruled out
 
@@ -115,6 +147,20 @@ Mutation check: 26 edits, each removing or weakening one guard in
 on each. 25 made a test fail. The one that did not removed the task check in
 `complete_task`, which no request reaches today: no role that gets job tokens
 may complete, and the role check comes first.
+
+After the review, 21 more edits, run the same way on ae577492. Each made its
+own test fail:
+
+- the re-check in mint and revoke, its role half and its token half;
+  `authenticate`'s role check;
+- the actor and the session in a new token's expiry; a job token row with no
+  side, or with no task, accepted, or read as a role token;
+- `token-list`'s expiry filter, and `token-revoke --label` limited to it;
+- `release_task` and `write_doc` opened to a role token, and one `/api`
+  route;
+- the task check in `may_manage`; the token's job ending its group slot; the
+  job id in a stored handoff; `lease_renewed` as a claim in `record_attempt`;
+  `propose-tasks` clearing `lease_session_id`.
 
 ## Left to AB-1284
 
@@ -145,6 +191,9 @@ rest are in `crates/autobahn-server/tests/roles.rs` and `cli.rs`.
 - `service install` writes every `[roles.<role>].token_env`.
 - A `tracker`-profile role worker whose MCP file names only the autobahn HTTP
   server gets memories.
+- `checkpoint` by a session of the worker's actor, on a task a job holds or
+  held last, is refused before it commits ("Compatibility" above). The design
+  does not list this one.
 - The supervisor's comparison of `lease_session_id` with its job id at
   renewal, and whether profile plugins load MCP servers under
   `--strict-mcp-config`. The design lists both as work, not as tests.
