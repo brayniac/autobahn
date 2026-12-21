@@ -38,7 +38,11 @@ package when that version is new.
 - Install the server before the clients that will dispatch with a role. A new
   client works with a 0.1.34 server as before, and refuses a role there.
   Dispatch, `pickup`, `checkpoint` and `complete` of clients of 0.1.28 and
-  later work with the new server.
+  later work with the new server, with one case to avoid in clients 0.1.28 to
+  0.1.34: a session that uses a worker's own token and calls `checkpoint` on a
+  task that one of that worker's jobs holds, or held last, commits and pushes,
+  and the server then refuses the handoff. This release refuses it before it
+  commits.
 - Before upgrading a client, look at the `env` list of each worker in
   client.toml. A worker that lists a name starting with `AUTOBAHN_` or
   `GIT_CONFIG_`, or `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE` or
@@ -51,7 +55,9 @@ package when that version is new.
   `autobahn-client service install` again with the roles' token variables
   set.
 - Let role jobs finish before going back to 0.1.34. An older client leaves an
-  unfinished role job alone, and the SQL above deletes its tokens.
+  unfinished role job alone, and the SQL above deletes its tokens. A role
+  job's kept release and pending attempt are in `role-release.pending.json`
+  and `role-attempt.pending.json`, which an older client does not read.
 - A client older than 0.1.28 does not name the job when it releases a job
   that has no handoff (a job canceled while queued), so the server refuses
   the release and the task stays leased until the lease ends. Upgrade such a
@@ -79,12 +85,17 @@ package when that version is new.
 - autobahn-client: `dispatch` takes `role`, with `worker`. The job then runs
   as the role's actor with two tokens of its own, issued with the token in
   the variable that `[roles.<role>].token_env` names, and revoked when the job
-  is done. The worker has to be Claude Code, run as `claude` with one
-  `--strict-mcp-config` and one `--mcp-config` file. It gets a copy of that
-  file with its own token in the autobahn and autobahn-client entries. Any
-  other MCP server has to be listed in `[roles.<role>].extra_mcp_servers`.
-  Dispatch refuses, before it claims the task, a worker whose configuration
-  could give it another tracker token, and an attempt group with a role.
+  is done. The worker has to be Claude Code, with a command that starts
+  `claude --strict-mcp-config --mcp-config <file>` and passes none of
+  `--plugin-dir`, `--plugin-url`, `--agents` and `--settings`. It gets a copy
+  of that file with its own token in the autobahn and autobahn-client
+  entries. Any other MCP server has to be listed in
+  `[roles.<role>].extra_mcp_servers`. Dispatch refuses, before it claims the
+  task, an attempt group with a role and a worker whose command, MCP file or
+  environment could give it another tracker token: another MCP server, a
+  variable that holds a token, or a token the client holds in any argument,
+  MCP entry or variable value. The worker still runs as the same user as the
+  client and can read the client's token files until AB-87 separates them.
   `job_status` shows the job's `role` (AB-1284).
 - autobahn-client: worker keys `set_env`, a table of values, and
   `set_env_from_file`, a table of variable names to file paths, set variables
@@ -105,6 +116,9 @@ package when that version is new.
 - autobahn-client: `checkpoint` on a task that a dispatched job of the same
   actor holds, or held last, is refused before it commits. The server refuses
   that handoff too (AB-1284).
+- autobahn-client: a dispatch with no role is refused when the worker's own
+  token belongs to an actor that has a role. Dispatch it with that role, or
+  give the worker the token of an actor with no role (AB-1284).
 - autobahn-client: a job's supervisor treats its lease as lost when a renewal
   returns one held for another session of the same actor (AB-1284).
 - autobahn-server: a task's lease records the session id it was claimed with,

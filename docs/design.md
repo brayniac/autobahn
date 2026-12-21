@@ -1902,9 +1902,16 @@ one is left, a supervisor or a recovery owns the job and revokes them at its
 end.
 
 A job with a role has `role` in `state.json`, which then has schema 4, so that
-a client from before roles leaves the job alone instead of acting for it with
-the worker's own token. A client with neither the job's token files nor a
-token for its role also leaves a dead role job alone, for one that has.
+a client from before roles does not recover the job or act for it while it
+runs. That does not cover a job in phase `done`: clients 0.1.34 and earlier
+complete `release.pending.json` and upload `attempt.pending.json` of a done
+job whatever its schema (`resume_release` and `upload_pending_attempt_dirs`
+check only the phase), with the worker's own token, which the server refuses,
+so the client sets the handoff aside. A role job therefore keeps them as
+`role-release.pending.json` and `role-attempt.pending.json`, which those
+clients do not read; a job with no role keeps the old names. A client with
+neither the job's token files nor a token for its role also leaves a dead role
+job alone, for one that has.
 
 Whoever acts for a role job (`JobAuth` in `roles.rs`) uses the stored
 supervisor token. On a 401 the tracker (`Tracker::with_remint`) takes the
@@ -8678,11 +8685,15 @@ header for the autobahn server and `AUTOBAHN_TOKEN` for autobahn-client
 (`docs/agents.md`), and the supervisor passes the worker only `BASE_ENV` and
 the worker's listed `env` names (`dispatch.rs`), so an environment variable
 alone would change nothing. A Claude Code worker given a role must be
-configured with `claude` as its command's program and exactly one
-`--strict-mcp-config` and one `--mcp-config` value before any `--`, that
+configured with a command that starts `claude --strict-mcp-config
+--mcp-config <file>`, with one `--mcp-config` value before any `--`, that
 value an absolute path to a file naming every MCP server the role's
 permission profile needs (the autobahn server, autobahn-client, and
-SystemsLab for `worktree_lab`). Dispatch writes a per-job copy of that file
+SystemsLab for `worktree_lab`). The two options come first because claude
+takes the argument after an option that needs a value as that value, even
+when it starts with `-`: in `--append-system-prompt --strict-mcp-config`, the
+flag is the prompt text, and Claude Code 2.1.353 then loaded the project's
+`.mcp.json`. Dispatch writes a per-job copy of that file
 and replaces the `--mcp-config` value with the copy's path.
 
 The copy holds three kinds of entry:
@@ -8716,22 +8727,38 @@ No entry may have a `headersHelper`, which produces headers at run time, or `${`
 in its `command`, `headers`, `env` (keys and values), `args` or `url`, because
 Claude Code's MCP configuration supports `${VAR}` expansion (documented, not
 tested here). Dispatch refuses a role for a Claude Code worker when its command
-has another program, no `--strict-mcp-config`, a `--mcp-config` given inline as
-JSON, by a relative path, or with more than one value, or passes `--plugin-dir`
-or `--plugin-url`, which can load further MCP servers; when an entry breaks a
-rule above; and when the worker's `env` list names `AUTOBAHN_TOKEN`, any
-`[roles.<role>].token_env` or any `[workers.<name>].token_env`
-(`crates/autobahn-client/src/config.rs`): that variable holds a no-role worker
-token, which has today's full authorization. Dispatch also refuses a role when
-any string in the copy, other than the worker token it wrote, contains the value
-of a tracker token the client holds: every `[workers.<name>].token`, the values
-of every `token_env` and `[roles.<role>].token_env`, and its own token
-(`--token` or `AUTOBAHN_TOKEN`, `crates/autobahn-client/src/main.rs`). That
-catches a known token in any field or header name, including one meant for a
-forwarding proxy. The values are read at dispatch; an unset `token_env` is
-skipped, and a held value shorter than 16 bytes refuses the role, because a
-substring match against it means nothing (server-issued tokens are `ab_` and 64
-hex digits, `service/auth.rs`).
+has another program, does not start `claude --strict-mcp-config --mcp-config`,
+passes `--strict-mcp-config` twice, gives `--mcp-config` inline as JSON, by a
+relative path, or with more than one value, or passes, before any `--`, in the
+`--flag value` or `--flag=value` form:
+
+- `--plugin-dir` or `--plugin-url`, which load a plugin and its MCP servers;
+- `--agents`, as JSON or a file: an agent's `mcpServers` start under
+  `--strict-mcp-config` once the agent runs (Claude Code 2.1.353, init event
+  `source: "agent"`). A project's `.claude/agents/*.md` with `mcpServers` did
+  not start a server under that flag (one run), so dispatch does not read
+  them;
+- `--settings`, as JSON or a file: a settings object's `env` reaches the MCP
+  servers Claude Code starts, which gets around both the refused
+  `AUTOBAHN_` names and the held-token check below.
+
+It also refuses a role when an entry breaks a rule above; and when the worker's
+`env` list names `AUTOBAHN_TOKEN`, any `[roles.<role>].token_env` or any
+`[workers.<name>].token_env` (`crates/autobahn-client/src/config.rs`): that
+variable holds a no-role worker token, which has today's full authorization.
+Dispatch also refuses a role when any argument of the worker's command (after
+`--` too, since the prompt reaches the process list and `spec.json`) or any
+string in the copy, server names included, other than the worker token it wrote,
+contains the value of a tracker token the client holds. That check runs before
+the others, and a refusal names the argument by its position and the server by
+its number, so no refusal message quotes a held token. The tokens are every
+`[workers.<name>].token`, the values of every `token_env` and
+`[roles.<role>].token_env`, and its own token (`--token` or `AUTOBAHN_TOKEN`,
+`crates/autobahn-client/src/main.rs`). That catches a known token in any field
+or header name, including one meant for a forwarding proxy. The values are read
+at dispatch; an unset `token_env` is skipped, and a held value shorter than 16
+bytes refuses the role, because a substring match against it means nothing
+(server-issued tokens are `ab_` and 64 hex digits, `service/auth.rs`).
 
 Fixed environment values. A Claude Code worker may run a wrapper script in place
 of `claude`, for example one that sets `CLAUDE_CODE_OAUTH_TOKEN` from a file,

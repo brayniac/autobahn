@@ -74,7 +74,8 @@ pub struct PassReport {
 /// One pass of the client's start-up work over `d`'s state directory: a
 /// recovery for every job whose supervisor died (which needs no server
 /// response to start), then checkpoint records written for `server` and
-/// `tracker`'s actor, then kept releases, then pending attempts.
+/// `tracker`'s actor, then kept releases, then pending attempts, then the
+/// revocation of the tokens of role jobs that are done with nothing pending.
 pub async fn pass(
     d: &Dispatcher,
     state_dir: &Path,

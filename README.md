@@ -277,9 +277,10 @@ extra_mcp_servers = ["systemslab"]   # servers besides autobahn's own; default n
 ```
 
 Then pass `role: "integrator"` to `dispatch` with `worker`. The worker must be
-a Claude Code worker whose command is `claude` itself with
-`--strict-mcp-config` and one `--mcp-config` file, given by its absolute path
-and followed by another flag:
+a Claude Code worker whose command starts `claude --strict-mcp-config
+--mcp-config <file>`, the file given by its absolute path and followed by
+another flag, and passes none of `--plugin-dir`, `--plugin-url`, `--agents`
+and `--settings`:
 
 ```toml
 [workers.claude-role]
@@ -287,7 +288,7 @@ agent = "claude-code"
 model = "claude-sonnet-5-5"
 billing = "subscription"
 headless = true
-command = ["claude", "-p", "--strict-mcp-config", "--mcp-config", "/Users/me/.config/autobahn/worker-mcp.json", "--output-format", "stream-json", "--verbose", "--model", "{model}", "{prompt}"]
+command = ["claude", "--strict-mcp-config", "--mcp-config", "/Users/me/.config/autobahn/worker-mcp.json", "-p", "--output-format", "stream-json", "--verbose", "--model", "{model}", "{prompt}"]
 trajectory_format = "claude-stream-json"
 trajectory_stdout = true
 token_env = "AUTOBAHN_TOKEN_CLAUDE_WORKER"   # for its jobs with no role
@@ -297,7 +298,10 @@ The job runs with a copy of that file that has the job's own token in the
 entries for the autobahn server and autobahn-client. Dispatch refuses the role
 when the file has a server that is neither of these nor in
 `extra_mcp_servers`, or when a token this client holds is anywhere else in the
-file or in the worker's environment. An attempt group takes no role.
+file, in the worker's command or in its environment. An attempt group takes no
+role. A dispatch with no role is refused when the worker's own token belongs to
+an actor that has a role. The worker runs as the same user as the client, so
+until AB-87 separates them it can read the client's token files.
 
 Clients from before these keys were added refuse a client.toml that has
 `set_env`, `set_env_from_file` or `[roles]`, so upgrade every client that
