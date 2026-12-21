@@ -110,4 +110,24 @@ Code starts a plugin's servers under the flag.
 
 ## Verification
 
-VERIFICATION
+All on 2026-12-21, macOS, one run each.
+
+- Every test binary of `cargo test --workspace` passes (76 binaries), among
+  them 242 tests in `autobahn-client`'s `tests/supervisor.rs`, 172 in
+  `tests/dispatch.rs` and 368 in its library.
+- `tests/supervisor/roles.rs` has the role dispatches, against the real server
+  in the test process: the refusals, the failed claim, recovery, kept releases,
+  the session comparison and revocation. The refused shapes of a command and of
+  an MCP file are unit tests in `src/roles.rs`.
+- 21 mutations, each removing or weakening one guard (the refusals, the
+  session comparisons, the re-mint, the revocations, the environment's order,
+  the memory check's token, the service's token names), were run one at a time
+  against the tests for that guard. A test failed for each.
+- Not tested: a role worker under a real Claude Code with a real server, and a
+  0.1.34 server. The dispatch to a server without `mint_job_token` is tested
+  with that tool hidden.
+
+The larger dispatch future overflowed the 2 MiB stack of a test thread in a
+debug build. `dispatch_with`, `dispatch_job` and the tracker's calls are boxed
+for that reason. After the change the supervisor tests tried, among them the
+one that overflowed, pass with 1.5 MiB and overflow with 1.25 MiB.

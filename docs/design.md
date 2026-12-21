@@ -8409,8 +8409,8 @@ Design for AB-1237: who does which kind of work, what each may touch, how its
 spend is recorded, and how its results are measured. Revised in AB-1282 to the
 owner's answers of 2026-12-18 ("Owner answers (2026-12-18)" at the end of this
 section). Status: decided. Rollout stage 1 is implemented ("Roles and job
-tokens" describes it); the later stages are not. Nothing else in this section describes current behaviour
-unless it cites the code that does it. Journal:
+tokens" describes it); the later stages are not. Nothing else in this section
+describes current behaviour unless it cites the code that does it. Journal:
 `docs/journal/2026-12-17-factory-roles.md`.
 
 ### Why

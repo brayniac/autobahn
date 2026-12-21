@@ -745,11 +745,11 @@ struct InstallArgs {
     #[arg(long = "env", value_name = "NAME")]
     env: Vec<String>,
     /// Print the env file and the unit; write nothing. In the env file,
-    /// AUTOBAHN_TOKEN, every worker's and role's `token_env` and every variable other
-    /// than the standard ones (PATH, HOME, the locale and XDG variables, the
-    /// AUTOBAHN_* settings, CLAUDE_CONFIG_DIR, SYSTEMSLAB_URL) are
-    /// redacted, including a worker `env` or `--env` value; a standard
-    /// variable a worker lists is shown.
+    /// AUTOBAHN_TOKEN, every worker's and role's `token_env` and every
+    /// variable other than the standard ones (PATH, HOME, the locale and XDG
+    /// variables, the AUTOBAHN_* settings, CLAUDE_CONFIG_DIR,
+    /// SYSTEMSLAB_URL) are redacted, including a worker `env` or `--env`
+    /// value; a standard variable a worker lists is shown.
     #[arg(long)]
     print: bool,
     /// Replace a unit of the same name that runs another state directory's

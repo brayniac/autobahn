@@ -1761,9 +1761,10 @@ impl Renewer {
                     budget,
                 )
                 .await;
-            // S4: a renewal whose response names another holder or job, or that
-            // the server refuses as expired, runs S2 at once: an `Own`
-            // lease is re-claimed, a touched one is lost.
+            // S4: a renewal whose response names another holder or job, or
+            // that the server refuses because the lease ended or is another
+            // session's, runs S2 at once: an `Own` lease is re-claimed, a
+            // touched one is lost.
             let lost = match &r {
                 Ok(t) => {
                     if let Some(left) = lease_left(t, jobfiles::now_ms()) {
