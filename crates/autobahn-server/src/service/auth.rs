@@ -1,10 +1,15 @@
 //! Users, actors, tokens and customer membership.
 
 use sha2::{Digest, Sha256};
+use sqlx::SqliteConnection;
 
+use super::roles::Role;
+use super::tasks::{DEFAULT_LEASE_MINUTES, MINUTE_MS, fetch_task};
 use super::{Service, new_id, unique_to_conflict};
 use crate::error::{Error, Result, after_commit};
-use crate::model::{Actor, Customer, INTAKE_HELD, INTAKE_TRUSTED};
+use crate::model::{
+    Actor, Customer, INTAKE_HELD, INTAKE_TRUSTED, JobSide, JobTokens, TokenJob, ts,
+};
 
 /// How a new actor is created by [`Service::create_token_with`].
 #[derive(Debug, Clone, Copy)]
@@ -33,20 +38,22 @@ impl Default for ActorSettings {
 /// queues behind any other writer.
 pub const LAST_USED_INTERVAL_MS: i64 = 60_000;
 
-const ACTOR_SELECT: &str = "SELECT a.id, u.id AS user_id, u.handle, a.kind, an.display, u.is_admin, a.intake, a.can_accept, a.can_claim \
+const ACTOR_SELECT: &str = "SELECT a.id, u.id AS user_id, u.handle, a.kind, an.display, u.is_admin, a.intake, a.can_accept, a.can_claim, a.role \
     FROM actors a JOIN users u ON u.id = a.user_id JOIN actor_names an ON an.id = a.id";
 
-type ActorRow = (
-    String,
-    String,
-    String,
-    String,
-    String,
-    bool,
-    String,
-    bool,
-    bool,
-);
+#[derive(sqlx::FromRow)]
+struct ActorRow {
+    id: String,
+    user_id: String,
+    handle: String,
+    kind: String,
+    display: String,
+    is_admin: bool,
+    intake: String,
+    can_accept: bool,
+    can_claim: bool,
+    role: Option<String>,
+}
 
 type TokenRow = (
     String,
@@ -58,6 +65,16 @@ type TokenRow = (
     Option<i64>,
     Option<i64>,
 );
+
+/// What a request needs of its token's row.
+#[derive(sqlx::FromRow)]
+struct AuthRow {
+    actor_id: String,
+    job_id: Option<String>,
+    task_id: Option<String>,
+    job_side: Option<String>,
+    last_used_at: Option<i64>,
+}
 
 /// A token as `token-list` shows it: everything but the secret.
 #[derive(Debug, Clone, PartialEq)]
@@ -86,18 +103,89 @@ impl From<TokenRow> for TokenInfo {
     }
 }
 
-fn actor_from_row(r: ActorRow) -> Actor {
-    Actor {
-        id: r.0,
-        user_id: r.1,
-        handle: r.2,
-        kind: r.3,
-        display: r.4,
-        is_admin: r.5,
-        intake: r.6,
-        can_accept: r.7,
-        can_claim: r.8,
+/// Fails for a role this server does not know (set by a newer one), so such
+/// an actor is refused rather than treated as one with no role.
+fn actor_from_row(r: ActorRow) -> Result<Actor> {
+    Ok(Actor {
+        id: r.id,
+        user_id: r.user_id,
+        handle: r.handle,
+        kind: r.kind,
+        display: r.display,
+        is_admin: r.is_admin,
+        intake: r.intake,
+        can_accept: r.can_accept,
+        can_claim: r.can_claim,
+        role: r.role.as_deref().map(Role::parse).transpose()?,
+        job: None,
+    })
+}
+
+/// A new token's text. Only its hash is stored.
+fn new_token() -> String {
+    format!("ab_{}", hex::encode(rand::random::<[u8; 32]>()))
+}
+
+/// The id of `handle`'s human actor or of its agent actor `agent`, for a
+/// command that changes one of the settings a role decides. Refuses an actor
+/// that has a role.
+async fn settable_actor(
+    conn: &mut SqliteConnection,
+    handle: &str,
+    agent: Option<&str>,
+) -> Result<String> {
+    let (id, role) = find_actor(conn, handle, agent).await?;
+    match role {
+        Some(role) => Err(Error::Conflict(format!(
+            "actor {:?} of {handle} has the role {role}, which decides this setting; \
+             change the role with actor-role",
+            agent.unwrap_or(handle)
+        ))),
+        None => Ok(id),
     }
+}
+
+/// The id and role of `handle`'s human actor or of its agent actor `agent`.
+async fn find_actor(
+    conn: &mut SqliteConnection,
+    handle: &str,
+    agent: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    let (kind, name) = match agent {
+        Some(a) => ("agent", a),
+        None => ("human", handle),
+    };
+    sqlx::query_as(
+        "SELECT id, role FROM actors WHERE kind = ? AND name = ? \
+         AND user_id = (SELECT id FROM users WHERE handle = ?)",
+    )
+    .bind(kind)
+    .bind(name)
+    .bind(handle)
+    .fetch_optional(conn)
+    .await?
+    .ok_or_else(|| match agent {
+        Some(a) => Error::NotFound(format!("agent {a:?} of user {handle:?}")),
+        None => Error::NotFound(format!("user {handle:?}")),
+    })
+}
+
+/// Write `role` and its settings into the actor's row.
+async fn write_role(conn: &mut SqliteConnection, actor_id: &str, role: Role) -> Result<()> {
+    let p = role.policy();
+    sqlx::query(
+        "UPDATE actors SET role = ?, intake = ?, can_accept = ?, can_claim = ?, files_flags = ? \
+         WHERE id = ?",
+    )
+    .bind(role.as_str())
+    .bind(if p.held { INTAKE_HELD } else { INTAKE_TRUSTED })
+    .bind(p.can_accept)
+    .bind(p.can_claim)
+    .bind(p.files_flags)
+    .bind(actor_id)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 pub(crate) fn hash_token(token: &str) -> String {
@@ -163,6 +251,7 @@ impl Service {
             .fetch_optional(&self.pool)
             .await?;
         row.map(actor_from_row)
+            .transpose()?
             .ok_or_else(|| Error::NotFound(format!("actor {id}")))
     }
 
@@ -178,6 +267,7 @@ impl Service {
             .fetch_optional(&self.pool)
             .await?;
         row.map(actor_from_row)
+            .transpose()?
             .ok_or_else(|| Error::NotFound(format!("user {handle:?}")))
     }
 
@@ -228,6 +318,31 @@ impl Service {
         label: &str,
         settings: ActorSettings,
     ) -> Result<(Actor, String)> {
+        self.issue_token(handle, agent, label, settings, None).await
+    }
+
+    /// Issue a token for an actor of `role`, creating the actor with the
+    /// role's settings if it does not exist. Refuses an actor that exists
+    /// without that role: changing one is [`Service::set_actor_role`]'s job.
+    pub async fn create_role_token(
+        &self,
+        handle: &str,
+        agent: Option<&str>,
+        label: &str,
+        role: Role,
+    ) -> Result<(Actor, String)> {
+        self.issue_token(handle, agent, label, ActorSettings::default(), Some(role))
+            .await
+    }
+
+    async fn issue_token(
+        &self,
+        handle: &str,
+        agent: Option<&str>,
+        label: &str,
+        settings: ActorSettings,
+        role: Option<Role>,
+    ) -> Result<(Actor, String)> {
         let ActorSettings {
             held,
             can_accept,
@@ -264,8 +379,8 @@ impl Service {
             }
             None => ("human", handle),
         };
-        let existing: Option<(String, String, bool, bool)> = sqlx::query_as(
-            "SELECT id, intake, can_accept, can_claim FROM actors WHERE user_id = ? AND kind = ? AND name = ?",
+        let existing: Option<(String, String, bool, bool, Option<String>)> = sqlx::query_as(
+            "SELECT id, intake, can_accept, can_claim, role FROM actors WHERE user_id = ? AND kind = ? AND name = ?",
         )
         .bind(&user_id)
         .bind(kind)
@@ -273,25 +388,31 @@ impl Service {
         .fetch_optional(&mut *tx)
         .await?;
         let actor_id = match existing {
-            Some((_, intake, _, _)) if held && intake != INTAKE_HELD => {
+            Some((_, _, _, _, has)) if role.is_some_and(|r| has.as_deref() != Some(r.as_str())) => {
+                return Err(Error::Conflict(format!(
+                    "actor {name:?} of {handle} already exists with {}; change it with actor-role",
+                    has.map_or("no role".into(), |h| format!("the role {h}"))
+                )));
+            }
+            Some((_, intake, _, _, _)) if held && intake != INTAKE_HELD => {
                 return Err(Error::Conflict(format!(
                     "actor {name:?} of {handle} already exists and is {intake}; \
                      change it with actor-intake"
                 )));
             }
-            Some((_, _, true, _)) if !can_accept => {
+            Some((_, _, true, _, _)) if !can_accept => {
                 return Err(Error::Conflict(format!(
                     "actor {name:?} of {handle} already exists and can accept tasks; \
                      change it with actor-accept"
                 )));
             }
-            Some((_, _, _, true)) if !can_claim => {
+            Some((_, _, _, true, _)) if !can_claim => {
                 return Err(Error::Conflict(format!(
                     "actor {name:?} of {handle} already exists and can claim tasks; \
                      change it with actor-claim"
                 )));
             }
-            Some((id, _, _, _)) => id,
+            Some((id, ..)) => id,
             None => {
                 let id = new_id();
                 sqlx::query("INSERT INTO actors (id, user_id, kind, name, created_at, intake, can_accept, can_claim) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
@@ -306,10 +427,13 @@ impl Service {
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| unique_to_conflict(e, || format!("actor name {name:?} is taken")))?;
+                if let Some(role) = role {
+                    write_role(&mut tx, &id, role).await?;
+                }
                 id
             }
         };
-        let token = format!("ab_{}", hex::encode(rand::random::<[u8; 32]>()));
+        let token = new_token();
         sqlx::query("INSERT INTO tokens (id, actor_id, token_hash, label, created_at) VALUES (?, ?, ?, ?, ?)")
             .bind(new_id())
             .bind(&actor_id)
@@ -337,25 +461,15 @@ impl Service {
                 "intake must be {INTAKE_TRUSTED} or {INTAKE_HELD}: {intake:?}"
             )));
         }
-        let (kind, name) = match agent {
-            Some(a) => ("agent", a),
-            None => ("human", handle),
-        };
-        let id: String = sqlx::query_scalar(
-            "UPDATE actors SET intake = ? WHERE kind = ? AND name = ? \
-             AND user_id = (SELECT id FROM users WHERE handle = ?) RETURNING id",
-        )
-        .bind(intake)
-        .bind(kind)
-        .bind(name)
-        .bind(handle)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| match agent {
-            Some(a) => Error::NotFound(format!("agent {a:?} of user {handle:?}")),
-            None => Error::NotFound(format!("user {handle:?}")),
-        })?;
-        self.actor_by_id(&id).await
+        let mut tx = self.write_tx().await?;
+        let id = settable_actor(&mut tx, handle, agent).await?;
+        sqlx::query("UPDATE actors SET intake = ? WHERE id = ?")
+            .bind(intake)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        after_commit(self.actor_by_id(&id).await)
     }
 
     /// Set whether `handle`'s human actor, or its agent actor `agent`, may
@@ -367,25 +481,15 @@ impl Service {
         agent: Option<&str>,
         can_accept: bool,
     ) -> Result<Actor> {
-        let (kind, name) = match agent {
-            Some(a) => ("agent", a),
-            None => ("human", handle),
-        };
-        let id: String = sqlx::query_scalar(
-            "UPDATE actors SET can_accept = ? WHERE kind = ? AND name = ? \
-             AND user_id = (SELECT id FROM users WHERE handle = ?) RETURNING id",
-        )
-        .bind(can_accept)
-        .bind(kind)
-        .bind(name)
-        .bind(handle)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| match agent {
-            Some(a) => Error::NotFound(format!("agent {a:?} of user {handle:?}")),
-            None => Error::NotFound(format!("user {handle:?}")),
-        })?;
-        self.actor_by_id(&id).await
+        let mut tx = self.write_tx().await?;
+        let id = settable_actor(&mut tx, handle, agent).await?;
+        sqlx::query("UPDATE actors SET can_accept = ? WHERE id = ?")
+            .bind(can_accept)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        after_commit(self.actor_by_id(&id).await)
     }
 
     /// Set whether `handle`'s human actor, or its agent actor `agent`, may
@@ -397,25 +501,15 @@ impl Service {
         agent: Option<&str>,
         can_claim: bool,
     ) -> Result<Actor> {
-        let (kind, name) = match agent {
-            Some(a) => ("agent", a),
-            None => ("human", handle),
-        };
-        let id: String = sqlx::query_scalar(
-            "UPDATE actors SET can_claim = ? WHERE kind = ? AND name = ? \
-             AND user_id = (SELECT id FROM users WHERE handle = ?) RETURNING id",
-        )
-        .bind(can_claim)
-        .bind(kind)
-        .bind(name)
-        .bind(handle)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| match agent {
-            Some(a) => Error::NotFound(format!("agent {a:?} of user {handle:?}")),
-            None => Error::NotFound(format!("user {handle:?}")),
-        })?;
-        self.actor_by_id(&id).await
+        let mut tx = self.write_tx().await?;
+        let id = settable_actor(&mut tx, handle, agent).await?;
+        sqlx::query("UPDATE actors SET can_claim = ? WHERE id = ?")
+            .bind(can_claim)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        after_commit(self.actor_by_id(&id).await)
     }
 
     /// Set whether `handle`'s human actor, or its agent actor `agent`, files
@@ -430,28 +524,207 @@ impl Service {
         agent: Option<&str>,
         files_flags: bool,
     ) -> Result<(Actor, bool)> {
-        let (kind, name) = match agent {
-            Some(a) => ("agent", a),
-            None => ("human", handle),
-        };
-        let (id, stored): (String, bool) = sqlx::query_as(
-            "UPDATE actors SET files_flags = ? WHERE kind = ? AND name = ? \
-             AND user_id = (SELECT id FROM users WHERE handle = ?) RETURNING id, files_flags",
+        let mut tx = self.write_tx().await?;
+        let id = settable_actor(&mut tx, handle, agent).await?;
+        let stored: bool = sqlx::query_scalar(
+            "UPDATE actors SET files_flags = ? WHERE id = ? RETURNING files_flags",
         )
         .bind(files_flags)
-        .bind(kind)
-        .bind(name)
-        .bind(handle)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| match agent {
-            Some(a) => Error::NotFound(format!("agent {a:?} of user {handle:?}")),
-            None => Error::NotFound(format!("user {handle:?}")),
-        })?;
-        Ok((self.actor_by_id(&id).await?, stored))
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((after_commit(self.actor_by_id(&id).await)?, stored))
     }
 
-    /// Resolve a bearer token to its actor.
+    /// Set the role of `handle`'s human actor, or of its agent actor `agent`,
+    /// writing the role's settings into the actor's. `None` takes the role
+    /// away and leaves the settings as they are, open to the single-setting
+    /// commands again. A change of role revokes the actor's job tokens, which
+    /// were minted for the earlier one. Bootstrap operation; no actor check.
+    pub async fn set_actor_role(
+        &self,
+        handle: &str,
+        agent: Option<&str>,
+        role: Option<Role>,
+    ) -> Result<Actor> {
+        let mut tx = self.write_tx().await?;
+        let (id, before) = find_actor(&mut tx, handle, agent).await?;
+        match role {
+            Some(role) => write_role(&mut tx, &id, role).await?,
+            None => {
+                sqlx::query("UPDATE actors SET role = NULL WHERE id = ?")
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        if before.as_deref() != role.map(Role::as_str) {
+            sqlx::query(
+                "UPDATE tokens SET revoked_at = ? \
+                 WHERE actor_id = ? AND job_id IS NOT NULL AND revoked_at IS NULL",
+            )
+            .bind(self.clock.now())
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        after_commit(self.actor_by_id(&id).await)
+    }
+
+    /// Mint the tokens of the dispatched job `job_id` on a task: one for its
+    /// supervisor and one for its worker, for the caller's actor and role,
+    /// bound to the task and job. For a job that has tokens on the task
+    /// already, replaces only the supervisor's: the worker's is fixed in the
+    /// worker's configuration for the job's life.
+    ///
+    /// They expire in [`DEFAULT_LEASE_MINUTES`], or with the job's live lease
+    /// if that is later; each call that sets or extends the lease moves that
+    /// (`extend_job_tokens`).
+    pub async fn mint_job_token(
+        &self,
+        actor: &Actor,
+        reference: &str,
+        job_id: &str,
+    ) -> Result<JobTokens> {
+        if actor.job.is_some() {
+            return Err(Error::Forbidden(
+                "a job token cannot mint job tokens; the role's token does".into(),
+            ));
+        }
+        if !actor.only_mints() {
+            return Err(Error::Forbidden(format!(
+                "{} cannot mint job tokens: only the token of a role whose work runs as \
+                 dispatched jobs can",
+                actor.display
+            )));
+        }
+        if !autobahn_types::is_job_id(job_id) {
+            return Err(Error::Invalid(format!("not a job id: {job_id:?}")));
+        }
+        super::handoffs::check_len("job", job_id)?;
+        let id = self.resolve_task(actor, reference).await?.id;
+        let mut tx = self.write_tx().await?;
+        let task = fetch_task(&mut tx, &id).await?;
+        let now = self.clock.now();
+        let current: Vec<(String, String)> = sqlx::query_as(
+            "SELECT actor_id, task_id FROM tokens WHERE job_id = ? AND revoked_at IS NULL",
+        )
+        .bind(job_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if current.iter().any(|(_, t)| *t != task.id) {
+            return Err(Error::Conflict(format!(
+                "job {job_id} has tokens for another task, not {}",
+                task.reference
+            )));
+        }
+        if current.iter().any(|(a, _)| *a != actor.id) {
+            return Err(Error::Conflict(format!(
+                "job {job_id} has tokens of another actor"
+            )));
+        }
+        let again = !current.is_empty();
+        if again {
+            sqlx::query(
+                "UPDATE tokens SET revoked_at = ? \
+                 WHERE job_id = ? AND job_side = 'supervisor' AND revoked_at IS NULL",
+            )
+            .bind(now)
+            .bind(job_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let ours = task.lease_actor_id.as_deref() == Some(actor.id.as_str())
+            && task.lease_session_id.as_deref() == Some(job_id);
+        let expires_at = (now + DEFAULT_LEASE_MINUTES * MINUTE_MS)
+            .max(task.lease_expires_at.filter(|_| ours).unwrap_or(0));
+        let mut mint = async |side: JobSide| -> Result<String> {
+            let token = new_token();
+            sqlx::query(
+                "INSERT INTO tokens (id, actor_id, token_hash, label, created_at, job_id, \
+                 task_id, job_side, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(new_id())
+            .bind(&actor.id)
+            .bind(hash_token(&token))
+            .bind(format!("job {job_id} {}", side.as_str()))
+            .bind(now)
+            .bind(job_id)
+            .bind(&task.id)
+            .bind(side.as_str())
+            .bind(expires_at)
+            .execute(&mut *tx)
+            .await?;
+            Ok(token)
+        };
+        let supervisor_token = mint(JobSide::Supervisor).await?;
+        let worker_token = match again {
+            true => None,
+            false => Some(mint(JobSide::Worker).await?),
+        };
+        tx.commit().await?;
+        Ok(JobTokens {
+            task: task.reference,
+            job_id: job_id.to_string(),
+            supervisor_token,
+            worker_token,
+            expires_at: ts::fmt(expires_at),
+        })
+    }
+
+    /// Revoke both tokens of a job. The job's supervisor may, for its own job,
+    /// and the user's token of the job's role for any job of the role. Returns
+    /// how many were revoked: 0 when the job has none left, so a caller that
+    /// lost the first answer can call again.
+    pub async fn revoke_job_token(&self, actor: &Actor, job_id: &str) -> Result<u64> {
+        actor.refuse_job_worker("revoke_job_token")?;
+        actor.check_job_id(Some(job_id))?;
+        if !autobahn_types::is_job_id(job_id) {
+            return Err(Error::Invalid(format!("not a job id: {job_id:?}")));
+        }
+        let Some(role) = actor
+            .role
+            .filter(|_| actor.job.is_some() || actor.only_mints())
+        else {
+            return Err(Error::Forbidden(format!(
+                "{} cannot revoke job tokens: only the job's supervisor and the token of its \
+                 role can",
+                actor.display
+            )));
+        };
+        let mut tx = self.write_tx().await?;
+        let foreign: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM tokens k JOIN actors a ON a.id = k.actor_id \
+             WHERE k.job_id = ? AND k.revoked_at IS NULL \
+             AND NOT (a.user_id = ? AND a.role IS ?))",
+        )
+        .bind(job_id)
+        .bind(&actor.user_id)
+        .bind(role.as_str())
+        .fetch_one(&mut *tx)
+        .await?;
+        if foreign {
+            return Err(Error::Forbidden(format!(
+                "job {job_id} is not a job of {}'s role {}",
+                actor.handle,
+                role.as_str()
+            )));
+        }
+        let n =
+            sqlx::query("UPDATE tokens SET revoked_at = ? WHERE job_id = ? AND revoked_at IS NULL")
+                .bind(self.clock.now())
+                .bind(job_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        tx.commit().await?;
+        Ok(n)
+    }
+
+    /// Resolve a bearer token to its actor and, for a job token, its job. An
+    /// expired or revoked token is unauthorized.
     ///
     /// Also records when the token was last used, at most once per
     /// [`LAST_USED_INTERVAL_MS`]. That write is bookkeeping: if it fails (the
@@ -459,22 +732,34 @@ impl Service {
     /// and the request goes ahead.
     pub async fn authenticate(&self, token: &str) -> Result<Actor> {
         let hash = hash_token(token);
-        let row: Option<ActorRow> = sqlx::QueryBuilder::new(ACTOR_SELECT)
-            .push(" JOIN tokens k ON k.actor_id = a.id WHERE k.revoked_at IS NULL AND k.token_hash = ")
-            .push_bind(&hash)
-            .build_query_as()
-            .fetch_optional(&self.pool)
-            .await?;
-        let actor = row.map(actor_from_row).ok_or(Error::Unauthorized)?;
         let now = self.clock.now();
+        let row: Option<AuthRow> = sqlx::query_as(
+            "SELECT actor_id, job_id, task_id, job_side, last_used_at FROM tokens \
+             WHERE token_hash = ? AND revoked_at IS NULL \
+             AND (expires_at IS NULL OR expires_at > ?)",
+        )
+        .bind(&hash)
+        .bind(now)
+        .fetch_optional(&self.pool)
+        .await?;
+        let row = row.ok_or(Error::Unauthorized)?;
+        let mut actor = self.actor_by_id(&row.actor_id).await?;
+        if let Some(job_id) = row.job_id {
+            // The three are written together. A row missing one must not
+            // pass as an unbound token.
+            let side = row.job_side.as_deref().and_then(JobSide::parse);
+            let (Some(task_id), Some(job_side)) = (row.task_id, side) else {
+                return Err(Error::Unauthorized);
+            };
+            actor.job = Some(TokenJob {
+                job_id,
+                task_id,
+                job_side,
+            });
+        }
         // Read first: an UPDATE takes the write lock even when it changes
         // no row.
-        let last: Option<i64> =
-            sqlx::query_scalar("SELECT last_used_at FROM tokens WHERE token_hash = ?")
-                .bind(&hash)
-                .fetch_optional(&self.pool)
-                .await?
-                .flatten();
+        let last = row.last_used_at;
         if last.is_none_or(|t| now - t >= LAST_USED_INTERVAL_MS) {
             let r = sqlx::query("UPDATE tokens SET last_used_at = ? WHERE token_hash = ?")
                 .bind(now)

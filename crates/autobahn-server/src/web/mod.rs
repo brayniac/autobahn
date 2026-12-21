@@ -159,6 +159,8 @@ fn viewer() -> Actor {
         intake: INTAKE_TRUSTED.into(),
         can_accept: false,
         can_claim: false,
+        role: None,
+        job: None,
     }
 }
 

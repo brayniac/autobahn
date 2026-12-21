@@ -594,6 +594,48 @@ pub fn is_job_id(id: &str) -> bool {
         && rnd.is_none_or(|r| r.len() == 8 && hex(r))
 }
 
+/// Which side of a dispatched job holds a job token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JobSide {
+    /// The process that holds the lease and records the job's handoff and
+    /// attempt.
+    Supervisor,
+    /// The headless agent.
+    Worker,
+}
+
+impl JobSide {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobSide::Supervisor => "supervisor",
+            JobSide::Worker => "worker",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<JobSide> {
+        [JobSide::Supervisor, JobSide::Worker]
+            .into_iter()
+            .find(|side| side.as_str() == s)
+    }
+}
+
+/// What `mint_job_token` returns. A token is shown once: the server keeps
+/// only its hash. It has no `Debug`, so a log line cannot print one.
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
+pub struct JobTokens {
+    /// Reference of the task the tokens are bound to.
+    pub task: String,
+    pub job_id: String,
+    pub supervisor_token: String,
+    /// Null when the job already had tokens: only the supervisor's is
+    /// replaced, and the worker's stays as it is.
+    pub worker_token: Option<String>,
+    /// When the tokens returned here expire (RFC 3339). Each call that sets
+    /// or extends the job's lease moves it.
+    pub expires_at: String,
+}
+
 /// Whether `id` has the form of an attempt group id: `g` followed by a job
 /// id's form (docs/design.md, "Attempt groups"). The `g` keeps a group id
 /// apart from a job id, whose first part is hex.

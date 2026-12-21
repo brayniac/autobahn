@@ -143,6 +143,11 @@ async fn authenticate(
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or(Error::Unauthorized)?;
     let actor = svc.authenticate(token.trim()).await?;
+    // A role's own token mints and asks who it is. Each MCP tool checks
+    // this for itself (`mcp.rs`); of the JSON API, only `/api/me` is open.
+    if !matches!(req.uri().path(), "/api/me" | "/mcp" | "/mcp/") {
+        actor.refuse_only_mints()?;
+    }
     req.extensions_mut().insert(actor);
     Ok(next.run(req).await)
 }

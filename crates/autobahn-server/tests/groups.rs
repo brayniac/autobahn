@@ -605,11 +605,17 @@ async fn release_moves_the_holders_slot() {
     release(&w, &w.pi, &t, &job(2), None, false).await.unwrap();
     assert_eq!(group_of(&w, &t).await.slots[0].start_failures, 2);
 
-    // A release with neither job nor handoff session id is attributed to
-    // the holder's newest claim.
+    // A release with neither job nor handoff session id is refused against
+    // the job's lease. Forced, it is attributed to the holder's newest claim.
     claim(&w, &w.pi, &t, &gid(1), 0, &job(3)).await.unwrap();
+    conflict(
+        w.svc
+            .release_task(&w.pi, &t, Some(TaskState::Ready), None, None, false)
+            .await,
+        "gave no session id",
+    );
     w.svc
-        .release_task(&w.pi, &t, Some(TaskState::Ready), None, None, false)
+        .release_task(&w.pi, &t, Some(TaskState::Ready), None, None, true)
         .await
         .unwrap();
     let g = group_of(&w, &t).await;
@@ -650,12 +656,18 @@ async fn a_release_handoff_without_a_job_id_is_a_group_handoff() {
     let t = task(&w).await;
     create(&w, &t, &gid(1), &["pi", "pi"]).await;
     claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
-    // Neither `job` nor a session id: the job is the one of the holder's
-    // newest claim.
+    // Neither `job` nor a session id: refused, and with force the job is the
+    // one of the holder's newest claim.
     let mut h = handoff(&job(1), "slot 0's work");
     h.agent.as_mut().unwrap().session_id = None;
+    conflict(
+        w.svc
+            .release_task(&w.pi, &t, Some(TaskState::Review), None, Some(&h), false)
+            .await,
+        "gave no session id",
+    );
     w.svc
-        .release_task(&w.pi, &t, Some(TaskState::Review), None, Some(&h), false)
+        .release_task(&w.pi, &t, Some(TaskState::Review), None, Some(&h), true)
         .await
         .unwrap();
     assert_eq!(group_of(&w, &t).await.slots[0].state, SlotState::Ended);
@@ -679,8 +691,9 @@ async fn a_release_handoff_without_a_job_id_is_a_group_handoff() {
 }
 
 /// A `write_handoff` by the slot's holder whose session id is missing or
-/// fills no slot: stored as the job's group handoff, with the slot left as
-/// it is, both while the lease is held and after it lapsed.
+/// fills no slot: refused against the job's lease, live or lapsed. On a lease
+/// taken before migration 0027, which names no session, it is stored as the
+/// job's group handoff, with the slot left as it is.
 #[tokio::test]
 async fn a_written_handoff_without_a_job_id_is_a_group_handoff() {
     let w = world().await;
@@ -694,16 +707,26 @@ async fn a_written_handoff_without_a_job_id_is_a_group_handoff() {
     };
     let mut no_agent = with(None);
     no_agent.agent = None;
-    for h in [with(None), with(Some("a-session")), no_agent] {
+    let strays = [with(None), with(Some("a-session")), no_agent];
+    for h in &strays {
+        conflict(w.svc.write_handoff(&w.pi, &t, h).await, "is held for job");
+    }
+    sqlx::query("UPDATE tasks SET lease_session_id = NULL")
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+    for h in strays {
         let h = w.svc.write_handoff(&w.pi, &t, &h).await.unwrap();
         assert_eq!(h.group.as_deref(), Some(gid(1).as_str()));
     }
     // A stray checkpoint does not end a running job's slot.
     assert_eq!(group_of(&w, &t).await.slots[0].state, SlotState::Claimed);
-    // The lease lapsed: the last holder's handoff is stored, and tagged.
+    // The lease lapsed: the last claim names the job.
     sweep_after_expiry(&w).await;
-    let h = w.svc.write_handoff(&w.pi, &t, &with(None)).await.unwrap();
-    assert_eq!(h.group.as_deref(), Some(gid(1).as_str()));
+    conflict(
+        w.svc.write_handoff(&w.pi, &t, &with(None)).await,
+        "were not its last holder",
+    );
     let (_, latest) = w
         .svc
         .claim_task_with_handoff_in(
@@ -729,8 +752,8 @@ async fn a_written_handoff_without_a_job_id_is_a_group_handoff() {
     assert_eq!(h.group, None);
 }
 
-/// A release whose handoff names a session that fills no slot belongs to the
-/// job of the holder's newest claim.
+/// A forced release whose handoff names a session that fills no slot belongs
+/// to the job of the holder's newest claim. Without force it is refused.
 #[tokio::test]
 async fn a_release_handoff_with_a_foreign_session_is_a_group_handoff() {
     let w = world().await;
@@ -739,8 +762,14 @@ async fn a_release_handoff_with_a_foreign_session_is_a_group_handoff() {
     claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
     let mut h = handoff(&job(1), "slot 0's work");
     h.agent.as_mut().unwrap().session_id = Some("a-session".into());
+    conflict(
+        w.svc
+            .release_task(&w.pi, &t, Some(TaskState::Review), None, Some(&h), false)
+            .await,
+        "from session a-session",
+    );
     w.svc
-        .release_task(&w.pi, &t, Some(TaskState::Review), None, Some(&h), false)
+        .release_task(&w.pi, &t, Some(TaskState::Review), None, Some(&h), true)
         .await
         .unwrap();
     assert_eq!(group_of(&w, &t).await.slots[0].state, SlotState::Ended);
@@ -1034,7 +1063,16 @@ async fn done_is_refused_while_a_group_is_open_or_abandoning() {
     );
     conflict(
         w.svc
-            .release_task(&w.pi, &t, Some(TaskState::Done), None, None, false)
+            .release_task_job(
+                &w.pi,
+                &t,
+                Some(TaskState::Done),
+                None,
+                None,
+                false,
+                Some(&job(1)),
+                None,
+            )
             .await,
         "cannot move to done",
     );

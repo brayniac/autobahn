@@ -14,10 +14,10 @@ use serde::{Deserialize, Serialize};
 use crate::brief::{MemoryView, ProjectBriefShort, ProjectBriefView, TaskAck, TaskItem, TaskView};
 use crate::model::{
     Actor, AgentInfo, Attempt, Customer, Detail, Doc, DocHit, DocSummary, Group, GroupDetail,
-    GroupState, Handoff, HandoffAck, JobOutcome, KnowledgeSource, MemoryAck, MemoryAuthority,
-    MemoryReviewAck, MemoryScope, MemorySourceKind, MemoryStatus, MemoryType, NewHandoff,
-    NewReview, Project, ProjectStatus, ReviewAck, SelectionAck, Task, TaskState, Workstream,
-    WorkstreamState,
+    GroupState, Handoff, HandoffAck, JobOutcome, JobTokens, KnowledgeSource, MemoryAck,
+    MemoryAuthority, MemoryReviewAck, MemoryScope, MemorySourceKind, MemoryStatus, MemoryType,
+    NewHandoff, NewReview, Project, ProjectStatus, ReviewAck, SelectionAck, Task, TaskState,
+    Workstream, WorkstreamState,
 };
 use crate::service::accounting::{
     AttemptUsage, LeadMark, NewLeadUsage, ProjectUsage, RecordedLeadUsage, TaskUsage, UsageByDay,
@@ -65,7 +65,17 @@ impl Mcp {
     }
 }
 
+/// The calling actor, for every tool but the three a role's own token may
+/// call ([`caller`]).
 fn actor(parts: &Parts) -> Result<Actor, String> {
+    let a = caller(parts)?;
+    a.refuse_only_mints().map_err(|e| e.tool_text())?;
+    Ok(a)
+}
+
+/// The calling actor, whatever its token. Only for `whoami`,
+/// `mint_job_token` and `revoke_job_token`.
+fn caller(parts: &Parts) -> Result<Actor, String> {
     parts
         .extensions
         .get::<Actor>()
@@ -102,6 +112,26 @@ pub struct TaskList {
 pub struct WhoAmI {
     pub actor: Actor,
     pub customers: Vec<Customer>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct MintJobTokenArgs {
+    /// Task reference, e.g. "WEB-12".
+    pub task: String,
+    /// The dispatched job's id.
+    pub job: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RevokeJobTokenArgs {
+    /// The dispatched job's id.
+    pub job: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct RevokedJobTokens {
+    pub job_id: String,
+    pub revoked: u64,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -757,9 +787,11 @@ impl Mcp {
 
 #[tool_router]
 impl Mcp {
-    #[tool(description = "Show the calling actor and the customers it can see.")]
+    #[tool(
+        description = "Show the calling actor, with its role, the job, task and side its token is bound to if it is a job token, and the customers it can see."
+    )]
     async fn whoami(&self, Extension(parts): Extension<Parts>) -> Out<WhoAmI> {
-        let a = actor(&parts)?;
+        let a = caller(&parts)?;
         let customers = self
             .svc
             .list_customers(&a)
@@ -769,6 +801,37 @@ impl Mcp {
             actor: a,
             customers,
         }))
+    }
+
+    #[tool(
+        description = "Mint the tokens of one dispatched job on a task: supervisor_token and worker_token, for your own actor and role, bound to the task and the job and shown once. autobahn-client's dispatch calls it before it claims; a person, lead or worker does not. Only the long-lived token of a role whose work runs as jobs can; a job token cannot. They expire after 30 minutes, or with the job's live lease if that is later, and every claim, log_progress and write_handoff that sets or extends the job's lease moves that. For a job that already has tokens on the task, only the supervisor's is replaced and worker_token is null. Refused for a job id with tokens on another task."
+    )]
+    async fn mint_job_token(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<MintJobTokenArgs>,
+    ) -> Out<JobTokens> {
+        let a = caller(&parts)?;
+        out(self.svc.mint_job_token(&a, &p.task, &p.job).await)
+    }
+
+    #[tool(
+        description = "Revoke a dispatched job's tokens, its supervisor's and its worker's, when nothing is left to send for the job. The job's supervisor token can, for its own job, and the role's long-lived token for any job of its role; a worker's token cannot. Returns how many were revoked, 0 if none were left."
+    )]
+    async fn revoke_job_token(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<RevokeJobTokenArgs>,
+    ) -> Out<RevokedJobTokens> {
+        let a = caller(&parts)?;
+        out(self
+            .svc
+            .revoke_job_token(&a, &p.job)
+            .await
+            .map(|revoked| RevokedJobTokens {
+                job_id: p.job,
+                revoked,
+            }))
     }
 
     #[tool(
@@ -1068,7 +1131,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Take the lease on a task before working on it. Moves backlog, ready or review to in_progress and assigns it to you; if the lease then expires, a task claimed from review returns to review, one claimed from backlog or ready goes to ready, and a blocked task stays blocked. Fails if someone else holds a live lease, if the task is proposed and waiting for a trusted actor to accept it, or if your actor's can_claim setting is off (whoami shows it). Calling it again on your own lease renews it. Returns the task's latest handoff; read it first. For a task whose work is in a git repository, use autobahn-client's pickup instead when it is connected."
+        description = "Take the lease on a task before working on it. Moves backlog, ready or review to in_progress and assigns it to you; if the lease then expires, a task claimed from review returns to review, one claimed from backlog or ready goes to ready, and a blocked task stays blocked. Fails if someone else holds a live lease, if the task is proposed and waiting for a trusted actor to accept it, or if your actor's can_claim setting is off (whoami shows it). Calling it again on your own lease renews it, except that a dispatched job's lease is renewed only with that job's id as agent.session_id. Returns the task's latest handoff; read it first. For a task whose work is in a git repository, use autobahn-client's pickup instead when it is connected."
     )]
     async fn claim_task(
         &self,
@@ -1101,7 +1164,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Save a handoff (checkpoint) for a task you hold the lease on, without releasing it. Push your work first and set code to the pushed commit. Extends your lease. Returns the handoff id, task, author and code, not the body (list_handoffs reads it). For a task whose work is in a git repository, use autobahn-client's checkpoint instead when it is connected."
+        description = "Save a handoff (checkpoint) for a task you hold the lease on, without releasing it. Push your work first and set code to the pushed commit. Extends your lease. On a dispatched job's lease it is refused unless agent.session_id is that job's id. Returns the handoff id, task, author and code, not the body (list_handoffs reads it). For a task whose work is in a git repository, use autobahn-client's checkpoint instead when it is connected."
     )]
     async fn write_handoff(
         &self,
@@ -1129,7 +1192,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Record your review of a worker's attempt at a task, before completing the task or sending it back. verdict: accept if it meets the acceptance criteria, else reject with findings. claims: check every Done and Decisions claim in the worker's handoff against the diff and the tests, one entry each, with supported true or false and the evidence. corrected_handoff: optionally, the handoff rewritten so every claim in it is true; set corrected_by if another model wrote it. usage: the reviewer's token usage; from a Claude Code session, call autobahn-client's review_attempt with reviewer_agent_id instead, which reads it from the reviewer subagent's transcript and counts only what is new since that agent's last review. You cannot review your own attempt. Returns the review id, attempt, verdict and the number of findings and claims, not their text."
+        description = "Record your review of a worker's attempt at a task, before completing the task or sending it back. verdict: accept if it meets the acceptance criteria, else reject with findings. claims: check every Done and Decisions claim in the worker's handoff against the diff and the tests, one entry each, with supported true or false and the evidence. corrected_handoff: optionally, the handoff rewritten so every claim in it is true; set corrected_by if another model wrote it. usage: the reviewer's token usage; from a Claude Code session, call autobahn-client's review_attempt with reviewer_agent_id instead, which reads it from the reviewer subagent's transcript and counts only what is new since that agent's last review. You cannot review your own attempt, and an actor with a role other than lead cannot review. Returns the review id, attempt, verdict and the number of findings and claims, not their text."
     )]
     async fn review_attempt(
         &self,
@@ -1265,7 +1328,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Stop working on a task without finishing it. Clears your lease and moves it to state (default ready). Push your work and pass a handoff so whoever picks it up can continue. force releases another actor's lease; a held actor cannot use it. A held actor, or one whose can_claim is off, cannot release to done or canceled; use complete_task. For a task whose work is in a git repository, use autobahn-client's checkpoint with release instead when it is connected."
+        description = "Stop working on a task without finishing it. Clears your lease and moves it to state (default ready). Push your work and pass a handoff so whoever picks it up can continue. force releases another actor's lease; a held actor cannot use it. A dispatched job's lease is released only with that job's id in job or in the handoff's agent.session_id, or by a trusted actor with force. A held actor, or one whose can_claim is off, cannot release to done or canceled; use complete_task. For a task whose work is in a git repository, use autobahn-client's checkpoint with release instead when it is connected."
     )]
     async fn release_task(
         &self,
@@ -1368,7 +1431,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Finish a task: move it to done (or review), clear the lease and record a summary of what was done. A held actor, or one that cannot claim, can complete only a task whose lease it holds and that has not expired. Returns the task's identity, state and lease, not its body."
+        description = "Finish a task: move it to done (or review), clear the lease and record a summary of what was done. A held actor, or one that cannot claim, can complete only a task whose lease it holds and that has not expired, and an actor with a role other than lead cannot complete any. Returns the task's identity, state and lease, not its body."
     )]
     async fn complete_task(
         &self,

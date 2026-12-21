@@ -20,6 +20,7 @@ mod memory_search;
 mod memory_similarity;
 mod merge;
 mod projects;
+pub mod roles;
 pub mod scorecard;
 mod selections;
 mod tasks;

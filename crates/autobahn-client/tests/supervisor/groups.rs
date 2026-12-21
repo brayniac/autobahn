@@ -876,6 +876,7 @@ async fn an_older_client_settling_a_group_dispatch_returns_the_slot() {
     let id = only_job(&s);
     let mut st = state(&s, &id);
     let g = st["group"].as_str().unwrap().to_string();
+    leases_without_session(&s).await;
     let _: Value = worker_tracker(&s)
         .call(
             "release_task",

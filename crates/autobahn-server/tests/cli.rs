@@ -804,3 +804,85 @@ async fn propose_tasks_through_the_binary() {
         "{again}"
     );
 }
+
+#[test]
+fn roles_are_set_at_token_create_and_by_actor_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("autobahn.db");
+    stdout(&run(&db, &["user-add", "brian", "--name", "Brian"]));
+    let made = run(
+        &db,
+        &[
+            "token-create",
+            "brian",
+            "--agent",
+            "integrator",
+            "--role",
+            "integrator",
+        ],
+    );
+    assert!(stdout(&made).starts_with("ab_"));
+    let err = |o: &Output| String::from_utf8_lossy(&o.stderr).to_string();
+    assert!(
+        err(&made).contains("role integrator, held"),
+        "{}",
+        err(&made)
+    );
+    for (args, why) in [
+        (
+            vec!["token-create", "brian", "--agent", "x", "--role", "chef"],
+            "unknown role",
+        ),
+        (
+            vec![
+                "token-create",
+                "brian",
+                "--agent",
+                "x",
+                "--role",
+                "lead",
+                "--held",
+            ],
+            "cannot be used with",
+        ),
+        (
+            vec!["actor-intake", "brian", "--agent", "integrator", "trusted"],
+            "actor-role",
+        ),
+        (
+            vec!["actor-accept", "brian", "--agent", "integrator", "allow"],
+            "actor-role",
+        ),
+        (
+            vec!["actor-claim", "brian", "--agent", "integrator", "deny"],
+            "actor-role",
+        ),
+        (
+            vec!["actor-flags", "brian", "--agent", "integrator", "on"],
+            "actor-role",
+        ),
+        (
+            vec!["actor-role", "brian", "--agent", "nobody", "lead"],
+            "not found",
+        ),
+    ] {
+        let o = run(&db, &args);
+        assert!(!o.status.success(), "{args:?}");
+        assert!(err(&o).contains(why), "{args:?}: {}", err(&o));
+    }
+    stdout(&run(
+        &db,
+        &["token-create", "brian", "--agent", "claude-code"],
+    ));
+    for (agent, role, want) in [
+        ("claude-code", "lead", "has the role lead (trusted, "),
+        ("integrator", "none", "has no role (held, "),
+    ] {
+        let out = stdout(&run(&db, &["actor-role", "brian", "--agent", agent, role]));
+        assert!(out.contains(want), "{out}");
+    }
+    stdout(&run(
+        &db,
+        &["actor-intake", "brian", "--agent", "integrator", "trusted"],
+    ));
+}

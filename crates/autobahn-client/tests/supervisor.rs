@@ -785,6 +785,14 @@ async fn expire_leases(s: &Setup) {
     .await;
 }
 
+/// Make the live leases ones taken before the server recorded a lease's
+/// session (its migration 0027). A dispatched job's lease refuses a claim or
+/// release by the same actor that does not name the job; these do not, and
+/// the client still has to handle what happens to them.
+async fn leases_without_session(s: &Setup) {
+    sqlx_exec(s, "UPDATE tasks SET lease_session_id = NULL").await;
+}
+
 async fn sqlx_exec(s: &Setup, q: &'static str) {
     use sqlx::Executor;
     s.svc.pool().execute(q).await.unwrap();
@@ -1842,6 +1850,7 @@ async fn a_lease_renewed_by_the_same_actor_is_not_released() {
     let d = D::new(gated(&s)).build(&s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     kill_supervisor_and_finish(&s, &job.id).await;
+    leases_without_session(&s).await;
     let _: Value = worker_tracker(&s)
         .call("claim_task", json!({ "task": "WEB-1" }))
         .await
@@ -7919,6 +7928,7 @@ async fn a_same_actor_claim_racing_the_reclaim_is_left_alone() {
     b.hooks.pause = Some(("after_reclaim".into(), p.clone()));
     let d2 = b.build(&s);
     find_until_paused(&d2, &s, &job.id, 30).await;
+    leases_without_session(&s).await;
     let c: Value = worker_tracker(&s)
         .call(
             "claim_task",
@@ -8303,6 +8313,7 @@ async fn a_release_with_no_note_is_not_the_jobs_own() {
     let s = setup().await;
     let d = D::new(gated(&s)).build(&s);
     let job = finished_without_owner(&s, &d).await;
+    leases_without_session(&s).await;
     let _: Value = worker_tracker(&s)
         .call(
             "release_task",
@@ -8460,6 +8471,7 @@ async fn a_stage1_owners_release_is_found_released() {
     o.remove("stage1_owned");
     std::fs::write(&p, serde_json::to_vec(&st).unwrap()).unwrap();
     let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    leases_without_session(&s).await;
     let _: Value = worker_tracker(&s)
         .call(
             "release_task",

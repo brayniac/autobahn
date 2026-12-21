@@ -4,7 +4,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use autobahn_server::api;
-use autobahn_server::model::{MemoryAuthority, MemoryScope, MemoryType, ProjectMerge, ts};
+use autobahn_server::model::{MemoryAuthority, MemoryScope, MemoryType, ProjectMerge, Role, ts};
 use autobahn_server::service::{
     MemoryImpact, MemoryReview, MemoryReviewAction, MemoryRoute, MergeOptions, ProposeTasksReport,
     RetractActorReport, Service,
@@ -221,6 +221,27 @@ enum Cmd {
         /// claim; use actor-claim to change it.
         #[arg(long)]
         no_claim: bool,
+        /// Create the actor with a factory role, e.g. integrator, which
+        /// decides its intake and what it may do. Refused if the actor
+        /// already exists without that role; use actor-role to change it.
+        #[arg(long, value_parser = parse_role, conflicts_with_all = ["held", "worker", "no_claim"])]
+        role: Option<Role>,
+    },
+    /// Set an actor's factory role: lead, researcher, maintainer,
+    /// security_auditor, worker, reviewer, security_reviewer, integrator,
+    /// experimenter, perf_engineer, planner, release_operator or auditor. The
+    /// role decides the actor's intake, whether it may accept, claim, review
+    /// and complete, and whether it files flags; actor-intake, actor-accept,
+    /// actor-claim and actor-flags are refused for it. none takes the role
+    /// away and keeps the settings as they are. A change revokes the tokens
+    /// of the actor's dispatched jobs.
+    ActorRole {
+        handle: String,
+        /// Agent name, e.g. claude-code. Omit for the user's own actor.
+        #[arg(long)]
+        agent: Option<String>,
+        /// The role, or none.
+        role: String,
     },
     /// Set whether an actor may take a task's lease with claim_task: allow,
     /// or deny (for an actor that only proposes tasks). Leases it holds are
@@ -710,23 +731,53 @@ async fn main() -> anyhow::Result<()> {
             held,
             worker,
             no_claim,
+            role,
         } => {
             let settings = autobahn_server::service::ActorSettings {
                 held,
                 can_accept: !worker,
                 can_claim: !no_claim,
             };
-            let (actor, token) = svc
-                .create_token_with(&handle, agent.as_deref(), &label, settings)
-                .await?;
+            let (actor, token) = match role {
+                Some(role) => {
+                    svc.create_role_token(&handle, agent.as_deref(), &label, role)
+                        .await?
+                }
+                None => {
+                    svc.create_token_with(&handle, agent.as_deref(), &label, settings)
+                        .await?
+                }
+            };
             eprintln!(
-                "token for {} ({}, {}, {}, shown once):",
+                "token for {} ({}{}, {}, {}, shown once):",
                 actor.display,
+                role_word(actor.role),
                 actor.intake,
                 accept_word(actor.can_accept),
                 claim_word(actor.can_claim)
             );
             println!("{token}");
+        }
+        Cmd::ActorRole {
+            handle,
+            agent,
+            role,
+        } => {
+            let role = match role.as_str() {
+                "none" => None,
+                r => Some(Role::parse(r)?),
+            };
+            let actor = svc.set_actor_role(&handle, agent.as_deref(), role).await?;
+            println!(
+                "{} has {} ({}, {}, {})",
+                actor.display,
+                actor
+                    .role
+                    .map_or("no role".into(), |r| format!("the role {}", r.as_str())),
+                actor.intake,
+                accept_word(actor.can_accept),
+                claim_word(actor.can_claim)
+            );
         }
         Cmd::ActorAccept {
             handle,
@@ -1457,6 +1508,15 @@ fn format_merge(m: &ProjectMerge) -> String {
         m.source_key
     );
     out
+}
+
+fn parse_role(s: &str) -> Result<Role, String> {
+    Role::parse(s).map_err(|e| e.to_string())
+}
+
+/// The role as token-create's summary starts with it, or nothing.
+fn role_word(role: Option<Role>) -> String {
+    role.map_or(String::new(), |r| format!("role {}, ", r.as_str()))
 }
 
 /// token-list's output: a header and one tab-separated line per token.

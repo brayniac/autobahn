@@ -532,19 +532,21 @@ pub(super) fn push_memory_visible(qb: &mut QueryBuilder<Sqlite>, actor: &Actor) 
 }
 
 /// Whether memories are hidden from `actor`: it holds a live lease taken with
-/// `suppress_memories`. Every method that returns a memory's text must check
-/// this.
+/// `suppress_memories`, or, with a job token, that job does. Every method that
+/// returns a memory's text must check this.
 pub(super) async fn suppressed(
     conn: &mut SqliteConnection,
     actor: &Actor,
     now: i64,
 ) -> Result<bool> {
     Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM tasks WHERE lease_actor_id = ? \
-         AND lease_suppress_memories = 1 AND lease_expires_at > ?)",
+        "SELECT EXISTS (SELECT 1 FROM tasks WHERE lease_actor_id = ?1 \
+         AND lease_suppress_memories = 1 AND lease_expires_at > ?2 \
+         AND (?3 IS NULL OR lease_session_id = ?3))",
     )
     .bind(&actor.id)
     .bind(now)
+    .bind(actor.token_job())
     .fetch_one(conn)
     .await?)
 }
@@ -1073,6 +1075,7 @@ impl Service {
         let mut source_task_id = None;
         if new.source_kind == MemorySourceKind::Task {
             let t = find_task(&mut tx, actor, &source_ref).await?;
+            actor.check_job_task(&t)?;
             // The task's present ref: its project may have been renamed or
             // merged since the caller's was current.
             source_ref = t.reference.clone();
@@ -1080,6 +1083,7 @@ impl Service {
         }
         if let Some(reference) = &new.task {
             let t = find_task(&mut tx, actor, reference).await?;
+            actor.check_job_task(&t)?;
             if source_task_id.as_ref().is_some_and(|s| s.id != t.id) {
                 return Err(Error::Invalid(
                     "task and source_ref name different tasks".into(),
