@@ -7,17 +7,33 @@ package when that version is new.
 
 ## Unreleased
 
+## 0.1.34 - 2026-12-21
+
+autobahn-client changes in this release, and autobahn-skills goes to 0.4.16
+with new instructions for lead sessions under pi. autobahn-server has no change
+in behaviour, and researcher stays at 0.9.8.
+
+### Upgrading from 0.1.33
+
+- Install the client on each machine that runs agents, then restart the agent
+  sessions there: a session keeps the client it started with. A server at
+  0.1.33 needs no change.
+- autobahn-skills 0.4.16 tells a lead session under pi how to get its session
+  id. pi reads the skills from the autobahn checkout, so run `git pull` there
+  before restarting pi. The Claude Code instructions do not change in
+  substance; to update that copy too, run
+  `claude plugin update autobahn-skills@autobahn` after the pull.
+
 ### Changed
 
-- An Antigravity (`agy`) session's claim and handoff record the model id, not
-  the name agy shows the model. `pickup`, `checkpoint`, `complete` and
-  `select_attempt` on a client started with `--agent antigravity` map what the
-  session gave against `agy models` (one `<id>\t<display name>` row per
-  model, read at most once per 30 minutes), and keep the text as given when no
-  single row matches it. A Codex, Claude Code or pi session is unaffected, and
-  so is an agy session that passes its id: only a value that looks like a name
-  asks agy. Headless workers already recorded the `model` of their
-  `client.toml` entry (AB-1393).
+- On a client started with `--agent antigravity`, `pickup`, `checkpoint`,
+  `complete` and `select_attempt` record the model id when the session passes
+  the name agy shows for the model. The client looks the name up in the output
+  of `agy models`, which it keeps for 30 minutes, and records the name
+  unchanged when no single model matches. A Codex, Claude Code or pi session is
+  unaffected, and so is an agy session that passes its id: only a value that
+  looks like a name asks agy. Headless workers already recorded the `model` of
+  their `client.toml` entry (AB-1393).
 
 ### Fixed
 
@@ -33,11 +49,9 @@ package when that version is new.
   `env` of autobahn-client's entry in pi's `mcp.json`. In a forked session,
   the messages copied from its parent are not counted; they count when the
   session they came from is recorded. The cost recorded is the one pi reports,
-  not a list-price figure. A Claude Code session is recorded as before. The
-  `lead-resume` and `lead-suspend` skills say how to get the id. pi reads them
-  from the autobahn checkout, so `git pull` there is enough; for Claude Code,
-  then run `claude plugin update autobahn-skills@autobahn` (0.4.16) and start
-  a new session (AB-2226, AB-2241).
+  not a list-price figure. A Claude Code session is recorded as before, except
+  that one started from pi's shell must pass `session_id` if its version sends
+  no tool-use id (AB-2226, AB-2241).
 
 ## 0.1.33 - 2026-12-19
 
