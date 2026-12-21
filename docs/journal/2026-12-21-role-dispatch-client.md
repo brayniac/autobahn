@@ -216,3 +216,25 @@ over server names, the single warning, the cancel): a test failed for each.
 `a_live_supervisor_whose_token_is_revoked_mints_another` was added at the
 review's request and covers no single mutation.
 
+
+## Review round 2
+
+The round 2 review confirmed round 1's findings fixed and left one medium
+finding. Canceling a dead role job that no client could recover
+(`leave_unrecoverable` in `crates/autobahn-client/src/supervisor.rs`) wrote
+`done` without killing the worker's group. A worker token is refused only
+`claim_task`, `release_task`, `write_handoff`, `record_attempt` and
+`revoke_job_token`, so a live worker could keep extending its lease and token
+with `log_progress` while a second job of the same worker took the freed slot.
+The cancel now kills the group with `procs::kill_worker_group`, by the
+recorded pid and start time, before it writes `done`. It skips the kill when
+the start time was read in another boot, as recovery's `kill_worker` does.
+
+Mutation, on 2026-12-21, one run: with the kill skipped,
+`canceling_an_unrecoverable_role_job_kills_its_live_worker` failed with "the
+worker outlived the cancel"; restored, it passes.
+
+The review's low finding: `docs/memory.md` and `docs/design.md` described
+`check_worker_mcp_isolation` without `--agents`, which it refuses. Both now
+name it, and the CHANGELOG says a no-role worker passing `--agents` gets no
+shared memories.
