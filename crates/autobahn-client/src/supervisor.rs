@@ -665,7 +665,7 @@ pub async fn start_recovery(
     if let Some(role) = st.role.clone()
         && !JobAuth::of(&ctl, &st, || None, |r| role_tokens.get(r).cloned()).resolves()
     {
-        return leave_unrecoverable(&ctl, id, &role, st);
+        return leave_unrecoverable(&ctl, id, &role, st).await;
     }
     let task_lock = match task_lock {
         Some(l) => Some(l),
@@ -2378,9 +2378,32 @@ async fn try_slots(sup: &mut Sup, max: u32) -> Result<SlotTry> {
 /// A dead role job that this process cannot recover: its token files are
 /// gone and it has no token for `role`. The reason goes into the job's
 /// warnings once. A `cancel_job` ends the job here, with nothing pushed,
-/// released or uploaded: the task stays leased until its lease ends.
-fn leave_unrecoverable(ctl: &Path, id: &str, role: &str, mut st: State) -> Result<State> {
+/// released or uploaded: the task stays leased until its lease ends. The
+/// worker's group is killed first. A live worker could otherwise go on
+/// calling `log_progress`, which extends its lease and its token, while a
+/// second job of its worker takes the slot that `done` frees.
+async fn leave_unrecoverable(ctl: &Path, id: &str, role: &str, mut st: State) -> Result<State> {
     if ctl.join(CANCEL_FILE).exists() {
+        if let Some(w) = st.worker.clone() {
+            let other_boot = matches!(
+                (w.start.boot_id(), procs::current_boot_id()),
+                (Some(a), Some(b)) if a != b
+            );
+            if !other_boot {
+                let jid = id.to_string();
+                let r = tokio::task::spawn_blocking(move || {
+                    procs::kill_worker_group(w.pid, &w.start, &jid, || {})
+                })
+                .await
+                .unwrap_or_default();
+                if !r.left.is_empty() {
+                    st.job.warnings.push(format!(
+                        "cancel could not read or kill processes {:?} of the worker's group",
+                        r.left
+                    ));
+                }
+            }
+        }
         let error = format!(
             "canceled while no client had a token for role {role}: nothing was pushed, released \
              or uploaded, and the task stays leased until its lease ends"

@@ -14024,11 +14024,11 @@ request and every prompt and `pickup` result is unchanged.
 - **Worker MCP check.** Before fetching memories for a dispatched worker, the
   client checks MCP isolation (`memory::check_worker_mcp_isolation`): Claude
   Code must run `claude` directly with `--strict-mcp-config`, no
-  `--plugin-dir`/`--plugin-url`, and `--mcp-config` (inline JSON or absolute
-  file) naming zero servers or only `<server>/mcp` with `type = "http"` and the
-  worker's own `Authorization: Bearer <token>` header; pi must run `pi` with
-  `--no-mcp`; Codex, Antigravity (`agy` / `antigravity` /
-  `antigravity-stream-json`), and unknown agents receive none. An ineligible
+  `--plugin-dir`, `--plugin-url` or `--agents`, and `--mcp-config` (inline
+  JSON or absolute file) naming zero servers or only `<server>/mcp` with
+  `type = "http"` and the worker's own `Authorization: Bearer <token>` header;
+  pi must run `pi` with `--no-mcp`; Codex, Antigravity (`agy` / `antigravity`
+  / `antigravity-stream-json`), and unknown agents receive none. An ineligible
   worker still runs without memories (zero context requests, a warning in
   `Job.warnings`, `memory_arm` and `memory_fetch_status` unset).
 - **Timeout and degradation.** `Tracker::get_with_timeout` bounds

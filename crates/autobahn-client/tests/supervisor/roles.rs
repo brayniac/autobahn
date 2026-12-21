@@ -551,6 +551,28 @@ async fn an_unrecoverable_role_job_can_be_canceled() {
     assert_eq!(task(s, "WEB-1").await["task"]["state"], "in_progress");
 }
 
+/// Canceling a dead role job that no client can recover kills its worker if
+/// it is still running. A live worker could otherwise keep its lease and
+/// token alive with `log_progress` after the job's slot is freed.
+#[tokio::test]
+async fn canceling_an_unrecoverable_role_job_kills_its_live_worker() {
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let d = r.d(r.gated()).build(s);
+    let id = r.start(&d, "WEB-1").await;
+    kill_supervisor(s, &id).await;
+    let wp = worker_pid(s, &id);
+    std::fs::remove_file(ctl(s, &id).join("tokens.json")).unwrap();
+    let mut without = r.d(r.gated());
+    without.extra_env.clear();
+    let without = without.build(s);
+    without.recover_dead_jobs().await;
+    assert!(!gone(wp), "the gated worker exited before the cancel");
+    let j = without.cancel(&id).await.unwrap();
+    assert_eq!(state(s, &id)["phase"], "done", "{j:?}");
+    assert!(wait_gone(wp, 10).await, "the worker outlived the cancel");
+}
+
 /// A kept release and attempt of a role job are completed with its stored
 /// token, or through a new one once that was refused; the tokens are revoked
 /// only then.

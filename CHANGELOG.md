@@ -116,6 +116,9 @@ package when that version is new.
 - autobahn-client: `checkpoint` on a task that a dispatched job of the same
   actor holds, or held last, is refused before it commits. The server refuses
   that handoff too (AB-1284).
+- autobahn-client: a Claude Code worker whose command passes `--agents` gets
+  no shared memories, with or without a role. An agent defined there can name
+  MCP servers of its own (AB-1284).
 - autobahn-client: a dispatch with no role is refused when the worker's own
   token belongs to an actor that has a role. Dispatch it with that role, or
   give the worker the token of an actor with no role (AB-1284).
