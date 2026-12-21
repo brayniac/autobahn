@@ -490,10 +490,7 @@ impl Mcp {
         let client = self.client();
         let dir = p.repo_path.unwrap_or_else(|| client.default_dir.clone());
         let repo_url = p.repo_url.filter(|u| !u.trim().is_empty());
-        let role = p
-            .role
-            .map(|r| r.trim().to_string())
-            .filter(|r| !r.is_empty());
+        let role = dispatch_role(p.role)?;
         if role.is_some() && (p.workers.is_some() || p.group.is_some()) {
             return Err("an attempt group takes no role; pass role with worker".into());
         }
@@ -907,9 +904,18 @@ fn extend_target(worker_job: Option<&str>, job: Option<String>) -> Result<String
     }
 }
 
+/// A dispatch's `role`, trimmed. A blank one is refused: read as no role, it
+/// would run the job with its worker's own token.
+fn dispatch_role(role: Option<String>) -> Result<Option<String>, String> {
+    match role.map(|r| r.trim().to_string()) {
+        Some(r) if r.is_empty() => Err("role is blank; name a role or omit it".into()),
+        r => Ok(r),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{INSTRUCTIONS, build_instructions, extend_target};
+    use super::{INSTRUCTIONS, build_instructions, dispatch_role, extend_target};
     use crate::config::{Billing, Config, WorkerConfig};
     use crate::dispatch::Dispatcher;
 
@@ -955,6 +961,15 @@ mod tests {
         refused.headless = false;
         cfg.workers.insert("interactive".into(), refused);
         Dispatcher::new(cfg, "http://x".into(), "/tmp/x".into(), vec![], None)
+    }
+
+    #[test]
+    fn a_blank_role_is_refused() {
+        assert_eq!(dispatch_role(None), Ok(None));
+        assert_eq!(dispatch_role(Some(" lead ".into())), Ok(Some("lead".into())));
+        for r in ["", "  "] {
+            assert!(dispatch_role(Some(r.into())).unwrap_err().contains("blank"));
+        }
     }
 
     #[test]
