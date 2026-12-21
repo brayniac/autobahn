@@ -4,7 +4,7 @@ opened: 2026-12-21
 updated: 2026-12-21
 task: AB-2241
 branch: task/ab-2241
-prs: []
+prs: [255]
 commits: [9412abca, 49f90902]
 ---
 # record_lead_usage under pi needs session_id, and reads custom session dirs
