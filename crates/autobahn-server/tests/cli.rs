@@ -41,7 +41,7 @@ fn token_list_never_prints_a_token_and_revoke_takes_three_forms() {
     let lines: Vec<&str> = list.lines().collect();
     assert_eq!(
         lines[0],
-        "id\tuser\tagent\tlabel\tcreated\tlast_used\trevoked"
+        "id\tuser\tagent\tlabel\tcreated\tlast_used\texpires\trevoked"
     );
     assert_eq!(lines.len(), 5, "{list}");
     assert!(

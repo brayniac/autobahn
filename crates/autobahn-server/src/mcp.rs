@@ -5,9 +5,11 @@
 
 use axum::http::request::Parts;
 use rmcp::handler::server::router::tool::ToolRouter;
-use rmcp::handler::server::tool::Extension;
+use rmcp::handler::server::tool::{Extension, ToolCallContext};
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::{ServerHandler, tool, tool_handler, tool_router};
+use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock};
+use rmcp::service::RequestContext;
+use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -65,17 +67,12 @@ impl Mcp {
     }
 }
 
-/// The calling actor, for every tool but the three a role's own token may
-/// call ([`caller`]).
-fn actor(parts: &Parts) -> Result<Actor, String> {
-    let a = caller(parts)?;
-    a.refuse_only_mints().map_err(|e| e.tool_text())?;
-    Ok(a)
-}
+/// The tools open to the long-lived token of a role that runs jobs
+/// ([`Actor::only_mints`]). `call_tool` refuses it every other one.
+const ROLE_TOKEN_TOOLS: [&str; 3] = ["whoami", "mint_job_token", "revoke_job_token"];
 
-/// The calling actor, whatever its token. Only for `whoami`,
-/// `mint_job_token` and `revoke_job_token`.
-fn caller(parts: &Parts) -> Result<Actor, String> {
+/// The calling actor.
+fn actor(parts: &Parts) -> Result<Actor, String> {
     parts
         .extensions
         .get::<Actor>()
@@ -791,7 +788,7 @@ impl Mcp {
         description = "Show the calling actor, with its role, the job, task and side its token is bound to if it is a job token, and the customers it can see."
     )]
     async fn whoami(&self, Extension(parts): Extension<Parts>) -> Out<WhoAmI> {
-        let a = caller(&parts)?;
+        let a = actor(&parts)?;
         let customers = self
             .svc
             .list_customers(&a)
@@ -811,7 +808,7 @@ impl Mcp {
         Extension(parts): Extension<Parts>,
         Parameters(p): Parameters<MintJobTokenArgs>,
     ) -> Out<JobTokens> {
-        let a = caller(&parts)?;
+        let a = actor(&parts)?;
         out(self.svc.mint_job_token(&a, &p.task, &p.job).await)
     }
 
@@ -823,7 +820,7 @@ impl Mcp {
         Extension(parts): Extension<Parts>,
         Parameters(p): Parameters<RevokeJobTokenArgs>,
     ) -> Out<RevokedJobTokens> {
-        let a = caller(&parts)?;
+        let a = actor(&parts)?;
         out(self
             .svc
             .revoke_job_token(&a, &p.job)
@@ -1615,6 +1612,29 @@ impl Mcp {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Mcp {
+    /// The one entry point of every tool call. It refuses a role token here,
+    /// before the arguments are parsed, so a new tool is refused by default.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        if !ROLE_TOKEN_TOOLS.contains(&request.name.as_ref()) {
+            let refused = match context.extensions.get::<Parts>() {
+                Some(parts) => actor(parts)
+                    .and_then(|a| a.refuse_only_mints().map_err(|e| e.tool_text()))
+                    .err(),
+                None => Some("no HTTP request attached".into()),
+            };
+            if let Some(text) = refused {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(text)]).into());
+            }
+        }
+        self.tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .await
+    }
+
     fn get_info(&self) -> rmcp::model::ServerConfig {
         rmcp::model::ServerConfig::new(
             rmcp::model::ServerCapabilities::builder()

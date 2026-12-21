@@ -617,7 +617,10 @@ pub(crate) async fn visible_group(
     Ok((g, task))
 }
 
-fn may_manage(actor: &Actor, g: &GroupRow) -> Result<()> {
+/// Whether `actor` may change `g`, a group of `task`. A job token may only
+/// for a group of its own task, whoever created it.
+fn may_manage(actor: &Actor, g: &GroupRow, task: &Task) -> Result<()> {
+    actor.check_job_task(task)?;
     if actor.id == g.created_by || !actor.is_held() {
         return Ok(());
     }
@@ -803,7 +806,7 @@ impl Service {
         }
         let args = json!({ "workers": workers, "replaces": replaces }).to_string();
         let (g, task) = visible_group(self, actor, group).await?;
-        may_manage(actor, &g)?;
+        may_manage(actor, &g, &task)?;
         let mut tx = self.write_tx().await?;
         let prior: Option<(String, String)> = sqlx::query_as(
             "SELECT args, slots FROM group_requests WHERE group_id = ? AND request = ?",
@@ -983,7 +986,7 @@ impl Service {
             )));
         }
         let (g, task) = visible_group(self, actor, group).await?;
-        may_manage(actor, &g)?;
+        may_manage(actor, &g, &task)?;
         let mut tx = self.write_tx().await?;
         let task = fetch_task(&mut tx, &task.id).await?;
         let g = group_row(&mut tx, group)

@@ -986,18 +986,8 @@ impl Service {
         } = *options;
         actor.refuse_job_worker("claim_task")?;
         actor.check_job_id(agent.and_then(|a| a.session_id.as_deref()))?;
-        // A job token's claim is recorded for its job whatever session id the
-        // call names or leaves out, in the lease and in the event.
-        let bound = actor.token_job().map(|job| AgentInfo {
-            session_id: Some(job.to_string()),
-            ..agent.cloned().unwrap_or_else(|| AgentInfo {
-                agent: actor.display.clone(),
-                model: None,
-                session_id: None,
-                machine: None,
-            })
-        });
-        let agent = bound.as_ref().or(agent);
+        let agent = actor.recorded_agent(agent);
+        let agent = agent.as_ref();
         let lease_session = session_id(agent.and_then(|a| a.session_id.as_deref()));
         let session = match group {
             None => None,

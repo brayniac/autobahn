@@ -172,7 +172,8 @@ async fn fetch_handoff(conn: &mut SqliteConnection, id: &str) -> Result<Handoff>
 }
 
 /// Insert a validated handoff for `task` and record a `handoff_written`
-/// event. The caller checks the lease and owns the transaction.
+/// event. The caller checks the lease and owns the transaction. A handoff
+/// written with a job token is stored with the job's id as its session id.
 ///
 /// The handoff is a group handoff when its author's job is a job of one of
 /// the task's attempt groups: the job is `agent.session_id`, or, when that
@@ -186,7 +187,8 @@ pub(crate) async fn insert_handoff(
     h: &NewHandoff,
     job: Option<&str>,
 ) -> Result<Handoff> {
-    let h = validate(h)?;
+    let mut h = validate(h)?;
+    h.agent = actor.recorded_agent(h.agent.as_ref());
     let id = new_id();
     let code = h.code.as_ref();
     let agent = h.agent.as_ref();

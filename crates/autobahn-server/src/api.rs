@@ -143,8 +143,8 @@ async fn authenticate(
         .and_then(|v| v.strip_prefix("Bearer "))
         .ok_or(Error::Unauthorized)?;
     let actor = svc.authenticate(token.trim()).await?;
-    // A role's own token mints and asks who it is. Each MCP tool checks
-    // this for itself (`mcp.rs`); of the JSON API, only `/api/me` is open.
+    // The long-lived token of a role that runs jobs may call three MCP tools,
+    // which `Mcp::call_tool` checks, and `/api/me`.
     if !matches!(req.uri().path(), "/api/me" | "/mcp" | "/mcp/") {
         actor.refuse_only_mints()?;
     }

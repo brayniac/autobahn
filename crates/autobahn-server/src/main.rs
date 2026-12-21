@@ -310,12 +310,14 @@ enum Cmd {
         #[arg(value_enum)]
         intake: Intake,
     },
-    /// List tokens: id, user, agent, label and times. Never prints a token.
+    /// List active tokens: id, user, agent, label and times. A job token that
+    /// has expired is left out, though its job's next claim makes it valid
+    /// again. Never prints a token.
     TokenList {
         /// Only this user's tokens.
         #[arg(long)]
         user: Option<String>,
-        /// Include revoked tokens.
+        /// Include revoked and expired tokens.
         #[arg(long)]
         all: bool,
     },
@@ -326,7 +328,7 @@ enum Cmd {
         /// The token's id, from token-list.
         #[arg(long)]
         id: Option<String>,
-        /// The token's label; refused if more than one active token has it.
+        /// The token's label; refused if more than one unrevoked token has it.
         #[arg(long)]
         label: Option<String>,
     },
@@ -1520,21 +1522,22 @@ fn role_word(role: Option<Role>) -> String {
 }
 
 /// token-list's output: a header and one tab-separated line per token.
-/// Every field is non-empty: `-` stands for no label and for a time that has
-/// not happened.
+/// Every field is non-empty: `-` stands for no label, for a time that has not
+/// happened and for a token that does not expire.
 fn format_tokens(tokens: &[autobahn_server::service::TokenInfo]) -> String {
     use autobahn_server::model::ts;
     let opt = |t: Option<i64>| t.map(ts::fmt).unwrap_or_else(|| "-".into());
-    let mut out = String::from("id\tuser\tagent\tlabel\tcreated\tlast_used\trevoked\n");
+    let mut out = String::from("id\tuser\tagent\tlabel\tcreated\tlast_used\texpires\trevoked\n");
     for t in tokens {
         out.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             t.id,
             t.handle,
             t.actor,
             if t.label.is_empty() { "-" } else { &t.label },
             ts::fmt(t.created_at),
             opt(t.last_used_at),
+            opt(t.expires_at),
             opt(t.revoked_at),
         ));
     }

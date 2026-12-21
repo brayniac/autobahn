@@ -64,15 +64,19 @@ type TokenRow = (
     i64,
     Option<i64>,
     Option<i64>,
+    Option<i64>,
 );
 
 /// What a request needs of its token's row.
 #[derive(sqlx::FromRow)]
 struct AuthRow {
+    id: String,
     actor_id: String,
     job_id: Option<String>,
     task_id: Option<String>,
     job_side: Option<String>,
+    /// The reference of `task_id`'s task.
+    task: Option<String>,
     last_used_at: Option<i64>,
 }
 
@@ -86,6 +90,8 @@ pub struct TokenInfo {
     pub label: String,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
+    /// Set for a job token only.
+    pub expires_at: Option<i64>,
     pub revoked_at: Option<i64>,
 }
 
@@ -98,7 +104,8 @@ impl From<TokenRow> for TokenInfo {
             label: r.4,
             created_at: r.5,
             last_used_at: r.6,
-            revoked_at: r.7,
+            expires_at: r.7,
+            revoked_at: r.8,
         }
     }
 }
@@ -118,6 +125,7 @@ fn actor_from_row(r: ActorRow) -> Result<Actor> {
         can_claim: r.can_claim,
         role: r.role.as_deref().map(Role::parse).transpose()?,
         job: None,
+        token_id: None,
     })
 }
 
@@ -168,6 +176,35 @@ async fn find_actor(
         Some(a) => Error::NotFound(format!("agent {a:?} of user {handle:?}")),
         None => Error::NotFound(format!("user {handle:?}")),
     })
+}
+
+/// Refuse a caller whose token was revoked, or whose actor's role changed,
+/// after it authenticated. For a call that writes tokens, in its write
+/// transaction: `actor` was read before that began, and actor-role can commit
+/// in between.
+async fn check_still_current(conn: &mut SqliteConnection, actor: &Actor) -> Result<()> {
+    if let Some(id) = &actor.token_id {
+        let live: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM tokens WHERE id = ? AND revoked_at IS NULL)",
+        )
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !live {
+            return Err(Error::Unauthorized);
+        }
+    }
+    let role: Option<String> = sqlx::query_scalar("SELECT role FROM actors WHERE id = ?")
+        .bind(&actor.id)
+        .fetch_one(conn)
+        .await?;
+    if role.as_deref() != actor.role.map(Role::as_str) {
+        return Err(Error::Conflict(format!(
+            "the role of {} changed during this call; nothing was done",
+            actor.display
+        )));
+    }
+    Ok(())
 }
 
 /// Write `role` and its settings into the actor's row.
@@ -606,6 +643,7 @@ impl Service {
         super::handoffs::check_len("job", job_id)?;
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
+        check_still_current(&mut tx, actor).await?;
         let task = fetch_task(&mut tx, &id).await?;
         let now = self.clock.now();
         let current: Vec<(String, String)> = sqlx::query_as(
@@ -695,6 +733,7 @@ impl Service {
             )));
         };
         let mut tx = self.write_tx().await?;
+        check_still_current(&mut tx, actor).await?;
         let foreign: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM tokens k JOIN actors a ON a.id = k.actor_id \
              WHERE k.job_id = ? AND k.revoked_at IS NULL \
@@ -724,7 +763,8 @@ impl Service {
     }
 
     /// Resolve a bearer token to its actor and, for a job token, its job. An
-    /// expired or revoked token is unauthorized.
+    /// expired or revoked token is unauthorized, and so is a job token whose
+    /// actor's present role runs no dispatched jobs.
     ///
     /// Also records when the token was last used, at most once per
     /// [`LAST_USED_INTERVAL_MS`]. That write is bookkeeping: if it fails (the
@@ -734,9 +774,11 @@ impl Service {
         let hash = hash_token(token);
         let now = self.clock.now();
         let row: Option<AuthRow> = sqlx::query_as(
-            "SELECT actor_id, job_id, task_id, job_side, last_used_at FROM tokens \
-             WHERE token_hash = ? AND revoked_at IS NULL \
-             AND (expires_at IS NULL OR expires_at > ?)",
+            "SELECT k.id, k.actor_id, k.job_id, k.task_id, k.job_side, k.last_used_at, \
+             p.key || '-' || t.number AS task FROM tokens k \
+             LEFT JOIN tasks t ON t.id = k.task_id LEFT JOIN projects p ON p.id = t.project_id \
+             WHERE k.token_hash = ? AND k.revoked_at IS NULL \
+             AND (k.expires_at IS NULL OR k.expires_at > ?)",
         )
         .bind(&hash)
         .bind(now)
@@ -744,15 +786,21 @@ impl Service {
         .await?;
         let row = row.ok_or(Error::Unauthorized)?;
         let mut actor = self.actor_by_id(&row.actor_id).await?;
+        actor.token_id = Some(row.id);
         if let Some(job_id) = row.job_id {
-            // The three are written together. A row missing one must not
+            // actor-role revokes these; this covers a row it did not.
+            if !actor.role.is_some_and(Role::runs_jobs) {
+                return Err(Error::Unauthorized);
+            }
+            // The columns are written together. A row missing one must not
             // pass as an unbound token.
             let side = row.job_side.as_deref().and_then(JobSide::parse);
-            let (Some(task_id), Some(job_side)) = (row.task_id, side) else {
+            let (Some(task_id), Some(task), Some(job_side)) = (row.task_id, row.task, side) else {
                 return Err(Error::Unauthorized);
             };
             actor.job = Some(TokenJob {
                 job_id,
+                task,
                 task_id,
                 job_side,
             });
@@ -773,12 +821,13 @@ impl Service {
         Ok(actor)
     }
 
-    /// Tokens with their owner and agent, newest first. Active tokens only
-    /// unless `include_revoked`. Never returns the token or its hash.
+    /// Tokens with their owner and agent, newest first. Active tokens only,
+    /// neither revoked nor expired, unless `include_inactive`. Never returns
+    /// the token or its hash.
     pub async fn list_tokens(
         &self,
         handle: Option<&str>,
-        include_revoked: bool,
+        include_inactive: bool,
     ) -> Result<Vec<TokenInfo>> {
         if let Some(h) = handle {
             let known: Option<String> = sqlx::query_scalar("SELECT id FROM users WHERE handle = ?")
@@ -791,19 +840,22 @@ impl Service {
         }
         let rows: Vec<TokenRow> = sqlx::query_as(
             "SELECT t.id, u.handle, a.kind, a.name, t.label, t.created_at, t.last_used_at, \
-             t.revoked_at FROM tokens t JOIN actors a ON a.id = t.actor_id \
+             t.expires_at, t.revoked_at FROM tokens t JOIN actors a ON a.id = t.actor_id \
              JOIN users u ON u.id = a.user_id \
-             WHERE (?1 IS NULL OR u.handle = ?1) AND (?2 OR t.revoked_at IS NULL) \
+             WHERE (?1 IS NULL OR u.handle = ?1) \
+             AND (?2 OR (t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at > ?3))) \
              ORDER BY t.created_at DESC, t.id",
         )
         .bind(handle)
-        .bind(include_revoked)
+        .bind(include_inactive)
+        .bind(self.clock.now())
         .fetch_all(&self.pool)
         .await?;
         Ok(rows.into_iter().map(TokenInfo::from).collect())
     }
 
-    /// Revoke the active token with this id.
+    /// Revoke the unrevoked token with this id, expired or not: its job's next
+    /// claim makes an expired job token valid again.
     pub async fn revoke_token_by_id(&self, id: &str) -> Result<()> {
         let n = sqlx::query("UPDATE tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
             .bind(self.clock.now())
@@ -817,8 +869,8 @@ impl Service {
         Ok(())
     }
 
-    /// Revoke the one active token with this label, and return it. Refuses
-    /// when more than one active token has the label, listing their ids.
+    /// Revoke the one unrevoked token with this label, expired or not, and
+    /// return it. Refuses when more than one has the label, listing their ids.
     pub async fn revoke_token_by_label(&self, label: &str) -> Result<TokenInfo> {
         if label.is_empty() {
             return Err(Error::Invalid(
@@ -826,10 +878,10 @@ impl Service {
             ));
         }
         let matches: Vec<TokenInfo> = self
-            .list_tokens(None, false)
+            .list_tokens(None, true)
             .await?
             .into_iter()
-            .filter(|t| t.label == label)
+            .filter(|t| t.revoked_at.is_none() && t.label == label)
             .collect();
         match matches.as_slice() {
             [] => Err(Error::NotFound(format!("active token labelled {label:?}"))),

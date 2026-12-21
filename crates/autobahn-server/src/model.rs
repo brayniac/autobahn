@@ -53,13 +53,19 @@ pub struct Actor {
     /// The job the caller's token is bound to, for a job token.
     #[serde(flatten)]
     pub job: Option<TokenJob>,
+    /// The id of the token the caller authenticated with; `None` for an actor
+    /// read some other way.
+    #[serde(skip)]
+    pub token_id: Option<String>,
 }
 
 /// The dispatched job a job token authenticates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct TokenJob {
     pub job_id: String,
-    /// The task's id, not its reference.
+    /// The task's reference, e.g. "WEB-12".
+    pub task: String,
+    /// The same task's internal id.
     pub task_id: String,
     pub job_side: JobSide,
 }
@@ -77,8 +83,9 @@ impl Actor {
     }
 
     /// Whether the caller's token is the long-lived token of a role whose
-    /// work runs as jobs. It may only mint and revoke job tokens and ask who
-    /// it is; `mcp.rs` and `api.rs` refuse it everything else.
+    /// work runs as jobs. It may call only `whoami`, `mint_job_token`,
+    /// `revoke_job_token` and `GET /api/me`; `mcp.rs` and `api.rs` refuse it
+    /// everything else.
     pub fn only_mints(&self) -> bool {
         self.job.is_none() && self.role.is_some_and(Role::runs_jobs)
     }
@@ -127,6 +134,24 @@ impl Actor {
             ))),
             _ => Ok(()),
         }
+    }
+
+    /// `agent` as a call with this token records it: for a job token, with the
+    /// job's id as the session id, whatever the call named or left out.
+    pub(crate) fn recorded_agent(&self, agent: Option<&AgentInfo>) -> Option<AgentInfo> {
+        let Some(job) = self.token_job() else {
+            return agent.cloned();
+        };
+        let given = agent.cloned().unwrap_or_else(|| AgentInfo {
+            agent: self.display.clone(),
+            model: None,
+            session_id: None,
+            machine: None,
+        });
+        Some(AgentInfo {
+            session_id: Some(job.to_string()),
+            ..given
+        })
     }
 
     /// The session id of a call: the token's job id, else the one the call

@@ -19,8 +19,10 @@ CREATE UNIQUE INDEX tokens_job_side ON tokens (job_id, job_side)
 
 -- The session id of the claim that took or last renewed the lease: a job id
 -- for a dispatched job. NULL with no lease, for a claim that named no
--- session, and for a lease taken before this migration, which behaves as it
--- did until its next claim.
+-- session, and for a lease taken before this migration. While such a lease is
+-- live, no call by its actor has to name a session. Its next claim sets this.
+-- A handoff written after it lapses is checked against the session id in the
+-- last task_claimed event, as for any other lease.
 ALTER TABLE tasks ADD COLUMN lease_session_id TEXT;
 
 -- Rollback without restoring a backup (drain role jobs first): stop

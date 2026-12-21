@@ -14,8 +14,8 @@ use autobahn_server::model::{
     Verdict,
 };
 use autobahn_server::service::{
-    ActorSettings, ClaimOptions, DocScope, KnowledgeQuery, MemoryFilter, MemoryRoute, NewMemory,
-    NewTask, Service, TaskPatch,
+    ActorSettings, ClaimOptions, DocScope, GroupClaim, KnowledgeQuery, MemoryFilter, MemoryRoute,
+    NewGroup, NewMemory, NewSelection, NewTask, Service, TaskPatch,
 };
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, ClientConfig};
@@ -90,6 +90,19 @@ fn handoff(session: Option<&str>) -> NewHandoff {
         body: "## Done\nwork".into(),
         code: None,
         agent: Some(agent(session)),
+    }
+}
+
+fn new_group(task: &str, id: &str) -> NewGroup {
+    NewGroup {
+        task: task.into(),
+        group: id.into(),
+        repo: "https://example.com/web.git".into(),
+        base_commit: "93d4dfc".into(),
+        handoff_id: None,
+        prompt_sha256: "a".repeat(64),
+        task_text_sha256: "b".repeat(64),
+        workers: vec!["pi".into()],
     }
 }
 
@@ -386,6 +399,100 @@ async fn a_change_of_role_revokes_the_actors_job_tokens() {
         .unwrap();
 }
 
+/// actor-role, or a revocation, that commits after a caller authenticated and
+/// before its write.
+#[tokio::test]
+async fn a_caller_whose_role_or_token_changed_mints_and_revokes_nothing() {
+    let w = world().await;
+    let t = w.task().await;
+    let early = &w.integrator;
+    for role in [Some(Role::Lead), Some(Role::Worker), None] {
+        let set = |r| w.svc.set_actor_role("alice", Some("integrator"), r);
+        set(role).await.unwrap();
+        conflict(
+            w.svc.mint_job_token(early, &t, &job(1)).await,
+            "the role of alice/integrator changed",
+        );
+        conflict(
+            w.svc.revoke_job_token(early, &job(1)).await,
+            "the role of alice/integrator changed",
+        );
+        set(Some(Role::Integrator)).await.unwrap();
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM tokens WHERE job_id IS NOT NULL")
+        .fetch_one(w.svc.pool())
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+
+    // A supervisor's token that a second mint replaced.
+    let p = w.mint(&t, 1).await;
+    let again = w.svc.mint_job_token(early, &t, &job(1)).await.unwrap();
+    assert!(matches!(
+        w.svc.revoke_job_token(&p.supervisor, &job(1)).await,
+        Err(Error::Unauthorized)
+    ));
+    assert!(w.valid(&again.supervisor_token).await);
+    // The role's own token.
+    w.svc
+        .revoke_token_by_id(early.token_id.as_ref().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(
+        w.svc.mint_job_token(early, &t, &job(2)).await,
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        w.svc.revoke_job_token(early, &job(1)).await,
+        Err(Error::Unauthorized)
+    ));
+    assert!(w.valid(&again.supervisor_token).await);
+}
+
+/// An unrevoked job token row on an actor whose role runs no jobs.
+#[tokio::test]
+async fn a_job_token_of_an_actor_that_runs_no_jobs_is_refused() {
+    let w = world().await;
+    let t = w.task().await;
+    let p = w.mint(&t, 1).await;
+    let worker = p.tokens.worker_token.as_ref().unwrap();
+    for (role, ok) in [
+        (Some("lead"), false),
+        (Some("researcher"), false),
+        (None, false),
+        (Some("integrator"), true),
+    ] {
+        sqlx::query("UPDATE actors SET role = ? WHERE id = ?")
+            .bind(role)
+            .bind(&w.integrator.id)
+            .execute(w.svc.pool())
+            .await
+            .unwrap();
+        for token in [&p.tokens.supervisor_token, worker] {
+            assert_eq!(w.valid(token).await, ok, "{role:?}");
+        }
+    }
+}
+
+/// A job token's row that lost its side or its task is not a role token.
+#[tokio::test]
+async fn a_job_token_row_with_a_part_missing_is_refused() {
+    let w = world().await;
+    for (n, sql) in [
+        "UPDATE tokens SET job_side = NULL WHERE job_id IS NOT NULL",
+        "UPDATE tokens SET task_id = NULL WHERE job_id IS NOT NULL",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = w.task().await;
+        let p = w.mint(&t, n as u32).await;
+        sqlx::query(sql).execute(w.svc.pool()).await.unwrap();
+        assert!(!w.valid(&p.tokens.supervisor_token).await, "{sql}");
+        assert!(!w.valid(p.tokens.worker_token.as_ref().unwrap()).await);
+    }
+}
+
 /// A role a newer server wrote is not read as no role.
 #[tokio::test]
 async fn an_unknown_stored_role_is_refused() {
@@ -670,6 +777,62 @@ async fn a_job_token_expires_with_its_jobs_lease() {
     assert!(!w.valid(&worker).await, "job 1's token moved");
 }
 
+/// A lease that is not this job's does not lengthen its tokens.
+#[tokio::test]
+async fn a_new_token_takes_its_expiry_from_its_own_jobs_lease_only() {
+    let w = world().await;
+    // Another job of the same actor, then another actor's lease that names
+    // this job.
+    let (t1, t2) = (w.task().await, w.task().await);
+    let p1 = w.mint(&t1, 1).await;
+    let long = |a, t, s| w.svc.claim_task(a, t, Some(240), s);
+    long(&p1.supervisor, &t1, None).await.unwrap();
+    let named = agent(Some(&job(3)));
+    long(&w.lead, &t2, Some(&named)).await.unwrap();
+    for (t, n) in [(&t1, 2), (&t2, 3)] {
+        let m = w.svc.mint_job_token(&w.integrator, t, &job(n)).await;
+        assert_eq!(
+            m.unwrap().expires_at,
+            autobahn_server::model::ts::fmt(START + 30 * MINUTE),
+            "job {n}"
+        );
+    }
+}
+
+/// An expired job token is not listed as active. Its job's next claim can
+/// make it valid, so it can still be revoked.
+#[tokio::test]
+async fn token_list_leaves_out_expired_job_tokens() {
+    let w = world().await;
+    let t = w.task().await;
+    let p = w.mint(&t, 1).await;
+    let jobs = async |all| -> Vec<_> {
+        let l = w.svc.list_tokens(None, all).await.unwrap();
+        l.into_iter()
+            .filter(|t| t.label.starts_with("job "))
+            .collect()
+    };
+    let live = jobs(false).await;
+    assert_eq!(live.len(), 2);
+    assert!(
+        live.iter()
+            .all(|t| t.expires_at == Some(START + 30 * MINUTE))
+    );
+    let own = w.svc.list_tokens(None, false).await.unwrap();
+    assert!(own.iter().any(|t| t.expires_at.is_none()));
+    w.clock.advance(30 * MINUTE);
+    assert_eq!(jobs(false).await, []);
+    assert_eq!(jobs(true).await.len(), 2);
+    let label = format!("job {} supervisor", job(1));
+    w.svc.revoke_token_by_label(&label).await.unwrap();
+    let worker = &p.worker;
+    w.svc
+        .revoke_token_by_id(worker.token_id.as_ref().unwrap())
+        .await
+        .unwrap();
+    assert!(jobs(true).await.iter().all(|t| t.revoked_at.is_some()));
+}
+
 /// Every call that names a task or job, with a token of another job of the
 /// same role.
 #[tokio::test]
@@ -806,8 +969,97 @@ async fn a_job_that_lost_its_task_cannot_act_on_it() {
         .unwrap();
 }
 
-/// The lease and the claim event name the token's job when the call names
-/// none, or its agent's own session.
+/// An actor that created groups before it had a role is their creator still.
+#[tokio::test]
+async fn a_job_token_cannot_change_a_group_on_another_task() {
+    let w = world().await;
+    let make = w.svc.create_token("alice", Some("builder"), "");
+    let (_, token) = make.await.unwrap();
+    let builder = w.actor(&token).await;
+    let (t1, t2) = (w.task().await, w.task().await);
+    let (g1, g2) = (format!("g{}", job(1)), format!("g{}", job(2)));
+    for (t, g) in [(&t1, &g1), (&t2, &g2)] {
+        w.svc
+            .create_group(&builder, &new_group(t, g))
+            .await
+            .unwrap();
+    }
+    w.svc
+        .set_actor_role("alice", Some("builder"), Some(Role::Worker))
+        .await
+        .unwrap();
+    let role = w.actor(&token).await;
+    let m = w.svc.mint_job_token(&role, &t1, &job(3)).await.unwrap();
+    let other = "on another task";
+    let pi = ["pi".to_string()];
+    for token in [&m.supervisor_token, m.worker_token.as_ref().unwrap()] {
+        let a = &w.actor(token).await;
+        forbidden(w.svc.abandon_group(a, &g2, "no").await, other);
+        forbidden(w.svc.add_group_jobs(a, &g2, "r", &pi, None).await, other);
+        // The other calls that take a group id and write.
+        forbidden(
+            w.svc.create_group(a, &new_group(&t2, &g2)).await,
+            "cannot create attempt groups",
+        );
+        let choose = NewSelection {
+            group: g2.clone(),
+            chosen: None,
+            ranking: None,
+            reason: "r".into(),
+            agent: "a".into(),
+            model: "m".into(),
+        };
+        forbidden(
+            w.svc.select_attempt(a, &choose).await,
+            "cannot select an attempt",
+        );
+    }
+    let s = &w.actor(&m.supervisor_token).await;
+    let slot = GroupClaim {
+        group: g2.clone(),
+        slot: 0,
+    };
+    forbidden(
+        w.svc.claim_task_in(s, &t2, None, None, Some(&slot)).await,
+        other,
+    );
+    assert!(matches!(
+        w.svc.claim_task_in(s, &t1, None, None, Some(&slot)).await,
+        Err(Error::NotFound(_))
+    ));
+    // Its own task's group is its creator's to change.
+    w.svc.add_group_jobs(s, &g1, "r", &pi, None).await.unwrap();
+    w.svc.abandon_group(s, &g1, "no").await.unwrap();
+}
+
+/// The handoff names no job; the token does.
+#[tokio::test]
+async fn a_job_tokens_handoff_ends_its_group_slot() {
+    let w = world().await;
+    let t = w.task().await;
+    let g = format!("g{}", job(9));
+    w.svc
+        .create_group(&w.alice, &new_group(&t, &g))
+        .await
+        .unwrap();
+    let p = w.mint(&t, 1).await;
+    let s = &p.supervisor;
+    let slot = GroupClaim { group: g, slot: 0 };
+    w.svc
+        .claim_task_in(s, &t, None, None, Some(&slot))
+        .await
+        .unwrap();
+    let state = async || {
+        let d = w.svc.get_task(&w.alice, &t).await.unwrap();
+        d.group.unwrap().slots[0].state.as_str()
+    };
+    assert_eq!(state().await, "claimed");
+    w.svc.write_handoff(s, &t, &handoff(None)).await.unwrap();
+    assert_eq!(state().await, "ended");
+}
+
+/// The lease, the claim event and a stored handoff name the token's job when
+/// the call names none, or its agent's own session.
 #[tokio::test]
 async fn a_job_tokens_claim_is_recorded_for_its_job() {
     let w = world().await;
@@ -826,6 +1078,25 @@ async fn a_job_tokens_claim_is_recorded_for_its_job() {
         let d = w.svc.get_task(&w.alice, &t).await.unwrap();
         let e = d.history.iter().find(|e| e.kind == "task_claimed").unwrap();
         assert_eq!(e.data["agent"]["session_id"], job(n as u32).as_str());
+
+        let h = NewHandoff {
+            agent: given,
+            ..handoff(None)
+        };
+        let s = &p.supervisor;
+        let written = w.svc.write_handoff(s, &t, &h).await.unwrap();
+        w.release(s, &t, None, Some(&h), false).await.unwrap();
+        let released = w.svc.get_task(&w.alice, &t).await.unwrap();
+        for stored in [written, released.latest_handoff.unwrap()] {
+            let a = stored.agent.unwrap();
+            assert_eq!(a.session_id, Some(job(n as u32)));
+            let name = if n == 0 {
+                "alice/integrator"
+            } else {
+                "claude-code"
+            };
+            assert_eq!(a.agent, name);
+        }
     }
 }
 
@@ -893,6 +1164,30 @@ async fn a_jobs_lease_is_not_another_sessions() {
         // And anyone may claim.
         w.claim(&w.lead, &t, Some(SESSION_A)).await.unwrap();
     }
+}
+
+/// A dispatch over its actor's own `pickup` lease is recorded as a renewal,
+/// which is that job's claim as much as a first one is.
+#[tokio::test]
+async fn a_jobs_renewal_of_a_sessions_lease_is_its_claim() {
+    let w = world().await;
+    let t = w.task().await;
+    w.claim(&w.lead, &t, Some(SESSION_A)).await.unwrap();
+    w.claim(&w.lead, &t, Some(&job(1))).await.unwrap();
+    w.lapse(true).await;
+    w.claim(&w.lead, &t, Some(&job(2))).await.unwrap();
+    let d = w.svc.get_task(&w.alice, &t).await.unwrap();
+    let named =
+        |e: &&autobahn_server::model::Event| e.data["agent"]["session_id"] == job(1).as_str();
+    let kinds: Vec<_> = d.history.iter().filter(named).map(|e| &e.kind).collect();
+    assert_eq!(kinds, ["lease_renewed"]);
+    let record = async |n| {
+        w.svc
+            .record_attempt(&w.lead, &attempt(&t, Some(&job(n))))
+            .await
+    };
+    record(1).await.unwrap();
+    forbidden(record(3).await, "has not claimed");
 }
 
 /// `release_task` takes the session from `job`, else from the handoff. A job
@@ -981,6 +1276,30 @@ async fn the_lease_session_ends_with_the_lease() {
     };
     w.svc.update_task(&w.lead, &t, blocked).await.unwrap();
     assert_eq!(w.lease(&t).await, (None, None));
+
+    // propose-tasks, on a flag whose lease lapsed and was not swept.
+    w.svc
+        .set_actor_files_flags("alice", None, true)
+        .await
+        .unwrap();
+    let new = NewTask {
+        project: "WEB".into(),
+        title: "A flag".into(),
+        state: Some(TaskState::Ready),
+        labels: vec!["research-flag".into()],
+        ..Default::default()
+    };
+    let t = w.svc.create_task(&w.alice, new).await.unwrap().reference;
+    w.claim(&w.lead, &t, Some(&job(2))).await.unwrap();
+    sqlx::query("UPDATE tasks SET state = 'ready' WHERE title = 'A flag'")
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
+    w.lapse(false).await;
+    assert_eq!(w.lease(&t).await.1, Some(job(2)));
+    let r = w.svc.propose_tasks("research-flag", None, false).await;
+    assert_eq!(r.unwrap().projects[0].proposed, std::slice::from_ref(&t));
+    assert_eq!(w.lease(&t).await, (None, None));
 }
 
 // ---- memory suppression ------------------------------------------------------
@@ -1045,6 +1364,25 @@ async fn a_jobs_suppression_hides_memories_from_that_job_only() {
 
 // ---- over HTTP ---------------------------------------------------------------
 
+/// The paths of the JSON API, from the router's source, so that a route added
+/// later is in the test. A parameter becomes `x`.
+fn api_paths() -> Vec<String> {
+    let src = include_str!("../src/api.rs");
+    let src = &src[src.find("let api = Router::new()").unwrap()..];
+    let src = &src[..src.find(".nest(\"/api\"").unwrap()];
+    src.split(".route(")
+        .skip(1)
+        .map(|r| {
+            let path = r.split('"').nth(1).unwrap();
+            let parts = path.split('/').map(|p| match p.starts_with('{') {
+                true => "x",
+                false => p,
+            });
+            format!("/api{}", parts.collect::<Vec<_>>().join("/"))
+        })
+        .collect()
+}
+
 /// A role's own token, over MCP and the JSON API: only whoami, mint and
 /// revoke. Then a job's tokens from the mint to an unauthorized reply.
 #[tokio::test]
@@ -1085,24 +1423,22 @@ async fn a_role_token_only_mints_over_http() {
     let who = call(&role, "whoami", json!({})).await.unwrap();
     assert_eq!(who["actor"]["role"], "integrator");
     assert!(who["actor"].get("job_id").is_none(), "{who}");
+    // Every tool but three is refused by the gate, before its arguments are
+    // read. The names are written here, not taken from the server.
     let open = ["whoami", "mint_job_token", "revoke_job_token"];
-    let mut gated = 0;
     for tool in Mcp::tool_names() {
-        if open.contains(&tool.as_str()) {
-            continue;
-        }
-        // Arguments that satisfy the tools that need only a task, a project
-        // or nothing; the rest are refused for their arguments.
-        let args = json!({ "task": t, "project": "WEB", "query": "x", "note": "n" });
-        let e = call(&role, &tool, args).await.unwrap_err();
-        gated += usize::from(e.contains("may call only whoami"));
+        let gated = match call(&role, &tool, json!({})).await {
+            Ok(_) => false,
+            Err(e) => e.contains("may call only whoami, mint_job_token and revoke_job_token"),
+        };
+        assert_eq!(gated, !open.contains(&tool.as_str()), "{tool}");
     }
-    assert!(gated >= 20, "{gated}");
-    let e = call(&role, "claim_task", json!({ "task": t })).await;
-    assert!(e.unwrap_err().contains("may call only whoami"));
-    assert_eq!(get(&role, "/api/me").await, 200);
-    for path in ["/api/tasks", "/api/projects", "/api/nothing"] {
-        assert_eq!(get(&role, path).await, 403, "{path}");
+    let mut paths = api_paths();
+    assert!(paths.contains(&"/api/me".into()) && paths.contains(&"/api/tasks/x".into()));
+    paths.push("/api/nothing".into());
+    for path in &paths {
+        let want = if path == "/api/me" { 200 } else { 403 };
+        assert_eq!(get(&role, path).await, want, "{path}");
     }
 
     let args = json!({ "task": t, "job": job(1) });
@@ -1115,7 +1451,9 @@ async fn a_role_token_only_mints_over_http() {
         let who = call(token, "whoami", json!({})).await.unwrap();
         let a = &who["actor"];
         assert_eq!(a["job_id"], job(1).as_str(), "{who}");
+        assert_eq!(a["task"], t.as_str());
         assert_eq!(a["task_id"], task_id.as_str());
+        assert!(a.get("token_id").is_none(), "{who}");
         assert_eq!(a["job_side"], side);
         assert_eq!(get(token, "/api/tasks").await, 200);
     }
@@ -1179,6 +1517,11 @@ async fn the_migration_keeps_existing_actors_tokens_and_leases() {
              lease_expires_at, created_by, created_at, updated_at) \
              VALUES ('t', 'p', 1, 'T', 'in_progress', 'pi', {live}, 'human', 1, 1)"
         ),
+        format!(
+            "INSERT INTO events (at, actor_id, customer_id, project_id, task_id, kind, data) \
+             VALUES (1, 'pi', 'c', 'p', 't', 'task_claimed', '{}')",
+            json!({ "agent": agent(Some(&job(1))) })
+        ),
     ] {
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .execute(&pool)
@@ -1193,11 +1536,23 @@ async fn the_migration_keeps_existing_actors_tokens_and_leases() {
     assert_eq!(stored(&svc, &pi).await, (true, true, false, true));
     let human = svc.authenticate("ab_human").await.unwrap();
     assert_eq!(stored(&svc, &human).await, (false, true, true, false));
-    // The lease taken before the migration names no session, so its actor's
-    // calls work as they did, until a job claims again.
+    // The lease taken before the migration has no session id, so while it
+    // lives its actor's calls need not name the job that took it.
     let t = svc.get_task(&human, "WEB-1").await.unwrap().task;
     assert_eq!(t.lease_session_id, None);
     svc.write_handoff(&pi, "WEB-1", &handoff(None))
+        .await
+        .unwrap();
+    // Once it lapsed, the last claim decides, and its event names the job.
+    sqlx::query("UPDATE tasks SET lease_expires_at = 2")
+        .execute(svc.pool())
+        .await
+        .unwrap();
+    conflict(
+        svc.write_handoff(&pi, "WEB-1", &handoff(None)).await,
+        "were not its last holder",
+    );
+    svc.write_handoff(&pi, "WEB-1", &handoff(Some(&job(1))))
         .await
         .unwrap();
     let c = svc

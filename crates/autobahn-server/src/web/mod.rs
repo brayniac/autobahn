@@ -161,6 +161,7 @@ fn viewer() -> Actor {
         can_claim: false,
         role: None,
         job: None,
+        token_id: None,
     }
 }
 
