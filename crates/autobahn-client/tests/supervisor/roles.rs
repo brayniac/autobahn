@@ -507,7 +507,10 @@ async fn a_dead_role_job_waits_for_a_client_with_the_roles_token() {
     let mut without = r.d(r.gated());
     without.extra_env.clear();
     let without = without.build(s);
-    assert_eq!(without.recover_dead_jobs_with_tokens().await, [id.clone()]);
+    assert_eq!(
+        without.recover_dead_jobs_with_tokens().await,
+        std::slice::from_ref(&id)
+    );
     without.recover_dead_jobs().await;
     without.job(&id).await.unwrap();
     assert_eq!(state(s, &id)["phase"], "running");

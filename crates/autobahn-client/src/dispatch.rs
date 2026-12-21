@@ -979,10 +979,7 @@ impl Dispatcher {
         let warnings = self.refresh();
         let cfg = self.current();
         let server = self.server_of(&cfg);
-        match self
-            .dispatch_with(&cfg, &server, task, worker, repo_dir, opts)
-            .await
-        {
+        match Box::pin(self.dispatch_with(&cfg, &server, task, worker, repo_dir, opts)).await {
             Ok(mut job) => {
                 job.warnings.extend(warnings);
                 Ok(job)
@@ -1021,11 +1018,12 @@ impl Dispatcher {
         let fixed_env = w.fixed_env(worker).map_err(Refusal::of)?;
         let id = new_job_id();
         let Some(role) = opts.role.clone() else {
-            return self
-                .dispatch_job(
-                    cfg, server, task, worker, w, repo_dir, opts, id, fixed_env, None,
-                )
-                .await;
+            // Boxed, here and below: the future is large, and a caller's
+            // frame would hold it twice.
+            return Box::pin(self.dispatch_job(
+                cfg, server, task, worker, w, repo_dir, opts, id, fixed_env, None,
+            ))
+            .await;
         };
         if opts.group.is_some() {
             return Err(Refusal::of(anyhow!(
@@ -1062,20 +1060,19 @@ impl Dispatcher {
             role_token: Some(checked.role_token.clone()),
         };
         let job = RoleJob { checked, tokens };
-        let r = self
-            .dispatch_job(
-                cfg,
-                server,
-                task,
-                worker,
-                w,
-                repo_dir,
-                opts,
-                id.clone(),
-                fixed_env,
-                Some(job),
-            )
-            .await;
+        let r = Box::pin(self.dispatch_job(
+            cfg,
+            server,
+            task,
+            worker,
+            w,
+            repo_dir,
+            opts,
+            id.clone(),
+            fixed_env,
+            Some(job),
+        ))
+        .await;
         // With its control directory gone, the job is over and nothing will
         // revoke its tokens later. A directory that is still there belongs
         // to a supervisor or a recovery, which does.

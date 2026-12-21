@@ -245,6 +245,64 @@ Clients from before these keys were added refuse a client.toml that has
 `[gateway]`, `gateway` or `needs_lease`, so upgrade every client that
 reads the file before adding them.
 
+A worker's `env` lists variables to pass through from the client's
+environment. Two more keys set variables to fixed values, in place of a
+wrapper script around the agent:
+
+```toml
+[workers.claude.set_env]
+CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS = "3600000"
+
+[workers.claude.set_env_from_file]
+CLAUDE_CODE_OAUTH_TOKEN = "/Users/me/.config/claude/worker-token"
+```
+
+Dispatch reads the files before it claims the task, removes one trailing
+newline, and refuses the dispatch if one cannot be read. A name may be in only
+one of the three keys. None of them may hold a name starting with `AUTOBAHN_`
+or `GIT_CONFIG_`, or `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE` or
+`GIT_INDEX_FILE`, and a variable that can switch the agent to API billing needs
+`billing = "api"`. client.toml must be mode 0600 when a worker has `set_env`.
+
+A job can run with a factory role, under tokens that are limited to its task
+and end with it (docs/design.md, "Roles and job tokens"). Create the role's
+token on the server with `autobahn-admin token-create HANDLE --agent
+integrator --role integrator`, put it in a variable of the client's
+environment, and name the variable:
+
+```toml
+[roles.integrator]
+token_env = "AUTOBAHN_TOKEN_INTEGRATOR"
+extra_mcp_servers = ["systemslab"]   # servers besides autobahn's own; default none
+```
+
+Then pass `role: "integrator"` to `dispatch` with `worker`. The worker must be
+a Claude Code worker whose command is `claude` itself with
+`--strict-mcp-config` and one `--mcp-config` file, given by its absolute path
+and followed by another flag:
+
+```toml
+[workers.claude-role]
+agent = "claude-code"
+model = "claude-sonnet-5-5"
+billing = "subscription"
+headless = true
+command = ["claude", "-p", "--strict-mcp-config", "--mcp-config", "/Users/me/.config/autobahn/worker-mcp.json", "--output-format", "stream-json", "--verbose", "--model", "{model}", "{prompt}"]
+trajectory_format = "claude-stream-json"
+trajectory_stdout = true
+token_env = "AUTOBAHN_TOKEN_CLAUDE_WORKER"   # for its jobs with no role
+```
+
+The job runs with a copy of that file that has the job's own token in the
+entries for the autobahn server and autobahn-client. Dispatch refuses the role
+when the file has a server that is neither of these nor in
+`extra_mcp_servers`, or when a token this client holds is anywhere else in the
+file or in the worker's environment. An attempt group takes no role.
+
+Clients from before these keys were added refuse a client.toml that has
+`set_env`, `set_env_from_file` or `[roles]`, so upgrade every client that
+reads the file before adding them.
+
 The pi provider that talks to the endpoint — `baseUrl`, the
 `${AUTOBAHN_GATEWAY_TOKEN}` api key and the tagging headers — is described
 in docs/agents.md, "pi against the inference gateway".

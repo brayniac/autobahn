@@ -1,0 +1,113 @@
+---
+status: shipped
+opened: 2026-12-21
+updated: 2026-12-21
+task: AB-1284
+branch: task/ab-1284
+prs: []
+commits: []
+---
+# Dispatch with a role: the client's half of role and job tokens
+
+## Goal
+
+The client's half of stage 1 of the Factory roles rollout (`docs/design.md`,
+"Rollout"). The server's half is
+[2026-12-21-role-and-job-tokens.md](2026-12-21-role-and-job-tokens.md)
+(AB-2239, #257). The rules are the design's ("Tokens and authorization by
+role"); this entry records what was built, where it differs from the design's
+text, and what was measured.
+
+## What changed
+
+"Roles and job tokens" in `docs/design.md` describes the result.
+
+- `crates/autobahn-client/src/roles.rs` (new): the stored tokens, minting and
+  revocation, which token acts for a job (`JobAuth`), and every check on a
+  role worker's command, MCP file and environment.
+- `src/tracker.rs`: `is_unauthorized` and `Tracker::with_remint`.
+- `src/config.rs`: `[roles.<role>]`, `set_env`, `set_env_from_file`, and the
+  name rules for the three environment keys.
+- `src/dispatch.rs`, `src/supervisor.rs`: dispatch with a role, recovery, kept
+  releases and pending attempts with the job's own token, revocation.
+- `src/lease.rs`, `src/checkpoints.rs`: the comparison with
+  `lease_session_id`.
+
+## Plugins under `--strict-mcp-config`
+
+The design left open whether plugins in the worker's profile load MCP servers
+under that flag. They do not. Measured on 2026-12-21 with Claude Code 2.1.353, a
+temporary `CLAUDE_CONFIG_DIR` and `HOME`, and a stdio stub server that logs each
+start. The API address refused connections, so there was no model request or
+login. "Started" is the stub's log and agrees with `mcp_servers` in the
+`system/init` event. One run each.
+
+| Source of the second server | `--mcp-config` alone | with `--strict-mcp-config` |
+| --- | --- | --- |
+| plugin with `.mcp.json` | file's and plugin's started | file's only |
+| plugin with `mcpServers` in `plugin.json` | file's and plugin's started | file's only |
+| plugin given by `--plugin-dir` | not run | file's only |
+| project `.mcp.json`, `enableAllProjectMcpServers` | file's and project's started | file's only |
+
+So dispatch does not look at the profile's plugins, and the design's test that a
+`set_env` `CLAUDE_CONFIG_DIR` moves the plugin check has nothing to test. A test
+checks that the value reaches the worker instead. `--plugin-dir` and
+`--plugin-url` are still refused, as the design says. Reopen if a later Claude
+Code starts a plugin's servers under the flag.
+
+## Decisions
+
+- The job id is made and the tokens minted before `get_task` and `whoami`, not
+  only before the claim. The role's token may call neither `get_task` nor
+  `claim_task`, and the design gives a role job no other token.
+- The checks of the worker's configuration run before the mint, so such a
+  refusal leaves nothing on the server.
+- The tokens are revoked after the job's final state is written and its locks
+  are free. The design's text puts revocation before the final state. A server
+  that does not answer would then keep a finished job from being reported and
+  the task's next dispatch waiting. The cost is that a process killed between
+  the two leaves the files, which the next client pass or service pass finds
+  (`Dispatcher::revoke_finished_jobs`), and the tokens expire with the lease.
+- A role job's `state.json` has schema 4 (`jobfiles::SCHEMA`); single jobs stay
+  at 2 and group jobs at 3. A 0.1.34 client would otherwise recover a role job
+  with the worker's own token, which the server refuses, and end the job with
+  nothing released.
+- A client with neither the job's token files nor its role's token does not
+  recover the job. A recovery without a token gives up on the push, the release
+  and the upload for good, and another client may have the token. The cost is
+  that such a job keeps its slot in the worker's queue until one runs.
+- On a 401 the client first tries the token in the job's file, which another
+  process may have replaced, then mints. A failed mint is reported as no
+  response, never as a refusal, so a kept release is not set aside for it.
+- A mint that returns no worker token (its first try was applied and the
+  response lost) is followed by a revocation and one more mint.
+- A dispatch with no role is refused when the worker's own token belongs to an
+  actor with a role, by the design's rule that the actor's role must be the
+  dispatched one.
+- The names localhost, 127.0.0.0/8 and ::1 count as one host when a listed MCP
+  entry is compared with the autobahn server's address.
+- An autobahn-client entry that also has a `url` or `headers` is not taken for
+  one, so it is refused.
+- The supervisor gets every role token the dispatching client has, on stdin,
+  because it starts the recovery of dead jobs it finds in its queue. They are
+  in its memory only.
+
+## Ruled out
+
+- Giving the job the role's own token when the server has no
+  `mint_job_token`: such a server does not limit it. Reopen if role jobs
+  have to run against a server that old.
+- Passing the job's supervisor token in the supervisor's stdin payload:
+  recovery needs it on disk in any case, and a re-mint would leave two copies
+  that differ. Reopen if the control directory stops being private.
+
+## Limits
+
+- A parked role job that `[resume.projects]` dispatches again runs with no
+  role. `resume` has no way to name one.
+- The checks read the configuration. A listed MCP server whose program reads a
+  token from its own files is not seen, as the design says.
+
+## Verification
+
+VERIFICATION

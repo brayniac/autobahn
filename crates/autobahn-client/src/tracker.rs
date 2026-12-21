@@ -473,7 +473,7 @@ impl Tracker {
         Fut: std::future::Future<Output = Result<T>>,
     {
         let Some(r) = &self.remint else {
-            return call().await;
+            return Box::pin(call()).await;
         };
         let mut replaced = 0;
         loop {
@@ -481,24 +481,26 @@ impl Tracker {
             let refused = if used.is_empty() {
                 None
             } else {
-                match call().await {
+                match Box::pin(call()).await {
                     Err(e) if replaced < 2 && is_unauthorized(&e) => Some(e),
                     other => return other,
                 }
             };
-            self.replace_token(r, &used, budget).await.map_err(|e| {
-                // The job's call was not refused, only its token, so a
-                // refused mint must not read as a refusal of the call.
-                let e = match is_refusal(&e) {
-                    true => anyhow!("{e:#}"),
-                    false => e,
-                };
-                let why = match refused {
-                    Some(_) => "the job's token is no longer valid",
-                    None => "the job has no stored token",
-                };
-                e.context(format!("{why}, and minting a new one failed"))
-            })?;
+            Box::pin(self.replace_token(r, &used, budget))
+                .await
+                .map_err(|e| {
+                    // The job's call was not refused, only its token, so a
+                    // refused mint must not read as a refusal of the call.
+                    let e = match is_refusal(&e) {
+                        true => anyhow!("{e:#}"),
+                        false => e,
+                    };
+                    let why = match refused {
+                        Some(_) => "the job's token is no longer valid",
+                        None => "the job has no stored token",
+                    };
+                    e.context(format!("{why}, and minting a new one failed"))
+                })?;
             replaced += 1;
         }
     }
