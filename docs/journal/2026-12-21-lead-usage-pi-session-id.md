@@ -20,8 +20,8 @@ custom session directory has a subdirectory per working directory.
 ## What pi does
 
 Read in the installed pi 1.5.0 (`@earendil-works/pi-coding-agent`) on
-2026-12-21. The review confirmed the first two points by starting pi with a
-stub MCP server.
+2026-12-21. The review confirmed the first point by running pi's bash tool
+from a script, and the second by starting pi with a stub MCP server.
 
 - `dist/core/tools/bash.js`, `resolveSpawnContext`, deletes `PI_SESSION_ID`
   and `PI_SESSION_FILE` from the environment and sets them again for the one
@@ -70,6 +70,10 @@ stub MCP server.
   variable at a default-layout `sessions` directory works.
 - `PI_CODING_AGENT` alone does not decide: a Claude Code started from pi's
   shell inherits it, and its calls carry a tool-use id.
+- The `PI_CODING_AGENT` condition applies to `--agent claude-code` too, because
+  a pi `mcp.json` copied from Claude Code's registration has that value. A
+  Claude Code that sends no tool-use id, started from pi's shell, therefore has
+  no default and must pass `session_id`.
 - Messages copied into a fork are left to the parent session. If the parent
   is never recorded, they are not counted.
 - In the default directory a file at the top is not taken: pi does not write

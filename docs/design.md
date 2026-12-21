@@ -11072,8 +11072,8 @@ matches are an error. A session stored elsewhere with pi's `--session-dir`
 or `sessionDir` setting is not found, because the client cannot see either;
 the error names the directories searched and says to set
 `PI_CODING_AGENT_SESSION_DIR` in the client's `mcp.json` entry. It asks the
-server for the session's mark with `lead_usage_mark` (the latest `ended_at` of the
-session's windows, in any project), reads the transcript a line at a time,
+server for the session's mark with `lead_usage_mark` (the latest `ended_at` of
+the session's windows, in any project), reads the transcript a line at a time,
 and keeps the main-thread `assistant` messages whose first line's
 `timestamp` is after the mark (`autobahn_types::lead`). A message is a
 distinct `message.id`; lines with `isSidechain: true` and messages whose
@@ -11084,7 +11084,7 @@ and the usage under `message.usage` (`input`, `output`, `cacheRead`,
 forked session's file with copies of the parent's lines, under the same ids
 and times, and a header that names `parentSession` and has the time of the
 fork; only messages after that time are kept. The copied messages count when
-the parent session is recorded.
+the session they came from is recorded.
 The windows go to the
 server's `record_lead_usage` in one call (at most 732; later days wait for
 the next call). The cost is notional, from the list
@@ -11142,9 +11142,9 @@ then that session's; the result names the session recorded in
 in `default_session`, and the background timer moves from the default to the
 session recorded. With no tool-use id in the request, or no transcript or
 several holding it, the call records the default and the note says which
-case it was; under pi there is no default and the call fails. A transcript is never taken for being newer: two Claude Code
-sessions open in one directory are common, and the newer one need not be
-the caller. The lead-resume
+case it was; under pi there is no default and the call fails. A transcript is
+never taken for being newer: two Claude Code sessions open in one directory are
+common, and the newer one need not be the caller. The lead-resume
 skill calls the tool at the start of a lead session and the lead-suspend
 skill at the end, so a session's usage is in the tracker within 30 minutes
 and up to date at suspend. A worker's process (`AUTOBAHN_WORKER` set)

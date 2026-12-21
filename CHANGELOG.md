@@ -32,8 +32,8 @@ package when that version is new.
   not found unless `PI_CODING_AGENT_SESSION_DIR` names its directory in the
   `env` of autobahn-client's entry in pi's `mcp.json`. In a forked session,
   the messages copied from its parent are not counted; they count when the
-  parent session is recorded. The cost recorded is the one pi reports, not a
-  list-price figure. A Claude Code session is recorded as before. The
+  session they came from is recorded. The cost recorded is the one pi reports,
+  not a list-price figure. A Claude Code session is recorded as before. The
   `lead-resume` and `lead-suspend` skills say how to get the id. pi reads them
   from the autobahn checkout, so `git pull` there is enough; for Claude Code,
   then run `claude plugin update autobahn-skills@autobahn` (0.4.16) and start
