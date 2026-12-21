@@ -966,7 +966,10 @@ mod tests {
     #[test]
     fn a_blank_role_is_refused() {
         assert_eq!(dispatch_role(None), Ok(None));
-        assert_eq!(dispatch_role(Some(" lead ".into())), Ok(Some("lead".into())));
+        assert_eq!(
+            dispatch_role(Some(" lead ".into())),
+            Ok(Some("lead".into()))
+        );
         for r in ["", "  "] {
             assert!(dispatch_role(Some(r.into())).unwrap_err().contains("blank"));
         }

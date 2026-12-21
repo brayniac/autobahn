@@ -70,6 +70,28 @@ pub const BASE_ENV: &[&str] = &[
 
 /// Where an attempt that could not be uploaded is kept, in its job directory.
 pub const PENDING_ATTEMPT_FILE: &str = "attempt.pending.json";
+/// A role job's pending attempt. Clients 0.1.34 and earlier do not read this
+/// name, so they cannot upload it with the worker's own token, which the
+/// server refuses, and set it aside.
+pub const ROLE_PENDING_ATTEMPT_FILE: &str = "role-attempt.pending.json";
+
+/// The name of a pending attempt, for a job with a role or without.
+pub fn pending_attempt_name(role: bool) -> &'static str {
+    match role {
+        true => ROLE_PENDING_ATTEMPT_FILE,
+        false => PENDING_ATTEMPT_FILE,
+    }
+}
+
+/// The pending attempt in `dir` under the name it has, or
+/// [`PENDING_ATTEMPT_FILE`] when there is none.
+pub fn pending_attempt_in(dir: &Path) -> PathBuf {
+    let role = dir.join(ROLE_PENDING_ATTEMPT_FILE);
+    match role.is_file() {
+        true => role,
+        false => dir.join(PENDING_ATTEMPT_FILE),
+    }
+}
 /// Where a pending attempt the server refused for good is moved, so later
 /// client starts do not send it again.
 pub const REJECTED_ATTEMPT_FILE: &str = "attempt.rejected.json";
@@ -2524,12 +2546,10 @@ impl Dispatcher {
     /// ([`supervisor::PENDING_RELEASE_FILE`]).
     pub fn has_pending_releases(&self) -> bool {
         let layout = self.layout();
-        layout.job_ids().into_iter().any(|id| {
-            layout
-                .ctl(&id)
-                .join(supervisor::PENDING_RELEASE_FILE)
-                .is_file()
-        })
+        layout
+            .job_ids()
+            .into_iter()
+            .any(|id| supervisor::pending_release_in(&layout.ctl(&id)).is_file())
     }
 
     /// Send kept releases from a running client (AB-100): every `every`,
@@ -2593,12 +2613,7 @@ impl Dispatcher {
         let mut todo: Vec<String> = layout
             .job_ids()
             .into_iter()
-            .filter(|id| {
-                layout
-                    .ctl(id)
-                    .join(supervisor::PENDING_RELEASE_FILE)
-                    .is_file()
-            })
+            .filter(|id| supervisor::pending_release_in(&layout.ctl(id)).is_file())
             .collect();
         let mut done = Vec::new();
         let mut retry = LockRetry::default();
@@ -2625,7 +2640,7 @@ impl Dispatcher {
     /// Complete job `id`'s kept release, with its lock held.
     async fn resume_release(&self, id: &str, ctl: &Path, policy: RetryPolicy) -> Option<String> {
         let server = self.server();
-        let file = ctl.join(supervisor::PENDING_RELEASE_FILE);
+        let file = supervisor::pending_release_in(&ctl);
         let st = jobfiles::read_state(ctl).ok()?;
         if !file.is_file() || st.phase != Phase::Done {
             return None;
@@ -2733,7 +2748,7 @@ impl Dispatcher {
                             dirs.push(ctl);
                         }
                     }
-                    CtlLock::Busy if ctl.join(PENDING_ATTEMPT_FILE).is_file() => busy.push(id),
+                    CtlLock::Busy if pending_attempt_in(&ctl).is_file() => busy.push(id),
                     CtlLock::Busy | CtlLock::Absent => {}
                 }
             }
@@ -2754,14 +2769,14 @@ impl Dispatcher {
         let mut recorded = Vec::new();
         for dir in dirs {
             clean_stale_tmp(&dir);
-            let file = dir.join(PENDING_ATTEMPT_FILE);
+            let file = pending_attempt_in(&dir);
             if !file.is_file() {
                 continue;
             }
             // A kept release that will rewrite this attempt when it is made
             // (it did not get a response at this start, or this start has
             // not tried it): upload the attempt after the release.
-            let release = dir.join(supervisor::PENDING_RELEASE_FILE);
+            let release = supervisor::pending_release_in(&dir);
             if std::fs::read(&release)
                 .ok()
                 .and_then(|b| serde_json::from_slice::<supervisor::PendingRelease>(&b).ok())
@@ -2828,7 +2843,7 @@ impl Dispatcher {
                 &tracker,
                 &server_now,
                 &attempt,
-                &dir,
+                &file,
                 &self.retry_delays,
                 UploadMode::Resume,
             )
@@ -2990,9 +3005,9 @@ pub(crate) fn parse_pending(bytes: &[u8]) -> Result<(String, NewAttempt)> {
     Ok((f.server, f.attempt))
 }
 
-/// Remove `attempt.pending.json.*.tmp` files older than ten minutes (a
-/// writer that died between write and rename; a live writer's is seconds
-/// old).
+/// Remove `attempt.pending.json.*.tmp` and `role-attempt.pending.json.*.tmp`
+/// files older than ten minutes (a writer that died between write and
+/// rename; a live writer's is seconds old).
 fn clean_stale_tmp(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -3000,7 +3015,10 @@ fn clean_stale_tmp(dir: &Path) {
     for e in entries.flatten() {
         let name = e.file_name();
         let name = name.to_string_lossy();
-        if !(name.starts_with("attempt.pending.json.") && name.ends_with(".tmp")) {
+        let pending = [PENDING_ATTEMPT_FILE, ROLE_PENDING_ATTEMPT_FILE]
+            .iter()
+            .any(|f| name.starts_with(&format!("{f}.")));
+        if !(pending && name.ends_with(".tmp")) {
             continue;
         }
         let old = e
@@ -3016,7 +3034,8 @@ fn clean_stale_tmp(dir: &Path) {
 }
 
 /// Send `attempt` to the server. The payload is first written to
-/// `PENDING_ATTEMPT_FILE` in `job_dir` (unless it is already there), so a
+/// `pending`, the job's [`PENDING_ATTEMPT_FILE`] or
+/// [`ROLE_PENDING_ATTEMPT_FILE`] (unless it is already there), so a
 /// client that exits during the upload leaves it for the next start. A
 /// request that gets no response is retried by `tracker` under its policy;
 /// after a 401, 408 or 429, a 5xx other than 502-504, or any other failure
@@ -3029,11 +3048,11 @@ async fn upload_attempt(
     tracker: &Tracker,
     server: &str,
     attempt: &NewAttempt,
-    job_dir: &Path,
+    pending: &Path,
     delays: &[Duration],
     mode: UploadMode,
 ) -> Result<Attempt> {
-    upload_attempt_with(tracker, server, attempt, job_dir, delays, mode, &|| {}).await
+    upload_attempt_with(tracker, server, attempt, pending, delays, mode, &|| {}).await
 }
 
 /// `upload_attempt`, calling `on_uploaded` after the server returns the
@@ -3042,16 +3061,16 @@ pub(crate) async fn upload_attempt_with(
     tracker: &Tracker,
     server: &str,
     attempt: &NewAttempt,
-    job_dir: &Path,
+    pending: &Path,
     delays: &[Duration],
     mode: UploadMode,
     on_uploaded: &(dyn Fn() + Sync),
 ) -> Result<Attempt> {
-    let pending = job_dir.join(PENDING_ATTEMPT_FILE);
+    let job_dir = pending.parent().unwrap_or(Path::new("."));
     let save_error = if pending.exists() {
         None
     } else {
-        write_pending(&pending, server, attempt).err()
+        write_pending(pending, server, attempt).err()
     };
     if let Some(w) = &save_error {
         tracing::warn!("could not save {}: {w:#}", pending.display());
@@ -3061,7 +3080,7 @@ pub(crate) async fn upload_attempt_with(
         let err = match tracker.post("/api/attempts", attempt).await {
             Ok(a) => {
                 on_uploaded();
-                let _ = std::fs::remove_file(&pending);
+                let _ = std::fs::remove_file(pending);
                 return Ok(a);
             }
             Err(e) => e,
@@ -3078,7 +3097,7 @@ pub(crate) async fn upload_attempt_with(
             return Err(err);
         }
         if rejected.is_some_and(|r| r.is_permanent()) {
-            let _ = std::fs::rename(&pending, job_dir.join(REJECTED_ATTEMPT_FILE));
+            let _ = std::fs::rename(pending, job_dir.join(REJECTED_ATTEMPT_FILE));
             return Err(err.context(format!(
                 "moved to {}; not sent again",
                 job_dir.join(REJECTED_ATTEMPT_FILE).display()

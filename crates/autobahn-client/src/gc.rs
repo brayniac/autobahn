@@ -59,7 +59,6 @@ use crate::git::Repo;
 use crate::jobfiles::{self, LOCK_FILE, Layout, Phase};
 use crate::procs;
 use crate::shared_state;
-use crate::supervisor::PENDING_RELEASE_FILE;
 
 /// The entries of a job directory that rule 4 keeps: the worktree, what an
 /// attempt is built from (`trajectory/`, `prompt.txt`), the worker's log,
@@ -1341,8 +1340,8 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
     }
     let pending = [
         job_dir.join(PENDING_ATTEMPT_FILE),
-        ctl.join(PENDING_ATTEMPT_FILE),
-        ctl.join(PENDING_RELEASE_FILE),
+        crate::dispatch::pending_attempt_in(&ctl),
+        crate::supervisor::pending_release_in(&ctl),
     ]
     .into_iter()
     .find(|p| p.exists());

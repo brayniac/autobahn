@@ -10,7 +10,7 @@ use autobahn_server::model::Role;
 /// A role worker: copies the MCP file it was started with and its
 /// environment into the job directory, then runs the test's script.
 const SEEN: &str = r#"
-cp "$4" "$AUTOBAHN_JOB_DIR/mcp-seen.json"
+cp "$3" "$AUTOBAHN_JOB_DIR/mcp-seen.json"
 env > "$AUTOBAHN_JOB_DIR/env"
 "#;
 
@@ -61,10 +61,10 @@ impl Roles {
             agent: "claude-code".into(),
             command: vec![
                 bin.display().to_string(),
-                "-p".into(),
                 "--strict-mcp-config".into(),
                 "--mcp-config".into(),
                 mcp,
+                "-p".into(),
                 "--verbose".into(),
                 "{prompt}".into(),
             ],
@@ -544,7 +544,12 @@ async fn a_kept_release_of_a_role_job_completes_through_a_new_token() {
         r.go(&id);
         wait_done(&d, &id, 60).await;
         let c = ctl(s, &id);
-        assert!(c.join("release.pending.json").is_file());
+        // Under names a client from before roles does not read: one would
+        // send them with the worker's own token and set them aside.
+        assert!(c.join("role-release.pending.json").is_file());
+        assert!(c.join("role-attempt.pending.json").is_file());
+        assert!(!c.join("release.pending.json").exists());
+        assert!(!c.join("attempt.pending.json").exists());
         proxy.restart().await;
         let before = r.stored(&id);
         match case {
@@ -555,7 +560,7 @@ async fn a_kept_release_of_a_role_job_completes_through_a_new_token() {
         let mut without = r.d(r.gated());
         without.extra_env.clear();
         assert!(without.build(s).resume_pending_releases().await.is_empty());
-        assert!(c.join("release.pending.json").is_file(), "{case}");
+        assert!(c.join("role-release.pending.json").is_file(), "{case}");
 
         let d2 = r.d(r.gated()).build(s);
         // The supervisor may still hold its lock just after `done`.

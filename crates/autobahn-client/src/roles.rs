@@ -180,8 +180,8 @@ pub async fn mint(role: &Tracker, task: &str, job: &str) -> Result<StoredTokens>
 
 /// Whether anything a job's tokens are needed for is left in `ctl`.
 fn pending(ctl: &Path) -> bool {
-    ctl.join(crate::supervisor::PENDING_RELEASE_FILE).exists()
-        || ctl.join(crate::dispatch::PENDING_ATTEMPT_FILE).exists()
+    crate::supervisor::pending_release_in(ctl).exists()
+        || crate::dispatch::pending_attempt_in(ctl).exists()
 }
 
 /// Revoke `job`'s tokens and remove its token files, with the role's token

@@ -31,7 +31,7 @@ use tokio::sync::watch;
 
 use crate::dispatch::{
     self, FinishFail, FinishHooks, HANDOFF_FILE, HANDOFF_FILE_BYTES, Job, JobState,
-    PENDING_ATTEMPT_FILE, PROMPT_TEMPLATE_NAME, REJECTED_ATTEMPT_FILE, RENEW_EVERY, TRAJECTORY_DIR,
+    PROMPT_TEMPLATE_NAME, REJECTED_ATTEMPT_FILE, RENEW_EVERY, TRAJECTORY_DIR,
     TRAJECTORY_STDOUT_FILE, UploadMode, cap, handoff_body, read_regular_limited, truncated,
 };
 use crate::gc;
@@ -837,6 +837,28 @@ fn lease_check_on(v: &Value, job_id: &str, worker_actor: &str) -> LeaseCheck {
 /// budget, in its control directory. A running client or the next client
 /// start completes it ([`complete_pending_release`]).
 pub const PENDING_RELEASE_FILE: &str = "release.pending.json";
+/// A role job's kept release. Clients 0.1.34 and earlier do not read this
+/// name, so they cannot send it with the worker's own token, which the
+/// server refuses, and set the handoff aside.
+pub const ROLE_PENDING_RELEASE_FILE: &str = "role-release.pending.json";
+
+/// The name of a kept release, for a job with a role or without.
+pub fn pending_release_name(role: bool) -> &'static str {
+    match role {
+        true => ROLE_PENDING_RELEASE_FILE,
+        false => PENDING_RELEASE_FILE,
+    }
+}
+
+/// The kept release in `ctl` under the name it has, or
+/// [`PENDING_RELEASE_FILE`] when there is none.
+pub fn pending_release_in(ctl: &Path) -> PathBuf {
+    let role = ctl.join(ROLE_PENDING_RELEASE_FILE);
+    match role.is_file() {
+        true => role,
+        false => ctl.join(PENDING_RELEASE_FILE),
+    }
+}
 /// Where a pending release goes when the server refused it, the task was
 /// claimed, released, completed or moved since, or the kept file could not
 /// be read, so it is not sent again.
@@ -890,7 +912,7 @@ pub async fn complete_pending_release(
     ctl: &Path,
     p: &PendingRelease,
 ) -> Result<String> {
-    let file = ctl.join(PENDING_RELEASE_FILE);
+    let file = pending_release_in(ctl);
     let set_aside = |why: String| -> anyhow::Error {
         let _ = std::fs::rename(&file, ctl.join(REJECTED_RELEASE_FILE));
         anyhow!("{why}; moved to {REJECTED_RELEASE_FILE}")
@@ -1040,7 +1062,7 @@ fn kept_handoff_id(newest: Handoff, kept: &NewHandoff) -> Option<String> {
 /// note, or None when there is no pending attempt (it was uploaded in the
 /// job).
 fn update_pending_attempt(ctl: &Path, p: &PendingRelease, id: Option<&str>) -> Option<String> {
-    let path = ctl.join(PENDING_ATTEMPT_FILE);
+    let path = dispatch::pending_attempt_in(ctl);
     let bytes = std::fs::read(&path).ok()?;
     let (server, mut attempt) = match dispatch::parse_pending(&bytes) {
         Ok(x) => x,
@@ -1252,6 +1274,12 @@ impl Sup {
         self.git_blocked
             .store(b.is_some(), std::sync::atomic::Ordering::Relaxed);
         b
+    }
+
+    /// The job's pending attempt, under the name for its role or none.
+    fn pending_attempt(&self) -> PathBuf {
+        self.ctl
+            .join(dispatch::pending_attempt_name(self.st().role.is_some()))
     }
 
     fn st(&self) -> State {
@@ -1608,7 +1636,7 @@ impl Sup {
             tracker,
             &self.spec.server,
             attempt,
-            &self.ctl,
+            &self.pending_attempt(),
             &self.spec.retry_delays(),
             mode,
             &on_uploaded,
@@ -4512,7 +4540,7 @@ async fn finish_job(
         diff,
         key,
     );
-    let pending = sup.ctl.join(PENDING_ATTEMPT_FILE);
+    let pending = sup.pending_attempt();
     if let Err(e) = dispatch::write_pending(&pending, &sup.spec.server, &attempt) {
         tracing::warn!("could not save {}: {e:#}", pending.display());
     }
@@ -4787,7 +4815,7 @@ fn keep_release_as_stage1(sup: &Sup, a: &FinishArgs, p: &dispatch::Pushed, e: &s
         workers_handoff: fi.handoff_is_workers,
         worker_succeeded: a.error.is_none(),
     };
-    let path = sup.ctl.join(PENDING_RELEASE_FILE);
+    let path = sup.ctl.join(pending_release_name(sup.st().role.is_some()));
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&pending)?)?;
     std::fs::rename(&tmp, &path)?;
@@ -5374,21 +5402,23 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
         Phase::Finishing | Phase::Uploading => {
             // Finishing with released true, or uploading.
             outcome_known = true;
-            let pending = sup.ctl.join(PENDING_ATTEMPT_FILE);
+            let pending = sup.pending_attempt();
+            let pending_name = pending.file_name().unwrap_or_default().to_string_lossy();
             if from == Phase::Uploading {
                 if !pending.is_file() {
                     let rejected = sup.ctl.join(REJECTED_ATTEMPT_FILE);
                     warnings.push(if rejected.is_file() {
                         format!(
-                            "no {PENDING_ATTEMPT_FILE} was left in uploading; the server refused \
-                             the attempt permanently ({})",
+                            "no {} was left in uploading; the server refused the attempt \
+                             permanently ({})",
+                            pending_name,
                             rejected.display()
                         )
                     } else {
                         format!(
-                            "no {PENDING_ATTEMPT_FILE} was left in uploading: the server accepted \
-                             the attempt before the supervisor died, or the file could not be \
-                             written"
+                            "no {} was left in uploading: the server accepted the attempt before \
+                             the supervisor died, or the file could not be written",
+                            pending_name
                         )
                     });
                 }
@@ -5399,7 +5429,7 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                 let cleaned = remove_job_worktree(&sup.spec).await;
                 sup.save(|s| s.job.cleaned_up = cleaned)?;
             }
-            if sup.ctl.join(PENDING_ATTEMPT_FILE).is_file() {
+            if sup.pending_attempt().is_file() {
                 if sup.tracker.is_some() {
                     match resume_pending(&sup).await {
                         Ok(a) => attempt_id = a,
@@ -6062,7 +6092,7 @@ async fn recover_stopping(
         return exit_no_response(sup, "recovery from stopping finished", &what);
     }
     if sup.tracker.is_some() {
-        let r = if sup.ctl.join(PENDING_ATTEMPT_FILE).is_file() {
+        let r = if sup.pending_attempt().is_file() {
             resume_pending(sup).await
         } else {
             sup.save(|s| s.job.code = code.clone())?;
@@ -6118,7 +6148,7 @@ async fn worktree_head(worktree: &Path) -> Option<String> {
 
 /// Resume the pending attempt in the control directory.
 async fn resume_pending(sup: &Sup) -> Result<Option<String>> {
-    let pending = sup.ctl.join(PENDING_ATTEMPT_FILE);
+    let pending = sup.pending_attempt();
     let Some(b) = std::fs::read(&pending).ok() else {
         return Ok(None);
     };
@@ -6140,11 +6170,7 @@ fn build_recovered_attempt_sync(sup: &Sup, id: &str, diff: Option<String>) -> Re
         diff,
         format!("{id}-recovered"),
     );
-    dispatch::write_pending(
-        &sup.ctl.join(PENDING_ATTEMPT_FILE),
-        &sup.spec.server,
-        &attempt,
-    )?;
+    dispatch::write_pending(&sup.pending_attempt(), &sup.spec.server, &attempt)?;
     sup.save(|s| s.job.warnings.extend(notes))?;
     Ok(())
 }
@@ -6172,7 +6198,7 @@ async fn finish_attempt(sup: &mut Sup, id: &str) -> Result<Option<String>> {
     if sup.ctl.join(REJECTED_ATTEMPT_FILE).is_file() {
         return Ok(None);
     }
-    if !sup.ctl.join(PENDING_ATTEMPT_FILE).is_file() {
+    if !sup.pending_attempt().is_file() {
         let st = sup.st();
         let diff = if sup.check_git_blocked().is_some() {
             None
