@@ -109,6 +109,13 @@ migration.
 `cargo test --workspace` and `cargo clippy --locked --workspace --all-targets
 -- -D warnings` pass on 2f0841cd.
 
+Mutation check: 26 edits, each removing or weakening one guard in
+`service/tasks.rs`, `handoffs.rs`, `training.rs`, `memories.rs`, `auth.rs`,
+`mcp.rs` or `api.rs`, with `cargo test -p autobahn-server --test roles` run
+on each. 25 made a test fail. The one that did not removed the task check in
+`complete_task`, which no request reaches today: no role that gets job tokens
+may complete, and the role check comes first.
+
 ## Left to AB-1284
 
 The stage 1 tests of `docs/design.md`, "Rollout", that need the client. The
