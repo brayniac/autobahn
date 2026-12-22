@@ -122,7 +122,10 @@ fn assert_one_call(stub: &Stub, id: &str, how: &str) {
         Some(format!("Bearer {GW_TOKEN}").as_str()),
         "{how}"
     );
-    assert!(!v[0].worker_alive, "{how}: the call came before the worker exited");
+    assert!(
+        !v[0].worker_alive,
+        "{how}: the call came before the worker exited"
+    );
 }
 
 /// The call arrives once, with the job's id and the token, after the worker
@@ -205,7 +208,11 @@ async fn a_failed_gateway_job_end_does_not_change_the_outcome() {
         // Three tries of 3 s and two waits of 0.5 s, plus the job itself.
         assert!(took < Duration::from_secs(30), "took {took:?}");
         let calls = seen(&st);
-        let warned: Vec<&String> = j.warnings.iter().filter(|w| w.contains("gateway")).collect();
+        let warned: Vec<&String> = j
+            .warnings
+            .iter()
+            .filter(|w| w.contains("gateway"))
+            .collect();
         match answer {
             Answer::NotFound => {
                 assert_eq!(calls.len(), 1, "{calls:?}");
