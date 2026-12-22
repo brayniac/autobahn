@@ -105,6 +105,16 @@ package when that version is new.
   (AB-1284).
 - autobahn-client: `service install` also writes the token variable of every
   role (AB-1284).
+- autobahn-skills: a `research` skill for research flags. The lead triages
+  each flag on its abstract and answers clear cases at once. A paper that may
+  matter is read by a worker in a separate task labelled `research-read`,
+  which writes the project doc `research/<flag ref>-<slug>` and files the
+  tasks it calls for. The lead reviews the doc and answers the flag in the
+  form the server allows: accept or decline when the flag is proposed, label
+  and complete when it is not and has no accept or decline yet. A worker
+  without the autobahn MCP tools puts the doc and its tasks in the handoff
+  for the lead to write. `lead-resume` and `delegate` point to it
+  (AB-2261).
 
 ### Changed
 

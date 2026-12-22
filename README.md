@@ -430,16 +430,20 @@ MCP servers and so stops every job; on Linux a supervisor is named
 
 ### The skills
 
-`plugins/autobahn-skills` holds five skills. `autobahn` is the procedure
+`plugins/autobahn-skills` holds seven skills. `autobahn` is the procedure
 agents follow to pick up a task, checkpoint and hand off; `delegate` is the
 procedure for dispatching a task to a headless worker and reviewing the
 result. `lead-suspend` and `lead-resume` hand a lead session (the one that
 dispatches, reviews and merges a project's tasks) to the next one through
 the project doc `handoffs/lead-<date>`. `maintain` is what a maintainer
-sweep's triage worker follows (see "Maintainer sweeps"). The servers' own instructions and
+sweep's triage worker follows (see "Maintainer sweeps"). `experiment` files,
+runs and reviews a task answered by measurement on SystemsLab. `research`
+triages research flags, reads the papers that may matter in a separate
+reading task, and answers the flags. The servers' own instructions and
 tool descriptions are the fallback for an agent without them. In Claude
 Code they are `au:autobahn`, `au:delegate`, `au:lead-suspend`,
-`au:lead-resume` and `au:maintain`; docs/agents.md has the details. Install them in each
+`au:lead-resume`, `au:maintain`, `au:experiment` and `au:research`;
+docs/agents.md has the details. Install them in each
 agent (paths are relative to a checkout of this repository):
 
 ```sh

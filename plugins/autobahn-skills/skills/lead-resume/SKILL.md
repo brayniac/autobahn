@@ -259,6 +259,10 @@ group (check the handoff doc's "Attempt groups" / "Next dispatches" or
 always the earlier slot. Keep each new job or group watched as in step 4.
 Items in "Decided, not filed" become tasks when they are next to matter.
 
+When the listed dispatches are made and nothing else waits on the lead,
+work the project's research inbox (open tasks labelled `research-flag`)
+with the `research` skill.
+
 Step 2 asked the person every owner question whose task is not blocked.
 Ask any other question in "Questions for the person" when it next matters,
 stated in full with its options. Do not refer them back to the doc. An owner question that comes
