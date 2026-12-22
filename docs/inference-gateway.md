@@ -196,7 +196,12 @@ What autobahn assumes of the endpoint a worker is pointed at:
    started during a job for the job's own.
 10. Job end: dispatch sends `DELETE /gateway/v1/jobs/{job_id}` when a job
     ends, so the endpoint can free anything it holds for the job. A 404 is
-    ignored.
+    ignored. The job's supervisor sends it, with the `[gateway]` token,
+    once the worker's processes have ended, and the recovery of a lost
+    supervisor sends it if the supervisor had not. `job_id` is the value of
+    `X-Autobahn-Job`. It is tried up to 3 times, 3 s each; a failure is
+    added to the job's warnings and does not change its outcome
+    (`crates/autobahn-client/src/gateway.rs`, AB-2347).
 
 Items 4 and 5 follow from pi's HTTP idle timeout, `httpIdleTimeoutMs`,
 300,000 ms by default, which covers headers and body ("HTTP header and body

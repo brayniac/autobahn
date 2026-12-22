@@ -7,6 +7,16 @@ package when that version is new.
 
 ## Unreleased
 
+### Added
+
+- autobahn-client: when a job of a `gateway = true` worker ends, for any
+  reason, its supervisor sends `DELETE /gateway/v1/jobs/{job_id}` to
+  `[gateway].url` with the gateway token, after the worker's processes have
+  ended, so the endpoint frees the job's slots at once instead of after their
+  hold time. The recovery of a lost supervisor sends it too. A 404 is
+  ignored; any other failure, after up to 3 tries of 3 s, is a job warning
+  and does not change the job's outcome (AB-2347).
+
 ## 0.1.35 - 2026-12-22
 
 Factory roles: autobahn-server adds actor roles and per-job tokens, with
