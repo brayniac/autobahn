@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-22
 updated: 2026-12-22
 task: AB-2347
@@ -8,7 +8,7 @@ prs: []
 ---
 # The supervisor tells the gateway when a job ends
 
-Status: open; outcome open until the tests below pass.
+Status: shipped.
 
 ## Goal
 
@@ -69,4 +69,11 @@ preflight and `inference_unavailable`. Follows
 once with the job id and token after the worker exited, for each end and
 for recovery of a lost supervisor (worker exited before the recovery, and
 watched by it); 404, 500 and no answer leave the job `succeeded`; a worker
-without `gateway` sends nothing.
+without `gateway` sends nothing. Result: 4 passed, 38.5 s.
+
+Each mutation below failed a test:
+
+- skipping the call in `after_worker` when `worker_end` is `TimedOut`
+  (`a_gateway_job_end_is_sent_for_every_end`, case `timed_out`);
+- skipping the call in a recovery
+  (`recovery_of_a_lost_gateway_job_sends_the_job_end`, case `exited`).
