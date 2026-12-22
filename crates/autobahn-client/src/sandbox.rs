@@ -405,6 +405,26 @@ pub const CLAUDE_LINKS: [&str; 8] = [
     "hooks",
 ];
 
+/// Added to a sandboxed worker's prompt: what it can and cannot reach.
+pub const PROMPT_NOTE: &str = "\n\nThis worker runs in a macOS sandbox (AB-87). It cannot read \
+     credential files (gcloud, aws and gh configuration, ssh keys and agents, the keychain, \
+     token files), cannot write under the home directory, the client's state directory or \
+     Homebrew outside this job's own directory, and cannot connect to services on this Mac \
+     other than the autobahn server and the inference gateway. `gcloud`, `aws` and `gh` are \
+     refused, and each refusal is reported to the process that started you; do not work \
+     around a refusal. Remote hosts, including SystemsLab, are reachable over the network. \
+     `CARGO_HOME` is this job's own, so the first build downloads its crates.\n\n\
+     Git: commit on your task branch. You cannot create, move or delete other branches, tags \
+     or remote-tracking refs, so `git fetch` updates only `FETCH_HEAD`, and you cannot push; \
+     the process that started you pushes. Create other worktrees only at \
+     `/private/tmp/claude-$(id -u)/$AUTOBAHN_WORKER/$AUTOBAHN_WORKER-<name>` on a branch named \
+     `$AUTOBAHN_WORKER-<name>`; they and those branches are removed when the job ends. Do not \
+     use `git stash`, whose ref is shared: use `git stash create` and `git stash apply <sha>`, \
+     or a WIP commit.\n\n\
+     `ps` and other setuid programs cannot run (use `pgrep`), and `open`, AppleScript and \
+     other Apple Events are refused. If something the task needs is refused, name it in the \
+     handoff's Open questions.\n";
+
 /// What the supervisor needs of a sandboxed job, kept in `spec.json`
 /// (which the worker cannot write).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

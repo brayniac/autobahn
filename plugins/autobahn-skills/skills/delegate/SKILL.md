@@ -83,6 +83,21 @@ supply.
    A task that involves SystemsLab experiments also states who submits,
    the instance, the budget and what the handoff must name
    (`references/systemslab.md` in this skill's directory).
+
+   What the worker can reach depends on client.toml's `[isolation]`
+   (`docs/design.md`, "Worker isolation"). Off, the default, the worker
+   runs as you, with your credentials. On, it runs under a Seatbelt
+   profile: no gcloud, aws, gh, ssh, keychain or token credentials
+   (`gcloud`, `aws` and `gh` are refused and named in the job's warnings),
+   no writes under the home directory outside its job directory, no `git
+   push`, no fetch of a private repository, no branches but its task
+   branch and `<job id>-*`, no `ps`, `open` or Apple Events, and no
+   service on this Mac but the autobahn server and the gateway (and ports
+   granted in `[isolation]`). It can reach remote hosts, SystemsLab
+   included, and build with its own `CARGO_HOME`. Put in the task body
+   anything the worker would have fetched with `gh` or from a private
+   remote. A dispatch whose sandbox self-test fails is refused and the task
+   is left as it was.
 3. The task must not be leased, including by you. If you picked it up,
    `checkpoint` with `release` first.
 4. `dispatch` (with `repo_path` if needed), then `wait_job` until the job

@@ -1455,6 +1455,19 @@ impl Dispatcher {
             let Some(grants) = cfg.isolation.for_job(worker, &w.agent, project)? else {
                 return Ok(None);
             };
+            // The prompt says what a sandboxed worker can reach.
+            prepared.prompt.push_str(crate::sandbox::PROMPT_NOTE);
+            std::fs::write(job_dir.join(PROMPT_FILE), &prepared.prompt)?;
+            let (program, args, stdin_prompt) =
+                render_command(&w, &prepared.prompt, &job_dir.join(TRAJECTORY_DIR));
+            if !stdin_prompt && prepared.prompt.len() > MAX_ARG_PROMPT {
+                bail!(
+                    "the prompt is {} bytes, too long for a command-line argument",
+                    prepared.prompt.len()
+                );
+            }
+            prepared.program = program;
+            prepared.args = args;
             let common = shared_state::common_dir(&repo).await?;
             let home = self
                 .env_var("HOME")

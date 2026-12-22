@@ -49,7 +49,7 @@ package when that version is new.
   `GIT_INDEX_FILE`, is no longer dispatchable, with a role or without.
   `list_workers` gives the reason.
 - Clients of 0.1.34 and earlier refuse a client.toml that has `[roles.*]`,
-  `set_env` or `set_env_from_file`. Upgrade every client that reads the file,
+  `[isolation]`, `set_env` or `set_env_from_file`. Upgrade every client that reads the file,
   and restart the sessions and the service that use it, before adding them.
 - To let the client service finish role jobs, run
   `autobahn-client service install` again with the roles' token variables
@@ -105,6 +105,22 @@ package when that version is new.
   (AB-1284).
 - autobahn-client: `service install` also writes the token variable of every
   role (AB-1284).
+- autobahn-client: `[isolation] enabled = true` in client.toml runs each
+  dispatched worker under a macOS Seatbelt profile (`sandbox-exec`). The
+  worker cannot read gcloud, aws, gh, ssh, keychain or token credentials,
+  cannot write under the home directory outside its job directory, cannot
+  move shared git refs or connect to this Mac's own services other than the
+  autobahn server and the gateway, and `gcloud`, `aws` and `gh` are refused
+  and named in the job's warnings. A self-test runs before each such
+  dispatch and refuses it on failure. Off by default, so upgrading changes
+  no worker. With it on, a Claude Code worker needs `CLAUDE_CODE_OAUTH_TOKEN`
+  through `set_env_from_file` from a file only its owner can read, every
+  worker gets its own `CARGO_HOME` and sccache cache (its first build
+  downloads its crates), `ps` does not run in a worker, and a codex worker is
+  refused. Grants per worker or project add readable files and local ports.
+  See docs/design.md, "Worker isolation" (AB-87).
+- autobahn-skills 0.4.17: the delegate skill says what a dispatched worker
+  can reach with `[isolation]` off and on (AB-87).
 
 ### Changed
 

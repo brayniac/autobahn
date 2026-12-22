@@ -7053,6 +7053,7 @@ state="$AUTOBAHN_STATE_DIR"
   wt="/private/tmp/claude-$(/usr/bin/id -u)/$job/$job-x"
   if git worktree add -q -b "$job-x" "$wt" 2>/dev/null; then echo "worktree made"; fi
   if git branch "$job-b" 2>/dev/null; then echo "branch made"; fi
+  case "$1" in *"runs in a macOS sandbox"*) echo "prompt says sandbox" ;; esac
 } > probe.txt
 git add probe.txt && git commit -q -m "probe"
 echo left > left.txt
@@ -7092,6 +7093,7 @@ async fn an_isolated_worker_runs_sandboxed_and_still_hands_off() {
         "main denied",
         "worktree made",
         "branch made",
+        "prompt says sandbox",
     ] {
         assert!(probe.contains(want), "{want:?} not in\n{probe}");
     }
