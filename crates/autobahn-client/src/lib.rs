@@ -24,6 +24,7 @@ pub mod config;
 pub mod dispatch;
 pub mod experiment;
 pub mod faults;
+pub mod gateway;
 pub mod gc;
 pub mod git;
 pub mod groups;

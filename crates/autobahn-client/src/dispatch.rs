@@ -1141,10 +1141,21 @@ impl Dispatcher {
         // endpoint. Resolve the URL and read the token file here, before
         // the claim, so a missing or unreadable token file fails the
         // dispatch with the task unchanged (docs/inference-gateway.md, A2).
-        let gateway_env = if w.gateway {
-            cfg.gateway.resolve(worker).map_err(Refusal::of)?
+        let (gateway_env, gateway_job) = if w.gateway {
+            let env = cfg.gateway.resolve(worker).map_err(Refusal::of)?;
+            // `resolve` checked both are set. The job's end sends the
+            // gateway's job-end call with them (docs/inference-gateway.md,
+            // A1 item 10).
+            let job = match (&cfg.gateway.url, &cfg.gateway.token_file) {
+                (Some(url), Some(token_file)) => Some(crate::gateway::GatewayJob {
+                    url: url.trim().to_string(),
+                    token_file: token_file.clone(),
+                }),
+                _ => None,
+            };
+            (env, job)
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         let tracker = Arc::new(Tracker::new(server, &token));
         let repo = Repo::open(repo_dir).await?;
@@ -1479,6 +1490,7 @@ impl Dispatcher {
             delivered_memories: prepared.delivered_memories.clone(),
             memory_arm: prepared.memory_arm,
             memory_fetch_status: prepared.memory_fetch_status,
+            gateway: gateway_job.clone(),
         };
         st.job.branch = prepared.branch.clone();
         st.job.base = prepared.base_desc.clone();

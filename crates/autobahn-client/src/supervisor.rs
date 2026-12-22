@@ -1229,6 +1229,10 @@ struct Sup {
     /// Whether this process is a recovery: its points are written to
     /// `recovering_from`, with `phase` staying `recovering` (S8).
     recovery: bool,
+    /// The gateway token the worker was given (`AUTOBAHN_GATEWAY_TOKEN` in
+    /// the payload's `worker_env`), for the job-end call. A recovery has
+    /// none and reads `[gateway].token_file` from the spec.
+    gateway_token: Option<String>,
 }
 
 /// What `Sup::save` logs about a `state.json` write: the first failure, a
@@ -1701,6 +1705,11 @@ fn load(layout: Layout, id: &str, payload: &Payload) -> Result<Sup> {
         )),
         write_failing: Mutex::new(WriteLog::default()),
         recovery: false,
+        gateway_token: payload
+            .worker_env
+            .iter()
+            .find(|(k, _)| k == "AUTOBAHN_GATEWAY_TOKEN")
+            .map(|(_, v)| v.clone()),
     })
 }
 
@@ -3628,6 +3637,55 @@ async fn sweep_leftovers(sup: &Sup) {
     }
 }
 
+/// Tell the inference gateway that the job has ended, for a `gateway = true`
+/// worker (docs/inference-gateway.md, A1 item 10), so it frees the slots it
+/// holds for the job. Called once the worker's processes have ended, so no
+/// later request takes a slot for the job again. Made once per job: a later
+/// recovery reads `gateway_ended`. The answer never changes the job's
+/// outcome; a failure other than a 404 is logged and added to the job's
+/// warnings. The token is in no message.
+async fn end_gateway_job(sup: &Sup) {
+    let Some(g) = sup.spec.gateway.clone() else {
+        return;
+    };
+    if sup.st().gateway_ended {
+        return;
+    }
+    let token = match &sup.gateway_token {
+        Some(t) => Ok(t.clone()),
+        None => crate::gateway::read_token(&g.token_file),
+    };
+    let r = match token {
+        Ok(t) => crate::gateway::end_job(
+            &g.url,
+            &t,
+            &sup.id,
+            crate::gateway::TRY_TIMEOUT,
+            crate::gateway::TRIES,
+            crate::gateway::RETRY_DELAY,
+        )
+        .await
+        .map_err(|e| format!("{e:#}")),
+        Err(e) => Err(format!("{e:#}; not sent")),
+    };
+    let note = match r {
+        Ok(crate::gateway::Ended::Freed) => {
+            tracing::info!("job {}: the gateway freed what it held for the job", sup.id);
+            None
+        }
+        Ok(crate::gateway::Ended::NotFound) => None,
+        Err(e) => {
+            let n = format!("the job-end call to the inference gateway failed: {e}");
+            tracing::warn!("job {}: {n}", sup.id);
+            Some(n)
+        }
+    };
+    let _ = sup.save(|s| {
+        s.gateway_ended = true;
+        s.job.warnings.extend(note);
+    });
+}
+
 /// The stop path (subsection 3).
 async fn stop(
     sup: &mut Sup,
@@ -3667,6 +3725,7 @@ async fn stop(
                 dispatch::kill_group(gate.pgid, c).await;
             }
             sweep_leftovers(sup).await;
+            end_gateway_job(sup).await;
             let exec_ok = sup.st().worker.as_ref().is_some_and(|w| w.exec_ok);
             if !exec_ok {
                 gate.status.wait().await;
@@ -3976,6 +4035,7 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
     // The worker's group is dead; what it started elsewhere is ended
     // before the handoff and the worktree are read.
     sweep_leftovers(sup).await;
+    end_gateway_job(sup).await;
     // 1.
     let duration_ms = lr.duration.as_millis().min(u64::MAX as u128) as u64;
     sup.save(|s| {
@@ -5108,6 +5168,7 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
         if from != Phase::Running || cancel {
             kill_worker(&sup, &w, from != Phase::Running).await?;
             sweep_leftovers(&sup).await;
+            end_gateway_job(&sup).await;
             sup.exit_point("after_kill");
         }
         if from != Phase::Running
@@ -5238,6 +5299,7 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                 sup.save(|s| s.job.warnings.push(n))?;
             }
             sweep_leftovers(&sup).await;
+            end_gateway_job(&sup).await;
         } else {
             sig.record_only(&sup.state, &sup.ctl);
         }
