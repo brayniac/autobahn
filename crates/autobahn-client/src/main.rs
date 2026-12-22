@@ -73,6 +73,10 @@ fn main() -> Result<()> {
     match args.get(1).map(String::as_str) {
         Some("exec-worker") => std::process::exit(supervisor::exec_worker_main(&args[2..])),
         // Run by the supervisor under the sandbox profile (AB-87).
+        // What a refusal shim runs in a sandboxed worker (AB-87).
+        Some("sandbox-refuse") => {
+            std::process::exit(autobahn_client::sandbox::refuse_main(&args[2..]))
+        }
         Some("sandbox-probe") => {
             std::process::exit(autobahn_client::sandbox::probe_main(&args[2..]))
         }

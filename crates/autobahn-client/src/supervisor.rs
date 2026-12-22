@@ -2699,6 +2699,10 @@ async fn start_stage(
         }
     };
     sup.pause_point("before_gate").await?;
+    // The refusal shims of a sandboxed worker report here (AB-87).
+    if let Some(sb) = &sup.spec.sandbox {
+        tokio::spawn(crate::sandbox::serve_refusals(sb.clone(), sup.ctl.clone()));
+    }
     if sup.cancel_requested() {
         failed_start(sup, End::Canceled, "canceled".into()).await?;
         return Ok(Next::Ended);
@@ -3937,7 +3941,12 @@ async fn push_side_branch(
     let cache = gc::cache_dirs_in(&repo).await;
     let mut exclude = vec![HANDOFF_FILE];
     exclude.extend(cache.iter().map(String::as_str));
-    repo.commit_all(&branch, &message, true, &exclude)
+    let committer = match &sup.spec.sandbox {
+        Some(sb) => repo.clone().with_sandbox(&sb.profile),
+        None => repo.clone(),
+    };
+    committer
+        .commit_all(&branch, &message, true, &exclude)
         .await
         .map_err(|e| (None, e))?;
     let tip = repo.head().await.map_err(|e| (None, e))?;
@@ -4479,6 +4488,7 @@ async fn finish_job(
                 &base_commit,
                 &side_branch_name(&target, &sup.id),
                 !sup.spec.no_push,
+                sup.spec.sandbox.as_ref().map(|s| s.profile.as_str()),
                 &fhooks,
             )
             .await
@@ -4906,6 +4916,10 @@ async fn job_end_cleanup(sup: &Sup) -> Vec<String> {
         .filter(|i| i.action == gc::Action::Kept)
         .map(|i| format!("{}: {}", i.path.display(), i.reason))
         .collect();
+    if let Some(sb) = &sup.spec.sandbox {
+        notes.extend(crate::sandbox::refusals_warning(&sup.ctl));
+        notes.extend(crate::sandbox::cleanup_job(sb, &sup.id, &sup.spec.repo_root).await);
+    }
     let freed: u64 = items
         .iter()
         .filter(|i| i.action == gc::Action::Removed)

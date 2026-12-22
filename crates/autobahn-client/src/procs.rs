@@ -1566,12 +1566,13 @@ pub fn try_lock(path: &Path) -> io::Result<Option<File>> {
 }
 
 /// Like [`try_lock`] for an existing file only: `Ok(None)` also when the
-/// file does not exist.
+/// file does not exist. Opens the file read-only (`flock` does not need
+/// write access), so a sandboxed worker, which may not write the state
+/// directory, can still ask whether a job's supervisor is alive (AB-87).
 pub fn try_lock_existing(path: &Path) -> io::Result<Option<File>> {
     use std::os::unix::fs::OpenOptionsExt;
     let f = match std::fs::OpenOptions::new()
         .read(true)
-        .write(true)
         .custom_flags(libc::O_CLOEXEC)
         .open(path)
     {

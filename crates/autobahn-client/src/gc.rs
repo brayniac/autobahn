@@ -1925,6 +1925,7 @@ mod tests {
                 delivered_memories: vec![],
                 memory_arm: None,
                 memory_fetch_status: None,
+                sandbox: None,
             };
             std::fs::write(
                 ctl.join(jobfiles::SPEC_FILE),
@@ -2082,6 +2083,7 @@ mod tests {
             delivered_memories: vec![],
             memory_arm: None,
             memory_fetch_status: None,
+            sandbox: None,
         };
 
         // Only the first `show-ref` fails; if `remove_worktree` treats that as

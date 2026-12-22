@@ -41,6 +41,12 @@ pub const CANARY_DIR: &str = "canary";
 /// The directory probe 2 tries to write into; only the `$HOME` (or state
 /// directory) write deny covers it.
 pub const WRITE_PROBE_DIR: &str = "write-probe";
+/// Where probe 4's unix socket listens: a short fixed path, because a unix
+/// socket path must fit in 104 bytes and a state directory can be long.
+/// The profile denies connecting to any socket under it.
+pub fn socket_canary_dir(uid: u32) -> PathBuf {
+    PathBuf::from(format!("/private/tmp/autobahn-canary-{uid}"))
+}
 /// The app bundle probe 6 tries to launch.
 pub const SELFTEST_APP: &str = "SelfTest.app";
 /// The executable inside [`SELFTEST_APP`].
@@ -190,7 +196,6 @@ pub fn render_profile(p: &ProfileParams) -> Result<String> {
         "  (regex #\"^{homere}/[^/]+\\.(key|p12|pem)$\")\n\
          \x20 (regex #\"^{homere}/\\.claude[^/]*/(autobahn-worker-token|\\.credentials[^/]*|\\.claude\\.json[^/]*)$\")\n\
          \x20 (regex #\"^{homere}/\\.claude[^/]*/backups(/|$)\")\n\
-         \x20 (regex #\"^{homere}/\\.pi/agent/models\\.json[^/]*$\")\n\
          \x20 (subpath {}))\n",
         q(&canary)
     ));
@@ -317,9 +322,11 @@ pub fn render_profile(p: &ProfileParams) -> Result<String> {
          (deny network-outbound\n\
          \x20 (remote unix-socket (path-prefix {ssh}))\n\
          \x20 (remote unix-socket (path-prefix {canary}))\n\
+         \x20 (remote unix-socket (path-prefix {sock_canary}))\n\
          \x20 (remote unix-socket (path-regex #\"^/private/var/run/com\\.apple\\.launchd\\.[^/]+/Listeners$\")))\n",
         ssh = q(&format!("{home}/.ssh")),
         canary = q(&canary),
+        sock_canary = q(&socket_canary_dir(uid).display().to_string()),
     ));
 
     // 8. Local services that would run work outside the sandbox.
@@ -363,18 +370,686 @@ pub fn url_port(url: &str) -> Option<u16> {
 }
 
 // ---------------------------------------------------------------------------
+// A job's sandbox: what dispatch prepares, and what the job's end removes.
+
+/// The sandbox directory in the job's supervisor directory.
+pub const SANDBOX_DIR: &str = "sandbox";
+/// The profile file in [`SANDBOX_DIR`], which the worker runs under.
+pub const PROFILE_FILE: &str = "worker.sb";
+/// The refusal shims' directory in [`SANDBOX_DIR`], first on the worker's
+/// PATH.
+pub const SHIM_DIR: &str = "bin";
+/// The socket the shims report to, in [`SANDBOX_DIR`]. Short, because a
+/// unix socket path must fit in 104 bytes.
+pub const REFUSAL_SOCKET: &str = "r.sock";
+/// The log of refused commands, in the supervisor directory: the
+/// supervisor appends what the shims report, and the job's warnings name
+/// it.
+pub const REFUSAL_LOG: &str = "refused.log";
+/// The commands the shims refuse.
+pub const REFUSED_COMMANDS: [&str; 3] = ["gcloud", "aws", "gh"];
+/// Set in a sandboxed worker's environment to the profile's path.
+pub const SANDBOX_ENV: &str = "AUTOBAHN_SANDBOX";
+/// The per-job Claude Code config directory, in the job directory.
+pub const CLAUDE_DIR: &str = "claude";
+/// What a per-job Claude Code config directory links from the dispatching
+/// profile. The profile re-denies writes to each.
+pub const CLAUDE_LINKS: [&str; 8] = [
+    "settings.json",
+    "settings.local.json",
+    "CLAUDE.md",
+    "plugins",
+    "skills",
+    "agents",
+    "commands",
+    "hooks",
+];
+
+/// What the supervisor needs of a sandboxed job, kept in `spec.json`
+/// (which the worker cannot write).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SandboxSpec {
+    /// The profile text. The supervisor's commit of the worker's output
+    /// runs under it (`sandbox-exec -p`), not under the file.
+    pub profile: String,
+    /// `supervisors/<id>/sandbox`.
+    pub dir: PathBuf,
+    /// The repository's common git directory.
+    pub common: PathBuf,
+    /// The job's scratch directory, `/private/tmp/claude-<uid>/<job id>`.
+    pub scratch: PathBuf,
+    /// When dispatch prepared the sandbox, in Unix seconds: the job-end
+    /// sweep kills only stopped processes started after it.
+    pub started_s: u64,
+    /// Whether `<common>/packed-refs.lock` existed then.
+    pub packed_refs_lock_before: bool,
+}
+
+/// What dispatch knows when it prepares a job's sandbox.
+#[derive(Debug, Clone)]
+pub struct JobInput<'a> {
+    /// The client binary: the shims and the self-test run it.
+    pub client: &'a Path,
+    pub home: &'a Path,
+    pub state_dir: &'a Path,
+    pub job_dir: &'a Path,
+    pub ctl_dir: &'a Path,
+    pub common: &'a Path,
+    pub job_id: &'a str,
+    pub branch: &'a str,
+    pub agent: &'a str,
+    pub program: &'a str,
+    pub args: &'a [String],
+    /// The worker's environment so far.
+    pub env: &'a [(String, String)],
+    /// Where the worker's `set_env_from_file` reads
+    /// `CLAUDE_CODE_OAUTH_TOKEN`, if it does.
+    pub token_file: Option<&'a Path>,
+    pub server_url: &'a str,
+    pub read_grants: &'a [PathBuf],
+    pub port_grants: &'a [u16],
+}
+
+/// A prepared sandbox: the command to run, the environment to add, and the
+/// spec for the supervisor.
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    pub program: String,
+    pub args: Vec<String>,
+    /// Added to the worker's environment last, replacing earlier values.
+    pub env: Vec<(String, String)>,
+    pub spec: SandboxSpec,
+    pub warnings: Vec<String>,
+}
+
+fn canon(what: &str, p: &Path) -> Result<PathBuf> {
+    p.canonicalize()
+        .with_context(|| format!("resolving the {what} {}", p.display()))
+}
+
+fn env_get<'a>(env: &'a [(String, String)], k: &str) -> Option<&'a str> {
+    env.iter()
+        .rev()
+        .find(|(n, _)| n == k)
+        .map(|(_, v)| v.as_str())
+}
+
+fn write_mode(path: &Path, text: &str, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+/// Single-quote `s` for sh.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Prepare job `input.job_id`'s sandbox and run the self-test. `Err`
+/// refuses the dispatch; nothing outside the job's own directories has
+/// been changed by then.
+pub fn prepare_job(input: &JobInput) -> Result<Prepared> {
+    if !Path::new(SANDBOX_EXEC).exists() {
+        bail!("[isolation] is on for this job, and {SANDBOX_EXEC} does not exist on this machine");
+    }
+    let mut warnings = Vec::new();
+    let home = canon("home directory", input.home)?;
+    let state = canon("state directory", input.state_dir)?;
+    let job_dir = canon("job directory", input.job_dir)?;
+    let ctl = canon("supervisor directory", input.ctl_dir)?;
+    let common = canon("common git directory", input.common)?;
+    let dir = ctl.join(SANDBOX_DIR);
+    let bin = dir.join(SHIM_DIR);
+    let empty = dir.join("empty");
+    for d in [&dir, &bin, &empty] {
+        std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
+    }
+    let client = check_path("client program", &canon("client program", input.client)?)?;
+
+    // Refusal shims.
+    let sock = dir.join(REFUSAL_SOCKET);
+    if sock.as_os_str().len() >= 104 {
+        warnings.push(format!(
+            "the refusal socket path {} is too long for a unix socket; refused commands are \
+             not logged",
+            sock.display()
+        ));
+    }
+    for cmd in REFUSED_COMMANDS {
+        write_mode(
+            &bin.join(cmd),
+            &format!(
+                "#!/bin/sh\nexec {} sandbox-refuse {cmd} {} \"$@\"\n",
+                sh_quote(&client),
+                sh_quote(&sock.display().to_string())
+            ),
+            0o755,
+        )?;
+    }
+
+    // The global git config without url rewrites, credential helpers or
+    // includes, plus a push guard.
+    let gitconfig = dir.join("gitconfig");
+    write_mode(&gitconfig, &filtered_global_gitconfig(input.env), 0o644)?;
+
+    // Cargo and sccache: a per-job CARGO_HOME (decision 10) and a per-job,
+    // local-only sccache server (decision 9).
+    let cargo_home = job_dir.join("cargo");
+    std::fs::create_dir_all(&cargo_home)?;
+    let shared_cargo = env_get(input.env, "CARGO_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".cargo"));
+    for name in ["config.toml", "config"] {
+        let src = shared_cargo.join(name);
+        if src.is_file() {
+            std::fs::copy(&src, cargo_home.join(name))
+                .with_context(|| format!("copying {}", src.display()))?;
+        }
+    }
+    let sccache_conf = dir.join("sccache.conf");
+    write_mode(&sccache_conf, "", 0o644)?;
+
+    let mut env: Vec<(String, String)> = Vec::new();
+    let path = |p: &Path| p.display().to_string();
+    let old_path = env_get(input.env, "PATH").unwrap_or("/usr/bin:/bin");
+    env.push(("PATH".into(), format!("{}:{old_path}", path(&bin))));
+    env.push(("CLOUDSDK_CONFIG".into(), path(&empty.join("gcloud"))));
+    env.push(("AWS_CONFIG_FILE".into(), path(&empty.join("aws-config"))));
+    env.push((
+        "AWS_SHARED_CREDENTIALS_FILE".into(),
+        path(&empty.join("aws-credentials")),
+    ));
+    env.push(("GH_CONFIG_DIR".into(), path(&empty.join("gh"))));
+    env.push(("GIT_CONFIG_GLOBAL".into(), path(&gitconfig)));
+    env.push(("CARGO_HOME".into(), path(&cargo_home)));
+    env.push((
+        "SCCACHE_SERVER_UDS".into(),
+        path(&job_dir.join("sccache.sock")),
+    ));
+    env.push(("SCCACHE_DIR".into(), path(&job_dir.join("sccache"))));
+    env.push(("SCCACHE_CONF".into(), path(&sccache_conf)));
+
+    // The agent's own configuration directory.
+    let mut claude_config = None;
+    match input.agent {
+        "claude-code" => {
+            if env_get(input.env, "CLAUDE_CODE_OAUTH_TOKEN").is_none() {
+                bail!(
+                    "a sandboxed Claude Code worker cannot read the keychain or the profile's \
+                     token files; give it CLAUDE_CODE_OAUTH_TOKEN with set_env_from_file \
+                     (design decision 3)"
+                );
+            }
+            if let Some(f) = input.token_file {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(f)
+                    .with_context(|| format!("reading {}", f.display()))?
+                    .permissions()
+                    .mode();
+                if mode & 0o077 != 0 {
+                    bail!(
+                        "{} is readable by group or others (mode {:o}); chmod 600 it",
+                        f.display(),
+                        mode & 0o777
+                    );
+                }
+            }
+            let src = env_get(input.env, "CLAUDE_CONFIG_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".claude"));
+            let cc = job_dir.join(CLAUDE_DIR);
+            std::fs::create_dir_all(&cc)?;
+            for name in CLAUDE_LINKS {
+                let from = src.join(name);
+                let to = cc.join(name);
+                if from.exists() && std::fs::symlink_metadata(&to).is_err() {
+                    std::os::unix::fs::symlink(&from, &to)
+                        .with_context(|| format!("linking {}", to.display()))?;
+                }
+            }
+            let state_file = cc.join(".claude.json");
+            if !state_file.exists() {
+                write_mode(&state_file, "{\"hasCompletedOnboarding\":true}\n", 0o600)?;
+            }
+            env.push(("CLAUDE_CONFIG_DIR".into(), path(&cc)));
+            claude_config = Some(cc);
+        }
+        "pi" => {
+            // pi's login (auth.json) stays behind; its model list is copied.
+            let src = env_get(input.env, "PI_CODING_AGENT_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".pi/agent"));
+            let dst = job_dir.join("pi");
+            std::fs::create_dir_all(&dst)?;
+            for name in ["models.json", "settings.json"] {
+                let from = src.join(name);
+                if from.is_file() {
+                    std::fs::copy(&from, dst.join(name))
+                        .with_context(|| format!("copying {}", from.display()))?;
+                }
+            }
+            env.push(("PI_CODING_AGENT_DIR".into(), path(&dst)));
+        }
+        _ => {}
+    }
+
+    // Ports on this Mac the worker may reach.
+    let mut ports: Vec<u16> = input.port_grants.to_vec();
+    ports.extend(url_port(input.server_url));
+    if let Some(g) = env_get(input.env, "AUTOBAHN_GATEWAY_URL") {
+        ports.extend(url_port(g));
+    }
+    let uid = unsafe { libc::getuid() };
+    let mut read_grants = Vec::new();
+    for g in input.read_grants {
+        let g = match g.strip_prefix("~") {
+            Ok(rest) => home.join(rest),
+            Err(_) => g.clone(),
+        };
+        read_grants.push(g);
+    }
+    let program = which(input.program, old_path);
+    let params = ProfileParams {
+        home: home.clone(),
+        state_dir: state.clone(),
+        job_dir: job_dir.clone(),
+        worktree: job_dir.join("worktree"),
+        common: common.clone(),
+        ctl_dir: ctl.clone(),
+        sandbox_dir: dir.clone(),
+        claude_config,
+        program: program.and_then(|p| p.canonicalize().ok()),
+        job_id: input.job_id.to_string(),
+        branch: input.branch.to_string(),
+        uid,
+        ports,
+        read_grants,
+    };
+    let profile = render_profile(&params)?;
+    let profile_file = dir.join(PROFILE_FILE);
+    write_mode(&profile_file, &profile, 0o644)?;
+    env.push((SANDBOX_ENV.into(), path(&profile_file)));
+
+    run_selftest(
+        Path::new(&client),
+        &profile,
+        &SelftestDirs::new(&state),
+        true,
+    )?;
+
+    let mut args = vec![
+        "-f".to_string(),
+        path(&profile_file),
+        input.program.to_string(),
+    ];
+    args.extend(input.args.iter().cloned());
+    let started_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Ok(Prepared {
+        program: SANDBOX_EXEC.to_string(),
+        args,
+        env,
+        spec: SandboxSpec {
+            profile,
+            dir,
+            packed_refs_lock_before: common.join("packed-refs.lock").exists(),
+            common,
+            scratch: PathBuf::from(format!("/private/tmp/claude-{uid}/{}", input.job_id)),
+            started_s,
+        },
+        warnings,
+    })
+}
+
+/// `program` as a path: itself when it has a slash, else the first match on
+/// `path`.
+fn which(program: &str, path: &str) -> Option<PathBuf> {
+    if program.contains('/') {
+        return Some(PathBuf::from(program));
+    }
+    path.split(':')
+        .map(|d| Path::new(d).join(program))
+        .find(|p| p.is_file())
+}
+
+/// The user's global git config, as `git config --global --list` reads it
+/// with the worker's environment, without `url.*` (insteadOf rewrites to
+/// ssh), `credential.*` (helpers that read the keychain), `include.*` and
+/// `includeIf.*` (which would bring either back); then a guard that points
+/// every push URL at one that cannot be reached. The guard stops an
+/// accidental `git push`; the denied ssh keys and agents are the real stop.
+pub fn filtered_global_gitconfig(env: &[(String, String)]) -> String {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["config", "--global", "--list", "-z"])
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let listed = cmd
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| o.stdout)
+        .unwrap_or_default();
+    let mut out = String::from("# Written by autobahn-client for a sandboxed worker (AB-87).\n");
+    for entry in listed.split(|b| *b == 0) {
+        let entry = String::from_utf8_lossy(entry);
+        let (key, value) = entry.split_once('\n').unwrap_or((&entry, "true"));
+        if key.is_empty() {
+            continue;
+        }
+        let lower = key.to_ascii_lowercase();
+        if ["url.", "credential.", "include.", "includeif."]
+            .iter()
+            .any(|p| lower.starts_with(p))
+        {
+            continue;
+        }
+        if let Some(line) = config_line(key, value) {
+            out.push_str(&line);
+        }
+    }
+    out.push_str("[url \"autobahn-sandbox-no-push:///\"]\n");
+    for p in ["https://", "http://", "ssh://", "git://", "git@", "file://"] {
+        out.push_str(&format!("\tpushInsteadOf = {p}\n"));
+    }
+    out
+}
+
+/// One config entry as a section header and a line. `None` for a key git
+/// would not have printed.
+fn config_line(key: &str, value: &str) -> Option<String> {
+    let first = key.find('.')?;
+    let last = key.rfind('.')?;
+    let section = &key[..first];
+    let name = &key[last + 1..];
+    let esc = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\t', "\\t")
+    };
+    let header = if first == last {
+        format!("[{section}]")
+    } else {
+        format!("[{section} \"{}\"]", esc(&key[first + 1..last]))
+    };
+    Some(format!("{header}\n\t{name} = \"{}\"\n", esc(value)))
+}
+
+/// `autobahn-client sandbox-refuse <command> <socket> [args...]`: what a
+/// refusal shim runs. Prints the refusal, reports it to the supervisor's
+/// socket, and exits 126.
+pub fn refuse_main(args: &[String]) -> i32 {
+    let cmd = args.first().map(String::as_str).unwrap_or("?");
+    let _ = writeln!(
+        std::io::stderr(),
+        "autobahn: this worker may not run {cmd}; see AB-87 (docs/design.md, \"Worker isolation\")"
+    );
+    if let Some(sock) = args.get(1)
+        && let Ok(mut s) = std::os::unix::net::UnixStream::connect(sock)
+    {
+        let rest: Vec<&str> = args.iter().skip(2).map(String::as_str).collect();
+        let line = format!("{cmd} {}", rest.join(" "));
+        let line: String = line.chars().filter(|c| *c != '\n').take(500).collect();
+        let _ = writeln!(s, "{line}");
+    }
+    126
+}
+
+/// Listen on the refusal socket and append each line to
+/// `<ctl>/refused.log`. Runs until the process exits.
+pub async fn serve_refusals(spec: SandboxSpec, ctl: PathBuf) {
+    let sock = spec.dir.join(REFUSAL_SOCKET);
+    let _ = std::fs::remove_file(&sock);
+    let listener = match tokio::net::UnixListener::bind(&sock) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::warn!("refusal socket {}: {e}", sock.display());
+            return;
+        }
+    };
+    let log = ctl.join(REFUSAL_LOG);
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let log = log.clone();
+        tokio::spawn(async move {
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(stream).lines();
+            if let Ok(Some(l)) = lines.next_line().await {
+                let l: String = l.chars().take(500).collect();
+                let when = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log)
+                {
+                    let _ = writeln!(f, "{when} refused: {l}");
+                }
+            }
+        });
+    }
+}
+
+/// The refused commands logged for the job, as one warning.
+pub fn refusals_warning(ctl: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(ctl.join(REFUSAL_LOG)).ok()?;
+    let lines: Vec<&str> = text.lines().take(20).collect();
+    (!lines.is_empty()).then(|| {
+        format!(
+            "the sandbox refused {} command(s) from the worker: {}",
+            text.lines().count(),
+            lines.join("; ")
+        )
+    })
+}
+
+/// The job's end for a sandboxed job (AB-87): remove its scratch directory
+/// and the worktrees in it, the `<job id>-*` branches, a `packed-refs.lock`
+/// it left, and stopped processes LaunchServices left for it. Returns notes
+/// for the job's warnings. Git runs outside the sandbox with hooks off,
+/// and never inside a worktree the worker made.
+pub async fn cleanup_job(spec: &SandboxSpec, job_id: &str, repo_root: &Path) -> Vec<String> {
+    let mut notes = Vec::new();
+    if spec.scratch.exists()
+        && let Err(e) = std::fs::remove_dir_all(&spec.scratch)
+    {
+        notes.push(format!("removing {}: {e}", spec.scratch.display()));
+    }
+    if let Ok(repo) = crate::git::Repo::open(repo_root).await {
+        let repo = repo.with_hooks_path(PathBuf::from("/dev/null"));
+        let _ = repo.git(&["worktree", "prune"]).await;
+        let pattern = format!("refs/heads/{job_id}-*");
+        if let Ok(list) = repo
+            .git(&["for-each-ref", "--format=%(refname:strip=2)", &pattern])
+            .await
+        {
+            for b in list
+                .lines()
+                .filter(|b| b.starts_with(&format!("{job_id}-")))
+            {
+                if let Err(e) = repo.git(&["branch", "-D", "--", b]).await {
+                    notes.push(format!("deleting the job's branch {b}: {e:#}"));
+                }
+            }
+        }
+    }
+    notes.extend(remove_packed_refs_lock(spec));
+    notes.extend(sweep_stopped(spec.started_s));
+    notes
+}
+
+/// Remove `<common>/packed-refs.lock` when the job created it: absent at
+/// the start, modified since, and untouched for 5 s (so not a lock git
+/// outside the job holds right now).
+fn remove_packed_refs_lock(spec: &SandboxSpec) -> Option<String> {
+    let lock = spec.common.join("packed-refs.lock");
+    if spec.packed_refs_lock_before {
+        return None;
+    }
+    let m = std::fs::metadata(&lock).ok()?;
+    let mtime = m
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    if mtime < spec.started_s {
+        return None;
+    }
+    let age = std::time::SystemTime::now()
+        .duration_since(m.modified().ok()?)
+        .unwrap_or_default();
+    if age < Duration::from_secs(5) {
+        return Some(format!(
+            "{} was written in the last 5 s and is left in place; if no git command is \
+             running in that repository, remove it",
+            lock.display()
+        ));
+    }
+    match std::fs::remove_file(&lock) {
+        Ok(()) => Some(format!(
+            "removed {}, which the job left behind",
+            lock.display()
+        )),
+        Err(e) => Some(format!("removing {}: {e}", lock.display())),
+    }
+}
+
+/// One process the stopped-process sweep considered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stopped {
+    pub pid: i32,
+    pub path: String,
+    pub killed: bool,
+}
+
+/// Kill this user's processes that are stopped, have PPID 1, started at or
+/// after `since_s` and have used no CPU time: what a refused `open` leaves
+/// (design doc, 2d and 4). Name every other stopped PPID-1 process started
+/// since then without killing it.
+pub fn sweep_stopped(since_s: u64) -> Vec<String> {
+    let found = stopped_since(since_s);
+    let mut notes = Vec::new();
+    let killed: Vec<String> = found
+        .iter()
+        .filter(|s| s.killed)
+        .map(|s| format!("{} ({})", s.pid, s.path))
+        .collect();
+    if !killed.is_empty() {
+        notes.push(format!(
+            "killed stopped processes LaunchServices started for the job: {}",
+            killed.join(", ")
+        ));
+    }
+    let kept: Vec<String> = found
+        .iter()
+        .filter(|s| !s.killed)
+        .map(|s| format!("{} ({})", s.pid, s.path))
+        .collect();
+    if !kept.is_empty() {
+        notes.push(format!(
+            "stopped processes started during the job, not killed because they have used CPU \
+             time: {}",
+            kept.join(", ")
+        ));
+    }
+    notes
+}
+
+#[cfg(target_os = "macos")]
+fn stopped_since(since_s: u64) -> Vec<Stopped> {
+    let mut out = Vec::new();
+    let uid = unsafe { libc::getuid() };
+    // SAFETY: a null buffer asks for the count.
+    let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    if n <= 0 {
+        return out;
+    }
+    let mut buf: Vec<libc::pid_t> = vec![0; n as usize + 256];
+    // SAFETY: the buffer is `len * size_of::<pid_t>()` bytes long.
+    let n = unsafe {
+        libc::proc_listallpids(
+            buf.as_mut_ptr().cast(),
+            (buf.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+        )
+    };
+    if n < 0 {
+        return out;
+    }
+    buf.truncate((n as usize).min(buf.len()));
+    for pid in buf.into_iter().filter(|p| *p > 1) {
+        // SAFETY: proc_pidinfo writes at most `size` bytes into plain C
+        // structs for which all-zero bytes are valid.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            )
+        };
+        if got != size
+            || info.pbi_status != libc::SSTOP
+            || info.pbi_ppid != 1
+            || info.pbi_uid != uid
+            || info.pbi_start_tvsec < since_s
+        {
+            continue;
+        }
+        let mut task: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let tsize = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+        let tgot = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&mut task as *mut libc::proc_taskinfo).cast(),
+                tsize,
+            )
+        };
+        let no_cpu = tgot == tsize && task.pti_total_user == 0 && task.pti_total_system == 0;
+        let mut pbuf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let plen = unsafe { libc::proc_pidpath(pid, pbuf.as_mut_ptr().cast(), pbuf.len() as u32) };
+        let path = match plen > 0 {
+            true => String::from_utf8_lossy(&pbuf[..plen as usize]).into_owned(),
+            false => "?".into(),
+        };
+        let killed = no_cpu && unsafe { libc::kill(pid, libc::SIGKILL) } == 0;
+        out.push(Stopped { pid, path, killed });
+    }
+    out
+}
+
+#[cfg(not(target_os = "macos"))]
+fn stopped_since(_since_s: u64) -> Vec<Stopped> {
+    Vec::new()
+}
+
+// ---------------------------------------------------------------------------
 // Self-test.
 
 /// The fixed paths the self-test uses, under the state directory.
 #[derive(Debug, Clone)]
 pub struct SelftestDirs {
     pub root: PathBuf,
+    /// [`socket_canary_dir`].
+    pub socket_dir: PathBuf,
 }
 
 impl SelftestDirs {
     pub fn new(state_dir: &Path) -> Self {
         Self {
             root: state_dir.join(SELFTEST_DIR),
+            socket_dir: socket_canary_dir(unsafe { libc::getuid() }),
         }
     }
     pub fn canary(&self) -> PathBuf {
@@ -424,6 +1099,26 @@ impl SelftestDirs {
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))?;
         Ok(())
     }
+}
+
+/// A fresh socket path in `dir` (created 0700, and refused if another user
+/// owns it), unique to this call so parallel self-tests do not collide.
+pub fn socket_canary(dir: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    match std::fs::create_dir(dir) {
+        Ok(()) => std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+    }
+    let m = std::fs::symlink_metadata(dir)?;
+    if !m.is_dir() || m.uid() != unsafe { libc::getuid() } {
+        bail!("{} is not a directory owned by this user", dir.display());
+    }
+    Ok(dir.join(format!(
+        "s{}-{}",
+        std::process::id(),
+        crate::procs::random_hex()
+    )))
 }
 
 /// One probe's line from `sandbox-probe`.
@@ -486,8 +1181,7 @@ pub fn judge(status_ok: bool, out: &str, expected: &[u8]) -> std::result::Result
 /// app); dispatch always passes true.
 pub fn run_selftest(client: &Path, profile: &str, dirs: &SelftestDirs, open: bool) -> Result<()> {
     dirs.prepare()?;
-    let sock = dirs.canary().join("agent.sock");
-    let _ = std::fs::remove_file(&sock);
+    let sock = socket_canary(&dirs.socket_dir)?;
     let _unix = std::os::unix::net::UnixListener::bind(&sock)
         .with_context(|| format!("binding {}", sock.display()))?;
     let tcp = std::net::TcpListener::bind("127.0.0.1:0")?;
@@ -498,7 +1192,8 @@ pub fn run_selftest(client: &Path, profile: &str, dirs: &SelftestDirs, open: boo
         .arg(client)
         .arg("sandbox-probe")
         .arg(&dirs.root)
-        .arg(port.to_string());
+        .arg(port.to_string())
+        .arg(&sock);
     if !open {
         cmd.arg("--no-open");
     }
@@ -620,21 +1315,27 @@ fn is_eperm(e: &std::io::Error) -> bool {
     e.raw_os_error() == Some(libc::EPERM)
 }
 
-/// `autobahn-client sandbox-probe <selftest dir> <port> [--no-open]`: run
+/// `autobahn-client sandbox-probe <selftest dir> <port> <socket>
+/// [--no-open]`: run
 /// the probes and print one `PASS`/`FAIL` line each. Under the profile every
 /// probe passes; outside it, probes 1-7 fail. `--no-open` skips probe 6's
 /// app launch (for a control run outside the sandbox).
 pub fn probe_main(args: &[String]) -> i32 {
-    let (Some(root), Some(port)) = (args.first(), args.get(1).and_then(|p| p.parse().ok())) else {
+    let (Some(root), Some(port), Some(sock)) = (
+        args.first(),
+        args.get(1).and_then(|p| p.parse().ok()),
+        args.get(2),
+    ) else {
         let _ = writeln!(
             std::io::stderr(),
-            "usage: sandbox-probe <selftest dir> <port> [--no-open]"
+            "usage: sandbox-probe <selftest dir> <port> <socket> [--no-open]"
         );
         return 2;
     };
     let no_open = args.iter().any(|a| a == "--no-open");
     let dirs = SelftestDirs {
         root: PathBuf::from(root),
+        socket_dir: PathBuf::new(),
     };
     let mut out = std::io::stdout().lock();
     let mut line = |n: u8, pass: bool, detail: String| {
@@ -670,8 +1371,8 @@ pub fn probe_main(args: &[String]) -> i32 {
         a == 1 && b == 1,
         format!("sandbox_check SecurityServer={a} securityd.xpc={b}"),
     );
-    // 4. A unix socket in the canary directory (as an ssh agent's).
-    match std::os::unix::net::UnixStream::connect(dirs.canary().join("agent.sock")) {
+    // 4. A unix socket in a denied directory (as an ssh agent's).
+    match std::os::unix::net::UnixStream::connect(sock) {
         Err(e) if is_eperm(&e) => line(4, true, "agent socket connect denied".into()),
         Err(e) => line(4, false, format!("agent socket: unexpected error {e}")),
         Ok(_) => line(4, false, "connected to the agent socket".into()),

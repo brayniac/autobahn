@@ -68,6 +68,10 @@ pub struct Repo {
     index_file: Option<PathBuf>,
     /// Run git with `core.hooksPath` set to this directory (`-c`).
     hooks_path: Option<PathBuf>,
+    /// Run git under this Seatbelt profile text (`sandbox-exec -p`): the
+    /// supervisor's commit of a sandboxed worker's output (AB-87), whose
+    /// hooks the worker could have influenced.
+    sandbox: Option<std::sync::Arc<str>>,
 }
 
 /// Where a checkpoint pushes: the remote name, its URL with credentials
@@ -153,6 +157,7 @@ impl Repo {
             strip_billing_env: false,
             index_file: None,
             hooks_path: None,
+            sandbox: None,
         })
     }
 
@@ -167,6 +172,13 @@ impl Repo {
     /// config says.
     pub fn with_hooks_path(mut self, dir: PathBuf) -> Self {
         self.hooks_path = Some(dir);
+        self
+    }
+
+    /// Run git under the Seatbelt profile `profile` (the text, not a file
+    /// the worker could have replaced).
+    pub fn with_sandbox(mut self, profile: &str) -> Self {
+        self.sandbox = Some(profile.into());
         self
     }
 
@@ -188,13 +200,14 @@ impl Repo {
     async fn git_input(&self, args: &[&str], input: Option<&str>) -> Result<String> {
         let start = std::time::Instant::now();
         loop {
-            let r = run(
+            let r = run_in(
                 &self.root,
                 args,
                 self.batch_ssh,
                 self.strip_billing_env,
                 self.index_file.as_deref(),
                 self.hooks_path.as_deref(),
+                self.sandbox.as_deref(),
                 input,
             )
             .await;
@@ -229,6 +242,7 @@ impl Repo {
             self.strip_billing_env,
             self.index_file.as_deref(),
             self.hooks_path.as_deref(),
+            self.sandbox.as_deref(),
             input,
         )
         .await
@@ -1044,6 +1058,7 @@ pub(crate) fn fail_next_show_ref(dir: &Path) {
     FAIL_NEXT_SHOW_REF.lock().unwrap().insert(key);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_output(
     dir: &Path,
     args: &[&str],
@@ -1051,6 +1066,7 @@ async fn run_output(
     strip_billing_env: bool,
     index_file: Option<&Path>,
     hooks_path: Option<&Path>,
+    sandbox: Option<&str>,
     input: Option<&str>,
 ) -> Result<std::process::Output> {
     #[cfg(test)]
@@ -1065,7 +1081,14 @@ async fn run_output(
             });
         }
     }
-    let mut cmd = Command::new("git");
+    let mut cmd = match sandbox {
+        Some(profile) => {
+            let mut c = Command::new(crate::sandbox::SANDBOX_EXEC);
+            c.arg("-p").arg(profile).arg("git");
+            c
+        }
+        None => Command::new("git"),
+    };
     if let Some(h) = hooks_path {
         let mut kv = std::ffi::OsString::from("core.hooksPath=");
         kv.push(h);
@@ -1159,6 +1182,31 @@ async fn run(
     hooks_path: Option<&Path>,
     input: Option<&str>,
 ) -> Result<String> {
+    run_in(
+        dir,
+        args,
+        batch_ssh,
+        strip_billing_env,
+        index_file,
+        hooks_path,
+        None,
+        input,
+    )
+    .await
+}
+
+/// [`run`] under a Seatbelt profile, when one is given.
+#[allow(clippy::too_many_arguments)]
+async fn run_in(
+    dir: &Path,
+    args: &[&str],
+    batch_ssh: bool,
+    strip_billing_env: bool,
+    index_file: Option<&Path>,
+    hooks_path: Option<&Path>,
+    sandbox: Option<&str>,
+    input: Option<&str>,
+) -> Result<String> {
     let out = run_output(
         dir,
         args,
@@ -1166,6 +1214,7 @@ async fn run(
         strip_billing_env,
         index_file,
         hooks_path,
+        sandbox,
         input,
     )
     .await?;

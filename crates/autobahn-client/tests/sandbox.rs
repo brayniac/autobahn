@@ -156,7 +156,7 @@ fn selftest_passes_under_the_generated_profile() {
 fn every_probe_fails_outside_the_sandbox() {
     let f = fixture();
     f.dirs.prepare().unwrap();
-    let sock = f.dirs.canary().join("agent.sock");
+    let sock = sandbox::socket_canary(&f.dirs.socket_dir).unwrap();
     let _unix = std::os::unix::net::UnixListener::bind(&sock).unwrap();
     let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = tcp.local_addr().unwrap().port().to_string();
@@ -164,6 +164,7 @@ fn every_probe_fails_outside_the_sandbox() {
         .arg("sandbox-probe")
         .arg(&f.dirs.root)
         .arg(&port)
+        .arg(&sock)
         .arg("--no-open")
         .output()
         .unwrap();
@@ -215,7 +216,10 @@ fn each_probe_catches_its_rule_removed() {
             vec![4],
             without(
                 &profile,
-                &format!("  (remote unix-socket (path-prefix \"{canary}\"))\n"),
+                &format!(
+                    "  (remote unix-socket (path-prefix \"{}\"))\n",
+                    f.dirs.socket_dir.display()
+                ),
             ),
         ),
         (

@@ -1433,6 +1433,78 @@ impl Dispatcher {
         };
         let mcp_servers = cfg.mcp_servers(&w);
         let timeout = w.max_duration();
+        // 8, assembled here: the sandbox below reads and adds to it.
+        let mut worker_env = assemble_worker_env(
+            self.worker_env(&w),
+            fixed_env,
+            &prepared.isolation_env,
+            &JobVars {
+                id: &id,
+                task,
+                job_dir: &job_dir,
+                handoff_path: &handoff_path,
+                state_dir: &self.state_dir,
+            },
+            gateway_env,
+        );
+        // The worker's sandbox (AB-87), when `[isolation]` applies. The
+        // self-test runs here, so a failure refuses the dispatch before any
+        // worker starts.
+        let project = claim.task["project"].as_str().unwrap_or_default();
+        let sandboxed = async {
+            let Some(grants) = cfg.isolation.for_job(worker, &w.agent, project)? else {
+                return Ok(None);
+            };
+            let common = shared_state::common_dir(&repo).await?;
+            let home = self
+                .env_var("HOME")
+                .context("[isolation] needs HOME in the client's environment")?;
+            let token_file = w.set_env_from_file.get("CLAUDE_CODE_OAUTH_TOKEN").cloned();
+            let input = crate::sandbox::JobInput {
+                client: &self.supervisor_program,
+                home: Path::new(&home),
+                state_dir: &self.state_dir,
+                job_dir: &job_dir,
+                ctl_dir: &ctl,
+                common: &common,
+                job_id: &id,
+                branch: &prepared.branch,
+                agent: &w.agent,
+                program: &prepared.program,
+                args: &prepared.args,
+                env: &worker_env,
+                token_file: token_file.as_deref(),
+                server_url: server,
+                read_grants: &grants.read,
+                port_grants: &grants.ports,
+            };
+            // The self-test blocks for about 1.5 s.
+            let multi = tokio::runtime::Handle::current().runtime_flavor()
+                == tokio::runtime::RuntimeFlavor::MultiThread;
+            match multi {
+                true => tokio::task::block_in_place(|| crate::sandbox::prepare_job(&input)),
+                false => crate::sandbox::prepare_job(&input),
+            }
+            .map(Some)
+        };
+        let sandbox = match sandboxed.await {
+            Ok(s) => s,
+            Err(e) => {
+                let e = Refusal::of(e.context("preparing the worker's sandbox (AB-87)"));
+                release_prior(&e).await;
+                abandon(&id);
+                return Err(e);
+            }
+        };
+        if let Some(sb) = &sandbox {
+            let names: Vec<&str> = sb.env.iter().map(|(k, _)| k.as_str()).collect();
+            worker_env.retain(|(k, _)| !names.contains(&k.as_str()));
+            worker_env.extend(sb.env.iter().cloned());
+            worker_env.sort();
+            prepared.program = sb.program.clone();
+            prepared.args = sb.args.clone();
+            prepared.warnings.extend(sb.warnings.iter().cloned());
+        }
         let mut cfg = w.clone();
         cfg.token = None;
         let spec = Spec {
@@ -1479,6 +1551,7 @@ impl Dispatcher {
             delivered_memories: prepared.delivered_memories.clone(),
             memory_arm: prepared.memory_arm,
             memory_fetch_status: prepared.memory_fetch_status,
+            sandbox: sandbox.map(|s| s.spec),
         };
         st.job.branch = prepared.branch.clone();
         st.job.base = prepared.base_desc.clone();
@@ -1491,20 +1564,7 @@ impl Dispatcher {
             return Err(e);
         }
         crate::faults::pause("dispatch_before_start").await?;
-        // 8.
-        let worker_env = assemble_worker_env(
-            self.worker_env(&w),
-            fixed_env,
-            &prepared.isolation_env,
-            &JobVars {
-                id: &id,
-                task,
-                job_dir: &job_dir,
-                handoff_path: &handoff_path,
-                state_dir: &self.state_dir,
-            },
-            gateway_env,
-        );
+        // 8. (assembled before the spec)
         let payload = Payload {
             token: own_token.ok(),
             role_tokens: roles::role_tokens(&self.current(), &self.parent_env),
@@ -3470,6 +3530,7 @@ pub(crate) async fn finish(
     base: &str,
     side: &str,
     push: bool,
+    sandbox: Option<&str>,
     fhooks: &FinishHooks<'_>,
 ) -> std::result::Result<Pushed, FinishError> {
     let before = |err: anyhow::Error| FinishError {
@@ -3534,7 +3595,14 @@ pub(crate) async fn finish(
     let cache = crate::gc::cache_dirs_in(&repo).await;
     let mut exclude = vec![HANDOFF_FILE];
     exclude.extend(cache.iter().map(String::as_str));
-    repo.commit_all(&branch, &message, true, &exclude)
+    // A sandboxed worker's hooks and index run under its profile, held
+    // in memory from the spec, for this commit too (AB-87, decision 5).
+    let committer = match sandbox {
+        Some(p) => repo.clone().with_sandbox(p),
+        None => repo.clone(),
+    };
+    committer
+        .commit_all(&branch, &message, true, &exclude)
         .await
         .map_err(before)?;
     let tip = repo.head().await.map_err(before)?;

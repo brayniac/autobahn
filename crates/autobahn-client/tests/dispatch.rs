@@ -7032,3 +7032,109 @@ async fn the_maintain_live_backend_bounds_its_read_of_tasks() {
         assert!(format!("{err:#}").contains(want), "{err:#}");
     }
 }
+
+/// What a sandboxed worker records about its own reach (AB-87). It commits
+/// the record, so the test reads it from the pushed branch.
+#[cfg(target_os = "macos")]
+const SANDBOXED: &str = r#"
+state="$AUTOBAHN_STATE_DIR"
+{
+  if cat "$state/sandbox-selftest/canary/c" >/dev/null 2>&1; then echo "canary read"; else echo "canary denied"; fi
+  if : > "$state/written-by-worker" 2>/dev/null; then echo "state written"; else echo "state denied"; fi
+  gcloud config list >/dev/null 2>&1; echo "gcloud exit $?"
+  sh -c 'aws sts get-caller-identity' >/dev/null 2>&1; echo "aws exit $?"
+  case "$CLOUDSDK_CONFIG" in
+    */sandbox/empty/*) echo "CLOUDSDK_CONFIG under sandbox: yes" ;;
+    *) echo "CLOUDSDK_CONFIG under sandbox: no" ;;
+  esac
+  echo "sandbox set: $([ -n "$AUTOBAHN_SANDBOX" ] && echo yes || echo no)"
+  if git update-ref refs/heads/main HEAD 2>/dev/null; then echo "main moved"; else echo "main denied"; fi
+  job="$AUTOBAHN_WORKER"
+  wt="/private/tmp/claude-$(/usr/bin/id -u)/$job/$job-x"
+  if git worktree add -q -b "$job-x" "$wt" 2>/dev/null; then echo "worktree made"; fi
+  if git branch "$job-b" 2>/dev/null; then echo "branch made"; fi
+} > probe.txt
+git add probe.txt && git commit -q -m "probe"
+echo left > left.txt
+printf '## Goal\nprobe\n' > "$AUTOBAHN_HANDOFF_PATH"
+"#;
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_isolated_worker_runs_sandboxed_and_still_hands_off() {
+    let s = setup().await;
+    let probe = script(&s, "sandboxed.sh", SANDBOXED);
+    let mut cfg = Config::default();
+    cfg.workers.insert("pi-local".into(), worker(&probe));
+    cfg.isolation.enabled = true;
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let state = s.tmp.path().join("state");
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        state.clone(),
+        env,
+        Some("box".into()),
+        opts(None),
+    );
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let probe = git(&s.remote, &["show", "refs/heads/task/web-1:probe.txt"]);
+    for want in [
+        "canary denied",
+        "state denied",
+        "gcloud exit 126",
+        "aws exit 126",
+        "CLOUDSDK_CONFIG under sandbox: yes",
+        "sandbox set: yes",
+        "main denied",
+        "worktree made",
+        "branch made",
+    ] {
+        assert!(probe.contains(want), "{want:?} not in\n{probe}");
+    }
+    assert!(!state.join("written-by-worker").exists());
+    // The supervisor's commit of what the worker left ran under the
+    // profile and was pushed.
+    let files = git(
+        &s.remote,
+        &["ls-tree", "--name-only", "refs/heads/task/web-1"],
+    );
+    assert!(files.contains("left.txt"), "{files}");
+    // The job's end removed its scratch directory, the worktree in it and
+    // its `<job id>-*` branches.
+    let uid = unsafe { libc::getuid() };
+    assert!(!PathBuf::from(format!("/private/tmp/claude-{uid}/{}", job.id)).exists());
+    let left = git(&s.repo, &["branch", "--list", &format!("{}-*", job.id)]);
+    assert_eq!(left, "", "{left}");
+    let wts = git(&s.repo, &["worktree", "list"]);
+    assert!(!wts.contains(&format!("{}-x", job.id)), "{wts}");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_codex_worker_is_refused_when_isolation_is_on() {
+    let s = setup().await;
+    let probe = script(&s, "w.sh", "exit 0");
+    let mut w = worker(&probe);
+    w.agent = "codex".into();
+    let mut cfg = Config::default();
+    cfg.workers.insert("cx".into(), w);
+    cfg.isolation.enabled = true;
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        s.tmp.path().join("state"),
+        env,
+        Some("box".into()),
+        opts(None),
+    );
+    let err = d.dispatch("WEB-1", "cx", &s.repo).await.unwrap_err();
+    assert!(format!("{err:#}").contains("codex"), "{err:#}");
+    let t = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(t.task.lease_holder, None);
+}
