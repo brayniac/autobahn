@@ -1,0 +1,1137 @@
+//! Jobs dispatched with a factory role (docs/design.md, "Tokens and
+//! authorization by role", and the test list of "Rollout", stage 1): the
+//! job's tokens, its MCP file, the refusals before the claim, the worker's
+//! fixed environment, and the lease of another job of the same actor.
+
+use super::*;
+use autobahn_client::dispatch::JobOptions;
+use autobahn_client::roles::{self, JobAuth};
+use autobahn_client::service;
+use autobahn_client::tracker::RetryPolicy;
+use autobahn_server::model::Role;
+
+/// A role worker: copies the MCP file it was started with and its
+/// environment into the job directory, then runs the test's script.
+const SEEN: &str = r#"
+cp "$3" "$AUTOBAHN_JOB_DIR/mcp-seen.json"
+env > "$AUTOBAHN_JOB_DIR/env"
+"#;
+
+struct Roles {
+    s: Setup,
+    /// The long-lived token of alice/integrator.
+    role_token: String,
+}
+
+async fn roles_on(clock: Clock) -> Roles {
+    let s = setup_with_clock(clock).await;
+    let (_, role_token) = s
+        .svc
+        .create_role_token("alice", Some("integrator"), "", Role::Integrator)
+        .await
+        .unwrap();
+    Roles { s, role_token }
+}
+
+fn integrator() -> JobOptions {
+    JobOptions {
+        role: Some("integrator".into()),
+        ..Default::default()
+    }
+}
+
+impl Roles {
+    /// The worker's own `--mcp-config` file: the autobahn server under
+    /// another name with a lower-case header, and autobahn-client.
+    fn mcp_file(&self) -> PathBuf {
+        let p = self.s.tmp.path().join("worker-mcp.json");
+        let v = json!({ "mcpServers": {
+            "tracker": { "type": "http", "url": format!("{}/mcp", self.s.base),
+                "headers": { "authorization": format!("Bearer {}", self.s.token) } },
+            "git-side": { "command": "/opt/bin/autobahn-client", "args": ["--agent", "claude-code"],
+                "env": { "AUTOBAHN_TOKEN": self.s.token, "AUTOBAHN_URL": self.s.base } },
+        }});
+        std::fs::write(&p, v.to_string()).unwrap();
+        p
+    }
+
+    /// A Claude Code worker running `body` after [`SEEN`].
+    fn claude(&self, body: &str) -> WorkerConfig {
+        let bin = self.s.tmp.path().join("claude");
+        write_exe::write_exe(&bin, &format!("#!/bin/sh\n{SEEN}\n{body}\n"));
+        let mcp = self.mcp_file().display().to_string();
+        WorkerConfig {
+            agent: "claude-code".into(),
+            command: vec![
+                bin.display().to_string(),
+                "--strict-mcp-config".into(),
+                "--mcp-config".into(),
+                mcp,
+                "-p".into(),
+                "--verbose".into(),
+                "{prompt}".into(),
+            ],
+            ..worker(&bin)
+        }
+    }
+
+    fn gated(&self) -> WorkerConfig {
+        self.claude(&gated_script())
+    }
+
+    /// A dispatcher with `[roles.integrator]` and its token.
+    fn d(&self, w: WorkerConfig) -> D {
+        let mut d = D::new(w);
+        d.roles.insert(
+            "integrator".into(),
+            RoleConfig {
+                token_env: Some("INTEGRATOR_TOKEN".into()),
+                extra_mcp_servers: Vec::new(),
+            },
+        );
+        d.extra_env
+            .push(("INTEGRATOR_TOKEN".into(), self.role_token.clone()));
+        d
+    }
+
+    async fn start(&self, d: &Arc<Dispatcher>, t: &str) -> String {
+        let j = d
+            .dispatch_opts(t, "pi-local", &self.s.repo, integrator())
+            .await
+            .unwrap();
+        assert_eq!(j.role.as_deref(), Some("integrator"));
+        j.id
+    }
+
+    async fn started(&self, id: &str) {
+        wait_file(&job_dir(&self.s, id).join("started"), 30).await;
+    }
+
+    fn go(&self, id: &str) {
+        std::fs::write(job_dir(&self.s, id).join("go"), "").unwrap();
+    }
+
+    /// The tokens stored in the job's control directory: the supervisor's
+    /// and the worker's.
+    fn stored(&self, id: &str) -> (String, String) {
+        let b = std::fs::read(ctl(&self.s, id).join("tokens.json")).unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        let of = |k: &str| v[k].as_str().unwrap().to_string();
+        (of("supervisor_token"), of("worker_token"))
+    }
+
+    /// (minted, still unrevoked) job tokens on the server.
+    async fn job_tokens(&self) -> (i64, i64) {
+        use sqlx::Row;
+        let r = sqlx::query(
+            "SELECT COUNT(*), COALESCE(SUM(revoked_at IS NULL), 0) FROM tokens \
+             WHERE job_id IS NOT NULL",
+        )
+        .fetch_one(self.s.svc.pool())
+        .await
+        .unwrap();
+        (r.get(0), r.get(1))
+    }
+
+    /// Wait until the job's tokens are revoked and its files are gone, which
+    /// its owner does after it wrote `done`.
+    async fn assert_revoked(&self, id: &str) {
+        let c = ctl(&self.s, id);
+        let left = || c.join("tokens.json").exists() || c.join("mcp.json").exists();
+        let t0 = std::time::Instant::now();
+        while left() || self.job_tokens().await.1 > 0 {
+            assert!(
+                t0.elapsed() < Duration::from_secs(15),
+                "files left: {}, tokens {:?}{}",
+                left(),
+                self.job_tokens().await,
+                job_report(&self.s.tmp.path().join("state"), id)
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// `task` was refused with nothing claimed, made or left valid.
+    async fn assert_untouched(&self, t: &str) {
+        let v = task(&self.s, t).await;
+        assert_eq!(v["task"]["state"], "ready");
+        assert!(
+            !v["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["kind"] == "task_claimed"),
+            "{v}"
+        );
+        let made = std::fs::read_dir(self.s.tmp.path().join("state/supervisors"))
+            .map(|d| {
+                d.flatten()
+                    .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(made, 0, "a control directory was made");
+        assert_eq!(self.job_tokens().await.1, 0, "a job token is still valid");
+    }
+
+    async fn refused(&self, d: &Arc<Dispatcher>, opts: JobOptions) -> String {
+        let e = d
+            .dispatch_opts("WEB-1", "pi-local", &self.s.repo, opts)
+            .await
+            .unwrap_err();
+        self.assert_untouched("WEB-1").await;
+        format!("{e:#}")
+    }
+}
+
+fn mode(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+async fn whoami(s: &Setup, token: &str) -> anyhow::Result<Value> {
+    Tracker::new(&s.base, token).call("whoami", json!({})).await
+}
+
+/// A role job from dispatch to its end: both tokens are the job's, the
+/// worker's MCP file holds the worker's token and no other, and nothing is
+/// left valid afterwards.
+#[tokio::test]
+async fn a_role_job_runs_under_its_own_tokens_and_revokes_them() {
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let d = r.d(r.gated()).build(s);
+    let id = r.start(&d, "WEB-1").await;
+    r.started(&id).await;
+
+    let c = ctl(s, &id);
+    assert_eq!(mode(&c.join("tokens.json")), 0o600);
+    assert_eq!(mode(&c.join("mcp.json")), 0o600);
+    let st = state(s, &id);
+    assert_eq!(
+        (&st["schema"], &st["role"]),
+        (&json!(4), &json!("integrator"))
+    );
+    let t = task(s, "WEB-1").await;
+    assert_eq!(t["task"]["lease_session_id"], json!(id));
+    assert_eq!(t["task"]["lease_holder"], "alice/integrator");
+
+    // The file the worker was started with.
+    let (sup, wt) = r.stored(&id);
+    let seen = std::fs::read_to_string(job_dir(s, &id).join("mcp-seen.json")).unwrap();
+    let v: Value = serde_json::from_str(&seen).unwrap();
+    assert_eq!(
+        v["mcpServers"]["tracker"]["headers"],
+        json!({ "Authorization": format!("Bearer {wt}") })
+    );
+    assert_eq!(
+        v["mcpServers"]["git-side"]["env"]["AUTOBAHN_TOKEN"],
+        json!(wt)
+    );
+    for other in [&s.token, &sup, &r.role_token] {
+        assert!(!seen.contains(other.as_str()));
+    }
+    for f in ["spec.json", "state.json"] {
+        let text = std::fs::read_to_string(c.join(f)).unwrap();
+        for tok in [&s.token, &sup, &wt, &r.role_token] {
+            assert!(!text.contains(tok.as_str()), "a token in {f}");
+        }
+    }
+    let env = std::fs::read_to_string(job_dir(s, &id).join("env")).unwrap();
+    assert!(!env.contains(&r.role_token) && !env.contains(&s.token));
+
+    // What the worker's agent reports about itself.
+    let me = whoami(s, &wt).await.unwrap();
+    assert_eq!(me["actor"]["job_id"], json!(id));
+    assert_eq!(me["actor"]["job_side"], "worker");
+    assert_eq!(me["actor"]["role"], "integrator");
+
+    r.go(&id);
+    let j = wait_done(&d, &id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
+    r.assert_revoked(&id).await;
+    assert_eq!(r.job_tokens().await, (2, 0));
+    let t = task(s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "review");
+    let a = attempts(s, "WEB-1").await;
+    assert_eq!(a.len(), 1);
+    assert_eq!(a[0].job_id.as_deref(), Some(id.as_str()));
+    let e = whoami(s, &wt).await.unwrap_err();
+    assert!(autobahn_client::tracker::is_unauthorized(&e), "{e:#}");
+}
+
+/// Dispatch with a role is refused before the claim, and before anything is
+/// minted, when the role has no token or the worker cannot be given one.
+#[tokio::test]
+async fn a_role_is_refused_before_the_claim() {
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+
+    let none = D::new(r.gated()).build(s);
+    let e = r.refused(&none, integrator()).await;
+    assert!(e.contains("no [roles.integrator]"), "{e}");
+
+    let mut d = r.d(r.gated());
+    d.roles.get_mut("integrator").unwrap().token_env = None;
+    let e = r.refused(&d.build(s), integrator()).await;
+    assert!(e.contains("sets no token_env"), "{e}");
+
+    for value in [None, Some("")] {
+        let mut d = r.d(r.gated());
+        d.extra_env.clear();
+        if let Some(v) = value {
+            d.extra_env.push(("INTEGRATOR_TOKEN".into(), v.into()));
+        }
+        let e = r.refused(&d.build(s), integrator()).await;
+        assert!(e.contains("INTEGRATOR_TOKEN is not set"), "{e}");
+    }
+
+    for agent in ["codex", "pi", "antigravity"] {
+        let w = WorkerConfig {
+            agent: agent.into(),
+            ..r.gated()
+        };
+        let e = r.refused(&r.d(w).build(s), integrator()).await;
+        assert!(e.contains("only a claude-code worker"), "{e}");
+    }
+
+    for var in ["WORKER_TOKEN", "INTEGRATOR_TOKEN"] {
+        let w = WorkerConfig {
+            env: vec![var.into()],
+            ..r.gated()
+        };
+        let e = r.refused(&r.d(w).build(s), integrator()).await;
+        assert!(e.contains(&format!("its env passes {var}")), "{e}");
+    }
+
+    // A value the client holds as a token, reaching the worker another way.
+    let f = s.tmp.path().join("fixed-value");
+    std::fs::write(&f, format!("x{}\n", s.token)).unwrap();
+    let mut w = r.gated();
+    w.set_env_from_file.insert("LAB_KEY".into(), f);
+    let e = r.refused(&r.d(w).build(s), integrator()).await;
+    assert!(e.contains("LAB_KEY") && !e.contains(&s.token), "{e}");
+    let mut w = r.gated();
+    w.set_env
+        .insert("LAB_KEY".into(), "own-token-0123456789".into());
+    let mut d = r.d(w);
+    d.own_token = Some("own-token-0123456789".into());
+    let e = r.refused(&d.build(s), integrator()).await;
+    assert!(e.contains("LAB_KEY") && !e.contains("0123456789"), "{e}");
+
+    assert_eq!(r.job_tokens().await.0, 0, "something was minted");
+}
+
+/// The role's token is another role's, or a job with no role would run under
+/// a role's token.
+#[tokio::test]
+async fn a_job_whose_actor_has_another_role_is_refused() {
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let mut d = r.d(r.gated());
+    let table = d.roles.remove("integrator").unwrap();
+    d.roles.insert("auditor".into(), table);
+    let opts = JobOptions {
+        role: Some("auditor".into()),
+        ..Default::default()
+    };
+    let e = r.refused(&d.build(s), opts).await;
+    assert!(
+        e.contains("role auditor") && e.contains("role integrator"),
+        "{e}"
+    );
+    assert_eq!(r.job_tokens().await, (2, 0));
+
+    let mut d = D::new(r.gated());
+    d.extra_env
+        .push(("WORKER_TOKEN".into(), r.role_token.clone()));
+    let e = r.refused(&d.build(s), JobOptions::default()).await;
+    assert!(e.contains("has role integrator"), "{e}");
+}
+
+/// An attempt group takes no role.
+#[tokio::test]
+async fn a_group_dispatch_with_a_role_is_refused() {
+    let r = roles_on(Clock::System).await;
+    let mut c = McpProc::start(&r.s, &client_toml(&r.s)).await;
+    for args in [
+        json!({ "task": "WEB-1", "workers": ["pi-local", "pi-local"], "role": "integrator" }),
+        json!({ "task": "WEB-1", "group": "g6b20d219-76631-34-7259dacc", "role": "integrator" }),
+    ] {
+        let v = c.call_raw("dispatch", args).await;
+        assert_eq!(v["isError"], true, "{v}");
+        assert!(v.to_string().contains("takes no role"), "{v}");
+    }
+    r.assert_untouched("WEB-1").await;
+    c.stdin = None;
+    let _ = c.child.wait().await;
+}
+
+/// A server that lists no `mint_job_token` gets no other call.
+#[tokio::test]
+async fn a_server_without_job_tokens_refuses_a_role() {
+    use axum::Json;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let mut r = roles_on(Clock::System).await;
+    let calls: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let seen = calls.clone();
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |Json(q): Json<Value>| async move {
+            let method = q["method"].as_str().unwrap_or_default().to_string();
+            seen.lock().unwrap().push(method.clone());
+            let result = match method.as_str() {
+                "initialize" => json!({
+                    "protocolVersion": q["params"]["protocolVersion"],
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": "old", "version": "0.1.34" },
+                }),
+                "tools/list" => json!({ "tools": [
+                    { "name": "claim_task", "inputSchema": { "type": "object" } }
+                ]}),
+                _ => return StatusCode::ACCEPTED.into_response(),
+            };
+            Json(json!({ "jsonrpc": "2.0", "id": q["id"], "result": result })).into_response()
+        }),
+    );
+    let old = ServerThread::start(app);
+    r.s.base = old.base.clone();
+    let d = r.d(r.gated()).build(&r.s);
+    let e = r.refused(&d, integrator()).await;
+    assert!(e.contains("no mint_job_token tool"), "{e}");
+    let calls = calls.lock().unwrap();
+    assert!(calls.contains(&"tools/list".to_string()), "{calls:?}");
+    assert!(!calls.contains(&"tools/call".to_string()), "{calls:?}");
+}
+
+/// The claim fails after the tokens were minted: they are revoked, and no
+/// file of the job is left.
+#[tokio::test]
+async fn a_failed_claim_revokes_the_tokens() {
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let pause = s.tmp.path().join("claim");
+    let mut d = r.d(r.gated());
+    d.dhooks.pause_before_claim = Some(pause.clone());
+    let d = d.build(s);
+    let (d2, repo) = (d.clone(), s.repo.clone());
+    let run = tokio::spawn(async move {
+        d2.dispatch_opts("WEB-1", "pi-local", &repo, integrator())
+            .await
+    });
+    wait_file(&pause.with_extension("paused"), 30).await;
+    assert_eq!(r.job_tokens().await, (2, 2));
+    let _: Value = other_tracker(s)
+        .call("claim_task", json!({ "task": "WEB-1" }))
+        .await
+        .unwrap();
+    std::fs::write(&pause, "").unwrap();
+    let e = run.await.unwrap().unwrap_err();
+    assert!(format!("{e:#}").contains("alice/other"), "{e:#}");
+    assert_eq!(r.job_tokens().await, (2, 0));
+    for dir in ["state/supervisors", "state/jobs"] {
+        let left: Vec<_> = std::fs::read_dir(s.tmp.path().join(dir))
+            .map(|d| d.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        assert!(left.is_empty(), "{dir}: {left:?}");
+    }
+}
+
+/// Move the expiry of every job's tokens into the past.
+async fn expire_tokens(s: &Setup) {
+    sqlx_exec(
+        s,
+        "UPDATE tokens SET expires_at = 1 WHERE job_id IS NOT NULL",
+    )
+    .await;
+}
+
+async fn revoke_tokens(s: &Setup) {
+    sqlx_exec(
+        s,
+        "UPDATE tokens SET revoked_at = 1 WHERE job_id IS NOT NULL",
+    )
+    .await;
+}
+
+/// A role job whose supervisor was killed is finished by the next client,
+/// whatever is left of its tokens, and nothing stays valid.
+#[tokio::test]
+async fn a_dead_role_job_is_recovered_with_what_is_left_of_its_tokens() {
+    for case in ["stored", "expired", "revoked", "files gone"] {
+        eprintln!("case: {case}");
+        let r = roles_on(Clock::System).await;
+        let s = &r.s;
+        let d = r.d(r.gated()).build(s);
+        let id = r.start(&d, "WEB-1").await;
+        kill_supervisor_and_finish(s, &id).await;
+        let mut d2 = r.d(r.gated());
+        match case {
+            // The stored token is enough while it is valid.
+            "stored" => d2.extra_env.clear(),
+            "expired" => expire_tokens(s).await,
+            "revoked" => revoke_tokens(s).await,
+            _ => {
+                revoke_tokens(s).await;
+                for f in ["tokens.json", "mcp.json"] {
+                    std::fs::remove_file(ctl(s, &id).join(f)).unwrap();
+                }
+            }
+        }
+        let d2 = d2.build(s);
+        d2.recover_dead_jobs().await;
+        let j = wait_done(&d2, &id, 60).await;
+        assert_eq!(j.end.as_deref(), Some("supervisor_lost"), "{case}: {j:?}");
+        assert_eq!(task(s, "WEB-1").await["task"]["state"], "review", "{case}");
+        assert_eq!(attempts(s, "WEB-1").await.len(), 1, "{case}");
+        r.assert_revoked(&id).await;
+        let minted = r.job_tokens().await.0;
+        match case {
+            "stored" => assert_eq!(minted, 2, "{case}"),
+            // The worker token was only expired, so it was kept.
+            "expired" => assert_eq!(minted, 3, "{case}"),
+            _ => assert_eq!(minted, 4, "{case}"),
+        }
+    }
+}
+
+/// With neither the job's files nor the role's token a client leaves a dead
+/// role job alone, though it has the worker's own token.
+#[tokio::test]
+async fn a_dead_role_job_waits_for_a_client_with_the_roles_token() {
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let d = r.d(r.gated()).build(s);
+    let id = r.start(&d, "WEB-1").await;
+    kill_supervisor_and_finish(s, &id).await;
+    std::fs::remove_file(ctl(s, &id).join("tokens.json")).unwrap();
+    let mut without = r.d(r.gated());
+    without.extra_env.clear();
+    let without = without.build(s);
+    assert_eq!(
+        without.recover_dead_jobs_with_tokens().await,
+        std::slice::from_ref(&id)
+    );
+    without.recover_dead_jobs().await;
+    without.job(&id).await.unwrap();
+    let j = without.job(&id).await.unwrap();
+    assert_eq!(state(s, &id)["phase"], "running");
+    assert_eq!(task(s, "WEB-1").await["task"]["state"], "in_progress");
+    // The reason is in the job's warnings, once however often it is looked at.
+    let why = |w: &String| w.contains("not recovered") && w.contains("role integrator");
+    assert_eq!(j.warnings.iter().filter(|w| why(w)).count(), 1, "{j:?}");
+
+    let d2 = r.d(r.gated()).build(s);
+    assert!(d2.recover_dead_jobs_with_tokens().await.is_empty());
+    wait_done(&d2, &id, 60).await;
+    assert_eq!(task(s, "WEB-1").await["task"]["state"], "review");
+    r.assert_revoked(&id).await;
+}
+
+/// A dead role job that no client can recover ends when it is canceled, with
+/// its task left leased.
+#[tokio::test]
+async fn an_unrecoverable_role_job_can_be_canceled() {
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let d = r.d(r.gated()).build(s);
+    let id = r.start(&d, "WEB-1").await;
+    kill_supervisor_and_finish(s, &id).await;
+    std::fs::remove_file(ctl(s, &id).join("tokens.json")).unwrap();
+    let mut without = r.d(r.gated());
+    without.extra_env.clear();
+    let without = without.build(s);
+    without.recover_dead_jobs().await;
+    let j = without.cancel(&id).await.unwrap();
+    assert_eq!(state(s, &id)["phase"], "done");
+    let e = j.error.unwrap_or_default();
+    assert!(e.contains("canceled") && e.contains("stays leased"), "{e}");
+    assert_eq!(task(s, "WEB-1").await["task"]["state"], "in_progress");
+}
+
+/// Canceling a dead role job that no client can recover kills its worker if
+/// it is still running. A live worker could otherwise keep its lease and
+/// token alive with `log_progress` after the job's slot is freed.
+#[tokio::test]
+async fn canceling_an_unrecoverable_role_job_kills_its_live_worker() {
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let d = r.d(r.gated()).build(s);
+    let id = r.start(&d, "WEB-1").await;
+    kill_supervisor(s, &id).await;
+    let wp = worker_pid(s, &id);
+    std::fs::remove_file(ctl(s, &id).join("tokens.json")).unwrap();
+    let mut without = r.d(r.gated());
+    without.extra_env.clear();
+    let without = without.build(s);
+    without.recover_dead_jobs().await;
+    assert!(!gone(wp), "the gated worker exited before the cancel");
+    let j = without.cancel(&id).await.unwrap();
+    assert_eq!(state(s, &id)["phase"], "done", "{j:?}");
+    assert!(wait_gone(wp, 10).await, "the worker outlived the cancel");
+}
+
+/// A kept release and attempt of a role job are completed with its stored
+/// token, or through a new one once that was refused; the tokens are revoked
+/// only then.
+#[tokio::test]
+async fn a_kept_release_of_a_role_job_completes_through_a_new_token() {
+    for case in ["expired", "revoked"] {
+        eprintln!("case: {case}");
+        let mut r = roles_on(Clock::System).await;
+        let proxy = behind_proxy(&mut r.s).await;
+        let s = &r.s;
+        let mut d = r.d(r.gated());
+        d.hooks.retry_first_delay_ms = Some(50);
+        d.hooks.retry_budget_ms = Some(500);
+        d.hooks.stage1_keep_release = true;
+        let d = d.build(s);
+        let id = r.start(&d, "WEB-1").await;
+        r.started(&id).await;
+        proxy.stop().await;
+        r.go(&id);
+        wait_done(&d, &id, 60).await;
+        let c = ctl(s, &id);
+        // Under names a client from before roles does not read: one would
+        // send them with the worker's own token and set them aside.
+        assert!(c.join("role-release.pending.json").is_file());
+        assert!(c.join("role-attempt.pending.json").is_file());
+        assert!(!c.join("release.pending.json").exists());
+        assert!(!c.join("attempt.pending.json").exists());
+        proxy.restart().await;
+        let before = r.stored(&id);
+        match case {
+            "expired" => expire_tokens(s).await,
+            _ => revoke_tokens(s).await,
+        }
+        // Without the role's token the release is kept, not set aside.
+        let mut without = r.d(r.gated());
+        without.extra_env.clear();
+        assert!(without.build(s).resume_pending_releases().await.is_empty());
+        assert!(c.join("role-release.pending.json").is_file(), "{case}");
+
+        let d2 = r.d(r.gated()).build(s);
+        // The supervisor may still hold its lock just after `done`.
+        let t0 = std::time::Instant::now();
+        while d2.resume_pending_releases().await.is_empty() {
+            assert!(
+                t0.elapsed() < Duration::from_secs(15),
+                "{case}: not completed"
+            );
+        }
+        assert_ne!(r.stored(&id).0, before.0, "{case}: no new token");
+        // The attempt still needs the tokens.
+        let policy = d2.running_resume_policy();
+        d2.revoke_finished_jobs(policy).await;
+        assert!(c.join("tokens.json").exists());
+        assert_eq!(d2.resume_pending_attempts().await.len(), 1, "{case}");
+        assert_eq!(task(s, "WEB-1").await["task"]["state"], "review");
+        assert_eq!(
+            attempts(s, "WEB-1").await[0].recorded_by,
+            "alice/integrator"
+        );
+        d2.revoke_finished_jobs(policy).await;
+        assert!(!c.join("tokens.json").exists() && !c.join("mcp.json").exists());
+        assert_eq!(r.job_tokens().await.1, 0, "{case}");
+    }
+}
+
+/// A job that waits in its worker's queue for longer than its tokens were
+/// first valid keeps them, because each renewal of the lease extends them.
+#[tokio::test]
+async fn a_long_queued_role_job_keeps_its_tokens() {
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let clock = Clock::manual(start.as_millis() as i64);
+    let r = roles_on(clock.clone()).await;
+    let s = &r.s;
+    let mut w = r.gated();
+    w.max_jobs = Some(1);
+    let mut d = r.d(w);
+    d.hooks.renew_every_ms = Some(200);
+    let d = d.build(s);
+    let a = r.start(&d, "WEB-1").await;
+    r.started(&a).await;
+    let b = r.start(&d, "WEB-2").await;
+    assert_eq!(state(s, &b)["phase"], "queued");
+    let tokens = r.stored(&b);
+    let renewals = async |t: &str| {
+        let v = task(s, t).await;
+        let h = v["history"].as_array().unwrap();
+        h.iter().filter(|e| e["kind"] == "progress").count()
+    };
+    // The claim's lease is 60 minutes; five steps of 25 pass it twice.
+    for _ in 0..5 {
+        clock.advance(25 * 60 * 1000);
+        for t in ["WEB-1", "WEB-2"] {
+            let n = renewals(t).await;
+            let t0 = std::time::Instant::now();
+            while renewals(t).await < n + 2 {
+                assert!(t0.elapsed() < Duration::from_secs(20), "{t} is not renewed");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    }
+    r.go(&a);
+    wait_done(&d, &a, 60).await;
+    r.started(&b).await;
+    assert_eq!(r.stored(&b), tokens, "a token was replaced");
+    let me = whoami(s, &tokens.1).await.unwrap();
+    assert_eq!(me["actor"]["job_id"], json!(b));
+    r.go(&b);
+    let j = wait_done(&d, &b, 60).await;
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
+    r.assert_revoked(&b).await;
+    assert_eq!(r.job_tokens().await, (4, 0));
+}
+
+/// A job canceled while queued, with a role or without, gives its task back,
+/// and a role job's tokens are revoked.
+#[tokio::test]
+async fn a_job_canceled_while_queued_releases_its_task() {
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let mut w = r.gated();
+    w.max_jobs = Some(1);
+    let d = r.d(w).build(s);
+    let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap().id;
+    r.started(&a).await;
+    for (t, opts) in [("WEB-2", integrator()), ("WEB-3", JobOptions::default())] {
+        let j = d.dispatch_opts(t, "pi-local", &s.repo, opts).await.unwrap();
+        assert_eq!(j.phase.as_deref(), Some("queued"));
+        let j = d.cancel(&j.id).await.unwrap();
+        assert_eq!(j.end.as_deref(), Some("canceled"), "{j:?}");
+        let v = task(s, t).await;
+        assert_eq!(v["task"]["state"], "ready", "{v}");
+        assert_eq!(v["task"]["lease_holder"], Value::Null);
+        r.assert_revoked(&j.id).await;
+    }
+    r.go(&a);
+    wait_done(&d, &a, 60).await;
+}
+
+/// `set_env` and `set_env_from_file` reach the worker, with a role and
+/// without, and are in no file of the job. A file that cannot be read
+/// refuses the dispatch before the claim.
+#[tokio::test]
+async fn fixed_values_reach_the_worker_and_no_job_file() {
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let dir = |n: &str| {
+        let p = s.tmp.path().join(n);
+        std::fs::create_dir_all(&p).unwrap();
+        p.display().to_string()
+    };
+    let (home, profile) = (dir("fixed-home"), dir("fixed-profile"));
+    let file = s.tmp.path().join("oauth");
+    std::fs::write(&file, "value-from-the-file\n").unwrap();
+    let mut w = r.gated();
+    w.set_env = BTreeMap::from([
+        ("HOME".into(), home.clone()),
+        ("CLAUDE_CONFIG_DIR".into(), profile.clone()),
+        ("WAIT_MS".into(), "literal-value-600000".into()),
+        ("CARGO_TARGET_DIR".into(), "/fixed/target".into()),
+    ]);
+    w.set_env_from_file = BTreeMap::from([("CLAUDE_CODE_OAUTH_TOKEN".into(), file.clone())]);
+    let d = r.d(w.clone()).build(s);
+    for (t, opts) in [("WEB-1", integrator()), ("WEB-2", JobOptions::default())] {
+        let id = d
+            .dispatch_opts(t, "pi-local", &s.repo, opts)
+            .await
+            .unwrap()
+            .id;
+        r.started(&id).await;
+        let env = std::fs::read_to_string(job_dir(s, &id).join("env")).unwrap();
+        for want in [
+            format!("HOME={home}"),
+            format!("CLAUDE_CONFIG_DIR={profile}"),
+            "WAIT_MS=literal-value-600000".into(),
+            "CARGO_TARGET_DIR=/fixed/target".into(),
+            "CLAUDE_CODE_OAUTH_TOKEN=value-from-the-file".into(),
+            format!("AUTOBAHN_WORKER={id}"),
+        ] {
+            assert!(env.lines().any(|l| l == want), "{want} missing from\n{env}");
+        }
+        for f in std::fs::read_dir(ctl(s, &id)).unwrap().flatten() {
+            let text = String::from_utf8_lossy(&std::fs::read(f.path()).unwrap()).to_string();
+            for secret in ["set_env", "literal-value", "value-from-the-file"] {
+                assert!(!text.contains(secret), "{secret} in {:?}", f.path());
+            }
+        }
+        r.go(&id);
+        wait_done(&d, &id, 60).await;
+    }
+
+    std::fs::remove_file(&file).unwrap();
+    for opts in [integrator(), JobOptions::default()] {
+        let e = d
+            .dispatch_opts("WEB-3", "pi-local", &s.repo, opts)
+            .await
+            .unwrap_err();
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("CLAUDE_CODE_OAUTH_TOKEN") && e.contains("oauth"),
+            "{e}"
+        );
+    }
+    let v = task(s, "WEB-3").await;
+    assert_eq!(v["task"]["state"], "ready");
+    assert!(!v.to_string().contains("task_claimed"), "{v}");
+}
+
+fn session_client(s: &Setup) -> autobahn_client::Client {
+    autobahn_client::Client {
+        tracker: worker_tracker(s),
+        agent: "claude-code".into(),
+        default_dir: s.repo.clone(),
+        machine: None,
+        state_dir: None,
+    }
+}
+
+/// `checkpoint` by a session of the worker's own actor, on a task one of its
+/// jobs holds or held last, is refused before it commits.
+#[tokio::test]
+async fn a_checkpoint_on_a_jobs_task_commits_nothing() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let id = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap().id;
+    wait_file(&job_dir(&s, &id).join("started"), 30).await;
+    git(&s.repo, &["switch", "-q", "-c", "task/other"]);
+    std::fs::write(s.repo.join("README.md"), "changed\n").unwrap();
+    let head = git(&s.repo, &["rev-parse", "HEAD"]);
+    let refused = async |what: &str| {
+        let e = session_client(&s)
+            .checkpoint(autobahn_client::CheckpointArgs {
+                task: "WEB-1".into(),
+                body: "## Goal\nx\n".into(),
+                session_id: Some("0b8f6d1e-1111-4222-8333-444455556666".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        let e = format!("{e:#}");
+        assert!(
+            e.contains("nothing committed") && e.contains(&id),
+            "{what}: {e}"
+        );
+        assert_eq!(git(&s.repo, &["rev-parse", "HEAD"]), head, "{what}");
+        assert!(
+            !git(&s.repo, &["status", "--porcelain"]).is_empty(),
+            "{what}"
+        );
+        assert!(!branch_on_remote(&s, "task/other"), "{what}");
+    };
+    refused("while the job runs").await;
+    std::fs::write(job_dir(&s, &id).join("go"), "").unwrap();
+    wait_done(&d, &id, 60).await;
+    refused("after the job").await;
+}
+
+/// The periodic renewal finds the lease lost when the task it returns is
+/// leased to another session of the worker's actor.
+#[tokio::test]
+async fn a_renewal_that_returns_another_sessions_lease_finds_it_lost() {
+    let s = setup().await;
+    let mut d = D::new(gated(&s));
+    d.hooks.renew_every_ms = Some(200);
+    let d = d.build(&s);
+    let id = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap().id;
+    wait_file(&job_dir(&s, &id).join("started"), 30).await;
+    // A server without the column's value (0.1.34 omits it) loses nothing.
+    leases_without_session(&s).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(state(&s, &id)["lease_lost"], Value::Null);
+    sqlx_exec(
+        &s,
+        "UPDATE tasks SET lease_session_id = '19a2b3c4-100-1-0a1b2c3d' \
+         WHERE lease_actor_id IS NOT NULL",
+    )
+    .await;
+    let t0 = std::time::Instant::now();
+    while state(&s, &id)["lease_lost"].is_null() {
+        assert!(t0.elapsed() < Duration::from_secs(20), "not found lost");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(state(&s, &id)["phase"], "running");
+    std::fs::write(job_dir(&s, &id).join("go"), "").unwrap();
+    wait_done(&d, &id, 60).await;
+    assert_eq!(task(&s, "WEB-1").await["task"]["state"], "in_progress");
+}
+
+// Tests that each fail when one guard is removed (the mutation list in
+// docs/journal/2026-12-21-role-dispatch-client.md).
+
+/// A job id no dispatch made, for the tests that mint directly.
+const JOB: &str = "19a2b3c4-100-1-0a1b2c3d";
+
+impl Roles {
+    fn minter(&self) -> Tracker {
+        Tracker::new(&self.s.base, &self.role_token)
+    }
+
+    /// A private directory to keep a job's token files in.
+    fn ctl_dir(&self, name: &str) -> PathBuf {
+        let p = self.s.tmp.path().join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+}
+
+/// The first response of a mint was lost, so the server returns no worker
+/// token to the next one: the client revokes what the lost try made and mints
+/// again, and only the pair it returns is valid.
+#[tokio::test]
+async fn a_mint_whose_first_response_was_lost_is_made_again() {
+    let r = roles_on(Clock::System).await;
+    let role = r.minter();
+    let lost: Value = role
+        .call("mint_job_token", json!({ "task": "WEB-1", "job": JOB }))
+        .await
+        .unwrap();
+    assert!(lost["worker_token"].is_string());
+    let t = roles::mint(&role, "WEB-1", JOB).await.unwrap();
+    assert_eq!(r.job_tokens().await.1, 2);
+    let wt = t.worker_token.unwrap();
+    for (token, side) in [(&wt, "worker"), (&t.supervisor_token, "supervisor")] {
+        let who = whoami(&r.s, token).await.unwrap();
+        assert_eq!(who["actor"]["job_id"], JOB);
+        assert_eq!(who["actor"]["job_side"], side);
+    }
+}
+
+/// A revocation that gets no answer keeps the files for a later try; one
+/// that is answered removes them.
+#[tokio::test]
+async fn a_revocation_without_an_answer_keeps_the_files() {
+    let r = roles_on(Clock::System).await;
+    let t = roles::mint(&r.minter(), "WEB-1", JOB).await.unwrap();
+    let ctl = r.ctl_dir("ctl-revoke");
+    roles::write_tokens(&ctl, &t).unwrap();
+    std::fs::write(ctl.join(roles::MCP_FILE), "{}").unwrap();
+    let auth = JobAuth {
+        token: Some(t.supervisor_token.clone()),
+        role_token: Some(r.role_token.clone()),
+    };
+    let left = |c: &Path| c.join(roles::TOKENS_FILE).exists() || c.join(roles::MCP_FILE).exists();
+    let policy = RetryPolicy::INTERACTIVE;
+    // Nothing listens on the discard port.
+    assert!(!roles::revoke("http://127.0.0.1:9", &auth, policy, JOB, &ctl, None).await);
+    assert!(ctl.join(roles::TOKENS_FILE).exists() && ctl.join(roles::MCP_FILE).exists());
+    assert_eq!(r.job_tokens().await.1, 2);
+    assert!(roles::revoke(&r.s.base, &auth, policy, JOB, &ctl, None).await);
+    assert!(!left(&ctl));
+    assert_eq!(r.job_tokens().await.1, 0);
+}
+
+/// Another process replaced the job's supervisor token and stored the new
+/// one: a tracker that still sends the old one takes the stored one on the
+/// 401, and mints nothing.
+#[tokio::test]
+async fn a_replaced_token_is_taken_from_the_file_before_minting() {
+    let r = roles_on(Clock::System).await;
+    let role = r.minter();
+    let old = roles::mint(&role, "WEB-1", JOB).await.unwrap();
+    let new: Value = role
+        .call("mint_job_token", json!({ "task": "WEB-1", "job": JOB }))
+        .await
+        .unwrap();
+    let new = new["supervisor_token"].as_str().unwrap().to_string();
+    let ctl = r.ctl_dir("ctl-replaced");
+    roles::write_tokens(
+        &ctl,
+        &roles::StoredTokens {
+            supervisor_token: new.clone(),
+            worker_token: old.worker_token.clone(),
+        },
+    )
+    .unwrap();
+    let minted = r.job_tokens().await.0;
+    let auth = JobAuth {
+        token: Some(old.supervisor_token.clone()),
+        role_token: Some(r.role_token.clone()),
+    };
+    let t = auth
+        .tracker(
+            &r.s.base,
+            RetryPolicy::INTERACTIVE,
+            &ctl,
+            "WEB-1",
+            JOB,
+            None,
+        )
+        .unwrap();
+    let who: Value = t.call("whoami", json!({})).await.unwrap();
+    assert_eq!(who["actor"]["job_side"], "supervisor");
+    assert_eq!(r.job_tokens().await.0, minted, "a token was minted");
+    assert_eq!(roles::read_tokens(&ctl).unwrap().supervisor_token, new);
+}
+
+/// Token files that a revocation without an answer left on a done role job
+/// are revoked by the next service pass and by a running client's pass.
+#[tokio::test]
+async fn token_files_left_on_a_done_job_are_revoked_by_a_later_pass() {
+    for pass in ["service", "client start", "running client"] {
+        eprintln!("pass: {pass}");
+        let r = roles_on(Clock::System).await;
+        let s = &r.s;
+        let d = r.d(r.gated()).build(s);
+        let id = r.start(&d, "WEB-1").await;
+        r.go(&id);
+        wait_done(&d, &id, 60).await;
+        r.assert_revoked(&id).await;
+        // What a server that did not answer the revocation leaves.
+        let t = roles::mint(&r.minter(), "WEB-1", &id).await.unwrap();
+        roles::write_tokens(&ctl(s, &id), &t).unwrap();
+        assert_eq!(r.job_tokens().await.1, 2);
+        let own = Tracker::new(&s.base, &s.token);
+        let state_dir = s.tmp.path().join("state");
+        match pass {
+            "service" => {
+                let mode = service::Mode::Service(d.running_resume_policy());
+                service::pass(&d, &state_dir, &s.base, &own, mode).await;
+            }
+            "client start" => {
+                service::pass(&d, &state_dir, &s.base, &own, service::Mode::ClientStart).await;
+            }
+            _ => {
+                let d2 = d.clone();
+                let h = tokio::spawn(async move {
+                    d2.resume_kept_releases_every(Duration::from_millis(100))
+                        .await
+                });
+                r.assert_revoked(&id).await;
+                h.abort();
+            }
+        }
+        r.assert_revoked(&id).await;
+    }
+}
+
+/// A role job's kept release, whose stored token was revoked and whose new
+/// mint the server refuses with a tool error, stays kept: the refusal is of
+/// the mint, not of the release.
+#[tokio::test]
+async fn a_refused_mint_leaves_a_kept_release_kept() {
+    let mut r = roles_on(Clock::System).await;
+    let proxy = behind_proxy(&mut r.s).await;
+    let s = &r.s;
+    let mut d = r.d(r.gated());
+    d.hooks.retry_first_delay_ms = Some(50);
+    d.hooks.retry_budget_ms = Some(500);
+    d.hooks.stage1_keep_release = true;
+    let d = d.build(s);
+    let id = r.start(&d, "WEB-1").await;
+    r.started(&id).await;
+    proxy.stop().await;
+    r.go(&id);
+    wait_done(&d, &id, 60).await;
+    let c = ctl(s, &id);
+    assert!(c.join("role-release.pending.json").is_file());
+    proxy.restart().await;
+    revoke_tokens(s).await;
+    // Tokens of the job on another task: the server refuses a mint on
+    // WEB-1 for it with a conflict.
+    let _: Value = r
+        .minter()
+        .call("mint_job_token", json!({ "task": "WEB-2", "job": id }))
+        .await
+        .unwrap();
+    let d2 = r.d(r.gated()).build(s);
+    for _ in 0..3 {
+        assert!(d2.resume_pending_releases().await.is_empty());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert!(c.join("role-release.pending.json").is_file());
+    assert!(!c.join("release.rejected.json").exists());
+    assert_eq!(task(s, "WEB-1").await["task"]["state"], "in_progress");
+}
+
+/// A job leaving its worker's queue finds the lease lost when `log_progress`
+/// returns it held for another session of the same actor.
+#[tokio::test]
+async fn a_job_leaving_the_queue_checks_the_leases_session() {
+    let s = setup().await;
+    let mut w = gated(&s);
+    w.max_jobs = Some(1);
+    let d = D::new(w).build(&s);
+    let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap().id;
+    wait_file(&job_dir(&s, &a).join("started"), 30).await;
+    let b = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
+    assert_eq!(b.phase.as_deref(), Some("queued"));
+    sqlx_exec(
+        &s,
+        "UPDATE tasks SET lease_session_id = '19a2b3c4-100-1-0a1b2c3d' \
+         WHERE number = 2",
+    )
+    .await;
+    std::fs::write(job_dir(&s, &a).join("go"), "").unwrap();
+    wait_done(&d, &a, 60).await;
+    let j = wait_done(&d, &b.id, 60).await;
+    assert!(
+        !job_dir(&s, &b.id).join("started").exists(),
+        "the worker ran: {j:?}"
+    );
+    let e = j.error.unwrap_or_default();
+    assert!(e.contains("lease"), "{e}");
+}
+
+/// A dead role job whose token files are gone, in the slot that a queued
+/// role job waits for, is recovered by that job's supervisor, which has the
+/// role's token from the dispatching client.
+#[tokio::test]
+async fn a_queued_supervisor_recovers_a_dead_role_job_with_the_roles_token() {
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let mut w = r.gated();
+    w.max_jobs = Some(1);
+    let d = r.d(w).build(s);
+    let a = r.start(&d, "WEB-1").await;
+    r.started(&a).await;
+    kill_supervisor_and_finish(s, &a).await;
+    std::fs::remove_file(ctl(s, &a).join("tokens.json")).unwrap();
+    let b = d
+        .dispatch_opts("WEB-2", "pi-local", &s.repo, integrator())
+        .await
+        .unwrap();
+    // From the state file: this test's client, which has the role's token,
+    // would recover the job itself when asked for it.
+    let st = wait_done_record(s, &a, 60).await;
+    assert_eq!(st["owner"]["kind"], "recovery", "{st}");
+    assert_eq!(task(s, "WEB-1").await["task"]["state"], "review");
+    r.started(&b.id).await;
+    r.go(&b.id);
+    wait_done(&d, &b.id, 60).await;
+    r.assert_revoked(&a).await;
+    r.assert_revoked(&b.id).await;
+}
+
+/// A live supervisor whose token the server revoked mid-run mints another
+/// and finishes the job under it.
+#[tokio::test]
+async fn a_live_supervisor_whose_token_is_revoked_mints_another() {
+    let r = roles_on(Clock::System).await;
+    let s = &r.s;
+    let d = r.d(r.gated()).build(s);
+    let id = r.start(&d, "WEB-1").await;
+    r.started(&id).await;
+    sqlx_exec(
+        s,
+        "UPDATE tokens SET revoked_at = 1 WHERE job_side = 'supervisor'",
+    )
+    .await;
+    r.go(&id);
+    wait_done(&d, &id, 60).await;
+    assert_eq!(task(s, "WEB-1").await["task"]["state"], "review");
+    assert_eq!(
+        attempts(s, "WEB-1").await[0].recorded_by,
+        "alice/integrator"
+    );
+    let j = d.job(&id).await.unwrap();
+    assert!(j.error.is_none(), "{j:?}");
+    r.assert_revoked(&id).await;
+    assert!(r.job_tokens().await.0 > 2, "no token was minted");
+}

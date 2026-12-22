@@ -100,6 +100,11 @@ pub struct Config {
     pub dispatch_policy: Option<String>,
     #[serde(default)]
     pub workers: BTreeMap<String, WorkerConfig>,
+    /// The factory roles a job can be dispatched with, by role name
+    /// (docs/design.md, "Tokens and authorization by role"). A client.toml
+    /// with this table is refused by clients from before it was added.
+    #[serde(default)]
+    pub roles: BTreeMap<String, RoleConfig>,
     /// How long job directories are kept (docs/design.md, "Job
     /// directories"). A client.toml with this table is refused by clients
     /// from before it was added.
@@ -150,6 +155,30 @@ pub struct Config {
     /// a worker's table replaces it for that worker. A client.toml with
     /// this key is refused by clients from before it was added.
     pub autobahn_mcp_servers: Option<Vec<String>>,
+}
+
+/// One `[roles.<role>]` table. `dispatch` with that role mints the job's two
+/// tokens with the role's token; the job never uses the role's token itself.
+///
+/// ```toml
+/// [roles.integrator]
+/// token_env = "AUTOBAHN_TOKEN_INTEGRATOR"
+/// extra_mcp_servers = ["systemslab"]
+/// ```
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RoleConfig {
+    /// The variable of the client's environment that holds the role's
+    /// long-lived token (`autobahn-admin token-create --role`). Without it
+    /// the role cannot be dispatched.
+    #[serde(default)]
+    pub token_env: Option<String>,
+    /// MCP servers a worker of this role may have besides autobahn and
+    /// autobahn-client, by their name in the worker's `--mcp-config` file.
+    /// Listing one states that its entry carries no tracker token. Empty by
+    /// default. Not `autobahn_mcp_servers`, which names autobahn's own.
+    #[serde(default)]
+    pub extra_mcp_servers: Vec<String>,
 }
 
 /// The MCP server names docs/agents.md registers.
@@ -543,6 +572,23 @@ pub struct WorkerConfig {
     /// base allowlist.
     #[serde(default)]
     pub env: Vec<String>,
+    /// Variables set to these literal values in the worker's environment,
+    /// after the base allowlist and `env` and before everything dispatch
+    /// sets, which replaces a value of the same name (docs/design.md, "Fixed
+    /// environment values"). A client.toml with a `set_env` must not be
+    /// readable by others. A client.toml with this key is refused by clients
+    /// from before it was added. Never written to a job's `spec.json`: the
+    /// values may be credentials.
+    #[serde(default, skip_serializing)]
+    pub set_env: BTreeMap<String, String>,
+    /// Variables set to the contents of a file, without its trailing
+    /// newline, in the same place as `set_env`. The files are read when the
+    /// task is dispatched, before the claim; one that is missing, unreadable
+    /// or not UTF-8 fails the dispatch. A client.toml with this key is
+    /// refused by clients from before it was added. Never written to a job's
+    /// `spec.json`.
+    #[serde(default, skip_serializing)]
+    pub set_env_from_file: BTreeMap<String, PathBuf>,
     /// Stop the worker after this long whatever it is doing, 1-1440.
     /// Default 240. Its earlier name, `timeout_minutes`, is accepted too,
     /// and is the name written to a job's `spec.json`, so a client from
@@ -678,12 +724,17 @@ impl Config {
         let cfg: Config =
             toml::from_str(text).with_context(|| format!("parsing {}", path.display()))?;
         #[cfg(unix)]
-        if cfg.workers.values().any(|w| w.token.is_some()) {
+        if cfg
+            .workers
+            .values()
+            .any(|w| w.token.is_some() || !w.set_env.is_empty())
+        {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(path)?.permissions().mode();
             if mode & 0o077 != 0 {
                 bail!(
-                    "{} holds tokens but is readable by others (mode {:o}); chmod 600 it",
+                    "{} holds tokens or set_env values but is readable by others (mode {:o}); \
+                     chmod 600 it",
                     path.display(),
                     mode & 0o777
                 );
@@ -701,6 +752,35 @@ impl Config {
         w.check(name, self.allow_api_billing)?;
         Ok(w)
     }
+}
+
+/// Why no worker key may set the variable `name`, if none may: dispatch owns
+/// the `AUTOBAHN_` names, and the git names would point git at another
+/// repository or replace the job's git configuration (docs/design.md, "Fixed
+/// environment values").
+fn reserved_env(name: &str) -> Option<&'static str> {
+    if name.starts_with("AUTOBAHN_") {
+        return Some("names starting with AUTOBAHN_ are set by dispatch");
+    }
+    if name.starts_with("GIT_CONFIG_") {
+        return Some("names starting with GIT_CONFIG_ carry the job's git configuration");
+    }
+    [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+    ]
+    .contains(&name)
+    .then_some("it points git away from the job's worktree")
+}
+
+/// Whether `k` can name an environment variable.
+pub(crate) fn valid_env_name(k: &str) -> bool {
+    let mut c = k.chars();
+    c.next()
+        .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+        && c.all(|x| x.is_ascii_alphanumeric() || x == '_')
 }
 
 /// Reject a value `git interpret-trailers --parse` does not read back as
@@ -770,6 +850,71 @@ impl WorkerConfig {
         }
     }
 
+    /// The names the worker's three environment keys use, with their key.
+    fn env_names(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        let pass = self.env.iter().map(|n| ("env", n.as_str()));
+        let set = self.set_env.keys().map(|n| ("set_env", n.as_str()));
+        let file = self.set_env_from_file.keys();
+        pass.chain(set)
+            .chain(file.map(|n| ("set_env_from_file", n.as_str())))
+    }
+
+    /// The rules on `env`, `set_env` and `set_env_from_file` that need only
+    /// the configuration (docs/design.md, "Fixed environment values").
+    fn check_env_names(&self, name: &str) -> Result<()> {
+        let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
+        for (key, var) in self.env_names() {
+            if let Some(why) = reserved_env(var) {
+                bail!("worker {name} has {var} in {key}, which no worker may set: {why}");
+            }
+            if key != "env" && !valid_env_name(var) {
+                bail!("worker {name}: {var:?} in {key} is not a variable name");
+            }
+            if self.billing != Billing::Api && is_billing_var(var) {
+                let how = if key == "env" { "passes" } else { "sets" };
+                bail!(
+                    "worker {name} {how} {var} through {key}, which can switch it to API billing"
+                );
+            }
+            if let Some(other) = seen.insert(var, key)
+                && other != key
+            {
+                bail!("worker {name} has {var} in both {other} and {key}; keep it in one");
+            }
+        }
+        Ok(())
+    }
+
+    /// The values `set_env` and `set_env_from_file` give the worker. Reads
+    /// the files. An error names the variable and its file, never a value.
+    pub fn fixed_env(&self, name: &str) -> Result<Vec<(String, String)>> {
+        let mut out: Vec<(String, String)> = self
+            .set_env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (k, path) in &self.set_env_from_file {
+            let text = std::fs::read(path)
+                .map_err(anyhow::Error::from)
+                .and_then(|b| String::from_utf8(b).map_err(|_| anyhow::anyhow!("not UTF-8")))
+                .with_context(|| {
+                    format!(
+                        "worker {name}: reading {} for {k} (set_env_from_file)",
+                        path.display()
+                    )
+                })?;
+            let v = text
+                .strip_suffix("\r\n")
+                .or_else(|| text.strip_suffix('\n'))
+                .unwrap_or(&text);
+            out.push((k.clone(), v.to_string()));
+        }
+        if let Some((k, _)) = out.iter().find(|(_, v)| v.contains('\0')) {
+            bail!("worker {name}: the value for {k} has a NUL byte");
+        }
+        Ok(out)
+    }
+
     /// The billing and safety policy for running this worker headless.
     pub fn check(&self, name: &str, allow_api_billing: bool) -> Result<()> {
         if !self.headless {
@@ -783,18 +928,15 @@ impl WorkerConfig {
         if self.command.is_empty() {
             bail!("worker {name} has an empty command");
         }
-        if self.billing != Billing::Api {
-            if let Some(a) = self
+        if self.billing != Billing::Api
+            && let Some(a) = self
                 .command
                 .iter()
                 .find(|a| API_BILLING_ARGS.contains(&a.as_str()))
-            {
-                bail!("worker {name} passes {a}, which forces API billing");
-            }
-            if let Some(v) = self.env.iter().find(|v| is_billing_var(v)) {
-                bail!("worker {name} passes {v} through, which can switch it to API billing");
-            }
+        {
+            bail!("worker {name} passes {a}, which forces API billing");
         }
+        self.check_env_names(name)?;
         if self.trajectory_stdout && self.trajectory_format.is_none() {
             bail!("worker {name} sets trajectory_stdout but no trajectory_format");
         }
@@ -878,6 +1020,8 @@ mod tests {
             token: Some("t".into()),
             token_env: None,
             env: vec![],
+            set_env: BTreeMap::new(),
+            set_env_from_file: BTreeMap::new(),
             max_minutes: None,
             idle_timeout_minutes: None,
             result_grace_seconds: None,
@@ -1201,6 +1345,124 @@ mod tests {
                 .unwrap(),
             "tok"
         );
+    }
+
+    /// The names no worker may set or pass, billing variables, and a name in
+    /// two keys make a worker not dispatchable, in each of the three keys.
+    #[test]
+    fn environment_names_are_checked_in_all_three_keys() {
+        let put = |key: &str, var: &str, billing: Billing| {
+            let mut w = worker();
+            w.billing = billing;
+            match key {
+                "env" => w.env.push(var.into()),
+                "set_env" => {
+                    w.set_env.insert(var.into(), "v".into());
+                }
+                _ => {
+                    w.set_env_from_file.insert(var.into(), "/f".into());
+                }
+            }
+            w.check("w", true).map_err(|e| format!("{e:#}"))
+        };
+        for key in ["env", "set_env", "set_env_from_file"] {
+            for var in [
+                "AUTOBAHN_URL",
+                "AUTOBAHN_TOKEN",
+                "AUTOBAHN_WORKER",
+                "GIT_CONFIG_COUNT",
+                "GIT_CONFIG_GLOBAL",
+                "GIT_DIR",
+                "GIT_COMMON_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+            ] {
+                for billing in [Billing::Subscription, Billing::Api] {
+                    let e = put(key, var, billing).unwrap_err();
+                    assert!(e.contains(var) && e.contains(key), "{e}");
+                }
+            }
+            for var in ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "X_AUTH_TOKEN"] {
+                let e = put(key, var, Billing::Subscription).unwrap_err();
+                assert!(e.contains("API billing") && e.contains(key), "{e}");
+                put(key, var, Billing::Api).unwrap();
+            }
+            for var in ["HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_OAUTH_TOKEN"] {
+                put(key, var, Billing::Subscription).unwrap();
+            }
+        }
+        for key in ["set_env", "set_env_from_file"] {
+            for var in ["", "A=B", "A B", "1A"] {
+                assert!(put(key, var, Billing::Api).is_err(), "{var:?}");
+            }
+        }
+        let mut w = worker();
+        w.env = vec!["A".into()];
+        w.set_env.insert("B".into(), "v".into());
+        w.set_env_from_file.insert("C".into(), "/f".into());
+        w.check("w", false).unwrap();
+        for (key, var) in [("env", "B"), ("env", "C"), ("set_env", "C")] {
+            let mut w = w.clone();
+            match key {
+                "env" => w.env.push(var.into()),
+                _ => {
+                    w.set_env.insert(var.into(), "v".into());
+                }
+            }
+            let e = format!("{:#}", w.check("w", false).unwrap_err());
+            assert!(e.contains("keep it in one"), "{e}");
+        }
+    }
+
+    #[test]
+    fn fixed_values_are_read_with_one_newline_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("v");
+        let mut w = worker();
+        w.set_env.insert("A".into(), "x\n".into());
+        w.set_env_from_file.insert("B".into(), f.clone());
+        for (bytes, want) in [
+            (&b"tok\n"[..], "tok"),
+            (b"tok\r\n", "tok"),
+            (b"tok", "tok"),
+            (b"tok\n\n", "tok\n"),
+        ] {
+            std::fs::write(&f, bytes).unwrap();
+            let got = w.fixed_env("w").unwrap();
+            let want = [("A", "x\n"), ("B", want)].map(|(k, v)| (k.to_string(), v.to_string()));
+            assert_eq!(got, want);
+        }
+        for bytes in [&b"sec\xffret"[..], b"sec\0ret"] {
+            std::fs::write(&f, bytes).unwrap();
+            let e = format!("{:#}", w.fixed_env("w").unwrap_err());
+            assert!(e.contains('B') && !e.contains("sec"), "{e}");
+        }
+        std::fs::remove_file(&f).unwrap();
+        let e = format!("{:#}", w.fixed_env("w").unwrap_err());
+        assert!(e.contains(&f.display().to_string()), "{e}");
+    }
+
+    /// `set_env` values may be credentials, so the file must be private; and
+    /// neither key is written where a job's configuration is.
+    #[test]
+    fn set_env_needs_a_private_file_and_is_not_serialized() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("client.toml");
+        let w = "[workers.w]\nagent = \"pi\"\nbilling = \"local\"\ncommand = [\"pi\"]\n";
+        for (extra, private) in [
+            ("[workers.w.set_env]\nA = \"v\"\n", true),
+            ("[workers.w.set_env_from_file]\nA = \"/f\"\n", false),
+        ] {
+            std::fs::write(&p, format!("{w}{extra}")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o640)).unwrap();
+            let r = Config::load(&p);
+            assert_eq!(r.is_err(), private, "{extra}");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let c = Config::load(&p).unwrap();
+            let json = serde_json::to_string(&c.workers["w"]).unwrap();
+            assert!(!json.contains("set_env"), "{json}");
+        }
     }
 
     /// A worker's `autobahn_mcp_servers` replaces the top-level list, which

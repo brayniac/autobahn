@@ -11,6 +11,7 @@
 //! starts `run-job <id> --recover`: recovery kills what is left of the job,
 //! and may release the task and upload the attempt.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::future::Future;
 use std::io::{Read, Write};
@@ -30,7 +31,7 @@ use tokio::sync::watch;
 
 use crate::dispatch::{
     self, FinishFail, FinishHooks, HANDOFF_FILE, HANDOFF_FILE_BYTES, Job, JobState,
-    PENDING_ATTEMPT_FILE, PROMPT_TEMPLATE_NAME, REJECTED_ATTEMPT_FILE, RENEW_EVERY, TRAJECTORY_DIR,
+    PROMPT_TEMPLATE_NAME, REJECTED_ATTEMPT_FILE, RENEW_EVERY, TRAJECTORY_DIR,
     TRAJECTORY_STDOUT_FILE, UploadMode, cap, handoff_body, read_regular_limited, truncated,
 };
 use crate::gc;
@@ -44,6 +45,7 @@ use crate::procs::{self, ProcRead, SUPERVISOR_ENV};
 use crate::progress::{
     CLAUDE_STREAM_JSON, Deadline, Kind, PROGRESS_EVERY, Probe, ResultEvent, ResultWatch, TERM_GRACE,
 };
+use crate::roles::JobAuth;
 use crate::shared_state::{self, Snapshot};
 use crate::tracker::{RetryPolicy, Tracker, is_refusal, is_unreachable};
 
@@ -329,9 +331,16 @@ fn watch_owner(owner: i32, ctl: PathBuf, id: String) {
 
 /// What `dispatch` or a finder passes on the supervisor's stdin: what must
 /// not be on disk.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Payload {
+    /// The worker's own token. A job with a role does not use it: its tokens
+    /// are in its control directory ([`crate::roles`]).
     pub token: Option<String>,
+    /// The token of each role the dispatching client or finder has one for,
+    /// by role name, to mint another supervisor token for this job, or for a
+    /// dead job this one finds in its queue.
+    #[serde(default)]
+    pub role_tokens: BTreeMap<String, String>,
     #[serde(default)]
     pub worker_env: Vec<(String, String)>,
     pub supervisor_fd: Option<RawFd>,
@@ -342,6 +351,18 @@ pub struct Payload {
     pub server: Option<String>,
     #[serde(default)]
     pub hooks: Hooks,
+}
+
+impl Payload {
+    /// What this process acts for the job `st` with.
+    fn auth(&self, ctl: &Path, st: &State) -> JobAuth {
+        JobAuth::of(
+            ctl,
+            st,
+            || self.token.clone(),
+            |r| self.role_tokens.get(r).cloned(),
+        )
+    }
 }
 
 /// The program supervisors and gates are started from: this binary.
@@ -498,11 +519,34 @@ pub fn run_job_main(args: &[String]) -> i32 {
         watch_owner(owner, layout.ctl(&id), id.clone());
     }
     rt.block_on(async move {
+        let ctl = layout.ctl(&id);
+        let p = payload.clone();
         let r = if recover {
             recover_main(layout, id.clone(), payload).await
         } else {
             supervise_main(layout, id.clone(), payload).await
         };
+        // After `done` and with the job's locks free, so that neither a
+        // waiting client nor a new dispatch of the task waits for this call.
+        if let Ok(st) = jobfiles::read_state(&ctl)
+            && st.role.is_some()
+        {
+            let hooks = &p.hooks;
+            let server = jobfiles::read_spec(&ctl)
+                .map(|s| s.server)
+                .ok()
+                .or(p.server.clone())
+                .unwrap_or_default();
+            crate::roles::revoke_finished(
+                &server,
+                &p.auth(&ctl, &st),
+                hooks.supervisor_policy(),
+                &st,
+                &ctl,
+                hooks.server_unreachable_while.clone(),
+            )
+            .await;
+        }
         if let Err(e) = r {
             tracing::error!("job {id}: {e:#}");
             return 1;
@@ -611,10 +655,18 @@ pub async fn start_recovery(
     task_lock: Option<File>,
     mut st: State,
     token: Option<String>,
+    role_tokens: &BTreeMap<String, String>,
     server: &str,
     hooks: &Hooks,
 ) -> Result<State> {
     let ctl = layout.ctl(id);
+    // Without a token the recovery would give up on the push, the release and
+    // the upload for good, and another client may have the role's token.
+    if let Some(role) = st.role.clone()
+        && !JobAuth::of(&ctl, &st, || None, |r| role_tokens.get(r).cloned()).resolves()
+    {
+        return leave_unrecoverable(&ctl, id, &role, st).await;
+    }
     let task_lock = match task_lock {
         Some(l) => Some(l),
         None => procs::try_lock(&layout.task_lock(&st.job.task))
@@ -639,6 +691,7 @@ pub async fn start_recovery(
     }
     let payload = Payload {
         token,
+        role_tokens: role_tokens.clone(),
         worker_env: Vec::new(),
         supervisor_fd: Some(3),
         task_fd: task_lock.as_ref().map(|_| 4),
@@ -780,6 +833,28 @@ fn lease_check_on(v: &Value, job_id: &str, worker_actor: &str) -> LeaseCheck {
 /// budget, in its control directory. A running client or the next client
 /// start completes it ([`complete_pending_release`]).
 pub const PENDING_RELEASE_FILE: &str = "release.pending.json";
+/// A role job's kept release. Clients 0.1.34 and earlier do not read this
+/// name, so they cannot send it with the worker's own token, which the
+/// server refuses, and set the handoff aside.
+pub const ROLE_PENDING_RELEASE_FILE: &str = "role-release.pending.json";
+
+/// The name of a kept release, for a job with a role or without.
+pub fn pending_release_name(role: bool) -> &'static str {
+    match role {
+        true => ROLE_PENDING_RELEASE_FILE,
+        false => PENDING_RELEASE_FILE,
+    }
+}
+
+/// The kept release in `ctl` under the name it has, or
+/// [`PENDING_RELEASE_FILE`] when there is none.
+pub fn pending_release_in(ctl: &Path) -> PathBuf {
+    let role = ctl.join(ROLE_PENDING_RELEASE_FILE);
+    match role.is_file() {
+        true => role,
+        false => ctl.join(PENDING_RELEASE_FILE),
+    }
+}
 /// Where a pending release goes when the server refused it, the task was
 /// claimed, released, completed or moved since, or the kept file could not
 /// be read, so it is not sent again.
@@ -790,7 +865,7 @@ pub const REJECTED_RELEASE_FILE: &str = "release.rejected.json";
 pub struct PendingRelease {
     /// The server it is for.
     pub server: String,
-    /// The worker config, for its token.
+    /// The worker config, for its token when the job has no role.
     pub worker: String,
     pub task: String,
     /// The job id, for the lease check.
@@ -833,7 +908,7 @@ pub async fn complete_pending_release(
     ctl: &Path,
     p: &PendingRelease,
 ) -> Result<String> {
-    let file = ctl.join(PENDING_RELEASE_FILE);
+    let file = pending_release_in(ctl);
     let set_aside = |why: String| -> anyhow::Error {
         let _ = std::fs::rename(&file, ctl.join(REJECTED_RELEASE_FILE));
         anyhow!("{why}; moved to {REJECTED_RELEASE_FILE}")
@@ -983,7 +1058,7 @@ fn kept_handoff_id(newest: Handoff, kept: &NewHandoff) -> Option<String> {
 /// note, or None when there is no pending attempt (it was uploaded in the
 /// job).
 fn update_pending_attempt(ctl: &Path, p: &PendingRelease, id: Option<&str>) -> Option<String> {
-    let path = ctl.join(PENDING_ATTEMPT_FILE);
+    let path = dispatch::pending_attempt_in(ctl);
     let bytes = std::fs::read(&path).ok()?;
     let (server, mut attempt) = match dispatch::parse_pending(&bytes) {
         Ok(x) => x,
@@ -1128,7 +1203,10 @@ struct Sup {
     layout: Layout,
     ctl: PathBuf,
     spec: Spec,
+    /// The worker's own token and the roles' tokens, for the recovery of
+    /// another job of this worker (`Payload`).
     token: Option<String>,
+    role_tokens: BTreeMap<String, String>,
     tracker: Option<Arc<Tracker>>,
     hooks: Hooks,
     state: Arc<Mutex<State>>,
@@ -1192,6 +1270,12 @@ impl Sup {
         self.git_blocked
             .store(b.is_some(), std::sync::atomic::Ordering::Relaxed);
         b
+    }
+
+    /// The job's pending attempt, under the name for its role or none.
+    fn pending_attempt(&self) -> PathBuf {
+        self.ctl
+            .join(dispatch::pending_attempt_name(self.st().role.is_some()))
     }
 
     fn st(&self) -> State {
@@ -1548,7 +1632,7 @@ impl Sup {
             tracker,
             &self.spec.server,
             attempt,
-            &self.ctl,
+            &self.pending_attempt(),
             &self.spec.retry_delays(),
             mode,
             &on_uploaded,
@@ -1573,12 +1657,17 @@ fn load(layout: Layout, id: &str, payload: &Payload) -> Result<Sup> {
         }
         (Err(e), _) => return Err(e),
     };
-    let tracker = payload.token.as_deref().map(|t| {
-        Arc::new(
-            Tracker::with_policy(&spec.server, t, payload.hooks.supervisor_policy())
-                .with_unreachable_while(payload.hooks.server_unreachable_while.clone()),
+    let tracker = payload
+        .auth(&ctl, &st)
+        .tracker(
+            &spec.server,
+            payload.hooks.supervisor_policy(),
+            &ctl,
+            &spec.task,
+            id,
+            payload.hooks.server_unreachable_while.clone(),
         )
-    });
+        .map(Arc::new);
     // Every handoff a stage-2 job writes is tagged with the job id, so a
     // later owner finds the job's own handoffs in the history (S1).
     let agent = AgentInfo {
@@ -1593,6 +1682,7 @@ fn load(layout: Layout, id: &str, payload: &Payload) -> Result<Sup> {
         ctl,
         spec,
         token: payload.token.clone(),
+        role_tokens: payload.role_tokens.clone(),
         tracker,
         hooks: if cfg!(debug_assertions) {
             payload.hooks.clone()
@@ -1695,22 +1785,20 @@ impl Renewer {
                     budget,
                 )
                 .await;
-            // S4: a renewal whose response names another holder, or that
-            // the server refuses as expired, runs S2 at once: an `Own`
-            // lease is re-claimed, a touched one is lost.
+            // S4: a renewal whose response names another holder or job, or
+            // that the server refuses because the lease ended or is another
+            // session's, runs S2 at once: an `Own` lease is re-claimed, a
+            // touched one is lost.
             let lost = match &r {
                 Ok(t) => {
                     if let Some(left) = lease_left(t, jobfiles::now_ms()) {
                         *lease_until.lock().unwrap_or_else(|e| e.into_inner()) =
                             tokio::time::Instant::now() + left;
                     }
-                    secure
-                        .as_ref()
-                        .is_some_and(|s| t["lease_holder"].as_str() != Some(&s.who.worker_actor))
+                    secure.as_ref().is_some_and(|s| !lease::holds(t, &s.who))
                 }
                 Err(e) => {
-                    let expired =
-                        is_refusal(e) && format!("{e:#}").contains("expired; claim_task again");
+                    let expired = lease::is_lease_refusal(e);
                     if !expired {
                         tracing::warn!(
                             "job {job}: lease renewal failed; the worker keeps running, and the \
@@ -2192,6 +2280,7 @@ async fn try_slots(sup: &mut Sup, max: u32) -> Result<SlotTry> {
                         None,
                         s,
                         token,
+                        &sup.role_tokens,
                         &sup.spec.server,
                         &sup.hooks,
                     )
@@ -2242,10 +2331,11 @@ async fn try_slots(sup: &mut Sup, max: u32) -> Result<SlotTry> {
                     )
                     .await
                 {
-                    Ok(t) if t["lease_holder"].as_str() == Some(st.worker_actor.as_str()) => None,
+                    Ok(t) if lease::holds(&t, &lease::Who::of(&sup.id, &st)) => None,
                     Ok(t) => Some(format!(
-                        "the lease holder is {}",
-                        t["lease_holder"].as_str().unwrap_or("nobody")
+                        "the lease holder is {} (session {})",
+                        t["lease_holder"].as_str().unwrap_or("nobody"),
+                        t["lease_session_id"].as_str().unwrap_or("none")
                     )),
                     Err(e) if is_refusal(&e) => Some(format!("{e:#}")),
                     Err(_) => {
@@ -2285,8 +2375,59 @@ async fn try_slots(sup: &mut Sup, max: u32) -> Result<SlotTry> {
     Ok(SlotTry::Wait)
 }
 
+/// A dead role job that this process cannot recover: its token files are
+/// gone and it has no token for `role`. The reason goes into the job's
+/// warnings once. A `cancel_job` ends the job here, with nothing pushed,
+/// released or uploaded: the task stays leased until its lease ends. The
+/// worker's group is killed first. A live worker could otherwise go on
+/// calling `log_progress`, which extends its lease and its token, while a
+/// second job of its worker takes the slot that `done` frees.
+async fn leave_unrecoverable(ctl: &Path, id: &str, role: &str, mut st: State) -> Result<State> {
+    if ctl.join(CANCEL_FILE).exists() {
+        if let Some(w) = st.worker.clone() {
+            let other_boot = matches!(
+                (w.start.boot_id(), procs::current_boot_id()),
+                (Some(a), Some(b)) if a != b
+            );
+            if !other_boot {
+                let jid = id.to_string();
+                let r = tokio::task::spawn_blocking(move || {
+                    procs::kill_worker_group(w.pid, &w.start, &jid, || {})
+                })
+                .await
+                .unwrap_or_default();
+                if !r.left.is_empty() {
+                    st.job.warnings.push(format!(
+                        "cancel could not read or kill processes {:?} of the worker's group",
+                        r.left
+                    ));
+                }
+            }
+        }
+        let error = format!(
+            "canceled while no client had a token for role {role}: nothing was pushed, released \
+             or uploaded, and the task stays leased until its lease ends"
+        );
+        tracing::warn!("job {id}: {error}");
+        finish_done(&mut st, End::Canceled, Some(error));
+        jobfiles::write_state(ctl, &mut st, false)?;
+        return Ok(st);
+    }
+    let why = format!(
+        "not recovered: its token files are gone and the client that found it has no token for \
+         role {role}; a client with [roles.{role}].token_env set recovers it, or cancel_job ends \
+         it with its task left leased"
+    );
+    if !st.job.warnings.contains(&why) {
+        tracing::warn!("job {id}: {why}");
+        st.job.warnings.push(why);
+        jobfiles::write_state(ctl, &mut st, false)?;
+    }
+    Ok(st)
+}
+
 /// If job `id`'s owner is dead and `pred` holds for its state, start its
-/// recovery with this supervisor's token.
+/// recovery with the tokens this supervisor was given.
 async fn find_if_dead(sup: &Sup, id: &str, pred: impl Fn(&State) -> bool) {
     let ctl = sup.layout.ctl(id);
     let Ok(Some(lock)) = procs::try_lock_existing(&ctl.join(LOCK_FILE)) else {
@@ -2310,6 +2451,7 @@ async fn find_if_dead(sup: &Sup, id: &str, pred: impl Fn(&State) -> bool) {
         None,
         s,
         sup.token.clone(),
+        &sup.role_tokens,
         &sup.spec.server,
         &sup.hooks,
     )
@@ -4445,7 +4587,7 @@ async fn finish_job(
         diff,
         key,
     );
-    let pending = sup.ctl.join(PENDING_ATTEMPT_FILE);
+    let pending = sup.pending_attempt();
     if let Err(e) = dispatch::write_pending(&pending, &sup.spec.server, &attempt) {
         tracing::warn!("could not save {}: {e:#}", pending.display());
     }
@@ -4720,7 +4862,7 @@ fn keep_release_as_stage1(sup: &Sup, a: &FinishArgs, p: &dispatch::Pushed, e: &s
         workers_handoff: fi.handoff_is_workers,
         worker_succeeded: a.error.is_none(),
     };
-    let path = sup.ctl.join(PENDING_RELEASE_FILE);
+    let path = sup.ctl.join(pending_release_name(sup.st().role.is_some()));
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&pending)?)?;
     std::fs::rename(&tmp, &path)?;
@@ -5307,21 +5449,23 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
         Phase::Finishing | Phase::Uploading => {
             // Finishing with released true, or uploading.
             outcome_known = true;
-            let pending = sup.ctl.join(PENDING_ATTEMPT_FILE);
+            let pending = sup.pending_attempt();
+            let pending_name = pending.file_name().unwrap_or_default().to_string_lossy();
             if from == Phase::Uploading {
                 if !pending.is_file() {
                     let rejected = sup.ctl.join(REJECTED_ATTEMPT_FILE);
                     warnings.push(if rejected.is_file() {
                         format!(
-                            "no {PENDING_ATTEMPT_FILE} was left in uploading; the server refused \
-                             the attempt permanently ({})",
+                            "no {} was left in uploading; the server refused the attempt \
+                             permanently ({})",
+                            pending_name,
                             rejected.display()
                         )
                     } else {
                         format!(
-                            "no {PENDING_ATTEMPT_FILE} was left in uploading: the server accepted \
-                             the attempt before the supervisor died, or the file could not be \
-                             written"
+                            "no {} was left in uploading: the server accepted the attempt before \
+                             the supervisor died, or the file could not be written",
+                            pending_name
                         )
                     });
                 }
@@ -5332,7 +5476,7 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                 let cleaned = remove_job_worktree(&sup.spec).await;
                 sup.save(|s| s.job.cleaned_up = cleaned)?;
             }
-            if sup.ctl.join(PENDING_ATTEMPT_FILE).is_file() {
+            if sup.pending_attempt().is_file() {
                 if sup.tracker.is_some() {
                     match resume_pending(&sup).await {
                         Ok(a) => attempt_id = a,
@@ -5995,7 +6139,7 @@ async fn recover_stopping(
         return exit_no_response(sup, "recovery from stopping finished", &what);
     }
     if sup.tracker.is_some() {
-        let r = if sup.ctl.join(PENDING_ATTEMPT_FILE).is_file() {
+        let r = if sup.pending_attempt().is_file() {
             resume_pending(sup).await
         } else {
             sup.save(|s| s.job.code = code.clone())?;
@@ -6051,7 +6195,7 @@ async fn worktree_head(worktree: &Path) -> Option<String> {
 
 /// Resume the pending attempt in the control directory.
 async fn resume_pending(sup: &Sup) -> Result<Option<String>> {
-    let pending = sup.ctl.join(PENDING_ATTEMPT_FILE);
+    let pending = sup.pending_attempt();
     let Some(b) = std::fs::read(&pending).ok() else {
         return Ok(None);
     };
@@ -6073,11 +6217,7 @@ fn build_recovered_attempt_sync(sup: &Sup, id: &str, diff: Option<String>) -> Re
         diff,
         format!("{id}-recovered"),
     );
-    dispatch::write_pending(
-        &sup.ctl.join(PENDING_ATTEMPT_FILE),
-        &sup.spec.server,
-        &attempt,
-    )?;
+    dispatch::write_pending(&sup.pending_attempt(), &sup.spec.server, &attempt)?;
     sup.save(|s| s.job.warnings.extend(notes))?;
     Ok(())
 }
@@ -6105,7 +6245,7 @@ async fn finish_attempt(sup: &mut Sup, id: &str) -> Result<Option<String>> {
     if sup.ctl.join(REJECTED_ATTEMPT_FILE).is_file() {
         return Ok(None);
     }
-    if !sup.ctl.join(PENDING_ATTEMPT_FILE).is_file() {
+    if !sup.pending_attempt().is_file() {
         let st = sup.st();
         let diff = if sup.check_git_blocked().is_some() {
             None

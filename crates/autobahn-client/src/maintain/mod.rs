@@ -872,6 +872,7 @@ impl Backend for Live {
                 crate::dispatch::JobOptions {
                     no_push: true,
                     require_env: true,
+                    role: None,
                     no_session: false,
                     repo_url: None,
                     group: None,
@@ -1015,6 +1016,7 @@ pub fn main(args: &[String]) -> i32 {
             crate::dispatch::Options {
                 config_path,
                 server_pinned,
+                own_token: Some(token.clone()),
                 ..Default::default()
             },
         );

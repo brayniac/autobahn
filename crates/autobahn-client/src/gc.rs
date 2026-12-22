@@ -59,7 +59,6 @@ use crate::git::Repo;
 use crate::jobfiles::{self, LOCK_FILE, Layout, Phase};
 use crate::procs;
 use crate::shared_state;
-use crate::supervisor::PENDING_RELEASE_FILE;
 
 /// The entries of a job directory that rule 4 keeps: the worktree, what an
 /// attempt is built from (`trajectory/`, `prompt.txt`), the worker's log,
@@ -1341,8 +1340,8 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
     }
     let pending = [
         job_dir.join(PENDING_ATTEMPT_FILE),
-        ctl.join(PENDING_ATTEMPT_FILE),
-        ctl.join(PENDING_RELEASE_FILE),
+        crate::dispatch::pending_attempt_in(&ctl),
+        crate::supervisor::pending_release_in(&ctl),
     ]
     .into_iter()
     .find(|p| p.exists());
@@ -1847,6 +1846,7 @@ mod tests {
                 phase: None,
                 group: None,
                 group_slot: None,
+                role: None,
                 end: None,
                 queue: None,
                 deadline_ms: None,
@@ -1877,6 +1877,8 @@ mod tests {
                     token: None,
                     token_env: None,
                     env: vec![],
+                    set_env: Default::default(),
+                    set_env_from_file: Default::default(),
                     max_minutes: None,
                     idle_timeout_minutes: None,
                     result_grace_seconds: None,
@@ -2032,6 +2034,8 @@ mod tests {
                 token: None,
                 token_env: None,
                 env: vec![],
+                set_env: Default::default(),
+                set_env_from_file: Default::default(),
                 max_minutes: None,
                 idle_timeout_minutes: None,
                 result_grace_seconds: None,

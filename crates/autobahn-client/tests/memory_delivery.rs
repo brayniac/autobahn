@@ -262,6 +262,8 @@ fn base_worker(agent: &str, command: Vec<String>, token_env: &str) -> WorkerConf
         token: None,
         token_env: Some(token_env.into()),
         env: vec![],
+        set_env: Default::default(),
+        set_env_from_file: Default::default(),
         max_minutes: Some(1),
         idle_timeout_minutes: None,
         result_grace_seconds: None,
@@ -295,7 +297,12 @@ fn dispatcher(
         workers: map,
         ..Default::default()
     };
+    dispatcher_of(s, cfg, vec![])
+}
+
+fn dispatcher_of(s: &Setup, cfg: Config, extra: Vec<(String, String)>) -> Arc<Dispatcher> {
     let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.extend(extra);
     env.push(("WORKER_TOKEN".into(), s.worker_token.clone()));
     env.push(("BAD_WORKER_TOKEN".into(), s.can_accept_token.clone()));
     let state_dir = s.tmp.path().join("state");
@@ -1702,4 +1709,87 @@ async fn attempt_group_max_arg_prompt_trims_argv_and_keeps_stdin() {
     let _ = d.cancel_group(&lead_tracker, &g_argv.group).await;
     let _ = d.cancel_group(&lead_tracker, &g_stdin.group).await;
     let _ = groups::sweep(&d, &s.lead_token).await;
+}
+
+/// A worker dispatched with a role whose MCP file names only the autobahn
+/// server gets memories: the check compares the job's own MCP file with the
+/// job's worker token. One whose file also names autobahn-client gets none,
+/// as without a role.
+#[tokio::test]
+async fn a_role_worker_with_only_the_autobahn_server_gets_memories() {
+    let s = setup().await;
+    let (owner_id, agent_id) = seed_owner_and_agent_memories(&s).await;
+    let (_, role_token) = s
+        .svc
+        .create_role_token(
+            "alice",
+            Some("auditor"),
+            "",
+            autobahn_server::model::Role::Auditor,
+        )
+        .await
+        .unwrap();
+    let http = serde_json::json!({ "type": "http", "url": format!("{}/mcp", s.base),
+        "headers": { "Authorization": format!("Bearer {}", s.worker_token) } });
+    let client = serde_json::json!({ "command": "/opt/bin/autobahn-client" });
+    let file = |name: &str, servers: serde_json::Value| {
+        let p = s.tmp.path().join(name);
+        std::fs::write(&p, serde_json::json!({ "mcpServers": servers }).to_string()).unwrap();
+        p.display().to_string()
+    };
+    let bin = fake_binary(&s, "claude-role", "claude");
+    let claude = |mcp: String| {
+        let command = [
+            &bin.display().to_string(),
+            "--strict-mcp-config",
+            "--mcp-config",
+            &mcp,
+            "-p",
+            "--verbose",
+            "{prompt}",
+        ];
+        base_worker(
+            "claude-code",
+            command.map(String::from).to_vec(),
+            "WORKER_TOKEN",
+        )
+    };
+    let tracker = claude(file("one.json", serde_json::json!({ "autobahn": http })));
+    let both = claude(file(
+        "two.json",
+        serde_json::json!({ "autobahn": http, "autobahn-client": client }),
+    ));
+    let cfg = Config {
+        memory: MemoryConfig {
+            enabled: true,
+            ..Default::default()
+        },
+        workers: BTreeMap::from([("both".to_string(), both), ("tracker".to_string(), tracker)]),
+        roles: BTreeMap::from([(
+            "auditor".to_string(),
+            autobahn_client::config::RoleConfig {
+                token_env: Some("AUDITOR_TOKEN".into()),
+                ..Default::default()
+            },
+        )]),
+        ..Default::default()
+    };
+    let d = dispatcher_of(&s, cfg, vec![("AUDITOR_TOKEN".into(), role_token)]);
+    for (worker, gets) in [("both", false), ("tracker", true)] {
+        let opts = JobOptions {
+            role: Some("auditor".into()),
+            ..Default::default()
+        };
+        let job = d
+            .dispatch_opts("NW-1", worker, &s.repo, opts)
+            .await
+            .unwrap();
+        let done = wait_job_done(&d, &job.id).await;
+        assert_eq!(done.state, JobState::Succeeded, "{done:?}");
+        let prompt = read_job_prompt(&s, &job.id);
+        assert_eq!(prompt.contains(&owner_id), gets, "{worker}");
+        assert_eq!(prompt.contains(&agent_id), gets, "{worker}");
+        let warned = done.warnings.iter().any(|w| w.contains("not delivered"));
+        assert_eq!(warned, !gets, "{:?}", done.warnings);
+    }
 }

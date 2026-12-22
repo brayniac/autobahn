@@ -17,6 +17,7 @@ use rmcp::transport::streamable_http_client::{
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -85,6 +86,40 @@ pub fn is_refusal(e: &anyhow::Error) -> bool {
 /// "tool not found". The call then changed nothing.
 pub fn is_answered(e: &anyhow::Error) -> bool {
     classify(e) == Failure::Refused
+}
+
+/// Whether the server refused the call's token: a 401, for a token that
+/// expired, was revoked or was never valid. Nothing was applied.
+pub fn is_unauthorized(e: &anyhow::Error) -> bool {
+    e.chain().any(unauthorized_one)
+}
+
+/// [`is_unauthorized`] for one error of a chain, following the inner errors
+/// rmcp keeps in fields that `source()` does not return, as [`classify_one`]
+/// does.
+fn unauthorized_one(cause: &(dyn std::error::Error + 'static)) -> bool {
+    const CODE: reqwest::StatusCode = reqwest::StatusCode::UNAUTHORIZED;
+    if let Some(r) = cause.downcast_ref::<PostRejected>() {
+        return r.status == CODE;
+    }
+    if let Some(ServiceError::TransportSend(e)) = cause.downcast_ref::<ServiceError>() {
+        return unauthorized_one(e.error.as_ref());
+    }
+    if let Some(ClientInitializeError::TransportError { error, .. }) =
+        cause.downcast_ref::<ClientInitializeError>()
+    {
+        return unauthorized_one(error.error.as_ref());
+    }
+    if let Some(e) = cause.downcast_ref::<rmcp::transport::DynamicTransportError>() {
+        return unauthorized_one(e.error.as_ref());
+    }
+    match cause.downcast_ref::<StreamableHttpError<reqwest::Error>>() {
+        Some(StreamableHttpError::AuthRequired(_)) => true,
+        Some(StreamableHttpError::HttpStatus(s)) => s.status == CODE.as_u16(),
+        Some(StreamableHttpError::UnexpectedServerResponse(m)) => m.starts_with("HTTP 401"),
+        Some(StreamableHttpError::Client(e)) => e.status() == Some(CODE),
+        _ => false,
+    }
 }
 
 /// Whether the server answered that what the call named does not exist.
@@ -227,15 +262,18 @@ enum Repeat {
 /// the first call left it. `write_handoff` stores a second handoff
 /// with the same body and code, so the latest handoff a reader takes is the
 /// same. `create_group`, `abandon_group` and `add_group_jobs` (by its
-/// `request`) answer a repeat without writing anything. Everything else, `release_task` and `claim_task` among them, is
-/// repeated only when its request was never sent.
+/// `request`) answer a repeat without writing anything. A repeated
+/// `mint_job_token` replaces the supervisor token the first one made, and a
+/// repeated `revoke_job_token` finds nothing left. Everything else,
+/// `release_task` and `claim_task` among them, is repeated only when its
+/// request was never sent.
 fn repeat_for_tool(tool: &str) -> Repeat {
     match tool {
         "whoami" | "get_task" | "list_handoffs" | "list_attempts" | "search_tasks"
         | "project_brief" | "list_projects" | "list_workstreams" | "list_docs" | "read_doc"
         | "search_knowledge" | "get_memory" | "attention" | "catch_up" | "list_groups"
         | "get_group" | "log_progress" | "write_handoff" | "create_group" | "abandon_group"
-        | "add_group_jobs" => Repeat::Safe,
+        | "add_group_jobs" | "mint_job_token" | "revoke_job_token" => Repeat::Safe,
         _ => Repeat::UnsentOnly,
     }
 }
@@ -353,10 +391,27 @@ fn try_timeout(left: Duration) -> Duration {
     left.clamp(Duration::from_secs(30), Duration::from_secs(120))
 }
 
+/// How a tracker that acts for a dispatched role job gets a new supervisor
+/// token when its own is refused (docs/design.md, "Tokens and authorization
+/// by role").
+struct Remint {
+    /// Connects with the role's own token, which may only mint and revoke.
+    role: Box<Tracker>,
+    task: String,
+    job: String,
+    /// The job's control directory, which holds its tokens
+    /// ([`crate::roles::TOKENS_FILE`]).
+    ctl: std::path::PathBuf,
+    /// Held while the token is replaced.
+    replacing: Mutex<()>,
+}
+
 pub struct Tracker {
     base: String,
     uri: String,
-    token: String,
+    /// Replaced only through `remint`.
+    token: std::sync::RwLock<String>,
+    remint: Option<Remint>,
     policy: RetryPolicy,
     peer: Mutex<Option<Peer>>,
     retries: AtomicU64,
@@ -379,12 +434,111 @@ impl Tracker {
         Self {
             uri: format!("{base}/mcp"),
             base,
-            token: token.to_string(),
+            token: std::sync::RwLock::new(token.to_string()),
+            remint: None,
             policy,
             peer: Mutex::new(None),
             retries: AtomicU64::new(0),
             unreachable_while: None,
         }
+    }
+
+    /// Act for job `job` on `task`, dispatched with a role: when the server
+    /// answers that this tracker's token is not valid, mint a new supervisor
+    /// token with `role_token`, store it in `ctl` and send the call again. An
+    /// empty token of this tracker's is replaced before the first call.
+    pub fn with_remint(mut self, role_token: &str, task: &str, job: &str, ctl: &Path) -> Self {
+        let mut role = Self::with_policy(&self.base, role_token, self.policy);
+        role.unreachable_while = self.unreachable_while.clone();
+        self.remint = Some(Remint {
+            role: Box::new(role),
+            task: task.to_string(),
+            job: job.to_string(),
+            ctl: ctl.to_path_buf(),
+            replacing: Mutex::new(()),
+        });
+        self
+    }
+
+    fn token(&self) -> String {
+        self.token.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Run `call`, and again with another token each time the server answers
+    /// that the one used is not valid: first with the one stored in the job's
+    /// control directory, when that differs (another client minted it), then
+    /// with a new one. Without `remint`, one run.
+    async fn reminting<T, Fut>(&self, budget: Duration, call: impl Fn() -> Fut) -> Result<T>
+    where
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let Some(r) = &self.remint else {
+            return Box::pin(call()).await;
+        };
+        let mut replaced = 0;
+        loop {
+            let used = self.token();
+            let refused = if used.is_empty() {
+                None
+            } else {
+                match Box::pin(call()).await {
+                    Err(e) if replaced < 2 && is_unauthorized(&e) => Some(e),
+                    other => return other,
+                }
+            };
+            Box::pin(self.replace_token(r, &used, budget))
+                .await
+                .map_err(|e| {
+                    // The job's call was not refused, only its token, so a
+                    // refused mint must not read as a refusal of the call.
+                    let e = match is_refusal(&e) {
+                        true => anyhow!("{e:#}"),
+                        false => e,
+                    };
+                    let why = match refused {
+                        Some(_) => "the job's token is no longer valid",
+                        None => "the job has no stored token",
+                    };
+                    e.context(format!("{why}, and minting a new one failed"))
+                })?;
+            replaced += 1;
+        }
+    }
+
+    /// Put another token in place of `used`, unless a concurrent call has.
+    async fn replace_token(&self, r: &Remint, used: &str, budget: Duration) -> Result<()> {
+        let _one = r.replacing.lock().await;
+        if self.token() != used {
+            return Ok(());
+        }
+        let stored = crate::roles::read_tokens(&r.ctl);
+        let next = match &stored {
+            Some(s) if s.supervisor_token != used && !s.supervisor_token.is_empty() => {
+                s.supervisor_token.clone()
+            }
+            _ => {
+                let t: autobahn_types::JobTokens = Box::pin(r.role.call_within(
+                    "mint_job_token",
+                    serde_json::json!({ "task": r.task, "job": r.job }),
+                    budget,
+                ))
+                .await?;
+                tracing::info!("job {}: minted a new supervisor token", r.job);
+                let new = crate::roles::StoredTokens {
+                    supervisor_token: t.supervisor_token,
+                    // Null when the job's worker token is still there.
+                    worker_token: t.worker_token.or(stored.and_then(|s| s.worker_token)),
+                };
+                if let Err(e) = crate::roles::write_tokens(&r.ctl, &new) {
+                    tracing::warn!("job {}: could not store its new token: {e:#}", r.job);
+                }
+                new.supervisor_token
+            }
+        };
+        *self.token.write().unwrap_or_else(|e| e.into_inner()) = next;
+        // The connection sends the old token.
+        *self.peer.lock().await = None;
+        Ok(())
     }
 
     /// A test hook, honoured in debug builds only: while `path` exists,
@@ -402,7 +556,7 @@ impl Tracker {
 
     /// A tracker for another server with this one's token and retry policy.
     pub fn for_server(&self, base: &str) -> Self {
-        Self::with_policy(base, &self.token, self.policy)
+        Self::with_policy(base, &self.token(), self.policy)
     }
 
     pub fn policy(&self) -> RetryPolicy {
@@ -426,7 +580,7 @@ impl Tracker {
             .build()
             .context("building the HTTP client")?;
         let cfg = StreamableHttpClientTransportConfig::with_uri(self.uri.clone())
-            .auth_header(self.token.clone());
+            .auth_header(self.token());
         ClientConfig::default()
             .serve(StreamableHttpClientTransport::with_client(client, cfg))
             .await
@@ -569,9 +723,11 @@ impl Tracker {
     ) -> Result<CallToolResult> {
         let what = format!("autobahn {}", params.name);
         let repeat = repeat_for_tool(&params.name);
-        self.retrying(&what, repeat, budget, |timeout| {
-            let params = &params;
-            async move { self.try_call(params, timeout).await }
+        self.reminting(budget, || {
+            self.retrying(&what, repeat, budget, |timeout| {
+                let params = &params;
+                async move { self.try_call(params, timeout).await }
+            })
         })
         .await
     }
@@ -637,7 +793,7 @@ impl Tracker {
                     .timeout(left)
                     .build()
                     .context("building the HTTP client")?;
-                let req = client.get(&url).bearer_auth(&self.token);
+                let req = client.get(&url).bearer_auth(self.token());
                 let step = async {
                     let resp = req.send().await.with_context(|| format!("GET {url}"))?;
                     let status = resp.status();
@@ -706,51 +862,55 @@ impl Tracker {
             .context("building the HTTP client")?;
         let what = format!("{method} {path}");
         let text = self
-            .retrying(&what, repeat, self.policy.budget, |_| {
-                let (client, url, method, what) = (&client, &url, &method, &what);
-                async move {
-                    if self.hook_unreachable() {
-                        return Err((
-                            anyhow!("connection refused (test hook: server unreachable)"),
-                            Failure::NotSent,
-                        ));
+            .reminting(self.policy.budget, || {
+                self.retrying(&what, repeat, self.policy.budget, |_| {
+                    let (client, url, method, what) = (&client, &url, &method, &what);
+                    async move {
+                        if self.hook_unreachable() {
+                            return Err((
+                                anyhow!("connection refused (test hook: server unreachable)"),
+                                Failure::NotSent,
+                            ));
+                        }
+                        let fail = |e: anyhow::Error| {
+                            let f = classify(&e);
+                            (e, f)
+                        };
+                        let mut req = client
+                            .request(method.clone(), url)
+                            .bearer_auth(self.token());
+                        if let Some(b) = body {
+                            req = req.json(b);
+                        }
+                        let resp = req
+                            .send()
+                            .await
+                            .with_context(|| format!("{method} {url}"))
+                            .map_err(fail)?;
+                        let status = resp.status();
+                        let retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
+                        let text = resp
+                            .text()
+                            .await
+                            .with_context(|| format!("{method} {url}"))
+                            .map_err(fail)?;
+                        if !status.is_success() {
+                            let msg = serde_json::from_str::<Value>(&text)
+                                .ok()
+                                .and_then(|v| v["error"].as_str().map(String::from))
+                                .unwrap_or(text);
+                            return Err(fail(
+                                PostRejected {
+                                    status,
+                                    retry_after,
+                                    message: format!("{what}: {status}: {msg}"),
+                                }
+                                .into(),
+                            ));
+                        }
+                        Ok(text)
                     }
-                    let fail = |e: anyhow::Error| {
-                        let f = classify(&e);
-                        (e, f)
-                    };
-                    let mut req = client.request(method.clone(), url).bearer_auth(&self.token);
-                    if let Some(b) = body {
-                        req = req.json(b);
-                    }
-                    let resp = req
-                        .send()
-                        .await
-                        .with_context(|| format!("{method} {url}"))
-                        .map_err(fail)?;
-                    let status = resp.status();
-                    let retry_after = resp.headers().contains_key(reqwest::header::RETRY_AFTER);
-                    let text = resp
-                        .text()
-                        .await
-                        .with_context(|| format!("{method} {url}"))
-                        .map_err(fail)?;
-                    if !status.is_success() {
-                        let msg = serde_json::from_str::<Value>(&text)
-                            .ok()
-                            .and_then(|v| v["error"].as_str().map(String::from))
-                            .unwrap_or(text);
-                        return Err(fail(
-                            PostRejected {
-                                status,
-                                retry_after,
-                                message: format!("{what}: {status}: {msg}"),
-                            }
-                            .into(),
-                        ));
-                    }
-                    Ok(text)
-                }
+                })
             })
             .await?;
         serde_json::from_str(&text).with_context(|| format!("unexpected {what} result shape"))

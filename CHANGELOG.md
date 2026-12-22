@@ -35,11 +35,29 @@ package when that version is new.
   COMMIT;
   ```
 
-- Dispatch, `pickup`, `checkpoint` and `complete` of clients of 0.1.28 and
-  later work with the new server, with one case to avoid: a session that uses
-  the worker's own token and calls `checkpoint` on a task that one of that
-  worker's jobs holds, or held last, commits and pushes, and the server then
-  refuses the handoff.
+- Install the server before the clients that will dispatch with a role. A new
+  client works with a 0.1.34 server as before, and refuses a role there.
+  Dispatch, `pickup`, `checkpoint` and `complete` of clients of 0.1.28 and
+  later work with the new server, with one case to avoid in clients 0.1.28 to
+  0.1.34: a session that uses a worker's own token and calls `checkpoint` on a
+  task that one of that worker's jobs holds, or held last, commits and pushes,
+  and the server then refuses the handoff. This release refuses it before it
+  commits.
+- Before upgrading a client, look at the `env` list of each worker in
+  client.toml. A worker that lists a name starting with `AUTOBAHN_` or
+  `GIT_CONFIG_`, or `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE` or
+  `GIT_INDEX_FILE`, is no longer dispatchable, with a role or without.
+  `list_workers` gives the reason.
+- Clients of 0.1.34 and earlier refuse a client.toml that has `[roles.*]`,
+  `set_env` or `set_env_from_file`. Upgrade every client that reads the file,
+  and restart the sessions and the service that use it, before adding them.
+- To let the client service finish role jobs, run
+  `autobahn-client service install` again with the roles' token variables
+  set.
+- Let role jobs finish before going back to 0.1.34. An older client leaves an
+  unfinished role job alone, and the SQL above deletes its tokens. A role
+  job's kept release and pending attempt are in `role-release.pending.json`
+  and `role-attempt.pending.json`, which an older client does not read.
 - A client older than 0.1.28 does not name the job when it releases a job
   that has no handoff (a job canceled while queued), so the server refuses
   the release and the task stays leased until the lease ends. Upgrade such a
@@ -63,8 +81,30 @@ package when that version is new.
   refused. Reading other tasks is allowed. The worker's token is
   also refused `claim_task`, `release_task`, `write_handoff`,
   `record_attempt` and `revoke_job_token` on its own task. `whoami` shows the
-  token's `job_id`, `task`, `task_id` and `job_side`. autobahn-client does
-  not use them yet (AB-2239).
+  token's `job_id`, `task`, `task_id` and `job_side` (AB-2239).
+- autobahn-client: `dispatch` takes `role`, with `worker`. The job then runs
+  as the role's actor with two tokens of its own, issued with the token in
+  the variable that `[roles.<role>].token_env` names, and revoked when the job
+  is done. The worker has to be Claude Code, with a command that starts
+  `claude --strict-mcp-config --mcp-config <file>` and passes none of
+  `--plugin-dir`, `--plugin-url`, `--agents` and `--settings`. It gets a copy
+  of that file with its own token in the autobahn and autobahn-client
+  entries. Any other MCP server has to be listed in
+  `[roles.<role>].extra_mcp_servers`. Dispatch refuses, before it claims the
+  task, an attempt group with a role and a worker whose command, MCP file or
+  environment could give it another tracker token: another MCP server, a
+  variable that holds a token, or a token the client holds in any argument,
+  MCP entry or variable value. The worker still runs as the same user as the
+  client and can read the client's token files until AB-87 separates them.
+  `job_status` shows the job's `role` (AB-1284).
+- autobahn-client: worker keys `set_env`, a table of values, and
+  `set_env_from_file`, a table of variable names to file paths, set variables
+  in the worker's environment, so a wrapper script is not needed for that.
+  Dispatch reads the files before it claims the task and removes one trailing
+  newline. A client.toml with `set_env` must not be readable by others
+  (AB-1284).
+- autobahn-client: `service install` also writes the token variable of every
+  role (AB-1284).
 - autobahn-skills: a `research` skill for research flags. The lead triages
   each flag on its abstract and answers clear cases at once. A paper that may
   matter is read by a worker in a separate task labelled `research-read`,
@@ -78,6 +118,22 @@ package when that version is new.
 
 ### Changed
 
+- autobahn-client: a worker whose `env` lists a name starting with
+  `AUTOBAHN_` or `GIT_CONFIG_`, or `GIT_DIR`, `GIT_COMMON_DIR`,
+  `GIT_WORK_TREE` or `GIT_INDEX_FILE`, is not dispatchable, with a role or
+  without. These would replace the job's own settings or point its git at
+  another repository (AB-1284).
+- autobahn-client: `checkpoint` on a task that a dispatched job of the same
+  actor holds, or held last, is refused before it commits. The server refuses
+  that handoff too (AB-1284).
+- autobahn-client: a Claude Code worker whose command passes `--agents` gets
+  no shared memories, with or without a role. An agent defined there can name
+  MCP servers of its own (AB-1284).
+- autobahn-client: a dispatch with no role is refused when the worker's own
+  token belongs to an actor that has a role. Dispatch it with that role, or
+  give the worker the token of an actor with no role (AB-1284).
+- autobahn-client: a job's supervisor treats its lease as lost when a renewal
+  returns one held for another session of the same actor (AB-1284).
 - autobahn-server: a task's lease records the session id it was claimed with,
   returned as `lease_session_id`. A lease held for a dispatched job now
   refuses a `claim_task`, `release_task` or `write_handoff` by the same actor

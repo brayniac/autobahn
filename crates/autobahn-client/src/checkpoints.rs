@@ -252,9 +252,11 @@ fn reject(p: &Path) {
 
 /// Why the server would refuse a handoff from `me` on the task in `detail`
 /// (`get_task`'s answer), or `None` if it would take it. With `release`, the
-/// caller must hold the lease. These are the server's rules for
-/// `write_handoff` and `release_task`.
-pub fn refusal(detail: &Value, me: &str, release: bool) -> Option<String> {
+/// caller must hold the lease. `session` is the session id the handoff names.
+/// These are the server's rules for `write_handoff` and `release_task`: a
+/// lease a job holds, or held last, is that job's, not its actor's
+/// (docs/design.md, "Task leases").
+pub fn refusal(detail: &Value, me: &str, session: Option<&str>, release: bool) -> Option<String> {
     let t = &detail["task"];
     let reference = t["ref"].as_str().unwrap_or("the task");
     if let Some(state @ ("done" | "canceled")) = t["state"].as_str() {
@@ -262,17 +264,31 @@ pub fn refusal(detail: &Value, me: &str, release: bool) -> Option<String> {
             "{reference} is {state}; a closed task takes no handoff"
         ));
     }
-    let last_claimant = detail["history"]
+    let claim = detail["history"]
         .as_array()
-        .and_then(|h| h.iter().rev().find(|e| e["kind"] == "task_claimed"))
-        .and_then(|e| e["actor"].as_str());
+        .and_then(|h| h.iter().rev().find(|e| e["kind"] == "task_claimed"));
+    let last_claimant = claim.and_then(|e| e["actor"].as_str());
+    // A server from before leases recorded a session sends no such key, and
+    // has no such rule.
+    let of_job = |s: Option<&Value>| -> Option<String> {
+        t.get("lease_session_id")?;
+        let job = s?.as_str().filter(|s| autobahn_types::is_job_id(s))?;
+        (session != Some(job)).then(|| {
+            format!(
+                "{reference} is held, or was held last, for job {job} of your actor ({me}), not \
+                 for this session; pickup first, once the job has ended"
+            )
+        })
+    };
     match t["lease_holder"].as_str() {
-        Some(h) if h == me => None,
+        Some(h) if h == me => of_job(t.get("lease_session_id")),
         Some(h) => Some(format!(
             "{reference} is leased by {h}, not you ({me}); pickup first"
         )),
         None if release => Some(format!("{reference} has no lease to release; pickup first")),
-        None if last_claimant == Some(me) => None,
+        None if last_claimant == Some(me) => {
+            of_job(claim.map(|e| &e["data"]["agent"]["session_id"]))
+        }
         None => Some(format!(
             "you do not hold the lease on {reference} and were not its last holder; pickup first"
         )),
@@ -509,7 +525,12 @@ async fn resume_one(
     }
     let lapsed = r.release && lapsed_release(&detail, me);
     let release = r.release && !lapsed;
-    if let Some(why) = refusal(&detail, me, release) {
+    let session = r
+        .handoff
+        .agent
+        .as_ref()
+        .and_then(|a| a.session_id.as_deref());
+    if let Some(why) = refusal(&detail, me, session, release) {
         return Ok(Outcome::Reject(why));
     }
     match send(tracker, r, release).await {
@@ -555,11 +576,48 @@ mod tests {
                 "history": [ { "kind": "task_claimed", "actor": claimant } ],
             })
         };
-        assert!(refusal(&d(json!("me"), "me"), "me", true).is_none());
-        assert!(refusal(&d(json!("you"), "you"), "me", false).is_some());
-        assert!(refusal(&d(Value::Null, "me"), "me", false).is_none());
-        assert!(refusal(&d(Value::Null, "me"), "me", true).is_some());
-        assert!(refusal(&d(Value::Null, "you"), "me", false).is_some());
+        assert!(refusal(&d(json!("me"), "me"), "me", None, true).is_none());
+        assert!(refusal(&d(json!("you"), "you"), "me", None, false).is_some());
+        assert!(refusal(&d(Value::Null, "me"), "me", None, false).is_none());
+        assert!(refusal(&d(Value::Null, "me"), "me", None, true).is_some());
+        assert!(refusal(&d(Value::Null, "you"), "me", None, false).is_some());
+
+        // A lease of a job of the same actor, live or lapsed.
+        let job = "6b296b6f-50644-3-ceb82003";
+        let of = |holder: Value, session: Value| {
+            json!({
+                "task": { "ref": "AB-1", "state": "in_progress", "lease_holder": holder,
+                          "lease_session_id": if holder.is_null() { Value::Null } else { session.clone() } },
+                "history": [ { "kind": "task_claimed", "actor": "me",
+                               "data": { "agent": { "session_id": session } } } ],
+            })
+        };
+        for holder in [json!("me"), Value::Null] {
+            let d = of(holder.clone(), json!(job));
+            for other in [
+                None,
+                Some("a-claude-session"),
+                Some("6b296b6f-50644-4-ceb82003"),
+            ] {
+                let why = refusal(&d, "me", other, false).unwrap();
+                assert!(why.contains(job), "{why}");
+            }
+            assert_eq!(refusal(&d, "me", Some(job), false), None);
+            // Not a job's: another session of the actor may continue it.
+            let d = of(holder.clone(), json!("a-claude-session"));
+            assert_eq!(refusal(&d, "me", Some("another"), false), None);
+            assert_eq!(
+                refusal(&of(holder.clone(), Value::Null), "me", None, false),
+                None
+            );
+            // A server without the field has no such rule.
+            let mut old = of(holder, json!(job));
+            old["task"]
+                .as_object_mut()
+                .unwrap()
+                .remove("lease_session_id");
+            assert_eq!(refusal(&old, "me", None, false), None);
+        }
     }
 
     #[tokio::test]

@@ -358,8 +358,27 @@ pub struct Secure {
     pub pause_after_reclaim: Option<PathBuf>,
 }
 
+/// Whether the server refused a `log_progress` because the job's lease ended:
+/// it expired, or, for a call with a job token, the sweeper has cleared it.
 fn is_expired_refusal(e: &anyhow::Error) -> bool {
-    is_refusal(e) && format!("{e:#}").contains("expired; claim_task again")
+    let m = format!("{e:#}");
+    is_refusal(e) && (m.contains("expired; claim_task again") || m.contains("holds no lease on"))
+}
+
+/// Whether the server refused a `log_progress` because the lease is not the
+/// job's now: [`is_expired_refusal`], or another job or session holds it.
+pub fn is_lease_refusal(e: &anyhow::Error) -> bool {
+    is_expired_refusal(e) || (is_refusal(e) && format!("{e:#}").contains(" is held for "))
+}
+
+/// Whether the task `t` is leased by `who`'s job: its actor holds the lease,
+/// and the lease's session, which a server from before leases recorded it
+/// does not send, is the job.
+pub fn holds(t: &Value, who: &Who) -> bool {
+    t["lease_holder"].as_str() == Some(who.worker_actor.as_str())
+        && t["lease_session_id"]
+            .as_str()
+            .is_none_or(|s| s == who.job_id)
 }
 
 /// `lease_expires_at` of a task (RFC 3339) in ms since the epoch.
@@ -515,7 +534,7 @@ impl Secure {
                 // Another pass decides it.
                 _ => continue,
             }
-            if response["lease_holder"].as_str() != Some(self.who.worker_actor.as_str()) {
+            if !holds(&response, &self.who) {
                 continue;
             }
             if check_margin {
@@ -566,6 +585,31 @@ impl Secure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The server's refusals of `log_progress`, as `service/tasks.rs` words
+    /// them, and the same text from something that is not a refusal.
+    #[test]
+    fn lease_refusals_are_read_from_the_servers_words() {
+        let refusal = |m: &str| anyhow::Error::new(crate::tracker::ToolError(m.into()));
+        let expired = [
+            "your lease on WEB-1 expired; claim_task again",
+            "job 19a2b3c4-100-1-0a1b2c3d holds no lease on WEB-1",
+        ];
+        for m in expired {
+            assert!(is_expired_refusal(&refusal(m)), "{m}");
+            assert!(is_lease_refusal(&refusal(m)), "{m}");
+        }
+        let held = "the lease on WEB-1 is held for w (session x), and this call is from w";
+        assert!(!is_expired_refusal(&refusal(held)));
+        assert!(is_lease_refusal(&refusal(held)));
+        for m in expired.iter().chain([&held]) {
+            assert!(
+                !is_lease_refusal(&anyhow::anyhow!("{m}")),
+                "not a refusal: {m}"
+            );
+        }
+        assert!(!is_lease_refusal(&refusal("task WEB-1 not found")));
+    }
 
     fn ev(id: i64, kind: &str, actor: Option<&str>, data: Value) -> Value {
         json!({ "id": id, "kind": kind, "actor": actor, "data": data })

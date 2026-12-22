@@ -1,5 +1,5 @@
 {
-  "schema": 4,
+  "schema": 5,
   "client_version": "9.0.0",
   "phase": "running",
   "prior_state": "ready",
