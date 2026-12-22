@@ -1382,6 +1382,7 @@ fn main() -> Result<()> {
                 scope,
                 jobs,
                 limit,
+                profile_categories: settings.judge_profile_categories,
                 writes,
                 lock: Some(db_path.clone()),
                 waits: judge::ClaimWaits::default(),
