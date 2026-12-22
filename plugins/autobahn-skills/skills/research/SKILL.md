@@ -1,6 +1,6 @@
 ---
 name: research
-description: Work the research inbox — the proposed tasks labelled `research-flag` that the researcher files for each arXiv paper it flags. The lead triages each flag on its abstract against the project's brief, open work and docs, and answers clear misses and clear hits at once; for a paper that may matter it files a reading task labelled `research-read` and dispatches it. The worker reads the paper, checks what the project already knows, writes the project doc `research/<flag ref>-<slug>` (claims, evidence, mechanism, where it applies, what to try and how to measure it, limits), files the tasks it calls for, and ends with a verdict line. The lead checks the doc against the paper, answers the flag the way the server and the researcher read it (accept or decline for a proposed flag, label and complete for one that is not), accepts or declines the worker's tasks, and completes the reading task. Use when answering research flags, when a lead session has run out of other work, when filing or working a `research-read` task, and when reviewing one.
+description: Work the research inbox — the proposed tasks labelled `research-flag` that the researcher files for each arXiv paper it flags. The lead triages each flag on its abstract against the project's brief, open work and docs, and answers clear misses and clear hits at once; for a paper that may matter it files a reading task labelled `research-read` and dispatches it. The worker reads the paper, checks what the project already knows, writes the project doc `research/<flag ref>-<slug>` (claims, evidence, mechanism, where it applies, what to try and how to measure it, limits), files the tasks it calls for, and ends with a verdict line. The lead checks the doc against the paper, answers the flag the way the server and the researcher read it (accept or decline for a proposed flag; label and complete for one that is not proposed and has no accept or decline; complete only, for one already accepted or declined), accepts or declines the worker's tasks, and completes the reading task. Use when answering research flags, when a lead session has run out of other work, when filing or working a `research-read` task, and when reviewing one.
 ---
 
 # research
@@ -32,7 +32,10 @@ separate reading task. The lead reviews the reading and answers the flag.
 | `accept_task` | autobahn | answer a proposed flag "relevant"; accept a proposed follow-up task |
 | `update_task` | autobahn | decline a proposed flag or task (state `canceled`); label a flag that is not proposed |
 | `complete_task` | autobahn | answer a flag that is not proposed; complete a reading task with no repository |
+| `list_workers` | autobahn-client | find a worker that can fetch web pages for a reading task |
 | `dispatch` | autobahn-client | start a worker on a reading task |
+| `pickup` | autobahn-client | check out a reading task's attempt to review it |
+| `checkpoint` | autobahn-client | send a reading task back with the review's findings |
 | `review_attempt` | autobahn-client | record the review of a reading task's attempt |
 | `complete` | autobahn-client | complete a reading task dispatched in a repository |
 
@@ -72,7 +75,7 @@ ships with.
 The flag's "How to answer" section is what the researcher wrote when it
 filed the flag. Two forms exist:
 
-- Accept or decline (researcher 0.9 and later, `task_body` in
+- Accept or decline (researcher 0.9.5 and later, `task_body` in
   `crates/researcher/src/post.rs:1386`): a one-sentence progress note, then
   accept the task (relevant) or decline it by setting its state to canceled
   (not relevant).
@@ -99,7 +102,8 @@ refused. Pick the form from `get_task`:
 | `proposed` | Relevant | Not relevant |
 | --- | --- | --- |
 | `true` | `log_progress` (one sentence), then `accept_task` with the `updated_at` you read | `log_progress` (one sentence), then `update_task` with `state: "canceled"` and the label list plus `not-relevant` |
-| `false` | `update_task` with the label list plus `relevant`, then `complete_task` with a one-sentence summary | `update_task` with the label list plus `not-relevant`, then `complete_task` with a one-sentence summary |
+| `false`, history has `task_accepted`, or `task_updated` with `declined: true` | already answered: do not label it; `complete_task` with a one-sentence summary | already answered: do not label it; `complete_task` with a one-sentence summary |
+| `false`, neither event | `update_task` with the label list plus `relevant`, then `complete_task` with a one-sentence summary | `update_task` with the label list plus `not-relevant`, then `complete_task` with a one-sentence summary |
 
 When the body's form and the table agree, this is following the body. When
 they differ, follow the table: it gives the answer the body asks for in the
@@ -122,9 +126,18 @@ control"). After a reading, add the doc path.
 Do this when the lead is out of other work (`lead-resume`, step 5).
 
 1. List the inbox: `search_tasks` with the project, `label:
-   "research-flag"` and `proposed: true`, then again with `proposed: false`
-   (older flags that are not proposed). Take priority 2 (strong) first, then
-   newest first.
+   "research-flag"` and `proposed: true`. Take priority 2 (strong) first,
+   then newest first. Flags filed before the researcher's actor was held
+   were made proposed (`docs/design.md`, "Research flags", decision 6), so
+   an open flag with `proposed: false` is rare. If one turns up, `get_task`
+   it and read its history:
+   - It has a `task_accepted` event, or a `task_updated` event with
+     `declined: true`: it is already answered, and the researcher reads that
+     answer whatever the labels (`post.rs:1479`). Do not label it. If a
+     worker attempt is on it, review that per `delegate` first. Then complete
+     it with `complete_task` and a one-sentence summary.
+   - It has neither event: it is unanswered. Triage it as below and answer it
+     with label and complete.
 2. List the open reading tasks: `search_tasks` with `label: "research-read"`.
    Skip a flag that one of them names.
 3. Read the project once per session: `project_brief` (summary, open tasks,
@@ -168,9 +181,9 @@ carries the whole procedure, because a worker may run without this skill
 paper's title, the doc path and the project's problems the lead thinks it
 may bear on.
 
-Leave the flag alone until the reading is reviewed. Then `dispatch` the
-reading task (the `delegate` skill, step 1) to a worker that can fetch
-web pages; check `list_workers` for one.
+Dispatch the reading task now (the `delegate` skill, step 1) to a worker
+that can fetch web pages. Leave the flag alone until the reading is
+reviewed.
 
 ## 2. Reading (worker)
 
@@ -213,8 +226,17 @@ the paper rules it out.
 
 ## 3. Review (lead)
 
-Review the reading task's attempt as the `delegate` skill says for a job
-with no code change: there is no diff, so the review is of the doc.
+Follow `delegate` section 2: `pickup`, then steps 4 and 5. Skip the diff,
+`review_tier` and the acceptance commands; review at T2 and pass the
+reviewer's `reviewer_agent_id`. There is no diff, so the review is of the
+doc.
+
+A worker without the autobahn MCP tools (pi runs with `--no-mcp`) cannot
+call `write_doc` or `create_task`. Its handoff then holds the doc's full text
+under a heading `Doc: research/<ref>-<slug>`, and each task's title, body and
+acceptance criteria. After the review passes, the lead writes the doc with
+`write_doc` and files the tasks with `create_task` from the handoff, and
+names them in the flag's answer and the reading task's summary.
 
 1. Check the doc against the paper. Give a fresh reviewer agent the arXiv
    URL and the doc, not the worker's verdict, and have it check each claim

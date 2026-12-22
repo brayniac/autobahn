@@ -1,7 +1,7 @@
 ---
 status: shipped
-opened: 2026-12-21
-updated: 2026-12-21
+opened: 2026-12-22
+updated: 2026-12-22
 task: AB-2261
 branch: task/ab-2261
 prs: []
@@ -55,8 +55,13 @@ Replacing `accept_task` with `accept_taskx` in the skill's table made
   The researcher's `answer` (`post.rs:1445`) reads an accept as relevant and
   a decline as not relevant whatever the labels, so accept or decline gives
   the answer that body asks for. A flag that is not proposed cannot be
-  accepted (`tasks.rs:871`), and cancelling it is read as no answer, so it
-  takes label and complete.
+  accepted (`tasks.rs:871`). If its history already has an accept or a
+  decline, the researcher reads that answer before the state
+  (`post.rs:1479`), so the lead completes it without a label. Only a
+  not-proposed flag with neither event takes label and complete; cancelling
+  it is read as no answer. Such flags are rare, because the flags filed
+  before the researcher's actor was held were made proposed
+  (`docs/design.md`, "Research flags", decision 6).
 - Tasks the worker files are checked for `proposed` at review. They arrive
   proposed only if the worker's actor is held (`tasks.rs:509`): new actors
   are trusted, the `worker` role is held
@@ -68,6 +73,11 @@ Replacing `accept_task` with `accept_taskx` in the skill's table made
   `--no-skills`, and the client copies only the `experiment` skill into a
   prompt (`dispatch.rs:4310`). Reopen if the client gets a prompt template
   for `research-read`.
+- pi workers also run with `--no-mcp`
+  (`crates/autobahn-client/src/config.rs:13`), so the template gives a
+  fallback for `write_doc` and `create_task` as the experiment prompt does
+  (`dispatch.rs:4379-4382`): the doc's full text and the tasks go in the
+  handoff, and the lead writes and files them at review.
 - The worker does not touch the flag. A job token is refused `log_progress`
   and `update_task` on any task but its own (CHANGELOG, AB-2239), and the
   answer is the lead's.
