@@ -10,15 +10,17 @@ const LEAD_SUSPEND: &str =
 const LEAD_RESUME: &str =
     include_str!("../../../plugins/autobahn-skills/skills/lead-resume/SKILL.md");
 const MAINTAIN: &str = include_str!("../../../plugins/autobahn-skills/skills/maintain/SKILL.md");
+const RESEARCH: &str = include_str!("../../../plugins/autobahn-skills/skills/research/SKILL.md");
 
 /// Each skill's directory name, its SKILL.md, and the fewest rows its tool
 /// table may have (a table shorter than that was probably not parsed).
-const SKILLS: [(&str, &str, usize); 5] = [
+const SKILLS: [(&str, &str, usize); 6] = [
     ("autobahn", SKILL, 10),
     ("delegate", DELEGATE, 10),
     ("lead-suspend", LEAD_SUSPEND, 10),
     ("lead-resume", LEAD_RESUME, 10),
     ("maintain", MAINTAIN, 6),
+    ("research", RESEARCH, 10),
 ];
 
 /// Rows of the form "| `tool` | server | ..." from a skill's tool tables:

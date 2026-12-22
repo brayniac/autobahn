@@ -65,6 +65,14 @@ package when that version is new.
   `record_attempt` and `revoke_job_token` on its own task. `whoami` shows the
   token's `job_id`, `task`, `task_id` and `job_side`. autobahn-client does
   not use them yet (AB-2239).
+- autobahn-skills: a `research` skill for research flags. The lead triages
+  each flag on its abstract and answers clear cases at once. A paper that may
+  matter is read by a worker in a separate task labelled `research-read`,
+  which writes the project doc `research/<flag ref>-<slug>` and files the
+  tasks it calls for. The lead reviews the doc and answers the flag in the
+  form the server allows: accept or decline when the flag is proposed, label
+  and complete when it is not. `lead-resume` and `delegate` point to it
+  (AB-2261).
 
 ### Changed
 
