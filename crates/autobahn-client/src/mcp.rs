@@ -128,6 +128,12 @@ pub struct DispatchParams {
     /// handoff pushes to the handoff's repository, and dispatch refuses a
     /// repo_url that differs from it.
     pub repo_url: Option<String>,
+    /// With worker: the factory role the job runs with, e.g. "integrator".
+    /// Needs `[roles.<role>].token_env` in client.toml and a Claude Code
+    /// worker; the job gets tokens of its own, limited to this task and
+    /// role. Omit it for a job that uses its worker's own token. Not with
+    /// workers or group.
+    pub role: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -474,7 +480,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Start a headless worker on a task. The worker claims the task under its own identity and runs in a new git worktree, supervised by a process that outlives this client; returns a job id once the job is queued or its worker has started. If dispatch returns while the job is queued (a worker with max_jobs passes through the queue, and dispatch can return there even with a slot free), a later failure to start it is reported by wait_job and job_status; otherwise a failure to start is a dispatch error. Refused if the worker is interactive-only or would bill per token. A task with no handoff pushes to the remote of repo_path whose fetch URL is the project's repository URL; dispatch refuses it when no remote fetches from that URL, so a remote URL or insteadOf rule an earlier worker left in the repository does not receive the push. For a task whose work is in another repository, pass repo_url with that repository's URL. With workers instead of worker, makes an attempt group to compare workers on one task: every job starts from the same commit with the same prompt and pushes to a branch of its own, and the jobs run one after another. The first job starts now; this client starts each next one when the last has ended (at its [resume] interval). Returns the group, with its id, jobs and planned slots; pass that id to wait_job, job_status and cancel_job. With group and workers, adds a slot per worker to an open or unselected finished group, or with replaces re-runs a failed job as a new slot that replaces it. Review each job's attempt, then choose one with select_attempt."
+        description = "Start a headless worker on a task. The worker claims the task under its own identity and runs in a new git worktree, supervised by a process that outlives this client; returns a job id once the job is queued or its worker has started. If dispatch returns while the job is queued (a worker with max_jobs passes through the queue, and dispatch can return there even with a slot free), a later failure to start it is reported by wait_job and job_status; otherwise a failure to start is a dispatch error. Refused if the worker is interactive-only or would bill per token. With role, the job runs with that factory role under tokens of its own. A task with no handoff pushes to the remote of repo_path whose fetch URL is the project's repository URL; dispatch refuses it when no remote fetches from that URL, so a remote URL or insteadOf rule an earlier worker left in the repository does not receive the push. For a task whose work is in another repository, pass repo_url with that repository's URL. With workers instead of worker, makes an attempt group to compare workers on one task: every job starts from the same commit with the same prompt and pushes to a branch of its own, and the jobs run one after another. The first job starts now; this client starts each next one when the last has ended (at its [resume] interval). Returns the group, with its id, jobs and planned slots; pass that id to wait_job, job_status and cancel_job. With group and workers, adds a slot per worker to an open or unselected finished group, or with replaces re-runs a failed job as a new slot that replaces it. Review each job's attempt, then choose one with select_attempt."
     )]
     async fn dispatch(
         &self,
@@ -484,6 +490,10 @@ impl Mcp {
         let client = self.client();
         let dir = p.repo_path.unwrap_or_else(|| client.default_dir.clone());
         let repo_url = p.repo_url.filter(|u| !u.trim().is_empty());
+        let role = dispatch_role(p.role)?;
+        if role.is_some() && (p.workers.is_some() || p.group.is_some()) {
+            return Err("an attempt group takes no role; pass role with worker".into());
+        }
         let group_only = p.samples.is_some() || p.base.is_some() || p.handoff.is_some();
         match (p.worker, p.workers, p.group) {
             (Some(worker), None, None) => {
@@ -499,6 +509,7 @@ impl Mcp {
                 }
                 let opts = JobOptions {
                     repo_url,
+                    role,
                     ..Default::default()
                 };
                 out(self
@@ -893,9 +904,18 @@ fn extend_target(worker_job: Option<&str>, job: Option<String>) -> Result<String
     }
 }
 
+/// A dispatch's `role`, trimmed. A blank one is refused: read as no role, it
+/// would run the job with its worker's own token.
+fn dispatch_role(role: Option<String>) -> Result<Option<String>, String> {
+    match role.map(|r| r.trim().to_string()) {
+        Some(r) if r.is_empty() => Err("role is blank; name a role or omit it".into()),
+        r => Ok(r),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{INSTRUCTIONS, build_instructions, extend_target};
+    use super::{INSTRUCTIONS, build_instructions, dispatch_role, extend_target};
     use crate::config::{Billing, Config, WorkerConfig};
     use crate::dispatch::Dispatcher;
 
@@ -913,6 +933,8 @@ mod tests {
             token: Some("SECRETTOKEN".into()),
             token_env: None,
             env: vec!["SECRETENV".into()],
+            set_env: Default::default(),
+            set_env_from_file: Default::default(),
             max_minutes: None,
             idle_timeout_minutes: None,
             result_grace_seconds: None,
@@ -939,6 +961,18 @@ mod tests {
         refused.headless = false;
         cfg.workers.insert("interactive".into(), refused);
         Dispatcher::new(cfg, "http://x".into(), "/tmp/x".into(), vec![], None)
+    }
+
+    #[test]
+    fn a_blank_role_is_refused() {
+        assert_eq!(dispatch_role(None), Ok(None));
+        assert_eq!(
+            dispatch_role(Some(" lead ".into())),
+            Ok(Some("lead".into()))
+        );
+        for r in ["", "  "] {
+            assert!(dispatch_role(Some(r.into())).unwrap_err().contains("blank"));
+        }
     }
 
     #[test]

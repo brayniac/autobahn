@@ -3,22 +3,26 @@
 //! client, recovery of a dead supervisor, signals, and the queue. Each test
 //! names its row in the design's table.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use autobahn_client::config::{Billing, Config, SweepConfig, WorkerConfig};
+use autobahn_client::config::{Billing, Config, RoleConfig, SweepConfig, WorkerConfig};
 use autobahn_client::dispatch::{DispatchHooks, Dispatcher, JobState, Options};
 use autobahn_client::supervisor::Hooks;
 use autobahn_client::tracker::Tracker;
 use autobahn_server::api;
+use autobahn_server::clock::Clock;
 use autobahn_server::model::{Actor, TaskState};
 use autobahn_server::service::{ActorSettings, NewTask, Service};
 use serde_json::{Value, json};
 
 #[path = "supervisor/groups.rs"]
 mod groups;
+#[path = "supervisor/roles.rs"]
+mod roles;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = hygiene::git_command(dir, args).output().unwrap();
@@ -134,16 +138,16 @@ impl Drop for Setup {
 }
 
 async fn setup() -> Setup {
+    setup_with_clock(Clock::System).await
+}
+
+async fn setup_with_clock(clock: Clock) -> Setup {
     let tmp = tempfile::tempdir().unwrap();
     // A file database: these tests kill clients mid-request, and a dropped
     // query can close the pool's one in-memory connection, which takes the
     // database with it.
-    let svc = Service::open(&format!(
-        "sqlite://{}",
-        tmp.path().join("db.sqlite").display()
-    ))
-    .await
-    .unwrap();
+    let db = format!("sqlite://{}", tmp.path().join("db.sqlite").display());
+    let svc = Service::open_with_clock(&db, clock).await.unwrap();
     let app = api::router(
         svc.clone(),
         api::Config {
@@ -247,6 +251,8 @@ fn worker(script: &Path) -> WorkerConfig {
         token: None,
         token_env: Some("WORKER_TOKEN".into()),
         env: vec![],
+        set_env: Default::default(),
+        set_env_from_file: Default::default(),
         max_minutes: Some(5),
         idle_timeout_minutes: None,
         result_grace_seconds: None,
@@ -454,6 +460,8 @@ struct D {
     extra_env: Vec<(String, String)>,
     profile: Option<String>,
     sweep: SweepConfig,
+    roles: BTreeMap<String, RoleConfig>,
+    own_token: Option<String>,
 }
 
 impl D {
@@ -470,12 +478,15 @@ impl D {
             extra_env: Vec::new(),
             profile: None,
             sweep: SweepConfig::default(),
+            roles: BTreeMap::new(),
+            own_token: None,
         }
     }
 
     fn build(self, s: &Setup) -> Arc<Dispatcher> {
         let mut cfg = Config {
             sweep: self.sweep,
+            roles: self.roles,
             ..Config::default()
         };
         for (n, w) in self.workers {
@@ -510,6 +521,7 @@ impl D {
                 dispatch_hooks: self.dhooks,
                 config_path: None,
                 server_pinned: false,
+                own_token: self.own_token,
             },
         )
     }
@@ -1085,6 +1097,7 @@ fn rotated_after_start(s: &Setup) -> Arc<Dispatcher> {
             dispatch_hooks: DispatchHooks::default(),
             config_path: Some(path.clone()),
             server_pinned: false,
+            own_token: None,
         },
     );
     let mut rotated = Config::default();
@@ -1156,6 +1169,7 @@ async fn recovery_uses_a_server_changed_after_start() {
             dispatch_hooks: DispatchHooks::default(),
             config_path: Some(path),
             server_pinned: false,
+            own_token: None,
         },
     );
     d2.job(&job_id).await.unwrap();

@@ -28,8 +28,14 @@ use crate::procs::StartTime;
 /// `group` and `group_slot` and is written only for a job of an attempt
 /// group: an older client then ignores group jobs, while single jobs keep
 /// schema 2 ([`SINGLE_SCHEMA`]).
-pub const SCHEMA: u32 = 3;
-/// The schema of a job outside an attempt group.
+///
+/// Schema 4 (AB-1284, docs/design.md "Tokens and authorization by role")
+/// adds `role` and is written only for a job dispatched with a role: an
+/// older client would act for the job with its worker's own token.
+pub const SCHEMA: u32 = 4;
+/// The schema of a job of an attempt group.
+pub const GROUP_SCHEMA: u32 = 3;
+/// The schema of a job outside an attempt group and with no role.
 pub const SINGLE_SCHEMA: u32 = 2;
 /// The newest `spec.json` version this client reads and writes.
 pub const SPEC_VERSION: u32 = 1;
@@ -321,6 +327,11 @@ pub struct State {
     /// started. Absent outside a group, and when the remote did not answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_branch_commit: Option<String>,
+    /// The factory role the job was dispatched with (schema 4). Whoever acts
+    /// for the job then uses its own tokens ([`crate::roles::JobAuth`]),
+    /// never the worker's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     pub job: Job,
 }
 
@@ -420,15 +431,22 @@ impl State {
             group: None,
             group_slot: None,
             default_branch_commit: None,
+            role: None,
             job,
         }
     }
 
     /// Mark the job as filling `slot` of `group`, which needs schema 3.
     pub fn set_group(&mut self, group: &str, slot: i64) {
-        self.schema = SCHEMA;
+        self.schema = GROUP_SCHEMA;
         self.group = Some(group.to_string());
         self.group_slot = Some(slot);
+    }
+
+    /// Mark the job as dispatched with `role`, which needs schema 4.
+    pub fn set_role(&mut self, role: &str) {
+        self.schema = SCHEMA;
+        self.role = Some(role.to_string());
     }
 
     /// The group and slot the job fills.
@@ -437,7 +455,7 @@ impl State {
     }
 
     /// Upgrade a schema-1 state to schema 2: a stage-1 owner had the job
-    /// (S11). Schemas 2 and 3 are left alone. Returns whether it changed
+    /// (S11). Later schemas are left alone. Returns whether it changed
     /// anything; the caller writes it.
     pub fn upgrade_schema(&mut self) -> bool {
         if self.schema >= SINGLE_SCHEMA {
@@ -462,6 +480,7 @@ impl State {
         j.last_progress = self.last_progress.clone();
         j.group = self.group.clone();
         j.group_slot = self.group_slot;
+        j.role = self.role.clone();
         if self.schema > SCHEMA {
             j.warnings.push(format!(
                 "state.json has schema {}, newer than this client's {SCHEMA} (written by client \
@@ -592,6 +611,8 @@ impl Spec {
                 token: None,
                 token_env: None,
                 env: Vec::new(),
+                set_env: Default::default(),
+                set_env_from_file: Default::default(),
                 max_minutes: None,
                 idle_timeout_minutes: None,
                 result_grace_seconds: None,
@@ -954,7 +975,7 @@ mod tests {
     use super::*;
 
     const V1_EXTRA: &str = include_str!("../tests/fixtures/state-v1-extra.json");
-    const V4: &str = include_str!("../tests/fixtures/state-v4.json");
+    const V5: &str = include_str!("../tests/fixtures/state-v5.json");
 
     fn tmpdir() -> PathBuf {
         // A per-process counter makes the name unique among this process's
@@ -1027,17 +1048,17 @@ mod tests {
     }
 
     /// Row 35: a schema-1 file with an extra field and an unknown phase
-    /// parses; a schema-4 file parses and is shown with a warning.
+    /// parses; a schema-5 file parses and is shown with a warning.
     #[test]
     fn state_files_from_other_versions_parse() {
         let s: State = serde_json::from_str(V1_EXTRA).unwrap();
         assert_eq!(s.phase, Phase::Unknown("hibernating".into()));
         assert_eq!(s.phase.as_str(), "hibernating");
-        let s: State = serde_json::from_str(V4).unwrap();
-        assert_eq!(s.schema, 4);
+        let s: State = serde_json::from_str(V5).unwrap();
+        assert_eq!(s.schema, 5);
         let j = s.job_view();
         assert!(
-            j.warnings.iter().any(|w| w.contains("schema 4")),
+            j.warnings.iter().any(|w| w.contains("schema 5")),
             "{:?}",
             j.warnings
         );
@@ -1051,7 +1072,7 @@ mod tests {
         assert_eq!(s.schema, 1);
         assert!(s.upgrade_schema());
         assert_eq!((s.schema, s.stage1_owned), (2, true));
-        for schema in [2, 3] {
+        for schema in [2, 3, 4] {
             s.schema = schema;
             s.stage1_owned = false;
             assert!(!s.upgrade_schema());

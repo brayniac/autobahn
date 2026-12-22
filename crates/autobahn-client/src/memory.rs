@@ -312,17 +312,15 @@ fn check_claude_mcp(
                 .to_string(),
         );
     }
-    if args.iter().any(|a| {
-        a == "--plugin-dir"
-            || a.starts_with("--plugin-dir=")
-            || a == "--plugin-url"
-            || a.starts_with("--plugin-url=")
-    }) {
-        return Err(
-            "claude-code worker command passes --plugin-dir or --plugin-url, which can load \
-             additional MCP servers"
-                .to_string(),
-        );
+    // An agent's `mcpServers` start under --strict-mcp-config, too.
+    if let Some(f) = args
+        .iter()
+        .map(|a| a.split_once('=').map_or(a.as_str(), |(f, _)| f))
+        .find(|f| matches!(*f, "--plugin-dir" | "--plugin-url" | "--agents"))
+    {
+        return Err(format!(
+            "claude-code worker command passes {f}, which can load additional MCP servers"
+        ));
     }
     let mut configs = Vec::new();
     for (i, a) in args.iter().enumerate() {
@@ -820,6 +818,8 @@ mod tests {
             token: Some(TOKEN.into()),
             token_env: None,
             env: vec![],
+            set_env: Default::default(),
+            set_env_from_file: Default::default(),
             max_minutes: None,
             idle_timeout_minutes: None,
             result_grace_seconds: None,
@@ -1106,6 +1106,30 @@ mod tests {
                     &cfg,
                     "--plugin-dir",
                     "/tmp/p",
+                ],
+            ),
+            (
+                "agents",
+                "--agents",
+                vec![
+                    "claude",
+                    "-p",
+                    "--strict-mcp-config",
+                    "--mcp-config",
+                    &cfg,
+                    "--agents",
+                    "{\"x\":{\"mcpServers\":[]}}",
+                ],
+            ),
+            (
+                "agents file",
+                "--agents",
+                vec![
+                    "claude",
+                    "--agents=/tmp/agents.json",
+                    "--strict-mcp-config",
+                    "--mcp-config",
+                    &cfg,
                 ],
             ),
             (

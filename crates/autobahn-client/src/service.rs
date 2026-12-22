@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::Config;
+use crate::config::{Config, valid_env_name};
 use crate::dispatch::{Dispatcher, WORKER_ENV};
 use crate::tracker::{RetryPolicy, Tracker};
 
@@ -37,7 +37,8 @@ const DEFAULT_SERVER: &str = "http://127.0.0.1:7400";
 
 /// The variables `service install` writes to the env file when they are
 /// set, besides [`crate::dispatch::BASE_ENV`] (what every worker gets),
-/// every worker's `env` names and `token_env`, and `--env` names.
+/// every worker's `env` names and `token_env`, every role's `token_env`, and
+/// `--env` names.
 pub const CAPTURED_ENV: &[&str] = &[
     "AUTOBAHN_TOKEN",
     "AUTOBAHN_URL",
@@ -73,7 +74,8 @@ pub struct PassReport {
 /// One pass of the client's start-up work over `d`'s state directory: a
 /// recovery for every job whose supervisor died (which needs no server
 /// response to start), then checkpoint records written for `server` and
-/// `tracker`'s actor, then kept releases, then pending attempts.
+/// `tracker`'s actor, then kept releases, then pending attempts, then the
+/// revocation of the tokens of role jobs that are done with nothing pending.
 pub async fn pass(
     d: &Dispatcher,
     state_dir: &Path,
@@ -109,6 +111,8 @@ pub async fn pass(
         tracing::info!("{line}");
         r.done.push(line);
     }
+    // After the calls above, which need a role job's tokens.
+    d.revoke_finished_jobs(d.running_resume_policy()).await;
     r
 }
 
@@ -163,13 +167,6 @@ pub fn parse_env_file(text: &str) -> Result<Vec<(String, String)>> {
         out.push((k.to_string(), v.to_string()));
     }
     Ok(out)
-}
-
-fn valid_env_name(k: &str) -> bool {
-    let mut c = k.chars();
-    c.next()
-        .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
-        && c.all(|x| x.is_ascii_alphanumeric() || x == '_')
 }
 
 /// Render `vars` as an env file [`parse_env_file`] reads back. A value with
@@ -609,6 +606,7 @@ async fn run(a: RunArgs, watch: Watch) -> Result<i32> {
         crate::dispatch::Options {
             config_path,
             server_pinned,
+            own_token: Some(token.clone()),
             ..Default::default()
         },
     );
@@ -748,11 +746,11 @@ struct InstallArgs {
     #[arg(long = "env", value_name = "NAME")]
     env: Vec<String>,
     /// Print the env file and the unit; write nothing. In the env file,
-    /// AUTOBAHN_TOKEN, every worker's `token_env` and every variable other
-    /// than the standard ones (PATH, HOME, the locale and XDG variables, the
-    /// AUTOBAHN_* settings, CLAUDE_CONFIG_DIR, SYSTEMSLAB_URL) are
-    /// redacted, including a worker `env` or `--env` value; a standard
-    /// variable a worker lists is shown.
+    /// AUTOBAHN_TOKEN, every worker's and role's `token_env` and every
+    /// variable other than the standard ones (PATH, HOME, the locale and XDG
+    /// variables, the AUTOBAHN_* settings, CLAUDE_CONFIG_DIR,
+    /// SYSTEMSLAB_URL) are redacted, including a worker `env` or `--env`
+    /// value; a standard variable a worker lists is shown.
     #[arg(long)]
     print: bool,
     /// Replace a unit of the same name that runs another state directory's
@@ -781,8 +779,8 @@ struct InstallArgs {
 pub struct Plan {
     pub env_file: PathBuf,
     pub env: Vec<(String, String)>,
-    /// Names a worker lists in `env` or `token_env`, or `--env` named, that
-    /// the environment does not set.
+    /// Names a worker lists in `env` or `token_env`, a role in `token_env`,
+    /// or `--env` named, that the environment does not set.
     pub missing: Vec<String>,
     /// Names in `env` whose values `--print` redacts: see [`secret_names`].
     pub secret: Vec<String>,
@@ -856,6 +854,8 @@ fn plan(a: &InstallArgs, env: &[(String, String)], exe: &Path) -> Result<Plan> {
         wanted.extend(w.env.iter().cloned());
         wanted.extend(w.token_env.iter().cloned());
     }
+    // A client re-mints a role job's supervisor token with these.
+    wanted.extend(config.roles.values().filter_map(|r| r.token_env.clone()));
     wanted.extend(a.env.iter().cloned());
     for n in &wanted {
         if !valid_env_name(n) {
@@ -954,7 +954,7 @@ fn shown(name: &str) -> bool {
 }
 
 /// The names in `vars` whose values `service install --print` redacts:
-/// `AUTOBAHN_TOKEN`, every worker's `token_env`, and every name not
+/// `AUTOBAHN_TOKEN`, every worker's and role's `token_env`, and every name not
 /// [`shown`] (a worker's `env` names and `--env` names, which may hold API
 /// keys). The env file itself holds every value.
 fn secret_names(vars: &[(String, String)], config: &Config) -> Vec<String> {
@@ -966,6 +966,10 @@ fn secret_names(vars: &[(String, String)], config: &Config) -> Vec<String> {
                     .workers
                     .values()
                     .any(|w| w.token_env.as_ref() == Some(*k))
+                || config
+                    .roles
+                    .values()
+                    .any(|r| r.token_env.as_ref() == Some(*k))
         })
         .cloned()
         .collect()

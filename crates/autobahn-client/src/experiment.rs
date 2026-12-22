@@ -901,6 +901,7 @@ pub fn main(args: &[String]) -> i32 {
             crate::dispatch::Options {
                 config_path,
                 server_pinned,
+                own_token: Some(token.clone()),
                 ..Default::default()
             },
         );

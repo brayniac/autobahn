@@ -1813,9 +1813,9 @@ well. A handoff that does not name the job that claimed is then refused.
 
 ## Roles and job tokens
 
-This is the server's half of stage 1 of "Factory roles" (AB-2239).
-autobahn-client does not use it yet (AB-1284). The rules and their reasons are
-in "Tokens and authorization by role"; this section says what is built.
+This is stage 1 of "Factory roles": the server's half (AB-2239) and, at the
+end, the client's (AB-1284). The rules and their reasons are in "Tokens and
+authorization by role"; this section says what is built.
 
 Roles. `service/roles.rs` holds the table of what each role may do.
 `autobahn-admin token-create HANDLE --agent NAME --role ROLE` creates an actor
@@ -1880,6 +1880,51 @@ Binding. With a job token:
 
 `whoami` reports the token's `job_id`, `task` (the reference), `task_id` (the
 internal id) and `job_side` under `actor`, and the actor's `role`.
+
+The client (`crates/autobahn-client/src/roles.rs`). `dispatch` takes a `role`
+with `worker`. In order, it:
+
+1. checks the worker's configuration, reads the `set_env_from_file` files, and
+   makes every check of "How the worker gets its token" on the command, the
+   `--mcp-config` file and the values the worker would get. A refusal here
+   makes no request;
+2. lists the server's tools with the role's token and refuses if
+   `mint_job_token` is not there;
+3. mints the job's two tokens, and makes every later call with the
+   supervisor's, starting with the `whoami` whose `role` must be the
+   dispatched one. A dispatch with no role is refused when its worker's own
+   token belongs to an actor with a role;
+4. makes the control directory with the tokens in it (`tokens.json`), writes
+   the worker's MCP file there (`mcp.json`), both mode 0600, and claims.
+
+If dispatch fails and no control directory is left, it revokes the tokens. If
+one is left, a supervisor or a recovery owns the job and revokes them at its
+end.
+
+A job with a role has `role` in `state.json`, which then has schema 4, so that
+a client from before roles does not recover the job or act for it while it
+runs. That does not cover a job in phase `done`: clients 0.1.34 and earlier
+complete `release.pending.json` and upload `attempt.pending.json` of a done
+job whatever its schema (`resume_release` and `upload_pending_attempt_dirs`
+check only the phase), with the worker's own token, which the server refuses,
+so the client sets the handoff aside. A role job therefore keeps them as
+`role-release.pending.json` and `role-attempt.pending.json`, which those
+clients do not read; a job with no role keeps the old names. A client with
+neither the job's token files nor a token for its role also leaves a dead role
+job alone, for one that has.
+
+Whoever acts for a role job (`JobAuth` in `roles.rs`) uses the stored
+supervisor token. On a 401 the tracker (`Tracker::with_remint`) takes the
+stored token if another process has replaced it, else mints one with the
+role's token and stores it, and sends the call again. When minting fails the
+error counts as no response, so a kept release stays.
+
+Revocation comes after the job's final state is written and its locks are
+free, so that neither a waiting client nor the next dispatch of the task waits
+for it. The process that finished the job does it, unless a release or an
+attempt is still pending. It tries for 10 s. If the server does not answer,
+the files stay, and a later pass of any client or the service
+(`Dispatcher::revoke_finished_jobs`) revokes the tokens and removes them.
 
 ## Intake gate
 
@@ -2061,11 +2106,11 @@ models.
   rules for `write_handoff` and `release_task`; the client checks them
   first with `get_task` and `whoami`, so a refused checkpoint pushes
   nothing. If either call fails (the server is unreachable), checkpoint
-  refuses and nothing is committed or pushed. The client's check compares
-  actors only, not the session id a job's lease requires ("Task leases"): a
-  session of the worker's own actor that checkpoints a task a job holds, or
-  held last, commits and pushes, and the server then refuses the handoff.
-  AB-1284 adds the comparison.
+  refuses and nothing is committed or pushed. The check includes the
+  session id a job's lease requires ("Task leases"): a session of the
+  worker's own actor is refused on a task that a job holds, or held last. A
+  server from before leases recorded a session sends no `lease_session_id`,
+  and then only the actors are compared.
 - Refuses before committing if the branch is `main` or `master`, HEAD is
   detached, a merge, cherry-pick, revert, rebase or `git am` is in progress, a
   range cherry-pick or revert has picks left in `.git/sequencer`, or the
@@ -2202,6 +2247,9 @@ A failure while connecting counts as not sent, since the tool call itself
 was not sent, unless the server refused the connection (a 401 for a bad
 token).
 
+A 401 to a call made with a role job's supervisor token is the one refusal
+followed by another try, with another token ("Roles and job tokens").
+
 A 500 is not retried because the client cannot tell whether the handler
 committed before it failed.
 
@@ -2303,6 +2351,8 @@ again because the server may have applied it.
 | `log_progress` | yes | A repeat records a second progress note, and moves the lease expiry to `MAX(lease_expires_at, now + 30 min)`, which is never earlier than the first call left it. A repeat after the lease expired is refused ("your lease on ... expired"). |
 | `write_handoff` | yes | A repeat stores a second handoff with the same body, code and agent. Readers take the newest handoff, which is the same. |
 | `POST /api/attempts` | yes | The attempt carries an idempotency key, and the server returns the stored attempt for a key it has seen ("Recording an attempt"). |
+| `mint_job_token` | yes | A repeat revokes the first call's supervisor token and returns a new one. It returns no worker token, so `dispatch` then revokes the job's tokens and mints again. |
+| `revoke_job_token` | yes | A repeat finds nothing left to revoke. |
 | `claim_task` | no | A repeat by the same actor succeeds and records `lease_renewed` after the first claim. For a job, a `lease_renewed` after the job's claim fails the lease check (condition 2). `dispatch` returns the error; the worker's actor keeps the lease until it expires. `pickup` can be called again. |
 | `release_task` | no | A repeat after a release that was applied is refused, because the caller no longer holds the lease. A supervisor already handles a release with no answer: `finish` reports `FinishFail::Release`, and the supervisor makes the fallback release under the lease check (Job supervisors, subsection 3; test hooks `release_response_lost` and `fallback_release_no_response`). `checkpoint` says the handoff may or may not be recorded; a retried `checkpoint` with the same body returns the recorded handoff's acknowledgement instead of the refusal ("Interrupted tool calls"). |
 | `create_task`, `complete_task`, `update_task`, `review_attempt` | not called by the client | Agents call these on the server's own MCP endpoint. |
@@ -5282,6 +5332,9 @@ Every client.toml key:
 | `workers.<name>`: `agent`, `model`, `billing`, `headless`, `command`, `token`, `max_minutes`, `idle_timeout_minutes`, `result_grace_seconds`, `max_jobs`, `notes`, `trajectory_format`, `trajectory_stdout`, `model_name`, `attribution` | next `dispatch` or `list_workers`; a job already started keeps the spec it started with |
 | `workers.<name>.token_env` | the variable's name, next call; its value is read from the client's environment, which is fixed when the client starts, so a new value needs a restart |
 | `workers.<name>.env` | the names, next `dispatch`; the values are read from the client's environment at start, so a variable the client did not start with is not passed until a restart |
+| `workers.<name>`: `set_env`, `set_env_from_file` | next `dispatch`, which also reads the files; a queued job keeps the values read then |
+| `roles.<role>.token_env` | as `workers.<name>.token_env` |
+| `roles.<role>.extra_mcp_servers` | next `dispatch` |
 | `gc.*` | next sweep (at start and hourly) |
 | `sweep.*` | next `dispatch`; a job already started keeps the spec it started with |
 
@@ -7583,11 +7636,15 @@ A pass (`service::pass`) is the MCP client's start-up work:
    (`Dispatcher::recover_dead_jobs_with_tokens`) and logs it once: a
    recovery without the token pushes, releases and uploads nothing (S5
    step 4) and ends the job, so an MCP client that has the token would
-   never get it. An MCP client recovers every such job;
+   never get it. An MCP client recovers every such job, except one with a
+   role whose stored token and role's token are both missing ("Roles and job
+   tokens"), which every client leaves;
 2. complete the checkpoint records of the service's server and actor
    (`checkpoints::resume`);
 3. send kept releases (`release.pending.json`);
-4. upload pending attempts (`attempt.pending.json`).
+4. upload pending attempts (`attempt.pending.json`);
+5. revoke the tokens of role jobs that are done with nothing pending and
+   whose owner could not.
 
 Recovery comes first because starting it needs no response from the
 server. Steps 2 to 4 are retried under the supervisor's policy with its
@@ -7661,7 +7718,8 @@ its workers need):
    `TERM`, `TMPDIR` and the `XDG_*_HOME` four), `AUTOBAHN_TOKEN`,
    `AUTOBAHN_URL`, `AUTOBAHN_CONFIG`, `AUTOBAHN_STATE_DIR`,
    `AUTOBAHN_MACHINE`, `CLAUDE_CONFIG_DIR`, `SYSTEMSLAB_URL`, every worker's
-   `env` names and `token_env`, and each `--env` name. `AUTOBAHN_CONFIG` and
+   `env` names and `token_env`, every role's `token_env`, and each `--env`
+   name. `AUTOBAHN_CONFIG` and
    `AUTOBAHN_STATE_DIR` are written as the resolved absolute paths even when
    unset. `RUST_LOG` is written only when named with `--env`, since
    supervisors inherit the service's environment. It prints the names it
@@ -7707,7 +7765,7 @@ for `~/.local/state/autobahn`). Install refuses to replace an existing unit
 that does not name this state directory's env file, unless `--force`.
 `--print` writes nothing and prints the env file, then the unit. In the env
 file it prints, `<redacted>` replaces the value of `AUTOBAHN_TOKEN`, of
-every worker's `token_env`, and of every variable outside
+every worker's and role's `token_env`, and of every variable outside
 `dispatch::BASE_ENV` and the fixed list in step 2. A worker's `env` name or
 an `--env` name outside those lists (an API key, say) is redacted; one on
 them (for example `CLAUDE_CONFIG_DIR`, `PATH`, `AUTOBAHN_URL` or
@@ -8357,10 +8415,9 @@ blocked list; that is the lead's view of what is waiting on the lab.
 Design for AB-1237: who does which kind of work, what each may touch, how its
 spend is recorded, and how its results are measured. Revised in AB-1282 to the
 owner's answers of 2026-12-18 ("Owner answers (2026-12-18)" at the end of this
-section). Status: decided. The server's half of rollout stage 1 is implemented
-("Roles and job tokens" describes it); the client's half (AB-1284) and the
-later stages are not. Nothing else in this section describes current behaviour
-unless it cites the code that does it. Journal:
+section). Status: decided. Rollout stage 1 is implemented ("Roles and job
+tokens" describes it); the later stages are not. Nothing else in this section
+describes current behaviour unless it cites the code that does it. Journal:
 `docs/journal/2026-12-17-factory-roles.md`.
 
 ### Why
@@ -8611,6 +8668,8 @@ re-mint for a job whose task another job has since claimed does no harm:
 aside when it fails, and the server's session rule (below) refuses it too.
 After the job's last call, and only when no pending release or attempt
 upload remains, the supervisor revokes both tokens with `revoke_job_token`.
+As built, it does so after it has written the job's final state ("Roles and
+job tokens").
 A supervisor token may revoke only its own job's tokens, the role token any
 job's of its role, and a worker token none, so a worker cannot cut off its
 own supervisor. A worker token is also refused `claim_task`,
@@ -8626,11 +8685,15 @@ header for the autobahn server and `AUTOBAHN_TOKEN` for autobahn-client
 (`docs/agents.md`), and the supervisor passes the worker only `BASE_ENV` and
 the worker's listed `env` names (`dispatch.rs`), so an environment variable
 alone would change nothing. A Claude Code worker given a role must be
-configured with `claude` as its command's program and exactly one
-`--strict-mcp-config` and one `--mcp-config` value before any `--`, that
+configured with a command that starts `claude --strict-mcp-config
+--mcp-config <file>`, with one `--mcp-config` value before any `--`, that
 value an absolute path to a file naming every MCP server the role's
 permission profile needs (the autobahn server, autobahn-client, and
-SystemsLab for `worktree_lab`). Dispatch writes a per-job copy of that file
+SystemsLab for `worktree_lab`). The two options come first because claude
+takes the argument after an option that needs a value as that value, even
+when it starts with `-`: in `--append-system-prompt --strict-mcp-config`, the
+flag is the prompt text, and Claude Code 2.1.353 then loaded the project's
+`.mcp.json`. Dispatch writes a per-job copy of that file
 and replaces the `--mcp-config` value with the copy's path.
 
 The copy holds three kinds of entry:
@@ -8664,22 +8727,40 @@ No entry may have a `headersHelper`, which produces headers at run time, or `${`
 in its `command`, `headers`, `env` (keys and values), `args` or `url`, because
 Claude Code's MCP configuration supports `${VAR}` expansion (documented, not
 tested here). Dispatch refuses a role for a Claude Code worker when its command
-has another program, no `--strict-mcp-config`, a `--mcp-config` given inline as
-JSON, by a relative path, or with more than one value, or passes `--plugin-dir`
-or `--plugin-url`, which can load further MCP servers; when an entry breaks a
-rule above; and when the worker's `env` list names `AUTOBAHN_TOKEN`, any
-`[roles.<role>].token_env` or any `[workers.<name>].token_env`
-(`crates/autobahn-client/src/config.rs`): that variable holds a no-role worker
-token, which has today's full authorization. Dispatch also refuses a role when
-any string in the copy, other than the worker token it wrote, contains the value
-of a tracker token the client holds: every `[workers.<name>].token`, the values
-of every `token_env` and `[roles.<role>].token_env`, and its own token
-(`--token` or `AUTOBAHN_TOKEN`, `crates/autobahn-client/src/main.rs`). That
-catches a known token in any field or header name, including one meant for a
-forwarding proxy. The values are read at dispatch; an unset `token_env` is
-skipped, and a held value shorter than 16 bytes refuses the role, because a
-substring match against it means nothing (server-issued tokens are `ab_` and 64
-hex digits, `service/auth.rs`).
+has another program, does not start `claude --strict-mcp-config --mcp-config`,
+passes `--strict-mcp-config` twice, gives `--mcp-config` inline as JSON, by a
+relative path, or with more than one value, or passes, before any `--`, in the
+`--flag value` or `--flag=value` form:
+
+- `--plugin-dir` or `--plugin-url`, which load a plugin and its MCP servers;
+- `--agents`, as JSON or a file: with `--agent` naming one of them, its
+  `mcpServers` start under `--strict-mcp-config` (Claude Code 2.1.353 and
+  2.1.354, init event `source: "agent"`). An agent in a project's
+  `.claude/agents/*.md` with `mcpServers`, named by `--agent`, started no
+  server with or without the flag in a run with no model request (2.1.354),
+  so whether its servers start once the agent runs is not known. Dispatch
+  does not read those files;
+- `--settings`, as JSON or a file: a settings object's `env` reaches the MCP
+  servers Claude Code starts, which gets around both the refused
+  `AUTOBAHN_` names and the held-token check below.
+
+It also refuses a role when an entry breaks a rule above; and when the worker's
+`env` list names `AUTOBAHN_TOKEN`, any `[roles.<role>].token_env` or any
+`[workers.<name>].token_env` (`crates/autobahn-client/src/config.rs`): that
+variable holds a no-role worker token, which has today's full authorization.
+Dispatch also refuses a role when any argument of the worker's command (after
+`--` too, since the prompt reaches the process list and `spec.json`) or any
+string in the copy, server names included, other than the worker token it wrote,
+contains the value of a tracker token the client holds. That check runs before
+the others, and a refusal names the argument by its position and the server by
+its number, so no refusal message quotes a held token. The tokens are every
+`[workers.<name>].token`, the values of every `token_env` and
+`[roles.<role>].token_env`, and its own token (`--token` or `AUTOBAHN_TOKEN`,
+`crates/autobahn-client/src/main.rs`). That catches a known token in any field
+or header name, including one meant for a forwarding proxy. The values are read
+at dispatch; an unset `token_env` is skipped, and a held value shorter than 16
+bytes refuses the role, because a substring match against it means nothing
+(server-issued tokens are `ab_` and 64 hex digits, `service/auth.rs`).
 
 Fixed environment values. A Claude Code worker may run a wrapper script in place
 of `claude`, for example one that sets `CLAUDE_CODE_OAUTH_TOKEN` from a file,
@@ -8705,10 +8786,10 @@ keys:
   replaces a base-allowlist pass-through such as `HOME`; and dispatch's
   default `CARGO_TARGET_DIR` is added only when no earlier entry has that
   name, so a `CARGO_TARGET_DIR` in `set_env` wins, as an `env` pass-through
-  does today. Checks that read the worker's Claude Code profile (the
-  plugin check below) resolve it with `jobfiles::profile_dir` from the
-  worker's assembled environment (`CLAUDE_CONFIG_DIR` when set and
-  non-empty, else `$HOME/.claude`), not from the client's environment as
+  does today. No check reads the worker's Claude Code profile; one that is
+  added has to resolve it with `jobfiles::profile_dir` from the worker's
+  assembled environment (`CLAUDE_CONFIG_DIR` when set and non-empty, else
+  `$HOME/.claude`), not from the client's environment as
   `Dispatcher::profile` does.
 - A name may appear in only one of `env`, `set_env` and
   `set_env_from_file`. `WorkerConfig::check` refuses, in any of the three
@@ -8749,10 +8830,12 @@ wrapper.
 These checks read the configuration only. A listed entry whose executable
 reads a token from its own files, or a wrapper script that does, cannot be
 seen from the file; the tokens a job can read from files and the environment
-are listed under "What holds before AB-87". I have not checked whether
-plugins installed in the worker's profile load MCP servers under
-`--strict-mcp-config`; stage 1 checks it and, if they do, refuses a role
-while one of them names an autobahn server.
+are listed under "What holds before AB-87". Plugins installed in the
+worker's profile load no MCP server under `--strict-mcp-config`, and neither
+does a project's `.mcp.json` (measured with Claude Code 2.1.353, in
+`docs/journal/2026-12-21-role-dispatch-client.md`), so dispatch does not look
+at them. Reopen if a later Claude Code starts a plugin's servers under that
+flag.
 
 Memory delivery. `check_worker_mcp_isolation`, which decides whether a
 worker gets shared memories, runs on the rewritten command and compares with
@@ -10564,19 +10647,19 @@ it decided whether the Integrator went first, and the owner has decided that
    built for a worker whose `set_env` holds `GIT_CONFIG_COUNT` and
    `AUTOBAHN_WORKER` (assembled without the load check) carries dispatch's
    values for both, and a `set_env` `HOME` replaces the client's; a `set_env`
-   `GIT_DIR` is refused; a `set_env` `CLAUDE_CONFIG_DIR` moves the plugin check
-   to that profile; an empty or short held token value refuses the role; a
-   renamed autobahn entry is still rewritten; a listed entry with an
-   `AUTOBAHN_TOKEN` env key, and a file holding the value of a worker's
-   configured token in any field, are refused; dispatch refuses a role for each
-   refusal shape listed in "How the worker gets its token", including an
-   unlisted entry, a listed entry running `sh -c` with `autobahn-client` in its
-   arguments, a `headersHelper` on any entry, an autobahn-client entry passing
-   `--token` or an `AUTOBAHN_URL` for another server, and a worker `env` naming
-   a tracker token variable; a lower-case `authorization` header is replaced,
-   leaving one; dispatch revokes the tokens after a failed claim; `service
-   install` writes every `[roles.<role>].token_env`; recovery with the token
-   files gone re-mints and revokes; a `tracker`-profile role worker whose
+   `GIT_DIR` is refused; a `set_env` `CLAUDE_CONFIG_DIR` reaches the worker; an
+   empty or short held token value refuses the role; a renamed autobahn entry is
+   still rewritten; a listed entry with an `AUTOBAHN_TOKEN` env key, and a file
+   holding the value of a worker's configured token in any field, are refused;
+   dispatch refuses a role for each refusal shape listed in "How the worker gets
+   its token", including an unlisted entry, a listed entry running `sh -c` with
+   `autobahn-client` in its arguments, a `headersHelper` on any entry, an
+   autobahn-client entry passing `--token` or an `AUTOBAHN_URL` for another
+   server, and a worker `env` naming a tracker token variable; a lower-case
+   `authorization` header is replaced, leaving one; dispatch revokes the tokens
+   after a failed claim; `service install` writes every
+   `[roles.<role>].token_env`; recovery with the token files gone re-mints and
+   revokes; a `tracker`-profile role worker whose
    `--mcp-config` names only the autobahn HTTP server gets memories; one job's
    suppressing lease does not hide memories from another job of the same role.
 2. Ledger: `usage_ledger`, the copy with the backfill (migration step 1, one
@@ -13941,11 +14024,11 @@ request and every prompt and `pickup` result is unchanged.
 - **Worker MCP check.** Before fetching memories for a dispatched worker, the
   client checks MCP isolation (`memory::check_worker_mcp_isolation`): Claude
   Code must run `claude` directly with `--strict-mcp-config`, no
-  `--plugin-dir`/`--plugin-url`, and `--mcp-config` (inline JSON or absolute
-  file) naming zero servers or only `<server>/mcp` with `type = "http"` and the
-  worker's own `Authorization: Bearer <token>` header; pi must run `pi` with
-  `--no-mcp`; Codex, Antigravity (`agy` / `antigravity` /
-  `antigravity-stream-json`), and unknown agents receive none. An ineligible
+  `--plugin-dir`, `--plugin-url` or `--agents`, and `--mcp-config` (inline
+  JSON or absolute file) naming zero servers or only `<server>/mcp` with
+  `type = "http"` and the worker's own `Authorization: Bearer <token>` header;
+  pi must run `pi` with `--no-mcp`; Codex, Antigravity (`agy` / `antigravity`
+  / `antigravity-stream-json`), and unknown agents receive none. An ineligible
   worker still runs without memories (zero context requests, a warning in
   `Job.warnings`, `memory_arm` and `memory_fetch_status` unset).
 - **Timeout and degradation.** `Tracker::get_with_timeout` bounds
