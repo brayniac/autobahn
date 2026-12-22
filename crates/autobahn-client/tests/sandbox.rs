@@ -168,6 +168,7 @@ fn every_probe_fails_outside_the_sandbox() {
         .arg("--no-open")
         .output()
         .unwrap();
+    let _ = std::fs::remove_file(&sock);
     let text = String::from_utf8_lossy(&out.stdout);
     let lines = sandbox::parse_probe_output(&text);
     for n in [1, 2, 3, 4, 5, 7] {
