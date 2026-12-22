@@ -65,7 +65,8 @@ Check it; do not assume it.
    - Links: the paper, its code if published, and the cited docs and tasks.
 
    If `write_doc` is unavailable to you, put the doc's full text in the
-   handoff under a heading `Doc: research/<ref>-<slug>`, not in a file.
+   handoff under a heading `## Doc text: research/<ref>-<slug>`, not in a
+   file.
    Files you write in the job directory are deleted when the job ends.
 5. File the tasks the doc calls for with `create_task` in <PROJECT>, in
    `backlog`. Each is self-contained (the reader has not seen the paper),
@@ -81,7 +82,7 @@ Check it; do not assume it.
    ```text
    Verdict: relevant | not-relevant — <one sentence: the problem and how, or why not>
    Doc: research/<ref>-<slug> (or "none")
-   Tasks: <refs filed> (or "none")
+   Tasks: <refs filed> (or "none", or "listed in the handoff")
    ```
 
    For `not-relevant`, the handoff says what in the paper rules it out.

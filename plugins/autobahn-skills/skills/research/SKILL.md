@@ -48,7 +48,7 @@ ships with.
   actor with `can_accept` accepts it: `claim_task` and `complete_task` refuse
   it (`crates/autobahn-server/src/service/tasks.rs:1027` and `:1347`), and
   `dispatch` claims through `claim_task`
-  (`crates/autobahn-client/src/dispatch.rs:1189`). So a flag cannot be
+  (`crates/autobahn-client/src/dispatch.rs:1344`). So a flag cannot be
   dispatched while it is open, and accepting it is the "relevant" answer.
   The worker therefore reads in a separate task, the reading task.
 - The researcher reads an answer once and never again: `run_feedback` reads
@@ -62,8 +62,9 @@ ships with.
   `backlog` with `proposed` set, whatever state it asked for
   (`tasks.rs:509`). New actors are trusted (`docs/design.md`, "Data model"); an
   actor with the role `worker` is held
-  (`crates/autobahn-server/src/service/roles.rs:117` and `:126`). Read
-  `proposed` on each task the worker filed (see "Review").
+  (`crates/autobahn-server/src/service/roles.rs:117` and `:126`), so a job
+  dispatched with `role: "worker"` files proposed tasks. Read `proposed` on
+  each task the worker filed (see "Review").
 - `accept_task` refuses a task that is not proposed (`tasks.rs:871`), and
   needs the task's `updated_at` as you read it. `update_task` on a proposed
   task accepts no state but `canceled` (`tasks.rs:626`); that is a decline
@@ -127,10 +128,9 @@ Do this when the lead is out of other work (`lead-resume`, step 5).
 
 1. List the inbox: `search_tasks` with the project, `label:
    "research-flag"` and `proposed: true`. Take priority 2 (strong) first,
-   then newest first. Flags filed before the researcher's actor was held
-   were made proposed (`docs/design.md`, "Research flags", decision 6), so
-   an open flag with `proposed: false` is rare. If one turns up, `get_task`
-   it and read its history:
+   then newest first. Then list `proposed: false` flags too. Most were
+   accepted earlier and left open. For each, `get_task` it and read its
+   history:
    - It has a `task_accepted` event, or a `task_updated` event with
      `declined: true`: it is already answered, and the researcher reads that
      answer whatever the labels (`post.rs:1479`). Do not label it. If a
@@ -218,7 +218,7 @@ A worker dispatched on a `research-read` task follows the task body
    ```text
    Verdict: relevant | not-relevant — <one sentence: the problem and how, or why not>
    Doc: research/<ref>-<slug> (or "none")
-   Tasks: PROJ-41, PROJ-42 (or "none")
+   Tasks: PROJ-41, PROJ-42 (or "none", or "listed in the handoff")
    ```
 
 A `not-relevant` verdict needs no doc. The handoff says why, naming what in
@@ -226,15 +226,17 @@ the paper rules it out.
 
 ## 3. Review (lead)
 
-Follow `delegate` section 2: `pickup`, then steps 4 and 5. Skip the diff,
-`review_tier` and the acceptance commands; review at T2 and pass the
-reviewer's `reviewer_agent_id`. There is no diff, so the review is of the
-doc.
+Follow `delegate` section 2, step 1 (`pickup`) and step 4 (Open
+questions), then the steps below. Step 2 is `delegate` step 5's
+`review_attempt`, with `tier` T2 and the reviewer's `reviewer_agent_id`;
+skip the diff, `review_tier` and the acceptance commands. There is no diff,
+so the review is of the doc.
 
 A worker without the autobahn MCP tools (pi runs with `--no-mcp`) cannot
 call `write_doc` or `create_task`. Its handoff then holds the doc's full text
-under a heading `Doc: research/<ref>-<slug>`, and each task's title, body and
-acceptance criteria. After the review passes, the lead writes the doc with
+under a heading `## Doc text: research/<ref>-<slug>`, and each task's
+title, body and acceptance criteria; its verdict block says `Tasks: listed in
+the handoff`. After the review passes, the lead writes the doc with
 `write_doc` and files the tasks with `create_task` from the handoff, and
 names them in the flag's answer and the reading task's summary.
 
@@ -243,8 +245,9 @@ names them in the flag's answer and the reading task's summary.
    and number the doc attributes to the paper, and that measured results
    and the doc's inferences are kept apart. Check that every file, component
    and task the doc names exists.
-2. Record the review with autobahn-client's `review_attempt`, claim by
-   claim.
+2. Record the review with autobahn-client's `review_attempt` (`delegate`
+   step 5), claim by claim, with `tier` T2 and the reviewer's
+   `reviewer_agent_id`.
 3. If the doc misstates the paper, send the reading task back:
    `checkpoint` with `release` and a handoff listing the findings, as the
    `delegate` skill's review step 6 says. Do not answer the flag.

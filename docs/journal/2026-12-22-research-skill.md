@@ -44,7 +44,7 @@ Replacing `accept_task` with `accept_taskx` in the skill's table made
 - The worker reads in a separate task labelled `research-read`, not on the
   flag. A proposed task cannot be claimed or completed
   (`crates/autobahn-server/src/service/tasks.rs:1027`, `:1347`), `dispatch`
-  claims (`crates/autobahn-client/src/dispatch.rs:1189`), and accepting the
+  claims (`crates/autobahn-client/src/dispatch.rs:1344`), and accepting the
   flag to make it dispatchable would be the "relevant" answer, which the
   researcher reads once (`run_feedback` in `crates/researcher/src/post.rs`).
   Reopen if the server gains a way to lease a proposed task without
@@ -59,9 +59,12 @@ Replacing `accept_task` with `accept_taskx` in the skill's table made
   decline, the researcher reads that answer before the state
   (`post.rs:1479`), so the lead completes it without a label. Only a
   not-proposed flag with neither event takes label and complete; cancelling
-  it is read as no answer. Such flags are rare, because the flags filed
-  before the researcher's actor was held were made proposed
-  (`docs/design.md`, "Research flags", decision 6).
+  it is read as no answer. Open flags with `proposed: false` are common:
+  about 60 were open on 2026-12-22 (about 40 in `review` with worker
+  attempts, one in `ready`, about 17 in `backlog`), and every one checked
+  has a `task_accepted` event. They were accepted earlier to be worked, and
+  left open; triage lists them after the proposed flags and completes them
+  per the first case.
 - Tasks the worker files are checked for `proposed` at review. They arrive
   proposed only if the worker's actor is held (`tasks.rs:509`): new actors
   are trusted, the `worker` role is held
@@ -71,12 +74,12 @@ Replacing `accept_task` with `accept_taskx` in the skill's table made
   them proposed.
 - The reading task's body carries the whole procedure. pi workers run with
   `--no-skills`, and the client copies only the `experiment` skill into a
-  prompt (`dispatch.rs:4310`). Reopen if the client gets a prompt template
+  prompt (`dispatch.rs:4579`). Reopen if the client gets a prompt template
   for `research-read`.
 - pi workers also run with `--no-mcp`
   (`crates/autobahn-client/src/config.rs:13`), so the template gives a
   fallback for `write_doc` and `create_task` as the experiment prompt does
-  (`dispatch.rs:4379-4382`): the doc's full text and the tasks go in the
+  (`dispatch.rs:4648-4651`): the doc's full text and the tasks go in the
   handoff, and the lead writes and files them at review.
 - The worker does not touch the flag. A job token is refused `log_progress`
   and `update_task` on any task but its own (CHANGELOG, AB-2239), and the
