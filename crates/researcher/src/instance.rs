@@ -17,6 +17,8 @@
 //! url = "http://127.0.0.1:8090/v1"
 //! model = "Qwen/Qwen4-35B-A3B/gguf/q4_k_m"
 //! token_file = "judge-token"
+//! profile_categories = true   # judge only papers in the profile's
+//!                             # categories; default false, every paper
 //!
 //! [autobahn]                  # for match post and match feedback
 //! url = "https://autobahn.example"   # the server; requests go to <url>/mcp
@@ -56,6 +58,8 @@ struct JudgeConfig {
     url: Option<String>,
     model: Option<String>,
     token_file: Option<PathBuf>,
+    #[serde(default)]
+    profile_categories: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,6 +117,9 @@ pub struct Settings {
     pub judge_url: Option<String>,
     pub judge_model: Option<String>,
     pub judge_token_file: Option<PathBuf>,
+    /// `match judge` over a date range skips papers in none of a profile's
+    /// categories.
+    pub judge_profile_categories: bool,
     pub autobahn: Option<Autobahn>,
 }
 
@@ -134,6 +141,7 @@ pub fn resolve(instance: Option<&Path>, o: Overrides) -> Result<Settings> {
             judge_url: None,
             judge_model: None,
             judge_token_file: None,
+            judge_profile_categories: false,
             autobahn: None,
         });
     };
@@ -201,6 +209,7 @@ pub fn resolve(instance: Option<&Path>, o: Overrides) -> Result<Settings> {
         judge_url: c.judge.url,
         judge_model: c.judge.model,
         judge_token_file: c.judge.token_file.map(|p| dir.join(p)),
+        judge_profile_categories: c.judge.profile_categories,
         autobahn,
         instance: Some(dir),
     })
@@ -304,6 +313,21 @@ post_from = "2026-12-15"
         assert_eq!(s.db, PathBuf::from("other.db"));
         assert_eq!(s.profiles, PathBuf::from("p"));
         assert_eq!(s.digest, Some(PathBuf::from("d")));
+    }
+
+    #[test]
+    fn profile_categories_is_off_unless_set() {
+        for (config, want) in [
+            ("", false),
+            ("[judge]\nmodel = \"m\"\n", false),
+            ("[judge]\nprofile_categories = true\n", true),
+        ] {
+            let d = instance(config);
+            let s = resolve(Some(d.path()), Overrides::default()).unwrap();
+            assert_eq!(s.judge_profile_categories, want, "{config:?}");
+        }
+        let none = resolve(None, Overrides::default()).unwrap();
+        assert!(!none.judge_profile_categories);
     }
 
     #[test]

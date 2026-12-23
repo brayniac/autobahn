@@ -435,6 +435,21 @@ request, and the run stops after 10 of them.
     --profile netstack --since 2026-11-01 --until 2026-12-01
 ```
 
+By default a date range is judged whole: every paper against every profile,
+whatever the paper's categories. With `profile_categories = true` in an
+instance's `[judge]` table, `match judge` skips a (paper, profile) pair when
+the paper is in none of the profile's `categories`, primary or cross-listed.
+Use it on a machine that cannot keep up with every paper. A relevant paper
+filed only under a category the profile leaves out is then missed; add the
+category to the profile to judge it. The setting is not in the prompt, so
+turning it on or off re-judges nothing, and after it is turned off the next run
+over the same dates judges the pairs it skipped. The pairs of a `--labels` file
+are all judged. Category names are compared exactly, including case. With the
+setting on, a date-range run warns about each category of a profile that no
+paper in the database has. The progress and papers pages of `serve` ignore the
+setting: they show skipped pairs as not judged, and the progress page counts
+them in the pairs and time left.
+
 `--url` defaults to the inference gateway, `http://127.0.0.1:8090/v1`
 (`$RESEARCHER_LLM_URL`); the gateway requires a token, so with that URL and
 no token the run fails before its first request. `--model` is required
@@ -1357,6 +1372,8 @@ from = "http://producer.example:8095"
 url = "http://127.0.0.1:8090/v1"
 model = "Qwen/Qwen4-35B-A3B/gguf/q4_k_m"
 token_file = "judge-token"    # sent as the bearer token
+profile_categories = true     # judge only papers in a profile's categories;
+                              # default false: every paper, every profile
 
 [autobahn]                    # match post and match feedback
 url = "https://autobahn.example"   # requests go to <url>/mcp

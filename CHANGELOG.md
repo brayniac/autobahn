@@ -7,7 +7,9 @@ package when that version is new.
 
 ## Unreleased
 
-Worker isolation (AB-87), off by default. autobahn-skills goes to 0.4.18.
+Worker isolation (AB-87), off by default, and an option for researcher to
+judge only the papers in each profile's categories (AB-2348). autobahn-skills
+goes to 0.4.18.
 
 ### Upgrading from 0.1.35
 
@@ -41,6 +43,13 @@ Worker isolation (AB-87), off by default. autobahn-skills goes to 0.4.18.
   not exhaustive. See docs/design.md, "Worker isolation" (AB-87).
 - autobahn-skills 0.4.18: the delegate skill says what a dispatched worker
   can reach with `[isolation]` off and on (AB-87).
+- researcher: `profile_categories = true` under `[judge]` in an instance's
+  `config.toml` makes `match judge` skip a paper for a profile when the paper
+  is in none of the profile's `categories`, primary or cross-listed. It is off
+  by default, so an existing instance judges every paper as before. researcher
+  0.9.8 and older refuse a `config.toml` with this key, so remove it before
+  going back. The pages of `serve` ignore the setting: they show skipped pairs
+  as not judged and count them in the pairs and time left (AB-2348).
 
 ### Changed
 
