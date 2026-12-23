@@ -14,9 +14,9 @@ Status: shipped.
 
 `docs/inference-gateway.md`, A1 item 10: when a `gateway = true` worker's
 job ends, send `DELETE {[gateway].url}/gateway/v1/jobs/{job_id}` so the
-endpoint frees the slots it holds for the job. Before this, no code sent it
-and the endpoint kept a finished job's slot for its hold time, and a waiting
-request could give up first (task AB-2347's measurement; not in the tree).
+endpoint frees the slots it holds for the job. Before this, no code sent it,
+so an endpoint that holds capacity per job was not told that the job had
+ended.
 Split from AB-83, which keeps leases, the preflight and
 `inference_unavailable`. Follows
 [the gateway env entry](2026-12-13-gateway-env.md).
@@ -27,17 +27,19 @@ Split from AB-83, which keeps leases, the preflight and
   token as a bearer and `X-Autobahn-Job: <job id>`. A 2xx or 404 ends it; a
   connection failure, a timeout or a 5xx is tried again, up to 3 tries of
   3 s, 0.5 s apart; any other answer, a redirect included, fails at once.
-  No redirect is followed. Its error messages leave out a username and
-  password in the URL and give reqwest's whole error chain.
+  No redirect is followed. A username and password in the URL are neither
+  sent nor put in an error message, and a URL that does not parse is not
+  quoted. The messages give reqwest's whole error chain.
 - `Spec.gateway` (`jobfiles.rs`) records `[gateway]`'s url and token file
   for a gateway worker at dispatch (`dispatch.rs`). The token is not in the
   spec.
 - `end_gateway_job` (`supervisor.rs`) runs in `after_worker` (success,
   failure, timeout, cancel) after the `finishing` write and
   `slot_lock = None`; in the stop path (a signal to the supervisor) after
-  the task's release, before the side-branch push; and in `recover_main`
-  after the worker's group is killed and swept, or after the watched
-  worker exits and `record_finish_input` writes. Every site follows
+  the task's release, before the side-branch push; in `recover_stopping`,
+  also after the release; and in `recover_main` after the worker's group is
+  killed and swept, or after the watched worker exits and
+  `record_finish_input` writes. Every site follows
   `sweep_leftovers`. It sets `State.gateway_ended`, so a later recovery
   does not send it again. A failure other than a 404 goes to the log and
   the job's warnings.
@@ -53,7 +55,7 @@ Split from AB-83, which keeps leases, the preflight and
 - Called after the job-end sweep. A process the sweep leaves running (one
   on the `[sweep]` keep list, one SIGKILL did not end, one it cannot
   attribute) can still send a request, and the endpoint then holds a slot
-  until its hold time passes.
+  for the job until it frees it by itself.
 - In `after_worker` it is sent after the `finishing` write. Sent before it,
   a supervisor lost during the call (up to 10 s with a silent endpoint)
   left the worker's end only in memory, and recovery ended a succeeded, a
@@ -63,15 +65,19 @@ Split from AB-83, which keeps leases, the preflight and
 - In the stop path it is sent after the task's release, which
   `docs/design.md`'s stop path and `docs/inference-gateway.md` A4 put
   first, so a silent endpoint does not delay the release (10.1 s before
-  the move, measured in the review).
+  the move, measured in the review). Recovery from `stopping` does the same.
 - It is still sent before the push in `after_worker`, so the slots are
   freed without waiting for git.
-- A job whose worker never started sends nothing: it made no request.
+- A job whose worker never started sends nothing: it made no request. The
+  exception is a supervisor lost between recording the worker's process and
+  starting the worker: recovery cannot tell, and the extra call is harmless.
+- `leave_unrecoverable` (a lost role job canceled while no client has its
+  role's token) ends a job without the call.
 - With `[isolation]` (AB-87) the call is unchanged: the supervisor makes it,
   not the sandboxed worker, and the supervisor does not run under the
   worker's Seatbelt profile.
 - `gateway_ended` is set whatever the answer. A recovery after a failed call
-  does not retry it; the endpoint's hold time still frees the slot.
+  does not retry it; the endpoint frees the slot by itself.
 - Worst-case delay is about 10 s (3 x 3 s + 2 x 0.5 s).
 
 ## Ruled out
@@ -88,17 +94,20 @@ Split from AB-83, which keeps leases, the preflight and
 ## Verification
 
 `cargo test -p autobahn-client --test supervisor gateway`
-(`crates/autobahn-client/tests/supervisor/gateway.rs`), 7 tests: the call
+(`crates/autobahn-client/tests/supervisor/gateway.rs`), 10 tests: the call
 arrives once with the job id and token after the worker exited, for each
 end and for recovery of a lost supervisor (worker exited before the
 recovery, and watched by it); it arrives after the sweep ended a process
 the worker started in its own session; on SIGTERM it arrives once, after
-the release; a supervisor SIGKILLed while the call waits leaves the job in
-`finishing`, and recovery keeps `succeeded`, `failed` and `timed_out` and
-sends it again; 404, 500 and no answer leave the job `succeeded`; a worker
+the release, and so does the recovery of a supervisor lost in `stopping`;
+a recovery after an answered call does not send it again; a second job of a
+`max_jobs = 1` worker starts while the call waits; a supervisor SIGKILLed
+while the call waits leaves the job in `finishing`, and recovery keeps
+`succeeded`, `failed` and `timed_out` and sends it again; 404, 500 and no answer leave the job `succeeded`; a worker
 without `gateway` sends nothing. Unit tests in `gateway.rs`: a 307 to a page
-that answers 200 is a failure; failures name neither the URL's password nor
-the token; a refused connection gives its cause.
+that answers 200 is a failure; failures, a URL that does not parse
+included, name neither the URL's password nor the token; the password is
+not sent; a refused connection gives its cause.
 
 Each mutation below failed a test:
 
@@ -112,8 +121,14 @@ Each mutation below failed a test:
   (`a_supervisor_lost_during_the_gateway_job_end_keeps_the_outcome`);
 - the stop path's call removed, or moved before the release
   (`a_sigterm_sends_the_gateway_job_end_after_the_release`);
-- the call in recovery from `finishing` or `stopping` removed
+- the call in recovery from `finishing` removed
   (`a_supervisor_lost_during_the_gateway_job_end_keeps_the_outcome`);
+- the call in recovery from `stopping` before the release
+  (`recovery_from_stopping_sends_the_gateway_job_end_after_the_release`);
+- the `gateway_ended` check removed
+  (`a_recovery_after_the_gateway_job_end_does_not_send_it_again`);
+- the worker slot given up after the call
+  (`the_gateway_job_end_does_not_hold_the_worker_slot`);
 - no `redirect::Policy::none()`, and messages built from the URL with its
   userinfo (unit tests in `gateway.rs`).
 

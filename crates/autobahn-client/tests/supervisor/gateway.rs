@@ -375,3 +375,77 @@ async fn a_supervisor_lost_during_the_gateway_job_end_keeps_the_outcome() {
         assert_eq!(state(&s, &job.id)["gateway_ended"], true, "{how}");
     }
 }
+
+/// A supervisor lost after `stopping` was written: its recovery releases
+/// the task before it makes the call, so an endpoint that never answers
+/// does not delay the release.
+#[tokio::test]
+async fn recovery_from_stopping_sends_the_gateway_job_end_after_the_release() {
+    let s = setup().await;
+    let st = stub(&s, Answer::NoContent);
+    let mut b = gw(&s, &st, gated(&s), true);
+    b.hooks.exit_after = Some("after_stopping".into());
+    let d = b.build(&s);
+    let d2 = gw(&s, &st, gated(&s), true).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+    let pid = owner_pid(&s, &job.id);
+    kill(pid, libc::SIGTERM);
+    assert!(wait_gone(pid, 20).await, "supervisor {pid} did not exit");
+    assert!(seen(&st).is_empty(), "the lost supervisor sent it");
+    d2.job(&job.id).await.unwrap();
+    wait_done(&d2, &job.id, 60).await;
+    assert_one_call(&st, &job.id, "stopping");
+    assert!(seen(&st)[0].released, "the call came before the release");
+}
+
+/// A supervisor lost after its job-end call was answered: the recovery
+/// reads `gateway_ended` and does not make the call again.
+#[tokio::test]
+async fn a_recovery_after_the_gateway_job_end_does_not_send_it_again() {
+    let s = setup().await;
+    let st = stub(&s, Answer::NoContent);
+    let mut b = gw(&s, &st, quick(&s), true);
+    b.hooks.exit_after = Some("after_handoff_removed".into());
+    let d = b.build(&s);
+    let d2 = gw(&s, &st, quick(&s), true).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_calls(&st, 1, 60).await;
+    let pid = owner_pid(&s, &job.id);
+    assert!(wait_gone(pid, 20).await, "supervisor {pid} did not exit");
+    assert_eq!(state(&s, &job.id)["phase"], "finishing");
+    d2.job(&job.id).await.unwrap();
+    let j = wait_done(&d2, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
+    assert_one_call(&st, &job.id, "after the call");
+}
+
+/// The worker slot is free while the job-end call waits for an answer: a
+/// second job of a `max_jobs = 1` worker starts during it.
+#[tokio::test]
+async fn the_gateway_job_end_does_not_hold_the_worker_slot() {
+    let s = setup().await;
+    let st = stub(&s, Answer::NeverFirst);
+    let mut w = gated(&s);
+    w.max_jobs = Some(1);
+    let mut b = gw(&s, &st, w, true);
+    b.hooks.gateway_try_ms = Some(20_000);
+    let d = b.build(&s);
+    let one = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &one.id).join("started"), 30).await;
+    let two = d.dispatch("WEB-2", "pi-local", &s.repo).await.unwrap();
+    assert_eq!(state(&s, &two.id)["phase"], "queued");
+    std::fs::write(job_dir(&s, &one.id).join("go"), "").unwrap();
+    wait_calls(&st, 1, 60).await;
+    wait_file(&job_dir(&s, &two.id).join("started"), 18).await;
+    assert_ne!(
+        state(&s, &one.id)["gateway_ended"],
+        true,
+        "the call had ended before the second worker started"
+    );
+    let pid = owner_pid(&s, &one.id);
+    kill(pid, libc::SIGKILL);
+    assert!(wait_gone(pid, 5).await, "supervisor {pid} survived SIGKILL");
+    std::fs::write(job_dir(&s, &two.id).join("go"), "").unwrap();
+    wait_done(&d, &two.id, 60).await;
+}

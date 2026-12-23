@@ -197,14 +197,19 @@ What autobahn assumes of the endpoint a worker is pointed at:
 10. Job end: dispatch sends `DELETE /gateway/v1/jobs/{job_id}` when a job
     whose worker started ends, whatever the outcome, so the endpoint can
     free anything it holds for the job. A job whose worker never started
-    sends nothing, because it made no request. A 404 is ignored. The job's
+    sends nothing, because it made no request; task 4 (AB-83) extends the
+    call to a job that ends in `leasing` (A4). There are two exceptions. A
+    supervisor lost between recording the worker's process and starting the
+    worker leaves a job whose recovery sends the call. A lost role job that
+    is canceled while no client has a token for its role ends without it. A
+    404 is ignored. The job's
     supervisor sends it, with the `[gateway]` token, after the job-end
     sweep (A6) and after it writes `finishing` (or, on the stop path, after
     it releases the task), and the recovery of a lost supervisor sends it
     if the supervisor had not. A process the sweep leaves running can still
-    send a request, and the endpoint then holds a slot until its hold time
-    passes. `job_id` is the value of `X-Autobahn-Job`. It is tried up to 3
-    times, 3 s each, and follows no redirect; a failure is added to the
+    send a request, and the endpoint then holds a slot for the job until it
+    frees it by itself. `job_id` is the value of `X-Autobahn-Job`. The call
+    is tried up to 3 times, 3 s each, and follows no redirect; a failure is added to the
     job's warnings and does not change its outcome
     (`crates/autobahn-client/src/gateway.rs`, AB-2347).
 

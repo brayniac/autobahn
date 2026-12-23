@@ -57,14 +57,20 @@ pub enum Ended {
     NotFound,
 }
 
-/// The URL of the job-end call for `job_id` at the gateway `base`.
+/// The URL of the job-end call for `job_id` at the gateway `base`, without
+/// the username and password `base` may carry: the call authenticates with
+/// the token, and reqwest would send them as a second `Authorization`
+/// header. The errors leave `base` out, since a password in it would reach
+/// the log.
 pub fn job_url(base: &str, job_id: &str) -> Result<reqwest::Url> {
-    let mut u = reqwest::Url::parse(base.trim())
-        .with_context(|| format!("the gateway url {base:?} does not parse"))?;
+    let mut u = reqwest::Url::parse(base.trim()).context("[gateway].url does not parse")?;
+    // These fail only for a URL that cannot have a host, refused below.
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
     {
         let mut segs = u
             .path_segments_mut()
-            .map_err(|()| anyhow::anyhow!("the gateway url {base:?} cannot have a path"))?;
+            .map_err(|()| anyhow::anyhow!("[gateway].url cannot have a path"))?;
         segs.pop_if_empty()
             .extend(["gateway", "v1", "jobs", job_id]);
     }
@@ -83,7 +89,6 @@ pub async fn end_job(
     retry_delay: Duration,
 ) -> Result<Ended> {
     let url = job_url(base, job_id)?;
-    let shown = shown_url(&url);
     // A redirect is an answer that is not a 2xx: a 302 to a page that
     // answers 200 has freed nothing.
     let client = reqwest::Client::builder()
@@ -112,23 +117,15 @@ pub async fn end_job(
             Ok(resp) if resp.status().is_server_error() => {
                 last = format!("answered {}", resp.status());
             }
-            Ok(resp) => bail!("DELETE {shown} answered {}", resp.status()),
+            Ok(resp) => bail!("DELETE {url} answered {}", resp.status()),
             Err(e) => last = error_chain(e),
         }
     }
-    bail!("DELETE {shown} failed after {tries} tries: {last}")
-}
-
-/// `url` without a username or password, for a message.
-fn shown_url(url: &reqwest::Url) -> reqwest::Url {
-    let mut u = url.clone();
-    let _ = u.set_username("");
-    let _ = u.set_password(None);
-    u
+    bail!("DELETE {url} failed after {tries} tries: {last}")
 }
 
 /// `e` and each error it was caused by, joined with ": ", without the URL
-/// reqwest adds, since the URL can carry a username and password.
+/// reqwest adds, which the caller's message already has.
 fn error_chain(e: reqwest::Error) -> String {
     let e = e.without_url();
     let mut parts = vec![e.to_string()];
@@ -212,6 +209,41 @@ mod tests {
             assert!(!m.contains("the-token"), "{m}");
             assert!(m.contains("/gateway/v1/jobs/j1"), "{m}");
         }
+    }
+
+    #[test]
+    fn an_unusable_url_is_refused_without_naming_it() {
+        for base in [
+            "http://alice:hunter2@127.0.0.1:99999",
+            "alice:hunter2",
+            "http://alice:hunter2@",
+        ] {
+            let m = format!("{:#}", job_url(base, "j1").unwrap_err());
+            assert!(m.contains("[gateway].url"), "{m}");
+            assert!(!m.contains("hunter2") && !m.contains("alice"), "{m}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_password_in_the_url_is_not_sent() {
+        use axum::http::{HeaderMap, StatusCode};
+        let app = axum::Router::new().route(
+            "/gateway/v1/jobs/{job}",
+            axum::routing::delete(|h: HeaderMap| async move {
+                let v: Vec<_> = h.get_all("authorization").iter().collect();
+                if v.len() == 1 && v[0] == "Bearer tok" {
+                    StatusCode::NO_CONTENT
+                } else {
+                    StatusCode::BAD_REQUEST
+                }
+            }),
+        );
+        let base = serve(app).await.replace("http://", "http://alice:pw@");
+        let t = Duration::from_secs(20);
+        assert_eq!(
+            end_job(&base, "tok", "j1", t, 1, FAST).await.unwrap(),
+            Ended::Freed
+        );
     }
 
     #[tokio::test]

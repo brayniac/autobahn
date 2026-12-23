@@ -3768,7 +3768,7 @@ async fn sweep_leftovers(sup: &Sup) {
 /// worker (docs/inference-gateway.md, A1 item 10), so it frees the slots it
 /// holds for the job. Called after the job-end sweep. A process the sweep
 /// leaves running can still send a request, and the endpoint then holds a
-/// slot until its hold time passes. Normally made once per job: a later
+/// slot for the job until it frees it by itself. Normally made once per job: a later
 /// recovery reads `gateway_ended`, so only a supervisor lost during the call
 /// makes it twice. The answer never changes the job's
 /// outcome; a failure other than a 404 is logged and added to the job's
@@ -5320,7 +5320,11 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
         if from != Phase::Running || cancel {
             kill_worker(&sup, &w, from != Phase::Running).await?;
             sweep_leftovers(&sup).await;
-            end_gateway_job(&sup).await;
+            // From `stopping`, `recover_stopping` makes the call after the
+            // release.
+            if from != Phase::Stopping {
+                end_gateway_job(&sup).await;
+            }
             sup.exit_point("after_kill");
         }
         if from != Phase::Running
@@ -6294,6 +6298,8 @@ async fn recover_stopping(
             did.push(what);
         }
     }
+    // After the release, as in `stop`.
+    end_gateway_job(sup).await;
     let mut code = None;
     let already = st.side_branch.as_ref().is_some_and(|b| b.pushed);
     if let (Some(t), Some(side)) = (&target, &side)

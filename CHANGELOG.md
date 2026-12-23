@@ -45,9 +45,9 @@ profile's categories (AB-2348). autobahn-skills goes to 0.4.18.
 - autobahn-client: when a job of a `gateway = true` worker ends after its
   worker started, whatever the outcome, its supervisor sends
   `DELETE /gateway/v1/jobs/{job_id}` to `[gateway].url` with the gateway
-  token, after the job-end sweep, so the endpoint frees the job's slots at
-  once instead of after their hold time. The recovery of a lost supervisor
-  sends it too. A job whose worker never started sends nothing. A 404 is
+  token, after the job-end sweep, so the endpoint can free the job's slots
+  at once. The recovery of a lost supervisor sends it too. A job whose
+  worker never started normally sends nothing. A 404 is
   ignored; any other failure, after up to 3 tries of 3 s, is a job warning
   and does not change the job's outcome (AB-2347).
 - autobahn-skills 0.4.18: the delegate skill says what a dispatched worker
