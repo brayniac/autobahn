@@ -158,6 +158,10 @@ pub struct Hooks {
     /// EMFILE or a seccomp filter that refuses `pidfd_open`.
     #[serde(default)]
     pub watch_open_fails: bool,
+    /// Overrides the per-try timeout and the wait between tries of the
+    /// gateway's job-end call (`crate::gateway`). Debug builds only.
+    #[serde(default)]
+    pub gateway_try_ms: Option<u64>,
 }
 
 impl Hooks {
@@ -201,6 +205,20 @@ impl Hooks {
         match self.term_grace_ms {
             Some(ms) if cfg!(debug_assertions) => Duration::from_millis(ms),
             _ => TERM_GRACE,
+        }
+    }
+
+    /// The per-try timeout and the wait between tries of the gateway's
+    /// job-end call.
+    fn gateway_timing(&self) -> (Duration, Duration) {
+        match self.gateway_try_ms {
+            Some(ms) if cfg!(debug_assertions) => {
+                (Duration::from_millis(ms), Duration::from_millis(ms / 6))
+            }
+            _ => (
+                crate::gateway::TRY_TIMEOUT,
+                crate::gateway::RETRY_DELAY,
+            ),
         }
     }
 
@@ -3751,9 +3769,11 @@ async fn sweep_leftovers(sup: &Sup) {
 
 /// Tell the inference gateway that the job has ended, for a `gateway = true`
 /// worker (docs/inference-gateway.md, A1 item 10), so it frees the slots it
-/// holds for the job. Called once the worker's processes have ended, so no
-/// later request takes a slot for the job again. Made once per job: a later
-/// recovery reads `gateway_ended`. The answer never changes the job's
+/// holds for the job. Called after the job-end sweep. A process the sweep
+/// leaves running can still send a request, and the endpoint then holds a
+/// slot until its hold time passes. Normally made once per job: a later
+/// recovery reads `gateway_ended`, so only a supervisor lost during the call
+/// makes it twice. The answer never changes the job's
 /// outcome; a failure other than a 404 is logged and added to the job's
 /// warnings. The token is in no message.
 async fn end_gateway_job(sup: &Sup) {
@@ -3767,14 +3787,15 @@ async fn end_gateway_job(sup: &Sup) {
         Some(t) => Ok(t.clone()),
         None => crate::gateway::read_token(&g.token_file),
     };
+    let (try_timeout, retry_delay) = sup.hooks.gateway_timing();
     let r = match token {
         Ok(t) => crate::gateway::end_job(
             &g.url,
             &t,
             &sup.id,
-            crate::gateway::TRY_TIMEOUT,
+            try_timeout,
             crate::gateway::TRIES,
-            crate::gateway::RETRY_DELAY,
+            retry_delay,
         )
         .await
         .map_err(|e| format!("{e:#}")),
@@ -3837,7 +3858,6 @@ async fn stop(
                 dispatch::kill_group(gate.pgid, c).await;
             }
             sweep_leftovers(sup).await;
-            end_gateway_job(sup).await;
             let exec_ok = sup.st().worker.as_ref().is_some_and(|w| w.exec_ok);
             if !exec_ok {
                 gate.status.wait().await;
@@ -3944,6 +3964,9 @@ async fn stop(
     }
     let mut code = None;
     if in_worker {
+        // After the release, so a gateway that is slow to answer does not
+        // delay it (docs/inference-gateway.md, A4).
+        end_gateway_job(sup).await;
         // 4.
         if let (Some(target), Some(side)) = (prep.push_target.clone(), side.clone())
             && blocked.is_none()
@@ -4153,7 +4176,6 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
     // The worker's group is dead; what it started elsewhere is ended
     // before the handoff and the worktree are read.
     sweep_leftovers(sup).await;
-    end_gateway_job(sup).await;
     // 1.
     let duration_ms = lr.duration.as_millis().min(u64::MAX as u128) as u64;
     sup.save(|s| {
@@ -4171,6 +4193,10 @@ async fn after_worker(sup: &mut Sup, sig: &Signals, lr: LoopResult, prep: &Prepa
         });
     })?;
     sup.slot_lock = None;
+    // After the `finishing` write, so a supervisor lost during the call
+    // leaves the worker's end on disk for recovery, which makes the call
+    // again; and after the slot is given up, so the call does not hold it.
+    end_gateway_job(sup).await;
     sup.pause_point("in_finishing").await?;
     // 2.
     let handoff_path = sup.worktree().join(HANDOFF_FILE);
@@ -5428,11 +5454,14 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                 sup.save(|s| s.job.warnings.push(n))?;
             }
             sweep_leftovers(&sup).await;
-            end_gateway_job(&sup).await;
         } else {
             sig.record_only(&sup.state, &sup.ctl);
         }
         record_finish_input(&sup, &lost_phase, dead_pid, observed)?;
+        // After `finish_input` is written, as in `after_worker`.
+        if w.is_some() {
+            end_gateway_job(&sup).await;
+        }
         sup.exit_point("after_finish_input");
         from = Phase::Finishing;
         if whoami_again && let Some(t) = &sup.tracker {

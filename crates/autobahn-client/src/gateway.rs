@@ -83,9 +83,13 @@ pub async fn end_job(
     retry_delay: Duration,
 ) -> Result<Ended> {
     let url = job_url(base, job_id)?;
+    let shown = shown_url(&url);
+    // A redirect is an answer that is not a 2xx: a 302 to a page that
+    // answers 200 has freed nothing.
     let client = reqwest::Client::builder()
         .timeout(try_timeout)
         .connect_timeout(try_timeout)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("building the gateway client")?;
     let tries = tries.max(1);
@@ -108,12 +112,35 @@ pub async fn end_job(
             Ok(resp) if resp.status().is_server_error() => {
                 last = format!("answered {}", resp.status());
             }
-            Ok(resp) => bail!("DELETE {url} answered {}", resp.status()),
-            // reqwest's error text names the URL, which carries no token.
-            Err(e) => last = format!("{e}"),
+            Ok(resp) => bail!("DELETE {shown} answered {}", resp.status()),
+            Err(e) => last = error_chain(e),
         }
     }
-    bail!("DELETE {url} failed after {tries} tries: {last}")
+    bail!("DELETE {shown} failed after {tries} tries: {last}")
+}
+
+/// `url` without a username or password, for a message.
+fn shown_url(url: &reqwest::Url) -> reqwest::Url {
+    let mut u = url.clone();
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
+    u
+}
+
+/// `e` and each error it was caused by, joined with ": ", without the URL
+/// reqwest adds, since the URL can carry a username and password.
+fn error_chain(e: reqwest::Error) -> String {
+    let e = e.without_url();
+    let mut parts = vec![e.to_string()];
+    let mut src = std::error::Error::source(&e);
+    while let Some(c) = src {
+        let t = c.to_string();
+        if parts.last() != Some(&t) {
+            parts.push(t);
+        }
+        src = c.source();
+    }
+    parts.join(": ")
 }
 
 #[cfg(test)]
@@ -134,6 +161,69 @@ mod tests {
             job_url("http://gw:8080/prefix/", "a/b").unwrap().as_str(),
             "http://gw:8080/prefix/gateway/v1/jobs/a%2Fb"
         );
+    }
+
+    /// A server on a free local port with `app`; its base URL.
+    async fn serve(app: axum::Router) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    const FAST: Duration = Duration::from_millis(300);
+
+    #[tokio::test]
+    async fn a_redirect_is_not_followed_and_is_a_failure() {
+        use axum::routing::{any, delete};
+        let app = axum::Router::new()
+            .route(
+                "/gateway/v1/jobs/{job}",
+                delete(|| async { axum::response::Redirect::temporary("/ok") }),
+            )
+            .route("/ok", any(|| async { "freed" }));
+        let base = serve(app).await;
+        let e = end_job(&base, "tok", "j1", FAST, 3, FAST)
+            .await
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("307"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn a_failure_names_neither_the_password_nor_the_token() {
+        use axum::routing::delete;
+        let app = axum::Router::new().route(
+            "/gateway/v1/jobs/{job}",
+            delete(|| async { axum::http::StatusCode::BAD_REQUEST }),
+        );
+        let up = serve(app).await.replace("http://", "http://alice:hunter2@");
+        // A port nothing listens on.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let down = format!("http://alice:hunter2@127.0.0.1:{port}");
+        for base in [up, down] {
+            let e = end_job(&base, "the-token", "j1", FAST, 2, FAST)
+                .await
+                .unwrap_err();
+            let m = format!("{e:#}");
+            assert!(!m.contains("hunter2"), "{m}");
+            assert!(!m.contains("alice"), "{m}");
+            assert!(!m.contains("the-token"), "{m}");
+            assert!(m.contains("/gateway/v1/jobs/j1"), "{m}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_failure_gives_its_cause() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        let e = end_job(&format!("http://127.0.0.1:{port}"), "t", "j1", FAST, 1, FAST)
+            .await
+            .unwrap_err();
+        let m = format!("{e:#}").to_lowercase();
+        assert!(m.contains("refused"), "{m}");
     }
 
     #[test]
