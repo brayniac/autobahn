@@ -3180,6 +3180,7 @@ does. The code is `crates/autobahn-client/src/sandbox.rs`.
 ```toml
 [isolation]
 enabled = true
+deny_read = ["~/.config/some-tool"] # more paths no worker may read
 
 [isolation.workers.codex-worker]
 enabled = false            # codex workers are refused under isolation
@@ -3191,8 +3192,9 @@ ports = [9000]             # more ports on this Mac the worker may reach
 
 For a job, a project's `enabled` wins over a worker's, which wins over the
 table's; `read` and `ports` add up. A codex worker that isolation applies to
-is refused: whether codex rotates its refresh token on use is not known, and
-a per-job copy of its login that refreshed would invalidate the person's.
+is refused, and the refusal names the setting that turned isolation on for
+the job: whether codex rotates its refresh token on use is not known, and a
+per-job copy of its login that refreshed would invalidate the person's.
 
 #### What dispatch prepares
 
@@ -3207,10 +3209,11 @@ After the job's branch is chosen and before `spec.json` is written, dispatch:
    plus `pushInsteadOf` rules that send every push to an unreachable URL),
    `empty/` and `sccache.conf`.
 3. Gives the job its own `CARGO_HOME` (`<job dir>/cargo`, with a copy of the
-   shared `config.toml`) and its own local-only sccache server
+   shared `config.toml`), its own local-only sccache server
    (`SCCACHE_SERVER_UDS`, `SCCACHE_DIR` in the job directory, `SCCACHE_CONF`
-   empty). The shared sccache server would compile, and so run proc macros,
-   outside the sandbox.
+   empty), and its own temporary directory (`TMPDIR` and
+   `CLAUDE_CODE_TMPDIR` set to `<job dir>/tmp`). The shared sccache server
+   would compile, and so run proc macros, outside the sandbox.
 4. For a Claude Code worker, makes `<job dir>/claude` its
    `CLAUDE_CONFIG_DIR`: links to the dispatching profile's `settings.json`,
    `settings.local.json`, `CLAUDE.md`, `plugins`, `skills`, `agents`,
@@ -3232,48 +3235,94 @@ After the job's branch is chosen and before `spec.json` is written, dispatch:
 `spec.json` keeps the profile text, so the supervisor uses the text it read
 at its start and not a file.
 
+#### The job's own repository
+
+A sandboxed job does not get a worktree of the shared repository. The
+supervisor makes `<job dir>/worktree` a repository of its own: `git init`,
+`objects/info/alternates` naming the shared repository's object directory,
+the remote's fetch and push URLs (and a `core.sshCommand` or `receivepack`
+the shared repository's own config sets) written into its config, the
+shared repository's remote-tracking refs and tags fetched in (no objects are
+copied), `branch.autoSetupMerge=false`, and the job's branch checked out at
+its base with its upstream set. The push target is read from this config
+before the worker starts, as for a worktree. Nothing in the shared
+repository changes: the job's branch, its config and its record exist only
+in the clone, and the worker's branches, tags, stashes and extra worktrees
+stay there and go with the job directory.
+
+The worker shares the repository's objects read-only and writes new ones in
+its own `objects/`. git does not check an object's hash when it reads it,
+so a worktree of the shared repository would let a worker change what
+`git show` and `git checkout` return there; the clone does not.
+
+#### Git outside the sandbox
+
+Every git command the client runs in a job's worktree (the supervisor's
+commit, status and branch reads, the handoff-history check, the side-branch
+push, `complete`, gc and the progress watcher) opens it with
+`Repo::open_job_tree`: `-c core.fsmonitor=false`, `submodule.recurse=false`,
+`push.recurseSubmodules=no`, `fetch.recurseSubmodules=no`,
+`diff.ignoreSubmodules=dirty` and `status.submoduleSummary=false`,
+`--ignore-submodules=dirty` on `status` and `diff`, hooks from the
+supervisor's directory or none, and no billing variables. No git command is
+started inside a repository the worker nests in the tree and adds as a
+submodule, so its `core.fsmonitor` never runs. Measured with one whose
+`core.fsmonitor` names a script: plain `git status` ran it twice, and
+either `-c core.fsmonitor=false` or `--ignore-submodules=dirty` alone ran
+it never. `dirty` rather than `all`, because `all` also hides a submodule
+whose commit moved, which the supervisor's commit should keep. For a sandboxed job, the supervisor's commands also
+run under the profile text from `spec.json`, except `push`, `ls-remote` and
+`fetch`, which need the credentials the profile denies; gc and `complete`,
+which have no profile in hand, rely on the config above and on the
+profile's deny of the clone's config, hooks and alternates.
+
 #### The profile
 
 Seatbelt applies the last rule that matches, so the order matters:
 
-1. No read or write of credential and token files: `~/.config/gcloud`,
-   `~/.aws`, `~/.config/gh`, `~/.ssh`, `~/.gnupg`, `~/.config/interchange`,
-   `~/.config/autobahn`, `~/Library/Keychains`, cargo and git credential
-   files, `~/.env`, `~/.netrc`, `~/*.key|p12|pem`, every Claude profile's
+1. No read or write of credential, token and browser profile files:
+   `~/.config/gcloud`, `~/.aws`, `~/.config/gh`, `~/.ssh`, `~/.gnupg`,
+   `~/.config/autobahn`, `~/.config/claude-guard`, `~/Library/Keychains`,
+   `~/Library/Cookies`, Safari's, Firefox's, Chrome's, Chromium's, Brave's,
+   Edge's and Arc's profile directories, cargo and git credential files,
+   `~/.env`, `~/.netrc`, `~/*.key|p12|pem`, files under `~/.config` whose
+   name contains `token`, `secret` or `credential`, every Claude profile's
    `autobahn-worker-token`, `.credentials*`, `.claude.json*` and `backups/`,
-   `~/.claude.json`, codex's and pi's `auth.json`, sccache's config, and the
-   self-test's canary. Then reads are allowed back for the worker's program
-   and each granted `read` path.
+   `~/.claude.json`, codex's and pi's `auth.json`, sccache's config, each
+   `[isolation] deny_read` path, and the self-test's canary. Then reads are
+   allowed back for the worker's program and each granted `read` path. The
+   list is not exhaustive: a tool that keeps a token under another name or
+   directory is readable unless `deny_read` names it.
 2. No writes under `$HOME`, `/opt/homebrew`, the state directory, or
-   `/private/tmp/claude-<uid>/` (where Claude Code sessions keep scripts they
-   run).
+   `/private/tmp/claude-<uid>` (the directory itself too, so it cannot be
+   renamed away; Claude Code sessions keep scripts they run there).
 3. Writes allowed back: the job directory; entries of
-   `/private/tmp/claude-<uid>/` whose name contains the job id (the worker's
-   own Claude Code scratch directory, and `<job id>/` for its worktrees); the
-   repository's common git directory; the `extend.*` request files of the
-   job's supervisor directory.
-4. Writes denied again inside those: the job directory and worktree
-   themselves, the worktree's `.git` file, the job's hooks and hooks config,
-   the sandbox directory, the repository's hooks and `config` (and its
-   submodules'), every worktree entry's `config.worktree`, `commondir` and
-   `gitdir`, `HEAD`, `ORIG_HEAD`, `FETCH_HEAD`, `index`, `packed-refs` (and
-   their locks), all of `refs/`, and the per-job Claude config's settings,
-   `CLAUDE.md`, hooks, plugins, skills, agents and commands.
-5. Writes allowed back again: worktree entries and branches named
-   `<job id>-*`, the task branch and its parent directories under
-   `refs/heads`, and `packed-refs.lock`. git takes that lock to commit,
-   cherry-pick, `bisect start` and delete branches; `packed-refs` itself
-   stays denied.
-6. Every worktree entry's `config.worktree` denied again.
-7. The keychain's services, `com.apple.coreservices.*` and
+   `/private/tmp/claude-<uid>/` whose name contains the job id; the
+   `extend.*` request files of the job's supervisor directory. Nothing
+   under the shared repository's `.git` is writable.
+4. Writes denied again inside those: the job directory, the worktree and
+   its `.git` directory themselves; in that `.git`, `config`, `config.lock`,
+   `config.worktree`, `commondir`, `gitdir`, `objects/info/alternates`,
+   `objects` and `objects/info` (as directories, so they cannot be renamed),
+   and all of `hooks/`; the job's hooks and hooks config; the sandbox
+   directory; and the per-job Claude config directory itself and its
+   settings, `CLAUDE.md`, hooks, plugins, skills, agents and commands. Each
+   denied file's ancestors inside the job directory are denied as literals,
+   so none can be renamed away, rewritten and renamed back.
+5. The keychain's services, `com.apple.coreservices.*` and
    `com.apple.CoreServices.*` (LaunchServices and Apple Events), Apple Events
-   themselves, signals to processes outside the sandbox, and connects to
-   unix sockets under `~/.ssh`, the canaries, and launchd's ssh-agent
-   listener.
-8. TCP connects to any address of this Mac (`localhost` in Seatbelt covers
-   every address the Mac has), and to PostgreSQL's socket, except the ports
-   of the worker's server URL, of `AUTOBAHN_GATEWAY_URL` and the granted
-   ones.
+   themselves, and signals to processes outside the sandbox.
+6. Every unix socket connect, then allowed back: sockets under the job
+   directory (the job's sccache server), the refusal socket,
+   `/private/var/run/mDNSResponder` (name lookups fail without it, measured)
+   and `/private/var/run/syslog`. This denies tmux servers, ssh and gpg
+   agents, launchd's ssh-agent listener, editor and browser bridges, other
+   sessions' sockets and local databases.
+7. TCP connects to any address of this Mac (`localhost` in Seatbelt covers
+   every address the Mac has), except the ports of the worker's server URL
+   and of `AUTOBAHN_GATEWAY_URL` when their host is this Mac (`localhost`, a
+   loopback address, one of the Mac's interface addresses or its host
+   name), and the granted ones.
 
 Paths are written canonical (`/private/tmp`, not `/tmp`), and a path with a
 quote, backslash or newline refuses the dispatch.
@@ -3303,20 +3352,17 @@ only with `AUTOBAHN_TEST_LAUNCHSERVICES=1`, because it launches an app.
 
 #### The supervisor
 
-- The WIP commit of what the worker left runs under the profile text from
-  `spec.json` (`sandbox-exec -p`), because the worker could influence what
-  the commit's hooks do. The push runs outside the sandbox with
-  `--no-verify`, as before.
 - It listens on `r.sock` and appends each refusal to
   `supervisors/<id>/refused.log`; the job's warnings name them.
-- At the job's end it removes `/private/tmp/claude-<uid>/<job id>`, runs
-  `git worktree prune`, deletes `<job id>-*` branches (git outside the
-  sandbox, hooks off, never inside a worktree the worker made), and removes
-  a `packed-refs.lock` the job left (one absent at the start, modified since,
-  and untouched for 5 s; a newer one is named in the warnings). It kills
-  this user's processes that are stopped, have parent 1, started during the
-  job and have used no CPU time: what a refused `open` leaves. Other stopped
-  processes started during the job are named in the warnings, not killed.
+- `extend.*` request files, which the worker may create, are opened without
+  following a symlink or blocking on a FIFO, must be regular files, and are
+  read up to 64 KiB.
+- At the job's end it removes `/private/tmp/claude-<uid>/<job id>` (a
+  symlink there is removed, not followed). It kills this user's processes
+  that are stopped, have parent 1, started during the job and have used no
+  CPU time: what a refused `open` leaves. Other stopped processes started
+  during the job are named in the warnings, not killed. The clone goes with
+  the worktree, as a worktree does.
 - `job_status`, `wait_job` and `extend_job` from the worker open
   `supervisor.lock` read-only, which `flock` allows.
 
@@ -3324,25 +3370,28 @@ only with `AUTOBAHN_TEST_LAUNCHSERVICES=1`, because it launches an app.
 
 - Read the credentials above, use `gcloud`, `aws` or `gh` (refused and
   logged), use ssh keys or agents, or push (the supervisor pushes).
-- Fetch a private repository: the client fetched before the worker started.
-  `git fetch` of a public one over https updates `FETCH_HEAD` only.
-- Create, move or delete branches other than its task branch and
-  `<job id>-*`, tag, update remote-tracking refs, run `git gc`, or use
-  `git stash` (its ref is shared).
+- Fetch a private repository: the client copied the remote-tracking refs in
+  before the worker started. `git fetch` of a public one over https works
+  in the clone.
+- Change its repository's git config or hooks: `git config`,
+  `git remote add` and `git branch -u` fail. `git -c` on a command works.
+- Write anything under the shared repository's `.git`.
 - Write outside its job directory under `$HOME`, so it cannot install
   toolchains, Homebrew packages or global npm or pip packages.
 - Run setuid programs: every Seatbelt profile refuses to exec one, so `ps`
   and `top` fail (measured on macOS 27.2.1); `pgrep` works.
 - Use `open`, AppleScript or other Apple Events, or signal processes outside
   the job.
-- Connect to services on this Mac other than the autobahn server and the
-  gateway, including the shared sccache server and a local PostgreSQL.
+- Connect to a unix socket outside its job directory, other than DNS and
+  syslog, or to TCP services on this Mac other than the autobahn server and
+  the gateway, including the shared sccache server and a local PostgreSQL.
 
 It can still reach remote hosts, including SystemsLab, whose login under
 `~/Library/Application Support/systemslab` stays readable; read files under
 `$HOME` not listed above, including other sessions' transcripts; write
-objects and reflogs in the shared git directory; and run whatever a
-SystemsLab spec runs. Linux has no supervisor today and no profile.
+under `/private/tmp` and `/private/var/folders` outside Claude Code's
+scratch root; and run whatever a SystemsLab spec runs. Linux has no
+supervisor today and no profile.
 
 ### Interrupted tool calls
 

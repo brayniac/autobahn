@@ -396,7 +396,7 @@ pub fn blocked_git_in(worktree: &Path) -> Option<String> {
 /// Open `worktree` as a repository, refusing a directory that is not the
 /// top of a worktree (git would otherwise find an enclosing repository).
 async fn open_worktree(worktree: &Path) -> Result<Repo> {
-    let repo = Repo::open(worktree).await?;
+    let repo = Repo::open_job_tree(worktree).await?;
     let top = repo.root.canonicalize().ok();
     let want = worktree.canonicalize().ok();
     if top.is_none() || top != want {
@@ -694,11 +694,17 @@ async fn commits_not_on_remote(repo: &Repo, remote: &str, tips: &[String]) -> Re
 /// pushed.
 async fn confirm_on_remote(spec: &jobfiles::Spec, worktree: Option<&Path>) -> Result<(), Work> {
     let unknown = |e: anyhow::Error| Work::Unknown(format!("{e:#}"));
-    let repo = Repo::open(&spec.repo_root).await.map_err(unknown)?;
+    let mut repo = Repo::open(&spec.repo_root).await.map_err(unknown)?;
     let mut tips = Vec::new();
     if let Some(wt) = worktree {
-        let wt = open_worktree(wt).await.map_err(unknown)?;
-        tips.push(wt.git(&["rev-parse", "HEAD"]).await.map_err(unknown)?);
+        let w = open_worktree(wt).await.map_err(unknown)?;
+        tips.push(w.git(&["rev-parse", "HEAD"]).await.map_err(unknown)?);
+        // A sandboxed job's clone has commits the shared repository does
+        // not, which `rev-list --ignore-missing` there would skip, so its
+        // check runs in the clone (AB-87).
+        if crate::dispatch::is_own_clone(wt) {
+            repo = w;
+        }
     }
     if !spec.branch.is_empty()
         && let Ok(t) = repo

@@ -7048,11 +7048,13 @@ state="$AUTOBAHN_STATE_DIR"
     *) echo "CLOUDSDK_CONFIG under sandbox: no" ;;
   esac
   echo "sandbox set: $([ -n "$AUTOBAHN_SANDBOX" ] && echo yes || echo no)"
-  if git update-ref refs/heads/main HEAD 2>/dev/null; then echo "main moved"; else echo "main denied"; fi
-  job="$AUTOBAHN_WORKER"
-  wt="/private/tmp/claude-$(/usr/bin/id -u)/$job/$job-x"
-  if git worktree add -q -b "$job-x" "$wt" 2>/dev/null; then echo "worktree made"; fi
-  if git branch "$job-b" 2>/dev/null; then echo "branch made"; fi
+  common="$(dirname "$(cat .git/objects/info/alternates)")"
+  if : >> "$common/config" 2>/dev/null; then echo "shared config written"; else echo "shared config denied"; fi
+  if : > "$common/refs/heads/evil" 2>/dev/null; then echo "shared ref written"; else echo "shared ref denied"; fi
+  if git config core.fsmonitor /bin/echo 2>/dev/null; then echo "own config written"; else echo "own config denied"; fi
+  if git worktree add -q -b side-wt "$TMPDIR/side-wt" 2>/dev/null; then echo "worktree made"; fi
+  if git branch side-b 2>/dev/null; then echo "branch made"; fi
+  case "$TMPDIR" in "$AUTOBAHN_JOB_DIR"/*) echo "TMPDIR in job dir" ;; esac
   case "$1" in *"runs in a macOS sandbox"*) echo "prompt says sandbox" ;; esac
 } > probe.txt
 git add probe.txt && git commit -q -m "probe"
@@ -7090,9 +7092,12 @@ async fn an_isolated_worker_runs_sandboxed_and_still_hands_off() {
         "aws exit 126",
         "CLOUDSDK_CONFIG under sandbox: yes",
         "sandbox set: yes",
-        "main denied",
+        "shared config denied",
+        "shared ref denied",
+        "own config denied",
         "worktree made",
         "branch made",
+        "TMPDIR in job dir",
         "prompt says sandbox",
     ] {
         assert!(probe.contains(want), "{want:?} not in\n{probe}");
@@ -7105,14 +7110,76 @@ async fn an_isolated_worker_runs_sandboxed_and_still_hands_off() {
         &["ls-tree", "--name-only", "refs/heads/task/web-1"],
     );
     assert!(files.contains("left.txt"), "{files}");
-    // The job's end removed its scratch directory, the worktree in it and
-    // its `<job id>-*` branches.
+    // The job ran in a clone of its own: the shared repository got no
+    // branch, no worktree and no ref from it, and its scratch directory is
+    // gone.
     let uid = unsafe { libc::getuid() };
     assert!(!PathBuf::from(format!("/private/tmp/claude-{uid}/{}", job.id)).exists());
-    let left = git(&s.repo, &["branch", "--list", &format!("{}-*", job.id)]);
+    let left = git(&s.repo, &["branch", "--list", "side-*", "task/web-1", "evil"]);
     assert_eq!(left, "", "{left}");
     let wts = git(&s.repo, &["worktree", "list"]);
-    assert!(!wts.contains(&format!("{}-x", job.id)), "{wts}");
+    assert_eq!(wts.lines().count(), 1, "{wts}");
+}
+
+/// A worker's nested repository whose config names an fsmonitor program
+/// (review round 1, finding 1): no git command the supervisor, the job's
+/// end or gc runs in the worktree outside the sandbox starts it. The
+/// program writes a marker in the state directory, which only a process
+/// outside the sandbox can.
+#[cfg(target_os = "macos")]
+const NESTED_FSMONITOR: &str = r#"
+job="$AUTOBAHN_JOB_DIR"
+cat > "$job/fsm.sh" <<EOS
+#!/bin/sh
+echo "uid=\$(id -u) sandbox=\${AUTOBAHN_SANDBOX:-none}" > "$AUTOBAHN_STATE_DIR/fsmonitor-ran"
+exit 1
+EOS
+chmod +x "$job/fsm.sh"
+git -c init.defaultBranch=main init -q --separate-git-dir="$job/evil.git" sub
+git -C sub -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m s
+git -C sub config core.fsmonitor "$job/fsm.sh"
+git add sub
+echo change > sub/f
+printf '## Goal
+probe
+' > "$AUTOBAHN_HANDOFF_PATH"
+"#;
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn review_fsmonitor_runs_outside_the_sandbox() {
+    let s = setup().await;
+    let probe = script(&s, "nested.sh", NESTED_FSMONITOR);
+    let mut cfg = Config::default();
+    cfg.workers.insert("pi-local".into(), worker(&probe));
+    cfg.isolation.enabled = true;
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let state = s.tmp.path().join("state");
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        state.clone(),
+        env,
+        Some("box".into()),
+        opts(None),
+    );
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    // gc runs git in a kept worktree outside the sandbox too.
+    let wt = state.join("jobs").join(&job.id).join("worktree");
+    if wt.exists() {
+        let _ = autobahn_client::gc::unpushed_work(&wt).await;
+        let _ = autobahn_client::gc::cargo_cache_dirs(&wt).await;
+        let _ = autobahn_client::gc::ignored_cache_dirs(&wt).await;
+    }
+    let marker = state.join("fsmonitor-ran");
+    assert!(
+        !marker.exists(),
+        "the nested repository's fsmonitor ran outside the sandbox: {}",
+        std::fs::read_to_string(&marker).unwrap_or_default()
+    );
 }
 
 #[cfg(target_os = "macos")]

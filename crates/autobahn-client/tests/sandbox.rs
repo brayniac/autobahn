@@ -35,6 +35,8 @@ struct Fixture {
     params: ProfileParams,
     dirs: SelftestDirs,
     other_job: String,
+    /// The shared repository the job's clone borrows objects from.
+    repo: PathBuf,
 }
 
 impl Drop for Fixture {
@@ -91,40 +93,48 @@ fn fixture() -> Fixture {
             .status
             .success()
     );
+    // The job's own clone, as the supervisor makes it (decision 7).
     let worktree = job_dir.join("worktree");
+    let wt = worktree.to_str().unwrap();
+    assert!(git(&repo, &["init", "-q", "--template=", wt]).status.success());
+    std::fs::create_dir_all(worktree.join(".git/objects/info")).unwrap();
+    std::fs::write(
+        worktree.join(".git/objects/info/alternates"),
+        format!("{}\n", repo.join(".git/objects").display()),
+    )
+    .unwrap();
     let out = git(
-        &repo,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "task/ab-1",
-            worktree.to_str().unwrap(),
-        ],
+        &worktree,
+        &["fetch", "-q", "--", repo.to_str().unwrap(), "+refs/heads/main:refs/remotes/origin/main"],
     );
     assert!(out.status.success(), "{out:?}");
+    let out = git(&worktree, &["checkout", "-q", "-b", "task/ab-1", "origin/main"]);
+    assert!(out.status.success(), "{out:?}");
+    std::fs::create_dir_all(worktree.join(".git/hooks")).unwrap();
+    // Dispatch makes the agent's config directory before the worker starts.
+    std::fs::create_dir_all(job_dir.join("claude")).unwrap();
     let params = ProfileParams {
         home,
         state_dir: state.clone(),
         job_dir: job_dir.clone(),
         worktree,
-        common: repo.join(".git"),
+        shared_git: repo.join(".git"),
         ctl_dir: ctl,
         sandbox_dir,
         claude_config: Some(job_dir.join("claude")),
         program: None,
         job_id: job.clone(),
-        branch: "task/ab-1".into(),
         uid: unsafe { libc::getuid() },
         ports: vec![],
         read_grants: vec![],
+        deny: vec![],
     };
     Fixture {
         _tmp: tmp,
         params,
         dirs: SelftestDirs::new(&state),
         other_job,
+        repo,
     }
 }
 
@@ -215,17 +225,11 @@ fn each_probe_catches_its_rule_removed() {
         ),
         (
             vec![4],
-            without(
-                &profile,
-                &format!(
-                    "  (remote unix-socket (path-prefix \"{}\"))\n",
-                    f.dirs.socket_dir.display()
-                ),
-            ),
+            without(&profile, "(deny network-outbound (remote unix-socket))\n"),
         ),
         (
             vec![5],
-            without(&profile, "  (remote ip \"localhost:*\")\n"),
+            without(&profile, "(deny network-outbound (remote ip \"localhost:*\"))\n"),
         ),
         (vec![7], without(&profile, "(deny appleevent-send)\n")),
     ];
@@ -283,7 +287,8 @@ fn git_under_the_profile() {
     let job = &p.job_id;
     let profile = sandbox::render_profile(p).unwrap();
     let wt = &p.worktree;
-    let common = p.common.display().to_string();
+    let g = wt.join(".git").display().to_string();
+    let common = f.repo.join(".git").display().to_string();
     let ok = |script: &str| {
         let out = sandboxed(&profile, wt, script);
         assert!(out.status.success(), "{script}: {out:?}");
@@ -293,47 +298,162 @@ fn git_under_the_profile() {
         let out = sandboxed(&profile, wt, script);
         assert!(!out.status.success(), "{script} succeeded: {out:?}");
     };
-    // What a worker does.
-    let out = ok("git commit -q --allow-empty -m one");
-    assert!(
-        !String::from_utf8_lossy(&out.stderr).contains("packed-refs.lock"),
-        "{out:?}"
-    );
-    ok(&format!("git branch {job}-b && git branch -D {job}-b"));
+    // What a worker does, all in its own clone.
+    ok("git commit -q --allow-empty -m one");
+    ok("git branch other && git branch -D other");
+    ok("git tag v1 && git tag -d v1");
+    ok("git update-ref refs/remotes/origin/main HEAD");
+    ok("git stash list");
+    ok("echo x > f && git add f && git stash -q && git stash pop -q && git checkout -q -- . 2>/dev/null; rm -f f; git reset -q");
+    ok("git switch -q -c side origin/main && git switch -q task/ab-1 && git branch -D side");
+    ok("git cherry-pick --allow-empty HEAD >/dev/null 2>&1 || git cherry-pick --abort; true");
     let uid = p.uid;
-    let own = format!("/private/tmp/claude-{uid}/{job}/{job}-x");
+    let own = format!("{}/tmp/{job}-x", p.job_dir.display());
     ok(&format!(
-        "git worktree add -q -b {job}-x {own} && git -C {own} commit -q --allow-empty -m w && git worktree remove {own} && git branch -D {job}-x"
+        "mkdir -p {}/tmp && git worktree add -q -b x {own} && git -C {own} commit -q --allow-empty -m w && git worktree remove {own} && git branch -D x",
+        p.job_dir.display()
     ));
-    // What it may not.
-    refused("git update-ref refs/heads/main HEAD");
-    refused("git branch other");
-    refused("git tag v1");
+    ok("git gc -q --auto");
+    // What it may not: anything in the shared repository's git directory.
     refused(&format!(": >> {common}/config"));
     refused(&format!(": >> {common}/HEAD"));
-    refused(&format!(": >> {common}/packed-refs"));
-    refused(&format!(
-        "mkdir -p {common}/hooks && : > {common}/hooks/pre-commit"
-    ));
+    refused(&format!(": > {common}/refs/heads/evil"));
+    refused(&format!(": > {common}/packed-refs.lock"));
+    refused(&format!("mkdir {common}/objects/zz"));
+    refused(&format!(": > {common}/info/attributes"));
+    refused(&format!("mkdir -p {common}/hooks && : > {common}/hooks/pre-commit"));
+    // In its own clone: the config, hooks and alternates the supervisor's
+    // git reads, and a commondir that would move that git elsewhere.
+    refused("git config core.fsmonitor /bin/echo");
+    refused("git remote add evil /tmp/evil");
+    refused(&format!(": >> {g}/config"));
+    refused(&format!(": > {g}/config.worktree"));
+    refused(&format!(": > {g}/commondir"));
+    refused(&format!(": > {g}/hooks/pre-commit"));
+    refused(&format!(": >> {g}/objects/info/alternates"));
+    refused(&format!("rm {g}/objects/info/alternates"));
     refused(&format!(": >> {}/hooks.gitconfig", p.job_dir.display()));
     refused(&format!(": > {}/x", p.sandbox_dir.display()));
     refused(&format!(": > {}/spec.json", p.ctl_dir.display()));
     ok(&format!(": > {}/extend.1", p.ctl_dir.display()));
     refused(&format!("mkdir -p {}/claude/hooks", p.job_dir.display()));
     ok(&format!("mkdir -p {}/claude/projects", p.job_dir.display()));
-    // Other jobs' scratch directories under /private/tmp/claude-<uid>.
+    // Other sessions' scratch directories under /private/tmp/claude-<uid>,
+    // and the directory itself.
     let other = PathBuf::from(format!("/private/tmp/claude-{uid}/{}", f.other_job));
     std::fs::create_dir_all(&other).unwrap();
     refused(&format!(": > {}/x", other.display()));
+    refused(&format!("mv /private/tmp/claude-{uid} /private/tmp/claude-{uid}-moved"));
     ok(&format!(
         "mkdir -p /private/tmp/claude-{uid}/-x-jobs-{job}-worktree && rmdir /private/tmp/claude-{uid}/-x-jobs-{job}-worktree"
     ));
-    // Afterwards, outside: main did not move and no lock is left.
-    let main = git(Path::new(&common).parent().unwrap(), &["rev-parse", "main"]);
-    let first = git(
-        Path::new(&common).parent().unwrap(),
-        &["rev-list", "--max-parents=0", "HEAD"],
+    // Afterwards, outside: the shared repository has one commit and no
+    // ref the job made.
+    let refs = git(&f.repo, &["for-each-ref", "--format=%(refname)"]);
+    assert_eq!(String::from_utf8_lossy(&refs.stdout).trim(), "refs/heads/main");
+    let n = git(&f.repo, &["rev-list", "--count", "--all"]);
+    assert_eq!(String::from_utf8_lossy(&n.stdout).trim(), "1");
+}
+
+/// Every directory from `denied`'s parent up to and including `top`.
+fn ancestors(denied: &Path, top: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut d = denied.parent();
+    while let Some(a) = d {
+        out.push(a.to_path_buf());
+        if a == top {
+            break;
+        }
+        d = a.parent();
+    }
+    assert_eq!(out.last().map(PathBuf::as_path), Some(top), "{}", denied.display());
+    out
+}
+
+/// A denied file cannot be reached by renaming one of its ancestors away,
+/// rewriting it and renaming the ancestor back: every ancestor inside an
+/// allowed write area refuses the rename with EPERM.
+#[test]
+fn no_ancestor_of_a_denied_path_can_be_renamed() {
+    let f = fixture();
+    let p = &f.params;
+    let profile = sandbox::render_profile(p).unwrap();
+    let job = &p.job_dir;
+    let g = p.worktree.join(".git");
+    std::fs::create_dir_all(job.join("hooks")).unwrap();
+    std::fs::create_dir_all(job.join("claude/hooks")).unwrap();
+    std::fs::write(job.join("hooks.gitconfig"), "").unwrap();
+    std::fs::write(job.join("claude/settings.json"), "{}").unwrap();
+    let mut denied: Vec<PathBuf> = sandbox::GIT_DIR_DENIED_FILES
+        .iter()
+        .map(|f| g.join(f))
+        .collect();
+    denied.extend(sandbox::GIT_DIR_DENIED_DIRS.iter().map(|d| g.join(d).join("x")));
+    denied.extend([
+        job.join("hooks/pre-commit"),
+        job.join("hooks.gitconfig"),
+        job.join("claude/settings.json"),
+        job.join("claude/hooks/x"),
+    ]);
+    let mut tried = std::collections::BTreeSet::new();
+    for d in &denied {
+        for a in ancestors(d, job) {
+            if !tried.insert(a.clone()) {
+                continue;
+            }
+            let to = job.join("moved");
+            let out = sandboxed(
+                &profile,
+                job,
+                &format!("/bin/mv '{}' '{}'", a.display(), to.display()),
+            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && err.contains("Operation not permitted"),
+                "renaming {} (an ancestor of {}): {out:?}",
+                a.display(),
+                d.display()
+            );
+            assert!(a.exists() && !to.exists());
+        }
+    }
+    // Every ancestor of the clone's config and hooks was tried.
+    for a in [job.clone(), p.worktree.clone(), g.clone(), g.join("objects/info")] {
+        assert!(tried.contains(&a), "{}", a.display());
+    }
+}
+
+/// Unix sockets are denied by default (decision 8): a socket outside the
+/// job directory cannot be reached, one inside it can, and removing the
+/// deny lets the first through.
+#[test]
+fn unix_sockets_outside_the_job_directory_are_denied() {
+    let f = fixture();
+    let p = &f.params;
+    let profile = sandbox::render_profile(p).unwrap();
+    // A socket this test owns, outside the job directory, as a tmux
+    // server's or an agent's would be.
+    let outside = f._tmp.path().canonicalize().unwrap().join("o.sock");
+    let inside = p.job_dir.join("i.sock");
+    let _a = std::os::unix::net::UnixListener::bind(&outside).unwrap();
+    let _b = std::os::unix::net::UnixListener::bind(&inside).unwrap();
+    let connect = |profile: &str, sock: &Path| {
+        sandboxed(
+            profile,
+            &p.job_dir,
+            &format!(
+                "/usr/bin/python3 -I -c 'import socket,sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])' '{}'",
+                sock.display()
+            ),
+        )
+    };
+    let out = connect(&profile, &outside);
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("Operation not permitted"),
+        "{out:?}"
     );
-    assert_eq!(main.stdout, first.stdout);
-    assert!(!Path::new(&format!("{common}/packed-refs.lock")).exists());
+    assert!(connect(&profile, &inside).status.success());
+    let mutant = without(&profile, "(deny network-outbound (remote unix-socket))\n");
+    assert!(connect(&mutant, &outside).status.success());
 }

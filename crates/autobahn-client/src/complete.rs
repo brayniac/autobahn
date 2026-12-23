@@ -352,7 +352,7 @@ async fn resolve_group_remote(repo: &Repo, fallback: &str, url: &str) -> Result<
 }
 
 async fn remove_clean_worktree(repo: &Repo, path: &Path, branch: Option<&str>, c: &mut Cleanup) {
-    let dirty = match Repo::open(path).await {
+    let dirty = match Repo::open_job_tree(path).await {
         Ok(wt) => wt
             .git(&["status", "--porcelain", "--untracked-files=normal"])
             .await
@@ -848,7 +848,7 @@ impl<'a> GroupCleanupCtx<'a> {
                         let Some(target) = detached_targets.get(&canon(path)) else {
                             continue;
                         };
-                        let head = match Repo::open(path).await {
+                        let head = match Repo::open_job_tree(path).await {
                             Ok(wt) => wt.git(&["rev-parse", "HEAD"]).await,
                             Err(e) => Err(e),
                         };

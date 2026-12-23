@@ -168,6 +168,7 @@ pub struct Config {
 /// ```toml
 /// [isolation]
 /// enabled = true
+/// deny_read = ["~/.config/some-tool"]
 ///
 /// [isolation.workers.codex]
 /// enabled = false
@@ -184,6 +185,11 @@ pub struct Config {
 pub struct IsolationConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// Files and directories a sandboxed worker may neither read nor
+    /// write, added to the built-in list (docs/design.md, "Worker
+    /// isolation"). A leading `~/` is the home directory.
+    #[serde(default)]
+    pub deny_read: Vec<PathBuf>,
     /// Per worker name.
     #[serde(default)]
     pub workers: BTreeMap<String, IsolationGrant>,
@@ -214,6 +220,8 @@ pub struct IsolationGrant {
 pub struct JobIsolation {
     pub read: Vec<PathBuf>,
     pub ports: Vec<u16>,
+    /// `[isolation] deny_read`.
+    pub deny: Vec<PathBuf>,
 }
 
 impl IsolationConfig {
@@ -223,8 +231,9 @@ impl IsolationConfig {
     ///
     /// A codex worker is refused: it is not known whether codex rotates its
     /// refresh token, so a per-job copy of its login might invalidate the
-    /// owner's (design doc, 3h). Set `enabled = false` for it to run it
-    /// unsandboxed.
+    /// owner's (design doc, 3h). The refusal names the setting that turned
+    /// isolation on for the job, which is the one to set to `false` to run
+    /// it unsandboxed.
     pub fn for_job(
         &self,
         worker: &str,
@@ -233,21 +242,34 @@ impl IsolationConfig {
     ) -> Result<Option<JobIsolation>> {
         let w = self.workers.get(worker);
         let p = self.projects.get(project);
-        let enabled = p
-            .and_then(|g| g.enabled)
-            .or_else(|| w.and_then(|g| g.enabled))
-            .unwrap_or(self.enabled);
+        let (enabled, setting) = if let Some(e) = p.and_then(|g| g.enabled) {
+            (e, format!("[isolation.projects.{project}] enabled"))
+        } else if let Some(e) = w.and_then(|g| g.enabled) {
+            (e, format!("[isolation.workers.{worker}] enabled"))
+        } else {
+            (self.enabled, "[isolation] enabled".to_string())
+        };
         if !enabled {
             return Ok(None);
         }
         if agent == "codex" {
+            // Only the table's own setting can also be overridden per worker.
+            let alt = match setting.as_str() {
+                "[isolation] enabled" => {
+                    format!(" (or [isolation.workers.{worker}] enabled = false)")
+                }
+                _ => String::new(),
+            };
             bail!(
                 "worker {worker} is a codex worker, which cannot run sandboxed yet (whether codex \
-                 rotates its refresh token is not known); set [isolation.workers.{worker}] \
-                 enabled = false to run it without the sandbox"
+                 rotates its refresh token is not known); {setting} = true turned isolation on \
+                 for this job, so set {setting} = false{alt} to run it without the sandbox"
             );
         }
-        let mut out = JobIsolation::default();
+        let mut out = JobIsolation {
+            deny: self.deny_read.clone(),
+            ..Default::default()
+        };
         for g in [w, p].into_iter().flatten() {
             out.read.extend(g.read.iter().cloned());
             out.ports.extend(g.ports.iter().copied());
@@ -1612,7 +1634,18 @@ mod tests {
         assert_eq!(i.for_job("w", "claude", "OPEN").unwrap(), None);
         // A project entry without `enabled` leaves the worker's in force.
         assert_eq!(i.for_job("off", "claude", "INFRA").unwrap(), None);
-        assert!(i.for_job("cx", "codex", "AB").is_err());
+        let e = i.for_job("cx", "codex", "AB").unwrap_err().to_string();
+        assert!(e.contains("[isolation] enabled = false"), "{e}");
+        assert!(e.contains("[isolation.workers.cx] enabled = false"), "{e}");
+        // A project that turns isolation on wins over the worker's entry, so
+        // the refusal names the project's setting only.
+        let cfg: Config = toml::from_str(
+            "[isolation.workers.cx]\nenabled = false\n[isolation.projects.P]\nenabled = true\n",
+        )
+        .unwrap();
+        let e = cfg.isolation.for_job("cx", "codex", "P").unwrap_err().to_string();
+        assert!(e.contains("set [isolation.projects.P] enabled = false to"), "{e}");
+        assert!(!e.contains("isolation.workers"), "{e}");
         assert!(toml::from_str::<Config>("[isolation]\nenable = true\n").is_err());
     }
 

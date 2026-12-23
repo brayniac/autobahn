@@ -2,21 +2,23 @@
 //! worker runs under, and the self-test that must pass before it starts.
 //!
 //! The design is the AB project doc `design/ab-87-worker-credential-isolation`
-//! (version 5) and `docs/design.md`, "Worker isolation". In short: the worker
-//! runs as the same user under `sandbox-exec`, with a profile that
+//! (version 6) and `docs/design.md`, "Worker isolation". In short: the worker
+//! runs as the same user under `sandbox-exec`, in a clone of its own
+//! (`git clone --shared`, decision 7), with a profile that
 //!
-//! - denies reads and writes of credential and token files;
+//! - denies reads and writes of credential, token and browser profile files;
 //! - denies every write under `$HOME`, `/opt/homebrew`, the state directory
-//!   and `/private/tmp/claude-<uid>/`, then allows back the job directory,
-//!   the job's scratch directories, the shared git directory and the extend
-//!   request file;
-//! - re-denies, inside those, files that code outside the sandbox reads or
-//!   runs (git config and hooks, worktree pointers, the sandbox directory)
-//!   and the shared refs, then allows back the task branch, the job's own
-//!   `<job id>-*` worktrees and branches, and `packed-refs.lock`;
-//! - denies the keychain, ssh agent sockets, LaunchServices, Apple Events,
-//!   signals to processes outside the sandbox, and TCP connects to the Mac's
-//!   own addresses except named ports.
+//!   and `/private/tmp/claude-<uid>`, then allows back the job directory,
+//!   the job's scratch directories and the extend request file;
+//! - re-denies, inside those, the files that code outside the sandbox reads
+//!   or runs (the clone's git config, hooks and alternates, the supervisor's
+//!   hooks, the sandbox directory, the agent's settings) and each of their
+//!   ancestors there, so none can be renamed away and replaced;
+//! - denies the keychain, LaunchServices, Apple Events and signals to
+//!   processes outside the sandbox;
+//! - denies every unix socket but the job directory's, the refusal socket
+//!   and the system's DNS and syslog sockets (decision 8), and TCP connects
+//!   to the Mac's own addresses except named ports.
 //!
 //! Seatbelt applies the last rule that matches, so the order of the sections
 //! in [`render_profile`] matters.
@@ -64,11 +66,14 @@ pub struct ProfileParams {
     /// The client's state directory (`jobs/`, `supervisors/`).
     pub state_dir: PathBuf,
     /// The job directory, which holds the worktree, the per-job
-    /// `CARGO_HOME` and the agent's config directory.
+    /// `CARGO_HOME`, the job's `TMPDIR` and the agent's config directory.
     pub job_dir: PathBuf,
+    /// The job's own clone (decision 7), whose `.git` is a directory in it.
     pub worktree: PathBuf,
-    /// The repository's common git directory.
-    pub common: PathBuf,
+    /// The shared repository's common git directory. It and the checkout
+    /// around it are write-denied wherever they are, with each of their
+    /// ancestors, so a repository outside `$HOME` is covered too.
+    pub shared_git: PathBuf,
     /// The job's supervisor directory (`supervisors/<id>`).
     pub ctl_dir: PathBuf,
     /// `supervisors/<id>/sandbox`: the profile, shims and git config.
@@ -80,26 +85,37 @@ pub struct ProfileParams {
     /// denied path (a wrapper script in the client's config directory).
     pub program: Option<PathBuf>,
     pub job_id: String,
-    /// The task branch the worker commits to.
-    pub branch: String,
     pub uid: u32,
     /// Ports on this Mac the worker may connect to (the server and the
     /// gateway, and any granted).
     pub ports: Vec<u16>,
     /// Paths granted for reading in spite of the credential denies.
     pub read_grants: Vec<PathBuf>,
+    /// `[isolation] deny_read`: more paths denied like the credentials.
+    pub deny: Vec<PathBuf>,
 }
 
-/// Paths under `$HOME` that hold credentials or tokens: no read, no write.
+/// Paths under `$HOME` that hold credentials, tokens, or a browser's
+/// cookies and saved logins: no read, no write. Not exhaustive; a tool
+/// that keeps a token elsewhere needs `[isolation] deny_read`.
 const HOME_SECRET_DIRS: &[&str] = &[
     ".config/gcloud",
     ".aws",
     ".config/gh",
     ".ssh",
     ".gnupg",
-    ".config/interchange",
     ".config/autobahn",
+    ".config/claude-guard",
     "Library/Keychains",
+    "Library/Cookies",
+    "Library/Safari",
+    "Library/Containers/com.apple.Safari",
+    "Library/Application Support/Firefox",
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Chromium",
+    "Library/Application Support/BraveSoftware",
+    "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/Arc",
 ];
 
 /// Files under `$HOME` that hold credentials or tokens.
@@ -114,6 +130,20 @@ const HOME_SECRET_FILES: &[&str] = &[
     ".pi/agent/auth.json",
     "Library/Application Support/Mozilla.sccache/config",
 ];
+
+/// Unix sockets a sandboxed worker may connect to, besides its job
+/// directory and the refusal socket (decision 8). Every other socket on
+/// the Mac (tmux servers, ssh and gpg agents, editor and browser bridges,
+/// other sessions' sockets) is denied.
+///
+/// - mDNSResponder: name lookups. Measured: with every unix socket denied,
+///   `getaddrinfo("github.com")` fails and `curl https://github.com`
+///   cannot resolve; with this one allowed, both work.
+/// - syslog: `syslog(3)` from programs that use it. In the owner's list;
+///   `logger` worked without it, so it is not known to be needed.
+///
+/// Seatbelt matches the resolved path, so `/var/run/...` would not match.
+const ALLOWED_UNIX_SOCKETS: &[&str] = &["/private/var/run/mDNSResponder", "/private/var/run/syslog"];
 
 /// Refuse a path Seatbelt's string syntax or the regexes cannot carry.
 fn check_path(what: &str, p: &Path) -> Result<String> {
@@ -144,9 +174,9 @@ pub fn regex_escape(s: &str) -> String {
     o
 }
 
-/// A job id or branch name may be put in a regex and a path only when it
-/// has no characters that need care; dispatch makes both from ids it
-/// controls, so anything else is refused.
+/// A job id may be put in a regex and a path only when it has no
+/// characters that need care; dispatch makes it from parts it controls, so
+/// anything else is refused.
 fn check_name(what: &str, s: &str) -> Result<()> {
     if s.is_empty()
         || s.starts_with('-')
@@ -160,6 +190,24 @@ fn check_name(what: &str, s: &str) -> Result<()> {
     Ok(())
 }
 
+/// The files in the job's own `.git` that git outside the sandbox reads
+/// and that could make it run a program, or move it to another git
+/// directory: re-denied inside the job directory. Directories here are
+/// denied with everything under them.
+pub const GIT_DIR_DENIED_FILES: [&str; 6] = [
+    "config",
+    "config.lock",
+    "config.worktree",
+    "commondir",
+    "gitdir",
+    "objects/info/alternates",
+];
+/// Directories in the job's `.git` denied with everything under them.
+pub const GIT_DIR_DENIED_DIRS: [&str; 1] = ["hooks"];
+/// Directories in the job's `.git` that are ancestors of a denied file:
+/// denied as literals, so they cannot be renamed away and replaced.
+pub const GIT_DIR_DENIED_ANCESTORS: [&str; 2] = ["objects", "objects/info"];
+
 /// The Seatbelt profile for one job. The comments in the output name the
 /// design's sections.
 pub fn render_profile(p: &ProfileParams) -> Result<String> {
@@ -167,33 +215,42 @@ pub fn render_profile(p: &ProfileParams) -> Result<String> {
     let state = check_path("state directory", &p.state_dir)?;
     let job = check_path("job directory", &p.job_dir)?;
     let worktree = check_path("worktree", &p.worktree)?;
-    let common = check_path("common git directory", &p.common)?;
     let ctl = check_path("supervisor directory", &p.ctl_dir)?;
     let sandbox = check_path("sandbox directory", &p.sandbox_dir)?;
+    let shared_git = check_path("shared git directory", &p.shared_git)?;
+    // The checkout around a `.git` directory, or the git directory itself
+    // for a bare repository.
+    let shared = match shared_git.strip_suffix("/.git") {
+        Some(top) if !top.is_empty() => top.to_string(),
+        _ => shared_git.clone(),
+    };
     let selftest = format!("{state}/{SELFTEST_DIR}");
     let canary = format!("{selftest}/{CANARY_DIR}");
     check_name("job id", &p.job_id)?;
-    check_name("branch", &p.branch)?;
     let homere = regex_escape(&home);
-    let commonre = regex_escape(&common);
     let ctlre = regex_escape(&ctl);
     let jobidre = regex_escape(&p.job_id);
     let uid = p.uid;
     let q = |s: &str| format!("\"{s}\"");
+    let git_dir = format!("{worktree}/.git");
 
     let mut o = String::new();
     o.push_str("(version 1)\n(allow default)\n");
 
     // 1. Credentials: no read, no write.
-    o.push_str(";; 1. credentials and tokens: no read, no write\n(deny file-read* file-write*\n");
+    o.push_str(";; 1. credentials, tokens and browser profiles: no read, no write\n(deny file-read* file-write*\n");
     for d in HOME_SECRET_DIRS {
         o.push_str(&format!("  (subpath {})\n", q(&format!("{home}/{d}"))));
     }
     for f in HOME_SECRET_FILES {
         o.push_str(&format!("  (literal {})\n", q(&format!("{home}/{f}"))));
     }
+    for d in &p.deny {
+        o.push_str(&format!("  (subpath {})\n", q(&check_path("denied path", d)?)));
+    }
     o.push_str(&format!(
         "  (regex #\"^{homere}/[^/]+\\.(key|p12|pem)$\")\n\
+         \x20 (regex #\"^{homere}/\\.config/.*(token|secret|credential)[^/]*$\")\n\
          \x20 (regex #\"^{homere}/\\.claude[^/]*/(autobahn-worker-token|\\.credentials[^/]*|\\.claude\\.json[^/]*)$\")\n\
          \x20 (regex #\"^{homere}/\\.claude[^/]*/backups(/|$)\")\n\
          \x20 (subpath {}))\n",
@@ -214,127 +271,120 @@ pub fn render_profile(p: &ProfileParams) -> Result<String> {
         o.push_str(")\n");
     }
 
-    // 2. No writes under HOME, Homebrew, the state directory, or other
-    //    sessions' Claude Code scratch directories.
+    // 2. No writes under HOME, Homebrew, the state directory, or Claude
+    //    Code's scratch root (the directory itself included, so it cannot
+    //    be renamed away).
     o.push_str(&format!(
         ";; 2. no writes under HOME, Homebrew, the state directory, or Claude Code's\n\
-         ;;    scratch directories of other sessions\n\
+         ;;    scratch root of every session\n\
          (deny file-write*\n\
          \x20 (subpath {})\n\
          \x20 (subpath \"/opt/homebrew\")\n\
          \x20 (subpath {})\n\
-         \x20 (regex #\"^/private/tmp/claude-{uid}/.\"))\n",
+         \x20 (regex #\"^/private/tmp/claude-{uid}(/|$)\"))\n",
         q(&home),
         q(&state)
     ));
+    // 2a. The shared repository, and each of its ancestors as a literal so
+    //     none can be renamed away and replaced.
+    o.push_str(&format!(
+        ";; 2a. no writes to the shared repository (its git directory and checkout),\n\
+         ;;     or renames of its ancestors\n\
+         (deny file-write*\n\
+         \x20 (subpath {})\n\
+         \x20 (subpath {})",
+        q(&shared),
+        q(&shared_git)
+    ));
+    let mut anc = Path::new(&shared).parent();
+    while let Some(a) = anc {
+        o.push_str(&format!("\n  (literal {})", q(&a.display().to_string())));
+        anc = a.parent();
+    }
+    o.push_str(")\n");
 
     // 3. ... except what a worker needs.
     o.push_str(&format!(
-        ";; 3. except what the worker needs: its job directory, its own scratch\n\
-         ;;    directories (named with the job id), the shared git directory, and\n\
-         ;;    the extend request file\n\
+        ";; 3. except what the worker needs: its job directory (its own clone, TMPDIR,\n\
+         ;;    CARGO_HOME), scratch directories named with the job id, and the extend\n\
+         ;;    request file\n\
          (allow file-write*\n\
          \x20 (subpath {})\n\
          \x20 (regex #\"^/private/tmp/claude-{uid}/[^/]*{jobidre}\")\n\
-         \x20 (subpath {})\n\
          \x20 (regex #\"^{ctlre}/\\.?extend\\.[^/]*$\"))\n",
         q(&job),
-        q(&common)
     ));
 
-    // 4. Re-deny inside 3.
+    // 4. Re-deny inside 3: what code outside the sandbox reads or runs, and
+    //    every ancestor of it inside 3, so none can be renamed away and
+    //    replaced.
     o.push_str(&format!(
-        ";; 4. re-deny inside 3: what code outside the sandbox reads or runs, and the\n\
-         ;;    shared refs other checkouts use\n\
+        ";; 4. re-deny inside 3: what code outside the sandbox reads or runs (the\n\
+         ;;    job's git config and hooks, the supervisor's hooks, the sandbox\n\
+         ;;    directory, the agent's settings), and each ancestor of those in 3\n\
          (deny file-write*\n\
          \x20 (literal {job})\n\
          \x20 (literal {worktree})\n\
-         \x20 (literal {worktree_git})\n\
+         \x20 (literal {git_dir_q})\n\
          \x20 (subpath {hooks})\n\
          \x20 (literal {hooks_cfg})\n\
-         \x20 (subpath {sandbox})\n\
-         \x20 (subpath {common_hooks})\n\
-         \x20 (literal {common_cfg})\n\
-         \x20 (regex #\"^{commonre}/modules/.*/(config|hooks(/.*)?)$\")\n\
-         \x20 (regex #\"^{commonre}/worktrees/[^/]+/(config\\.worktree|commondir|gitdir)$\")\n\
-         \x20 (regex #\"^{commonre}/(HEAD|ORIG_HEAD|FETCH_HEAD|index|packed-refs)(\\.lock)?$\")\n\
-         \x20 (subpath {common_refs})",
+         \x20 (subpath {sandbox})",
         job = q(&job),
         worktree = q(&worktree),
-        worktree_git = q(&format!("{worktree}/.git")),
+        git_dir_q = q(&git_dir),
         hooks = q(&format!("{job}/{}", crate::shared_state::HOOKS_DIR)),
         hooks_cfg = q(&format!("{job}/hooks.gitconfig")),
         sandbox = q(&sandbox),
-        common_hooks = q(&format!("{common}/hooks")),
-        common_cfg = q(&format!("{common}/config")),
-        common_refs = q(&format!("{common}/refs")),
     ));
+    for f in GIT_DIR_DENIED_FILES.iter().chain(&GIT_DIR_DENIED_ANCESTORS) {
+        o.push_str(&format!("\n  (literal {})", q(&format!("{git_dir}/{f}"))));
+    }
+    for d in GIT_DIR_DENIED_DIRS {
+        o.push_str(&format!("\n  (subpath {})", q(&format!("{git_dir}/{d}"))));
+    }
     if let Some(cc) = &p.claude_config {
-        let ccre = regex_escape(&check_path("Claude config directory", cc)?);
+        let cc = check_path("Claude config directory", cc)?;
+        let ccre = regex_escape(&cc);
         o.push_str(&format!(
-            "\n  (regex #\"^{ccre}/(settings[^/]*\\.json|CLAUDE\\.md|hooks|plugins|skills|agents|commands)(/|$)\")"
+            "\n  (literal {})\n  (regex #\"^{ccre}/(settings[^/]*\\.json|CLAUDE\\.md|hooks|plugins|skills|agents|commands)(/|$)\")",
+            q(&cc)
         ));
     }
     o.push_str(")\n");
 
-    // 5. What the worker makes itself.
-    o.push_str(&format!(
-        ";; 5. what the worker makes itself: worktrees and branches named\n\
-         ;;    <job id>-*, its task branch, and packed-refs.lock (git takes it to\n\
-         ;;    commit, cherry-pick and delete branches; packed-refs stays denied)\n\
-         (allow file-write*\n\
-         \x20 (regex #\"^{commonre}/worktrees/{jobidre}-[^/]*(/|$)\")\n\
-         \x20 (regex #\"^{commonre}/refs/heads/{jobidre}-[^/]*$\")\n\
-         \x20 (regex #\"^{commonre}/refs/heads/{branchre}(\\.lock)?$\")\n\
-         \x20 (literal {lock})",
-        branchre = regex_escape(&p.branch),
-        lock = q(&format!("{common}/packed-refs.lock")),
-    ));
-    // Parent directories of the task branch, so git can recreate them after
-    // a pack-refs outside removed them.
-    let mut parent = Path::new(&p.branch).parent();
-    while let Some(d) = parent.filter(|d| !d.as_os_str().is_empty()) {
-        o.push_str(&format!(
-            "\n  (literal {})",
-            q(&format!("{common}/refs/heads/{}", d.display()))
-        ));
-        parent = d.parent();
-    }
-    o.push_str(")\n");
-
-    // 6. Re-deny inside 5.
-    o.push_str(&format!(
-        ";; 6. re-deny inside 5\n\
-         (deny file-write*\n\
-         \x20 (regex #\"^{commonre}/worktrees/[^/]+/config\\.worktree$\"))\n"
-    ));
-
-    // 7. Keychain, agent sockets, LaunchServices, Apple Events, signals.
-    o.push_str(&format!(
-        ";; 7. keychain, ssh agent sockets, LaunchServices, Apple Events, signals\n\
+    // 5. Keychain, LaunchServices, Apple Events, signals.
+    o.push_str(
+        ";; 5. keychain, LaunchServices, Apple Events, signals\n\
          (deny mach-lookup\n\
          \x20 (global-name \"com.apple.SecurityServer\")\n\
          \x20 (global-name \"com.apple.securityd.xpc\")\n\
          \x20 (global-name-regex #\"^com\\.apple\\.[Cc]ore[Ss]ervices\\.\"))\n\
          (deny appleevent-send)\n\
          (deny signal (target others))\n\
-         (allow signal (target same-sandbox))\n\
-         (deny network-outbound\n\
-         \x20 (remote unix-socket (path-prefix {ssh}))\n\
-         \x20 (remote unix-socket (path-prefix {canary}))\n\
-         \x20 (remote unix-socket (path-prefix {sock_canary}))\n\
-         \x20 (remote unix-socket (path-regex #\"^/private/var/run/com\\.apple\\.launchd\\.[^/]+/Listeners$\")))\n",
-        ssh = q(&format!("{home}/.ssh")),
-        canary = q(&canary),
-        sock_canary = q(&socket_canary_dir(uid).display().to_string()),
-    ));
+         (allow signal (target same-sandbox))\n",
+    );
 
-    // 8. Local services that would run work outside the sandbox.
+    // 6. Unix sockets: none, then the job's own and a short list back
+    //    (decision 8).
+    o.push_str(&format!(
+        ";; 6. unix sockets: none, except the job directory's (sccache), the refusal\n\
+         ;;    socket, and the system's DNS and syslog sockets\n\
+         (deny network-outbound (remote unix-socket))\n\
+         (allow network-outbound\n\
+         \x20 (remote unix-socket (path-prefix {job_prefix}))\n\
+         \x20 (remote unix-socket (path-literal {refusal}))",
+        job_prefix = q(&format!("{job}/")),
+        refusal = q(&format!("{sandbox}/{REFUSAL_SOCKET}")),
+    ));
+    for s in ALLOWED_UNIX_SOCKETS {
+        o.push_str(&format!("\n  (remote unix-socket (path-literal {}))", q(s)));
+    }
+    o.push_str(")\n");
+
+    // 7. Local services that would run work outside the sandbox.
     o.push_str(
-        ";; 8. this Mac's own services (localhost covers every address of the Mac)\n\
-         (deny network-outbound\n\
-         \x20 (remote ip \"localhost:*\")\n\
-         \x20 (remote unix-socket (path-regex #\"^/(private/)?tmp/\\.s\\.PGSQL\\.\")))\n",
+        ";; 7. this Mac's own TCP services (localhost covers every address of the Mac)\n\
+         (deny network-outbound (remote ip \"localhost:*\"))\n",
     );
     let mut ports = p.ports.clone();
     ports.sort_unstable();
@@ -347,6 +397,88 @@ pub fn render_profile(p: &ProfileParams) -> Result<String> {
         o.push_str(")\n");
     }
     Ok(o)
+}
+
+/// The port of `url` (`http://host:port/...`, or the scheme's default),
+/// when its host is this Mac (`localhost`, a loopback address, or one of
+/// `local_hosts`): the only case where the profile's localhost deny would
+/// stop the worker reaching it. `None` for a remote host, so a remote
+/// `https://` server does not open `localhost:443`.
+pub fn local_url_port(url: &str, local_hosts: &[String]) -> Option<u16> {
+    let host = url_host(url)?;
+    let local = host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|a| {
+            a.is_loopback() || a.is_unspecified() || this_hosts_addrs().contains(&a)
+        })
+        || local_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host));
+    local.then(|| url_port(url)).flatten()
+}
+
+/// The host of `url`, without brackets for an IPv6 address.
+fn url_host(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = match hostport.strip_prefix('[') {
+        Some(stripped) => stripped.split_once(']')?.0,
+        None => hostport.rsplit_once(':').map_or(hostport, |(h, _)| h),
+    };
+    (!host.is_empty()).then(|| host.to_string())
+}
+
+/// The addresses of this Mac's interfaces, which Seatbelt's `localhost`
+/// covers too.
+fn this_hosts_addrs() -> Vec<std::net::IpAddr> {
+    let mut out = Vec::new();
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs allocates the list, freed below; each entry's
+    // address is read only for the family it names.
+    unsafe {
+        if libc::getifaddrs(&mut ifap) != 0 {
+            return out;
+        }
+        let mut cur = ifap;
+        while !cur.is_null() {
+            let a = (*cur).ifa_addr;
+            if !a.is_null() {
+                match (*a).sa_family as i32 {
+                    libc::AF_INET => {
+                        let sin = &*(a as *const libc::sockaddr_in);
+                        out.push(std::net::IpAddr::from(u32::from_be(sin.sin_addr.s_addr).to_be_bytes()));
+                    }
+                    libc::AF_INET6 => {
+                        let sin6 = &*(a as *const libc::sockaddr_in6);
+                        out.push(std::net::IpAddr::from(sin6.sin6_addr.s6_addr));
+                    }
+                    _ => {}
+                }
+            }
+            cur = (*cur).ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+    }
+    out
+}
+
+/// This Mac's own names: its host name, with and without `.local`.
+pub fn this_hosts_names() -> Vec<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is 256 bytes and gethostname writes at most that.
+    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
+    let mut out = Vec::new();
+    if ok {
+        let n = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+        let name = String::from_utf8_lossy(&buf[..n]).into_owned();
+        if !name.is_empty() {
+            let short = name.trim_end_matches(".local").to_string();
+            out.push(format!("{short}.local"));
+            out.push(short);
+            out.push(name);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The port of `url` (`http://host:port/...`), or the scheme's default.
@@ -407,20 +539,21 @@ pub const CLAUDE_LINKS: [&str; 8] = [
 
 /// Added to a sandboxed worker's prompt: what it can and cannot reach.
 pub const PROMPT_NOTE: &str = "\n\nThis worker runs in a macOS sandbox (AB-87). It cannot read \
-     credential files (gcloud, aws and gh configuration, ssh keys and agents, the keychain, \
-     token files), cannot write under the home directory, the client's state directory or \
-     Homebrew outside this job's own directory, and cannot connect to services on this Mac \
-     other than the autobahn server and the inference gateway. `gcloud`, `aws` and `gh` are \
-     refused, and each refusal is reported to the process that started you; do not work \
+     credential files (gcloud, aws and gh configuration, ssh keys, gpg, the keychain, token \
+     files, browser profiles). It cannot write under the home directory, the client's state \
+     directory, Homebrew or `/private/tmp/claude-$(id -u)` outside this job's own directory \
+     (`TMPDIR` is in it). It cannot connect to unix sockets outside the job directory, which \
+     rules out ssh and gpg agents, tmux and other local servers, and to TCP services on this \
+     Mac other than the autobahn server and the inference gateway. `gcloud`, `aws` and `gh` \
+     are refused, and each refusal is reported to the process that started you; do not work \
      around a refusal. Remote hosts, including SystemsLab, are reachable over the network. \
      `CARGO_HOME` is this job's own, so the first build downloads its crates.\n\n\
-     Git: commit on your task branch. You cannot create, move or delete other branches, tags \
-     or remote-tracking refs, so `git fetch` updates only `FETCH_HEAD`, and you cannot push; \
-     the process that started you pushes. Create other worktrees only at \
-     `/private/tmp/claude-$(id -u)/$AUTOBAHN_WORKER/$AUTOBAHN_WORKER-<name>` on a branch named \
-     `$AUTOBAHN_WORKER-<name>`; they and those branches are removed when the job ends. Do not \
-     use `git stash`, whose ref is shared: use `git stash create` and `git stash apply <sha>`, \
-     or a WIP commit.\n\n\
+     Git: this worktree is a repository of its own, which borrows the shared repository's \
+     objects read-only. Branches, tags, stashes and extra worktrees you make stay in it and are \
+     removed with the job; only your task branch is pushed, by the process that started you. \
+     You cannot push, and you cannot change this repository's git config or hooks, so `git \
+     config`, `git remote add` and `git branch -u` fail; set anything you need with `git -c` \
+     on the command.\n\n\
      `ps` and other setuid programs cannot run (use `pgrep`), and `open`, AppleScript and \
      other Apple Events are refused. If something the task needs is refused, name it in the \
      handoff's Open questions.\n";
@@ -434,15 +567,11 @@ pub struct SandboxSpec {
     pub profile: String,
     /// `supervisors/<id>/sandbox`.
     pub dir: PathBuf,
-    /// The repository's common git directory.
-    pub common: PathBuf,
     /// The job's scratch directory, `/private/tmp/claude-<uid>/<job id>`.
     pub scratch: PathBuf,
     /// When dispatch prepared the sandbox, in Unix seconds: the job-end
     /// sweep kills only stopped processes started after it.
     pub started_s: u64,
-    /// Whether `<common>/packed-refs.lock` existed then.
-    pub packed_refs_lock_before: bool,
 }
 
 /// What dispatch knows when it prepares a job's sandbox.
@@ -454,9 +583,9 @@ pub struct JobInput<'a> {
     pub state_dir: &'a Path,
     pub job_dir: &'a Path,
     pub ctl_dir: &'a Path,
-    pub common: &'a Path,
+    /// The shared repository's common git directory.
+    pub shared_git: &'a Path,
     pub job_id: &'a str,
-    pub branch: &'a str,
     pub agent: &'a str,
     pub program: &'a str,
     pub args: &'a [String],
@@ -468,6 +597,8 @@ pub struct JobInput<'a> {
     pub server_url: &'a str,
     pub read_grants: &'a [PathBuf],
     pub port_grants: &'a [u16],
+    /// `[isolation] deny_read`.
+    pub deny: &'a [PathBuf],
 }
 
 /// A prepared sandbox: the command to run, the environment to add, and the
@@ -518,11 +649,13 @@ pub fn prepare_job(input: &JobInput) -> Result<Prepared> {
     let state = canon("state directory", input.state_dir)?;
     let job_dir = canon("job directory", input.job_dir)?;
     let ctl = canon("supervisor directory", input.ctl_dir)?;
-    let common = canon("common git directory", input.common)?;
     let dir = ctl.join(SANDBOX_DIR);
     let bin = dir.join(SHIM_DIR);
     let empty = dir.join("empty");
-    for d in [&dir, &bin, &empty] {
+    // The job's own temporary directory (TMPDIR and CLAUDE_CODE_TMPDIR), so
+    // nothing the worker runs needs the shared `/private/tmp/claude-<uid>`.
+    let tmp = job_dir.join("tmp");
+    for d in [&dir, &bin, &empty, &tmp] {
         std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
     }
     let client = check_path("client program", &canon("client program", input.client)?)?;
@@ -589,6 +722,8 @@ pub fn prepare_job(input: &JobInput) -> Result<Prepared> {
     ));
     env.push(("SCCACHE_DIR".into(), path(&job_dir.join("sccache"))));
     env.push(("SCCACHE_CONF".into(), path(&sccache_conf)));
+    env.push(("TMPDIR".into(), format!("{}/", path(&tmp))));
+    env.push(("CLAUDE_CODE_TMPDIR".into(), path(&tmp)));
 
     // The agent's own configuration directory.
     let mut claude_config = None;
@@ -656,35 +791,34 @@ pub fn prepare_job(input: &JobInput) -> Result<Prepared> {
 
     // Ports on this Mac the worker may reach.
     let mut ports: Vec<u16> = input.port_grants.to_vec();
-    ports.extend(url_port(input.server_url));
+    let names = this_hosts_names();
+    ports.extend(local_url_port(input.server_url, &names));
     if let Some(g) = env_get(input.env, "AUTOBAHN_GATEWAY_URL") {
-        ports.extend(url_port(g));
+        ports.extend(local_url_port(g, &names));
     }
     let uid = unsafe { libc::getuid() };
-    let mut read_grants = Vec::new();
-    for g in input.read_grants {
-        let g = match g.strip_prefix("~") {
-            Ok(rest) => home.join(rest),
-            Err(_) => g.clone(),
-        };
-        read_grants.push(g);
-    }
+    let expand = |g: &PathBuf| match g.strip_prefix("~") {
+        Ok(rest) => home.join(rest),
+        Err(_) => g.clone(),
+    };
+    let read_grants: Vec<PathBuf> = input.read_grants.iter().map(expand).collect();
+    let deny: Vec<PathBuf> = input.deny.iter().map(expand).collect();
     let program = which(input.program, old_path);
     let params = ProfileParams {
         home: home.clone(),
         state_dir: state.clone(),
         job_dir: job_dir.clone(),
         worktree: job_dir.join("worktree"),
-        common: common.clone(),
+        shared_git: canon("shared git directory", input.shared_git)?,
         ctl_dir: ctl.clone(),
         sandbox_dir: dir.clone(),
         claude_config,
         program: program.and_then(|p| p.canonicalize().ok()),
         job_id: input.job_id.to_string(),
-        branch: input.branch.to_string(),
         uid,
         ports,
         read_grants,
+        deny,
     };
     let profile = render_profile(&params)?;
     let profile_file = dir.join(PROFILE_FILE);
@@ -715,8 +849,6 @@ pub fn prepare_job(input: &JobInput) -> Result<Prepared> {
         spec: SandboxSpec {
             profile,
             dir,
-            packed_refs_lock_before: common.join("packed-refs.lock").exists(),
-            common,
             scratch: PathBuf::from(format!("/private/tmp/claude-{uid}/{}", input.job_id)),
             started_s,
         },
@@ -870,74 +1002,25 @@ pub fn refusals_warning(ctl: &Path) -> Option<String> {
 }
 
 /// The job's end for a sandboxed job (AB-87): remove its scratch directory
-/// and the worktrees in it, the `<job id>-*` branches, a `packed-refs.lock`
-/// it left, and stopped processes LaunchServices left for it. Returns notes
-/// for the job's warnings. Git runs outside the sandbox with hooks off,
-/// and never inside a worktree the worker made.
-pub async fn cleanup_job(spec: &SandboxSpec, job_id: &str, repo_root: &Path) -> Vec<String> {
+/// and stopped processes LaunchServices left for it. Returns notes for the
+/// job's warnings. The worker's side branches and worktrees are in its own
+/// clone, which goes with the job directory.
+pub fn cleanup_job(spec: &SandboxSpec) -> Vec<String> {
     let mut notes = Vec::new();
-    if spec.scratch.exists()
-        && let Err(e) = std::fs::remove_dir_all(&spec.scratch)
+    if std::fs::symlink_metadata(&spec.scratch).is_ok()
+        && let Err(e) = remove_scratch(&spec.scratch)
     {
         notes.push(format!("removing {}: {e}", spec.scratch.display()));
     }
-    if let Ok(repo) = crate::git::Repo::open(repo_root).await {
-        let repo = repo.with_hooks_path(PathBuf::from("/dev/null"));
-        let _ = repo.git(&["worktree", "prune"]).await;
-        let pattern = format!("refs/heads/{job_id}-*");
-        if let Ok(list) = repo
-            .git(&["for-each-ref", "--format=%(refname:strip=2)", &pattern])
-            .await
-        {
-            for b in list
-                .lines()
-                .filter(|b| b.starts_with(&format!("{job_id}-")))
-            {
-                if let Err(e) = repo.git(&["branch", "-D", "--", b]).await {
-                    notes.push(format!("deleting the job's branch {b}: {e:#}"));
-                }
-            }
-        }
-    }
-    notes.extend(remove_packed_refs_lock(spec));
     notes.extend(sweep_stopped(spec.started_s));
     notes
 }
 
-/// Remove `<common>/packed-refs.lock` when the job created it: absent at
-/// the start, modified since, and untouched for 5 s (so not a lock git
-/// outside the job holds right now).
-fn remove_packed_refs_lock(spec: &SandboxSpec) -> Option<String> {
-    let lock = spec.common.join("packed-refs.lock");
-    if spec.packed_refs_lock_before {
-        return None;
-    }
-    let m = std::fs::metadata(&lock).ok()?;
-    let mtime = m
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    if mtime < spec.started_s {
-        return None;
-    }
-    let age = std::time::SystemTime::now()
-        .duration_since(m.modified().ok()?)
-        .unwrap_or_default();
-    if age < Duration::from_secs(5) {
-        return Some(format!(
-            "{} was written in the last 5 s and is left in place; if no git command is \
-             running in that repository, remove it",
-            lock.display()
-        ));
-    }
-    match std::fs::remove_file(&lock) {
-        Ok(()) => Some(format!(
-            "removed {}, which the job left behind",
-            lock.display()
-        )),
-        Err(e) => Some(format!("removing {}: {e}", lock.display())),
+/// Remove `p`: a symlink itself, a directory with what is in it.
+fn remove_scratch(p: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(p)?.is_dir() {
+        true => std::fs::remove_dir_all(p),
+        false => std::fs::remove_file(p),
     }
 }
 
@@ -1476,16 +1559,16 @@ mod tests {
             state_dir: "/Users/u/.local/state/autobahn".into(),
             job_dir: "/Users/u/.local/state/autobahn/jobs/6b2a-1-2-ab".into(),
             worktree: "/Users/u/.local/state/autobahn/jobs/6b2a-1-2-ab/worktree".into(),
-            common: "/Users/u/src/r/.git".into(),
+            shared_git: "/Volumes/src/r/.git".into(),
             ctl_dir: "/Users/u/.local/state/autobahn/supervisors/6b2a-1-2-ab".into(),
             sandbox_dir: "/Users/u/.local/state/autobahn/supervisors/6b2a-1-2-ab/sandbox".into(),
             claude_config: Some("/Users/u/.local/state/autobahn/jobs/6b2a-1-2-ab/claude".into()),
             program: Some("/Users/u/.config/autobahn/w".into()),
             job_id: "6b2a-1-2-ab".into(),
-            branch: "task/ab-87".into(),
             uid: 501,
             ports: vec![7401, 80, 7401],
             read_grants: vec![],
+            deny: vec!["/Users/u/.config/tool".into()],
         }
     }
 
@@ -1494,7 +1577,7 @@ mod tests {
         let p = render_profile(&params()).unwrap();
         let mut at = 0;
         for s in [
-            ";; 1.", ";; 2.", ";; 3.", ";; 4.", ";; 5.", ";; 6.", ";; 7.", ";; 8.",
+            ";; 1.", ";; 2.", ";; 3.", ";; 4.", ";; 5.", ";; 6.", ";; 7.",
         ] {
             let i = p[at..]
                 .find(s)
@@ -1504,12 +1587,20 @@ mod tests {
     }
 
     #[test]
-    fn profile_allows_the_branch_parents_and_packed_refs_lock() {
+    fn profile_denies_the_clones_config_and_names_no_shared_git_dir() {
         let p = render_profile(&params()).unwrap();
-        assert!(p.contains("(literal \"/Users/u/src/r/.git/refs/heads/task\")"));
-        assert!(p.contains("(literal \"/Users/u/src/r/.git/packed-refs.lock\")"));
-        assert!(p.contains("refs/heads/task/ab-87(\\.lock)?$"));
+        let g = "/Users/u/.local/state/autobahn/jobs/6b2a-1-2-ab/worktree/.git";
+        for f in ["config", "commondir", "objects/info/alternates", "objects"] {
+            assert!(p.contains(&format!("(literal \"{g}/{f}\")")), "{f}");
+        }
+        assert!(p.contains(&format!("(subpath \"{g}/hooks\")")));
+        assert!(p.contains("(subpath \"/Volumes/src/r\")"));
+        assert!(p.contains("(subpath \"/Volumes/src/r/.git\")"));
+        assert!(p.contains("(literal \"/Volumes/src\")\n  (literal \"/Volumes\")\n  (literal \"/\"))"));
         assert!(p.contains("/claude/(settings"));
+        assert!(p.contains("(subpath \"/Users/u/.config/tool\")"));
+        assert!(p.contains("claude-501(/|$)"));
+        assert!(p.contains("(deny network-outbound (remote unix-socket))"));
         // Ports deduplicated and sorted.
         assert!(p.contains("(remote ip \"localhost:80\")\n  (remote ip \"localhost:7401\"))"));
         assert_eq!(p.matches("localhost:7401").count(), 1);
@@ -1524,7 +1615,7 @@ mod tests {
         p.worktree = "rel".into();
         assert!(render_profile(&p).is_err());
         let mut p = params();
-        p.branch = "task/$(x)".into();
+        p.deny = vec!["rel".into()];
         assert!(render_profile(&p).is_err());
         let mut p = params();
         p.job_id = "../x".into();
@@ -1534,6 +1625,18 @@ mod tests {
     #[test]
     fn regex_escape_escapes_metacharacters() {
         assert_eq!(regex_escape("/a.b+c(d)"), "/a\\.b\\+c\\(d\\)");
+    }
+
+    #[test]
+    fn local_url_port_is_none_for_a_remote_host() {
+        let names = vec!["mac.local".to_string()];
+        assert_eq!(local_url_port("http://127.0.0.1:7401/mcp", &names), Some(7401));
+        assert_eq!(local_url_port("http://localhost/x", &names), Some(80));
+        assert_eq!(local_url_port("http://[::1]:9/", &names), Some(9));
+        assert_eq!(local_url_port("http://MAC.local:8081/", &names), Some(8081));
+        assert_eq!(local_url_port("https://example.com/", &names), None);
+        assert_eq!(local_url_port("http://delta:7400/", &names), None);
+        assert_eq!(local_url_port("http://u@h:1@evil/", &names), None);
     }
 
     #[test]

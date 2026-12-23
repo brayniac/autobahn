@@ -233,7 +233,7 @@ impl Probe {
             tokio::time::sleep(delay).await;
         }
         if self.repo.is_none() {
-            self.repo = Repo::open(&self.worktree).await.ok();
+            self.repo = Repo::open_job_tree(&self.worktree).await.ok();
         }
         self.repo.as_ref()?.head().await.ok()
     }

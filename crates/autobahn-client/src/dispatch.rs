@@ -1468,7 +1468,7 @@ impl Dispatcher {
             }
             prepared.program = program;
             prepared.args = args;
-            let common = shared_state::common_dir(&repo).await?;
+            let shared_git = shared_state::common_dir(&repo).await?;
             let home = self
                 .env_var("HOME")
                 .context("[isolation] needs HOME in the client's environment")?;
@@ -1479,9 +1479,8 @@ impl Dispatcher {
                 state_dir: &self.state_dir,
                 job_dir: &job_dir,
                 ctl_dir: &ctl,
-                common: &common,
+                shared_git: &shared_git,
                 job_id: &id,
-                branch: &prepared.branch,
                 agent: &w.agent,
                 program: &prepared.program,
                 args: &prepared.args,
@@ -1490,6 +1489,7 @@ impl Dispatcher {
                 server_url: server,
                 read_grants: &grants.read,
                 port_grants: &grants.ports,
+                deny: &grants.deny,
             };
             // The self-test blocks for about 1.5 s.
             let multi = tokio::runtime::Handle::current().runtime_flavor()
@@ -3550,13 +3550,19 @@ pub(crate) async fn finish(
         err,
         at: FinishFail::BeforePush,
     };
-    // The worker controls this worktree's hooks, so git runs here without
-    // billing variables in its environment.
-    let repo = Repo::open(worktree)
+    // The worker controls this worktree's files, so git runs here without
+    // billing variables in its environment, with the supervisor's hooks,
+    // with no fsmonitor or submodule recursion, and, for a sandboxed job,
+    // under its profile, held in memory from the spec (AB-87). Pushes and
+    // `ls-remote` run outside the profile (`git::NETWORK_COMMANDS`).
+    let repo = Repo::open_job_tree(worktree)
         .await
         .map_err(before)?
-        .without_billing_env()
         .with_hooks_path(hooks.to_path_buf());
+    let repo = match sandbox {
+        Some(p) => repo.with_sandbox(p),
+        None => repo,
+    };
     if !push {
         // A job dispatched with `no_push` (a maintainer sweep's triage):
         // nothing is committed or pushed, whatever the worker left. The
@@ -3608,14 +3614,7 @@ pub(crate) async fn finish(
     let cache = crate::gc::cache_dirs_in(&repo).await;
     let mut exclude = vec![HANDOFF_FILE];
     exclude.extend(cache.iter().map(String::as_str));
-    // A sandboxed worker's hooks and index run under its profile, held
-    // in memory from the spec, for this commit too (AB-87, decision 5).
-    let committer = match sandbox {
-        Some(p) => repo.clone().with_sandbox(p),
-        None => repo.clone(),
-    };
-    committer
-        .commit_all(&branch, &message, true, &exclude)
+    repo.commit_all(&branch, &message, true, &exclude)
         .await
         .map_err(before)?;
     let tip = repo.head().await.map_err(before)?;
@@ -4073,10 +4072,9 @@ fn feed_lines(mut r: impl std::io::BufRead, max: usize, mut feed: impl FnMut(&st
 /// `git diff` from `base` to the worktree's files, capped. External diff
 /// drivers and textconv are off: the worker controls the worktree's config.
 pub(crate) async fn worktree_diff(worktree: &Path, hooks: &Path, base: &str) -> Option<String> {
-    let repo = Repo::open(worktree)
+    let repo = Repo::open_job_tree(worktree)
         .await
         .ok()?
-        .without_billing_env()
         .with_hooks_path(hooks.to_path_buf());
     // Untracked files left behind when finish could not commit would not
     // show otherwise. They are added as intent-to-add to a copy of the
@@ -4600,16 +4598,32 @@ pub(crate) async fn worktree_present(repo: &Repo, worktree: &Path) -> bool {
     registered || worktree.exists()
 }
 
+/// Whether `worktree` is a sandboxed job's own clone (AB-87, decision 7):
+/// its `.git` is a directory, not a symlink, and not a linked worktree's.
+pub(crate) fn is_own_clone(worktree: &Path) -> bool {
+    let g = worktree.join(".git");
+    std::fs::symlink_metadata(&g).is_ok_and(|m| m.is_dir())
+        && std::fs::symlink_metadata(g.join("commondir")).is_err()
+}
+
 /// Remove a job's worktree and local branch, skipping parts already gone:
 /// `git worktree remove --force` only if the worktree is still registered,
 /// and `git branch -D` only if the branch exists, with the removal marker
-/// written before and after it ([`shared_state::delete_job_branch`]).
+/// written before and after it ([`shared_state::delete_job_branch`]). A
+/// sandboxed job's own clone is removed as a directory; its branch was
+/// never in `repo`, so a branch of that name there is someone else's.
 pub(crate) async fn remove_worktree_parts(
     repo: &Repo,
     worktree: &Path,
     branch: &str,
 ) -> Result<()> {
     let wt = worktree.to_str().context("worktree path is not UTF-8")?;
+    if is_own_clone(worktree) {
+        let w = worktree.to_path_buf();
+        return tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&w))
+            .await?
+            .with_context(|| format!("removing {wt}"));
+    }
     if worktree_present(repo, worktree).await {
         repo.git(&["worktree", "remove", "--force", wt]).await?;
     } else {
