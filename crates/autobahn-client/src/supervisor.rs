@@ -215,10 +215,7 @@ impl Hooks {
             Some(ms) if cfg!(debug_assertions) => {
                 (Duration::from_millis(ms), Duration::from_millis(ms / 6))
             }
-            _ => (
-                crate::gateway::TRY_TIMEOUT,
-                crate::gateway::RETRY_DELAY,
-            ),
+            _ => (crate::gateway::TRY_TIMEOUT, crate::gateway::RETRY_DELAY),
         }
     }
 

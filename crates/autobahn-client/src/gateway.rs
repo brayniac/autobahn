@@ -219,9 +219,16 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         drop(l);
-        let e = end_job(&format!("http://127.0.0.1:{port}"), "t", "j1", FAST, 1, FAST)
-            .await
-            .unwrap_err();
+        let e = end_job(
+            &format!("http://127.0.0.1:{port}"),
+            "t",
+            "j1",
+            FAST,
+            1,
+            FAST,
+        )
+        .await
+        .unwrap_err();
         let m = format!("{e:#}").to_lowercase();
         assert!(m.contains("refused"), "{m}");
     }

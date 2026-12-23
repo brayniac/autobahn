@@ -195,12 +195,17 @@ What autobahn assumes of the endpoint a worker is pointed at:
    their environment, so the post-job sweep (A6) does not take an engine
    started during a job for the job's own.
 10. Job end: dispatch sends `DELETE /gateway/v1/jobs/{job_id}` when a job
-    ends, so the endpoint can free anything it holds for the job. A 404 is
-    ignored. The job's supervisor sends it, with the `[gateway]` token,
-    once the worker's processes have ended, and the recovery of a lost
-    supervisor sends it if the supervisor had not. `job_id` is the value of
-    `X-Autobahn-Job`. It is tried up to 3 times, 3 s each; a failure is
-    added to the job's warnings and does not change its outcome
+    whose worker started ends, whatever the outcome, so the endpoint can
+    free anything it holds for the job. A job whose worker never started
+    sends nothing, because it made no request. A 404 is ignored. The job's
+    supervisor sends it, with the `[gateway]` token, after the job-end
+    sweep (A6) and after it writes `finishing` (or, on the stop path, after
+    it releases the task), and the recovery of a lost supervisor sends it
+    if the supervisor had not. A process the sweep leaves running can still
+    send a request, and the endpoint then holds a slot until its hold time
+    passes. `job_id` is the value of `X-Autobahn-Job`. It is tried up to 3
+    times, 3 s each, and follows no redirect; a failure is added to the
+    job's warnings and does not change its outcome
     (`crates/autobahn-client/src/gateway.rs`, AB-2347).
 
 Items 4 and 5 follow from pi's HTTP idle timeout, `httpIdleTimeoutMs`,
@@ -358,8 +363,8 @@ callers the owner does not run use the endpoint.
   releases the lease when the worker's process group is dead (where
   `after_worker` in `supervisor.rs` writes `Phase::Finishing` with `slot =
   None`), so the endpoint does not hold
-  capacity through the push and upload, and sends the job-end call at
-  `done`. A 404 on the lease `DELETE` is ignored.
+  capacity through the push and upload; the job-end call follows that
+  write (A1 item 10). A 404 on the lease `DELETE` is ignored.
 - The lease wait is a phase of AB-48's supervisor, `leasing`, after
   `queued` and before `starting` (`docs/design.md`, "Job supervisors", "1.
   The state file", `phase`; `Phase` in `jobfiles.rs` has no `leasing` on
@@ -405,12 +410,13 @@ callers the owner does not run use the endpoint.
   can follow SIGTERM soon), then release the gateway lease named in
   `gateway_lease` and send the job-end call, each with a 5 s timeout; if
   those calls fail, the lease expires after `ttl_s`. Recovery reads
-  `[gateway].url` and `token_file` from its own client.toml, because it
-  never sees the worker's environment. A job that got SIGTERM in `leasing`
+  `[gateway].url` and `token_file` from the job's `spec.json`, which
+  records them for a `gateway = true` worker (`Spec.gateway` in
+  `jobfiles.rs`), because it never sees the worker's environment. A job that got SIGTERM in `leasing`
   and then SIGKILL is recovered from `stopping` with `worker = null`, and
   that branch applies the same rule when `gateway_lease` is set.
-- When a `gateway = true` job ends, dispatch sends the job-end call (A1 item
-  10), whatever the outcome.
+- When a `gateway = true` job whose worker started ends, dispatch sends the
+  job-end call (A1 item 10), whatever the outcome.
 - During a job, a turn that fails after pi's own retries ends the worker
   with an error. pi retries a failed turn when its `errorMessage` matches
   pi's retry patterns (A1 item 7), up to `retry.maxRetries` 3 with a 2 s
@@ -650,8 +656,9 @@ job's `AUTOBAHN_WORKER` and the sweep does not kill it.
 The tasks are filed in the autobahn tracker: task 1 is AB-80, task 2 AB-81,
 task 3 AB-82, task 4 AB-83 and task 5 AB-84. Each depends only on
 the contract in A1 and is tested against a stub endpoint, so none waits for
-interchange. AB-48 is merged (#7), which tasks 1 and 4 depend on (task 4's
-job-end call covers jobs that `recover_main` ends). Tasks 2 to 5 in order.
+interchange. AB-48 is merged (#7), which tasks 1 and 4 depend on. The
+job-end call, first part of task 4, shipped by itself in AB-2347 and covers
+jobs that `recover_main` ends. Tasks 2 to 5 in order.
 
 ### 1. Detect and stop a worker's leftover processes
 
@@ -738,8 +745,7 @@ Acceptance criteria:
 ### 4. Dispatch preflight, leases and inference failures
 
 - `GET /v1/models` before starting a `gateway = true` worker; a lease for
-  `needs_lease = true` models with renew, re-take on 404 and release; the
-  job-end call; a
+  `needs_lease = true` models with renew, re-take on 404 and release; a
   migration adding a failure-reason column to attempts, and the
   `inference_unavailable` reason (A4). Task 5 found which pi record of the
   final provider error reaches the uploaded trajectory, and its form (A4).
@@ -782,11 +788,6 @@ Acceptance criteria:
   the worker.
 - A stub that answers `POST /gateway/v1/leases` with 404 is treated as
   having no leases, and the worker starts.
-- The stub receives `DELETE /gateway/v1/jobs/{job_id}` once when a job
-  succeeds, fails, times out or is cancelled, and when AB-48's recovery
-  ends a job whose supervisor was lost. Mutation: skip the call on timeout;
-  the
-  test fails.
 - A fake worker that writes a `pi-session-jsonl` trajectory ending in the
   final provider error for the stub's 503 (an assistant message with
   `stopReason: "error"` and an `errorMessage` starting `503: `, A4) is

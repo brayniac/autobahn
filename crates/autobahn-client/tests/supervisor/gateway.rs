@@ -1,8 +1,8 @@
 //! The job-end call to the inference gateway (docs/inference-gateway.md, A1
 //! item 10; AB-2347): when a `gateway = true` worker's job ends, the
 //! supervisor, or the recovery of a lost one, sends
-//! `DELETE /gateway/v1/jobs/{job_id}` with the gateway token, once the
-//! worker's processes have ended.
+//! `DELETE /gateway/v1/jobs/{job_id}` with the gateway token, after the
+//! job-end sweep.
 
 use std::sync::Mutex;
 use std::time::Instant;
@@ -23,6 +23,9 @@ enum Answer {
     ServerError,
     /// Holds the request open for longer than any test waits.
     Never,
+    /// [`Answer::Never`] for the first request, then
+    /// [`Answer::NoContent`].
+    NeverFirst,
 }
 
 /// One DELETE the stub received.
@@ -32,6 +35,12 @@ struct Seen {
     auth: Option<String>,
     /// Whether the job's worker process was alive when the call arrived.
     worker_alive: bool,
+    /// The process in `session.pid` of the job's directory, if there is
+    /// one, and whether it was alive when the call arrived.
+    session: Option<(i32, bool)>,
+    /// `released` and `phase` in state.json when the call arrived.
+    released: bool,
+    phase: String,
 }
 
 struct Stub {
@@ -44,6 +53,7 @@ struct Stub {
 struct StubState {
     answer: Answer,
     ctl_dir: PathBuf,
+    jobs_dir: PathBuf,
     seen: Arc<Mutex<Vec<Seen>>>,
 }
 
@@ -52,24 +62,41 @@ async fn on_delete(
     AxPath(job): AxPath<String>,
     headers: HeaderMap,
 ) -> StatusCode {
-    let pid = std::fs::read(st.ctl_dir.join(&job).join("state.json"))
+    let state = std::fs::read(st.ctl_dir.join(&job).join("state.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-        .and_then(|v| v["worker"]["pid"].as_i64());
+        .unwrap_or(Value::Null);
+    let pid = state["worker"]["pid"].as_i64();
     let worker_alive = pid.is_some_and(|p| alive(p as i32));
-    st.seen.lock().unwrap().push(Seen {
-        job,
-        auth: headers
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string),
-        worker_alive,
-    });
-    match st.answer {
+    let session = std::fs::read_to_string(st.jobs_dir.join(&job).join("session.pid"))
+        .ok()
+        .and_then(|t| t.trim().parse::<i32>().ok())
+        .map(|p| (p, alive(p)));
+    let first = {
+        let mut seen = st.seen.lock().unwrap();
+        seen.push(Seen {
+            job,
+            auth: headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string),
+            worker_alive,
+            session,
+            released: state["released"].as_bool().unwrap_or(false),
+            phase: state["phase"].as_str().unwrap_or("").to_string(),
+        });
+        seen.len() == 1
+    };
+    let answer = match st.answer {
+        Answer::NeverFirst if first => Answer::Never,
+        Answer::NeverFirst => Answer::NoContent,
+        a => a,
+    };
+    match answer {
         Answer::NoContent => StatusCode::NO_CONTENT,
         Answer::NotFound => StatusCode::NOT_FOUND,
         Answer::ServerError => StatusCode::INTERNAL_SERVER_ERROR,
-        Answer::Never => {
+        Answer::Never | Answer::NeverFirst => {
             tokio::time::sleep(Duration::from_secs(300)).await;
             StatusCode::NO_CONTENT
         }
@@ -83,6 +110,7 @@ fn stub(s: &Setup, answer: Answer) -> Stub {
         .with_state(StubState {
             answer,
             ctl_dir: s.tmp.path().join("state/supervisors"),
+            jobs_dir: s.tmp.path().join("state/jobs"),
             seen: seen.clone(),
         });
     let server = ServerThread::start(app);
@@ -110,6 +138,19 @@ fn gw(s: &Setup, stub: &Stub, mut w: WorkerConfig, on: bool) -> D {
 
 fn seen(stub: &Stub) -> Vec<Seen> {
     stub.seen.lock().unwrap().clone()
+}
+
+/// Wait up to `secs` for the stub to have received `n` calls.
+async fn wait_calls(stub: &Stub, n: usize, secs: u64) {
+    let t0 = Instant::now();
+    while seen(stub).len() < n {
+        assert!(
+            t0.elapsed() < Duration::from_secs(secs),
+            "{} calls after {secs} s, not {n}",
+            seen(stub).len()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// The call arrived once, for `id`, with the token, after the worker exited.
@@ -198,15 +239,18 @@ async fn a_failed_gateway_job_end_does_not_change_the_outcome() {
     for answer in [Answer::NotFound, Answer::ServerError, Answer::Never] {
         let s = setup().await;
         let st = stub(&s, answer);
-        let d = gw(&s, &st, quick(&s), true).build(&s);
+        let mut b = gw(&s, &st, quick(&s), true);
+        // Tries of 600 ms, 100 ms apart, in place of 3 s and 0.5 s.
+        b.hooks.gateway_try_ms = Some(600);
+        let d = b.build(&s);
         let t0 = Instant::now();
         let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
         let j = wait_done(&d, &job.id, 60).await;
         let took = t0.elapsed();
         assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
         assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review");
-        // Three tries of 3 s and two waits of 0.5 s, plus the job itself.
-        assert!(took < Duration::from_secs(30), "took {took:?}");
+        // Three tries of 0.6 s and two waits of 0.1 s, plus the job itself.
+        assert!(took < Duration::from_secs(15), "took {took:?}");
         let calls = seen(&st);
         let warned: Vec<&String> = j
             .warnings
@@ -242,4 +286,92 @@ async fn a_worker_without_gateway_sends_no_job_end() {
     let j = wait_done(&d, &job.id, 60).await;
     assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
     assert!(seen(&st).is_empty(), "{:?}", seen(&st));
+}
+
+/// The call comes after the job-end sweep: a process the worker started in
+/// a session of its own, outside its group, is gone when it arrives.
+#[tokio::test]
+async fn the_gateway_job_end_comes_after_the_sweep() {
+    let s = setup().await;
+    let st = stub(&s, Answer::NoContent);
+    let body = r#"
+( AUTOBAHN_TEST_SETSID=1 SLEEPER & echo $! > "$AUTOBAHN_JOB_DIR/session.pid" )
+while [ ! -s "$AUTOBAHN_JOB_DIR/session.pid" ]; do sleep 0.05; done
+printf '## Goal\nx\n## Done\nsession\n' > "$AUTOBAHN_HANDOFF_PATH"
+"#
+    .replace("SLEEPER", &sleeper_sh());
+    let mut b = gw(&s, &st, worker(&script(&s, "session.sh", &body)), true);
+    b.hooks.sweep_scope = Some(s.tmp.path().to_path_buf());
+    let d = b.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let j = wait_done(&d, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("succeeded"), "{j:?}");
+    assert_one_call(&st, &job.id, "sweep");
+    let Some((session, alive_then)) = seen(&st)[0].session else {
+        panic!("no session.pid when the call arrived");
+    };
+    assert!(!alive(session), "the sweep left {session} running");
+    assert!(!alive_then, "the call came before the sweep");
+}
+
+/// SIGTERM to the supervisor while the worker runs: the call arrives once,
+/// after the task is released.
+#[tokio::test]
+async fn a_sigterm_sends_the_gateway_job_end_after_the_release() {
+    let s = setup().await;
+    let st = stub(&s, Answer::NoContent);
+    let d = gw(&s, &st, gated(&s), true).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+    kill(owner_pid(&s, &job.id), libc::SIGTERM);
+    let j = wait_done(&d, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("terminated"), "{j:?}");
+    assert_one_call(&st, &job.id, "sigterm");
+    assert!(seen(&st)[0].released, "the call came before the release");
+}
+
+/// A supervisor lost while its job-end call waits for an answer leaves the
+/// job in `finishing`; the recovery keeps the outcome the worker had and
+/// makes the call again.
+#[tokio::test]
+async fn a_supervisor_lost_during_the_gateway_job_end_keeps_the_outcome() {
+    for how in ["succeeded", "failed", "timed_out"] {
+        let s = setup().await;
+        let st = stub(&s, Answer::NeverFirst);
+        let w = match how {
+            "succeeded" => quick(&s),
+            "failed" => worker(&script(
+                &s,
+                "bad.sh",
+                "printf '## Goal\\nx\\n## Done\\nbad\\n' > \"$AUTOBAHN_HANDOFF_PATH\"\nexit 3",
+            )),
+            _ => gated(&s),
+        };
+        let mut b = gw(&s, &st, w, true);
+        if how == "timed_out" {
+            b.hooks.timeout_ms = Some(1000);
+        }
+        let d = b.build(&s);
+        let d2 = gw(&s, &st, gated(&s), true).build(&s);
+        let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+        wait_calls(&st, 1, 60).await;
+        assert_eq!(seen(&st)[0].phase, "finishing", "{how}");
+        let pid = owner_pid(&s, &job.id);
+        kill(pid, libc::SIGKILL);
+        assert!(wait_gone(pid, 5).await, "supervisor {pid} survived SIGKILL");
+        d2.job(&job.id).await.unwrap();
+        let j = wait_done(&d2, &job.id, 60).await;
+        assert_eq!(j.end.as_deref(), Some(how), "{how}: {j:?}");
+        let task_state = task(&s, "WEB-1").await["task"]["state"].clone();
+        let want = if how == "succeeded" {
+            "review"
+        } else {
+            "ready"
+        };
+        assert_eq!(task_state, want, "{how}");
+        let v = seen(&st);
+        assert_eq!(v.len(), 2, "{how}: {v:?}");
+        assert_eq!(v[1].job, job.id, "{how}");
+        assert_eq!(state(&s, &job.id)["gateway_ended"], true, "{how}");
+    }
 }
