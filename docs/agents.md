@@ -246,7 +246,7 @@ A 401 from `autobahn` means the token is wrong or revoked.
 | Claude Code marketplace | `autobahn` (this repository's `.claude-plugin/marketplace.json`) |
 | Claude Code plugin | installed as `autobahn-skills@autobahn`; its skills use the prefix `au` |
 | Antigravity plugin | `autobahn-skills` (`plugins/autobahn-skills/.antigravity-plugin/plugin.json` and `plugins/autobahn-skills/hooks.json`) |
-| Skills | `autobahn`, `delegate`, `experiment`, `lead-resume`, `lead-suspend` and `maintain`; in Claude Code, prefixed with `au:` |
+| Skills | `autobahn`, `delegate`, `experiment`, `lead-resume`, `lead-suspend`, `maintain` and `research`; in Claude Code, prefixed with `au:` |
 | Skill source | `plugins/autobahn-skills/skills/<name>/SKILL.md` |
 | pi package | this repository; the root `package.json` points pi at the skills directory and the notices extension |
 | MCP servers | `autobahn` (shared server) and `autobahn-client` (local) |

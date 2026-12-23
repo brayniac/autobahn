@@ -7,6 +7,13 @@ package when that version is new.
 
 ## Unreleased
 
+## 0.1.35 - 2026-12-22
+
+Factory roles: autobahn-server adds actor roles and per-job tokens, with
+migration 0027, and autobahn-client can dispatch a worker under a role with
+tokens of its own. autobahn-skills goes to 0.4.17 with a new `research`
+skill. researcher stays at 0.9.8.
+
 ### Upgrading from 0.1.34
 
 - Back up the server's database first, with the backup snippet under
@@ -49,7 +56,7 @@ package when that version is new.
   `GIT_INDEX_FILE`, is no longer dispatchable, with a role or without.
   `list_workers` gives the reason.
 - Clients of 0.1.34 and earlier refuse a client.toml that has `[roles.*]`,
-  `[isolation]`, `set_env` or `set_env_from_file`. Upgrade every client that reads the file,
+  `set_env` or `set_env_from_file`. Upgrade every client that reads the file,
   and restart the sessions and the service that use it, before adding them.
 - To let the client service finish role jobs, run
   `autobahn-client service install` again with the roles' token variables
@@ -62,6 +69,14 @@ package when that version is new.
   that has no handoff (a job canceled while queued), so the server refuses
   the release and the task stays leased until the lease ends. Upgrade such a
   client first.
+- autobahn-skills 0.4.17 adds the `research` skill. It works with a 0.1.34
+  server and client, so update it last. Run `git pull` in the autobahn
+  checkout, then `claude plugin update autobahn-skills@autobahn` for Claude
+  Code, `agy plugin install ./plugins/autobahn-skills` for Antigravity unless
+  `~/.gemini/config/plugins.json` loads the checkout in place, and the `ln`
+  loop under "The skills" in README.md for Codex, which links the new
+  `research` directory. pi reads the skills from the checkout. Restart the
+  agent sessions that should have the skill.
 
 ### Added
 
@@ -105,22 +120,17 @@ package when that version is new.
   (AB-1284).
 - autobahn-client: `service install` also writes the token variable of every
   role (AB-1284).
-- autobahn-client: `[isolation] enabled = true` in client.toml runs each
-  dispatched worker under a macOS Seatbelt profile (`sandbox-exec`). The
-  worker cannot read gcloud, aws, gh, ssh, keychain or token credentials,
-  cannot write under the home directory outside its job directory, cannot
-  move shared git refs or connect to this Mac's own services other than the
-  autobahn server and the gateway, and `gcloud`, `aws` and `gh` are refused
-  and named in the job's warnings. A self-test runs before each such
-  dispatch and refuses it on failure. Off by default, so upgrading changes
-  no worker. With it on, a Claude Code worker needs `CLAUDE_CODE_OAUTH_TOKEN`
-  through `set_env_from_file` from a file only its owner can read, every
-  worker gets its own `CARGO_HOME` and sccache cache (its first build
-  downloads its crates), `ps` does not run in a worker, and a codex worker is
-  refused. Grants per worker or project add readable files and local ports.
-  See docs/design.md, "Worker isolation" (AB-87).
-- autobahn-skills 0.4.17: the delegate skill says what a dispatched worker
-  can reach with `[isolation]` off and on (AB-87).
+- autobahn-skills: a `research` skill for research flags. The lead triages
+  each flag on its abstract and answers clear cases at once. A paper that may
+  matter is read by a worker in a separate task labelled `research-read`,
+  which writes the project doc `research/<flag ref>-<slug>` and files the
+  tasks it calls for. The lead reviews the doc and answers the flag in the
+  form the server allows: accept or decline when the flag is proposed, label
+  and complete when it is not and has no accept or decline yet, and complete
+  only, without a label, when it was already accepted or declined. A worker
+  without the autobahn MCP tools puts the doc and its tasks in the handoff
+  for the lead to write. `lead-resume` and `delegate` point to it
+  (AB-2261).
 
 ### Changed
 

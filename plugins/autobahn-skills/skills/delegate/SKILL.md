@@ -148,6 +148,9 @@ supply.
 
 Do not complete a task on the worker's word.
 
+A task labelled `research-read` has no diff to review: review its doc and
+answer its flag with the `research` skill, "Review".
+
 Before reviewing, call autobahn-client's `review_tier` with the task, the
 job's `base` and the worker's commit as `head` (after `pickup`, HEAD). It
 returns `tier` (what the diff's rule gives), `use_tier` (the tier to review
