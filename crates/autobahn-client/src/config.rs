@@ -816,10 +816,38 @@ impl Config {
             .unwrap_or_else(default_mcp_servers)
     }
 
+    /// What a sandboxed worker's own client reads in place of client.toml,
+    /// which the profile denies it (AB-2361): the server URL `server`, the
+    /// billing switch, the dispatch policy and the workers without their
+    /// `token`, `set_env` and `set_env_from_file`, for `list_workers`.
+    /// Every other table (roles, maintain, gateway, memory, push and the
+    /// rest) is left out: a worker's client refuses the tools that use
+    /// them, and some name tokens.
+    pub fn worker_view(&self, server: &str) -> Config {
+        let workers = self
+            .workers
+            .iter()
+            .map(|(name, w)| {
+                let mut w = w.clone();
+                w.token = None;
+                w.set_env.clear();
+                w.set_env_from_file.clear();
+                (name.clone(), w)
+            })
+            .collect();
+        Config {
+            server: Some(server.to_string()),
+            allow_api_billing: self.allow_api_billing,
+            dispatch_policy: self.dispatch_policy.clone(),
+            workers,
+            ..Config::default()
+        }
+    }
+
     /// `$AUTOBAHN_CONFIG`, else `$XDG_CONFIG_HOME/autobahn/client.toml`, else
     /// `~/.config/autobahn/client.toml`.
     pub fn default_path() -> Option<PathBuf> {
-        if let Some(p) = std::env::var_os("AUTOBAHN_CONFIG") {
+        if let Some(p) = std::env::var_os(crate::dispatch::CONFIG_ENV) {
             return Some(PathBuf::from(p));
         }
         let base = match std::env::var_os("XDG_CONFIG_HOME") {

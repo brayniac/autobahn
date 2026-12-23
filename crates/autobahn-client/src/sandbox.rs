@@ -514,6 +514,10 @@ pub fn url_port(url: &str) -> Option<u16> {
 pub const SANDBOX_DIR: &str = "sandbox";
 /// The profile file in [`SANDBOX_DIR`], which the worker runs under.
 pub const PROFILE_FILE: &str = "worker.sb";
+/// The worker's own client.toml in [`SANDBOX_DIR`], which the worker's
+/// client reads through `AUTOBAHN_CONFIG`: [`crate::config::Config::worker_view`]
+/// of the dispatching config, without tokens (AB-2361).
+pub const WORKER_CONFIG_FILE: &str = "client.toml";
 /// The refusal shims' directory in [`SANDBOX_DIR`], first on the worker's
 /// PATH.
 pub const SHIM_DIR: &str = "bin";
@@ -636,6 +640,11 @@ fn write_mode(path: &Path, text: &str, mode: u32) -> Result<()> {
     std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
     Ok(())
+}
+
+/// Write `text` to `path`, readable by its owner only.
+pub fn write_private(path: &Path, text: &str) -> Result<()> {
+    write_mode(path, text, 0o600)
 }
 
 /// Single-quote `s` for sh.

@@ -7124,6 +7124,95 @@ async fn an_isolated_worker_runs_sandboxed_and_still_hands_off() {
     assert_eq!(wts.lines().count(), 1, "{wts}");
 }
 
+/// A sandboxed worker starts its own autobahn-client MCP server, as a
+/// worker's `--mcp-config` does, and asks it for its job and the workers
+/// (AB-2361). The profile denies reading `~/.config/autobahn/client.toml`;
+/// the server reads dispatch's copy without tokens instead.
+#[cfg(target_os = "macos")]
+const SANDBOXED_MCP: &str = r#"
+init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}'
+inited='{"jsonrpc":"2.0","method":"notifications/initialized"}'
+status='{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"job_status","arguments":{"job":"'"$AUTOBAHN_WORKER"'"}}}'
+workers='{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_workers","arguments":{}}}'
+{ printf '%s\n' "$init" "$inited" "$status" "$workers"; sleep 3; } \
+  | '@CLIENT@' --agent pi --token dummy > mcp.out 2> mcp.err
+echo "exit $?" >> mcp.err
+if cat "$HOME/.config/autobahn/client.toml" >/dev/null 2>&1; then echo "client.toml read" >> mcp.err; fi
+if grep -qF '@TOKEN@' "$AUTOBAHN_CONFIG"; then echo "copy has the token" >> mcp.err; fi
+git add mcp.out mcp.err && git commit -q -m "mcp"
+printf '## Goal\nmcp\n' > "$AUTOBAHN_HANDOFF_PATH"
+"#;
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_isolated_workers_own_client_answers_initialize_and_job_status() {
+    let s = setup().await;
+    let body = SANDBOXED_MCP
+        .replace("@CLIENT@", env!("CARGO_BIN_EXE_autobahn-client"))
+        .replace("@TOKEN@", &s.token);
+    let probe = script(&s, "mcp.sh", &body);
+    // A scratch HOME whose client.toml holds a token, as the real one does.
+    let home = s.tmp.path().canonicalize().unwrap().join("home");
+    let conf = home.join(".config/autobahn");
+    std::fs::create_dir_all(&conf).unwrap();
+    std::fs::write(
+        conf.join("client.toml"),
+        "[workers.x]\nagent = \"pi\"\ncommand = [\"x\"]\ntoken = \"dummy-secret\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        conf.join("client.toml"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    let mut cfg = Config::default();
+    let mut w = worker(&probe);
+    // Inline, so the copy would carry it if it were not removed.
+    w.token = Some(s.token.clone());
+    w.token_env = None;
+    cfg.workers.insert("pi-local".into(), w);
+    cfg.isolation.enabled = true;
+    let mut env: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| !["HOME", "XDG_CONFIG_HOME", "AUTOBAHN_CONFIG"].contains(&k.as_str()))
+        .collect();
+    env.push(("HOME".into(), home.display().to_string()));
+    let state = s.tmp.path().join("state");
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        state.clone(),
+        env,
+        Some("box".into()),
+        opts(None),
+    );
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let out = git(&s.remote, &["show", "refs/heads/task/web-1:mcp.out"]);
+    let err = git(&s.remote, &["show", "refs/heads/task/web-1:mcp.err"]);
+    let reply = |id: u64| -> serde_json::Value {
+        out.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .find(|v| v["id"] == id)
+            .unwrap_or_else(|| panic!("no reply {id} in\n{out}\nstderr:\n{err}"))
+    };
+    assert_eq!(
+        reply(1)["result"]["serverInfo"]["name"],
+        "autobahn-client",
+        "{out}"
+    );
+    let status = &reply(2)["result"];
+    assert_eq!(status["isError"], false, "{status}");
+    let items = &status["structuredContent"]["items"];
+    assert_eq!(items[0]["id"], job.id.as_str(), "{status}");
+    assert_eq!(items[0]["state"], "running", "{status}");
+    let workers = &reply(3)["result"]["structuredContent"]["items"];
+    assert_eq!(workers[0]["name"], "pi-local", "{workers}");
+    assert!(err.contains("exit 0"), "{err}");
+    assert!(!err.contains("client.toml read"), "{err}");
+    assert!(!err.contains("copy has the token"), "{err}");
+}
+
 /// A worker's nested repository whose config names an fsmonitor program
 /// (review round 1, finding 1): no git command the supervisor, the job's
 /// end or gc runs in the worktree outside the sandbox starts it. The

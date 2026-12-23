@@ -39,9 +39,14 @@ profile's categories (AB-2348). autobahn-skills goes to 0.4.18.
   `set_env_from_file` from a file only its owner can read; every worker
   gets its own `CARGO_HOME`, sccache cache and `TMPDIR` (its first build
   downloads its crates); `git config` and `git remote add` fail in the
-  worker; `ps` does not run; and a codex worker is refused. Grants per
-  worker or project add readable files and local ports. The deny list is
-  not exhaustive. See docs/design.md, "Worker isolation" (AB-87).
+  worker; `ps` does not run; and a codex worker is refused. The worker's
+  own autobahn-client MCP server cannot read client.toml, so it reads a
+  copy without tokens or other tables that dispatch writes to
+  `supervisors/<id>/sandbox/client.toml` (`AUTOBAHN_CONFIG`). It reads job
+  state for `job_status` and `wait_job` and writes only its own job's
+  `extend_job` request files (AB-2361). Grants per worker or project add
+  readable files and local ports. The deny list is not exhaustive. See
+  docs/design.md, "Worker isolation" (AB-87).
 - autobahn-client: when a job of a `gateway = true` worker ends after its
   worker started, whatever the outcome, its supervisor sends
   `DELETE /gateway/v1/jobs/{job_id}` to `[gateway].url` with the gateway

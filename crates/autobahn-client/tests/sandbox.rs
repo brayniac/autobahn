@@ -509,3 +509,70 @@ fn unix_sockets_outside_the_job_directory_are_denied() {
     let mutant = without(&profile, "(deny network-outbound (remote unix-socket))\n");
     assert!(connect(&mutant, &outside).status.success());
 }
+
+/// Run `autobahn-client` under `profile` as a worker's MCP config starts it,
+/// send it `initialize`, and return its output.
+fn client_under(profile: &str, p: &ProfileParams, worker: bool) -> std::process::Output {
+    use std::io::Write as _;
+    let mut cmd = Command::new(sandbox::SANDBOX_EXEC);
+    cmd.arg("-p")
+        .arg(profile)
+        .args([CLIENT, "--agent", "claude-code", "--token", "dummy"])
+        .current_dir(&p.worktree)
+        .env_clear()
+        .env("HOME", &p.home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("AUTOBAHN_STATE_DIR", &p.state_dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if worker {
+        cmd.env("AUTOBAHN_WORKER", &p.job_id);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-06-18","capabilities":{{}},"clientInfo":{{"name":"t","version":"0"}}}}}}"#
+    )
+    .unwrap();
+    // Closing stdin ends the server once it has answered.
+    let reader = std::thread::spawn(move || child.wait_with_output().unwrap());
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    drop(stdin);
+    reader.join().unwrap()
+}
+
+/// The profile denies reading client.toml, which holds tokens. A worker's
+/// client whose MCP config names that file still starts, with an empty
+/// config; any other client still refuses an unreadable config (AB-2361).
+#[test]
+fn a_workers_client_starts_when_client_toml_is_denied() {
+    let f = fixture();
+    let p = &f.params;
+    let profile = sandbox::render_profile(p).unwrap();
+    let conf = p.home.join(".config/autobahn");
+    std::fs::create_dir_all(&conf).unwrap();
+    std::fs::write(
+        conf.join("client.toml"),
+        "server = \"http://127.0.0.1:9\"\n",
+    )
+    .unwrap();
+    let out = client_under(&profile, p, true);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(r#""serverInfo":{"name":"autobahn-client""#),
+        "{out:?}"
+    );
+    // Not a worker: the read is refused, which is what a worker's client
+    // did before (exit 1 before any MCP reply).
+    let out = client_under(&profile, p, false);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success()
+            && out.stdout.is_empty()
+            && stderr.contains("client.toml")
+            && stderr.contains("Operation not permitted"),
+        "{out:?}"
+    );
+}
