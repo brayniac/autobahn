@@ -65,7 +65,9 @@ Split from AB-83, which keeps leases, the preflight and
 - In the stop path it is sent after the task's release, which
   `docs/design.md`'s stop path and `docs/inference-gateway.md` A4 put
   first, so a silent endpoint does not delay the release (10.1 s before
-  the move, measured in the review). Recovery from `stopping` does the same.
+  the move, measured in the review). Recovery from `stopping` does the
+  same. When the autobahn server does not answer it, no release can be made,
+  so it makes the call and leaves the job for the next recovery.
 - It is still sent before the push in `after_worker`, so the slots are
   freed without waiting for git.
 - A job whose worker never started sends nothing: it made no request. The
@@ -82,10 +84,11 @@ Split from AB-83, which keeps leases, the preflight and
 
 ## Ruled out
 
-- Sending the call from `finish_job`, which every path reaches: it runs
-  after the push and release, which can take minutes when the server is
-  slow, and the slot stays held meanwhile. Reopen if a path is found that
-  ends a worker without passing one of the call sites.
+- Sending the call from `finish_job`, which most paths reach: it runs after
+  the push and release, which can take minutes when the server is slow, and
+  the slot stays held meanwhile. Reopen if a path other than
+  `leave_unrecoverable` is found that ends a worker without passing one of
+  the call sites.
 
 ## Left to do
 
@@ -94,20 +97,22 @@ Split from AB-83, which keeps leases, the preflight and
 ## Verification
 
 `cargo test -p autobahn-client --test supervisor gateway`
-(`crates/autobahn-client/tests/supervisor/gateway.rs`), 10 tests: the call
-arrives once with the job id and token after the worker exited, for each
-end and for recovery of a lost supervisor (worker exited before the
-recovery, and watched by it); it arrives after the sweep ended a process
-the worker started in its own session; on SIGTERM it arrives once, after
-the release, and so does the recovery of a supervisor lost in `stopping`;
-a recovery after an answered call does not send it again; a second job of a
-`max_jobs = 1` worker starts while the call waits; a supervisor SIGKILLed
-while the call waits leaves the job in `finishing`, and recovery keeps
-`succeeded`, `failed` and `timed_out` and sends it again; 404, 500 and no answer leave the job `succeeded`; a worker
+(`crates/autobahn-client/tests/supervisor/gateway.rs`), 11 tests: the call
+arrives once with the job id and token after the worker exited, for each end
+and for recovery of a lost supervisor (worker exited before the recovery,
+and watched by it); it arrives after the sweep ended a process the worker
+started in its own session; on SIGTERM it arrives once, after the release,
+and so does the recovery of a supervisor lost in `stopping`; a recovery that
+gets no answer from the autobahn server sends it before it gives up, and the
+next recovery does not repeat it; a recovery after an answered call does not
+send it again; a second job of a `max_jobs = 1` worker starts while the call
+waits; a supervisor SIGKILLed while the call waits leaves the job in
+`finishing`, and recovery keeps `succeeded`, `failed` and `timed_out` and
+sends it again; 404, 500 and no answer leave the job `succeeded`; a worker
 without `gateway` sends nothing. Unit tests in `gateway.rs`: a 307 to a page
-that answers 200 is a failure; failures, a URL that does not parse
-included, name neither the URL's password nor the token; the password is
-not sent; a refused connection gives its cause.
+that answers 200 is a failure; failures, a URL that does not parse included,
+name neither the URL's password nor the token; the password is not sent; a
+refused connection gives its cause.
 
 Each mutation below failed a test:
 
@@ -125,6 +130,8 @@ Each mutation below failed a test:
   (`a_supervisor_lost_during_the_gateway_job_end_keeps_the_outcome`);
 - the call in recovery from `stopping` before the release
   (`recovery_from_stopping_sends_the_gateway_job_end_after_the_release`);
+- the call left out when recovery from `stopping` gets no answer from the
+  server (`an_unreachable_server_does_not_hold_back_the_gateway_job_end`);
 - the `gateway_ended` check removed
   (`a_recovery_after_the_gateway_job_end_does_not_send_it_again`);
 - the worker slot given up after the call

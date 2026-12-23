@@ -202,16 +202,16 @@ What autobahn assumes of the endpoint a worker is pointed at:
     supervisor lost between recording the worker's process and starting the
     worker leaves a job whose recovery sends the call. A lost role job that
     is canceled while no client has a token for its role ends without it. A
-    404 is ignored. The job's
-    supervisor sends it, with the `[gateway]` token, after the job-end
-    sweep (A6) and after it writes `finishing` (or, on the stop path, after
-    it releases the task), and the recovery of a lost supervisor sends it
-    if the supervisor had not. A process the sweep leaves running can still
-    send a request, and the endpoint then holds a slot for the job until it
-    frees it by itself. `job_id` is the value of `X-Autobahn-Job`. The call
-    is tried up to 3 times, 3 s each, and follows no redirect; a failure is added to the
-    job's warnings and does not change its outcome
-    (`crates/autobahn-client/src/gateway.rs`, AB-2347).
+    404 is ignored. The job's supervisor sends it, with the `[gateway]`
+    token, after the job-end sweep (A6) and after it writes `finishing`
+    (or, on the stop path, after it releases the task), and the recovery of
+    a lost supervisor sends it if the supervisor had not. A process the
+    sweep leaves running can still send a request, and the endpoint then
+    holds a slot for the job until it frees it by itself. `job_id` is the
+    value of `X-Autobahn-Job`. The call is tried up to 3 times, 3 s each,
+    and follows no redirect; a failure is added to the job's warnings and
+    does not change its outcome (`crates/autobahn-client/src/gateway.rs`,
+    AB-2347).
 
 Items 4 and 5 follow from pi's HTTP idle timeout, `httpIdleTimeoutMs`,
 300,000 ms by default, which covers headers and body ("HTTP header and body

@@ -3768,11 +3768,11 @@ async fn sweep_leftovers(sup: &Sup) {
 /// worker (docs/inference-gateway.md, A1 item 10), so it frees the slots it
 /// holds for the job. Called after the job-end sweep. A process the sweep
 /// leaves running can still send a request, and the endpoint then holds a
-/// slot for the job until it frees it by itself. Normally made once per job: a later
-/// recovery reads `gateway_ended`, so only a supervisor lost during the call
-/// makes it twice. The answer never changes the job's
-/// outcome; a failure other than a 404 is logged and added to the job's
-/// warnings. The token is in no message.
+/// slot for the job until it frees it by itself. Normally made once per job:
+/// a later recovery reads `gateway_ended`, so only a supervisor lost during
+/// the call makes it twice. The answer never changes the job's outcome; a
+/// failure other than a 404 is logged and added to the job's warnings. The
+/// token is in no message.
 async fn end_gateway_job(sup: &Sup) {
     let Some(g) = sup.spec.gateway.clone() else {
         return;
@@ -5387,6 +5387,11 @@ async fn recover_main(layout: Layout, id: String, payload: Payload) -> Result<()
                 let w = format!("{WHOAMI_WARNING}; the next recovery retries ({e:#})");
                 tracing::warn!("job {id}: {w}");
                 sup.save(|s| replace_warning(&mut s.job.warnings, WHOAMI_WARNING, w))?;
+                // No release can be made now, so the call delays none, and the
+                // endpoint does not wait for the server to come back.
+                if from == Phase::Stopping && st.worker.is_some() {
+                    end_gateway_job(&sup).await;
+                }
                 return Ok(());
             }
             Err(e) => {

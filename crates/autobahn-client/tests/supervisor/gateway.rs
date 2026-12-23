@@ -399,6 +399,39 @@ async fn recovery_from_stopping_sends_the_gateway_job_end_after_the_release() {
     assert!(seen(&st)[0].released, "the call came before the release");
 }
 
+/// The autobahn server does not answer a recovery from `stopping`: the
+/// recovery makes the call before it gives up, and the next one, with the
+/// server back, does not repeat it.
+#[tokio::test]
+async fn an_unreachable_server_does_not_hold_back_the_gateway_job_end() {
+    let s = setup().await;
+    let st = stub(&s, Answer::NoContent);
+    let mut b = gw(&s, &st, gated(&s), true);
+    b.hooks.exit_after = Some("after_stopping".into());
+    let d = b.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+    let pid = owner_pid(&s, &job.id);
+    kill(pid, libc::SIGTERM);
+    assert!(wait_gone(pid, 20).await, "supervisor {pid} did not exit");
+    let gone = s.tmp.path().join("unreachable");
+    std::fs::write(&gone, "").unwrap();
+    let mut b = gw(&s, &st, gated(&s), true);
+    b.hooks.retry_budget_ms = Some(2000);
+    b.hooks.retry_first_delay_ms = Some(50);
+    b.hooks.server_unreachable_while = Some(gone.clone());
+    let d2 = b.build(&s);
+    d2.job(&job.id).await.unwrap();
+    wait_lock_free(&s, &job.id, 30).await;
+    assert_ne!(state(&s, &job.id)["phase"], "done");
+    assert_one_call(&st, &job.id, "server unreachable");
+    std::fs::remove_file(&gone).unwrap();
+    let d3 = gw(&s, &st, gated(&s), true).build(&s);
+    d3.job(&job.id).await.unwrap();
+    wait_done(&d3, &job.id, 60).await;
+    assert_one_call(&st, &job.id, "server back");
+}
+
 /// A supervisor lost after its job-end call was answered: the recovery
 /// reads `gateway_ended` and does not make the call again.
 #[tokio::test]
@@ -429,7 +462,7 @@ async fn the_gateway_job_end_does_not_hold_the_worker_slot() {
     let mut w = gated(&s);
     w.max_jobs = Some(1);
     let mut b = gw(&s, &st, w, true);
-    b.hooks.gateway_try_ms = Some(20_000);
+    b.hooks.gateway_try_ms = Some(60_000);
     let d = b.build(&s);
     let one = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     wait_file(&job_dir(&s, &one.id).join("started"), 30).await;
@@ -437,7 +470,7 @@ async fn the_gateway_job_end_does_not_hold_the_worker_slot() {
     assert_eq!(state(&s, &two.id)["phase"], "queued");
     std::fs::write(job_dir(&s, &one.id).join("go"), "").unwrap();
     wait_calls(&st, 1, 60).await;
-    wait_file(&job_dir(&s, &two.id).join("started"), 18).await;
+    wait_file(&job_dir(&s, &two.id).join("started"), 50).await;
     assert_ne!(
         state(&s, &one.id)["gateway_ended"],
         true,

@@ -64,7 +64,12 @@ pub enum Ended {
 /// the log.
 pub fn job_url(base: &str, job_id: &str) -> Result<reqwest::Url> {
     let mut u = reqwest::Url::parse(base.trim()).context("[gateway].url does not parse")?;
-    // These fail only for a URL that cannot have a host, refused below.
+    // Another scheme is refused: `htp:/user:pw@host` parses with the
+    // password in its path. An http or https URL has a host, so the two
+    // setters below cannot fail.
+    if !matches!(u.scheme(), "http" | "https") {
+        bail!("[gateway].url is not an http or https URL");
+    }
     let _ = u.set_username("");
     let _ = u.set_password(None);
     {
@@ -217,6 +222,7 @@ mod tests {
             "http://alice:hunter2@127.0.0.1:99999",
             "alice:hunter2",
             "http://alice:hunter2@",
+            "htp:/alice:hunter2@h",
         ] {
             let m = format!("{:#}", job_url(base, "j1").unwrap_err());
             assert!(m.contains("[gateway].url"), "{m}");
