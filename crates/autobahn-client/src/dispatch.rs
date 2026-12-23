@@ -1144,10 +1144,21 @@ impl Dispatcher {
         // endpoint. Resolve the URL and read the token file here, before
         // the claim, so a missing or unreadable token file fails the
         // dispatch with the task unchanged (docs/inference-gateway.md, A2).
-        let gateway_env = if w.gateway {
-            cfg.gateway.resolve(worker).map_err(Refusal::of)?
+        let (gateway_env, gateway_job) = if w.gateway {
+            let env = cfg.gateway.resolve(worker).map_err(Refusal::of)?;
+            // `resolve` checked both are set. The job's end sends the
+            // gateway's job-end call with them (docs/inference-gateway.md,
+            // A1 item 10).
+            let job = match (&cfg.gateway.url, &cfg.gateway.token_file) {
+                (Some(url), Some(token_file)) => Some(crate::gateway::GatewayJob {
+                    url: url.trim().to_string(),
+                    token_file: token_file.clone(),
+                }),
+                _ => None,
+            };
+            (env, job)
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         let tracker = Arc::new(Tracker::new(server, &token));
         let repo = Repo::open(repo_dir).await?;
@@ -1575,6 +1586,7 @@ impl Dispatcher {
             delivered_memories: prepared.delivered_memories.clone(),
             memory_arm: prepared.memory_arm,
             memory_fetch_status: prepared.memory_fetch_status,
+            gateway: gateway_job.clone(),
             sandbox: sandbox.map(|s| s.spec),
         };
         st.job.branch = prepared.branch.clone();
@@ -4080,9 +4092,13 @@ fn feed_lines(mut r: impl std::io::BufRead, max: usize, mut feed: impl FnMut(&st
 /// `git diff` from `base` to the worktree's files, capped. External diff
 /// drivers and textconv are off: the worker controls the worktree's config.
 /// For a sandboxed job it runs under `sandbox`, the profile text from the
-/// spec: the diff looks inside submodules (`--ignore-submodules=none`),
-/// which starts git there with the submodule's config, so a filter that
-/// config names would otherwise run outside the profile (AB-87).
+/// spec, and with `--ignore-submodules=dirty`, as the supervisor's commit
+/// does: it shows a submodule whose commit moved and leaves out changes
+/// inside a submodule's files. Looking inside starts git there with the
+/// submodule's config, which the worker writes, and a filter it names
+/// would run a program that outlives the job with the profile's access
+/// (AB-2357). For a job with no sandbox the diff looks inside
+/// (`--ignore-submodules=none`): its worker could already run any program.
 pub(crate) async fn worktree_diff(
     worktree: &Path,
     hooks: &Path,
@@ -4105,7 +4121,10 @@ pub(crate) async fn worktree_diff(
     let copy = std::path::absolute(worktree.parent()?.join("diff.index")).ok()?;
     std::fs::copy(&index, &copy).ok()?;
     let repo = repo.with_index_file(copy.clone());
-    // Untracked cargo build directories are left out, as from the commit.
+    // Untracked cargo build directories are left out, as from the commit,
+    // and for a sandboxed job the submodules, so git does not start in
+    // them. The diff below reads a submodule's commit from the submodule,
+    // not from this index.
     let mut add = vec![
         "add".to_string(),
         "--all".to_string(),
@@ -4113,6 +4132,7 @@ pub(crate) async fn worktree_diff(
         "--".to_string(),
         ":/".to_string(),
     ];
+    add.extend(repo.submodule_excludes().await.ok()?);
     add.extend(
         crate::gc::cache_dirs_in(&repo)
             .await
@@ -4126,6 +4146,11 @@ pub(crate) async fn worktree_diff(
     // path quoting, file modes, blob ids, submodules and external drivers
     // are set here rather than taken from the user's or the worktree's
     // config.
+    let submodules = if sandbox.is_some() {
+        "--ignore-submodules=dirty"
+    } else {
+        "--ignore-submodules=none"
+    };
     let d = repo
         .git(&[
             "-c",
@@ -4150,7 +4175,7 @@ pub(crate) async fn worktree_diff(
             "--unified=3",
             "--inter-hunk-context=0",
             "--submodule=short",
-            "--ignore-submodules=none",
+            submodules,
             "--full-index",
             "-O/dev/null",
             "--src-prefix=a/",

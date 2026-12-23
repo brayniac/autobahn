@@ -257,6 +257,11 @@ pub struct State {
     /// that no comparison was made when it is false.
     #[serde(default)]
     pub shared_compared: bool,
+    /// Whether the supervisor or a recovery has made the job-end call to the
+    /// inference gateway (`crate::gateway`), whatever its answer, so a later
+    /// recovery does not make it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gateway_ended: bool,
     /// When the supervisor stops the worker, in ms since the epoch: the
     /// last progress plus the idle timeout, or a later `extend_job`
     /// deadline, but no later than `max_deadline_ms` (docs/design.md,
@@ -415,6 +420,7 @@ impl State {
             side_branch: None,
             updated_at_ms: 0,
             shared_compared: false,
+            gateway_ended: false,
             deadline_ms: None,
             max_deadline_ms: None,
             last_progress_ms: None,
@@ -579,6 +585,12 @@ pub struct Spec {
     /// `unsupported`, `error`), or `None` when no fetch was made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_fetch_status: Option<autobahn_types::memory::MemoryFetchStatus>,
+    /// `[gateway]`'s url and token file, for a `gateway = true` worker: the
+    /// job's end sends the gateway's job-end call (`crate::gateway`). `None`
+    /// for any other worker and on a spec from before AB-2347, which sends
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<crate::gateway::GatewayJob>,
     /// The worker's sandbox (AB-87; docs/design.md, "Worker isolation"),
     /// when `[isolation]` applied to the job. `None` on a job without one
     /// and on a spec from before AB-87.
@@ -664,6 +676,7 @@ impl Spec {
             delivered_memories: Vec::new(),
             memory_arm: None,
             memory_fetch_status: None,
+            gateway: None,
             sandbox: None,
         }
     }

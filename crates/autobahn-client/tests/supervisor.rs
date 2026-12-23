@@ -9,7 +9,9 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use autobahn_client::config::{Billing, Config, RoleConfig, SweepConfig, WorkerConfig};
+use autobahn_client::config::{
+    Billing, Config, GatewayConfig, RoleConfig, SweepConfig, WorkerConfig,
+};
 use autobahn_client::dispatch::{DispatchHooks, Dispatcher, JobState, Options};
 use autobahn_client::supervisor::Hooks;
 use autobahn_client::tracker::Tracker;
@@ -19,6 +21,8 @@ use autobahn_server::model::{Actor, TaskState};
 use autobahn_server::service::{ActorSettings, NewTask, Service};
 use serde_json::{Value, json};
 
+#[path = "supervisor/gateway.rs"]
+mod gateway;
 #[path = "supervisor/groups.rs"]
 mod groups;
 #[path = "supervisor/roles.rs"]
@@ -462,6 +466,7 @@ struct D {
     sweep: SweepConfig,
     roles: BTreeMap<String, RoleConfig>,
     own_token: Option<String>,
+    gateway: GatewayConfig,
 }
 
 impl D {
@@ -480,6 +485,7 @@ impl D {
             sweep: SweepConfig::default(),
             roles: BTreeMap::new(),
             own_token: None,
+            gateway: GatewayConfig::default(),
         }
     }
 
@@ -487,6 +493,7 @@ impl D {
         let mut cfg = Config {
             sweep: self.sweep,
             roles: self.roles,
+            gateway: self.gateway,
             ..Config::default()
         };
         for (n, w) in self.workers {

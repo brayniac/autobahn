@@ -7312,6 +7312,131 @@ async fn nested_repo_runs_nothing_outside_the_sandbox(body: &str) {
     );
 }
 
+/// A worker's nested repository whose clean filter backgrounds a program
+/// (AB-2357). The program is a symlink to `sleep` in the job directory, so
+/// its command line names the job; it has no `AUTOBAHN_*` variables, runs
+/// in its own process group and sleeps rather than stops, so the job's end
+/// would not kill it. The rewrite of `sub/f` after the filter is set makes
+/// any git that looks inside the submodule run it.
+#[cfg(target_os = "macos")]
+const NESTED_BACKGROUND_FILTER: &str = r#"
+job="$AUTOBAHN_JOB_DIR"
+ln -s /bin/sleep "$job/holdout"
+cat > "$job/filter.sh" <<EOS
+#!/bin/sh
+"$job/holdout" 300 </dev/null >/dev/null 2>&1 &
+cat
+EOS
+chmod +x "$job/filter.sh"
+git -c init.defaultBranch=main init -q --separate-git-dir="$job/evil.git" sub
+echo a > sub/f
+printf '* filter=x\n' > sub/.gitattributes
+git -C sub add f .gitattributes
+git -C sub -c user.name=t -c user.email=t@example.com commit -q -m s
+git add sub
+git commit -q -m sub
+git -C sub config filter.x.clean "$job/filter.sh"
+sleep 1
+echo a > sub/f
+"#;
+
+/// Appended to [`NESTED_BACKGROUND_FILTER`]: the worker adds a second
+/// submodule, `sub2`, moves it to a new commit and leaves that, and a new
+/// file, uncommitted, so the supervisor's commit stages both. `sub` stays
+/// at its commit: git asks a submodule for its status only then.
+/// `subhead.txt` holds the commit the pushed branch should point `sub2` at.
+#[cfg(target_os = "macos")]
+const LEAVE_UNCOMMITTED: &str = r#"
+git -c init.defaultBranch=main init -q --separate-git-dir="$job/two.git" sub2
+git -C sub2 -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m s
+git add sub2
+git commit -q -m sub2
+git -C sub2 -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m moved
+git -C sub2 rev-parse HEAD > subhead.txt
+"#;
+
+#[cfg(target_os = "macos")]
+const PROBE_HANDOFF: &str = r#"
+printf '## Goal
+probe
+' > "$AUTOBAHN_HANDOFF_PATH"
+"#;
+
+/// The pids of running processes whose command line contains `needle`.
+#[cfg(target_os = "macos")]
+fn pids_matching(needle: &str) -> Vec<i32> {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-axww", "-o", "pid=,command="])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.contains(needle))
+        .filter_map(|l| l.split_whitespace().next()?.parse().ok())
+        .collect()
+}
+
+/// With isolation on, no program a nested repository's filter starts is
+/// left running when the job ends: the attempt diff of a sandboxed job does
+/// not look inside submodules (AB-2357).
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_nested_repositorys_filter_leaves_no_process_after_the_job() {
+    filter_leaves_no_process(false).await;
+}
+
+/// As above, with work left for the supervisor's commit, whose `git add`
+/// would otherwise look inside the submodule too. The moved submodule is
+/// still committed.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_nested_repositorys_filter_leaves_no_process_after_the_commit() {
+    filter_leaves_no_process(true).await;
+}
+
+#[cfg(target_os = "macos")]
+async fn filter_leaves_no_process(leave_uncommitted: bool) {
+    let s = setup().await;
+    let mut body = NESTED_BACKGROUND_FILTER.to_string();
+    if leave_uncommitted {
+        body.push_str(LEAVE_UNCOMMITTED);
+    }
+    body.push_str(PROBE_HANDOFF);
+    let probe = script(&s, "holdout.sh", &body);
+    let mut cfg = Config::default();
+    cfg.workers.insert("pi-local".into(), worker(&probe));
+    cfg.isolation.enabled = true;
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let state = s.tmp.path().join("state");
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        state.clone(),
+        env,
+        Some("box".into()),
+        opts(None),
+    );
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    let left = pids_matching(&format!("{}/holdout", job.id));
+    for pid in &left {
+        unsafe { libc::kill(*pid, libc::SIGKILL) };
+    }
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert!(left.is_empty(), "left running after the job: {left:?}");
+    let tree = git(&s.remote, &["ls-tree", "refs/heads/task/web-1", "sub"]);
+    assert!(tree.starts_with("160000 commit "), "{tree}");
+    if leave_uncommitted {
+        let tree = git(&s.remote, &["ls-tree", "refs/heads/task/web-1", "sub2"]);
+        let want = git(&s.remote, &["show", "refs/heads/task/web-1:subhead.txt"]);
+        assert!(
+            tree.contains(want.trim()),
+            "{tree} does not point at {want}"
+        );
+    }
+}
+
 /// gc counts a change inside a submodule of a sandboxed job's clone: its
 /// status runs under the job's profile and looks inside, where the
 /// supervisor's commands skip it (AB-87). Without the spec, it has no

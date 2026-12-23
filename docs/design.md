@@ -3283,8 +3283,27 @@ submodule's own files then does not stop that commit. The supervisor's
 commit and its side-branch commit run under the profile text from
 `spec.json`, except `push`, `ls-remote` and `fetch`, which need the
 credentials the profile denies. The
-attempt diff passes `--ignore-submodules=none`, which starts git inside a
-nested repository, so it runs under the profile. gc reads the job's spec and
+attempt diff runs under the profile too, with `--ignore-submodules=dirty`:
+it shows a submodule whose commit moved, added or removed, and leaves out
+changes inside a submodule's own files. A command run under the profile
+needs this as well, because a program a submodule's config names would
+otherwise run there with the job's access and outlive the job: it is in
+another process group, has no `AUTOBAHN_*` variables and is not stopped,
+so the job-end sweep does not find it (AB-2357).
+
+`git add` has no `--ignore-submodules`: for a submodule whose commit is
+unchanged and whose directory's stat changed, it starts `git status` inside
+it whatever the option or config says (measured with git 2.54: `git add
+--all` ran a submodule's clean filter once). So in a sandboxed job's tree
+the supervisor's commit and the attempt diff's intent-to-add exclude every
+submodule in the index from `git add --all`
+(`Repo::submodule_excludes`), and the commit then stages the submodules
+`git diff-files --ignore-submodules=dirty` lists, whose commit moved or
+which are gone; git does not ask a submodule for its status when its commit
+changed. A repository the worker nests and has not added is added by the
+first `git add`, which reads its `HEAD` without starting git in it.
+
+gc reads the job's spec and
 runs its status under the profile without the submodule setting, so it
 counts a change inside a submodule and keeps the worktree. A job directory
 with no spec has no profile to run under: gc's status of a sandboxed job's

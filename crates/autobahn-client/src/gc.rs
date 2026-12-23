@@ -1941,6 +1941,7 @@ mod tests {
                 delivered_memories: vec![],
                 memory_arm: None,
                 memory_fetch_status: None,
+                gateway: None,
                 sandbox: None,
             };
             std::fs::write(
@@ -2099,6 +2100,7 @@ mod tests {
             delivered_memories: vec![],
             memory_arm: None,
             memory_fetch_status: None,
+            gateway: None,
             sandbox: None,
         };
 

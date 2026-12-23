@@ -7,9 +7,9 @@ package when that version is new.
 
 ## Unreleased
 
-Worker isolation (AB-87), off by default, and an option for researcher to
-judge only the papers in each profile's categories (AB-2348). autobahn-skills
-goes to 0.4.18.
+Worker isolation (AB-87), off by default, the gateway's job-end call
+(AB-2347), and an option for researcher to judge only the papers in each
+profile's categories (AB-2348). autobahn-skills goes to 0.4.18.
 
 ### Upgrading from 0.1.35
 
@@ -45,7 +45,16 @@ goes to 0.4.18.
   `supervisors/<id>/sandbox/client.toml` (`AUTOBAHN_CONFIG`). It reads job
   state for `job_status` and `wait_job` and writes only its own job's
   `extend_job` request files (AB-2361). Grants per worker or project add
-  readable files and local ports. The deny list is not exhaustive. See docs/design.md, "Worker isolation" (AB-87).
+  readable files and local ports. The deny list is not exhaustive. See
+  docs/design.md, "Worker isolation" (AB-87).
+- autobahn-client: when a job of a `gateway = true` worker ends after its
+  worker started, whatever the outcome, its supervisor sends
+  `DELETE /gateway/v1/jobs/{job_id}` to `[gateway].url` with the gateway
+  token, after the job-end sweep, so the endpoint can free the job's slots
+  at once. The recovery of a lost supervisor sends it too. A job whose
+  worker never started normally sends nothing. A 404 is
+  ignored; any other failure, after up to 3 tries of 3 s, is a job warning
+  and does not change the job's outcome (AB-2347).
 - autobahn-skills 0.4.18: the delegate skill says what a dispatched worker
   can reach with `[isolation]` off and on (AB-87).
 - researcher: `profile_categories = true` under `[judge]` in an instance's
@@ -65,10 +74,13 @@ goes to 0.4.18.
   cannot make them run a program and a `refs/replace` ref cannot change the
   history they check. With `[isolation]` on, they also skip changes inside a
   submodule (`--ignore-submodules=dirty`): such a change no longer stops the
-  supervisor's commit, and a moved submodule commit is still committed. gc
-  still counts such a change, with its status run under the job's profile,
-  and keeps the worktree. With `[isolation]` off, status in a job's
-  worktree is as before (AB-87).
+  supervisor's commit, and a moved submodule commit is still committed.
+  The attempt's diff of such a job shows a submodule whose commit moved,
+  and leaves out changes inside a submodule's own files; with
+  `[isolation]` off it still shows them. gc still counts such a change,
+  with its status run under the job's profile, and keeps the worktree.
+  With `[isolation]` off, status in a job's worktree is as before (AB-87,
+  AB-2357).
 
 ## 0.1.35 - 2026-12-22
 
