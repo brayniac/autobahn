@@ -444,11 +444,11 @@ filed only under a category the profile leaves out is then missed; add the
 category to the profile to judge it. The setting is not in the prompt, so
 turning it on or off re-judges nothing, and after it is turned off the next run
 over the same dates judges the pairs it skipped. The pairs of a `--labels` file
-are all judged. Category names are compared exactly, including case, and a run
-warns about each category of a profile that no paper in the database has. The
-progress and papers pages of `serve` ignore the setting: they show skipped
-pairs as not judged, and the progress page counts them in the pairs and time
-left.
+are all judged. Category names are compared exactly, including case. With the
+setting on, a date-range run warns about each category of a profile that no
+paper in the database has. The progress and papers pages of `serve` ignore the
+setting: they show skipped pairs as not judged, and the progress page counts
+them in the pairs and time left.
 
 `--url` defaults to the inference gateway, `http://127.0.0.1:8090/v1`
 (`$RESEARCHER_LLM_URL`); the gateway requires a token, so with that URL and

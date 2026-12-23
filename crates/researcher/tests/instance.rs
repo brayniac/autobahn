@@ -249,7 +249,6 @@ fn the_default_url_is_the_gateway_and_needs_a_token() {
     ));
 }
 
-/// `load_prompts` runs `profile check` on every profile it loads, so
 /// A model server that answers every request with a `none` verdict.
 fn none_server() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -287,7 +286,8 @@ fn none_server() -> String {
 }
 
 /// `[judge] profile_categories` in config.toml reaches the judge: the paper
-/// outside the profile's categories is judged only without it.
+/// outside the profile's categories is judged only without it, and only with
+/// it does the run warn about the profile's categories no paper has.
 #[test]
 fn match_judge_reads_profile_categories_from_the_config() {
     let url = none_server();
@@ -323,7 +323,11 @@ fn match_judge_reads_profile_categories_from_the_config() {
             "--until",
             "2026-12-01",
         ];
-        let out = stdout(&run(&root, &args));
+        let o = run(&root, &args);
+        let warned = String::from_utf8_lossy(&o.stderr)
+            .contains("no paper in the database has this category");
+        assert_eq!(warned, !setting.is_empty(), "{setting:?}");
+        let out = stdout(&o);
         assert!(
             out.starts_with(&format!("judged {judged}: ")),
             "{setting:?}: {out}"
@@ -331,6 +335,7 @@ fn match_judge_reads_profile_categories_from_the_config() {
     }
 }
 
+/// `load_prompts` runs `profile check` on every profile it loads, so
 /// `match judge` and `match eval` refuse a profile that fails the check
 /// before any request and before any label file is read. No server is
 /// needed: the URL is never reached.

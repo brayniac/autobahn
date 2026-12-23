@@ -41,8 +41,9 @@ instance's database and are not in the tree.
 - **Not in the prompt hash.** Verdicts already stored stay valid when the
   setting or a profile's categories change
   (`categories_do_not_change_the_prompt_hash`).
-- **A run warns about a profile category no paper has.** `profile check` tests
-  only the shape of a name, so `cs.os` passes it and would match nothing.
+- **With the setting on, a date-range run warns about a profile category no
+  paper has.** `profile check` tests only the shape of a name, so `cs.os`
+  passes it and would match nothing.
 - **`--labels` runs ignore it.** They judge the pairs a person listed.
 - **A config key, with no flag.** The choice belongs to the machine an instance
   runs on, and the scripts read the instance's `config.toml` already.
@@ -64,8 +65,11 @@ instance's database and are not in the tree.
   other profile's, in neither's, with none) with the setting off and on. It
   checks the requests sent and the count `window_todo` returns. It reads the
   count and not the `runs` row, because a run that ends corrects its total.
+- `a_stopped_runs_total_leaves_out_papers_outside_the_categories` reads the
+  `runs` row of a run that stops, whose total is not corrected.
 - `match_judge_reads_profile_categories_from_the_config` runs the binary with
-  and without the key.
+  and without the key, and checks the warning.
 - Each of these, made on purpose, fails a test: dropping the check in
   `pending`, dropping the clause in `window_todo`, counting only primary
-  categories in either, and passing `false` from `main.rs`.
+  categories in either, passing `false` to `window_todo` from `judge_scope`,
+  dropping the warning, and passing `false` from `main.rs`.

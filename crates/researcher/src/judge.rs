@@ -2149,6 +2149,37 @@ keywords = ["k"]
         assert_eq!(sent_with_categories(&plan).0, ["neither's"]);
     }
 
+    /// A run that stops keeps the total it started with, so this sees the
+    /// setting reach `window_todo`.
+    #[test]
+    fn a_stopped_runs_total_leaves_out_papers_outside_the_categories() {
+        let (base, _) = serve(|_| (200, completion("not json", "stop")));
+        let ids: Vec<String> = (0..12).map(|i| format!("2611.{i:05}")).collect();
+        let papers: Vec<(&str, &str)> = ids.iter().map(|id| (id.as_str(), "T")).collect();
+        let mut db = db_with_papers(&papers);
+        for (i, id) in ids.iter().enumerate() {
+            let category = if i == 0 { "math.CO" } else { "cs.OS" };
+            db.conn
+                .execute(
+                    "INSERT INTO paper_categories (paper_id, category, is_primary)
+                     VALUES (?1, ?2, 1)",
+                    params![id, category],
+                )
+                .unwrap();
+        }
+        let mut plan = window();
+        plan.jobs = 1;
+        plan.profile_categories = true;
+        let prompts = [Prompt::new(&fixed_profile())];
+        let r = run_judge(&mut db, &server(&base), &prompts, &plan).unwrap();
+        assert!(r.stopped);
+        let total: i64 = db
+            .conn
+            .query_row("SELECT total FROM runs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 11);
+    }
+
     #[test]
     fn names_the_profile_categories_no_paper_has() {
         let db = db_with_papers(&[("2611.00001", "A")]);
