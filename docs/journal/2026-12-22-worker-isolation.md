@@ -205,6 +205,47 @@ refused, and found the clone sound. It asked for these fixes:
   work goes to a side branch (`PushPlan::Side`) while the task branch keeps
   the first run's commit.
 
+## Review round 3: a program from the attempt diff outlives the job
+
+The round-3 review (head f9b37ea8) found that the attempt diff, run under
+the profile with `--ignore-submodules=none`, still started git in a nested
+repository. A clean filter there that backgrounds a program left it running
+after the job, with the profile's access: it was in another process group,
+had no `AUTOBAHN_*` variables and was sleeping, so the job-end sweep
+skipped it (AB-2357; the reviewer saw it in 3 of 3 dispatches).
+
+- The diff of a sandboxed job now passes `--ignore-submodules=dirty`
+  (`dispatch::worktree_diff`). That alone did not pass the new test: a
+  `GIT_TRACE` of the dispatch showed the diff's
+  `git add --all --intent-to-add` starting `git status --porcelain=2 -uno`
+  in the submodule, which ran the filter twice. By hand with git 2.54,
+  `git add --all` runs a submodule's clean filter when the submodule's
+  commit is unchanged and a file in it was rewritten, with
+  `-c diff.ignoreSubmodules=dirty` and with `-c submodule.sub.ignore=all`
+  (no `.gitmodules`); `git add` has no `--ignore-submodules` option; with
+  `:(exclude)sub` it ran it never.
+- The supervisor's commit (`Repo::commit_all`) used the same
+  `git add --all`, so the same filter ran before the push when the worker
+  left work for it. Both adds now exclude the submodules in the index in a
+  tree that hides dirty submodules (`Repo::submodule_excludes`), and the
+  commit stages the ones `git diff-files --ignore-submodules=dirty` lists
+  (moved or removed) with a second add, which does not ask a submodule for
+  its status because its commit changed (measured by hand: no filter run,
+  the new pointer staged).
+- Tests: `tests/dispatch.rs`,
+  `a_nested_repositorys_filter_leaves_no_process_after_the_job` (worker
+  commits everything; the diff's half) and
+  `a_nested_repositorys_filter_leaves_no_process_after_the_commit` (worker
+  leaves a moved second submodule and a file; the commit's half, and the
+  moved pointer is pushed). Mutations, each run: the diff's excludes and
+  `dirty` removed, both tests fail with holdout processes left; the
+  commit's excludes removed, the second fails; the second add removed, the
+  second fails on the pointer.
+- Cost: the attempt diff of a sandboxed job leaves out content changes
+  inside submodules. The other option, running the diff's git in its own
+  process group and killing the group, was not taken: a program that calls
+  `setsid` leaves the group.
+
 ## Ruled out
 
 - Re-denying paths in the shared `.git` one by one (design v4/v5): the
@@ -212,6 +253,9 @@ refused, and found the clone sound. It asked for these fixes:
   entries, objects), and object tampering cannot be closed that way.
   Superseded by decision 7. Reopen only if a per-job repository turns out
   to be too slow to create for large repositories.
+- Killing a process group around the attempt diff's git (AB-2357): a
+  program that calls `setsid` escapes it. Reopen if the attempt diff of a
+  sandboxed job must show changes inside submodules.
 - `--ignore-submodules=all` for job trees: hides a moved submodule commit,
   which the supervisor's commit should keep; `dirty` gives the same
   protection, measured above.

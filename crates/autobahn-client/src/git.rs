@@ -266,6 +266,53 @@ impl Repo {
         self
     }
 
+    /// Whether `status` and `diff` here skip changes inside submodules
+    /// ([`JOB_TREE_SUBMODULE_CONFIG`]).
+    fn hides_dirty_submodules(&self) -> bool {
+        self.job_tree && self.hide_dirty_submodules
+    }
+
+    /// Exclude pathspecs for every submodule in the index, when this tree
+    /// skips changes inside submodules; else none. `git add` of a submodule
+    /// whose files changed on disk starts `git status` in it, whatever
+    /// `--ignore-submodules` or config says, and that git reads the
+    /// submodule's config, where a filter can name any program (AB-2357).
+    /// Measured with git 2.54: `git add --all` ran a submodule's clean
+    /// filter once; with these excludes, never.
+    pub(crate) async fn submodule_excludes(&self) -> Result<Vec<String>> {
+        if !self.hides_dirty_submodules() {
+            return Ok(Vec::new());
+        }
+        let out = self.git(&["ls-files", "--stage", "-z"]).await?;
+        Ok(out
+            .split('\0')
+            .filter_map(|e| e.strip_prefix("160000 "))
+            .filter_map(|e| e.split_once('\t'))
+            .map(|(_, path)| format!(":(top,literal,exclude){path}"))
+            .collect())
+    }
+
+    /// Submodules in the index whose commit moved or that are gone from
+    /// the tree, as literal pathspecs. Staging only these does not start
+    /// git in a submodule: git compares the commit first and asks a
+    /// submodule for its status only when the commit is unchanged.
+    async fn moved_submodules(&self) -> Result<Vec<String>> {
+        let out = self
+            .git(&["diff-files", "--ignore-submodules=dirty", "--raw", "-z"])
+            .await?;
+        // `:<mode> <mode> <oid> <oid> <status>\0<path>\0`, repeated.
+        let mut fields = out.split('\0');
+        let mut paths = Vec::new();
+        while let Some(meta) = fields.next() {
+            let Some(path) = fields.next() else { break };
+            let mut modes = meta.trim_start_matches(':').split(' ');
+            if modes.next() == Some("160000") {
+                paths.push(format!(":(top,literal){path}"));
+            }
+        }
+        Ok(paths)
+    }
+
     /// Run git with `core.hooksPath` set to `dir`, whatever the repository's
     /// config says.
     pub fn with_hooks_path(mut self, dir: PathBuf) -> Self {
@@ -617,24 +664,36 @@ impl Repo {
         if !st.tracked_changes && st.untracked.is_empty() && !unstage {
             return Ok(None);
         }
-        let mut add = vec![
-            "add".to_string(),
-            "--all".to_string(),
-            "--".to_string(),
-            ":/".to_string(),
-        ];
         // `git add` exits 1 when an exclude pathspec names an untracked path
         // that git ignores (dispatch's handoff file is in `info/exclude`),
         // and `--all` skips such a path anyway, so its pathspec is left out.
+        let mut excludes = Vec::new();
         for x in exclude {
             // check-ignore takes paths, not pathspecs; git runs at the top
             // of the tree, which `exclude` is relative to.
             if !self.git_ok(&["check-ignore", "--quiet", "--", x]).await {
-                add.push(format!(":(top,literal,exclude){x}"));
+                excludes.push(format!(":(top,literal,exclude){x}"));
             }
         }
+        let mut add = vec!["add".to_string(), "--all".to_string(), "--".to_string()];
+        let mut rest = add.clone();
+        add.push(":/".to_string());
+        add.extend(self.submodule_excludes().await?);
+        add.extend(excludes.iter().cloned());
         self.git(&add.iter().map(String::as_str).collect::<Vec<_>>())
             .await?;
+        // In a tree that skips changes inside submodules, the add above
+        // left them out; a moved or removed one is staged here, which does
+        // not look inside it ([`Repo::submodule_excludes`]).
+        if self.hides_dirty_submodules() {
+            let moved = self.moved_submodules().await?;
+            if !moved.is_empty() {
+                rest.extend(moved);
+                rest.extend(excludes);
+                self.git(&rest.iter().map(String::as_str).collect::<Vec<_>>())
+                    .await?;
+            }
+        }
         for x in exclude {
             let spec = format!(":(top,literal){x}");
             self.git(&[
