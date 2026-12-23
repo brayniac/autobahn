@@ -332,6 +332,19 @@ fn git_under_the_profile() {
         p.job_dir.display()
     ));
     ok("git gc -q --auto");
+    // A name lookup, which goes to mDNSResponder's socket (decision 8), as
+    // git's does before a fetch. This Mac's own `.local` name needs no
+    // network, and only mDNSResponder answers it: `localhost` resolves
+    // with every unix socket denied, so it would not test the allow.
+    let local = Command::new("scutil")
+        .args(["--get", "LocalHostName"])
+        .output()
+        .unwrap();
+    assert!(local.status.success(), "{local:?}");
+    let local = format!("{}.local", String::from_utf8_lossy(&local.stdout).trim());
+    ok(&format!(
+        r#"/usr/bin/perl -MSocket=getaddrinfo -e '($e) = getaddrinfo("{local}", "80"); die "$e\n" if $e'"#
+    ));
     // What it may not: anything in the shared repository's git directory.
     refused(&format!(": >> {common}/config"));
     refused(&format!(": >> {common}/HEAD"));

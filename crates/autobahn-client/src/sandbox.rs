@@ -1646,7 +1646,7 @@ mod tests {
         assert_eq!(local_url_port("http://[::1]:9/", &names), Some(9));
         assert_eq!(local_url_port("http://MAC.local:8081/", &names), Some(8081));
         assert_eq!(local_url_port("https://example.com/", &names), None);
-        assert_eq!(local_url_port("http://delta:7400/", &names), None);
+        assert_eq!(local_url_port("http://otherhost:7400/", &names), None);
         assert_eq!(local_url_port("http://u@h:1@evil/", &names), None);
     }
 

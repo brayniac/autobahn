@@ -144,7 +144,7 @@ finding:
   and a large file).
 - Browser profile directories and `~/.config/claude-guard` are denied; the
   list is documented as not exhaustive; `[isolation] deny_read` adds paths.
-  The tool-specific `.config/interchange` entry is gone.
+  A deny entry for one local tool's config directory is gone.
 - `local_url_port` adds a URL's port only when its host is this Mac.
 - The codex refusal names the setting that turned isolation on.
 - Claude Code honours `CLAUDE_CODE_TMPDIR` (its binary names it in the
