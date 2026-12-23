@@ -242,7 +242,7 @@ fn absolute(p: &Path) -> Result<PathBuf> {
     std::path::absolute(p).with_context(|| format!("making {} absolute", p.display()))
 }
 
-async fn common_dir(repo: &Repo) -> Result<PathBuf> {
+pub(crate) async fn common_dir(repo: &Repo) -> Result<PathBuf> {
     let d = repo
         .git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .await?;

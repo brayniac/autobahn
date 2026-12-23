@@ -7,8 +7,43 @@ package when that version is new.
 
 ## Unreleased
 
+Worker isolation (AB-87), off by default, and an option for researcher to
+judge only the papers in each profile's categories (AB-2348). autobahn-skills
+goes to 0.4.18.
+
+### Upgrading from 0.1.35
+
+- Clients of 0.1.35 and earlier refuse a client.toml that has
+  `[isolation]`. Upgrade every client that reads the file, and restart the
+  sessions and the service that use it, before adding it.
+- autobahn-skills 0.4.18 changes the delegate skill's text only. Update it
+  as under "Upgrading from 0.1.34" below.
+
 ### Added
 
+- autobahn-client: `[isolation] enabled = true` in client.toml runs each
+  dispatched worker under a macOS Seatbelt profile (`sandbox-exec`), in a
+  git repository of its own that borrows the shared repository's objects
+  read-only. The worker cannot read gcloud, aws, gh, ssh, gpg, keychain,
+  token or browser profile files, or paths in `[isolation] deny_read`;
+  cannot write under the home directory, Homebrew or Claude Code's scratch
+  directory outside its job directory, or anywhere in the shared
+  repository; cannot change its own repository's git config or hooks;
+  cannot connect to a unix socket outside its job directory other than the
+  client's refusal socket and the system's DNS and syslog sockets, or to a
+  TCP service on this Mac other than a local autobahn server and gateway;
+  and `gcloud`, `aws` and `gh` are refused and named in
+  the job's warnings. A self-test runs before each such dispatch and
+  refuses it on failure. Off by default, so upgrading changes no worker.
+  With it on, a Claude Code worker needs `CLAUDE_CODE_OAUTH_TOKEN` through
+  `set_env_from_file` from a file only its owner can read; every worker
+  gets its own `CARGO_HOME`, sccache cache and `TMPDIR` (its first build
+  downloads its crates); `git config` and `git remote add` fail in the
+  worker; `ps` does not run; and a codex worker is refused. Grants per
+  worker or project add readable files and local ports. The deny list is
+  not exhaustive. See docs/design.md, "Worker isolation" (AB-87).
+- autobahn-skills 0.4.18: the delegate skill says what a dispatched worker
+  can reach with `[isolation]` off and on (AB-87).
 - researcher: `profile_categories = true` under `[judge]` in an instance's
   `config.toml` makes `match judge` skip a paper for a profile when the paper
   is in none of the profile's `categories`, primary or cross-listed. It is off
@@ -16,6 +51,20 @@ package when that version is new.
   0.9.8 and older refuse a `config.toml` with this key, so remove it before
   going back. The pages of `serve` ignore the setting: they show skipped pairs
   as not judged and count them in the pairs and time left (AB-2348).
+
+### Changed
+
+- autobahn-client: git commands the client runs in a job's worktree (the
+  supervisor's commit and status, the attempt diff, gc, `complete`) run with
+  `core.fsmonitor=false`, no submodule recursion and no replace refs
+  (`GIT_NO_REPLACE_OBJECTS`), so a repository a worker nests in its tree
+  cannot make them run a program and a `refs/replace` ref cannot change the
+  history they check. With `[isolation]` on, they also skip changes inside a
+  submodule (`--ignore-submodules=dirty`): such a change no longer stops the
+  supervisor's commit, and a moved submodule commit is still committed. gc
+  still counts such a change, with its status run under the job's profile,
+  and keeps the worktree. With `[isolation]` off, status in a job's
+  worktree is as before (AB-87).
 
 ## 0.1.35 - 2026-12-22
 

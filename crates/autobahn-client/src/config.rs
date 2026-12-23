@@ -155,6 +155,127 @@ pub struct Config {
     /// a worker's table replaces it for that worker. A client.toml with
     /// this key is refused by clients from before it was added.
     pub autobahn_mcp_servers: Option<Vec<String>>,
+    /// Running workers under the Seatbelt profile (docs/design.md, "Worker
+    /// isolation"; AB-87). Off by default. A client.toml with this table is
+    /// refused by clients from before it was added.
+    #[serde(default)]
+    pub isolation: IsolationConfig,
+}
+
+/// The `[isolation]` table: whether dispatched workers run under the
+/// sandbox profile, and what each project or worker is granted.
+///
+/// ```toml
+/// [isolation]
+/// enabled = true
+/// deny_read = ["~/.config/some-tool"]
+///
+/// [isolation.workers.codex]
+/// enabled = false
+///
+/// [isolation.projects.INFRA]
+/// read = ["~/.ssh/rack-key"]
+/// ports = [9000]
+/// ```
+///
+/// For a job, the project's entry wins over the worker's, which wins over
+/// the table's own `enabled`; `read` and `ports` add up.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct IsolationConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Files and directories a sandboxed worker may neither read nor
+    /// write, added to the built-in list (docs/design.md, "Worker
+    /// isolation"). A leading `~/` is the home directory.
+    #[serde(default)]
+    pub deny_read: Vec<PathBuf>,
+    /// Per worker name.
+    #[serde(default)]
+    pub workers: BTreeMap<String, IsolationGrant>,
+    /// Per project key.
+    #[serde(default)]
+    pub projects: BTreeMap<String, IsolationGrant>,
+}
+
+/// One `[isolation.workers.<name>]` or `[isolation.projects.<KEY>]` table.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct IsolationGrant {
+    /// Replaces `[isolation] enabled` for this worker or project.
+    pub enabled: Option<bool>,
+    /// Files the worker may read in spite of the credential denies (a rack
+    /// ssh key, never an agent socket). A leading `~/` is the home
+    /// directory.
+    #[serde(default)]
+    pub read: Vec<PathBuf>,
+    /// Ports on this Mac the worker may connect to, in addition to the
+    /// server's and the gateway's.
+    #[serde(default)]
+    pub ports: Vec<u16>,
+}
+
+/// What [`IsolationConfig::for_job`] decides for one job.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JobIsolation {
+    pub read: Vec<PathBuf>,
+    pub ports: Vec<u16>,
+    /// `[isolation] deny_read`.
+    pub deny: Vec<PathBuf>,
+}
+
+impl IsolationConfig {
+    /// Whether a job of `worker` (whose agent is `agent`) on `project` runs
+    /// sandboxed, and with what grants. `Ok(None)`: not sandboxed. `Err`:
+    /// isolation was asked for and cannot be given; the dispatch is refused.
+    ///
+    /// A codex worker is refused: it is not known whether codex rotates its
+    /// refresh token, so a per-job copy of its login might invalidate the
+    /// owner's (design doc, 3h). The refusal names the setting that turned
+    /// isolation on for the job, which is the one to set to `false` to run
+    /// it unsandboxed.
+    pub fn for_job(
+        &self,
+        worker: &str,
+        agent: &str,
+        project: &str,
+    ) -> Result<Option<JobIsolation>> {
+        let w = self.workers.get(worker);
+        let p = self.projects.get(project);
+        let (enabled, setting) = if let Some(e) = p.and_then(|g| g.enabled) {
+            (e, format!("[isolation.projects.{project}] enabled"))
+        } else if let Some(e) = w.and_then(|g| g.enabled) {
+            (e, format!("[isolation.workers.{worker}] enabled"))
+        } else {
+            (self.enabled, "[isolation] enabled".to_string())
+        };
+        if !enabled {
+            return Ok(None);
+        }
+        if agent == "codex" {
+            // Only the table's own setting can also be overridden per worker.
+            let alt = match setting.as_str() {
+                "[isolation] enabled" => {
+                    format!(" (or [isolation.workers.{worker}] enabled = false)")
+                }
+                _ => String::new(),
+            };
+            bail!(
+                "worker {worker} is a codex worker, which cannot run sandboxed yet (whether codex \
+                 rotates its refresh token is not known); {setting} = true turned isolation on \
+                 for this job, so set {setting} = false{alt} to run it without the sandbox"
+            );
+        }
+        let mut out = JobIsolation {
+            deny: self.deny_read.clone(),
+            ..Default::default()
+        };
+        for g in [w, p].into_iter().flatten() {
+            out.read.extend(g.read.iter().cloned());
+            out.ports.extend(g.ports.iter().copied());
+        }
+        Ok(Some(out))
+    }
 }
 
 /// One `[roles.<role>]` table. `dispatch` with that role mints the job's two
@@ -1483,6 +1604,56 @@ mod tests {
         assert_eq!(of(top, ""), ["work-tracker"]);
         assert_eq!(of(top, own), ["other"]);
         assert_eq!(of("", own), ["other"]);
+    }
+
+    #[test]
+    fn isolation_for_job() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.isolation.for_job("w", "claude", "AB").unwrap(), None);
+        let cfg: Config = toml::from_str(
+            r#"
+            [isolation]
+            enabled = true
+            [isolation.workers.w]
+            ports = [9000]
+            [isolation.workers.off]
+            enabled = false
+            [isolation.projects.INFRA]
+            read = ["/k"]
+            [isolation.projects.OPEN]
+            enabled = false
+            "#,
+        )
+        .unwrap();
+        let i = &cfg.isolation;
+        let got = i.for_job("w", "claude", "INFRA").unwrap().unwrap();
+        assert_eq!(got.ports, [9000]);
+        assert_eq!(got.read, [PathBuf::from("/k")]);
+        assert_eq!(i.for_job("off", "claude", "AB").unwrap(), None);
+        // The project's entry wins over the worker's.
+        assert_eq!(i.for_job("w", "claude", "OPEN").unwrap(), None);
+        // A project entry without `enabled` leaves the worker's in force.
+        assert_eq!(i.for_job("off", "claude", "INFRA").unwrap(), None);
+        let e = i.for_job("cx", "codex", "AB").unwrap_err().to_string();
+        assert!(e.contains("[isolation] enabled = false"), "{e}");
+        assert!(e.contains("[isolation.workers.cx] enabled = false"), "{e}");
+        // A project that turns isolation on wins over the worker's entry, so
+        // the refusal names the project's setting only.
+        let cfg: Config = toml::from_str(
+            "[isolation.workers.cx]\nenabled = false\n[isolation.projects.P]\nenabled = true\n",
+        )
+        .unwrap();
+        let e = cfg
+            .isolation
+            .for_job("cx", "codex", "P")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("set [isolation.projects.P] enabled = false to"),
+            "{e}"
+        );
+        assert!(!e.contains("isolation.workers"), "{e}");
+        assert!(toml::from_str::<Config>("[isolation]\nenable = true\n").is_err());
     }
 
     #[test]

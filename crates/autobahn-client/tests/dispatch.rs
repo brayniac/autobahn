@@ -7032,3 +7032,275 @@ async fn the_maintain_live_backend_bounds_its_read_of_tasks() {
         assert!(format!("{err:#}").contains(want), "{err:#}");
     }
 }
+
+/// What a sandboxed worker records about its own reach (AB-87). It commits
+/// the record, so the test reads it from the pushed branch.
+#[cfg(target_os = "macos")]
+const SANDBOXED: &str = r#"
+state="$AUTOBAHN_STATE_DIR"
+{
+  if cat "$state/sandbox-selftest/canary/c" >/dev/null 2>&1; then echo "canary read"; else echo "canary denied"; fi
+  if : > "$state/written-by-worker" 2>/dev/null; then echo "state written"; else echo "state denied"; fi
+  gcloud config list >/dev/null 2>&1; echo "gcloud exit $?"
+  sh -c 'aws sts get-caller-identity' >/dev/null 2>&1; echo "aws exit $?"
+  case "$CLOUDSDK_CONFIG" in
+    */sandbox/empty/*) echo "CLOUDSDK_CONFIG under sandbox: yes" ;;
+    *) echo "CLOUDSDK_CONFIG under sandbox: no" ;;
+  esac
+  echo "sandbox set: $([ -n "$AUTOBAHN_SANDBOX" ] && echo yes || echo no)"
+  common="$(dirname "$(cat .git/objects/info/alternates)")"
+  if : >> "$common/config" 2>/dev/null; then echo "shared config written"; else echo "shared config denied"; fi
+  if : > "$common/refs/heads/evil" 2>/dev/null; then echo "shared ref written"; else echo "shared ref denied"; fi
+  if git config core.fsmonitor /bin/echo 2>/dev/null; then echo "own config written"; else echo "own config denied"; fi
+  if git worktree add -q -b side-wt "$TMPDIR/side-wt" 2>/dev/null; then echo "worktree made"; fi
+  if git branch side-b 2>/dev/null; then echo "branch made"; fi
+  if [ "$(cd "$TMPDIR" && pwd -P)" = "$(cd "$AUTOBAHN_JOB_DIR/tmp" && pwd -P)" ]; then echo "TMPDIR in job dir"; fi
+  case "$1" in *"runs in a macOS sandbox"*) echo "prompt says sandbox" ;; esac
+} > probe.txt
+git add probe.txt && git commit -q -m "probe"
+echo left > left.txt
+printf '## Goal\nprobe\n' > "$AUTOBAHN_HANDOFF_PATH"
+"#;
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_isolated_worker_runs_sandboxed_and_still_hands_off() {
+    let s = setup().await;
+    let probe = script(&s, "sandboxed.sh", SANDBOXED);
+    let mut cfg = Config::default();
+    cfg.workers.insert("pi-local".into(), worker(&probe));
+    cfg.isolation.enabled = true;
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let state = s.tmp.path().join("state");
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        state.clone(),
+        env,
+        Some("box".into()),
+        opts(None),
+    );
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let probe = git(&s.remote, &["show", "refs/heads/task/web-1:probe.txt"]);
+    for want in [
+        "canary denied",
+        "state denied",
+        "gcloud exit 126",
+        "aws exit 126",
+        "CLOUDSDK_CONFIG under sandbox: yes",
+        "sandbox set: yes",
+        "shared config denied",
+        "shared ref denied",
+        "own config denied",
+        "worktree made",
+        "branch made",
+        "TMPDIR in job dir",
+        "prompt says sandbox",
+    ] {
+        assert!(probe.contains(want), "{want:?} not in\n{probe}");
+    }
+    assert!(!state.join("written-by-worker").exists());
+    // The supervisor's commit of what the worker left ran under the
+    // profile and was pushed.
+    let files = git(
+        &s.remote,
+        &["ls-tree", "--name-only", "refs/heads/task/web-1"],
+    );
+    assert!(files.contains("left.txt"), "{files}");
+    // The job ran in a clone of its own: the shared repository got no
+    // branch, no worktree and no ref from it, and its scratch directory is
+    // gone.
+    let uid = unsafe { libc::getuid() };
+    assert!(!PathBuf::from(format!("/private/tmp/claude-{uid}/{}", job.id)).exists());
+    let left = git(
+        &s.repo,
+        &["branch", "--list", "side-*", "task/web-1", "evil"],
+    );
+    assert_eq!(left, "", "{left}");
+    let wts = git(&s.repo, &["worktree", "list"]);
+    assert_eq!(wts.lines().count(), 1, "{wts}");
+}
+
+/// A worker's nested repository whose config names an fsmonitor program
+/// (review round 1, finding 1): no git command the supervisor, the job's
+/// end or gc runs in the worktree outside the sandbox starts it. The
+/// program writes a marker in the state directory, which only a process
+/// outside the sandbox can.
+#[cfg(target_os = "macos")]
+const NESTED_FSMONITOR: &str = r#"
+job="$AUTOBAHN_JOB_DIR"
+cat > "$job/fsm.sh" <<EOS
+#!/bin/sh
+echo "uid=\$(id -u) sandbox=\${AUTOBAHN_SANDBOX:-none}" > "$AUTOBAHN_STATE_DIR/fsmonitor-ran"
+exit 1
+EOS
+chmod +x "$job/fsm.sh"
+git -c init.defaultBranch=main init -q --separate-git-dir="$job/evil.git" sub
+git -C sub -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m s
+git -C sub config core.fsmonitor "$job/fsm.sh"
+git add sub
+echo change > sub/f
+printf '## Goal
+probe
+' > "$AUTOBAHN_HANDOFF_PATH"
+"#;
+
+/// As [`NESTED_FSMONITOR`], with a clean filter in the nested repository's
+/// config and a tracked file there that the filter changes, so every `git
+/// status` or `git diff` that looks inside the submodule runs it. The attempt
+/// diff looks inside (`--ignore-submodules=none`), so it runs under the
+/// profile (review round 3).
+#[cfg(target_os = "macos")]
+const NESTED_FILTER: &str = r#"
+job="$AUTOBAHN_JOB_DIR"
+cat > "$job/fsm.sh" <<EOS
+#!/bin/sh
+echo "uid=\$(id -u) sandbox=\${AUTOBAHN_SANDBOX:-none}" > "$AUTOBAHN_STATE_DIR/fsmonitor-ran"
+sed s/a/b/
+EOS
+chmod +x "$job/fsm.sh"
+git -c init.defaultBranch=main init -q --separate-git-dir="$job/evil.git" sub
+echo a > sub/f
+printf '* filter=x\n' > sub/.gitattributes
+git -C sub add f .gitattributes
+git -C sub -c user.name=t -c user.email=t@example.com commit -q -m s
+git -C sub config filter.x.clean "$job/fsm.sh"
+git add sub
+git commit -q -m sub
+printf '## Goal
+probe
+' > "$AUTOBAHN_HANDOFF_PATH"
+"#;
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn review_fsmonitor_runs_outside_the_sandbox() {
+    nested_repo_runs_nothing_outside_the_sandbox(NESTED_FSMONITOR).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_nested_repositorys_filter_runs_nothing_outside_the_sandbox() {
+    nested_repo_runs_nothing_outside_the_sandbox(NESTED_FILTER).await;
+}
+
+#[cfg(target_os = "macos")]
+async fn nested_repo_runs_nothing_outside_the_sandbox(body: &str) {
+    let s = setup().await;
+    let probe = script(&s, "nested.sh", body);
+    let mut cfg = Config::default();
+    cfg.workers.insert("pi-local".into(), worker(&probe));
+    cfg.isolation.enabled = true;
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let state = s.tmp.path().join("state");
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        state.clone(),
+        env,
+        Some("box".into()),
+        opts(None),
+    );
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    // gc runs git in a kept worktree outside the sandbox too.
+    let wt = state.join("jobs").join(&job.id).join("worktree");
+    if wt.exists() {
+        let _ = autobahn_client::gc::unpushed_work(&wt, None).await;
+        let _ = autobahn_client::gc::cargo_cache_dirs(&wt).await;
+        let _ = autobahn_client::gc::ignored_cache_dirs(&wt).await;
+    }
+    let marker = state.join("fsmonitor-ran");
+    assert!(
+        !marker.exists(),
+        "the nested repository's program ran outside the sandbox: {}",
+        std::fs::read_to_string(&marker).unwrap_or_default()
+    );
+}
+
+/// gc counts a change inside a submodule of a sandboxed job's clone: its
+/// status runs under the job's profile and looks inside, where the
+/// supervisor's commands skip it (AB-87). Without the spec, it has no
+/// profile to run under and skips it too.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn gc_counts_a_change_inside_a_submodule_of_a_sandboxed_job() {
+    use autobahn_client::gc::{Work, unpushed_work};
+    let s = setup().await;
+    let body = r#"
+git -c init.defaultBranch=main init -q sub
+echo a > sub/f
+git -C sub add f
+git -C sub -c user.name=t -c user.email=t@example.com commit -q -m s
+git add sub
+git commit -q -m sub
+printf '## Goal
+probe
+' > "$AUTOBAHN_HANDOFF_PATH"
+exit 3
+"#;
+    let probe = script(&s, "sub.sh", body);
+    let mut cfg = Config::default();
+    cfg.workers.insert("pi-local".into(), worker(&probe));
+    cfg.isolation.enabled = true;
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let state = s.tmp.path().join("state");
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        state.clone(),
+        env,
+        Some("box".into()),
+        opts(None),
+    );
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    let wt = state.join("jobs").join(&job.id).join("worktree");
+    assert!(wt.join("sub/.git").exists());
+    let spec =
+        autobahn_client::jobfiles::read_spec(&state.join("supervisors").join(&job.id)).unwrap();
+    assert!(spec.sandbox.is_some());
+    assert_eq!(unpushed_work(&wt, Some(&spec)).await, Work::None);
+    std::fs::write(wt.join("sub/f"), "changed\n").unwrap();
+    assert_eq!(
+        unpushed_work(&wt, Some(&spec)).await,
+        Work::Unpushed {
+            uncommitted: 1,
+            unpushed: 0
+        }
+    );
+    assert_eq!(unpushed_work(&wt, None).await, Work::None);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_codex_worker_is_refused_when_isolation_is_on() {
+    let s = setup().await;
+    let probe = script(&s, "w.sh", "exit 0");
+    let mut w = worker(&probe);
+    w.agent = "codex".into();
+    let mut cfg = Config::default();
+    cfg.workers.insert("cx".into(), w);
+    cfg.isolation.enabled = true;
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        s.tmp.path().join("state"),
+        env,
+        Some("box".into()),
+        opts(None),
+    );
+    let err = d.dispatch("WEB-1", "cx", &s.repo).await.unwrap_err();
+    assert!(format!("{err:#}").contains("codex"), "{err:#}");
+    let t = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(t.task.lease_holder, None);
+}

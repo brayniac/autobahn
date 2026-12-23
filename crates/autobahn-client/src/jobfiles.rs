@@ -579,6 +579,11 @@ pub struct Spec {
     /// `unsupported`, `error`), or `None` when no fetch was made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_fetch_status: Option<autobahn_types::memory::MemoryFetchStatus>,
+    /// The worker's sandbox (AB-87; docs/design.md, "Worker isolation"),
+    /// when `[isolation]` applied to the job. `None` on a job without one
+    /// and on a spec from before AB-87.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<crate::sandbox::SandboxSpec>,
 }
 
 fn is_default_push(p: &PushConfig) -> bool {
@@ -659,6 +664,7 @@ impl Spec {
             delivered_memories: Vec::new(),
             memory_arm: None,
             memory_fetch_status: None,
+            sandbox: None,
         }
     }
 
@@ -900,7 +906,7 @@ pub fn read_spec(ctl: &Path) -> Result<Spec> {
 
 /// An `extend_job` request: keep the worker running until at least
 /// `until_ms` (ms since the epoch), within its `max_minutes` cap.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtendRequest {
     pub until_ms: u64,
 }
@@ -927,9 +933,16 @@ pub fn request_extend(ctl: &Path, req: ExtendRequest) -> Result<PathBuf> {
     Ok(p)
 }
 
+/// The most an `extend_job` request file is read of. A request is a few
+/// dozen bytes of JSON.
+pub const MAX_EXTEND_BYTES: u64 = 64 * 1024;
+
 /// Every `extend_job` request file in `ctl` and what it asks for; `None`
-/// for a file that does not parse. The caller removes each file once it
-/// has recorded the result.
+/// for a file that does not parse, or is not a regular file. A sandboxed
+/// worker may create these files (AB-87), so each is opened without
+/// following a symlink or blocking on a FIFO, and read up to
+/// [`MAX_EXTEND_BYTES`]. The caller removes each file once it has recorded
+/// the result.
 pub fn read_extend_requests(ctl: &Path) -> Vec<(PathBuf, Option<ExtendRequest>)> {
     let Ok(entries) = std::fs::read_dir(ctl) else {
         return Vec::new();
@@ -939,8 +952,8 @@ pub fn read_extend_requests(ctl: &Path) -> Vec<(PathBuf, Option<ExtendRequest>)>
         .filter(|e| e.file_name().to_string_lossy().starts_with(EXTEND_PREFIX))
         .map(|e| {
             let p = e.path();
-            let r = std::fs::read(&p)
-                .ok()
+            let r = crate::dispatch::read_regular_limited(&p, MAX_EXTEND_BYTES + 1)
+                .filter(|b| b.len() as u64 <= MAX_EXTEND_BYTES)
                 .and_then(|b| serde_json::from_slice::<ExtendRequest>(&b).ok());
             (p, r)
         })
@@ -973,6 +986,41 @@ pub fn clean_stale_state_tmp(ctl: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A FIFO, a symlink or an oversized file at an `extend.*` name does
+    /// not block or get followed; each reads as `None` (AB-87, a sandboxed
+    /// worker can create these names).
+    #[test]
+    fn extend_requests_skip_fifos_symlinks_and_large_files() {
+        let d = tmpdir();
+        let ok = request_extend(&d, ExtendRequest { until_ms: 7 }).unwrap();
+        let fifo = d.join("extend.fifo");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let target = d.join("target.json");
+        std::fs::write(&target, "{\"until_ms\":9}").unwrap();
+        std::os::unix::fs::symlink(&target, d.join("extend.link")).unwrap();
+        let big = format!(
+            "{{\"until_ms\":1{}}}",
+            " ".repeat(MAX_EXTEND_BYTES as usize)
+        );
+        std::fs::write(d.join("extend.big"), big).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dd = d.clone();
+        std::thread::spawn(move || tx.send(read_extend_requests(&dd)).unwrap());
+        let got = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("reading the requests blocked");
+        assert_eq!(got.len(), 4, "{got:?}");
+        for (p, r) in got {
+            match p == ok {
+                true => assert_eq!(r, Some(ExtendRequest { until_ms: 7 })),
+                false => assert_eq!(r, None, "{}", p.display()),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     const V1_EXTRA: &str = include_str!("../tests/fixtures/state-v1-extra.json");
     const V5: &str = include_str!("../tests/fixtures/state-v5.json");

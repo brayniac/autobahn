@@ -1135,8 +1135,8 @@ async fn check_pushed(
     commit: &str,
     delays: &[Duration],
 ) -> PushCheck {
-    let repo = match Repo::open(worktree).await {
-        Ok(r) => r.without_billing_env().with_hooks_path(hooks.to_path_buf()),
+    let repo = match Repo::open_job_tree(worktree).await {
+        Ok(r) => r.with_hooks_path(hooks.to_path_buf()),
         Err(_) => return PushCheck::Failed,
     };
     let refname = format!("refs/heads/{}", target.remote_branch);
@@ -1174,6 +1174,11 @@ async fn failed_start_cleanup(repo_root: &Path, worktree: &Path, branch: &str) -
         return Ok(());
     }
     let repo = Repo::open(repo_root).await?;
+    // A sandboxed job's clone holds its branch and config; the shared
+    // repository has neither (AB-87).
+    if dispatch::is_own_clone(worktree) {
+        return dispatch::remove_worktree_parts(&repo, worktree, "").await;
+    }
     // `git worktree add -b` makes the branch and the worktree together. With
     // no worktree, a branch of that name is not the job's: a queued job's
     // start fails when someone created the branch after dispatch chose the
@@ -1346,6 +1351,11 @@ impl Sup {
 
     fn worktree(&self) -> &Path {
         &self.spec.worktree
+    }
+
+    /// The job's Seatbelt profile text, for a sandboxed job.
+    fn profile(&self) -> Option<&str> {
+        self.spec.sandbox.as_ref().map(|sb| sb.profile.as_str())
     }
 
     fn hooks_dir(&self) -> PathBuf {
@@ -2524,9 +2534,102 @@ async fn add_job_worktree(
     Ok(())
 }
 
-/// The preparation the supervisor makes in `starting`: the worktree, the
-/// branch config, the push target, the base commit, the snapshot and the
-/// log files.
+/// A sandboxed job's own git directory (AB-87, decision 7): a repository
+/// at `wt` whose objects come from the shared repository's through
+/// `objects/info/alternates`, with the remote's URLs, the remote-tracking
+/// refs and tags copied in, and the job's branch checked out at `base_rev`.
+/// Nothing in the shared repository is changed: the job's branch, its
+/// config and its record exist only in the clone. The profile denies the
+/// worker writes to the clone's config, hooks and alternates, which the
+/// supervisor's git outside the sandbox reads.
+async fn add_job_clone(
+    repo: &Repo,
+    branch: &str,
+    remote: &str,
+    remote_branch: &str,
+    wt: &str,
+    base_rev: &str,
+) -> Result<()> {
+    let base = repo
+        .git(&["rev-parse", "--verify", &format!("{base_rev}^{{commit}}")])
+        .await?;
+    let common = repo
+        .git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .await?;
+    let objects = Path::new(common.trim()).join("objects");
+    repo.git(&["init", "--quiet", "--template=", wt]).await?;
+    let job = Repo::open_job_tree(Path::new(wt)).await?;
+    let git_dir = Path::new(wt).join(".git");
+    std::fs::create_dir_all(git_dir.join("objects/info"))?;
+    std::fs::write(
+        git_dir.join("objects/info/alternates"),
+        format!("{}\n", objects.display()),
+    )?;
+    if !remote.is_empty() {
+        let url = repo.git(&["remote", "get-url", remote]).await?;
+        job.git(&["config", &format!("remote.{remote}.url"), &url])
+            .await?;
+        for p in repo
+            .git(&["remote", "get-url", "--push", "--all", remote])
+            .await?
+            .lines()
+            .filter(|p| *p != url)
+        {
+            job.git(&["config", "--add", &format!("remote.{remote}.pushurl"), p])
+                .await?;
+        }
+        job.git(&[
+            "config",
+            &format!("remote.{remote}.fetch"),
+            &format!("+refs/heads/*:refs/remotes/{remote}/*"),
+        ])
+        .await?;
+        // A transport the shared repository's own config sets is kept, so
+        // the push target reads the same here as there.
+        let t = repo.push_transport(remote).await?;
+        if let Some(v) = t.ssh_command.filter(|v| v.in_repository()) {
+            job.git(&["config", "core.sshCommand", &v.value]).await?;
+        }
+        if let Some(v) = t.receive_pack.filter(|v| v.in_repository()) {
+            job.git(&["config", &format!("remote.{remote}.receivepack"), &v.value])
+                .await?;
+        }
+        // The remote-tracking refs and tags, from the shared repository;
+        // its objects are already reachable, so nothing is copied.
+        let src = repo.root.to_str().context("repository path is not UTF-8")?;
+        job.git(&[
+            "fetch",
+            "--quiet",
+            "--no-write-fetch-head",
+            "--",
+            src,
+            &format!("+refs/remotes/{remote}/*:refs/remotes/{remote}/*"),
+            "+refs/tags/*:refs/tags/*",
+        ])
+        .await?;
+    }
+    // The worker cannot write the config, so a `git switch -c x origin/y`
+    // must not try to set an upstream.
+    job.git(&["config", "branch.autoSetupMerge", "false"])
+        .await?;
+    job.git(&["checkout", "--quiet", "-b", branch, base.trim()])
+        .await?;
+    if !remote.is_empty() {
+        job.git(&["config", &format!("branch.{branch}.remote"), remote])
+            .await?;
+        job.git(&[
+            "config",
+            &format!("branch.{branch}.merge"),
+            &format!("refs/heads/{remote_branch}"),
+        ])
+        .await?;
+    }
+    Ok(())
+}
+
+/// The preparation the supervisor makes in `starting`: the worktree (a
+/// clone of its own for a sandboxed job), the branch config, the push
+/// target, the base commit, the snapshot and the log files.
 async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
     let spec = &sup.spec;
     let repo = Repo::open(&spec.repo_root).await?;
@@ -2534,22 +2637,23 @@ async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
         .worktree
         .to_str()
         .context("worktree path is not UTF-8")?;
-    add_job_worktree(
-        &repo,
+    let (b, r, rb, base) = (
         &spec.branch,
         &spec.remote,
         &spec.remote_branch,
-        wt,
         &spec.base_rev,
-    )
-    .await?;
+    );
+    match spec.sandbox.is_some() {
+        true => add_job_clone(&repo, b, r, rb, wt, base).await?,
+        false => add_job_worktree(&repo, b, r, rb, wt, base).await?,
+    }
     // Read the push target in the job's worktree, where the push and its URL
     // check run. With `extensions.worktreeConfig` the two worktrees can
     // resolve a remote differently: `git worktree add` copies
     // `config.worktree`, but a relative `include.path` in the copy resolves
     // against the new worktree's git directory. Reading here in `repo_root`
     // and at finish in the job's worktree would then refuse every dispatch.
-    let job_repo = Repo::open(&spec.worktree).await?;
+    let job_repo = Repo::open_job_tree(&spec.worktree).await?;
     let push_target = job_repo.push_target(&spec.branch).await?;
     // A `no_push` job pushes nothing, so nothing it reads here can redirect
     // a push.
@@ -2601,7 +2705,11 @@ async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
     };
     // Before the snapshot, so this job does not report its own line as a
     // change to `info/exclude`.
-    let exclude_warning = shared_state::exclude_handoff_file(&repo)
+    let exclude_repo = match spec.sandbox.is_some() {
+        true => &job_repo,
+        false => &repo,
+    };
+    let exclude_warning = shared_state::exclude_handoff_file(exclude_repo)
         .await
         .err()
         .map(|e| {
@@ -2699,6 +2807,10 @@ async fn start_stage(
         }
     };
     sup.pause_point("before_gate").await?;
+    // The refusal shims of a sandboxed worker report here (AB-87).
+    if let Some(sb) = &sup.spec.sandbox {
+        tokio::spawn(crate::sandbox::serve_refusals(sb.clone(), sup.ctl.clone()));
+    }
     if sup.cancel_requested() {
         failed_start(sup, End::Canceled, "canceled".into()).await?;
         return Ok(Next::Ended);
@@ -3850,7 +3962,13 @@ async fn stop(
         let diff = if blocked.is_some() {
             None
         } else {
-            dispatch::worktree_diff(sup.worktree(), &sup.hooks_dir(), &job.base_commit).await
+            dispatch::worktree_diff(
+                sup.worktree(),
+                &sup.hooks_dir(),
+                &job.base_commit,
+                sup.profile(),
+            )
+            .await
         };
         let key = format!("{}-{}", sup.id, now_nanos());
         let (attempt, notes) = sup.new_attempt(&job, &fi, code, None, diff, key);
@@ -3921,10 +4039,10 @@ async fn push_side_branch(
     side: &str,
 ) -> std::result::Result<String, (Option<String>, anyhow::Error)> {
     let r: Result<Repo> = async {
-        Ok(Repo::open(sup.worktree())
+        let repo = Repo::open_job_tree(sup.worktree())
             .await?
-            .without_billing_env()
-            .with_hooks_path(sup.hooks_dir()))
+            .with_hooks_path(sup.hooks_dir());
+        Ok(repo.for_job(sup.profile()))
     }
     .await;
     let repo = r.map_err(|e| (None, e))?;
@@ -4479,6 +4597,7 @@ async fn finish_job(
                 &base_commit,
                 &side_branch_name(&target, &sup.id),
                 !sup.spec.no_push,
+                sup.spec.sandbox.as_ref().map(|s| s.profile.as_str()),
                 &fhooks,
             )
             .await
@@ -4576,7 +4695,13 @@ async fn finish_job(
     let diff = if sup.git_blocked.load(std::sync::atomic::Ordering::Relaxed) {
         None
     } else {
-        dispatch::worktree_diff(sup.worktree(), &sup.hooks_dir(), &st.job.base_commit).await
+        dispatch::worktree_diff(
+            sup.worktree(),
+            &sup.hooks_dir(),
+            &st.job.base_commit,
+            sup.profile(),
+        )
+        .await
     };
     let key = format!("{}-{}", sup.id, now_nanos());
     let (attempt, notes) = sup.new_attempt(
@@ -4906,6 +5031,10 @@ async fn job_end_cleanup(sup: &Sup) -> Vec<String> {
         .filter(|i| i.action == gc::Action::Kept)
         .map(|i| format!("{}: {}", i.path.display(), i.reason))
         .collect();
+    if let Some(sb) = &sup.spec.sandbox {
+        notes.extend(crate::sandbox::refusals_warning(&sup.ctl));
+        notes.extend(crate::sandbox::cleanup_job(sb));
+    }
     let freed: u64 = items
         .iter()
         .filter(|i| i.action == gc::Action::Removed)
@@ -4972,7 +5101,7 @@ async fn forget_group_branch(sup: &Sup) -> Option<String> {
                 bail!("its tip {t} was not pushed");
             }
             if spec.worktree.exists() {
-                let wt = Repo::open(&spec.worktree).await?;
+                let wt = Repo::open_job_tree(&spec.worktree).await?;
                 if wt.branch().await.ok().as_deref() == Some(spec.branch.as_str()) {
                     // Detaches HEAD without touching the files.
                     wt.git(&["update-ref", "--no-deref", "HEAD", t]).await?;
@@ -6154,7 +6283,13 @@ async fn recover_stopping(
             let diff = if blocked.is_some() {
                 None
             } else {
-                dispatch::worktree_diff(sup.worktree(), &sup.hooks_dir(), &st.job.base_commit).await
+                dispatch::worktree_diff(
+                    sup.worktree(),
+                    &sup.hooks_dir(),
+                    &st.job.base_commit,
+                    sup.profile(),
+                )
+                .await
             };
             let (attempt, notes) = sup.new_attempt(
                 &st.job,
@@ -6190,7 +6325,7 @@ fn after_worker_limit_note(ctl: &Path) -> Option<String> {
 }
 
 async fn worktree_head(worktree: &Path) -> Option<String> {
-    Repo::open(worktree).await.ok()?.head().await.ok()
+    Repo::open_job_tree(worktree).await.ok()?.head().await.ok()
 }
 
 /// Resume the pending attempt in the control directory.
@@ -6232,6 +6367,7 @@ fn build_recovered_attempt(sup: &mut Sup, id: &str) -> Result<()> {
                 sup.worktree(),
                 &sup.hooks_dir(),
                 &st.job.base_commit,
+                sup.profile(),
             ))
         })
     };
@@ -6250,7 +6386,13 @@ async fn finish_attempt(sup: &mut Sup, id: &str) -> Result<Option<String>> {
         let diff = if sup.check_git_blocked().is_some() {
             None
         } else {
-            dispatch::worktree_diff(sup.worktree(), &sup.hooks_dir(), &st.job.base_commit).await
+            dispatch::worktree_diff(
+                sup.worktree(),
+                &sup.hooks_dir(),
+                &st.job.base_commit,
+                sup.profile(),
+            )
+            .await
         };
         build_recovered_attempt_sync(sup, id, diff)?;
     }

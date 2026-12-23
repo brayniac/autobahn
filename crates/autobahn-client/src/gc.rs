@@ -396,7 +396,7 @@ pub fn blocked_git_in(worktree: &Path) -> Option<String> {
 /// Open `worktree` as a repository, refusing a directory that is not the
 /// top of a worktree (git would otherwise find an enclosing repository).
 async fn open_worktree(worktree: &Path) -> Result<Repo> {
-    let repo = Repo::open(worktree).await?;
+    let repo = Repo::open_job_tree(worktree).await?;
     let top = repo.root.canonicalize().ok();
     let want = worktree.canonicalize().ok();
     if top.is_none() || top != want {
@@ -614,9 +614,19 @@ pub async fn ignored_cache_dirs(worktree: &Path) -> Vec<(PathBuf, String)> {
 /// status shows (untracked files included, ignored files and untracked
 /// cargo build directories not), or a commit reachable from HEAD and from
 /// no remote-tracking ref.
-pub async fn unpushed_work(worktree: &Path) -> Work {
+///
+/// Status sees changes inside a submodule: for a job whose spec has a
+/// sandbox, it runs under the job's profile; for one whose spec has none,
+/// as plain `git status` does. A tree with no spec gets the second, unless
+/// it is a sandboxed job's own clone: with no profile to run under, its
+/// status skips them ([`crate::git::JOB_TREE_SUBMODULE_CONFIG`], AB-87).
+pub async fn unpushed_work(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Work {
     let repo = match open_worktree(worktree).await {
-        Ok(r) => r,
+        Ok(r) => match spec.and_then(|s| s.sandbox.as_ref()) {
+            Some(sb) => r.with_sandbox(&sb.profile).with_submodule_changes(),
+            None if spec.is_none() && crate::dispatch::is_own_clone(worktree) => r,
+            None => r.with_submodule_changes(),
+        },
         Err(e) => return Work::Unknown(format!("{e:#}")),
     };
     let uncommitted = match worktree_status(&repo).await {
@@ -694,11 +704,17 @@ async fn commits_not_on_remote(repo: &Repo, remote: &str, tips: &[String]) -> Re
 /// pushed.
 async fn confirm_on_remote(spec: &jobfiles::Spec, worktree: Option<&Path>) -> Result<(), Work> {
     let unknown = |e: anyhow::Error| Work::Unknown(format!("{e:#}"));
-    let repo = Repo::open(&spec.repo_root).await.map_err(unknown)?;
+    let mut repo = Repo::open(&spec.repo_root).await.map_err(unknown)?;
     let mut tips = Vec::new();
     if let Some(wt) = worktree {
-        let wt = open_worktree(wt).await.map_err(unknown)?;
-        tips.push(wt.git(&["rev-parse", "HEAD"]).await.map_err(unknown)?);
+        let w = open_worktree(wt).await.map_err(unknown)?;
+        tips.push(w.git(&["rev-parse", "HEAD"]).await.map_err(unknown)?);
+        // A sandboxed job's clone has commits the shared repository does
+        // not, which `rev-list --ignore-missing` there would skip, so its
+        // check runs in the clone (AB-87).
+        if crate::dispatch::is_own_clone(wt) {
+            repo = w;
+        }
     }
     if !spec.branch.is_empty()
         && let Ok(t) = repo
@@ -741,7 +757,7 @@ pub async fn check_work(
     spec: Option<&jobfiles::Spec>,
     refs_deleted: bool,
 ) -> Work {
-    let w = unpushed_work(worktree).await;
+    let w = unpushed_work(worktree, spec).await;
     let only_refs = refs_deleted && matches!(w, Work::Unpushed { uncommitted: 0, .. });
     if w != Work::None && !only_refs {
         return w;
@@ -1925,6 +1941,7 @@ mod tests {
                 delivered_memories: vec![],
                 memory_arm: None,
                 memory_fetch_status: None,
+                sandbox: None,
             };
             std::fs::write(
                 ctl.join(jobfiles::SPEC_FILE),
@@ -2082,6 +2099,7 @@ mod tests {
             delivered_memories: vec![],
             memory_arm: None,
             memory_fetch_status: None,
+            sandbox: None,
         };
 
         // Only the first `show-ref` fails; if `remove_worktree` treats that as
