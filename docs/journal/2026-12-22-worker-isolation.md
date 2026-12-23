@@ -153,6 +153,58 @@ finding:
   the shared root. Not yet measured under the profile with a real Claude
   Code run.
 
+## Review round 2 and the fixes
+
+The same reviewer reran every round-1 escape against b73e61ab and found each
+refused, and found the clone sound. It asked for these fixes:
+
+- `--ignore-submodules=dirty` applied to every job tree, so gc reported a
+  non-isolated worktree with a change inside a submodule as clean and
+  removed it (measured by the reviewer: plain `git status --porcelain`
+  printed ` M sub`, the job-tree command nothing). The setting now applies
+  only to a sandboxed job (`Repo::for_job`, `git::JOB_TREE_SUBMODULE_CONFIG`).
+  gc reads the job's spec and runs a sandboxed job's status under its
+  profile without the setting (`Repo::with_submodule_changes`), so it still
+  counts the change. Tests: `tests/supervisor.rs`,
+  `gc_keeps_a_worktree_with_a_change_inside_a_submodule`, and
+  `tests/dispatch.rs`,
+  `gc_counts_a_change_inside_a_submodule_of_a_sandboxed_job`; each fails
+  with its half of the fix removed.
+- A first version also dropped the setting for every command run under the
+  profile. That made a change inside a submodule stop a sandboxed job's
+  commit ("there are changes git cannot stage from here"), so the setting
+  stays for the supervisor's commands and only gc's status drops it.
+- Found while doing the above: the attempt diff (`dispatch::worktree_diff`)
+  passes `--ignore-submodules=none`, which starts git inside a nested
+  repository. It ran outside the profile, and a clean filter in that
+  repository's config ran there (measured by hand: the filter's marker was
+  written; `git status --ignore-submodules=dirty` did not write it). The
+  diff now runs under the job's profile. Test: `tests/dispatch.rs`,
+  `a_nested_repositorys_filter_runs_nothing_outside_the_sandbox`, which
+  fails with the diff run outside the profile.
+- Job-tree git runs with `GIT_NO_REPLACE_OBJECTS=1`, so a `refs/replace` ref
+  the worker writes cannot change what the handoff-history check, gc's
+  remote check and the attempt diff read. Test: `dispatch.rs`,
+  `the_attempt_diff_ignores_the_workers_replace_refs`, which fails without
+  the variable.
+- `git_under_the_profile` resolves this Mac's own `.local` name, which only
+  mDNSResponder answers, so it covers that socket's allow; it fails with the
+  allow removed. `localhost` resolved with every unix socket denied, so it
+  would not have.
+- The reviewer once saw a pushed branch missing two files the worker left
+  (`left.txt`, `sub`), not reproduced in three reruns. Not found. Read: the
+  supervisor kills the worker's group and sweeps leftovers before it reads
+  status (`supervisor.rs`, `after_worker`), and `Repo::commit_all` reads
+  status, adds and commits in that order with no cache in between; the
+  cache-directory exclude names only untracked directories holding a
+  `CACHEDIR.TAG`. Run: the four sandboxed dispatch tests, four times at four
+  threads (16 dispatches), all passed. Two explanations fit and are
+  untested: a process that left the worker's group writing after the
+  commit (the sandboxed job-end sweep kills only stopped processes,
+  decision 4), or a second dispatch of the same task in one setup, whose
+  work goes to a side branch (`PushPlan::Side`) while the task branch keeps
+  the first run's commit.
+
 ## Ruled out
 
 - Re-denying paths in the shared `.git` one by one (design v4/v5): the
@@ -163,6 +215,8 @@ finding:
 - `--ignore-submodules=all` for job trees: hides a moved submodule commit,
   which the supervisor's commit should keep; `dirty` gives the same
   protection, measured above.
+- `--ignore-submodules=dirty` for every job tree: gc then removes a
+  non-isolated worktree with changes inside a submodule (review round 2).
 - A canary socket in the state directory: under the test harness's
   temporary directory its path was over 104 bytes and `bind` failed. The
   socket moved to `/private/tmp/autobahn-canary-<uid>/`, which the profile

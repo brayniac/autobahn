@@ -29,9 +29,10 @@ goes to 0.4.18.
   cannot write under the home directory, Homebrew or Claude Code's scratch
   directory outside its job directory, or anywhere in the shared
   repository; cannot change its own repository's git config or hooks;
-  cannot connect to a unix socket outside its job directory (DNS and syslog
-  excepted) or to a TCP service on this Mac other than a local autobahn
-  server and gateway; and `gcloud`, `aws` and `gh` are refused and named in
+  cannot connect to a unix socket outside its job directory other than the
+  client's refusal socket and the system's DNS and syslog sockets, or to a
+  TCP service on this Mac other than a local autobahn server and gateway;
+  and `gcloud`, `aws` and `gh` are refused and named in
   the job's warnings. A self-test runs before each such dispatch and
   refuses it on failure. Off by default, so upgrading changes no worker.
   With it on, a Claude Code worker needs `CLAUDE_CODE_OAUTH_TOKEN` through
@@ -54,12 +55,16 @@ goes to 0.4.18.
 ### Changed
 
 - autobahn-client: git commands the client runs in a job's worktree (the
-  supervisor's commit and status, gc, `complete`) run with
-  `core.fsmonitor=false`, no submodule recursion and
-  `--ignore-submodules=dirty`, so a repository a worker nests in its tree
-  cannot make them run a program. A change inside a submodule's own files
-  no longer stops the supervisor's commit; a moved submodule commit is
-  still committed (AB-87).
+  supervisor's commit and status, the attempt diff, gc, `complete`) run with
+  `core.fsmonitor=false`, no submodule recursion and no replace refs
+  (`GIT_NO_REPLACE_OBJECTS`), so a repository a worker nests in its tree
+  cannot make them run a program and a `refs/replace` ref cannot change the
+  history they check. With `[isolation]` on, they also skip changes inside a
+  submodule (`--ignore-submodules=dirty`): such a change no longer stops the
+  supervisor's commit, and a moved submodule commit is still committed. gc
+  still counts such a change, with its status run under the job's profile,
+  and keeps the worktree. With `[isolation]` off, status in a job's
+  worktree is as before (AB-87).
 
 ## 0.1.35 - 2026-12-22
 

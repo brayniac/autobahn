@@ -3258,23 +3258,41 @@ so a worktree of the shared repository would let a worker change what
 #### Git outside the sandbox
 
 Every git command the client runs in a job's worktree (the supervisor's
-commit, status and branch reads, the handoff-history check, the side-branch
-push, `complete`, gc and the progress watcher) opens it with
-`Repo::open_job_tree`: `-c core.fsmonitor=false`, `submodule.recurse=false`,
-`push.recurseSubmodules=no`, `fetch.recurseSubmodules=no`,
-`diff.ignoreSubmodules=dirty` and `status.submoduleSummary=false`,
-`--ignore-submodules=dirty` on `status` and `diff`, hooks from the
-supervisor's directory or none, and no billing variables. No git command is
-started inside a repository the worker nests in the tree and adds as a
-submodule, so its `core.fsmonitor` never runs. Measured with one whose
-`core.fsmonitor` names a script: plain `git status` ran it twice, and
-either `-c core.fsmonitor=false` or `--ignore-submodules=dirty` alone ran
-it never. `dirty` rather than `all`, because `all` also hides a submodule
-whose commit moved, which the supervisor's commit should keep. For a sandboxed job, the supervisor's commands also
-run under the profile text from `spec.json`, except `push`, `ls-remote` and
-`fetch`, which need the credentials the profile denies; gc and `complete`,
-which have no profile in hand, rely on the config above and on the
-profile's deny of the clone's config, hooks and alternates.
+commit, status and branch reads, the handoff-history check, the attempt
+diff, the side-branch push, `complete`, gc and the progress watcher) opens
+it with `Repo::open_job_tree`: `-c core.fsmonitor=false`,
+`submodule.recurse=false`, `push.recurseSubmodules=no`,
+`fetch.recurseSubmodules=no` and `status.submoduleSummary=false`, hooks from
+the supervisor's directory or none, `GIT_NO_REPLACE_OBJECTS=1`, and no
+billing variables. `GIT_NO_REPLACE_OBJECTS` keeps a `refs/replace` ref the
+worker writes in its clone from changing which commits and trees the
+handoff-history check, gc's remote check and the attempt diff read.
+
+For a sandboxed job, `status` and `diff` also run with
+`--ignore-submodules=dirty` and `diff.ignoreSubmodules=dirty`, so no git
+command is started inside a repository the worker nests in the tree and adds
+as a submodule, and that repository's config (an fsmonitor, a filter, a
+textconv) runs nothing. Measured with one whose `core.fsmonitor` names a
+script: plain `git status` ran it twice, and either
+`-c core.fsmonitor=false` or `--ignore-submodules=dirty` alone ran it never.
+`dirty` rather than `all`, because `all` also hides a submodule whose commit
+moved, which the supervisor's commit should keep; and a change inside a
+submodule's own files then does not stop that commit. The supervisor's
+commit and its side-branch commit run under the profile text from
+`spec.json`, except `push`, `ls-remote` and `fetch`, which need the
+credentials the profile denies. The
+attempt diff passes `--ignore-submodules=none`, which starts git inside a
+nested repository, so it runs under the profile. gc reads the job's spec and
+runs its status under the profile without the submodule setting, so it
+counts a change inside a submodule and keeps the worktree. A job directory
+with no spec has no profile to run under: gc's status of a sandboxed job's
+clone there keeps the setting and skips such a change.
+
+A job with no sandbox gets neither the submodule setting nor the profile:
+its worker can already run any program, and gc and `complete` must see a
+change inside a submodule, or they would remove the worktree with it.
+`complete` lists the worktrees of the shared repository, which a sandboxed
+job's clone is not one of.
 
 #### The profile
 
