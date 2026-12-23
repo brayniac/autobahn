@@ -5,6 +5,8 @@ use chrono::{NaiveDate, Utc};
 use researcher::db::Db;
 use researcher::oai::Record;
 use researcher::stream::Server;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -248,6 +250,87 @@ fn the_default_url_is_the_gateway_and_needs_a_token() {
 }
 
 /// `load_prompts` runs `profile check` on every profile it loads, so
+/// A model server that answers every request with a `none` verdict.
+fn none_server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0;
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                if h.trim().is_empty() {
+                    break;
+                }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; len]).unwrap();
+            let verdict = r#"{"mechanism":"m","verdict":"none","matches":[],"reason":"r"}"#;
+            let body = serde_json::json!({
+                "choices": [{"finish_reason": "stop", "message": {"content": verdict}}]
+            })
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    url
+}
+
+/// `[judge] profile_categories` in config.toml reaches the judge: the paper
+/// outside the profile's categories is judged only without it.
+#[test]
+fn match_judge_reads_profile_categories_from_the_config() {
+    let url = none_server();
+    for (setting, judged) in [("", 2), ("profile_categories = true\n", 1)] {
+        let (_dir, root) = instance(&format!(
+            "[judge]\nurl = \"{url}\"\nmodel = \"m\"\n{setting}"
+        ));
+        let path = root.join("state/papers.db");
+        drop(Db::open(&path).unwrap());
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for (id, category) in [("2611.00001", "cs.DB"), ("2611.00002", "math.CO")] {
+            conn.execute(
+                "INSERT INTO papers (id, datestamp, submitted, title, abstract, harvested_at)
+                     VALUES (?1, 'x', '2026-11-10T00:00:00Z', 'T', 'A.', 'x')",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO paper_categories (paper_id, category, is_primary)
+                     VALUES (?1, ?2, 1)",
+                [id, category],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let args = [
+            "--instance",
+            root.to_str().unwrap(),
+            "match",
+            "judge",
+            "--since",
+            "2026-11-01",
+            "--until",
+            "2026-12-01",
+        ];
+        let out = stdout(&run(&root, &args));
+        assert!(
+            out.starts_with(&format!("judged {judged}: ")),
+            "{setting:?}: {out}"
+        );
+    }
+}
+
 /// `match judge` and `match eval` refuse a profile that fails the check
 /// before any request and before any label file is read. No server is
 /// needed: the URL is never reached.

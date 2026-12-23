@@ -796,6 +796,15 @@ fn judge_scope(
                 .run_finish(db, run_id, run.done, run.total, status, Utc::now())?;
         }
         Scope::Window { since, until } => {
+            if plan.profile_categories {
+                for (profile, category) in unused_categories(db, prompts)? {
+                    warn!(
+                        %profile,
+                        %category,
+                        "no paper in the database has this category of the profile"
+                    );
+                }
+            }
             run.total = window_todo(
                 db,
                 since,
@@ -977,6 +986,24 @@ fn judge_deferred(
     }
     report.held = run.deferred.len();
     Ok(())
+}
+
+/// The (profile, category) pairs whose category no paper in the database has:
+/// a misspelled one, or one the instance does not fetch. Names are compared
+/// exactly, as [`pending`] does.
+fn unused_categories(db: &Db, prompts: &[Prompt]) -> Result<Vec<(String, String)>> {
+    let mut used = db
+        .conn
+        .prepare("SELECT EXISTS (SELECT 1 FROM paper_categories WHERE category = ?1)")?;
+    let mut unused = Vec::new();
+    for p in prompts {
+        for c in &p.categories {
+            if !used.query_row(params![c], |r| r.get::<_, bool>(0))? {
+                unused.push((p.profile.clone(), c.clone()));
+            }
+        }
+    }
+    Ok(unused)
 }
 
 /// Pairs in [since, until) with no verdict from this model and prompt. With
@@ -2035,9 +2062,11 @@ keywords = ["k"]
         assert_eq!(seen.len(), n, "every paper once, none skipped");
     }
 
-    /// The titles `run_judge` sends for one paper per category set, with
-    /// profiles in cs.OS, cs.DC and cs.PF ("first") and in cs.LG ("second").
-    fn sent_with_categories(plan: &JudgePlan) -> (Vec<String>, JudgeReport, (i64, i64)) {
+    /// Judge one paper per category set, with profiles in cs.OS, cs.DC and
+    /// cs.PF ("first") and in cs.LG ("second"). Returns the titles sent, the
+    /// report, and the pairs `window_todo` counts before the run. The count
+    /// is taken directly because a run that ends corrects its total.
+    fn sent_with_categories(plan: &JudgePlan) -> (Vec<String>, JudgeReport, usize) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen2 = seen.clone();
         let (base, _) = serve(move |req| {
@@ -2076,27 +2105,29 @@ keywords = ["k"]
         second.name = "second".into();
         second.categories = vec!["cs.LG".into()];
         let prompts = [Prompt::new(&first), Prompt::new(&second)];
+        let todo = window_todo(
+            &db,
+            "2026-11-01",
+            "2026-12-01",
+            &prompts,
+            "test-model",
+            plan.profile_categories,
+        )
+        .unwrap();
         let r = run_judge(&mut db, &server(&base), &prompts, plan).unwrap();
-        let row = db
-            .conn
-            .query_row("SELECT done, total FROM runs", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .unwrap();
         let seen = seen.lock().unwrap().clone();
-        (seen, r, row)
+        (seen, r, todo)
     }
 
     #[test]
     fn a_window_can_skip_papers_outside_the_profiles_categories() {
         let mut plan = window();
         plan.jobs = 1;
-        let (seen, r, row) = sent_with_categories(&plan);
-        assert_eq!((seen.len(), r.none), (12, 12), "off: every pair");
-        assert_eq!(row, (12, 12));
+        let (seen, r, todo) = sent_with_categories(&plan);
+        assert_eq!((seen.len(), r.none, todo), (12, 12, 12), "off: every pair");
 
         plan.profile_categories = true;
-        let (seen, r, row) = sent_with_categories(&plan);
+        let (seen, r, todo) = sent_with_categories(&plan);
         assert_eq!(
             seen,
             [
@@ -2106,8 +2137,7 @@ keywords = ["k"]
                 "the other profile's"
             ]
         );
-        assert_eq!(r.none, 4);
-        assert_eq!(row, (4, 4), "the run's total leaves out skipped pairs");
+        assert_eq!((r.none, todo), (4, 4), "the count leaves out skipped pairs");
 
         // The limit counts pairs that are judged, not pairs skipped.
         plan.limit = Some(4);
@@ -2117,6 +2147,24 @@ keywords = ["k"]
         plan.limit = None;
         plan.scope = Scope::Pairs(vec![("2611.00005".into(), "first".into())]);
         assert_eq!(sent_with_categories(&plan).0, ["neither's"]);
+    }
+
+    #[test]
+    fn names_the_profile_categories_no_paper_has() {
+        let db = db_with_papers(&[("2611.00001", "A")]);
+        db.conn
+            .execute(
+                "INSERT INTO paper_categories (paper_id, category, is_primary)
+                 VALUES ('2611.00001', 'cs.OS', 1)",
+                [],
+            )
+            .unwrap();
+        let mut p = fixed_profile();
+        p.categories = vec!["cs.OS".into(), "cs.os".into(), "cs.DB".into()];
+        let unused = unused_categories(&db, &[Prompt::new(&p)]).unwrap();
+        let names: Vec<&str> = unused.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(names, ["cs.os", "cs.DB"]);
+        assert_eq!(unused[0].0, "fixed");
     }
 
     #[test]

@@ -14,7 +14,8 @@ package when that version is new.
   is in none of the profile's `categories`, primary or cross-listed. It is off
   by default, so an existing instance judges every paper as before. researcher
   0.9.8 and older refuse a `config.toml` with this key, so remove it before
-  going back. The pages of `serve` show skipped pairs as not judged (AB-2348).
+  going back. The pages of `serve` ignore the setting: they show skipped pairs
+  as not judged and count them in the pairs and time left (AB-2348).
 
 ## 0.1.35 - 2026-12-22
 
