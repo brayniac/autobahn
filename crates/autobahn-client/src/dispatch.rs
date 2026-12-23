@@ -352,6 +352,9 @@ pub const TASK_ENV: &str = "AUTOBAHN_TASK";
 /// Set in a dispatched worker's environment to the dispatching client's
 /// state directory; `autobahn-client` reads it as `--state-dir`.
 pub const STATE_DIR_ENV: &str = "AUTOBAHN_STATE_DIR";
+/// Where `autobahn-client` reads its client.toml when set. Dispatch sets it
+/// for a sandboxed worker to a copy without tokens (AB-2361).
+pub const CONFIG_ENV: &str = "AUTOBAHN_CONFIG";
 
 /// Test hooks that stay in the `dispatch` process (subsection 8). Honoured
 /// only in debug builds.
@@ -1494,11 +1497,19 @@ impl Dispatcher {
             // The self-test blocks for about 1.5 s.
             let multi = tokio::runtime::Handle::current().runtime_flavor()
                 == tokio::runtime::RuntimeFlavor::MultiThread;
-            match multi {
+            let mut sb = match multi {
                 true => tokio::task::block_in_place(|| crate::sandbox::prepare_job(&input)),
                 false => crate::sandbox::prepare_job(&input),
-            }
-            .map(Some)
+            }?;
+            // The profile denies reading client.toml, which holds tokens, so
+            // the worker's own client reads a copy without them, in the
+            // sandbox directory the worker cannot write (AB-2361).
+            let path = sb.spec.dir.join(crate::sandbox::WORKER_CONFIG_FILE);
+            let text = toml::to_string(&cfg.worker_view(server))
+                .context("writing the worker's client.toml")?;
+            crate::sandbox::write_private(&path, &text)?;
+            sb.env.push((CONFIG_ENV.into(), path.display().to_string()));
+            Ok(Some(sb))
         };
         let sandbox = match sandboxed.await {
             Ok(s) => s,

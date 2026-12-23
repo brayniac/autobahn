@@ -131,9 +131,27 @@ async fn serve() -> Result<()> {
         Some(m) => Some(m),
         None => hostname().await,
     };
+    let in_worker =
+        std::env::var(autobahn_client::dispatch::WORKER_ENV).is_ok_and(|v| !v.is_empty());
     let config_path = cli.config.or_else(Config::default_path);
     let config = match &config_path {
-        Some(p) => Config::load(p)?,
+        Some(p) => match Config::load(p) {
+            Ok(c) => c,
+            // A sandboxed worker may not read client.toml (AB-87). Dispatch
+            // points AUTOBAHN_CONFIG at a copy without tokens (AB-2361); a
+            // worker MCP config that names the real file still gets a
+            // server, with no workers listed.
+            Err(e)
+                if in_worker
+                    && e.root_cause()
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
+                tracing::warn!("{e:#}; using an empty config");
+                Config::default()
+            }
+            Err(e) => return Err(e),
+        },
         None => Config::default(),
     };
     let server_pinned = cli.server.is_some();
@@ -170,8 +188,6 @@ async fn serve() -> Result<()> {
     // A dispatched worker's own client does neither: it would recover and
     // upload other jobs with its client.toml's tokens, from inside another
     // job's process group.
-    let in_worker =
-        std::env::var(autobahn_client::dispatch::WORKER_ENV).is_ok_and(|v| !v.is_empty());
     let mut policy = autobahn_client::tracker::RetryPolicy::INTERACTIVE;
     // A test may shorten the 60 s a tool call is retried for.
     if cfg!(debug_assertions)
