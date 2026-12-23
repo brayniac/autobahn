@@ -6218,8 +6218,8 @@ async fn gc_dry_run_changes_nothing_and_lists_what_gc_removes() {
     )
     .unwrap();
     // Snapshot only after every supervisor has exited and stopped logging.
-    wait_lock_free(&s, &a.id, 30).await;
-    wait_lock_free(&s, &b.id, 30).await;
+    wait_supervisor_exit(&s, &a.id, 30).await;
+    wait_supervisor_exit(&s, &b.id, 30).await;
     let before = (
         tree_listing(&s.tmp.path().join("state")),
         tree_listing(&s.repo.join(".git")),
@@ -7065,7 +7065,7 @@ async fn gc_dry_run_lists_uploaded_job_dirs_with_their_size() {
     std::fs::write(&cfg, "[gc]\nuploaded_retention_days = 0\n").unwrap();
     // The supervisor can still append to supervisor.log after the job is
     // done; snapshot only once it has exited.
-    wait_lock_free(&s, &j.id, 30).await;
+    wait_supervisor_exit(&s, &j.id, 30).await;
     let before = tree_listing(&s.tmp.path().join("state"));
     let dry = gc_cli(&s, &cfg, true).await;
     assert_eq!(before, tree_listing(&s.tmp.path().join("state")), "{dry}");
@@ -7510,6 +7510,18 @@ fn gated_no_handoff(s: &Setup) -> WorkerConfig {
         .map(|l| format!("{l}\n"))
         .collect();
     worker(&script(s, "gated-nohandoff.sh", &body))
+}
+
+/// Wait until a job's supervisor process has exited. `supervisor.lock` is
+/// released before the process ends, and the process logs to
+/// `supervisor.log` after that (the rmcp serve task's shutdown lines), so
+/// the lock being free does not mean the log is final.
+async fn wait_supervisor_exit(s: &Setup, id: &str, secs: u64) {
+    let pid = owner_pid(s, id);
+    assert!(
+        wait_gone(pid, secs).await,
+        "supervisor {pid} of job {id} did not exit within {secs} s"
+    );
 }
 
 /// Wait until a job's `supervisor.lock` is free.
