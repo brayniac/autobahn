@@ -4,7 +4,7 @@ opened: 2026-12-22
 updated: 2026-12-22
 task: AB-2347
 branch: task/ab-2347
-prs: []
+prs: [264]
 ---
 # The supervisor tells the gateway when a job ends
 
