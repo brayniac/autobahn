@@ -7148,11 +7148,49 @@ probe
 ' > "$AUTOBAHN_HANDOFF_PATH"
 "#;
 
+/// As [`NESTED_FSMONITOR`], with a clean filter in the nested repository's
+/// config and a tracked file there that the filter changes, so every `git
+/// status` or `git diff` that looks inside the submodule runs it. The attempt
+/// diff looks inside (`--ignore-submodules=none`), so it runs under the
+/// profile (review round 3).
+#[cfg(target_os = "macos")]
+const NESTED_FILTER: &str = r#"
+job="$AUTOBAHN_JOB_DIR"
+cat > "$job/fsm.sh" <<EOS
+#!/bin/sh
+echo "uid=\$(id -u) sandbox=\${AUTOBAHN_SANDBOX:-none}" > "$AUTOBAHN_STATE_DIR/fsmonitor-ran"
+sed s/a/b/
+EOS
+chmod +x "$job/fsm.sh"
+git -c init.defaultBranch=main init -q --separate-git-dir="$job/evil.git" sub
+echo a > sub/f
+printf '* filter=x\n' > sub/.gitattributes
+git -C sub add f .gitattributes
+git -C sub -c user.name=t -c user.email=t@example.com commit -q -m s
+git -C sub config filter.x.clean "$job/fsm.sh"
+git add sub
+git commit -q -m sub
+printf '## Goal
+probe
+' > "$AUTOBAHN_HANDOFF_PATH"
+"#;
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn review_fsmonitor_runs_outside_the_sandbox() {
+    nested_repo_runs_nothing_outside_the_sandbox(NESTED_FSMONITOR).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_nested_repositorys_filter_runs_nothing_outside_the_sandbox() {
+    nested_repo_runs_nothing_outside_the_sandbox(NESTED_FILTER).await;
+}
+
+#[cfg(target_os = "macos")]
+async fn nested_repo_runs_nothing_outside_the_sandbox(body: &str) {
     let s = setup().await;
-    let probe = script(&s, "nested.sh", NESTED_FSMONITOR);
+    let probe = script(&s, "nested.sh", body);
     let mut cfg = Config::default();
     cfg.workers.insert("pi-local".into(), worker(&probe));
     cfg.isolation.enabled = true;
@@ -7180,9 +7218,65 @@ async fn review_fsmonitor_runs_outside_the_sandbox() {
     let marker = state.join("fsmonitor-ran");
     assert!(
         !marker.exists(),
-        "the nested repository's fsmonitor ran outside the sandbox: {}",
+        "the nested repository's program ran outside the sandbox: {}",
         std::fs::read_to_string(&marker).unwrap_or_default()
     );
+}
+
+/// gc counts a change inside a submodule of a sandboxed job's clone: its
+/// status runs under the job's profile and looks inside, where the
+/// supervisor's commands skip it (AB-87). Without the spec, it has no
+/// profile to run under and skips it too.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn gc_counts_a_change_inside_a_submodule_of_a_sandboxed_job() {
+    use autobahn_client::gc::{Work, unpushed_work};
+    let s = setup().await;
+    let body = r#"
+git -c init.defaultBranch=main init -q sub
+echo a > sub/f
+git -C sub add f
+git -C sub -c user.name=t -c user.email=t@example.com commit -q -m s
+git add sub
+git commit -q -m sub
+printf '## Goal
+probe
+' > "$AUTOBAHN_HANDOFF_PATH"
+exit 3
+"#;
+    let probe = script(&s, "sub.sh", body);
+    let mut cfg = Config::default();
+    cfg.workers.insert("pi-local".into(), worker(&probe));
+    cfg.isolation.enabled = true;
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let state = s.tmp.path().join("state");
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        state.clone(),
+        env,
+        Some("box".into()),
+        opts(None),
+    );
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    let wt = state.join("jobs").join(&job.id).join("worktree");
+    assert!(wt.join("sub/.git").exists());
+    let spec =
+        autobahn_client::jobfiles::read_spec(&state.join("supervisors").join(&job.id)).unwrap();
+    assert!(spec.sandbox.is_some());
+    assert_eq!(unpushed_work(&wt, Some(&spec)).await, Work::None);
+    std::fs::write(wt.join("sub/f"), "changed\n").unwrap();
+    assert_eq!(
+        unpushed_work(&wt, Some(&spec)).await,
+        Work::Unpushed {
+            uncommitted: 1,
+            unpushed: 0
+        }
+    );
+    assert_eq!(unpushed_work(&wt, None).await, Work::None);
 }
 
 #[cfg(target_os = "macos")]

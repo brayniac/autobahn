@@ -615,17 +615,17 @@ pub async fn ignored_cache_dirs(worktree: &Path) -> Vec<(PathBuf, String)> {
 /// cargo build directories not), or a commit reachable from HEAD and from
 /// no remote-tracking ref.
 ///
-/// For a job whose spec has a sandbox, status runs under its profile; for
-/// one whose spec has none, as plain `git status` does. Either way it sees
-/// changes inside a submodule. A tree with no spec gets the first when it
-/// is a sandboxed job's own clone, minus the profile, which skips them
-/// ([`crate::git::JOB_TREE_SUBMODULE_CONFIG`]), else the second (AB-87).
+/// Status sees changes inside a submodule: for a job whose spec has a
+/// sandbox, it runs under the job's profile; for one whose spec has none,
+/// as plain `git status` does. A tree with no spec gets the second, unless
+/// it is a sandboxed job's own clone: with no profile to run under, its
+/// status skips them ([`crate::git::JOB_TREE_SUBMODULE_CONFIG`], AB-87).
 pub async fn unpushed_work(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Work {
     let repo = match open_worktree(worktree).await {
-        Ok(r) => match spec {
-            Some(s) => r.for_job(s.sandbox.as_ref().map(|sb| sb.profile.as_str())),
-            None if crate::dispatch::is_own_clone(worktree) => r,
-            None => r.for_job(None),
+        Ok(r) => match spec.and_then(|s| s.sandbox.as_ref()) {
+            Some(sb) => r.with_sandbox(&sb.profile).with_submodule_changes(),
+            None if spec.is_none() && crate::dispatch::is_own_clone(worktree) => r,
+            None => r.with_submodule_changes(),
         },
         Err(e) => return Work::Unknown(format!("{e:#}")),
     };

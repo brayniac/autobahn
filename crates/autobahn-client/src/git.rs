@@ -78,9 +78,9 @@ pub struct Repo {
     job_tree: bool,
     /// In a job tree, run `status` and `diff` with
     /// `--ignore-submodules=dirty` and `diff.ignoreSubmodules=dirty`
-    /// ([`JOB_TREE_SUBMODULE_CONFIG`]) when the command runs outside a
-    /// profile. Set by [`Repo::open_job_tree`]; cleared for a job with no
-    /// sandbox ([`Repo::for_job`]).
+    /// ([`JOB_TREE_SUBMODULE_CONFIG`]). Set by [`Repo::open_job_tree`];
+    /// cleared for a job with no sandbox ([`Repo::for_job`]) and by
+    /// [`Repo::with_submodule_changes`].
     hide_dirty_submodules: bool,
 }
 
@@ -114,16 +114,18 @@ pub const JOB_TREE_CONFIG: [&str; 5] = [
 ];
 
 /// Config a sandboxed job's tree adds, with `--ignore-submodules=dirty` on
-/// `status` and `diff`, when git runs outside the job's profile: `git
-/// status` then does not start `git status` inside a submodule, which reads
-/// the submodule's config (a filter or a textconv there runs a program).
-/// `dirty` (not `all`) still reports a submodule whose commit moved, so the
-/// supervisor's commit keeps the new pointer.
+/// `status` and `diff`: `git status` then does not start `git status`
+/// inside a submodule, which reads the submodule's config (a filter or a
+/// textconv there runs a program). `dirty` (not `all`) still reports a
+/// submodule whose commit moved, so the supervisor's commit keeps the new
+/// pointer, and a change inside a submodule's own files does not stop that
+/// commit.
 ///
 /// Not for a job with no sandbox, whose worker can already run any
 /// program: gc must see changes inside a submodule there, or it would
-/// remove the worktree with them. Not under the profile either, where
-/// whatever the submodule's config runs is confined.
+/// remove the worktree with them. gc's status of a sandboxed job's tree
+/// runs under the job's profile without it, for the same reason
+/// ([`Repo::with_submodule_changes`]).
 pub const JOB_TREE_SUBMODULE_CONFIG: &str = "diff.ignoreSubmodules=dirty";
 
 /// git subcommands that reach a remote. In a sandboxed tree they run
@@ -252,11 +254,16 @@ impl Repo {
     pub fn for_job(self, sandbox: Option<&str>) -> Self {
         match sandbox {
             Some(p) => self.with_sandbox(p),
-            None => Self {
-                hide_dirty_submodules: false,
-                ..self
-            },
+            None => self.with_submodule_changes(),
         }
+    }
+
+    /// Let `status` and `diff` in a job tree look inside submodules, which
+    /// starts git there with the submodule's config. Only for a job with no
+    /// sandbox, or under the job's profile ([`Repo::with_sandbox`]).
+    pub fn with_submodule_changes(mut self) -> Self {
+        self.hide_dirty_submodules = false;
+        self
     }
 
     /// Run git with `core.hooksPath` set to `dir`, whatever the repository's
@@ -1164,7 +1171,7 @@ async fn run_output(
     } = opts;
     let sandbox =
         sandbox.filter(|_| !subcommand(args).is_some_and(|c| NETWORK_COMMANDS.contains(&c)));
-    let hide_dirty = job_tree && hide_dirty_submodules && sandbox.is_none();
+    let hide_dirty = job_tree && hide_dirty_submodules;
     let args_owned;
     let args: &[&str] = if hide_dirty {
         args_owned = job_tree_args(args);

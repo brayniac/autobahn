@@ -4068,11 +4068,21 @@ fn feed_lines(mut r: impl std::io::BufRead, max: usize, mut feed: impl FnMut(&st
 
 /// `git diff` from `base` to the worktree's files, capped. External diff
 /// drivers and textconv are off: the worker controls the worktree's config.
-pub(crate) async fn worktree_diff(worktree: &Path, hooks: &Path, base: &str) -> Option<String> {
+/// For a sandboxed job it runs under `sandbox`, the profile text from the
+/// spec: the diff looks inside submodules (`--ignore-submodules=none`),
+/// which starts git there with the submodule's config, so a filter that
+/// config names would otherwise run outside the profile (AB-87).
+pub(crate) async fn worktree_diff(
+    worktree: &Path,
+    hooks: &Path,
+    base: &str,
+    sandbox: Option<&str>,
+) -> Option<String> {
     let repo = Repo::open_job_tree(worktree)
         .await
         .ok()?
-        .with_hooks_path(hooks.to_path_buf());
+        .with_hooks_path(hooks.to_path_buf())
+        .for_job(sandbox);
     // Untracked files left behind when finish could not commit would not
     // show otherwise. They are added as intent-to-add to a copy of the
     // index, so a worktree kept for inspection keeps its index as it was.
@@ -5210,7 +5220,7 @@ mod tests {
         std::fs::write(wt.join("new.txt"), "NEW-CONTENT\n").unwrap();
         let hooks = t.path().join("hooks");
         std::fs::create_dir(&hooks).unwrap();
-        let d = worktree_diff(&wt, &hooks, &base).await.unwrap();
+        let d = worktree_diff(&wt, &hooks, &base, None).await.unwrap();
         assert!(d.contains("new.txt") && d.contains("NEW-CONTENT"), "{d}");
         assert!(
             !d.contains("target-poll") && !d.contains("OBJ-CONTENT"),
@@ -5249,7 +5259,7 @@ mod tests {
         assert!(seen.is_empty(), "{seen}");
         let hooks = t.path().join("hooks");
         std::fs::create_dir(&hooks).unwrap();
-        let d = worktree_diff(&wt, &hooks, &base).await.unwrap();
+        let d = worktree_diff(&wt, &hooks, &base, None).await.unwrap();
         assert!(d.contains("WORKER-CHANGE"), "{d}");
     }
 

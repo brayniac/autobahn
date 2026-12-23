@@ -1353,6 +1353,11 @@ impl Sup {
         &self.spec.worktree
     }
 
+    /// The job's Seatbelt profile text, for a sandboxed job.
+    fn profile(&self) -> Option<&str> {
+        self.spec.sandbox.as_ref().map(|sb| sb.profile.as_str())
+    }
+
     fn hooks_dir(&self) -> PathBuf {
         self.spec.job_dir.join(shared_state::HOOKS_DIR)
     }
@@ -3957,7 +3962,13 @@ async fn stop(
         let diff = if blocked.is_some() {
             None
         } else {
-            dispatch::worktree_diff(sup.worktree(), &sup.hooks_dir(), &job.base_commit).await
+            dispatch::worktree_diff(
+                sup.worktree(),
+                &sup.hooks_dir(),
+                &job.base_commit,
+                sup.profile(),
+            )
+            .await
         };
         let key = format!("{}-{}", sup.id, now_nanos());
         let (attempt, notes) = sup.new_attempt(&job, &fi, code, None, diff, key);
@@ -4031,7 +4042,7 @@ async fn push_side_branch(
         let repo = Repo::open_job_tree(sup.worktree())
             .await?
             .with_hooks_path(sup.hooks_dir());
-        Ok(repo.for_job(sup.spec.sandbox.as_ref().map(|sb| sb.profile.as_str())))
+        Ok(repo.for_job(sup.profile()))
     }
     .await;
     let repo = r.map_err(|e| (None, e))?;
@@ -4684,7 +4695,13 @@ async fn finish_job(
     let diff = if sup.git_blocked.load(std::sync::atomic::Ordering::Relaxed) {
         None
     } else {
-        dispatch::worktree_diff(sup.worktree(), &sup.hooks_dir(), &st.job.base_commit).await
+        dispatch::worktree_diff(
+            sup.worktree(),
+            &sup.hooks_dir(),
+            &st.job.base_commit,
+            sup.profile(),
+        )
+        .await
     };
     let key = format!("{}-{}", sup.id, now_nanos());
     let (attempt, notes) = sup.new_attempt(
@@ -6266,7 +6283,13 @@ async fn recover_stopping(
             let diff = if blocked.is_some() {
                 None
             } else {
-                dispatch::worktree_diff(sup.worktree(), &sup.hooks_dir(), &st.job.base_commit).await
+                dispatch::worktree_diff(
+                    sup.worktree(),
+                    &sup.hooks_dir(),
+                    &st.job.base_commit,
+                    sup.profile(),
+                )
+                .await
             };
             let (attempt, notes) = sup.new_attempt(
                 &st.job,
@@ -6344,6 +6367,7 @@ fn build_recovered_attempt(sup: &mut Sup, id: &str) -> Result<()> {
                 sup.worktree(),
                 &sup.hooks_dir(),
                 &st.job.base_commit,
+                sup.profile(),
             ))
         })
     };
@@ -6362,7 +6386,13 @@ async fn finish_attempt(sup: &mut Sup, id: &str) -> Result<Option<String>> {
         let diff = if sup.check_git_blocked().is_some() {
             None
         } else {
-            dispatch::worktree_diff(sup.worktree(), &sup.hooks_dir(), &st.job.base_commit).await
+            dispatch::worktree_diff(
+                sup.worktree(),
+                &sup.hooks_dir(),
+                &st.job.base_commit,
+                sup.profile(),
+            )
+            .await
         };
         build_recovered_attempt_sync(sup, id, diff)?;
     }
