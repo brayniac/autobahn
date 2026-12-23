@@ -6217,6 +6217,9 @@ async fn gc_dry_run_changes_nothing_and_lists_what_gc_removes() {
         "[gc]\nworktree_retention_days = 0\njob_dir_retention_days = 1\n",
     )
     .unwrap();
+    // Snapshot only after every supervisor has exited and stopped logging.
+    wait_lock_free(&s, &a.id, 30).await;
+    wait_lock_free(&s, &b.id, 30).await;
     let before = (
         tree_listing(&s.tmp.path().join("state")),
         tree_listing(&s.repo.join(".git")),
@@ -7060,6 +7063,9 @@ async fn gc_dry_run_lists_uploaded_job_dirs_with_their_size() {
     let jd = job_dir(&s, &j.id);
     let cfg = s.tmp.path().join("gc.toml");
     std::fs::write(&cfg, "[gc]\nuploaded_retention_days = 0\n").unwrap();
+    // The supervisor can still append to supervisor.log after the job is
+    // done; snapshot only once it has exited.
+    wait_lock_free(&s, &j.id, 30).await;
     let before = tree_listing(&s.tmp.path().join("state"));
     let dry = gc_cli(&s, &cfg, true).await;
     assert_eq!(before, tree_listing(&s.tmp.path().join("state")), "{dry}");
