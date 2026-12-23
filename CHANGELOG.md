@@ -7,6 +7,16 @@ package when that version is new.
 
 ## Unreleased
 
+### Added
+
+- researcher: `profile_categories = true` under `[judge]` in an instance's
+  `config.toml` makes `match judge` skip a paper for a profile when the paper
+  is in none of the profile's `categories`, primary or cross-listed. It is off
+  by default, so an existing instance judges every paper as before. researcher
+  0.9.8 and older refuse a `config.toml` with this key, so remove it before
+  going back. The pages of `serve` ignore the setting: they show skipped pairs
+  as not judged and count them in the pairs and time left (AB-2348).
+
 ## 0.1.35 - 2026-12-22
 
 Factory roles: autobahn-server adds actor roles and per-job tokens, with

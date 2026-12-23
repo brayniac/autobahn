@@ -122,6 +122,7 @@ fn plan(writes: Target, jobs: usize) -> JudgePlan {
         },
         jobs,
         limit: None,
+        profile_categories: false,
         writes,
         lock: None,
         waits: short_waits(),

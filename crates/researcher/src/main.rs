@@ -406,10 +406,12 @@ enum MatchCommand {
     /// the matching problem and implementation names and a reason.
     ///
     /// Judges papers first posted between --since and --until, or the pairs
-    /// listed in --labels. A pair already judged by this model with the
-    /// current profile is skipped; editing a profile changes its prompt, so
-    /// its pairs are judged again. Stops after 10 consecutive failed
-    /// requests. If the environment variable RESEARCHER_LLM_TOKEN is set
+    /// listed in --labels. With `profile_categories = true` in the instance's
+    /// [judge] table, a date range skips a paper for a profile when the paper
+    /// is in none of the profile's categories. A pair already judged by this
+    /// model with the current profile is skipped; editing a profile changes
+    /// its prompt, so its pairs are judged again. Stops after 10 consecutive
+    /// failed requests. If the environment variable RESEARCHER_LLM_TOKEN is set
     /// and not blank, its trimmed value is sent as a bearer token, as the
     /// inference gateway requires; otherwise the contents of the instance's
     /// [judge] token_file, if set. Against the default URL, the gateway, a
@@ -1382,6 +1384,7 @@ fn main() -> Result<()> {
                 scope,
                 jobs,
                 limit,
+                profile_categories: settings.judge_profile_categories,
                 writes,
                 lock: Some(db_path.clone()),
                 waits: judge::ClaimWaits::default(),
