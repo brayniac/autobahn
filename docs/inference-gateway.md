@@ -412,9 +412,10 @@ callers the owner does not run use the endpoint.
   those calls fail, the lease expires after `ttl_s`. Recovery reads
   `[gateway].url` and `token_file` from the job's `spec.json`, which
   records them for a `gateway = true` worker (`Spec.gateway` in
-  `jobfiles.rs`), because it never sees the worker's environment. A job that got SIGTERM in `leasing`
-  and then SIGKILL is recovered from `stopping` with `worker = null`, and
-  that branch applies the same rule when `gateway_lease` is set.
+  `jobfiles.rs`), because it never sees the worker's environment. A job
+  that got SIGTERM in `leasing` and then SIGKILL is recovered from
+  `stopping` with `worker = null`, and that branch applies the same rule
+  when `gateway_lease` is set.
 - When a `gateway = true` job whose worker started ends, dispatch sends the
   job-end call (A1 item 10), whatever the outcome.
 - During a job, a turn that fails after pi's own retries ends the worker

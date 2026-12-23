@@ -16,8 +16,9 @@ Status: shipped.
 job ends, send `DELETE {[gateway].url}/gateway/v1/jobs/{job_id}` so the
 endpoint frees the slots it holds for the job. Before this, no code sent it
 and the endpoint kept a finished job's slot for its hold time, and a waiting
-request could give up first (task AB-2347's measurement; not in the tree). Split from AB-83, which keeps leases, the
-preflight and `inference_unavailable`. Follows
+request could give up first (task AB-2347's measurement; not in the tree).
+Split from AB-83, which keeps leases, the preflight and
+`inference_unavailable`. Follows
 [the gateway env entry](2026-12-13-gateway-env.md).
 
 ## What landed
