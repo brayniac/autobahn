@@ -205,7 +205,54 @@ refused, and found the clone sound. It asked for these fixes:
   work goes to a side branch (`PushPlan::Side`) while the task branch keeps
   the first run's commit.
 
+## The worker's own client (AB-2361)
+
+The AB-87 acceptance run (AB-2358) found a sandboxed Claude Code worker's
+autobahn-client MCP server failing at start with `CONNECTION_CLOSED`, while
+its SystemsLab server worked. Reproduced without a dispatch: a profile from
+the `tests/sandbox.rs` fixture, a scratch `$HOME` with a
+`.config/autobahn/client.toml`, and
+`printf '<initialize>\n' | env -i HOME=<scratch> ... AUTOBAHN_WORKER=<id>
+sandbox-exec -f worker.sb autobahn-client` printed
+`Error: reading <scratch>/.config/autobahn/client.toml` /
+`Caused by: Operation not permitted (os error 1)` and exited 1 with nothing
+on stdout. The same command without `sandbox-exec`, and the same under the
+profile with `AUTOBAHN_CONFIG=/nonexistent`, answered `initialize`. So the
+cause was `Config::load` (`src/config.rs`), which treats only NotFound as an
+empty config, reading the file profile section 1 denies. No Seatbelt deny
+was logged in the acceptance run, which fits: a file-read deny on the
+credential list is not reported there (not checked further).
+
+The fix keeps the deny. Dispatch writes `Config::worker_view` (server URL,
+`allow_api_billing`, `dispatch_policy`, workers without `token`, `set_env`
+and `set_env_from_file`) to `supervisors/<id>/sandbox/client.toml`, which
+the profile write-denies, and sets `AUTOBAHN_CONFIG` to it
+(`src/dispatch.rs`, the sandbox step). With `AUTOBAHN_WORKER` set, `main`
+also treats EPERM on the config as an empty config, for a worker MCP config
+that names the real file. Nothing AB-87's reviews closed is reopened: the
+profile is unchanged, so job specs, other jobs' locks and client.toml stay
+write- or read-denied as before, and the copy has no token.
+
+Tests: `tests/dispatch.rs`,
+`an_isolated_workers_own_client_answers_initialize_and_job_status` (a real
+isolated dispatch whose worker runs the client and gets answers to
+`initialize`, `job_status` for its job and `list_workers`, cannot read the
+scratch client.toml, and finds no token in the copy), and
+`tests/sandbox.rs`, `a_workers_client_starts_when_client_toml_is_denied`
+(the fallback, and the original failure for a non-worker client).
+Mutation, once each: with neither the copy nor the fallback, the dispatch
+test fails with no reply to `initialize`; with the fallback only, it fails
+on `list_workers` returning no workers; with the copy only, the sandbox
+test fails; with the token left in the copy, the dispatch test fails on
+finding it.
+
 ## Ruled out
+
+- For AB-2361, the other suspects in the task: the state directory and
+  lock files (`try_lock_existing` already opens read-only, and the
+  reproduction failed before any of them was opened), a unix socket or
+  launchd lookup, and `setpgid` (the client answered under the profile once
+  the config read was avoided).
 
 - Re-denying paths in the shared `.git` one by one (design v4/v5): the
   review found holes in three places (the directory rename, worktree

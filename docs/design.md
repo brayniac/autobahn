@@ -3227,6 +3227,8 @@ After the job's branch is chosen and before `spec.json` is written, dispatch:
 5. Sets `PATH` (shims first), `CLOUDSDK_CONFIG`, `AWS_CONFIG_FILE`,
    `AWS_SHARED_CREDENTIALS_FILE` and `GH_CONFIG_DIR` (into `empty/`),
    `GIT_CONFIG_GLOBAL`, and `AUTOBAHN_SANDBOX` (the profile's path).
+   Writes `sandbox/client.toml` for the worker's own autobahn-client and
+   sets `AUTOBAHN_CONFIG` to it (see "The worker's own client" below).
 6. Renders the profile (below), and runs the self-test under it. A failure
    refuses the dispatch and gives the task back.
 7. Adds a paragraph to the prompt saying what the worker can reach, and runs
@@ -3383,6 +3385,39 @@ only with `AUTOBAHN_TEST_LAUNCHSERVICES=1`, because it launches an app.
   the worktree, as a worktree does.
 - `job_status`, `wait_job` and `extend_job` from the worker open
   `supervisor.lock` read-only, which `flock` allows.
+
+#### The worker's own client
+
+A worker's `--mcp-config` starts autobahn-client as a child of the worker,
+so it runs under the profile. The profile denies reading
+`~/.config/autobahn`, where client.toml holds worker tokens; before
+AB-2361 the client exited with `reading .../client.toml: Operation not
+permitted` before it answered `initialize`. Dispatch now writes
+`supervisors/<id>/sandbox/client.toml` and the worker's environment sets
+`AUTOBAHN_CONFIG` to it. It holds the server URL the job uses,
+`allow_api_billing`, `dispatch_policy`, and the `[workers]` tables without
+`token`, `set_env` or `set_env_from_file`; no other table (`[roles]`,
+`[maintain]`, `[gateway]`, `[memory]` and the rest) is copied. A worker
+MCP config that passes `--config` or sets `AUTOBAHN_CONFIG` to the real
+file still starts the client: with `AUTOBAHN_WORKER` set, a config the
+client may not read is an empty one, with a warning on stderr.
+
+What the worker's client may read and write under the profile:
+
+- It reads its client.toml copy, which it cannot write (the sandbox
+  directory is write-denied), and the jobs' `state.json` files under the
+  state directory for `job_status` and `wait_job` (reads there are not
+  denied, for the worker's shell either). It opens `supervisor.lock`
+  read-only.
+- It writes only `supervisors/<id>/extend.*`, for `extend_job`, as the
+  profile allows for its own job. It starts no recovery, upload or sweep
+  (`AUTOBAHN_WORKER` turns them off), and refuses pickup, checkpoint,
+  complete, dispatch, cancel_job, review_attempt and select_attempt.
+- It cannot read client.toml itself, the tokens in it, or any other path
+  the profile denies. The copy holds no token: what it shows of each
+  worker (command, model, notes, the names of passed variables) is what a
+  job's `spec.json`, which the worker can already read, holds for that
+  job's worker.
 
 #### What a sandboxed worker cannot do
 
