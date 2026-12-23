@@ -3379,6 +3379,7 @@ fn the_judge_and_the_poster_run_at_once() {
         },
         jobs: 4,
         limit: None,
+        profile_categories: false,
         writes: researcher::write::Target::Direct,
         lock: None,
         waits: researcher::judge::ClaimWaits::default(),

@@ -68,7 +68,70 @@ pub struct Repo {
     index_file: Option<PathBuf>,
     /// Run git with `core.hooksPath` set to this directory (`-c`).
     hooks_path: Option<PathBuf>,
+    /// Run git under this Seatbelt profile text (`sandbox-exec -p`): every
+    /// local command in a sandboxed worker's tree (AB-87). Commands that
+    /// talk to a remote run outside it ([`NETWORK_COMMANDS`]).
+    sandbox: Option<std::sync::Arc<str>>,
+    /// The tree is a worker's ([`Repo::open_job_tree`]): git runs with
+    /// [`JOB_TREE_CONFIG`], so nothing in the tree or in a repository
+    /// nested in it runs a program.
+    job_tree: bool,
+    /// In a job tree, run `status` and `diff` with
+    /// `--ignore-submodules=dirty` and `diff.ignoreSubmodules=dirty`
+    /// ([`JOB_TREE_SUBMODULE_CONFIG`]). Set by [`Repo::open_job_tree`];
+    /// cleared for a job with no sandbox ([`Repo::for_job`]) and by
+    /// [`Repo::with_submodule_changes`].
+    hide_dirty_submodules: bool,
 }
+
+/// What [`run_output`] runs git with, besides its arguments.
+#[derive(Debug, Clone, Copy, Default)]
+struct RunOpts<'a> {
+    batch_ssh: bool,
+    strip_billing_env: bool,
+    index_file: Option<&'a Path>,
+    hooks_path: Option<&'a Path>,
+    sandbox: Option<&'a str>,
+    job_tree: bool,
+    hide_dirty_submodules: bool,
+}
+
+/// Config every git command in a worker's tree runs with (AB-87): no
+/// fsmonitor hook (`core.fsmonitor` runs a program on `status`, read from
+/// any repository git enters), and no recursion into submodules, whose
+/// config the worker writes. `-c` reaches the git commands git starts in a
+/// submodule too.
+///
+/// Measured on a nested repository whose `core.fsmonitor` names a script:
+/// plain `git status` ran it twice; `-c core.fsmonitor=false` alone, or
+/// `--ignore-submodules=dirty` alone, ran it never.
+pub const JOB_TREE_CONFIG: [&str; 5] = [
+    "core.fsmonitor=false",
+    "submodule.recurse=false",
+    "push.recurseSubmodules=no",
+    "fetch.recurseSubmodules=no",
+    "status.submoduleSummary=false",
+];
+
+/// Config a sandboxed job's tree adds, with `--ignore-submodules=dirty` on
+/// `status` and `diff`: `git status` then does not start `git status`
+/// inside a submodule, which reads the submodule's config (a filter or a
+/// textconv there runs a program). `dirty` (not `all`) still reports a
+/// submodule whose commit moved, so the supervisor's commit keeps the new
+/// pointer, and a change inside a submodule's own files does not stop that
+/// commit.
+///
+/// Not for a job with no sandbox, whose worker can already run any
+/// program: gc must see changes inside a submodule there, or it would
+/// remove the worktree with them. gc's status of a sandboxed job's tree
+/// runs under the job's profile without it, for the same reason
+/// ([`Repo::with_submodule_changes`]).
+pub const JOB_TREE_SUBMODULE_CONFIG: &str = "diff.ignoreSubmodules=dirty";
+
+/// git subcommands that reach a remote. In a sandboxed tree they run
+/// outside the profile, which denies the ssh keys and agents a push needs;
+/// [`JOB_TREE_CONFIG`] still applies.
+pub const NETWORK_COMMANDS: [&str; 4] = ["push", "ls-remote", "fetch", "remote-https"];
 
 /// Where a checkpoint pushes: the remote name, its URL with credentials
 /// removed, and the remote branch.
@@ -122,38 +185,59 @@ impl ScopedValue {
 impl Repo {
     /// The repository containing `dir`.
     pub async fn open(dir: &Path) -> Result<Self> {
-        let root = run(
-            dir,
-            &["rev-parse", "--show-toplevel"],
-            false,
-            false,
-            None,
-            None,
-            None,
-        )
-        .await
-        .with_context(|| format!("{} is not inside a git repository", dir.display()))?;
+        Self::open_with(dir, false).await
+    }
+
+    /// The repository at the top of a job's worktree, which its worker
+    /// could change: every command runs with [`JOB_TREE_CONFIG`], hooks off
+    /// (`core.hooksPath=/dev/null`, unless [`Repo::with_hooks_path`] sets
+    /// the supervisor's), and no billing variables. `status` and `diff`
+    /// skip changes inside submodules until [`Repo::for_job`] says the job
+    /// has no sandbox or adds its profile (AB-87).
+    pub async fn open_job_tree(dir: &Path) -> Result<Self> {
+        Ok(Self::open_with(dir, true)
+            .await?
+            .without_billing_env()
+            .with_hooks_path(PathBuf::from("/dev/null")))
+    }
+
+    async fn open_with(dir: &Path, job_tree: bool) -> Result<Self> {
+        let opts = RunOpts {
+            job_tree,
+            hooks_path: job_tree.then_some(Path::new("/dev/null")),
+            ..Default::default()
+        };
+        let root = run(dir, &["rev-parse", "--show-toplevel"], opts, None)
+            .await
+            .with_context(|| format!("{} is not inside a git repository", dir.display()))?;
         let root = PathBuf::from(root);
         let user_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
             || std::env::var_os("GIT_SSH").is_some()
-            || run(
-                &root,
-                &["config", "--get", "core.sshCommand"],
-                false,
-                false,
-                None,
-                None,
-                None,
-            )
-            .await
-            .is_ok_and(|v| !v.is_empty());
+            || run(&root, &["config", "--get", "core.sshCommand"], opts, None)
+                .await
+                .is_ok_and(|v| !v.is_empty());
         Ok(Self {
             root,
             batch_ssh: !user_ssh,
             strip_billing_env: false,
             index_file: None,
             hooks_path: None,
+            sandbox: None,
+            job_tree,
+            hide_dirty_submodules: job_tree,
         })
+    }
+
+    fn opts(&self) -> RunOpts<'_> {
+        RunOpts {
+            batch_ssh: self.batch_ssh,
+            strip_billing_env: self.strip_billing_env,
+            index_file: self.index_file.as_deref(),
+            hooks_path: self.hooks_path.as_deref(),
+            sandbox: self.sandbox.as_deref(),
+            job_tree: self.job_tree,
+            hide_dirty_submodules: self.hide_dirty_submodules,
+        }
     }
 
     /// Run git without billing variables in its environment (see
@@ -163,10 +247,36 @@ impl Repo {
         self
     }
 
+    /// Set up a job tree ([`Repo::open_job_tree`]) for its job: under
+    /// `sandbox`, the profile text from the job's spec, when it has one;
+    /// else with `status` and `diff` seeing changes inside submodules, as
+    /// they do outside a job tree ([`JOB_TREE_SUBMODULE_CONFIG`]).
+    pub fn for_job(self, sandbox: Option<&str>) -> Self {
+        match sandbox {
+            Some(p) => self.with_sandbox(p),
+            None => self.with_submodule_changes(),
+        }
+    }
+
+    /// Let `status` and `diff` in a job tree look inside submodules, which
+    /// starts git there with the submodule's config. Only for a job with no
+    /// sandbox, or under the job's profile ([`Repo::with_sandbox`]).
+    pub fn with_submodule_changes(mut self) -> Self {
+        self.hide_dirty_submodules = false;
+        self
+    }
+
     /// Run git with `core.hooksPath` set to `dir`, whatever the repository's
     /// config says.
     pub fn with_hooks_path(mut self, dir: PathBuf) -> Self {
         self.hooks_path = Some(dir);
+        self
+    }
+
+    /// Run git under the Seatbelt profile `profile` (the text, not a file
+    /// the worker could have replaced).
+    pub fn with_sandbox(mut self, profile: &str) -> Self {
+        self.sandbox = Some(profile.into());
         self
     }
 
@@ -188,16 +298,7 @@ impl Repo {
     async fn git_input(&self, args: &[&str], input: Option<&str>) -> Result<String> {
         let start = std::time::Instant::now();
         loop {
-            let r = run(
-                &self.root,
-                args,
-                self.batch_ssh,
-                self.strip_billing_env,
-                self.index_file.as_deref(),
-                self.hooks_path.as_deref(),
-                input,
-            )
-            .await;
+            let r = run(&self.root, args, self.opts(), input).await;
             match &r {
                 Err(e)
                     if args.first() == Some(&"config")
@@ -222,16 +323,7 @@ impl Repo {
     }
 
     async fn output(&self, args: &[&str], input: Option<&str>) -> Result<std::process::Output> {
-        run_output(
-            &self.root,
-            args,
-            self.batch_ssh,
-            self.strip_billing_env,
-            self.index_file.as_deref(),
-            self.hooks_path.as_deref(),
-            input,
-        )
-        .await
+        run_output(&self.root, args, self.opts(), input).await
     }
 
     async fn git_ok(&self, args: &[&str]) -> bool {
@@ -1044,15 +1136,49 @@ pub(crate) fn fail_next_show_ref(dir: &Path) {
     FAIL_NEXT_SHOW_REF.lock().unwrap().insert(key);
 }
 
+/// `args` with `--ignore-submodules=dirty` after the subcommand when it is
+/// `status` or `diff` ([`JOB_TREE_SUBMODULE_CONFIG`] says when, and why
+/// not `all`).
+fn job_tree_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut out: Vec<&str> = args.to_vec();
+    if let Some(i) = args.iter().position(|a| !a.starts_with('-'))
+        && matches!(args[i], "status" | "diff")
+    {
+        out.insert(i + 1, "--ignore-submodules=dirty");
+    }
+    out
+}
+
+/// The subcommand in `args`: the first argument that is not an option.
+fn subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
+    args.iter().find(|a| !a.starts_with('-')).copied()
+}
+
 async fn run_output(
     dir: &Path,
     args: &[&str],
-    batch_ssh: bool,
-    strip_billing_env: bool,
-    index_file: Option<&Path>,
-    hooks_path: Option<&Path>,
+    opts: RunOpts<'_>,
     input: Option<&str>,
 ) -> Result<std::process::Output> {
+    let RunOpts {
+        batch_ssh,
+        strip_billing_env,
+        index_file,
+        hooks_path,
+        sandbox,
+        job_tree,
+        hide_dirty_submodules,
+    } = opts;
+    let sandbox =
+        sandbox.filter(|_| !subcommand(args).is_some_and(|c| NETWORK_COMMANDS.contains(&c)));
+    let hide_dirty = job_tree && hide_dirty_submodules;
+    let args_owned;
+    let args: &[&str] = if hide_dirty {
+        args_owned = job_tree_args(args);
+        &args_owned
+    } else {
+        args
+    };
     #[cfg(test)]
     if args.first() == Some(&"show-ref") {
         let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -1065,7 +1191,27 @@ async fn run_output(
             });
         }
     }
-    let mut cmd = Command::new("git");
+    let mut cmd = match sandbox {
+        Some(profile) => {
+            let mut c = Command::new(crate::sandbox::SANDBOX_EXEC);
+            c.arg("-p").arg(profile).arg("git");
+            c
+        }
+        None => Command::new("git"),
+    };
+    if job_tree {
+        for kv in JOB_TREE_CONFIG {
+            cmd.arg("-c").arg(kv);
+        }
+    }
+    if hide_dirty {
+        cmd.arg("-c").arg(JOB_TREE_SUBMODULE_CONFIG);
+    }
+    if job_tree {
+        // A worker's `refs/replace` would otherwise change which commits
+        // and trees the supervisor's checks of its history read.
+        cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+    }
     if let Some(h) = hooks_path {
         let mut kv = std::ffi::OsString::from("core.hooksPath=");
         kv.push(h);
@@ -1150,25 +1296,8 @@ fn git_failed(args: &[&str], out: &std::process::Output) -> anyhow::Error {
     }
 }
 
-async fn run(
-    dir: &Path,
-    args: &[&str],
-    batch_ssh: bool,
-    strip_billing_env: bool,
-    index_file: Option<&Path>,
-    hooks_path: Option<&Path>,
-    input: Option<&str>,
-) -> Result<String> {
-    let out = run_output(
-        dir,
-        args,
-        batch_ssh,
-        strip_billing_env,
-        index_file,
-        hooks_path,
-        input,
-    )
-    .await?;
+async fn run(dir: &Path, args: &[&str], opts: RunOpts<'_>, input: Option<&str>) -> Result<String> {
+    let out = run_output(dir, args, opts, input).await?;
     if !out.status.success() {
         return Err(git_failed(args, &out));
     }

@@ -96,6 +96,8 @@ pub struct Prompt {
     pub system: String,
     /// Names a reply may list in `matches`.
     pub names: Vec<String>,
+    /// The profile's categories. Not in the request, so not in `hash`.
+    pub categories: Vec<String>,
     /// First 16 hex digits of the MD5 of the request body without a model
     /// or paper: the system prompt, the reply schema, the user-message
     /// template and the sampling settings.
@@ -145,6 +147,7 @@ impl Prompt {
             profile: p.name.clone(),
             system: s,
             names,
+            categories: p.categories.clone(),
             hash: String::new(),
         };
         let template = serde_json::to_string(&prompt.request("", "", "")).expect("serializable");
@@ -419,6 +422,10 @@ pub struct JudgePlan {
     pub scope: Scope,
     pub jobs: usize,
     pub limit: Option<usize>,
+    /// In a [`Scope::Window`], skip a pair whose paper is in none of the
+    /// profile's categories, primary or cross-listed. [`Scope::Pairs`]
+    /// judges the pairs it lists either way.
+    pub profile_categories: bool,
     /// Where verdicts are written: directly, or through `serve`. Through
     /// `serve`, the run takes claims on its pairs when `serve` answers the
     /// start probe.
@@ -563,13 +570,35 @@ type Paper = (Arc<str>, Arc<str>, Arc<str>);
 /// A position in a window: the (submitted, id) of the last paper read.
 type Position = (String, String);
 
+/// The profile's categories as a JSON array, for `json_each` in a query.
+fn categories_json(p: &Prompt) -> String {
+    json!(p.categories).to_string()
+}
+
 /// Pairs among `papers` with no verdict from this model and prompt,
 /// profile by profile, so consecutive requests share a system prompt the
-/// server may have cached.
-fn pending(db: &Db, prompts: &[Prompt], model: &str, papers: &[Paper]) -> Result<Vec<Job>> {
+/// server may have cached. With `profile_categories`, only pairs whose paper
+/// is in one of the profile's categories.
+fn pending(
+    db: &Db,
+    prompts: &[Prompt],
+    model: &str,
+    papers: &[Paper],
+    profile_categories: bool,
+) -> Result<Vec<Job>> {
+    let mut listed = db.conn.prepare(
+        "SELECT EXISTS (SELECT 1 FROM paper_categories WHERE paper_id = ?1
+                        AND category IN (SELECT value FROM json_each(?2)))",
+    )?;
     let mut jobs = Vec::new();
     for (i, p) in prompts.iter().enumerate() {
+        let categories = categories_json(p);
         for (id, title, abstract_) in papers {
+            if profile_categories
+                && !listed.query_row(params![id, categories], |r| r.get::<_, bool>(0))?
+            {
+                continue;
+            }
             if !done(db, id, p, model)? {
                 jobs.push(Job {
                     paper_id: id.clone(),
@@ -767,7 +796,24 @@ fn judge_scope(
                 .run_finish(db, run_id, run.done, run.total, status, Utc::now())?;
         }
         Scope::Window { since, until } => {
-            run.total = window_todo(db, since, until, prompts, &server.model)?.min(*left);
+            if plan.profile_categories {
+                for (profile, category) in unused_categories(db, prompts)? {
+                    warn!(
+                        %profile,
+                        %category,
+                        "no paper in the database has this category of the profile"
+                    );
+                }
+            }
+            run.total = window_todo(
+                db,
+                since,
+                until,
+                prompts,
+                &server.model,
+                plan.profile_categories,
+            )?
+            .min(*left);
             let run_id = run
                 .writer
                 .run_start(db, run.total, server.base_url(), Utc::now())?;
@@ -781,7 +827,8 @@ fn judge_scope(
                     if papers.is_empty() {
                         break;
                     }
-                    let mut jobs = pending(db, prompts, &server.model, &papers)?;
+                    let mut jobs =
+                        pending(db, prompts, &server.model, &papers, plan.profile_categories)?;
                     jobs.truncate(*left);
                     *left -= jobs.len();
                     read += jobs.len();
@@ -941,26 +988,58 @@ fn judge_deferred(
     Ok(())
 }
 
-/// Pairs in [since, until) with no verdict from this model and prompt.
+/// The (profile, category) pairs whose category no paper in the database has:
+/// a misspelled one, or one the instance does not fetch. Names are compared
+/// exactly, as [`pending`] does.
+fn unused_categories(db: &Db, prompts: &[Prompt]) -> Result<Vec<(String, String)>> {
+    let mut used = db
+        .conn
+        .prepare("SELECT EXISTS (SELECT 1 FROM paper_categories WHERE category = ?1)")?;
+    let mut unused = Vec::new();
+    for p in prompts {
+        for c in &p.categories {
+            if !used.query_row(params![c], |r| r.get::<_, bool>(0))? {
+                unused.push((p.profile.clone(), c.clone()));
+            }
+        }
+    }
+    Ok(unused)
+}
+
+/// Pairs in [since, until) with no verdict from this model and prompt. With
+/// `profile_categories`, only those [`pending`] keeps.
 fn window_todo(
     db: &Db,
     since: &str,
     until: &str,
     prompts: &[Prompt],
     model: &str,
+    profile_categories: bool,
 ) -> Result<usize> {
     let mut stmt = db.conn.prepare(
         "SELECT count(*) FROM papers p
          WHERE p.deleted = 0 AND p.submitted >= ?1 AND p.submitted < ?2
            AND p.title IS NOT NULL AND p.abstract IS NOT NULL
            AND NOT EXISTS (SELECT 1 FROM judgements j WHERE j.paper_id = p.id
-                           AND j.profile = ?3 AND j.model = ?4 AND j.prompt = ?5)",
+                           AND j.profile = ?3 AND j.model = ?4 AND j.prompt = ?5)
+           AND (NOT ?6 OR EXISTS (SELECT 1 FROM paper_categories c
+                                  WHERE c.paper_id = p.id AND c.category IN
+                                        (SELECT value FROM json_each(?7))))",
     )?;
     let mut total = 0;
     for p in prompts {
-        let n: i64 = stmt.query_row(params![since, until, p.profile, model, p.hash], |r| {
-            r.get(0)
-        })?;
+        let n: i64 = stmt.query_row(
+            params![
+                since,
+                until,
+                p.profile,
+                model,
+                p.hash,
+                profile_categories,
+                categories_json(p)
+            ],
+            |r| r.get(0),
+        )?;
         total += n as usize;
     }
     Ok(total)
@@ -1467,6 +1546,7 @@ keywords = ["k"]
             },
             jobs: 2,
             limit: None,
+            profile_categories: false,
             writes: crate::write::Target::Direct,
             lock: None,
             waits: ClaimWaits::default(),
@@ -1555,12 +1635,20 @@ keywords = ["k"]
         let prompts = [a, b];
         // Three papers, two profiles, one pair judged by model m.
         assert_eq!(
-            window_todo(&db, "2026-11-10", "2026-11-11", &prompts, "m").unwrap(),
+            window_todo(&db, "2026-11-10", "2026-11-11", &prompts, "m", false).unwrap(),
             5
         );
         // The third paper is posted at 00:02, outside [00:00, 00:02).
         assert_eq!(
-            window_todo(&db, "2026-11-10", "2026-11-10T00:02:00Z", &prompts, "m").unwrap(),
+            window_todo(
+                &db,
+                "2026-11-10",
+                "2026-11-10T00:02:00Z",
+                &prompts,
+                "m",
+                false
+            )
+            .unwrap(),
             3
         );
     }
@@ -1974,6 +2062,150 @@ keywords = ["k"]
         assert_eq!(seen.len(), n, "every paper once, none skipped");
     }
 
+    /// Judge one paper per category set, with profiles in cs.OS, cs.DC and
+    /// cs.PF ("first") and in cs.LG ("second"). Returns the titles sent, the
+    /// report, and the pairs `window_todo` counts before the run. The count
+    /// is taken directly because a run that ends corrects its total.
+    fn sent_with_categories(plan: &JudgePlan) -> (Vec<String>, JudgeReport, usize) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let (base, _) = serve(move |req| {
+            seen2.lock().unwrap().push(title_of(req));
+            verdict("none")
+        });
+        let papers = [
+            ("2611.00001", "primary", vec![("cs.OS", 1)]),
+            ("2611.00002", "cross-list", vec![("cs.CR", 1), ("cs.DC", 0)]),
+            (
+                "2611.00003",
+                "two of its own",
+                vec![("cs.OS", 1), ("cs.PF", 0)],
+            ),
+            ("2611.00004", "the other profile's", vec![("cs.LG", 1)]),
+            ("2611.00005", "neither's", vec![("math.CO", 1)]),
+            ("2611.00006", "no categories", vec![]),
+        ];
+        let titles: Vec<(&str, &str)> = papers.iter().map(|(id, t, _)| (*id, *t)).collect();
+        let mut db = db_with_papers(&titles);
+        for (id, _, cats) in &papers {
+            for (c, primary) in cats {
+                db.conn
+                    .execute(
+                        "INSERT INTO paper_categories (paper_id, category, is_primary)
+                         VALUES (?1, ?2, ?3)",
+                        params![id, c, primary],
+                    )
+                    .unwrap();
+            }
+        }
+        let mut first = fixed_profile();
+        first.name = "first".into();
+        first.categories = vec!["cs.OS".into(), "cs.DC".into(), "cs.PF".into()];
+        let mut second = fixed_profile();
+        second.name = "second".into();
+        second.categories = vec!["cs.LG".into()];
+        let prompts = [Prompt::new(&first), Prompt::new(&second)];
+        let todo = window_todo(
+            &db,
+            "2026-11-01",
+            "2026-12-01",
+            &prompts,
+            "test-model",
+            plan.profile_categories,
+        )
+        .unwrap();
+        let r = run_judge(&mut db, &server(&base), &prompts, plan).unwrap();
+        let seen = seen.lock().unwrap().clone();
+        (seen, r, todo)
+    }
+
+    #[test]
+    fn a_window_can_skip_papers_outside_the_profiles_categories() {
+        let mut plan = window();
+        plan.jobs = 1;
+        let (seen, r, todo) = sent_with_categories(&plan);
+        assert_eq!((seen.len(), r.none, todo), (12, 12, 12), "off: every pair");
+
+        plan.profile_categories = true;
+        let (seen, r, todo) = sent_with_categories(&plan);
+        assert_eq!(
+            seen,
+            [
+                "two of its own",
+                "cross-list",
+                "primary",
+                "the other profile's"
+            ]
+        );
+        assert_eq!((r.none, todo), (4, 4), "the count leaves out skipped pairs");
+
+        // The limit counts pairs that are judged, not pairs skipped.
+        plan.limit = Some(4);
+        assert_eq!(sent_with_categories(&plan).0.len(), 4);
+
+        // Pairs named in a labels file are judged whatever their categories.
+        plan.limit = None;
+        plan.scope = Scope::Pairs(vec![("2611.00005".into(), "first".into())]);
+        assert_eq!(sent_with_categories(&plan).0, ["neither's"]);
+    }
+
+    /// A run that stops keeps the total it started with, so this sees the
+    /// setting reach `window_todo`.
+    #[test]
+    fn a_stopped_runs_total_leaves_out_papers_outside_the_categories() {
+        let (base, _) = serve(|_| (200, completion("not json", "stop")));
+        let ids: Vec<String> = (0..12).map(|i| format!("2611.{i:05}")).collect();
+        let papers: Vec<(&str, &str)> = ids.iter().map(|id| (id.as_str(), "T")).collect();
+        let mut db = db_with_papers(&papers);
+        for (i, id) in ids.iter().enumerate() {
+            let category = if i == 0 { "math.CO" } else { "cs.OS" };
+            db.conn
+                .execute(
+                    "INSERT INTO paper_categories (paper_id, category, is_primary)
+                     VALUES (?1, ?2, 1)",
+                    params![id, category],
+                )
+                .unwrap();
+        }
+        let mut plan = window();
+        plan.jobs = 1;
+        plan.profile_categories = true;
+        let prompts = [Prompt::new(&fixed_profile())];
+        let r = run_judge(&mut db, &server(&base), &prompts, &plan).unwrap();
+        assert!(r.stopped);
+        let total: i64 = db
+            .conn
+            .query_row("SELECT total FROM runs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 11);
+    }
+
+    #[test]
+    fn names_the_profile_categories_no_paper_has() {
+        let db = db_with_papers(&[("2611.00001", "A")]);
+        db.conn
+            .execute(
+                "INSERT INTO paper_categories (paper_id, category, is_primary)
+                 VALUES ('2611.00001', 'cs.OS', 1)",
+                [],
+            )
+            .unwrap();
+        let mut p = fixed_profile();
+        p.categories = vec!["cs.OS".into(), "cs.os".into(), "cs.DB".into()];
+        let unused = unused_categories(&db, &[Prompt::new(&p)]).unwrap();
+        let names: Vec<&str> = unused.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(names, ["cs.os", "cs.DB"]);
+        assert_eq!(unused[0].0, "fixed");
+    }
+
+    #[test]
+    fn categories_do_not_change_the_prompt_hash() {
+        let p = fixed_profile();
+        let mut q = fixed_profile();
+        q.categories = vec!["cs.DB".into()];
+        assert_eq!(Prompt::new(&p).hash, Prompt::new(&q).hash);
+    }
+
     #[test]
     fn a_stop_ends_the_window() {
         let (base, count) = serve(|_| (200, completion("not json", "stop")));
@@ -2042,6 +2274,7 @@ keywords = ["k"]
             },
             jobs: 1,
             limit: None,
+            profile_categories: false,
             writes: crate::write::Target::Direct,
             lock: None,
             waits: ClaimWaits::default(),
@@ -2141,6 +2374,7 @@ keywords = ["k"]
             ),
             jobs: 1,
             limit: None,
+            profile_categories: false,
             writes: crate::write::Target::Direct,
             lock: None,
             waits: ClaimWaits::default(),
@@ -2205,6 +2439,7 @@ keywords = ["k"]
             },
             jobs: 1,
             limit: None,
+            profile_categories: false,
             writes: crate::write::Target::Direct,
             lock: None,
             waits: ClaimWaits::default(),
@@ -2311,6 +2546,7 @@ keywords = ["k"]
             },
             jobs: 1,
             limit: None,
+            profile_categories: false,
             writes: crate::write::Target::Direct,
             lock: None,
             waits: ClaimWaits::default(),

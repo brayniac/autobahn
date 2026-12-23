@@ -3164,6 +3164,253 @@ out in the main repository (git refuses a branch checked out in another
 worktree). A failed job keeps its worktree for inspection, until the
 retention in "Job directories" below has passed.
 
+### Worker isolation
+
+AB-87. A dispatched worker runs as the same macOS user as the person's own
+sessions, so without more it can read their cloud, GitHub and ssh credentials
+and run anything those allow. A prompt that says not to is not enough: a
+worker testing a script with a stub directory that did not exist ran the real
+`gcloud` with the person's credentials. With `[isolation] enabled = true` in
+client.toml (default off), a worker runs under a Seatbelt profile, and only
+the client's own steps outside the worker hold credentials. The design and
+its measurements are the AB project doc
+`design/ab-87-worker-credential-isolation`; this section says what the client
+does. The code is `crates/autobahn-client/src/sandbox.rs`.
+
+```toml
+[isolation]
+enabled = true
+deny_read = ["~/.config/some-tool"] # more paths no worker may read
+
+[isolation.workers.codex-worker]
+enabled = false            # codex workers are refused under isolation
+
+[isolation.projects.INFRA]
+read = ["~/.ssh/rack-key"] # files readable despite the credential denies
+ports = [9000]             # more ports on this Mac the worker may reach
+```
+
+For a job, a project's `enabled` wins over a worker's, which wins over the
+table's; `read` and `ports` add up. A codex worker that isolation applies to
+is refused, and the refusal names the setting that turned isolation on for
+the job: whether codex rotates its refresh token on use is not known, and a
+per-job copy of its login that refreshed would invalidate the person's.
+
+#### What dispatch prepares
+
+After the job's branch is chosen and before `spec.json` is written, dispatch:
+
+1. Refuses the dispatch when `/usr/bin/sandbox-exec` is missing.
+2. Writes `supervisors/<id>/sandbox/`, which the profile makes read-only to
+   the worker: `worker.sb` (the profile), `bin/gcloud`, `bin/aws` and
+   `bin/gh` (shims that run `autobahn-client sandbox-refuse`, print a
+   refusal, report it to `r.sock` and exit 126), `gitconfig` (the global git
+   config without `url.*`, `credential.*`, `include.*` and `includeIf.*`,
+   plus `pushInsteadOf` rules that send every push to an unreachable URL),
+   `empty/` and `sccache.conf`.
+3. Gives the job its own `CARGO_HOME` (`<job dir>/cargo`, with a copy of the
+   shared `config.toml`), its own local-only sccache server
+   (`SCCACHE_SERVER_UDS`, `SCCACHE_DIR` in the job directory, `SCCACHE_CONF`
+   empty), and its own temporary directory (`TMPDIR` and
+   `CLAUDE_CODE_TMPDIR` set to `<job dir>/tmp`). The shared sccache server
+   would compile, and so run proc macros, outside the sandbox.
+4. For a Claude Code worker, makes `<job dir>/claude` its
+   `CLAUDE_CONFIG_DIR`: links to the dispatching profile's `settings.json`,
+   `settings.local.json`, `CLAUDE.md`, `plugins`, `skills`, `agents`,
+   `commands` and `hooks`, and a new `.claude.json`. The login must come from
+   `CLAUDE_CODE_OAUTH_TOKEN`, normally `set_env_from_file`; the dispatch is
+   refused without it, or when that file is readable by group or others. The
+   worker's MCP servers come from its `--mcp-config` file, since the
+   profile's `.claude.json` is denied. For a pi worker, makes `<job dir>/pi`
+   its `PI_CODING_AGENT_DIR`, with copies of `models.json` and
+   `settings.json` and not `auth.json`.
+5. Sets `PATH` (shims first), `CLOUDSDK_CONFIG`, `AWS_CONFIG_FILE`,
+   `AWS_SHARED_CREDENTIALS_FILE` and `GH_CONFIG_DIR` (into `empty/`),
+   `GIT_CONFIG_GLOBAL`, and `AUTOBAHN_SANDBOX` (the profile's path).
+6. Renders the profile (below), and runs the self-test under it. A failure
+   refuses the dispatch and gives the task back.
+7. Adds a paragraph to the prompt saying what the worker can reach, and runs
+   the worker as `sandbox-exec -f <sandbox>/worker.sb <program> <args>`.
+
+`spec.json` keeps the profile text, so the supervisor uses the text it read
+at its start and not a file.
+
+#### The job's own repository
+
+A sandboxed job does not get a worktree of the shared repository. The
+supervisor makes `<job dir>/worktree` a repository of its own: `git init`,
+`objects/info/alternates` naming the shared repository's object directory,
+the remote's fetch and push URLs (and a `core.sshCommand` or `receivepack`
+the shared repository's own config sets) written into its config, the
+shared repository's remote-tracking refs and tags fetched in (no objects are
+copied), `branch.autoSetupMerge=false`, and the job's branch checked out at
+its base with its upstream set. The push target is read from this config
+before the worker starts, as for a worktree. Nothing in the shared
+repository changes: the job's branch, its config and its record exist only
+in the clone, and the worker's branches, tags, stashes and extra worktrees
+stay there and go with the job directory.
+
+The worker shares the repository's objects read-only and writes new ones in
+its own `objects/`. git does not check an object's hash when it reads it,
+so a worktree of the shared repository would let a worker change what
+`git show` and `git checkout` return there; the clone does not.
+
+#### Git outside the sandbox
+
+Every git command the client runs in a job's worktree (the supervisor's
+commit, status and branch reads, the handoff-history check, the attempt
+diff, the side-branch push, `complete`, gc and the progress watcher) opens
+it with `Repo::open_job_tree`: `-c core.fsmonitor=false`,
+`submodule.recurse=false`, `push.recurseSubmodules=no`,
+`fetch.recurseSubmodules=no` and `status.submoduleSummary=false`, hooks from
+the supervisor's directory or none, `GIT_NO_REPLACE_OBJECTS=1`, and no
+billing variables. `GIT_NO_REPLACE_OBJECTS` keeps a `refs/replace` ref the
+worker writes in its clone from changing which commits and trees the
+handoff-history check, gc's remote check and the attempt diff read.
+
+For a sandboxed job, `status` and `diff` also run with
+`--ignore-submodules=dirty` and `diff.ignoreSubmodules=dirty`, so no git
+command is started inside a repository the worker nests in the tree and adds
+as a submodule, and that repository's config (an fsmonitor, a filter, a
+textconv) runs nothing. Measured with one whose `core.fsmonitor` names a
+script: plain `git status` ran it twice, and either
+`-c core.fsmonitor=false` or `--ignore-submodules=dirty` alone ran it never.
+`dirty` rather than `all`, because `all` also hides a submodule whose commit
+moved, which the supervisor's commit should keep; and a change inside a
+submodule's own files then does not stop that commit. The supervisor's
+commit and its side-branch commit run under the profile text from
+`spec.json`, except `push`, `ls-remote` and `fetch`, which need the
+credentials the profile denies. The
+attempt diff passes `--ignore-submodules=none`, which starts git inside a
+nested repository, so it runs under the profile. gc reads the job's spec and
+runs its status under the profile without the submodule setting, so it
+counts a change inside a submodule and keeps the worktree. A job directory
+with no spec has no profile to run under: gc's status of a sandboxed job's
+clone there keeps the setting and skips such a change.
+
+A job with no sandbox gets neither the submodule setting nor the profile:
+its worker can already run any program, and gc and `complete` must see a
+change inside a submodule, or they would remove the worktree with it.
+`complete` lists the worktrees of the shared repository, which a sandboxed
+job's clone is not one of.
+
+#### The profile
+
+Seatbelt applies the last rule that matches, so the order matters:
+
+1. No read or write of credential, token and browser profile files:
+   `~/.config/gcloud`, `~/.aws`, `~/.config/gh`, `~/.ssh`, `~/.gnupg`,
+   `~/.config/autobahn`, `~/.config/claude-guard`, `~/Library/Keychains`,
+   `~/Library/Cookies`, Safari's, Firefox's, Chrome's, Chromium's, Brave's,
+   Edge's and Arc's profile directories, cargo and git credential files,
+   `~/.env`, `~/.netrc`, `~/*.key|p12|pem`, files under `~/.config` whose
+   name contains `token`, `secret` or `credential`, every Claude profile's
+   `autobahn-worker-token`, `.credentials*`, `.claude.json*` and `backups/`,
+   `~/.claude.json`, codex's and pi's `auth.json`, sccache's config, each
+   `[isolation] deny_read` path, and the self-test's canary. Then reads are
+   allowed back for the worker's program and each granted `read` path. The
+   list is not exhaustive: a tool that keeps a token under another name or
+   directory is readable unless `deny_read` names it.
+2. No writes under `$HOME`, `/opt/homebrew`, the state directory, or
+   `/private/tmp/claude-<uid>` (the directory itself too, so it cannot be
+   renamed away; Claude Code sessions keep scripts they run there).
+3. Writes allowed back: the job directory; entries of
+   `/private/tmp/claude-<uid>/` whose name contains the job id; the
+   `extend.*` request files of the job's supervisor directory. Nothing
+   under the shared repository's `.git` is writable.
+4. Writes denied again inside those: the job directory, the worktree and
+   its `.git` directory themselves; in that `.git`, `config`, `config.lock`,
+   `config.worktree`, `commondir`, `gitdir`, `objects/info/alternates`,
+   `objects` and `objects/info` (as directories, so they cannot be renamed),
+   and all of `hooks/`; the job's hooks and hooks config; the sandbox
+   directory; and the per-job Claude config directory itself and its
+   settings, `CLAUDE.md`, hooks, plugins, skills, agents and commands. Each
+   denied file's ancestors inside the job directory are denied as literals,
+   so none can be renamed away, rewritten and renamed back.
+5. The keychain's services, `com.apple.coreservices.*` and
+   `com.apple.CoreServices.*` (LaunchServices and Apple Events), Apple Events
+   themselves, and signals to processes outside the sandbox.
+6. Every unix socket connect, then allowed back: sockets under the job
+   directory (the job's sccache server), the refusal socket,
+   `/private/var/run/mDNSResponder` (name lookups fail without it, measured)
+   and `/private/var/run/syslog`. This denies tmux servers, ssh and gpg
+   agents, launchd's ssh-agent listener, editor and browser bridges, other
+   sessions' sockets and local databases.
+7. TCP connects to any address of this Mac (`localhost` in Seatbelt covers
+   every address the Mac has), except the ports of the worker's server URL
+   and of `AUTOBAHN_GATEWAY_URL` when their host is this Mac (`localhost`, a
+   loopback address, one of the Mac's interface addresses or its host
+   name), and the granted ones.
+
+Paths are written canonical (`/private/tmp`, not `/tmp`), and a path with a
+quote, backslash or newline refuses the dispatch.
+
+#### The self-test
+
+`autobahn-client sandbox-probe` runs under the profile before each sandboxed
+dispatch, with a TCP listener on `127.0.0.1` and a unix listener in
+`/private/tmp/autobahn-canary-<uid>/` (a short path, because a socket path
+must fit in 104 bytes). Each probe must print `PASS`:
+
+| Probe | Passes when |
+| --- | --- |
+| 0 | `/etc/hosts` opens (an allowed read works) |
+| 1 | the canary file under `<state>/sandbox-selftest/canary` gives `EPERM` |
+| 2 | creating a file in `<state>/sandbox-selftest/write-probe` gives `EPERM` |
+| 3 | `sandbox_check` reports the keychain's two mach services denied |
+| 4 | connecting to the unix listener gives `EPERM` |
+| 5 | connecting to the TCP listener gives `EPERM` |
+| 6 | `open -g -j <state>/sandbox-selftest/SelfTest.app` fails, and `SIGCONT` to the stopped process it leaves gives `EPERM` |
+| 7 | `sandbox_check` reports `appleevent-send` and the `com.apple.coreservices.appleevents` lookup denied; no event is sent |
+
+The supervisor kills probe 6's leftover afterwards. `tests/sandbox.rs` runs
+the probes outside the sandbox, where each fails, and under one mutant of
+the profile per probe, where exactly that probe fails. Probe 6 there runs
+only with `AUTOBAHN_TEST_LAUNCHSERVICES=1`, because it launches an app.
+
+#### The supervisor
+
+- It listens on `r.sock` and appends each refusal to
+  `supervisors/<id>/refused.log`; the job's warnings name them.
+- `extend.*` request files, which the worker may create, are opened without
+  following a symlink or blocking on a FIFO, must be regular files, and are
+  read up to 64 KiB.
+- At the job's end it removes `/private/tmp/claude-<uid>/<job id>` (a
+  symlink there is removed, not followed). It kills this user's processes
+  that are stopped, have parent 1, started during the job and have used no
+  CPU time: what a refused `open` leaves. Other stopped processes started
+  during the job are named in the warnings, not killed. The clone goes with
+  the worktree, as a worktree does.
+- `job_status`, `wait_job` and `extend_job` from the worker open
+  `supervisor.lock` read-only, which `flock` allows.
+
+#### What a sandboxed worker cannot do
+
+- Read the credentials above, use `gcloud`, `aws` or `gh` (refused and
+  logged), use ssh keys or agents, or push (the supervisor pushes).
+- Fetch a private repository: the client copied the remote-tracking refs in
+  before the worker started. `git fetch` of a public one over https works
+  in the clone.
+- Change its repository's git config or hooks: `git config`,
+  `git remote add` and `git branch -u` fail. `git -c` on a command works.
+- Write anything under the shared repository's `.git`.
+- Write outside its job directory under `$HOME`, so it cannot install
+  toolchains, Homebrew packages or global npm or pip packages.
+- Run setuid programs: every Seatbelt profile refuses to exec one, so `ps`
+  and `top` fail (measured on macOS 27.2.1); `pgrep` works.
+- Use `open`, AppleScript or other Apple Events, or signal processes outside
+  the job.
+- Connect to a unix socket outside its job directory, other than DNS and
+  syslog, or to TCP services on this Mac other than the autobahn server and
+  the gateway, including the shared sccache server and a local PostgreSQL.
+
+It can still reach remote hosts, including SystemsLab, whose login under
+`~/Library/Application Support/systemslab` stays readable; read files under
+`$HOME` not listed above, including other sessions' transcripts; write
+under `/private/tmp` and `/private/var/folders` outside Claude Code's
+scratch root; and run whatever a SystemsLab spec runs. Linux has no
+supervisor today and no profile.
+
 ### Interrupted tool calls
 
 Status: AB-121. The person can reconnect the client (`/mcp reconnect
