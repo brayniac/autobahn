@@ -1136,9 +1136,8 @@ async fn run_output(
     } else {
         args
     };
-    let sandbox = sandbox.filter(|_| {
-        !subcommand(args).is_some_and(|c| NETWORK_COMMANDS.contains(&c))
-    });
+    let sandbox =
+        sandbox.filter(|_| !subcommand(args).is_some_and(|c| NETWORK_COMMANDS.contains(&c)));
     #[cfg(test)]
     if args.first() == Some(&"show-ref") {
         let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
@@ -1248,12 +1247,7 @@ fn git_failed(args: &[&str], out: &std::process::Output) -> anyhow::Error {
     }
 }
 
-async fn run(
-    dir: &Path,
-    args: &[&str],
-    opts: RunOpts<'_>,
-    input: Option<&str>,
-) -> Result<String> {
+async fn run(dir: &Path, args: &[&str], opts: RunOpts<'_>, input: Option<&str>) -> Result<String> {
     let out = run_output(dir, args, opts, input).await?;
     if !out.status.success() {
         return Err(git_failed(args, &out));

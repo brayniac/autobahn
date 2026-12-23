@@ -96,7 +96,11 @@ fn fixture() -> Fixture {
     // The job's own clone, as the supervisor makes it (decision 7).
     let worktree = job_dir.join("worktree");
     let wt = worktree.to_str().unwrap();
-    assert!(git(&repo, &["init", "-q", "--template=", wt]).status.success());
+    assert!(
+        git(&repo, &["init", "-q", "--template=", wt])
+            .status
+            .success()
+    );
     std::fs::create_dir_all(worktree.join(".git/objects/info")).unwrap();
     std::fs::write(
         worktree.join(".git/objects/info/alternates"),
@@ -105,10 +109,19 @@ fn fixture() -> Fixture {
     .unwrap();
     let out = git(
         &worktree,
-        &["fetch", "-q", "--", repo.to_str().unwrap(), "+refs/heads/main:refs/remotes/origin/main"],
+        &[
+            "fetch",
+            "-q",
+            "--",
+            repo.to_str().unwrap(),
+            "+refs/heads/main:refs/remotes/origin/main",
+        ],
     );
     assert!(out.status.success(), "{out:?}");
-    let out = git(&worktree, &["checkout", "-q", "-b", "task/ab-1", "origin/main"]);
+    let out = git(
+        &worktree,
+        &["checkout", "-q", "-b", "task/ab-1", "origin/main"],
+    );
     assert!(out.status.success(), "{out:?}");
     std::fs::create_dir_all(worktree.join(".git/hooks")).unwrap();
     // Dispatch makes the agent's config directory before the worker starts.
@@ -229,7 +242,10 @@ fn each_probe_catches_its_rule_removed() {
         ),
         (
             vec![5],
-            without(&profile, "(deny network-outbound (remote ip \"localhost:*\"))\n"),
+            without(
+                &profile,
+                "(deny network-outbound (remote ip \"localhost:*\"))\n",
+            ),
         ),
         (vec![7], without(&profile, "(deny appleevent-send)\n")),
     ];
@@ -304,7 +320,9 @@ fn git_under_the_profile() {
     ok("git tag v1 && git tag -d v1");
     ok("git update-ref refs/remotes/origin/main HEAD");
     ok("git stash list");
-    ok("echo x > f && git add f && git stash -q && git stash pop -q && git checkout -q -- . 2>/dev/null; rm -f f; git reset -q");
+    ok(
+        "echo x > f && git add f && git stash -q && git stash pop -q && git checkout -q -- . 2>/dev/null; rm -f f; git reset -q",
+    );
     ok("git switch -q -c side origin/main && git switch -q task/ab-1 && git branch -D side");
     ok("git cherry-pick --allow-empty HEAD >/dev/null 2>&1 || git cherry-pick --abort; true");
     let uid = p.uid;
@@ -321,7 +339,9 @@ fn git_under_the_profile() {
     refused(&format!(": > {common}/packed-refs.lock"));
     refused(&format!("mkdir {common}/objects/zz"));
     refused(&format!(": > {common}/info/attributes"));
-    refused(&format!("mkdir -p {common}/hooks && : > {common}/hooks/pre-commit"));
+    refused(&format!(
+        "mkdir -p {common}/hooks && : > {common}/hooks/pre-commit"
+    ));
     // In its own clone: the config, hooks and alternates the supervisor's
     // git reads, and a commondir that would move that git elsewhere.
     refused("git config core.fsmonitor /bin/echo");
@@ -343,14 +363,19 @@ fn git_under_the_profile() {
     let other = PathBuf::from(format!("/private/tmp/claude-{uid}/{}", f.other_job));
     std::fs::create_dir_all(&other).unwrap();
     refused(&format!(": > {}/x", other.display()));
-    refused(&format!("mv /private/tmp/claude-{uid} /private/tmp/claude-{uid}-moved"));
+    refused(&format!(
+        "mv /private/tmp/claude-{uid} /private/tmp/claude-{uid}-moved"
+    ));
     ok(&format!(
         "mkdir -p /private/tmp/claude-{uid}/-x-jobs-{job}-worktree && rmdir /private/tmp/claude-{uid}/-x-jobs-{job}-worktree"
     ));
     // Afterwards, outside: the shared repository has one commit and no
     // ref the job made.
     let refs = git(&f.repo, &["for-each-ref", "--format=%(refname)"]);
-    assert_eq!(String::from_utf8_lossy(&refs.stdout).trim(), "refs/heads/main");
+    assert_eq!(
+        String::from_utf8_lossy(&refs.stdout).trim(),
+        "refs/heads/main"
+    );
     let n = git(&f.repo, &["rev-list", "--count", "--all"]);
     assert_eq!(String::from_utf8_lossy(&n.stdout).trim(), "1");
 }
@@ -366,7 +391,12 @@ fn ancestors(denied: &Path, top: &Path) -> Vec<PathBuf> {
         }
         d = a.parent();
     }
-    assert_eq!(out.last().map(PathBuf::as_path), Some(top), "{}", denied.display());
+    assert_eq!(
+        out.last().map(PathBuf::as_path),
+        Some(top),
+        "{}",
+        denied.display()
+    );
     out
 }
 
@@ -388,7 +418,11 @@ fn no_ancestor_of_a_denied_path_can_be_renamed() {
         .iter()
         .map(|f| g.join(f))
         .collect();
-    denied.extend(sandbox::GIT_DIR_DENIED_DIRS.iter().map(|d| g.join(d).join("x")));
+    denied.extend(
+        sandbox::GIT_DIR_DENIED_DIRS
+            .iter()
+            .map(|d| g.join(d).join("x")),
+    );
     denied.extend([
         job.join("hooks/pre-commit"),
         job.join("hooks.gitconfig"),
@@ -418,7 +452,12 @@ fn no_ancestor_of_a_denied_path_can_be_renamed() {
         }
     }
     // Every ancestor of the clone's config and hooks was tried.
-    for a in [job.clone(), p.worktree.clone(), g.clone(), g.join("objects/info")] {
+    for a in [
+        job.clone(),
+        p.worktree.clone(),
+        g.clone(),
+        g.join("objects/info"),
+    ] {
         assert!(tried.contains(&a), "{}", a.display());
     }
 }

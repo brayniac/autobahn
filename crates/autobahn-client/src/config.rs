@@ -1643,8 +1643,15 @@ mod tests {
             "[isolation.workers.cx]\nenabled = false\n[isolation.projects.P]\nenabled = true\n",
         )
         .unwrap();
-        let e = cfg.isolation.for_job("cx", "codex", "P").unwrap_err().to_string();
-        assert!(e.contains("set [isolation.projects.P] enabled = false to"), "{e}");
+        let e = cfg
+            .isolation
+            .for_job("cx", "codex", "P")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("set [isolation.projects.P] enabled = false to"),
+            "{e}"
+        );
         assert!(!e.contains("isolation.workers"), "{e}");
         assert!(toml::from_str::<Config>("[isolation]\nenable = true\n").is_err());
     }

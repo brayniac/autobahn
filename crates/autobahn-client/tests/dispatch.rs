@@ -7054,7 +7054,7 @@ state="$AUTOBAHN_STATE_DIR"
   if git config core.fsmonitor /bin/echo 2>/dev/null; then echo "own config written"; else echo "own config denied"; fi
   if git worktree add -q -b side-wt "$TMPDIR/side-wt" 2>/dev/null; then echo "worktree made"; fi
   if git branch side-b 2>/dev/null; then echo "branch made"; fi
-  case "$TMPDIR" in "$AUTOBAHN_JOB_DIR"/*) echo "TMPDIR in job dir" ;; esac
+  if [ "$(cd "$TMPDIR" && pwd -P)" = "$(cd "$AUTOBAHN_JOB_DIR/tmp" && pwd -P)" ]; then echo "TMPDIR in job dir"; fi
   case "$1" in *"runs in a macOS sandbox"*) echo "prompt says sandbox" ;; esac
 } > probe.txt
 git add probe.txt && git commit -q -m "probe"
@@ -7115,7 +7115,10 @@ async fn an_isolated_worker_runs_sandboxed_and_still_hands_off() {
     // gone.
     let uid = unsafe { libc::getuid() };
     assert!(!PathBuf::from(format!("/private/tmp/claude-{uid}/{}", job.id)).exists());
-    let left = git(&s.repo, &["branch", "--list", "side-*", "task/web-1", "evil"]);
+    let left = git(
+        &s.repo,
+        &["branch", "--list", "side-*", "task/web-1", "evil"],
+    );
     assert_eq!(left, "", "{left}");
     let wts = git(&s.repo, &["worktree", "list"]);
     assert_eq!(wts.lines().count(), 1, "{wts}");

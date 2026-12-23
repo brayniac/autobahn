@@ -1001,7 +1001,10 @@ mod tests {
         let target = d.join("target.json");
         std::fs::write(&target, "{\"until_ms\":9}").unwrap();
         std::os::unix::fs::symlink(&target, d.join("extend.link")).unwrap();
-        let big = format!("{{\"until_ms\":1{}}}", " ".repeat(MAX_EXTEND_BYTES as usize));
+        let big = format!(
+            "{{\"until_ms\":1{}}}",
+            " ".repeat(MAX_EXTEND_BYTES as usize)
+        );
         std::fs::write(d.join("extend.big"), big).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let dd = d.clone();

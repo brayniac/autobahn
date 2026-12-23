@@ -143,7 +143,8 @@ const HOME_SECRET_FILES: &[&str] = &[
 ///   `logger` worked without it, so it is not known to be needed.
 ///
 /// Seatbelt matches the resolved path, so `/var/run/...` would not match.
-const ALLOWED_UNIX_SOCKETS: &[&str] = &["/private/var/run/mDNSResponder", "/private/var/run/syslog"];
+const ALLOWED_UNIX_SOCKETS: &[&str] =
+    &["/private/var/run/mDNSResponder", "/private/var/run/syslog"];
 
 /// Refuse a path Seatbelt's string syntax or the regexes cannot carry.
 fn check_path(what: &str, p: &Path) -> Result<String> {
@@ -246,7 +247,10 @@ pub fn render_profile(p: &ProfileParams) -> Result<String> {
         o.push_str(&format!("  (literal {})\n", q(&format!("{home}/{f}"))));
     }
     for d in &p.deny {
-        o.push_str(&format!("  (subpath {})\n", q(&check_path("denied path", d)?)));
+        o.push_str(&format!(
+            "  (subpath {})\n",
+            q(&check_path("denied path", d)?)
+        ));
     }
     o.push_str(&format!(
         "  (regex #\"^{homere}/[^/]+\\.(key|p12|pem)$\")\n\
@@ -444,7 +448,9 @@ fn this_hosts_addrs() -> Vec<std::net::IpAddr> {
                 match (*a).sa_family as i32 {
                     libc::AF_INET => {
                         let sin = &*(a as *const libc::sockaddr_in);
-                        out.push(std::net::IpAddr::from(u32::from_be(sin.sin_addr.s_addr).to_be_bytes()));
+                        out.push(std::net::IpAddr::from(
+                            u32::from_be(sin.sin_addr.s_addr).to_be_bytes(),
+                        ));
                     }
                     libc::AF_INET6 => {
                         let sin6 = &*(a as *const libc::sockaddr_in6);
@@ -1596,7 +1602,9 @@ mod tests {
         assert!(p.contains(&format!("(subpath \"{g}/hooks\")")));
         assert!(p.contains("(subpath \"/Volumes/src/r\")"));
         assert!(p.contains("(subpath \"/Volumes/src/r/.git\")"));
-        assert!(p.contains("(literal \"/Volumes/src\")\n  (literal \"/Volumes\")\n  (literal \"/\"))"));
+        assert!(
+            p.contains("(literal \"/Volumes/src\")\n  (literal \"/Volumes\")\n  (literal \"/\"))")
+        );
         assert!(p.contains("/claude/(settings"));
         assert!(p.contains("(subpath \"/Users/u/.config/tool\")"));
         assert!(p.contains("claude-501(/|$)"));
@@ -1630,7 +1638,10 @@ mod tests {
     #[test]
     fn local_url_port_is_none_for_a_remote_host() {
         let names = vec!["mac.local".to_string()];
-        assert_eq!(local_url_port("http://127.0.0.1:7401/mcp", &names), Some(7401));
+        assert_eq!(
+            local_url_port("http://127.0.0.1:7401/mcp", &names),
+            Some(7401)
+        );
         assert_eq!(local_url_port("http://localhost/x", &names), Some(80));
         assert_eq!(local_url_port("http://[::1]:9/", &names), Some(9));
         assert_eq!(local_url_port("http://MAC.local:8081/", &names), Some(8081));
