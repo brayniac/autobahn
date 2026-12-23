@@ -61,10 +61,13 @@ goes to 0.4.18.
   cannot make them run a program and a `refs/replace` ref cannot change the
   history they check. With `[isolation]` on, they also skip changes inside a
   submodule (`--ignore-submodules=dirty`): such a change no longer stops the
-  supervisor's commit, and a moved submodule commit is still committed. gc
-  still counts such a change, with its status run under the job's profile,
-  and keeps the worktree. With `[isolation]` off, status in a job's
-  worktree is as before (AB-87).
+  supervisor's commit, and a moved submodule commit is still committed.
+  The attempt's diff of such a job shows a submodule whose commit moved,
+  and leaves out changes inside a submodule's own files; with
+  `[isolation]` off it still shows them. gc still counts such a change,
+  with its status run under the job's profile, and keeps the worktree.
+  With `[isolation]` off, status in a job's worktree is as before (AB-87,
+  AB-2357).
 
 ## 0.1.35 - 2026-12-22
 
