@@ -3559,10 +3559,7 @@ pub(crate) async fn finish(
         .await
         .map_err(before)?
         .with_hooks_path(hooks.to_path_buf());
-    let repo = match sandbox {
-        Some(p) => repo.with_sandbox(p),
-        None => repo,
-    };
+    let repo = repo.for_job(sandbox);
     if !push {
         // A job dispatched with `no_push` (a maintainer sweep's triage):
         // nothing is committed or pushed, whatever the worker left. The
@@ -5219,6 +5216,41 @@ mod tests {
             !d.contains("target-poll") && !d.contains("OBJ-CONTENT"),
             "{d}"
         );
+    }
+
+    /// A replace ref the worker writes in its tree does not change what the
+    /// attempt diff compares: git runs there with `GIT_NO_REPLACE_OBJECTS`
+    /// (AB-87). Here the base is replaced by the worker's own commit, which
+    /// would make the diff from the base empty.
+    #[tokio::test]
+    async fn the_attempt_diff_ignores_the_workers_replace_refs() {
+        let t = tempfile::tempdir().unwrap();
+        let wt = t.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let git = |args: &[&str]| {
+            let mut c = crate::hygiene::git_command(&wt, args);
+            c.env_remove("GIT_NO_REPLACE_OBJECTS");
+            assert!(c.status().unwrap().success(), "{args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@example.invalid"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(wt.join("a.txt"), "a\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "base"]);
+        let base = Repo::open(&wt).await.unwrap().head().await.unwrap();
+        std::fs::write(wt.join("a.txt"), "WORKER-CHANGE\n").unwrap();
+        git(&["commit", "-q", "-am", "work"]);
+        let work = Repo::open(&wt).await.unwrap().head().await.unwrap();
+        git(&["replace", &base, &work]);
+        // The replacement is in effect for git run without the variable.
+        let plain = Repo::open(&wt).await.unwrap();
+        let seen = plain.git(&["diff", &base, "--", "a.txt"]).await.unwrap();
+        assert!(seen.is_empty(), "{seen}");
+        let hooks = t.path().join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        let d = worktree_diff(&wt, &hooks, &base).await.unwrap();
+        assert!(d.contains("WORKER-CHANGE"), "{d}");
     }
 
     /// A failed spawn whose cleanup left config entries keeps its record, so

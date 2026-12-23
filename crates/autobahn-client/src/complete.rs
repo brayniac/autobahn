@@ -352,11 +352,20 @@ async fn resolve_group_remote(repo: &Repo, fallback: &str, url: &str) -> Result<
 }
 
 async fn remove_clean_worktree(repo: &Repo, path: &Path, branch: Option<&str>, c: &mut Cleanup) {
+    // A sandboxed job's own clone is not a worktree of `repo`, so it is not
+    // listed here; [`dispatch::is_own_clone`] is a second guard. Any other
+    // job's worker could run any program, so its status sees changes inside
+    // submodules, as `git status` does (AB-87).
     let dirty = match Repo::open_job_tree(path).await {
-        Ok(wt) => wt
-            .git(&["status", "--porcelain", "--untracked-files=normal"])
-            .await
-            .map(|s| !s.is_empty()),
+        Ok(wt) => {
+            let wt = match crate::dispatch::is_own_clone(path) {
+                true => wt,
+                false => wt.for_job(None),
+            };
+            wt.git(&["status", "--porcelain", "--untracked-files=normal"])
+                .await
+                .map(|s| !s.is_empty())
+        }
         Err(e) => Err(e),
     };
     let label = match branch {

@@ -4031,10 +4031,7 @@ async fn push_side_branch(
         let repo = Repo::open_job_tree(sup.worktree())
             .await?
             .with_hooks_path(sup.hooks_dir());
-        Ok(match &sup.spec.sandbox {
-            Some(sb) => repo.with_sandbox(&sb.profile),
-            None => repo,
-        })
+        Ok(repo.for_job(sup.spec.sandbox.as_ref().map(|sb| sb.profile.as_str())))
     }
     .await;
     let repo = r.map_err(|e| (None, e))?;

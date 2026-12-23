@@ -614,9 +614,19 @@ pub async fn ignored_cache_dirs(worktree: &Path) -> Vec<(PathBuf, String)> {
 /// status shows (untracked files included, ignored files and untracked
 /// cargo build directories not), or a commit reachable from HEAD and from
 /// no remote-tracking ref.
-pub async fn unpushed_work(worktree: &Path) -> Work {
+///
+/// For a job whose spec has a sandbox, status runs under its profile; for
+/// one whose spec has none, as plain `git status` does. Either way it sees
+/// changes inside a submodule. A tree with no spec gets the first when it
+/// is a sandboxed job's own clone, minus the profile, which skips them
+/// ([`crate::git::JOB_TREE_SUBMODULE_CONFIG`]), else the second (AB-87).
+pub async fn unpushed_work(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Work {
     let repo = match open_worktree(worktree).await {
-        Ok(r) => r,
+        Ok(r) => match spec {
+            Some(s) => r.for_job(s.sandbox.as_ref().map(|sb| sb.profile.as_str())),
+            None if crate::dispatch::is_own_clone(worktree) => r,
+            None => r.for_job(None),
+        },
         Err(e) => return Work::Unknown(format!("{e:#}")),
     };
     let uncommitted = match worktree_status(&repo).await {
@@ -747,7 +757,7 @@ pub async fn check_work(
     spec: Option<&jobfiles::Spec>,
     refs_deleted: bool,
 ) -> Work {
-    let w = unpushed_work(worktree).await;
+    let w = unpushed_work(worktree, spec).await;
     let only_refs = refs_deleted && matches!(w, Work::Unpushed { uncommitted: 0, .. });
     if w != Work::None && !only_refs {
         return w;

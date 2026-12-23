@@ -7173,7 +7173,7 @@ async fn review_fsmonitor_runs_outside_the_sandbox() {
     // gc runs git in a kept worktree outside the sandbox too.
     let wt = state.join("jobs").join(&job.id).join("worktree");
     if wt.exists() {
-        let _ = autobahn_client::gc::unpushed_work(&wt).await;
+        let _ = autobahn_client::gc::unpushed_work(&wt, None).await;
         let _ = autobahn_client::gc::cargo_cache_dirs(&wt).await;
         let _ = autobahn_client::gc::ignored_cache_dirs(&wt).await;
     }

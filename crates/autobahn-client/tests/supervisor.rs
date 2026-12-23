@@ -5928,6 +5928,44 @@ async fn gc_never_removes_a_worktree_with_unpushed_work() {
     }
 }
 
+/// A job with no sandbox whose worktree has a change inside a submodule is
+/// kept: its status is `git status`'s, which counts the change, and does not
+/// skip dirty submodules as a sandboxed job's does outside its profile
+/// (AB-87).
+#[tokio::test]
+async fn gc_keeps_a_worktree_with_a_change_inside_a_submodule() {
+    let s = setup().await;
+    ignore_build_dirs(&s);
+    let body = r#"
+git init -q sub
+git -C sub -c user.name=t -c user.email=t@t commit -q --allow-empty -m sub
+echo one > sub/file.txt
+git -C sub add file.txt
+git -C sub -c user.name=t -c user.email=t@t commit -q -m file
+git add sub
+git commit -q -m "add sub"
+printf '## Goal\nb\n## Done\nsub\n' > "$AUTOBAHN_HANDOFF_PATH"
+exit 3
+"#;
+    let d = D::new(worker(&script(&s, "sub.sh", body))).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let j = wait_done(&d, &job.id, 60).await;
+    let jd = job_dir(&s, &j.id);
+    let wt = jd.join("worktree");
+    assert!(wt.join("sub/.git").exists());
+    std::fs::write(wt.join("sub/file.txt"), "changed\n").unwrap();
+    let ended = ended_ms(&s, &j.id);
+    let r = sweep(&s, &gc_options(ended + 30 * DAY_MS)).await;
+    assert!(wt.join("sub/file.txt").exists(), "{}", r.render());
+    let kept: Vec<_> = r.kept().filter(|i| i.path == wt || i.path == jd).collect();
+    assert_eq!(kept.len(), 1, "{}", r.render());
+    assert!(
+        kept[0].reason.contains("1 uncommitted path"),
+        "{}",
+        kept[0].reason
+    );
+}
+
 /// A job directory a live process has its working directory in is left
 /// alone, then swept once the process has exited.
 #[tokio::test]
