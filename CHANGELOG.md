@@ -82,6 +82,16 @@ profile's categories (AB-2348). autobahn-skills goes to 0.4.18.
   With `[isolation]` off, status in a job's worktree is as before (AB-87,
   AB-2357).
 
+### Fixed
+
+- autobahn-client, with `[isolation]` on: the job-end sweep now kills a
+  stopped process of this user with parent 1, started during the job, that
+  has used under 50 ms of CPU time. It used to require no CPU time at all,
+  so it kept the suspended processes LaunchServices starts outside the
+  sandbox for a refused `open` or AppleEvent, whose exec uses a few
+  milliseconds, and only named them in the job's warnings. A stopped
+  process at or above 50 ms is still named and not killed (AB-2360).
+
 ## 0.1.35 - 2026-12-22
 
 Factory roles: autobahn-server adds actor roles and per-job tokens, with

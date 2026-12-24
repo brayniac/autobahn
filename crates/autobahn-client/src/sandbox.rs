@@ -1044,15 +1044,28 @@ fn remove_scratch(p: &Path) -> std::io::Result<()> {
 pub struct Stopped {
     pub pid: i32,
     pub path: String,
+    /// User plus system CPU time in nanoseconds; `u64::MAX` when it could
+    /// not be read, which keeps the process.
+    pub cpu_ns: u64,
     pub killed: bool,
 }
 
+/// CPU time under which the job-end sweep kills a stopped PPID-1 process
+/// started during the job. A process LaunchServices starts suspended for a
+/// refused `open` has run only its exec, a few milliseconds, so a zero test
+/// never matched it (AB-2360). 50 ms is the owner's choice (2026-12-23): well
+/// above an exec, well below what a process that did real work has used.
+pub const SWEEP_CPU_LIMIT_NS: u64 = 50_000_000;
+
 /// Kill this user's processes that are stopped, have PPID 1, started at or
-/// after `since_s` and have used no CPU time: what a refused `open` leaves
-/// (design doc, 2d and 4). Name every other stopped PPID-1 process started
-/// since then without killing it.
+/// after `since_s` and have used under `SWEEP_CPU_LIMIT_NS` of CPU time: what
+/// a refused `open` leaves (design doc, 2d and 4). Name every other stopped
+/// PPID-1 process started since then without killing it.
 pub fn sweep_stopped(since_s: u64) -> Vec<String> {
-    let found = stopped_since(since_s);
+    sweep_notes(&stopped_since(since_s, |_| true))
+}
+
+fn sweep_notes(found: &[Stopped]) -> Vec<String> {
     let mut notes = Vec::new();
     let killed: Vec<String> = found
         .iter()
@@ -1072,16 +1085,40 @@ pub fn sweep_stopped(since_s: u64) -> Vec<String> {
         .collect();
     if !kept.is_empty() {
         notes.push(format!(
-            "stopped processes started during the job, not killed because they have used CPU \
-             time: {}",
+            "stopped processes started during the job, not killed because they have used {} ms \
+             of CPU time or more: {}",
+            SWEEP_CPU_LIMIT_NS / 1_000_000,
             kept.join(", ")
         ));
     }
     notes
 }
 
+/// Nanoseconds in `ticks` Mach absolute time units. `proc_taskinfo`'s
+/// `pti_total_user` and `pti_total_system` are in these units, which are
+/// nanoseconds on Intel and 125/3 ns on Apple silicon.
+/// libc deprecates its `mach_timebase_info` in favour of the `mach2` crate;
+/// one call does not justify the dependency.
 #[cfg(target_os = "macos")]
-fn stopped_since(since_s: u64) -> Vec<Stopped> {
+#[allow(deprecated)]
+fn mach_ticks_ns(ticks: u64) -> u64 {
+    let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
+    // SAFETY: writes the two fields of `tb`.
+    let rc = unsafe { libc::mach_timebase_info(&mut tb) };
+    if rc != 0 || tb.denom == 0 {
+        return ticks;
+    }
+    (u128::from(ticks) * u128::from(tb.numer) / u128::from(tb.denom))
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+/// Find this user's stopped PPID-1 processes started at or after `since_s`
+/// for which `pick(pid)` is true, and kill those that have used under
+/// `SWEEP_CPU_LIMIT_NS` of CPU time. The job-end sweep picks every pid; a
+/// test picks only its own.
+#[cfg(target_os = "macos")]
+fn stopped_since(since_s: u64, pick: impl Fn(i32) -> bool) -> Vec<Stopped> {
     let mut out = Vec::new();
     let uid = unsafe { libc::getuid() };
     // SAFETY: a null buffer asks for the count.
@@ -1101,7 +1138,7 @@ fn stopped_since(since_s: u64) -> Vec<Stopped> {
         return out;
     }
     buf.truncate((n as usize).min(buf.len()));
-    for pid in buf.into_iter().filter(|p| *p > 1) {
+    for pid in buf.into_iter().filter(|p| *p > 1 && pick(*p)) {
         // SAFETY: proc_pidinfo writes at most `size` bytes into plain C
         // structs for which all-zero bytes are valid.
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
@@ -1134,21 +1171,30 @@ fn stopped_since(since_s: u64) -> Vec<Stopped> {
                 tsize,
             )
         };
-        let no_cpu = tgot == tsize && task.pti_total_user == 0 && task.pti_total_system == 0;
+        let cpu_ns = match tgot == tsize {
+            true => mach_ticks_ns(task.pti_total_user.saturating_add(task.pti_total_system)),
+            false => u64::MAX,
+        };
+        let little_cpu = cpu_ns < SWEEP_CPU_LIMIT_NS;
         let mut pbuf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
         let plen = unsafe { libc::proc_pidpath(pid, pbuf.as_mut_ptr().cast(), pbuf.len() as u32) };
         let path = match plen > 0 {
             true => String::from_utf8_lossy(&pbuf[..plen as usize]).into_owned(),
             false => "?".into(),
         };
-        let killed = no_cpu && unsafe { libc::kill(pid, libc::SIGKILL) } == 0;
-        out.push(Stopped { pid, path, killed });
+        let killed = little_cpu && unsafe { libc::kill(pid, libc::SIGKILL) } == 0;
+        out.push(Stopped {
+            pid,
+            path,
+            cpu_ns,
+            killed,
+        });
     }
     out
 }
 
 #[cfg(not(target_os = "macos"))]
-fn stopped_since(_since_s: u64) -> Vec<Stopped> {
+fn stopped_since(_since_s: u64, _pick: impl Fn(i32) -> bool) -> Vec<Stopped> {
     Vec::new()
 }
 
@@ -1684,6 +1730,170 @@ mod tests {
             judge(true, &failed, &PROBES)
                 .unwrap_err()
                 .contains("probe 3 failed")
+        );
+    }
+
+    /// Set in a re-run of this test binary that `spawn_orphan` starts: the
+    /// re-run starts one process of that kind, prints its pid and exits, so
+    /// the process's parent becomes launchd (PPID 1).
+    #[cfg(target_os = "macos")]
+    const ORPHAN_ENV: &str = "SWEEP_TEST_ORPHAN_KIND";
+
+    /// Not a test of its own: it does something only in the re-run.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sweep_orphan_helper() {
+        let Ok(kind) = std::env::var(ORPHAN_ENV) else {
+            return;
+        };
+        let pid = match kind.as_str() {
+            "suspended" => spawn("/bin/sleep", &["sleep", "600"], true),
+            // Burns CPU in the shell, then stops itself.
+            "busy" => spawn(
+                "/bin/sh",
+                &[
+                    "sh",
+                    "-c",
+                    "i=0; while [ $i -lt 150000 ]; do i=$((i+1)); done; kill -STOP $$; exit 0",
+                ],
+                false,
+            ),
+            _ => None,
+        };
+        println!("orphan-pid={}", pid.unwrap_or(-1));
+        std::process::exit(0);
+    }
+
+    /// `posix_spawn`, with `POSIX_SPAWN_START_SUSPENDED` when `suspended`, as
+    /// LaunchServices starts an app.
+    #[cfg(target_os = "macos")]
+    fn spawn(path: &str, args: &[&str], suspended: bool) -> Option<i32> {
+        use std::ffi::CString;
+        let path = CString::new(path).ok()?;
+        let args: Vec<CString> = args.iter().map(|a| CString::new(*a).unwrap()).collect();
+        let mut argv: Vec<*mut libc::c_char> = args.iter().map(|a| a.as_ptr() as *mut _).collect();
+        argv.push(std::ptr::null_mut());
+        let envp: [*mut libc::c_char; 1] = [std::ptr::null_mut()];
+        let null = CString::new("/dev/null").unwrap();
+        let mut pid: libc::pid_t = 0;
+        // SAFETY: `attr` and `fa` are initialised before use and destroyed
+        // after; `argv` and `envp` are null-terminated and outlive the call.
+        unsafe {
+            let mut attr: libc::posix_spawnattr_t = std::mem::zeroed();
+            if libc::posix_spawnattr_init(&mut attr) != 0 {
+                return None;
+            }
+            // stdin, stdout and stderr on /dev/null: an orphan holding the
+            // helper's stdout would keep `spawn_orphan`'s read from ending.
+            let mut fa: libc::posix_spawn_file_actions_t = std::mem::zeroed();
+            libc::posix_spawn_file_actions_init(&mut fa);
+            for fd in 0..3 {
+                libc::posix_spawn_file_actions_addopen(&mut fa, fd, null.as_ptr(), libc::O_RDWR, 0);
+            }
+            if suspended {
+                libc::posix_spawnattr_setflags(&mut attr, libc::POSIX_SPAWN_START_SUSPENDED as _);
+            }
+            let rc = libc::posix_spawn(
+                &mut pid,
+                path.as_ptr(),
+                &fa,
+                &attr,
+                argv.as_ptr(),
+                envp.as_ptr(),
+            );
+            libc::posix_spawnattr_destroy(&mut attr);
+            libc::posix_spawn_file_actions_destroy(&mut fa);
+            (rc == 0).then_some(pid)
+        }
+    }
+
+    /// Start an orphan of `kind` through a re-run of this binary and wait
+    /// until it is stopped with PPID 1.
+    #[cfg(target_os = "macos")]
+    fn spawn_orphan(kind: &str) -> i32 {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sandbox::tests::sweep_orphan_helper",
+                "--nocapture",
+            ])
+            .env(ORPHAN_ENV, kind)
+            // Without it the re-run's own exit check kills its children
+            // (test-support/hygiene.rs).
+            .env("HYGIENE_SKIP", "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let pid: i32 = text
+            .lines()
+            .find_map(|l| l.strip_prefix("orphan-pid="))
+            .and_then(|p| p.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no pid from the helper: {text}"));
+        assert!(pid > 1, "the helper did not start a {kind} process");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            // SAFETY: as in `stopped_since`.
+            let got = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    (&mut info as *mut libc::proc_bsdinfo).cast(),
+                    size,
+                )
+            };
+            if got == size && info.pbi_ppid == 1 && info.pbi_status == libc::SSTOP {
+                return pid;
+            }
+            if std::time::Instant::now() > deadline {
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                panic!(
+                    "{kind} process {pid} not stopped with PPID 1: got {got}, ppid {}, status {}",
+                    info.pbi_ppid, info.pbi_status
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sweep_kills_a_suspended_orphan_and_keeps_a_busy_one() {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let suspended = spawn_orphan("suspended");
+        let busy = spawn_orphan("busy");
+        let found = stopped_since(since, |p| p == suspended || p == busy);
+        // Only this test's own processes, whatever the sweep decided.
+        for pid in [suspended, busy] {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let s = found
+            .iter()
+            .find(|s| s.pid == suspended)
+            .expect("suspended found");
+        let b = found.iter().find(|s| s.pid == busy).expect("busy found");
+        assert!(s.cpu_ns > 0, "exec used no CPU time: {s:?}");
+        assert!(s.killed, "suspended orphan kept: {s:?}");
+        assert!(
+            b.cpu_ns >= SWEEP_CPU_LIMIT_NS,
+            "busy orphan used too little: {b:?}"
+        );
+        assert!(!b.killed, "busy orphan killed: {b:?}");
+        let notes = sweep_notes(&found);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("killed") && n.contains(&suspended.to_string()))
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("50 ms of CPU time or more") && n.contains(&busy.to_string()))
         );
     }
 }

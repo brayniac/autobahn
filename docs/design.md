@@ -3398,10 +3398,13 @@ only with `AUTOBAHN_TEST_LAUNCHSERVICES=1`, because it launches an app.
   read up to 64 KiB.
 - At the job's end it removes `/private/tmp/claude-<uid>/<job id>` (a
   symlink there is removed, not followed). It kills this user's processes
-  that are stopped, have parent 1, started during the job and have used no
-  CPU time: what a refused `open` leaves. Other stopped processes started
-  during the job are named in the warnings, not killed. The clone goes with
-  the worktree, as a worktree does.
+  that are stopped, have parent 1, started during the job and have used
+  under 50 ms of CPU time (user plus system, converted from Mach time
+  units): what a refused `open` leaves. LaunchServices starts such a
+  process suspended, and its exec alone uses a few milliseconds, so the
+  earlier rule of no CPU time never matched it (AB-2360). Other stopped
+  processes started during the job are named in the warnings, not killed.
+  The clone goes with the worktree, as a worktree does.
 - `job_status`, `wait_job` and `extend_job` from the worker open
   `supervisor.lock` read-only, which `flock` allows.
 
