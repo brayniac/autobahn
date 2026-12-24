@@ -33,7 +33,11 @@ profile's categories (AB-2348). autobahn-skills goes to 0.4.18.
   client's refusal socket and the system's DNS and syslog sockets, or to a
   TCP service on this Mac other than a local autobahn server and gateway;
   and `gcloud`, `aws` and `gh` are refused and named in
-  the job's warnings. A self-test runs before each such dispatch and
+  the job's warnings. At the job's end it kills this user's stopped
+  processes with parent 1, started during the job, that have used under
+  50 ms of CPU time, which is what a refused `open` or AppleEvent leaves;
+  other stopped processes started during the job are named in its warnings.
+  A self-test runs before each such dispatch and
   refuses it on failure. Off by default, so upgrading changes no worker.
   With it on, a Claude Code worker needs `CLAUDE_CODE_OAUTH_TOKEN` through
   `set_env_from_file` from a file only its owner can read; every worker
@@ -81,16 +85,6 @@ profile's categories (AB-2348). autobahn-skills goes to 0.4.18.
   with its status run under the job's profile, and keeps the worktree.
   With `[isolation]` off, status in a job's worktree is as before (AB-87,
   AB-2357).
-
-### Fixed
-
-- autobahn-client, with `[isolation]` on: the job-end sweep now kills a
-  stopped process of this user with parent 1, started during the job, that
-  has used under 50 ms of CPU time. It used to require no CPU time at all,
-  so it kept the suspended processes LaunchServices starts outside the
-  sandbox for a refused `open` or AppleEvent, whose exec uses a few
-  milliseconds, and only named them in the job's warnings. A stopped
-  process at or above 50 ms is still named and not killed (AB-2360).
 
 ## 0.1.35 - 2026-12-22
 

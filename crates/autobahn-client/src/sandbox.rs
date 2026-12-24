@@ -1052,9 +1052,9 @@ pub struct Stopped {
 
 /// CPU time under which the job-end sweep kills a stopped PPID-1 process
 /// started during the job. A process LaunchServices starts suspended for a
-/// refused `open` has run only its exec, a few milliseconds, so a zero test
-/// never matched it (AB-2360). 50 ms is the owner's choice (2026-12-23): well
-/// above an exec, well below what a process that did real work has used.
+/// refused `open` has run only its exec (tens of microseconds, measured for a
+/// suspended `/bin/sleep`). 50 ms is well above an exec and well below what a
+/// process that did real work has used.
 pub const SWEEP_CPU_LIMIT_NS: u64 = 50_000_000;
 
 /// Kill this user's processes that are stopped, have PPID 1, started at or
@@ -1807,10 +1807,25 @@ mod tests {
         }
     }
 
+    /// Sends SIGKILL to every pid it holds when dropped, so a panic does not
+    /// leave a stopped test process behind.
+    #[cfg(target_os = "macos")]
+    struct Reaper(Vec<i32>);
+
+    #[cfg(target_os = "macos")]
+    impl Drop for Reaper {
+        fn drop(&mut self) {
+            for pid in &self.0 {
+                // SAFETY: kill(2) on a pid this test started.
+                unsafe { libc::kill(*pid, libc::SIGKILL) };
+            }
+        }
+    }
+
     /// Start an orphan of `kind` through a re-run of this binary and wait
     /// until it is stopped with PPID 1.
     #[cfg(target_os = "macos")]
-    fn spawn_orphan(kind: &str) -> i32 {
+    fn spawn_orphan(kind: &str, guard: &mut Reaper) -> i32 {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -1830,6 +1845,7 @@ mod tests {
             .and_then(|p| p.trim().parse().ok())
             .unwrap_or_else(|| panic!("no pid from the helper: {text}"));
         assert!(pid > 1, "the helper did not start a {kind} process");
+        guard.0.push(pid);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
@@ -1865,8 +1881,9 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        let suspended = spawn_orphan("suspended");
-        let busy = spawn_orphan("busy");
+        let mut guard = Reaper(Vec::new());
+        let suspended = spawn_orphan("suspended", &mut guard);
+        let busy = spawn_orphan("busy", &mut guard);
         let found = stopped_since(since, |p| p == suspended || p == busy);
         // Only this test's own processes, whatever the sweep decided.
         for pid in [suspended, busy] {

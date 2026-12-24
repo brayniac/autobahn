@@ -3401,8 +3401,9 @@ only with `AUTOBAHN_TEST_LAUNCHSERVICES=1`, because it launches an app.
   that are stopped, have parent 1, started during the job and have used
   under 50 ms of CPU time (user plus system, converted from Mach time
   units): what a refused `open` leaves. LaunchServices starts such a
-  process suspended, and its exec alone uses a few milliseconds, so the
-  earlier rule of no CPU time never matched it (AB-2360). Other stopped
+  process suspended, so it has used tens of microseconds at most (measured
+  for a `POSIX_SPAWN_START_SUSPENDED` `/bin/sleep`; not measured for
+  LaunchServices' own). Other stopped
   processes started during the job are named in the warnings, not killed.
   The clone goes with the worktree, as a worktree does.
 - `job_status`, `wait_job` and `extend_job` from the worker open
@@ -3465,7 +3466,11 @@ It can still reach remote hosts, including SystemsLab, whose login under
 `~/Library/Application Support/systemslab` stays readable; read files under
 `$HOME` not listed above, including other sessions' transcripts; write
 under `/private/tmp` and `/private/var/folders` outside Claude Code's
-scratch root; and run whatever a SystemsLab spec runs. Linux has no
+scratch root; and run whatever a SystemsLab spec runs. The job-end sweep
+selects processes by start time, not by job ownership: it can kill another
+concurrent job's or session's stopped parent-1 process of this user that
+started inside the window and has used under 50 ms of CPU time, for example
+this crate's own sweep test running in another job. Linux has no
 supervisor today and no profile.
 
 ### Interrupted tool calls
