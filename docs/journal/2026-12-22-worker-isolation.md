@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-22
-updated: 2026-12-24
+updated: 2026-12-25
 task: AB-87
 branch: task/ab-87
 prs: []
@@ -287,6 +287,44 @@ test fails with no reply to `initialize`; with the fallback only, it fails
 on `list_workers` returning no workers; with the copy only, the sandbox
 test fails; with the token left in the copy, the dispatch test fails on
 finding it.
+
+## The copy built field by field, and its server tested (AB-2384)
+
+From the AB-2361 review. Each worker's table in the copy was a clone with
+`token`, `set_env` and `set_env_from_file` cleared, so a secret-bearing
+field added to `WorkerConfig` later would have been copied. Now
+`WorkerConfig::worker_view` (`src/config.rs`) destructures the worker with
+every field named and no `..`, and builds the copy's table from the parts.
+Checked by adding a dummy `Option<String>` field to `WorkerConfig`:
+`cargo check -p autobahn-client` failed with E0027 ("pattern does not
+mention field") in `worker_view`, E0063 in its initializer, and E0063 in
+`src/jobfiles.rs`'s own initializer; the field was then removed. The top
+level was already an allowlist over `Config::default()`; `Billing`, the one
+other type the copy's worker tables carry that is not std, is a fieldless
+enum, so no other nested struct needed the same treatment.
+
+Neither AB-2361 test contacted the server, so a copy with `server = None`
+passed both. Added `tests/dispatch.rs`,
+`an_isolated_workers_own_client_calls_the_dispatching_server` (macOS only,
+like every isolation test): an isolated dispatch against the recording
+test server whose worker runs the client and calls `review_tier`, which
+lists the task's attempts on the server. It asserts the tool succeeded,
+that the copy's `server` line is the dispatch's URL, and that the
+recording server got a `list_attempts` for WEB-1 (only `review_tier`
+sends that call, `src/review_tier.rs`). Not run: this machine is Linux
+with no macOS target installed; the test was compiled here with its
+`cfg(target_os = "macos")` removed for the check and then restored. Also
+added, and run on every platform:
+`config::tests::worker_view_names_the_dispatched_server_and_drops_secrets`;
+with `server: self.server.clone()` in `Config::worker_view` it fails on the
+server.
+
+The copy lists every configured worker, including ones never dispatched,
+and every `autobahn-client` subcommand a sandboxed worker runs reads it
+through `AUTOBAHN_CONFIG` (`Config::default_path`), with defaults for the
+tables it leaves out; docs/design.md, "The worker's own client", now says
+both. The AB-2361 CHANGELOG paragraph was rewritten with them; none of its
+lines was over 80 columns when measured here.
 
 ## The job-end sweep's CPU rule (AB-2360)
 
