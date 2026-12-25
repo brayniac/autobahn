@@ -241,8 +241,9 @@ The server can be running during the merge, and a request resolves its
 project before it takes the write lock. `create_task`, `write_doc`,
 `create_workstream`, `update_workstream`, `update_project`,
 `record_lead_usage` and `claim_lead` therefore check `merged_into` again
-inside their write transaction, following `merged_into` to the last project so a chain of merges
-names the live destination rather than an intermediate `_MERGED` row, and
+inside their write transaction, following `merged_into` to the last project
+so a chain of merges names the live destination rather than an intermediate
+`_MERGED` row, and
 answer a conflict naming it. The same check refuses writes addressed to
 `OLD_MERGED`. Writes to a task address it by id and read
 its project inside the transaction, so they are applied to the moved task:
