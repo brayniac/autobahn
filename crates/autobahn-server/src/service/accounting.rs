@@ -1124,7 +1124,7 @@ impl Service {
             new_mark = Some(new_mark.map_or(w.ended_at, |m| m.max(w.ended_at)));
         }
         // A session that records its usage is alive: renew its lead lease.
-        super::leads::renew_for_usage(&mut tx, &p.id, actor, session, now).await?;
+        let renewed = super::leads::renew_for_usage(&mut tx, &p.id, actor, session, now).await?;
         tx.commit().await?;
         Ok(RecordedLeadUsage {
             project: p.key,
@@ -1133,6 +1133,7 @@ impl Service {
             recorded,
             skipped,
             mark: new_mark,
+            lease_renewed: renewed > 0,
         })
     }
 

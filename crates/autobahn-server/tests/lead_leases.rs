@@ -4,10 +4,10 @@
 
 use autobahn_server::clock::Clock;
 use autobahn_server::error::Error;
-use autobahn_server::model::Actor;
+use autobahn_server::model::{Actor, Role, TaskState};
 use autobahn_server::service::accounting::NewLeadUsage;
 use autobahn_server::service::leads::{NewLeadClaim, NewLeadRelease};
-use autobahn_server::service::{CatchUpQuery, Service};
+use autobahn_server::service::{CatchUpQuery, NewTask, Service};
 use autobahn_types::lead::LeadWindow;
 use autobahn_types::usage::Usage;
 
@@ -304,9 +304,35 @@ async fn record_lead_usage_renews_the_sessions_lease() {
         .claim_lead(&w.alice, "WEB", &claim("s1"))
         .await
         .unwrap();
-    w.clock.advance(20 * MIN);
+    // Another person's call for the same session id renews nothing. (Once
+    // alice has usage under s1, the server refuses bob's calls for it.)
+    w.clock.advance(5 * MIN);
+    let r = w
+        .svc
+        .record_lead_usage(
+            &w.bob,
+            "WEB",
+            &NewLeadUsage {
+                agent_id: None,
+                session_id: "s1".into(),
+                windows: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!r.lease_renewed);
+    let l = w
+        .svc
+        .lead_lease(&w.alice, "WEB", None)
+        .await
+        .unwrap()
+        .lease
+        .unwrap();
+    assert_eq!(l.expires_at, T0 + 30 * MIN);
     // Recorded through another of alice's tokens, as the client does.
-    w.svc
+    w.clock.advance(15 * MIN);
+    let r = w
+        .svc
         .record_lead_usage(
             &w.alice_client,
             "WEB",
@@ -318,6 +344,7 @@ async fn record_lead_usage_renews_the_sessions_lease() {
         )
         .await
         .unwrap();
+    assert!(r.lease_renewed);
     let l = w
         .svc
         .lead_lease(&w.alice, "WEB", None)
@@ -326,21 +353,7 @@ async fn record_lead_usage_renews_the_sessions_lease() {
         .lease
         .unwrap();
     assert_eq!(l.expires_at, T0 + 50 * MIN);
-    // Another person's usage for the same session id renews nothing.
-    w.clock.advance(5 * MIN);
-    w.svc
-        .record_lead_usage(
-            &w.bob,
-            "WEB",
-            &NewLeadUsage {
-                agent_id: None,
-                session_id: "s1-bob".into(),
-                windows: vec![],
-            },
-        )
-        .await
-        .unwrap();
-    w.clock.advance(26 * MIN);
+    w.clock.advance(31 * MIN);
     assert!(
         w.svc
             .lead_lease(&w.alice, "WEB", None)
@@ -349,6 +362,248 @@ async fn record_lead_usage_renews_the_sessions_lease() {
             .lease
             .is_none()
     );
+    // The holder's own usage after the expiry says the lease is gone.
+    let r = w
+        .svc
+        .record_lead_usage(
+            &w.alice_client,
+            "WEB",
+            &NewLeadUsage {
+                agent_id: None,
+                session_id: "s1".into(),
+                windows: vec![window(T0 + 20 * MIN, T0 + 50 * MIN)],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.recorded, 1);
+    assert!(!r.lease_renewed);
+}
+
+#[tokio::test]
+async fn another_person_presenting_the_holders_session_is_refused() {
+    let w = world().await;
+    // A reservation: bob's claim with its session does not convert it.
+    w.svc
+        .claim_lead(
+            &w.alice_client,
+            "WEB",
+            &NewLeadClaim {
+                client: Some("client-1".into()),
+                reserve: true,
+                ..claim("auto")
+            },
+        )
+        .await
+        .unwrap();
+    let m = conflict(
+        w.svc
+            .claim_lead(&w.bob, "WEB", &claim("auto"))
+            .await
+            .unwrap_err(),
+    );
+    assert!(m.contains("reserved for a launch by"), "{m}");
+    // Nor does releasing it free it.
+    let release = NewLeadRelease {
+        session: "auto".into(),
+        ..Default::default()
+    };
+    let m = conflict(
+        w.svc
+            .release_lead(&w.bob, "WEB", &release)
+            .await
+            .unwrap_err(),
+    );
+    assert!(m.contains("does not hold"), "{m}");
+    let c = w
+        .svc
+        .claim_lead(&w.alice, "WEB", &claim("auto"))
+        .await
+        .unwrap();
+    assert!(c.converted);
+
+    // The lease: bob cannot renew or release it with its session id.
+    let m = conflict(
+        w.svc
+            .renew_lead(&w.bob, "WEB", None, "auto")
+            .await
+            .unwrap_err(),
+    );
+    assert!(m.contains("held by alice/claude-code"), "{m}");
+    let m = conflict(
+        w.svc
+            .release_lead(&w.bob, "WEB", &release)
+            .await
+            .unwrap_err(),
+    );
+    assert!(m.contains("held by alice/claude-code"), "{m}");
+    let status = w.svc.lead_lease(&w.bob, "WEB", None).await.unwrap();
+    assert_eq!(status.lease.unwrap().session, "auto");
+    assert!(status.last_release.is_none());
+    let k = kinds(&w).await;
+    assert_eq!(
+        k.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        ["lead_claimed", "lead_claimed"]
+    );
+}
+
+#[tokio::test]
+async fn releasing_a_reservation_keeps_the_last_release() {
+    let w = world().await;
+    w.svc
+        .claim_lead(&w.alice, "WEB", &claim("s1"))
+        .await
+        .unwrap();
+    w.clock.advance(MIN);
+    w.svc
+        .release_lead(
+            &w.alice,
+            "WEB",
+            &NewLeadRelease {
+                session: "s1".into(),
+                handoff_path: Some("handoffs/lead-2026-12-25".into()),
+                handoff_version: Some(3),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    w.clock.advance(MIN);
+    w.svc
+        .claim_lead(
+            &w.alice_client,
+            "WEB",
+            &NewLeadClaim {
+                client: Some("client-1".into()),
+                reserve: true,
+                ..claim("auto")
+            },
+        )
+        .await
+        .unwrap();
+    // The launch failed; the client frees its reservation.
+    let release = NewLeadRelease {
+        session: "auto".into(),
+        ..Default::default()
+    };
+    w.svc
+        .release_lead(&w.alice_client, "WEB", &release)
+        .await
+        .unwrap();
+    let status = w.svc.lead_lease(&w.bob, "WEB", None).await.unwrap();
+    assert!(status.lease.is_none());
+    let last = status.last_release.unwrap();
+    assert_eq!(last.session, "s1");
+    assert_eq!(last.at, T0 + MIN);
+    assert_eq!(last.handoff_version, Some(3));
+    // A reservation's release is not stored, so a repeat is refused.
+    let m = conflict(
+        w.svc
+            .release_lead(&w.alice_client, "WEB", &release)
+            .await
+            .unwrap_err(),
+    );
+    assert!(m.contains("expired or was never claimed"), "{m}");
+    let k = kinds(&w).await;
+    assert_eq!(
+        k.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+        [
+            "lead_claimed",
+            "lead_released",
+            "lead_claimed",
+            "lead_released"
+        ]
+    );
+    assert_eq!(k[3].1["reserved"], true);
+    // The next lead can claim.
+    w.svc.claim_lead(&w.bob, "WEB", &claim("s2")).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_job_worker_cannot_claim_renew_or_release() {
+    let w = world().await;
+    let (_, token) = w
+        .svc
+        .create_role_token("alice", Some("integrator"), "", Role::Integrator)
+        .await
+        .unwrap();
+    let integrator = w.svc.authenticate(&token).await.unwrap();
+    let task = w
+        .svc
+        .create_task(
+            &w.alice,
+            NewTask {
+                project: "WEB".into(),
+                title: "Fix the footer".into(),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .reference;
+    let tokens = w
+        .svc
+        .mint_job_token(&integrator, &task, "19a2b3c4-100-1-0a1b2c3d")
+        .await
+        .unwrap();
+    let worker = w
+        .svc
+        .authenticate(tokens.worker_token.as_ref().unwrap())
+        .await
+        .unwrap();
+    // The worker may not touch a lease its person's lead holds.
+    w.svc
+        .claim_lead(&w.alice, "WEB", &claim("s1"))
+        .await
+        .unwrap();
+    let forbidden = |e: Error, call: &str| match e {
+        Error::Forbidden(m) => assert!(m.contains(call), "{m}"),
+        other => panic!("expected forbidden for {call}, got {other:?}"),
+    };
+    forbidden(
+        w.svc
+            .claim_lead(
+                &worker,
+                "WEB",
+                &NewLeadClaim {
+                    force: true,
+                    ..claim("s1")
+                },
+            )
+            .await
+            .unwrap_err(),
+        "claim_lead",
+    );
+    forbidden(
+        w.svc
+            .renew_lead(&worker, "WEB", None, "s1")
+            .await
+            .unwrap_err(),
+        "renew_lead",
+    );
+    forbidden(
+        w.svc
+            .release_lead(
+                &worker,
+                "WEB",
+                &NewLeadRelease {
+                    session: "s1".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err(),
+        "release_lead",
+    );
+    let l = w
+        .svc
+        .lead_lease(&w.alice, "WEB", None)
+        .await
+        .unwrap()
+        .lease
+        .unwrap();
+    assert_eq!((l.session.as_str(), l.expires_at), ("s1", T0 + 30 * MIN));
 }
 
 #[tokio::test]

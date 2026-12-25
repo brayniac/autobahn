@@ -6,6 +6,7 @@ use autobahn_server::model::{
     Actor, AgentInfo, AttemptOutcome, NewAttempt, NewHandoff, NewReview, TaskState, Verdict,
 };
 use autobahn_server::service::accounting::{NewLeadUsage, UsageTotals};
+use autobahn_server::service::leads::NewLeadClaim;
 use autobahn_server::service::{
     CatchUpQuery, DocScope, MergeOptions, NewGroup, NewTask, NewWorkstream, Service, TaskFilter,
     WorkstreamPatch,
@@ -360,6 +361,20 @@ async fn a_merge_moves_everything_and_old_refs_resolve() {
     assert_eq!(old.scorecard_tasks, 2);
     let history = w.svc.get_task(&w.alice, "OLD-1").await.unwrap().history;
     let task_usage = w.svc.task_usage(&w.alice, "OLD-1").await.unwrap().total;
+    // A lead lease on each project: OLD's goes with the merge, NEW's stays.
+    for key in ["OLD", "NEW"] {
+        w.svc
+            .claim_lead(
+                &w.alice,
+                key,
+                &NewLeadClaim {
+                    session: format!("lead-{key}"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
 
     let m = w
         .svc
@@ -489,9 +504,12 @@ async fn a_merge_moves_everything_and_old_refs_resolve() {
         "SELECT COUNT(*) FROM workstreams d JOIN projects p ON p.id = d.project_id WHERE p.key = 'OLD_MERGED'",
         "SELECT COUNT(*) FROM lead_usage d JOIN projects p ON p.id = d.project_id WHERE p.key = 'OLD_MERGED'",
         "SELECT COUNT(*) FROM project_key_aliases d JOIN projects p ON p.id = d.project_id WHERE p.key = 'OLD_MERGED'",
+        "SELECT COUNT(*) FROM lead_leases d JOIN projects p ON p.id = d.project_id WHERE p.key = 'OLD_MERGED'",
     ] {
         assert_eq!(count(&w, sql).await, 0, "{sql}");
     }
+    let new_lease = w.svc.lead_lease(&w.alice, "NEW", None).await.unwrap();
+    assert_eq!(new_lease.lease.unwrap().session, "lead-NEW");
 
     // The event, also in catch_up.
     let c = w

@@ -102,6 +102,7 @@ pub fn router(svc: Service, config: Config) -> Router {
         .route("/memories/context", get(memory_context))
         .route("/activity", get(activity))
         .route("/attention", get(attention))
+        .route("/lead_demand", get(lead_demand))
         .route("/catchup", get(catch_up));
 
     // The fallback sits inside the authentication layer, so an unknown path
@@ -593,6 +594,32 @@ async fn attention(
     Query(q): Query<AttentionQ>,
 ) -> Result<Json<Vec<crate::service::AttentionItem>>> {
     Ok(Json(svc.attention(&a, q.project.as_deref()).await?))
+}
+
+#[derive(Deserialize)]
+struct LeadDemandQ {
+    project: String,
+    client: Option<String>,
+    #[serde(default)]
+    research_inbox: bool,
+    /// Comma-separated `<experiment id>@<RFC 3339 time>`.
+    finished: Option<String>,
+}
+
+async fn lead_demand(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Query(q): Query<LeadDemandQ>,
+) -> Result<Json<crate::service::lead_demand::LeadDemand>> {
+    let query = crate::service::lead_demand::LeadDemandQuery {
+        client: q.client,
+        research_inbox: q.research_inbox,
+        finished_experiments: match q.finished.as_deref() {
+            Some(f) => crate::service::lead_demand::parse_finished(f)?,
+            None => Vec::new(),
+        },
+    };
+    Ok(Json(svc.lead_demand(&a, &q.project, &query).await?))
 }
 
 #[derive(Deserialize)]

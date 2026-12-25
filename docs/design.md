@@ -239,11 +239,11 @@ NEW-588..NEW-613.` is put before the summary. `merged_into` holds NEW's id.
 
 The server can be running during the merge, and a request resolves its
 project before it takes the write lock. `create_task`, `write_doc`,
-`create_workstream`, `update_workstream`, `update_project` and
+`create_workstream`, `update_workstream`, `update_project`,
 `record_lead_usage` and `claim_lead` therefore check `merged_into` again
-inside their write
-transaction, following `merged_into` to the last project so a chain of merges
-names the live destination rather than an intermediate `_MERGED` row, and
+inside their write transaction, following `merged_into` to the last project
+so a chain of merges names the live destination rather than an intermediate
+`_MERGED` row, and
 answer a conflict naming it. The same check refuses writes addressed to
 `OLD_MERGED`. Writes to a task address it by id and read
 its project inside the transaction, so they are applied to the moved task:
@@ -1854,10 +1854,18 @@ Calls (MCP tools, and `POST /api/projects/{key}/lead/claim`, `/renew` and
   handoff_version?}` frees the lease and stores the release: actor, session,
   time and the lead handoff doc, which `lead_demand` (AB-2511) returns as
   `last_release`. A release of a reservation frees it and leaves the last
-  release alone. Repeating a release returns the stored one.
+  release alone. Repeating the release of a lease returns the stored one. A
+  reservation's release is not stored, so repeating it gets the conflict
+  for a session that holds nothing ("expired or was never claimed"); the
+  reservation is gone either way, and a client retrying after a failed
+  launch can take that conflict as done.
 - `record_lead_usage` for a session renews the leases that session holds in
   the project, so a lead that records its usage on the client's cadence
-  keeps its lease without calling `renew_lead`.
+  keeps its lease without calling `renew_lead`. Its result's
+  `lease_renewed` says whether it renewed one; false means the session
+  holds no lease there (expired, released, forced over, or only a
+  reservation), and a lead that relies on it for renewal has lost the
+  lease and suspends, as after a failed `renew_lead`.
 
 "Same session" means the same session id and the same person: another agent
 token of the lease holder's user counts, so the lead's own claim converts the
@@ -1874,6 +1882,71 @@ A lease past its expiry is not held, whether or not it has been swept.
 `catch_up` reports `lead_claimed`, `lead_released`, `lead_expired` and
 `lead_forced`. Renewals record no event. Each event's data has `scope`,
 `session`, `client` and `reserved`.
+
+## Lead demand
+
+`lead_demand` (AB-2511) answers "does this project need a lead now?" for
+autobahn-client's leads loop (AB-2513), which calls it once per pass for each
+project it may lead and launches only when `needed` is true and no lease is
+held. It is the server half of section 1 of the project doc
+`design/lead-sessions-in-tmux`. Like `attention` it is a read over existing
+tables plus `lead_leases`, scoped to one project the caller can see (another
+project answers not found), and it stores nothing. The code is
+`service/lead_demand.rs`.
+
+Calls: MCP tool `lead_demand {project, client?, research_inbox?,
+finished_experiments?}` and `GET /api/lead_demand?project=KEY[&client=ID]
+[&research_inbox=true][&finished=ID@TIME,...]`. `client` is the caller's
+autobahn-client id; until the client registry (AB-2531) it is checked for
+form only.
+
+Response: `{project, needed, reasons, oldest_since, lead_lease,
+last_release}`. Each reason is `{kind, task, group?, since}`, `since` being
+when it became true as near as the tables record it. Reasons are ordered by
+kind as listed below, then oldest `since` first, then task. `oldest_since`
+is the earliest `since`, or null. `lead_lease` is the live unscoped lease or
+launch reservation and `last_release` its last release, both from
+`Service::lead_lease`; a topic lead's scoped lease is not reported, since v1
+runs one automatic lead per project, unscoped. AB-2531 adds `settings`,
+`capable` and `missing`, and AB-2529 the `owner_answered` reason; they are
+new fields and a new kind, so a client that reads this shape keeps working.
+
+| kind | true when | since |
+|---|---|---|
+| `review` | a task is in `review` and no live lease is held on it | the task's last update |
+| `group_decision` | a task that is not done or canceled has a newest attempt group (by insertion) that is `finished`, no live lease is held, and the group has no selection, or its newest selection chose an attempt | the group's finish (no selection), or the selection |
+| `ready_dispatch` | the newest `handoffs/lead-YYYY-MM-DD` doc's "Next dispatches, in order" (or "Next dispatches") section names a task of this project that is `ready`, not proposed, held by no one and in no `open` or `abandoning` group | the later of that doc version and the task's last update |
+| `research_flag` | `research_inbox` is true and an open research flag exists (proposed, open, labelled `research-flag` by an actor that files flags, unchanged by others) | the flag's creation |
+| `experiment_returned` | a `blocked` task labelled `experiment`, held by no one, whose latest handoff parks on experiments that are all in `finished_experiments` | the latest of those finishes, or the park handoff if it is later |
+
+Notes on the reasons:
+
+- `group_decision`: the server does not see merges. A chosen attempt whose
+  task is not done counts as not merged; completing the task after the merge
+  ends the reason. A selection of none sends the task back to ready, so it
+  ends the reason too. A finished group with a newer group on the same task
+  is not counted: it can no longer be selected.
+- `ready_dispatch`: the newest doc is the latest date in the path. A topic
+  lead's `handoffs/lead-YYYY-MM-DD-<scope>` is not the unscoped lead's
+  handoff and is not read. Task references in the section are resolved as
+  `get_task` resolves them (renamed and merged keys follow), and one that is
+  not this project's, or names no task, is skipped. "Held by no one" stands
+  for "with no job": a dispatched job holds the task's lease, and a group's
+  slots run under the group.
+- `experiment_returned`: the server has no connection to SystemsLab, so the
+  caller passes the experiments it has seen finish as `{id, finished_at}`
+  (over HTTP, `finished=<id>@<RFC 3339 time>` comma-separated), at most
+  1000. The park lines are read as the client's resume pass reads them
+  (`autobahn_types::experiment::parked_experiments`). A malformed id or
+  time is refused. The design doc's "in a project not in
+  `[resume.projects]`" is the client's to apply: a client whose resume pass
+  re-dispatches the project's experiment tasks does not pass them.
+
+Deliberately not reasons: a running job or group slot (it becomes `review`
+or `group_decision` when it ends), a blocked task other than the experiment
+case, an open owner question (a `needs-owner` task or a handoff's open
+questions: an unattended lead cannot answer it), and a ready task not named
+in "Next dispatches" (adopted Q3 (a) of the design doc).
 
 ## Roles and job tokens
 
@@ -14754,6 +14827,7 @@ a copy of a live database rather than the live file.
 | `write_memory`, `review_memory`, `get_memory` | Shared memories: write or propose one; accept, retract, verify or flag one; read one with its history. See "Shared memory: service". |
 | `list_docs`, `read_doc`, `write_doc` | Knowledge base docs. |
 | `attention` | Everything waiting on a person across visible projects. See "Attention and catch-up". |
+| `claim_lead`, `renew_lead`, `release_lead`, `lead_demand` | A project's lead lease, and whether the project needs a lead now. See "Lead leases" and "Lead demand". |
 | `catch_up` | Structured events since a time, an event id or your last catch-up, plus who holds what. See "Attention and catch-up". |
 
 ### Result shapes
