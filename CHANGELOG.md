@@ -8,7 +8,7 @@ package when that version is new.
 ## Unreleased
 
 Worker isolation (AB-87), off by default, a lead lease per project
-(AB-2510), the gateway's job-end call (AB-2347), and an option for researcher
+(AB-2510) and `lead_demand` (AB-2511), the gateway's job-end call (AB-2347), and an option for researcher
 to judge only the papers in each profile's categories (AB-2348).
 autobahn-skills goes to 0.4.18.
 
@@ -37,6 +37,15 @@ autobahn-skills goes to 0.4.18.
 
 ### Added
 
+- autobahn-server: `lead_demand`, MCP tool and `GET /api/lead_demand`,
+  says whether a project needs a lead session now (AB-2511). It returns
+  `needed`, the reasons (`review`, `group_decision`, `ready_dispatch`,
+  `research_flag` with `research_inbox`, and `experiment_returned` from the
+  caller's `finished_experiments`), each with the task and `since`, the
+  oldest `since`, and the project's lead lease and last release.
+- autobahn-server: `record_lead_usage` returns `lease_renewed`, false when
+  the session holds no lead lease in the project, so a lead that renews
+  only by recording its usage learns that it lost the lease (AB-2511).
 - autobahn-server: a lead lease per project and optional scope, so at most
   one lead session works a project (AB-2510). MCP tools and HTTP endpoints
   `claim_lead`, `renew_lead` and `release_lead`
