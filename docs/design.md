@@ -239,10 +239,9 @@ NEW-588..NEW-613.` is put before the summary. `merged_into` holds NEW's id.
 
 The server can be running during the merge, and a request resolves its
 project before it takes the write lock. `create_task`, `write_doc`,
-`create_workstream`, `update_workstream`, `update_project` and
+`create_workstream`, `update_workstream`, `update_project`,
 `record_lead_usage` and `claim_lead` therefore check `merged_into` again
-inside their write
-transaction, following `merged_into` to the last project so a chain of merges
+inside their write transaction, following `merged_into` to the last project so a chain of merges
 names the live destination rather than an intermediate `_MERGED` row, and
 answer a conflict naming it. The same check refuses writes addressed to
 `OLD_MERGED`. Writes to a task address it by id and read
@@ -1854,10 +1853,18 @@ Calls (MCP tools, and `POST /api/projects/{key}/lead/claim`, `/renew` and
   handoff_version?}` frees the lease and stores the release: actor, session,
   time and the lead handoff doc, which `lead_demand` (AB-2511) returns as
   `last_release`. A release of a reservation frees it and leaves the last
-  release alone. Repeating a release returns the stored one.
+  release alone. Repeating the release of a lease returns the stored one. A
+  reservation's release is not stored, so repeating it gets the conflict
+  for a session that holds nothing ("expired or was never claimed"); the
+  reservation is gone either way, and a client retrying after a failed
+  launch can take that conflict as done.
 - `record_lead_usage` for a session renews the leases that session holds in
   the project, so a lead that records its usage on the client's cadence
-  keeps its lease without calling `renew_lead`.
+  keeps its lease without calling `renew_lead`. Its result's
+  `lease_renewed` says whether it renewed one; false means the session
+  holds no lease there (expired, released, forced over, or only a
+  reservation), and a lead that relies on it for renewal has lost the
+  lease and suspends, as after a failed `renew_lead`.
 
 "Same session" means the same session id and the same person: another agent
 token of the lease holder's user counts, so the lead's own claim converts the

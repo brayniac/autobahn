@@ -1315,7 +1315,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Store a lead session's usage windows (one UTC day and one model each, counts only) for a project, read from its own transcript or, with agent_id, one subagent's. Windows ending at or before the transcript's mark were recorded before and are skipped; a window straddling the mark is refused. It also renews the lead lease the session holds in the project. autobahn-client's record_lead_usage reads the transcript and calls this; a lead calls the client's tool, not this one."
+        description = "Store a lead session's usage windows (one UTC day and one model each, counts only) for a project, read from its own transcript or, with agent_id, one subagent's. Windows ending at or before the transcript's mark were recorded before and are skipped; a window straddling the mark is refused. It also renews the lead lease the session holds in the project; lease_renewed says whether it did. False means the session holds no lease there (expired, released, forced over by another session, or only a launch reservation): a lead that loses its lease writes its handoff and stops. autobahn-client's record_lead_usage reads the transcript and calls this; a lead calls the client's tool, not this one."
     )]
     async fn record_lead_usage(
         &self,
@@ -1354,7 +1354,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Release the lead lease (or launch reservation) your session holds, as the last step of a lead's suspend, after the lead handoff doc and record_lead_usage. Pass handoff_path and handoff_version, the lead handoff doc you wrote; they are stored as the project's last release. Repeating a release returns the stored one."
+        description = "Release the lead lease (or launch reservation) your session holds, as the last step of a lead's suspend, after the lead handoff doc and record_lead_usage. Pass handoff_path and handoff_version, the lead handoff doc you wrote; they are stored as the project's last release. Repeating the release of a lease returns the stored one. Releasing a launch reservation frees it without storing a release (the last release stays), so repeating that is refused as not held; the reservation is gone either way."
     )]
     async fn release_lead(
         &self,

@@ -508,8 +508,9 @@ impl Service {
 
     /// Give up the lease (or reservation) `r.session` holds, and store the
     /// release with its handoff doc as the project's last release. Releasing
-    /// a reservation frees it without changing the last release. Repeating a
-    /// release returns the stored one.
+    /// a reservation frees it without changing the last release. Repeating
+    /// the release of a lease returns the stored one; a reservation's
+    /// release is not stored, so repeating it is refused as not held.
     pub async fn release_lead(
         &self,
         actor: &Actor,

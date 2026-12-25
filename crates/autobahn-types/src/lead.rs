@@ -376,6 +376,13 @@ pub struct RecordedLeadUsage {
     pub skipped: usize,
     /// The session's mark after this call.
     pub mark: Option<i64>,
+    /// Whether this call renewed a lead lease the session holds in the
+    /// project. False when the session holds none (it expired, was
+    /// released or was forced over, or it is a launch reservation): a lead
+    /// that keeps its lease only through this call has lost it and must
+    /// suspend. Absent from an older server's response, read as false.
+    #[serde(default)]
+    pub lease_renewed: bool,
 }
 
 /// The windows' usage summed into one, and the time of their first and
