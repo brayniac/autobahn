@@ -7,9 +7,9 @@ package when that version is new.
 
 ## Unreleased
 
-Worker isolation (AB-87), off by default, a lead lease per project
-(AB-2510) and `lead_demand` (AB-2511), the gateway's job-end call (AB-2347), and an option for researcher
-to judge only the papers in each profile's categories (AB-2348).
+Worker isolation (AB-87), off by default, a lead lease per project (AB-2510) and
+`lead_demand` (AB-2511), the gateway's job-end call (AB-2347), and an option for
+researcher to judge only the papers in each profile's categories (AB-2348).
 autobahn-skills goes to 0.4.18.
 
 ### Upgrading from 0.1.35
