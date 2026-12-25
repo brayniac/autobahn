@@ -43,14 +43,21 @@ profile's categories (AB-2348). autobahn-skills goes to 0.4.18.
   `set_env_from_file` from a file only its owner can read; every worker
   gets its own `CARGO_HOME`, sccache cache and `TMPDIR` (its first build
   downloads its crates); `git config` and `git remote add` fail in the
-  worker; `ps` does not run; and a codex worker is refused. The worker's
-  own autobahn-client MCP server cannot read client.toml, so it reads a
-  copy without tokens or other tables that dispatch writes to
-  `supervisors/<id>/sandbox/client.toml` (`AUTOBAHN_CONFIG`). It reads job
-  state for `job_status` and `wait_job` and writes only its own job's
-  `extend_job` request files (AB-2361). Grants per worker or project add
-  readable files and local ports. The deny list is not exhaustive. See
-  docs/design.md, "Worker isolation" (AB-87).
+  worker; `ps` does not run; and a codex worker is refused. The worker
+  cannot read client.toml, so dispatch writes a copy to
+  `supervisors/<id>/sandbox/client.toml` and sets `AUTOBAHN_CONFIG` to it:
+  the server the job was dispatched with, `allow_api_billing`,
+  `dispatch_policy`, and every configured worker's table, dispatched or
+  not, without `token`, `set_env` or `set_env_from_file`. No other table
+  is copied, and each worker's table is built field by field, so a field
+  added to it is not copied until someone decides it may be (AB-2384).
+  The worker's own autobahn-client MCP server reads the copy, reads job
+  state for `job_status` and `wait_job`, and writes only its own job's
+  `extend_job` request files (AB-2361). The subcommands the worker runs
+  (`memory-*`, `resume`, `journal-sync`, `gc`, `maintain`, `service`) read
+  the copy too, with defaults for the tables it leaves out. Grants per
+  worker or project add readable files and local ports. The deny list is
+  not exhaustive. See docs/design.md, "Worker isolation" (AB-87).
 - autobahn-client: when a job of a `gateway = true` worker ends after its
   worker started, whatever the outcome, its supervisor sends
   `DELETE /gateway/v1/jobs/{job_id}` to `[gateway].url` with the gateway

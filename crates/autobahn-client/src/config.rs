@@ -805,6 +805,64 @@ pub struct WorkerConfig {
     pub autobahn_mcp_servers: Option<Vec<String>>,
 }
 
+impl WorkerConfig {
+    /// This worker's table in [`Config::worker_view`]: every field but
+    /// `token`, `set_env` and `set_env_from_file`, which may hold
+    /// credentials. The destructuring names every field with no `..`, so a
+    /// field added to `WorkerConfig` fails to compile here until someone
+    /// decides whether a sandboxed worker may read it (AB-2384).
+    pub fn worker_view(&self) -> WorkerConfig {
+        let WorkerConfig {
+            agent,
+            model,
+            billing,
+            headless,
+            command,
+            token: _,
+            token_env,
+            env,
+            set_env: _,
+            set_env_from_file: _,
+            max_minutes,
+            idle_timeout_minutes,
+            result_grace_seconds,
+            max_jobs,
+            gateway,
+            needs_lease,
+            notes,
+            trajectory_format,
+            trajectory_stdout,
+            model_name,
+            attribution,
+            autobahn_mcp_servers,
+        } = self;
+        WorkerConfig {
+            agent: agent.clone(),
+            model: model.clone(),
+            billing: *billing,
+            headless: *headless,
+            command: command.clone(),
+            token: None,
+            token_env: token_env.clone(),
+            env: env.clone(),
+            set_env: BTreeMap::new(),
+            set_env_from_file: BTreeMap::new(),
+            max_minutes: *max_minutes,
+            idle_timeout_minutes: *idle_timeout_minutes,
+            result_grace_seconds: *result_grace_seconds,
+            max_jobs: *max_jobs,
+            gateway: *gateway,
+            needs_lease: *needs_lease,
+            notes: notes.clone(),
+            trajectory_format: trajectory_format.clone(),
+            trajectory_stdout: *trajectory_stdout,
+            model_name: model_name.clone(),
+            attribution: attribution.clone(),
+            autobahn_mcp_servers: autobahn_mcp_servers.clone(),
+        }
+    }
+}
+
 impl Config {
     /// The MCP server names that count as autobahn's for `worker`: its own
     /// list, else the top-level one, else [`default_mcp_servers`].
@@ -827,13 +885,7 @@ impl Config {
         let workers = self
             .workers
             .iter()
-            .map(|(name, w)| {
-                let mut w = w.clone();
-                w.token = None;
-                w.set_env.clear();
-                w.set_env_from_file.clear();
-                (name.clone(), w)
-            })
+            .map(|(name, w)| (name.clone(), w.worker_view()))
             .collect();
         Config {
             server: Some(server.to_string()),
@@ -1423,6 +1475,50 @@ mod tests {
         );
         let cfg: Config = toml::from_str("").unwrap();
         assert_eq!(cfg.dispatch_policy, None);
+    }
+
+    /// The copy a sandboxed worker's client reads (AB-2361, AB-2384): the
+    /// server it was dispatched with, not client.toml's, and each worker
+    /// without its secrets but otherwise whole.
+    #[test]
+    fn worker_view_names_the_dispatched_server_and_drops_secrets() {
+        let cfg: Config = toml::from_str(
+            r#"
+            server = "http://configured"
+            dispatch_policy = "small tasks to pi"
+            [workers.pi]
+            agent = "pi"
+            model = "m"
+            billing = "local"
+            headless = true
+            command = ["pi", "{prompt}"]
+            token = "dummy-secret"
+            token_env = "PI_TOKEN"
+            env = ["FOO"]
+            set_env = { A = "dummy-value" }
+            set_env_from_file = { B = "/dummy/file" }
+            max_minutes = 30
+            notes = "n"
+            [roles.reviewer]
+            token_env = "ROLE_TOKEN"
+            "#,
+        )
+        .unwrap();
+        let view = cfg.worker_view("http://dispatched");
+        assert_eq!(view.server.as_deref(), Some("http://dispatched"));
+        assert_eq!(view.dispatch_policy, cfg.dispatch_policy);
+        assert!(view.roles.is_empty());
+        let w = &view.workers["pi"];
+        assert_eq!(w.token, None);
+        assert!(w.set_env.is_empty() && w.set_env_from_file.is_empty());
+        let mut want = cfg.workers["pi"].clone();
+        want.token = None;
+        assert_eq!(
+            serde_json::to_value(w).unwrap(),
+            serde_json::to_value(&want).unwrap()
+        );
+        let text = toml::to_string(&view).unwrap();
+        assert!(!text.contains("dummy"), "{text}");
     }
 
     #[test]

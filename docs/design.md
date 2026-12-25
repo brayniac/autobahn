@@ -3417,10 +3417,16 @@ so it runs under the profile. The profile denies reading
 AB-2361 the client exited with `reading .../client.toml: Operation not
 permitted` before it answered `initialize`. Dispatch now writes
 `supervisors/<id>/sandbox/client.toml` and the worker's environment sets
-`AUTOBAHN_CONFIG` to it. It holds the server URL the job uses,
-`allow_api_billing`, `dispatch_policy`, and the `[workers]` tables without
-`token`, `set_env` or `set_env_from_file`; no other table (`[roles]`,
-`[maintain]`, `[gateway]`, `[memory]` and the rest) is copied. A worker
+`AUTOBAHN_CONFIG` to it. It holds the server URL the job was dispatched
+with, `allow_api_billing`, `dispatch_policy`, and every configured
+`[workers]` table, including workers this job is not and workers never
+dispatched, without `token`, `set_env` or `set_env_from_file`; no other
+table (`[roles]`, `[maintain]`, `[gateway]`, `[memory]`, `[gc]`,
+`[resume]` and the rest) is copied. `Config::worker_view` builds the top
+level from named fields over `Config::default()`, and each worker's table
+with `WorkerConfig::worker_view`, which names every field with no `..`, so
+a field added to `WorkerConfig` does not compile until its place in the
+copy is decided (AB-2384). A worker
 MCP config that passes `--config` or sets `AUTOBAHN_CONFIG` to the real
 file still starts the client: with `AUTOBAHN_WORKER` set, a config the
 client may not read is an empty one, with a warning on stderr.
@@ -3437,10 +3443,20 @@ What the worker's client may read and write under the profile:
   (`AUTOBAHN_WORKER` turns them off), and refuses pickup, checkpoint,
   complete, dispatch, cancel_job, review_attempt and select_attempt.
 - It cannot read client.toml itself, the tokens in it, or any other path
-  the profile denies. The copy holds no token: what it shows of each
-  worker (command, model, notes, the names of passed variables) is what a
-  job's `spec.json`, which the worker can already read, holds for that
-  job's worker.
+  the profile denies. The copy holds no token. What it shows of a worker
+  (command, model, notes, the names of passed variables and of its
+  `token_env`) is what a job's `spec.json`, which the worker can already
+  read, holds for that job's worker; but it shows it for every configured
+  worker, not only the job's, so a sandboxed worker learns the commands
+  and notes of workers it never ran as.
+
+`AUTOBAHN_CONFIG` is in the worker's environment, so every
+`autobahn-client` subcommand the worker runs reads the copy too:
+`memory-pending`, `memory-approve`, `memory-verify`, `resume`,
+`journal-sync`, `gc`, `maintain` and `service`. Each gets the defaults for
+the tables the copy leaves out: `gc` uses the default `[gc]` retention,
+`resume` finds no `[resume.projects]` worker, and the memory commands and
+`journal-sync` use the copy's server unless given `--server`.
 
 #### What a sandboxed worker cannot do
 
