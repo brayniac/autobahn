@@ -10,6 +10,7 @@ mod docs;
 mod groups;
 mod handoffs;
 mod journal;
+pub mod leads;
 mod memories;
 mod memory_admin;
 mod memory_attention;

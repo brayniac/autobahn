@@ -24,6 +24,7 @@ use crate::model::{
 use crate::service::accounting::{
     AttemptUsage, LeadMark, NewLeadUsage, ProjectUsage, RecordedLeadUsage, TaskUsage, UsageByDay,
 };
+use crate::service::leads::{LeadClaim, LeadLease, LeadRelease, NewLeadClaim, NewLeadRelease};
 use crate::service::scorecard::Scorecard;
 use crate::service::{
     AttentionItem, CatchUp, CatchUpQuery, ClaimOptions, DocScope, GroupClaim, GroupJobsAdded,
@@ -410,6 +411,33 @@ pub struct RecordLeadUsageArgs {
     pub project: String,
     #[serde(flatten)]
     pub usage: NewLeadUsage,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ClaimLeadArgs {
+    /// Project key, e.g. "WEB".
+    pub project: String,
+    #[serde(flatten)]
+    pub claim: NewLeadClaim,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RenewLeadArgs {
+    /// Project key, e.g. "WEB".
+    pub project: String,
+    /// Scope of the lease; omit for the whole project.
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// The session that holds the lease.
+    pub session: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ReleaseLeadArgs {
+    /// Project key, e.g. "WEB".
+    pub project: String,
+    #[serde(flatten)]
+    pub release: NewLeadRelease,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1287,7 +1315,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Store a lead session's usage windows (one UTC day and one model each, counts only) for a project, read from its own transcript or, with agent_id, one subagent's. Windows ending at or before the transcript's mark were recorded before and are skipped; a window straddling the mark is refused. autobahn-client's record_lead_usage reads the transcript and calls this; a lead calls the client's tool, not this one."
+        description = "Store a lead session's usage windows (one UTC day and one model each, counts only) for a project, read from its own transcript or, with agent_id, one subagent's. Windows ending at or before the transcript's mark were recorded before and are skipped; a window straddling the mark is refused. It also renews the lead lease the session holds in the project. autobahn-client's record_lead_usage reads the transcript and calls this; a lead calls the client's tool, not this one."
     )]
     async fn record_lead_usage(
         &self,
@@ -1296,6 +1324,45 @@ impl Mcp {
     ) -> Out<RecordedLeadUsage> {
         let a = actor(&parts)?;
         out(self.svc.record_lead_usage(&a, &p.project, &p.usage).await)
+    }
+
+    #[tool(
+        description = "Claim the lead lease on a project, so at most one lead session reviews, merges and dispatches there. One lease per project and scope: omit scope for the whole project; a topic lead passes its own scope (e.g. \"memory\"), which is independent of the unscoped lease. session is the lead session's id; client is the autobahn-client id that launched it, for an automatic lead. The lease expires 30 minutes after the last claim, renew_lead or record_lead_usage by that session. A claim by the session that holds it renews it. Held by another session: refused, naming the holder, session, client and since when; with force the claim takes it over and records forced_over (event lead_forced). reserve takes a 5-minute launch reservation instead (needs client), which a later claim without reserve by the same session converts to the lease; another claim or reservation is refused while it stands."
+    )]
+    async fn claim_lead(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ClaimLeadArgs>,
+    ) -> Out<LeadClaim> {
+        let a = actor(&parts)?;
+        out(self.svc.claim_lead(&a, &p.project, &p.claim).await)
+    }
+
+    #[tool(
+        description = "Extend the lead lease your session holds to 30 minutes from now. Refused when the session no longer holds it (another session forced it over, it was released, or it expired); a lead that loses its lease writes its handoff and stops. A launch reservation is not renewed: claim_lead converts it."
+    )]
+    async fn renew_lead(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<RenewLeadArgs>,
+    ) -> Out<LeadLease> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .renew_lead(&a, &p.project, p.scope.as_deref(), &p.session)
+            .await)
+    }
+
+    #[tool(
+        description = "Release the lead lease (or launch reservation) your session holds, as the last step of a lead's suspend, after the lead handoff doc and record_lead_usage. Pass handoff_path and handoff_version, the lead handoff doc you wrote; they are stored as the project's last release. Repeating a release returns the stored one."
+    )]
+    async fn release_lead(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ReleaseLeadArgs>,
+    ) -> Out<LeadRelease> {
+        let a = actor(&parts)?;
+        out(self.svc.release_lead(&a, &p.project, &p.release).await)
     }
 
     #[tool(description = "A task's handoffs, newest first.")]
@@ -1586,7 +1653,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed, updated or accepted, handoffs (title line and Left to do), attempts and review verdicts, expired leases, attempt groups created, abandoned and selected from; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include doc_written, journal_synced, project_created, project_updated, project_renamed, project_merged, workstream_created and workstream_updated."
+        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed, updated or accepted, handoffs (title line and Left to do), attempts and review verdicts, expired leases, attempt groups created, abandoned and selected from; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include lead_claimed, lead_released, lead_expired and lead_forced (lead leases; data has scope, session, client and, for lead_forced, forced_over), doc_written, journal_synced, project_created, project_updated, project_renamed, project_merged, workstream_created and workstream_updated."
     )]
     async fn catch_up(
         &self,

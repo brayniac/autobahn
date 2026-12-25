@@ -7,11 +7,27 @@ package when that version is new.
 
 ## Unreleased
 
-Worker isolation (AB-87), off by default, the gateway's job-end call
-(AB-2347), and an option for researcher to judge only the papers in each
-profile's categories (AB-2348). autobahn-skills goes to 0.4.18.
+Worker isolation (AB-87), off by default, a lead lease per project
+(AB-2510), the gateway's job-end call (AB-2347), and an option for researcher
+to judge only the papers in each profile's categories (AB-2348).
+autobahn-skills goes to 0.4.18.
 
 ### Upgrading from 0.1.35
+
+- Back up the server's database first, with the backup snippet under
+  "Upgrading from 0.1.25" below and `v=0.1.35`. This release adds migration
+  0028 (table `lead_leases`), so a 0.1.35 `autobahn-server` refuses the
+  migrated database. To go back without losing what was written since the
+  upgrade, stop the service, run this on the database as root with sqlite3,
+  and install 0.1.35. Lead leases and last releases are lost; the `lead_*`
+  events stay.
+
+  ```sql
+  BEGIN;
+  DROP TABLE lead_leases;
+  DELETE FROM _sqlx_migrations WHERE version = 28;
+  COMMIT;
+  ```
 
 - Clients of 0.1.35 and earlier refuse a client.toml that has
   `[isolation]`. Upgrade every client that reads the file, and restart the
@@ -21,6 +37,18 @@ profile's categories (AB-2348). autobahn-skills goes to 0.4.18.
 
 ### Added
 
+- autobahn-server: a lead lease per project and optional scope, so at most
+  one lead session works a project (AB-2510). MCP tools and HTTP endpoints
+  `claim_lead`, `renew_lead` and `release_lead`
+  (`POST /api/projects/{key}/lead/claim`, `/renew`, `/release`). The lease
+  lasts 30 minutes, renewed by `renew_lead` and by `record_lead_usage` for
+  the holding session. A claim while another session holds it is refused,
+  naming the holder, session, client and since; `force` takes it over and
+  records `forced_over`. `reserve` takes a 5-minute launch reservation that
+  the same session's claim converts. The release stores the session, time
+  and handoff doc. `catch_up` reports `lead_claimed`, `lead_released`,
+  `lead_expired` and `lead_forced`. Migration 0028 adds table
+  `lead_leases`.
 - autobahn-client: `[isolation] enabled = true` in client.toml runs each
   dispatched worker under a macOS Seatbelt profile (`sandbox-exec`), in a
   git repository of its own that borrows the shared repository's objects
