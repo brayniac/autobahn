@@ -7213,6 +7213,71 @@ async fn an_isolated_workers_own_client_answers_initialize_and_job_status() {
     assert!(!err.contains("copy has the token"), "{err}");
 }
 
+/// A sandboxed worker's own client calls one server-reading tool,
+/// `review_tier`, which lists the task's attempts on the server
+/// (AB-2384). `job_status` and `list_workers` read only local state, so they
+/// pass whatever server URL the copy of client.toml holds; this does not.
+#[cfg(target_os = "macos")]
+const SANDBOXED_SERVER_CALL: &str = r#"
+init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}'
+inited='{"jsonrpc":"2.0","method":"notifications/initialized"}'
+tier='{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"review_tier","arguments":{"task":"'"$AUTOBAHN_TASK"'","base":"HEAD"}}}'
+{ printf '%s\n' "$init" "$inited" "$tier"; sleep 3; } \
+  | '@CLIENT@' --agent pi --token '@TOKEN@' > mcp.out 2> mcp.err
+echo "exit $?" >> mcp.err
+grep '^server' "$AUTOBAHN_CONFIG" >> mcp.err
+git add mcp.out mcp.err && git commit -q -m "mcp"
+printf '## Goal\nmcp\n' > "$AUTOBAHN_HANDOFF_PATH"
+"#;
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn an_isolated_workers_own_client_calls_the_dispatching_server() {
+    let s = setup_recording().await;
+    let body = SANDBOXED_SERVER_CALL
+        .replace("@CLIENT@", env!("CARGO_BIN_EXE_autobahn-client"))
+        .replace("@TOKEN@", &s.token);
+    let probe = script(&s, "tier.sh", &body);
+    let mut cfg = Config::default();
+    cfg.workers.insert("pi-local".into(), worker(&probe));
+    cfg.isolation.enabled = true;
+    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let state = s.tmp.path().join("state");
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        state.clone(),
+        env,
+        Some("box".into()),
+        opts(None),
+    );
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let out = git(&s.remote, &["show", "refs/heads/task/web-1:mcp.out"]);
+    let err = git(&s.remote, &["show", "refs/heads/task/web-1:mcp.err"]);
+    let reply = out
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["id"] == 2)
+        .unwrap_or_else(|| panic!("no reply 2 in\n{out}\nstderr:\n{err}"));
+    // A copy without a server, or with another one, fails the tool.
+    let result = &reply["result"];
+    assert_eq!(result["isError"], false, "{result}\nstderr:\n{err}");
+    assert!(result["structuredContent"]["tier"].is_string(), "{result}");
+    assert!(err.contains("exit 0"), "{err}");
+    // The copy names the server the job was dispatched with.
+    assert!(err.contains(&format!("server = \"{}\"", s.base)), "{err}");
+    // And the call reached it: only the worker's client lists attempts.
+    let reqs = s.requests.lock().unwrap().clone();
+    assert!(
+        reqs.iter()
+            .any(|(_, b)| b.contains("list_attempts") && b.contains("WEB-1")),
+        "{reqs:?}"
+    );
+}
+
 /// A worker's nested repository whose config names an fsmonitor program
 /// (review round 1, finding 1): no git command the supervisor, the job's
 /// end or gc runs in the worktree outside the sandbox starts it. The
