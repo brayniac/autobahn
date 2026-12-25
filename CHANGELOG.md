@@ -33,7 +33,11 @@ profile's categories (AB-2348). autobahn-skills goes to 0.4.18.
   client's refusal socket and the system's DNS and syslog sockets, or to a
   TCP service on this Mac other than a local autobahn server and gateway;
   and `gcloud`, `aws` and `gh` are refused and named in
-  the job's warnings. A self-test runs before each such dispatch and
+  the job's warnings. At the job's end it kills this user's stopped
+  processes with parent 1, started during the job, that have used under
+  50 ms of CPU time, which is what a refused `open` or AppleEvent leaves;
+  other stopped processes started during the job are named in its warnings.
+  A self-test runs before each such dispatch and
   refuses it on failure. Off by default, so upgrading changes no worker.
   With it on, a Claude Code worker needs `CLAUDE_CODE_OAUTH_TOKEN` through
   `set_env_from_file` from a file only its owner can read; every worker

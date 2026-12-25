@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-22
-updated: 2026-12-22
+updated: 2026-12-24
 task: AB-87
 branch: task/ab-87
 prs: []
@@ -49,7 +49,8 @@ decisions 7 and 8 after the implementation review, recorded in version 6).
 - Follow design v4 with the review corrections: `packed-refs.lock` writable
   (`packed-refs` denied); `/private/tmp/claude-<uid>/` write-denied except
   entries whose name contains the job id; the stopped-process sweep kills
-  only stopped, parent-1, zero-CPU processes started during the job; probe
+  only stopped, parent-1 processes started during the job with under 50 ms
+  of CPU time (zero CPU until AB-2360, below); probe
   7 by `sandbox_check`; `SelfTest.app` at `<state>/sandbox-selftest/`; one
   `CARGO_HOME` per job.
 - Probe 7 calls `sandbox_check` through Rust FFI in the client's own
@@ -286,6 +287,35 @@ test fails with no reply to `initialize`; with the fallback only, it fails
 on `list_workers` returning no workers; with the copy only, the sandbox
 test fails; with the token left in the copy, the dispatch test fails on
 finding it.
+
+## The job-end sweep's CPU rule (AB-2360)
+
+The AB-87 acceptance run (AB-2358) found the processes LaunchServices
+starts for a refused `open -g -j` and a refused System Events AppleEvent
+stopped, with PPID 1 and outside the sandbox, and the job-end sweep kept
+both as "used CPU time". A process started suspended has run its exec, so
+`pti_total_user + pti_total_system` is not zero. Measured in the new test
+(`sandbox::tests::sweep_kills_a_suspended_orphan_and_keeps_a_busy_one`) on
+an arm64 Mac: a `/bin/sleep` started with `POSIX_SPAWN_START_SUSPENDED` and
+orphaned showed 25 to 80 us in 5 runs, and `ps` showed it in state `T`; a
+shell that counted to 400000 and stopped itself showed 799 to 839 ms in 3
+runs, and 301 ms at 150000, the count the test uses, in 1 run.
+
+Decision (owner, 2026-12-23): kill such a process when it has used under
+50 ms (`SWEEP_CPU_LIMIT_NS` in `src/sandbox.rs`); keep and name the rest.
+
+The old code read `proc_taskinfo` times as raw Mach absolute time units.
+That did not affect a test against zero. The new comparison converts with
+`mach_timebase_info` (125/3 ns per unit on Apple silicon); without it
+50_000_000 units would be about 2.1 s there.
+
+The test reruns its own binary as a helper that spawns the process and
+exits, so the process is re-parented to launchd. The helper needs
+`HYGIENE_SKIP`, or `test-support/hygiene.rs` kills its children at exit,
+and the spawned process gets `/dev/null` for stdio, or it holds the
+helper's stdout pipe open and the test's read never ends. The sweep in the
+test is limited to the test's two pids. Mutation: with `cpu_ns == 0` as
+the rule, the test fails on "suspended orphan kept".
 
 ## Ruled out
 
