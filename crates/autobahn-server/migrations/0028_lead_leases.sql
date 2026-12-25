@@ -32,5 +32,7 @@ CREATE INDEX lead_leases_expiry ON lead_leases (expires_at)
 CREATE INDEX lead_leases_session ON lead_leases (session_id)
     WHERE actor_id IS NOT NULL;
 
--- Rollback without restoring a backup: stop autobahn-server and
--- DROP TABLE lead_leases. The lead_* events stay and are harmless.
+-- Rollback without restoring a backup: stop autobahn-server, drop the
+-- table, delete this migration's row from _sqlx_migrations (version 28),
+-- then start the previous version. The lead_* events stay. The statements
+-- are in CHANGELOG.md.

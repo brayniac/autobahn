@@ -171,6 +171,7 @@ undo: back up the database first. Below, SOURCE is
 | `workstreams` | `project_id`; `slug` on a collision. |
 | `events` | `project_id`, except on OLD's own project events (below). Ids, times, actors and `data` are kept. |
 | `lead_usage` | `project_id`. |
+| `lead_leases` | OLD's rows are deleted: a merged project has no leads, and NEW keeps its own lease and last release per scope. See "Lead leases". |
 | `memories` | `project_id` of rows with `scope = 'project'`, in the same transaction. Both projects belong to one customer, so the `memories_project_customer_update` trigger accepts it. Other scopes have no `project_id`. |
 | `journal_syncs`, `journal_entries` | `project_id`, if NEW has no synced journal. If it has, OLD's rows and their index rows are deleted: a project has one journal, that of its own `repo`, and the entries are copies of files in git. The report counts both. See "Journal sync". |
 | `projects` | NEW: `next_number`, `updated_at`. OLD: `key`, `status`, `summary`, `updated_at` and the new column `merged_into`. |
@@ -182,8 +183,9 @@ docs by id, `doc_sections_fts` to docs, tasks, handoffs, reviews and journal ent
 `knowledge_fts_rowids` to docs, tasks and journal entries by id, and `memory_events`,
 `memories_fts` and `attempt_memories` to memories (and attempts) by id. They
 follow their parent with no write.
-`tasks`, `docs`, `events`, `lead_usage`, `memories`, `workstreams`,
-`journal_syncs`, `journal_entries` and `project_key_aliases` are the only tables with a `project_id`.
+`tasks`, `docs`, `events`, `lead_usage`, `lead_leases`, `memories`,
+`workstreams`, `journal_syncs`, `journal_entries` and `project_key_aliases`
+are the only tables with a `project_id`.
 
 Workstreams move before tasks, because the trigger
 `tasks_workstream_project_update` refuses a task whose workstream is in
@@ -238,7 +240,8 @@ NEW-588..NEW-613.` is put before the summary. `merged_into` holds NEW's id.
 The server can be running during the merge, and a request resolves its
 project before it takes the write lock. `create_task`, `write_doc`,
 `create_workstream`, `update_workstream`, `update_project` and
-`record_lead_usage` therefore check `merged_into` again inside their write
+`record_lead_usage` and `claim_lead` therefore check `merged_into` again
+inside their write
 transaction, following `merged_into` to the last project so a chain of merges
 names the live destination rather than an intermediate `_MERGED` row, and
 answer a conflict naming it. The same check refuses writes addressed to
@@ -1810,6 +1813,67 @@ claim sets the session id. If it lapses first, the rule for a `write_handoff`
 after the lease ended applies to it too: that rule reads the session id from
 the last `task_claimed` event, which was recorded before the migration as
 well. A handoff that does not name the job that claimed is then refused.
+
+## Lead leases
+
+A lead lease (migration 0028, `crates/autobahn-server/src/service/leads.rs`)
+lets at most one lead session review, merge and dispatch in a project. It is
+the shared lock of the project doc `design/lead-sessions-in-tmux` (section 2,
+"At most one lead per project"), respected by hand-run leads and by the
+automatic leads autobahn-client launches. Before it, nothing stopped two lead
+sessions on one project.
+
+There is one lease per project and scope. Scope is optional: none means the
+whole project; a topic lead passes its own scope (1-40 characters of a-z,
+0-9 or `-`, stored lower case), and the scoped and unscoped leases are
+independent. v1 runs one automatic lead per project, unscoped.
+
+Calls (MCP tools, and `POST /api/projects/{key}/lead/claim`, `/renew` and
+`/release` with the same fields as JSON):
+
+- `claim_lead {project, scope?, session, client?, force?, reserve?}` takes
+  the lease for 30 minutes. `session` is the lead session's id; `client` is
+  the autobahn-client id of the client that launched it, stored on the lease
+  and shown to anyone refused, so a person can attach instead. A claim by
+  the session that holds the lease renews it. A lease of another session
+  refuses the claim with a conflict naming the holder's actor, session,
+  client, since and until. With `force` the claim takes it over and records
+  `lead_forced`, whose data has `forced_over` (the previous holder). A held
+  actor and a job's worker cannot claim.
+- `reserve: true` takes a 5-minute launch reservation instead; it needs
+  `client`. A later claim without `reserve` by the same session converts it
+  to the lease (the claim's result has `converted`). While it stands,
+  another claim or reservation is refused as for a lease. A repeated
+  reservation, or a reservation by the session already holding the lease,
+  changes nothing. A reservation is not renewed.
+- `renew_lead {project, scope?, session}` extends the lease to 30 minutes
+  from now. A session that no longer holds it gets a conflict saying why:
+  held by another session (named), released by it, expired, or never
+  claimed. A lead whose renewal fails writes its handoff and stops.
+- `release_lead {project, scope?, session, handoff_path?,
+  handoff_version?}` frees the lease and stores the release: actor, session,
+  time and the lead handoff doc, which `lead_demand` (AB-2511) returns as
+  `last_release`. A release of a reservation frees it and leaves the last
+  release alone. Repeating a release returns the stored one.
+- `record_lead_usage` for a session renews the leases that session holds in
+  the project, so a lead that records its usage on the client's cadence
+  keeps its lease without calling `renew_lead`.
+
+"Same session" means the same session id and the same person: another agent
+token of the lease holder's user counts, so the lead's own claim converts the
+reservation its client's token took. A claim with `client` will be refused
+when that client is not capable for the project (AB-2531); until then the
+hook in `check_client_capable` passes every client. A claim without `client`
+is never checked.
+
+The background loop that sweeps task leases every 60 seconds also clears
+lead leases and reservations past their expiry and records `lead_expired`.
+A claim that finds an expired lease not yet swept records the expiry first.
+A lease past its expiry is not held, whether or not it has been swept.
+
+`catch_up` reports `lead_claimed`, `lead_released`, `lead_expired` and
+`lead_forced`. Renewals record no event. Each event's data has `scope`,
+`session`, `client` and `reserved`.
 
 ## Roles and job tokens
 
