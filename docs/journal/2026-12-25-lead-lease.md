@@ -75,11 +75,12 @@ project"), section 4 (clean suspend reads the release) and section 7
 
 ## Verification
 
-`cargo test -p autobahn-server --test lead_leases`: 10 tests, all pass
+`cargo test -p autobahn-server --test lead_leases`: 11 tests, all pass
 (claim and refusal naming holder and client, force with `forced_over`,
 renewal by the loser refused, 30-minute expiry, `record_lead_usage`
 renewal, last release, reservation conversion and 5-minute expiry, scoped
-and unscoped independence, held actor refused). `cargo test -p
+and unscoped independence, held actor refused, and the MCP tools and HTTP
+routes through a real server). `cargo test -p
 autobahn-server` passes.
 
 ## Left to do

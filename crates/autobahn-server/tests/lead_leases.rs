@@ -650,3 +650,124 @@ async fn a_held_actor_cannot_claim() {
         .unwrap_err();
     assert!(matches!(e, Error::Forbidden(_)), "{e:?}");
 }
+
+/// The MCP tools and the HTTP routes, through a real server.
+mod http {
+    use rmcp::ServiceExt;
+    use rmcp::model::{CallToolRequestParams, ClientConfig};
+    use rmcp::transport::StreamableHttpClientTransport;
+    use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+    use serde_json::{Value, json};
+
+    use autobahn_server::api;
+    use autobahn_server::service::Service;
+
+    async fn post(base: &str, path: &str, token: &str, body: Value) -> (u16, Value) {
+        let resp = reqwest::Client::new()
+            .post(format!("{base}{path}"))
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap();
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        )
+    }
+
+    #[tokio::test]
+    async fn claim_renew_release_over_mcp_and_http() {
+        let svc = Service::open("sqlite::memory:").await.unwrap();
+        let app = api::router(
+            svc.clone(),
+            api::Config {
+                allowed_hosts: vec![],
+                metrics_exclude_projects: vec![],
+                ui_exclude_projects: vec![],
+                researcher_url: None,
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+        svc.create_user("bob", "Bob", false).await.unwrap();
+        svc.create_customer(None, "acme", "Acme").await.unwrap();
+        svc.add_member("acme", "alice").await.unwrap();
+        svc.add_member("acme", "bob").await.unwrap();
+        svc.create_project(&alice, "acme", "WEB", "Web", "", None)
+            .await
+            .unwrap();
+        let (_, alice_tok) = svc.create_token("alice", None, "").await.unwrap();
+        let (_, bob_tok) = svc.create_token("bob", None, "").await.unwrap();
+
+        // Claim over MCP, with a client.
+        let cfg = StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp"))
+            .auth_header(alice_tok.clone());
+        let conn = ClientConfig::default()
+            .serve(StreamableHttpClientTransport::from_config(cfg))
+            .await
+            .unwrap();
+        let args = json!({ "project": "WEB", "session": "s1", "client": "c1" });
+        let r = conn
+            .call_tool(
+                CallToolRequestParams::new("claim_lead")
+                    .with_arguments(args.as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        assert_ne!(r.is_error, Some(true), "{:?}", r.content);
+        let v = r.structured_content.unwrap();
+        assert_eq!(v["lease"]["session"], "s1");
+        assert_eq!(v["lease"]["client"], "c1");
+
+        // bob is refused over HTTP with 409, naming the holder and client.
+        let (status, body) = post(
+            &base,
+            "/api/projects/WEB/lead/claim",
+            &bob_tok,
+            json!({ "session": "s2" }),
+        )
+        .await;
+        assert_eq!(status, 409, "{body}");
+        let text = body.to_string();
+        assert!(
+            text.contains("session s1") && text.contains("client c1"),
+            "{text}"
+        );
+
+        let (status, body) = post(
+            &base,
+            "/api/projects/WEB/lead/renew",
+            &alice_tok,
+            json!({ "session": "s1" }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["session"], "s1");
+
+        let (status, body) = post(
+            &base,
+            "/api/projects/WEB/lead/release",
+            &alice_tok,
+            json!({ "session": "s1", "handoff_path": "handoffs/lead-2026-12-25",
+                    "handoff_version": 2 }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["handoff_version"], 2);
+
+        let (status, body) = post(
+            &base,
+            "/api/projects/WEB/lead/claim",
+            &bob_tok,
+            json!({ "session": "s2", "scope": "memory" }),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["lease"]["scope"], "memory");
+    }
+}
