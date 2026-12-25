@@ -37,7 +37,7 @@ const MAX_DETAIL_CHARS: usize = 2000;
 /// `group_jobs_added` repeats what `get_group` shows. The other four record
 /// account, data-retention and attempt-label changes that no task or doc
 /// depends on; `get_project` reports a project's effective training setting.
-const CATCH_UP_KINDS: [&str; 21] = [
+const CATCH_UP_KINDS: [&str; 25] = [
     "project_created",
     "project_updated",
     "project_renamed",
@@ -59,6 +59,10 @@ const CATCH_UP_KINDS: [&str; 21] = [
     "group_created",
     "group_abandoned",
     "attempt_selected",
+    "lead_claimed",
+    "lead_released",
+    "lead_expired",
+    "lead_forced",
 ];
 
 #[derive(Debug, Clone, Default, Serialize, JsonSchema)]

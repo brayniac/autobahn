@@ -25,6 +25,7 @@ use crate::model::{
     ProjectBrief, Task, TaskDetail, TaskState, Workstream,
 };
 use crate::service::accounting::{AttemptUsage, ProjectUsage, TaskUsage, UsageByDay};
+use crate::service::leads::{LeadClaim, LeadLease, LeadRelease, NewLeadClaim, NewLeadRelease};
 use crate::service::{DocScope, MemoryContextQuery, Service, TaskFilter};
 
 /// Request body limit for `POST /api/attempts`: the largest trajectory,
@@ -75,6 +76,9 @@ pub fn router(svc: Service, config: Config) -> Router {
         .route("/projects", get(projects))
         .route("/projects/{key}", get(project_brief))
         .route("/projects/{key}/workstreams", get(workstreams))
+        .route("/projects/{key}/lead/claim", post(claim_lead))
+        .route("/projects/{key}/lead/renew", post(renew_lead))
+        .route("/projects/{key}/lead/release", post(release_lead))
         .route(
             "/projects/{key}/journal",
             get(journal_state)
@@ -399,6 +403,43 @@ async fn attempt_usage(
     Query(q): Query<TurnsQ>,
 ) -> Result<Json<AttemptUsage>> {
     Ok(Json(svc.attempt_usage(&a, &id, q.turns).await?))
+}
+
+async fn claim_lead(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(key): Path<String>,
+    Json(body): Json<NewLeadClaim>,
+) -> Result<Json<LeadClaim>> {
+    Ok(Json(svc.claim_lead(&a, &key, &body).await?))
+}
+
+#[derive(Deserialize)]
+struct RenewLeadBody {
+    #[serde(default)]
+    scope: Option<String>,
+    session: String,
+}
+
+async fn renew_lead(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(key): Path<String>,
+    Json(body): Json<RenewLeadBody>,
+) -> Result<Json<LeadLease>> {
+    Ok(Json(
+        svc.renew_lead(&a, &key, body.scope.as_deref(), &body.session)
+            .await?,
+    ))
+}
+
+async fn release_lead(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(key): Path<String>,
+    Json(body): Json<NewLeadRelease>,
+) -> Result<Json<LeadRelease>> {
+    Ok(Json(svc.release_lead(&a, &key, &body).await?))
 }
 
 async fn record_attempt(

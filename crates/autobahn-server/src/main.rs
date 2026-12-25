@@ -673,6 +673,11 @@ async fn main() -> anyhow::Result<()> {
                         Ok(n) => tracing::info!(cleared = n, "expired leases"),
                         Err(e) => tracing::error!(error = %e, "lease sweep failed"),
                     }
+                    match sweeper.sweep_expired_lead_leases().await {
+                        Ok(0) => {}
+                        Ok(n) => tracing::info!(cleared = n, "expired lead leases"),
+                        Err(e) => tracing::error!(error = %e, "lead lease sweep failed"),
+                    }
                 }
             });
             let config = serve_config(

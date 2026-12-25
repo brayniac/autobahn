@@ -323,6 +323,13 @@ impl Service {
             .await?
             .rows_affected();
 
+        // A merged project has no leads: its lead leases and last releases
+        // go. The target's own lease rows are kept.
+        sqlx::query("DELETE FROM lead_leases WHERE project_id = ?")
+            .bind(&src.id)
+            .execute(&mut *tx)
+            .await?;
+
         // Project-scoped memories (docs/memory.md Section 1) follow their
         // project, or readers of the target never see them. Both projects
         // belong to one customer (checked above), so the
