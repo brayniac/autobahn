@@ -24,6 +24,7 @@ use crate::model::{
 use crate::service::accounting::{
     AttemptUsage, LeadMark, NewLeadUsage, ProjectUsage, RecordedLeadUsage, TaskUsage, UsageByDay,
 };
+use crate::service::lead_demand::{LeadDemand, LeadDemandQuery};
 use crate::service::leads::{LeadClaim, LeadLease, LeadRelease, NewLeadClaim, NewLeadRelease};
 use crate::service::scorecard::Scorecard;
 use crate::service::{
@@ -411,6 +412,14 @@ pub struct RecordLeadUsageArgs {
     pub project: String,
     #[serde(flatten)]
     pub usage: NewLeadUsage,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct LeadDemandArgs {
+    /// Project key, e.g. "WEB".
+    pub project: String,
+    #[serde(flatten)]
+    pub query: LeadDemandQuery,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -1363,6 +1372,18 @@ impl Mcp {
     ) -> Out<LeadRelease> {
         let a = actor(&parts)?;
         out(self.svc.release_lead(&a, &p.project, &p.release).await)
+    }
+
+    #[tool(
+        description = "Whether a project needs a lead session now, and why: autobahn-client's leads loop calls it each pass before launching an automatic lead. Returns project, needed (true when any reason exists), reasons (kind, task, group for group_decision, and since, when the reason became true, RFC 3339), oldest_since, lead_lease (the live unscoped lead lease or launch reservation, if any; a held one means do not launch) and last_release (the last release of that lease, with its handoff doc). Reason kinds, in this order, then oldest first: review (a task in review that no one holds), group_decision (a task's newest attempt group finished with no selection, since it finished; or its newest selection chose an attempt and the task is not done yet, since the selection), ready_dispatch (the newest handoffs/lead-YYYY-MM-DD doc's Next dispatches section names a task that is ready, not proposed, held by no one and in no running attempt group; since is the later of that doc version and the task's last update), research_flag (an open research flag; only with research_inbox true), experiment_returned (a blocked task labelled experiment, held by no one, whose latest handoff parks on experiments that are all in finished_experiments; the server cannot read SystemsLab, so the caller passes each finished experiment's id and finished_at; since is the latest finish, or the handoff if later). Not reasons: running jobs, other blocked tasks, open owner questions, ready tasks not in Next dispatches. client is the caller's autobahn-client id."
+    )]
+    async fn lead_demand(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<LeadDemandArgs>,
+    ) -> Out<LeadDemand> {
+        let a = actor(&parts)?;
+        out(self.svc.lead_demand(&a, &p.project, &p.query).await)
     }
 
     #[tool(description = "A task's handoffs, newest first.")]

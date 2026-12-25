@@ -208,7 +208,7 @@ fn normalize_scope(scope: Option<&str>) -> Result<String> {
     }
 }
 
-fn normalize_client(client: Option<&str>) -> Result<Option<String>> {
+pub(super) fn normalize_client(client: Option<&str>) -> Result<Option<String>> {
     let Some(c) = client.map(str::trim).filter(|c| !c.is_empty()) else {
         return Ok(None);
     };
