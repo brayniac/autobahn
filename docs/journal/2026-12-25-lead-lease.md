@@ -5,7 +5,7 @@ updated: 2026-12-25
 task: AB-2510
 branch: task/ab-2510
 prs: []
-commits: [0a40c61]
+commits: [0a40c61, 2144e5c, eb8c58c]
 ---
 # A lead lease per project: claim_lead, renew_lead, release_lead
 
