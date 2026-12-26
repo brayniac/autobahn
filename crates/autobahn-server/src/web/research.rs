@@ -1097,7 +1097,7 @@ fn verdict_rank(verdict: &str) -> u8 {
 
 fn precision(relevant: i64, not_relevant: i64) -> Option<f64> {
     let denom = relevant + not_relevant;
-    (denom > 0).then(|| relevant as f64 / denom as f64)
+    (denom > 0).then_some(relevant as f64 / denom as f64)
 }
 
 fn map_feedback_stats(s: FeedbackStatsWire) -> app::ResearchFeedbackStats {
