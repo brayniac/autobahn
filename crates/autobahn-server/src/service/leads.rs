@@ -743,9 +743,17 @@ async fn last_expiry(
     project_id: &str,
     scope: &str,
 ) -> Result<Option<LeadEnd>> {
-    let row: Option<(i64, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT at, json_extract(data, '$.holder'), json_extract(data, '$.session'), \
-         json_extract(data, '$.expires_at') FROM events \
+    #[derive(sqlx::FromRow)]
+    struct Expiry {
+        at: i64,
+        holder: Option<String>,
+        session: Option<String>,
+        expires_at: Option<String>,
+    }
+    let row: Option<Expiry> = sqlx::query_as(
+        "SELECT at, json_extract(data, '$.holder') AS holder, \
+         json_extract(data, '$.session') AS session, \
+         json_extract(data, '$.expires_at') AS expires_at FROM events \
          WHERE project_id = ? AND kind = 'lead_expired' \
          AND COALESCE(json_extract(data, '$.scope'), '') = ? \
          ORDER BY id DESC LIMIT 1",
@@ -754,13 +762,14 @@ async fn last_expiry(
     .bind(scope)
     .fetch_optional(conn)
     .await?;
-    Ok(row.map(|(at, holder, session, expires_at)| LeadEnd {
+    Ok(row.map(|r| LeadEnd {
         kind: "expired".into(),
-        by: holder.unwrap_or_else(|| "?".into()),
-        session: session.unwrap_or_default(),
-        at: expires_at
+        by: r.holder.unwrap_or_else(|| "?".into()),
+        session: r.session.unwrap_or_default(),
+        at: r
+            .expires_at
             .and_then(|e| chrono::DateTime::parse_from_rfc3339(&e).ok())
-            .map_or(at, |e| e.timestamp_millis()),
+            .map_or(r.at, |e| e.timestamp_millis()),
     }))
 }
 
