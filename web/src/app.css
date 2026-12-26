@@ -1,3 +1,31 @@
 /* Styles for the Svelte pages only. The shared rules, the colours, the
    spacing and the breakpoint are in theme.css, which every page links
    (AB-172); a rule here uses its variables and has no hex colour. */
+
+/* Owner questions on the inbox (AB-2529). */
+article.question {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  padding: 0.75rem 1rem;
+  margin: 0 0 1rem;
+}
+article.question fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0.5rem 0 0;
+}
+article.question label.option {
+  display: block;
+  margin: 0.25rem 0;
+}
+article.question .detail {
+  margin-left: 1.5rem;
+}
+article.question label.note {
+  display: block;
+  margin: 0.5rem 0;
+}
+article.question textarea {
+  display: block;
+  width: 100%;
+}

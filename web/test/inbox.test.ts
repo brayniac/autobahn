@@ -3,7 +3,10 @@ import { describe, expect, it } from "vitest";
 import Inbox from "../src/pages/Inbox.svelte";
 import type { InboxData } from "../src/lib/types/api";
 
+const EMPTY = { questions: [], unstructured: [] };
+
 const DATA: InboxData = {
+  ...EMPTY,
   items: [
     {
       reference: "WEB-2",
@@ -40,7 +43,9 @@ describe("Inbox", () => {
   });
 
   it("says when there are no proposed tasks", () => {
-    const { container } = render(Inbox, { data: { items: [], flags: [] } });
+    const { container } = render(Inbox, {
+      data: { ...EMPTY, items: [], flags: [] },
+    });
     expect(screen.getByText("No proposed tasks.")).toBeTruthy();
     expect(container.querySelector("table")).toBeNull();
   });
@@ -48,6 +53,7 @@ describe("Inbox", () => {
   it("lists research flags per project, linking to the board's inbox", () => {
     const { container } = render(Inbox, {
       data: {
+        ...EMPTY,
         items: [],
         flags: [
           {
@@ -71,12 +77,12 @@ describe("Inbox", () => {
   });
 
   it("says when there are no research flags", () => {
-    render(Inbox, { data: { items: [], flags: [] } });
+    render(Inbox, { data: { ...EMPTY, items: [], flags: [] } });
     expect(screen.getByText("No open research flags.")).toBeTruthy();
   });
 
   it("carries the shared header", () => {
-    render(Inbox, { data: { items: [], flags: [] } });
+    render(Inbox, { data: { ...EMPTY, items: [], flags: [] } });
     for (const name of ["Projects", "Inbox", "Activity", "Usage"]) {
       expect(screen.getByRole("link", { name })).toBeTruthy();
     }
