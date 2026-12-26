@@ -18,9 +18,9 @@ priority = "optional"
 extended-description = """\
 researcher harvests arXiv metadata into SQLite and judges new papers \
 against research profiles with a language model. The package installs \
-/usr/bin/researcher, daily.sh, backfill.sh, post.sh and pull-profiles.sh under \
+/usr/bin/researcher, daily.sh, backfill.sh, mirror.sh, post.sh and pull-profiles.sh under \
 /usr/share/researcher/scripts, and these units, all disabled: \
-researcher-daily.service with two timers, researcher-post.service and \
+researcher-daily.service with two timers, researcher-mirror.service with one, researcher-post.service and \
 researcher-feedback.service with one timer each, and \
 researcher-serve.service. They run as the researcher user against the \
 instance directory /var/lib/researcher: researcher-daily.service runs \
@@ -35,6 +35,7 @@ assets = [
     ["target/release/researcher", "usr/bin/", "755"],
     ["scripts/daily.sh", "usr/share/researcher/scripts/", "755"],
     ["scripts/backfill.sh", "usr/share/researcher/scripts/", "755"],
+    ["scripts/mirror.sh", "usr/share/researcher/scripts/", "755"],
     ["scripts/post.sh", "usr/share/researcher/scripts/", "755"],
     ["scripts/pull-profiles.sh", "usr/share/researcher/scripts/", "755"],
     ["scripts/lib.sh", "usr/share/researcher/scripts/", "644"],
@@ -52,6 +53,7 @@ maintainer-scripts = "debian/"
 systemd-units = [
     { unit-name = "researcher-daily", enable = false, start = false, restart-after-upgrade = false, stop-on-upgrade = false },
     { unit-name = "researcher-daily-retry", enable = false, start = false, restart-after-upgrade = false, stop-on-upgrade = false },
+    { unit-name = "researcher-mirror", enable = false, start = false, restart-after-upgrade = false, stop-on-upgrade = false },
     { unit-name = "researcher-post", enable = false, start = false, restart-after-upgrade = false, stop-on-upgrade = false },
     { unit-name = "researcher-feedback", enable = false, start = false, restart-after-upgrade = false, stop-on-upgrade = false },
     { unit-name = "researcher-serve", enable = false, start = false, restart-after-upgrade = true, stop-on-upgrade = false },
