@@ -45,7 +45,13 @@ autobahn-skills goes to 0.4.18.
 
 - Clients of 0.1.35 and earlier refuse a client.toml that has
   `[isolation]`. Upgrade every client that reads the file, and restart the
-  sessions and the service that use it, before adding it.
+  sessions and the service that use it, before adding it. A client from
+  before AB-2518 also refuses `[isolation] tcp_ports`.
+- `extend_job` requests are now written in `supervisors/<id>/extend/`
+  (AB-2518). A supervisor started by an older client does not read them
+  there, so `extend_job` for a job that was running before the upgrade
+  reports that the supervisor did not apply it; the job keeps its
+  deadline.
 - autobahn-skills 0.4.18 changes the delegate skill's text only. Update it
   as under "Upgrading from 0.1.34" below.
 
@@ -104,20 +110,36 @@ autobahn-skills goes to 0.4.18.
   spec. It refuses with exit 125 on a kernel whose Landlock lacks any right
   it handles (including `RESOLVE_UNIX`, so stock 6.12 kernels) or without
   unprivileged user namespaces, and off Linux. The spec builder computes
-  reads as the complement of the isolation deny list. Dispatch does not use
-  it yet.
+  reads as the complement of the isolation deny list.
 - autobahn-client: a sandboxed job on Linux pushes its work through a
   verified bundle, not from its clone (AB-2517). The supervisor makes a
   bare repository of its own under `supervisors/<id>/push.git` before the
   worker starts, with the push target's URLs and transport and hooks off.
-  After its commit, git in the job's tree writes `out.bundle` in the job
-  directory. The supervisor opens it without following a symlink, refuses
+  After its commit, git in the job's tree writes `out/out.bundle` in the
+  job directory. The supervisor opens it without following a symlink, refuses
   it unless it is a regular file of at most 4 GiB, and verifies it with
   `git bundle unbundle` into that repository. The history check, the push
   and `ls-remote` then run there, so no git command outside the sandbox
   reads the clone's config or hooks. macOS keeps pushing from the clone.
-  Linux dispatch still refuses sandboxed jobs until AB-2518 wires in
-  `sandbox-run`.
+- autobahn-client: `[isolation] enabled = true` now works on Linux
+  (AB-2518). Dispatch checks with `sandbox-run --check` that the kernel's
+  Landlock accepts every right the sandbox handles, `RESOLVE_UNIX` and both
+  scopes included, and that user namespaces can be made, and refuses the
+  dispatch naming what failed otherwise. The worker runs under
+  `sandbox-run` with a ruleset kept in the job's `spec.json` and
+  `supervisors/<id>/sandbox/ruleset.json`: reads everywhere but the
+  credential paths; writes only beneath the job's worktree, `tmp`, `cargo`,
+  `sccache`, `trajectory`, `out`, agent directory, `CARGO_TARGET_DIR` when
+  it is in the job directory, and `supervisors/<id>/extend/`; unix socket
+  connects only beneath the job directory and to the refusal socket; TCP
+  connects only to `[isolation] tcp_ports`, the server's and the gateway's
+  ports and `ports` grants. A self-test of nine probes runs under the same
+  ruleset before each sandboxed dispatch, and a failure refuses it. The
+  supervisor's commits, attempt diff and gc's status in the job's tree run
+  under `sandbox-run`. The prompt says what a Linux worker can reach.
+- autobahn-client: `[isolation] tcp_ports`, Linux only, default
+  `[80, 443]`: the TCP ports a sandboxed worker may connect to on any host.
+  `ports` grants add to it on Linux; a macOS client ignores it.
 - autobahn-server: `lead_demand`, MCP tool and `GET /api/lead_demand`,
   says whether a project needs a lead session now (AB-2511). It returns
   `needed`, the reasons (`review`, `group_decision`, `ready_dispatch`,

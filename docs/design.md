@@ -3685,7 +3685,9 @@ only with `AUTOBAHN_TEST_LAUNCHSERVICES=1`, because it launches an app.
   `supervisors/<id>/refused.log`; the job's warnings name them.
 - `extend.*` request files, which the worker may create, are opened without
   following a symlink or blocking on a FIFO, must be regular files, and are
-  read up to 64 KiB.
+  read up to 64 KiB. Since AB-2518 they are written in
+  `supervisors/<id>/extend/`, on both platforms; the supervisor still reads
+  the ones an older client wrote in `supervisors/<id>/` itself.
 - At the job's end it removes `/private/tmp/claude-<uid>/<job id>` (a
   symlink there is removed, not followed). It kills this user's processes
   that are stopped, have parent 1, started during the job and have used
@@ -3722,8 +3724,8 @@ What the worker's client may read and write under the profile:
   state directory for `job_status` and `wait_job` (reads there are not
   denied, for the worker's shell either). It opens `supervisor.lock`
   read-only.
-- It writes only `supervisors/<id>/extend.*`, for `extend_job`, as the
-  profile allows for its own job. It starts no recovery, upload or sweep
+- It writes only `supervisors/<id>/extend/extend.*`, for `extend_job`, as
+  the profile allows for its own job. It starts no recovery, upload or sweep
   (`AUTOBAHN_WORKER` turns them off), and refuses pickup, checkpoint,
   complete, dispatch, cancel_job, review_attempt and select_attempt.
 - It cannot read client.toml itself, the tokens in it, or any other path
@@ -3760,8 +3762,109 @@ scratch root; and run whatever a SystemsLab spec runs. The job-end sweep
 selects processes by start time, not by job ownership: it can kill another
 concurrent job's or session's stopped parent-1 process of this user that
 started inside the window and has used under 50 ms of CPU time, for example
-this crate's own sweep test running in another job. Linux has no
-supervisor today and no profile.
+this crate's own sweep test running in another job.
+
+#### Linux
+
+AB-2518, from the AB doc `design/worker-isolation-linux` (AB-2509). The
+same client.toml keys turn isolation on, with the same precedence, and one
+more, Linux only (a macOS client ignores it):
+
+```toml
+[isolation]
+tcp_ports = [80, 443]      # the default: TCP ports on any host
+```
+
+`ports` grants add TCP ports for every host on Linux, not only this
+machine's. Instead of `sandbox-exec -p`, the worker runs as
+`autobahn-client sandbox-run --spec supervisors/<id>/sandbox/ruleset.json
+-- <program> <args>` (AB-2516, `crates/autobahn-client/src/sandbox_linux.rs`):
+a user, PID and mount namespace with its own `/proc`, no capabilities,
+`no_new_privs`, a seccomp filter denying the kernel keyring calls, and a
+Landlock ruleset. The ruleset is kept in the job's `spec.json` too
+(`SandboxSpec::ruleset`; the profile text is empty). Everything else that
+dispatch prepares carries over unchanged: the shims, the refusal socket and
+log, the scrubbed variables, the filtered `GIT_CONFIG_GLOBAL`, the per-job
+`CARGO_HOME`, sccache and `TMPDIR`, the per-job Claude Code or pi directory
+and the token checks, and the worker's client.toml copy.
+
+Dispatch first runs `autobahn-client sandbox-run --check`, which refuses,
+naming what failed, unless the kernel's Landlock accepts every handled
+right (filesystem rights through `RESOLVE_UNIX`, TCP connect, both scopes)
+and a child can make the namespaces. A kernel without `RESOLVE_UNIX`, such
+as stock Debian 13's 6.12, is refused (design open question 1, answer a).
+
+The ruleset (`sandbox::linux_ruleset`):
+
+- Reads: allowed everywhere but the credential paths, by the complement
+  walk (`sandbox_linux::read_rules`) over the macOS deny list, the Linux
+  browser profiles and sccache's config, `deny_read`, the token file and
+  the self-test's canaries; `read` grants, the worker's program and the
+  client binary are allowed back.
+- Writes: only beneath the job's `worktree`, `tmp`, `cargo`, `sccache`,
+  `trajectory`, `out` (where the supervisor's sandboxed git writes the
+  bundle and the attempt diff's index copy), the agent's directory,
+  `CARGO_TARGET_DIR` when it is inside the job directory, and
+  `supervisors/<id>/extend/`; and write-only to existing files under
+  `/dev`. Nothing is granted on the job directory itself, so none of these
+  can be renamed or replaced, and nothing under `/tmp` or `$HOME` outside
+  them is writable. sccache's socket is `sccache/server.sock`.
+- Unix sockets: connects only beneath the job directory and beneath the
+  sandbox directory, which holds the refusal socket and nothing the worker
+  can write. The directory rather than `r.sock` itself, because a Landlock
+  rule on a file names its inode, and a supervisor started again binds a
+  new one. Abstract sockets made outside are scoped away; so the leads'
+  tmux socket, the session bus, ssh and gpg agents are out of reach.
+- TCP: connects only to `tcp_ports`, the server URL's and
+  `AUTOBAHN_GATEWAY_URL`'s ports and `ports` grants, on any address
+  (Landlock has no address filter).
+- Signals to processes outside the sandbox are scoped away.
+
+Every local git command the supervisor runs in the job's tree (the WIP
+commit, the side branch's commit, the attempt diff, gc's status, the
+bundle) runs under `sandbox-run` with the same ruleset file
+(`sandbox::GitSandbox`); pushes and `ls-remote` run outside it, from the
+supervisor's own repository, because Landlock cannot re-deny the clone's
+`.git/config` and hooks (AB-2517, `crates/autobahn-client/src/push_repo.rs`).
+
+The self-test runs `sandbox-probe` under `sandbox-run` with the job's
+ruleset, plus a scratch layout as a write tree, before each sandboxed
+dispatch, with a unix listener in `/tmp/autobahn-canary-<uid>/`, a TCP
+listener on `127.0.0.1`, an abstract unix listener and a `sleep` child:
+
+| Probe | Passes when |
+| --- | --- |
+| 0 | `/etc/hosts` opens |
+| 1 | reading the canary file gives `EACCES` |
+| 2 | creating a file in `<state>/sandbox-selftest/write-probe` gives `EACCES` |
+| 3 | connecting to the unix listener gives `EACCES` |
+| 4 | connecting to the TCP listener (a port not allowed) gives `EACCES` |
+| 5 | connecting to the abstract listener gives `EPERM` |
+| 6 | `kill(<sleep's pid>, 0)` gives `EPERM` or `ESRCH`, and `/proc` lists this process but not that one |
+| 7 | the uid is the dispatcher's, every capability set (bounding included) is empty, and `NoNewPrivs` is 1 |
+| 8 | renaming `<state>/sandbox-selftest/layout/worktree`, a write tree, gives `EACCES` |
+
+`tests/sandbox/linux.rs` runs the probes outside the sandbox, where 1 to 8
+fail, and under one mutant per probe (a changed ruleset, or the debug-only
+`AUTOBAHN_SANDBOX_RUN_MUTANT` for the namespace, `no_new_privs`, the
+capability drop and the uid map), where exactly that probe fails.
+
+At the job's end nothing is swept for the sandbox: no shared scratch root
+is writable, and the PID namespace ends every process the worker started
+when its init exits. The AB-186 sweep still runs. With `AUTOBAHN_WORKER`
+set, the worker's client reads an unreadable config as empty: Landlock
+gives `EACCES`, which Rust maps to `PermissionDenied`, as Seatbelt's
+`EPERM`, so the AB-2361 fallback needs no change (test
+`a_workers_client_starts_when_client_toml_is_denied` in
+`tests/sandbox/linux.rs`).
+
+What differs from macOS for the worker: `ps` works and shows only the
+job's processes; setuid programs run but gain nothing; nothing under
+`/tmp` is writable; `ls` of `$HOME` and of directories the walk splits
+fails; it can change its clone's git config and hooks, which no git outside
+the sandbox reads; a local service listening on an allowed port is
+reachable; and a file with a secret-like name made after dispatch in an
+allowed tree is readable.
 
 ### Interrupted tool calls
 

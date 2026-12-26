@@ -4149,7 +4149,31 @@ pub(crate) async fn worktree_diff(
         true => std::path::absolute(out.join("diff.index")).ok()?,
         false => std::path::absolute(job_dir.join("diff.index")).ok()?,
     };
-    std::fs::copy(&index, &copy).ok()?;
+    match sandbox {
+        // Under the job's sandbox: the worker can make the index, or the
+        // copy's path, a symlink to a file it may not read or write, which
+        // a copy outside would follow.
+        Some(sb) => {
+            let ok = sb
+                .git_sandbox()
+                .command("cp")
+                .arg("--")
+                .arg(&index)
+                .arg(&copy)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await
+                .is_ok_and(|s| s.success());
+            if !ok {
+                return None;
+            }
+        }
+        None => {
+            std::fs::copy(&index, &copy).ok()?;
+        }
+    }
     let repo = repo.with_index_file(copy.clone());
     // Untracked cargo build directories are left out, as from the commit,
     // and for a sandboxed job the submodules, so git does not start in
