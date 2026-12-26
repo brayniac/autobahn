@@ -4,6 +4,8 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use autobahn_server::api;
+use autobahn_server::notify::NotifyConfig;
+use autobahn_server::service::notifications::PayloadMode;
 use autobahn_server::model::{MemoryAuthority, MemoryScope, MemoryType, ProjectMerge, Role, ts};
 use autobahn_server::service::{
     MemoryImpact, MemoryReview, MemoryReviewAction, MemoryRoute, MergeOptions, ProposeTasksReport,
@@ -186,6 +188,29 @@ enum Cmd {
         /// unmounted and hide the Research nav tab.
         #[arg(long = "researcher-url", env = "AUTOBAHN_RESEARCHER_URL")]
         researcher_url: Option<String>,
+        /// Program run, with no shell and no arguments, for each push
+        /// notification (owner questions, lead alerts): the payload as JSON
+        /// on stdin, a 10 s timeout, output logged; exit 0 means sent.
+        #[arg(long = "notify-command", env = "AUTOBAHN_NOTIFY_COMMAND")]
+        notify_command: Option<PathBuf>,
+        /// URL each push notification is POSTed to as JSON; a 2xx status
+        /// means sent. With --notify-command too, both are used.
+        #[arg(long = "notify-url", env = "AUTOBAHN_NOTIFY_URL")]
+        notify_url: Option<String>,
+        /// The server's public base URL, e.g. https://autobahn.example, for
+        /// the links in notifications. Without it they carry paths only.
+        #[arg(long = "public-url", env = "AUTOBAHN_PUBLIC_URL")]
+        public_url: Option<String>,
+        /// What a notification carries: full (the question's first 200
+        /// characters and option labels, never its context) or minimal
+        /// (kind, project, task and url only).
+        #[arg(
+            long = "notify-payload",
+            env = "AUTOBAHN_NOTIFY_PAYLOAD",
+            default_value = "full",
+            value_parser = parse_notify_payload
+        )]
+        notify_payload: PayloadMode,
     },
     /// Create a user.
     UserAdd {
@@ -659,7 +684,18 @@ async fn main() -> anyhow::Result<()> {
             metrics_exclude_projects,
             ui_exclude_projects,
             researcher_url,
+            notify_command,
+            notify_url,
+            public_url,
+            notify_payload,
         } => {
+            let notify = notify_config(notify_command, notify_url, public_url, notify_payload)?;
+            match (&notify.command, &notify.url) {
+                (None, None) => tracing::info!(
+                    "no --notify-command or --notify-url: notifications are recorded only"
+                ),
+                (c, u) => tracing::info!(command = ?c, url = ?u, "push notifications enabled"),
+            }
             // Attempts recorded before 0.1.26 hold trajectory and diff as
             // TEXT. Compress them in batches while serving; reads accept
             // both forms meanwhile.
@@ -683,6 +719,13 @@ async fn main() -> anyhow::Result<()> {
                         Ok(0) => {}
                         Ok(n) => tracing::info!(cleared = n, "expired lead leases"),
                         Err(e) => tracing::error!(error = %e, "lead lease sweep failed"),
+                    }
+                    match autobahn_server::notify::drain(&sweeper, &notify).await {
+                        Ok(r) if r.unsent > 0 => {
+                            tracing::info!(count = r.unsent, "notifications recorded, not sent")
+                        }
+                        Ok(_) => {}
+                        Err(e) => tracing::error!(error = %e, "notification drain failed"),
                     }
                 }
             });
@@ -1258,6 +1301,32 @@ fn serve_config(
         metrics_exclude_projects,
         ui_exclude_projects,
         researcher_url,
+    })
+}
+
+fn parse_notify_payload(s: &str) -> Result<PayloadMode, String> {
+    s.parse()
+}
+
+/// The delivery config from `serve`'s notification flags: both URLs
+/// checked, the public URL without a trailing slash.
+fn notify_config(
+    command: Option<PathBuf>,
+    url: Option<String>,
+    public_url: Option<String>,
+    payload: PayloadMode,
+) -> anyhow::Result<NotifyConfig> {
+    let check = |what: &str, v: Option<String>| -> anyhow::Result<Option<String>> {
+        v.filter(|v| !v.trim().is_empty())
+            .map(|v| autobahn_server::notify::validate_url(what, &v))
+            .transpose()
+            .map_err(|e| anyhow::anyhow!(e))
+    };
+    Ok(NotifyConfig {
+        command: command.filter(|c| !c.as_os_str().is_empty()),
+        url: check("--notify-url", url)?,
+        public_url: check("--public-url", public_url)?,
+        payload,
     })
 }
 
