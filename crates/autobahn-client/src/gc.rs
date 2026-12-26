@@ -661,10 +661,21 @@ const LS_REMOTE_TIMEOUT: Duration = Duration::from_secs(30);
 /// `git ls-remote`, so a stale remote-tracking ref does not count. A remote
 /// tip whose commit is not in the local repository is skipped, which can
 /// only make the count larger. Fails when the remote cannot be read.
-async fn commits_not_on_remote(repo: &Repo, remote: &str, tips: &[String]) -> Result<usize> {
+///
+/// `ls-remote` runs in `lister`, and the count in `repo`: for a sandboxed
+/// job's own clone, `lister` is the shared repository, since `ls-remote`
+/// runs outside the sandbox and would otherwise read the clone's config
+/// (`remote.<r>.uploadpack`, `core.sshCommand`), which a worker on Linux
+/// can write (AB-2517).
+async fn commits_not_on_remote(
+    repo: &Repo,
+    lister: &Repo,
+    remote: &str,
+    tips: &[String],
+) -> Result<usize> {
     let out = tokio::time::timeout(
         LS_REMOTE_TIMEOUT,
-        repo.git(&["ls-remote", "--heads", "--", remote]),
+        lister.git(&["ls-remote", "--heads", "--", remote]),
     )
     .await
     .map_err(|_| {
@@ -704,7 +715,8 @@ async fn commits_not_on_remote(repo: &Repo, remote: &str, tips: &[String]) -> Re
 /// pushed.
 async fn confirm_on_remote(spec: &jobfiles::Spec, worktree: Option<&Path>) -> Result<(), Work> {
     let unknown = |e: anyhow::Error| Work::Unknown(format!("{e:#}"));
-    let mut repo = Repo::open(&spec.repo_root).await.map_err(unknown)?;
+    let shared = Repo::open(&spec.repo_root).await.map_err(unknown)?;
+    let mut repo = shared.clone();
     let mut tips = Vec::new();
     if let Some(wt) = worktree {
         let w = open_worktree(wt).await.map_err(unknown)?;
@@ -732,7 +744,7 @@ async fn confirm_on_remote(spec: &jobfiles::Spec, worktree: Option<&Path>) -> Re
     if tips.is_empty() {
         return Ok(());
     }
-    match commits_not_on_remote(&repo, &spec.remote, &tips).await {
+    match commits_not_on_remote(&repo, &shared, &spec.remote, &tips).await {
         Ok(0) => Ok(()),
         Ok(n) => Err(Work::NotOnRemote(format!(
             "{n} commit(s) on no remote branch of {} as `git ls-remote` shows it now \
