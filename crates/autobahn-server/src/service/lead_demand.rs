@@ -19,6 +19,11 @@
 //!   in no running attempt group.
 //! - `research_flag`: an open research flag, only when the caller asks with
 //!   `research_inbox`.
+//! - `owner_answered`: an owner question (`ask_owner`) that is answered and
+//!   not yet applied, since its answer; one reason per question. A question
+//!   the asking client applies itself (`applied_by: "client"`) is not a
+//!   reason: it is returned, open or answered, in `client_questions`, and
+//!   only to the client that asked it.
 //! - `experiment_returned`: a `blocked` experiment task, held by no one,
 //!   whose latest handoff parks on experiments the caller reports finished.
 //!   The server has no SystemsLab connection, so the caller, which reads
@@ -29,8 +34,7 @@
 //! tasks not named in "Next dispatches" (adopted Q3 (a)).
 //!
 //! AB-2531 adds `settings`, `capable` and `missing` to the response, and
-//! makes `client` refresh the client's `last_seen`; AB-2529 adds the
-//! `owner_answered` reason.
+//! makes `client` refresh the client's `last_seen`.
 
 use std::collections::BTreeMap;
 
@@ -40,6 +44,7 @@ use sqlx::SqliteConnection;
 
 use super::leads::{LeadLease, LeadRelease, normalize_client};
 use super::projects::ProjectRef;
+use super::questions::OwnerQuestion;
 use super::{OPEN_FLAG, Service};
 use crate::error::{Error, Result};
 use crate::model::{Actor, ts};
@@ -47,11 +52,12 @@ use autobahn_types::experiment::{is_experiment_id, parked_experiments};
 use autobahn_types::markdown::section;
 
 /// The reason kinds, in the order `lead_demand` returns them.
-pub const LEAD_DEMAND_KINDS: [&str; 5] = [
+pub const LEAD_DEMAND_KINDS: [&str; 6] = [
     "review",
     "group_decision",
     "ready_dispatch",
     "research_flag",
+    "owner_answered",
     "experiment_returned",
 ];
 
@@ -94,14 +100,17 @@ pub struct FinishedExperiment {
 /// One reason a project needs a lead.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct DemandReason {
-    /// review, group_decision, ready_dispatch, research_flag or
-    /// experiment_returned.
+    /// review, group_decision, ready_dispatch, research_flag,
+    /// owner_answered or experiment_returned.
     pub kind: String,
     /// Task reference such as "AB-12".
     pub task: String,
     /// For group_decision, the attempt group's id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// For owner_answered, the question's id, e.g. "AB-12#q1".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
     /// When the reason became true.
     #[serde(serialize_with = "ts::ser")]
     #[schemars(with = "String")]
@@ -125,6 +134,11 @@ pub struct LeadDemand {
     pub lead_lease: Option<LeadLease>,
     /// The last release of the unscoped lead lease, with its handoff doc.
     pub last_release: Option<LeadRelease>,
+    /// Only with client: the questions that client asked with
+    /// `applied_by: "client"`, open or answered (with the answer) and not
+    /// yet applied, oldest first. The client acts on each answer and marks
+    /// it with apply_answer. Empty without client.
+    pub client_questions: Vec<OwnerQuestion>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -276,7 +290,7 @@ impl Service {
         project: &str,
         q: &LeadDemandQuery,
     ) -> Result<LeadDemand> {
-        normalize_client(q.client.as_deref())?;
+        let client = normalize_client(q.client.as_deref())?;
         let finished = finished_map(&q.finished_experiments)?;
         let p = self.resolve_project(actor, project).await?;
         let status = self.lead_lease(actor, &p.key, None).await?;
@@ -353,6 +367,7 @@ impl Service {
                     kind: "ready_dispatch".into(),
                     task: t.reference,
                     group: None,
+                    question: None,
                     since: doc.written_at.max(t.updated_at),
                 });
             }
@@ -369,6 +384,23 @@ impl Service {
                 reasons.push(reason("research_flag", r));
             }
         }
+
+        for question in self.demand_questions(&mut conn, &p.id, None).await? {
+            let Some(since) = question.answered_at else {
+                continue;
+            };
+            reasons.push(DemandReason {
+                kind: "owner_answered".into(),
+                task: question.task,
+                group: None,
+                question: Some(question.id),
+                since,
+            });
+        }
+        let client_questions = match &client {
+            Some(c) => self.demand_questions(&mut conn, &p.id, Some(c)).await?,
+            None => Vec::new(),
+        };
 
         if !finished.is_empty() {
             let sql = format!(
@@ -404,6 +436,7 @@ impl Service {
                 .cmp(&(rank(&b.kind), b.since))
                 .then_with(|| a.task.cmp(&b.task))
                 .then_with(|| a.group.cmp(&b.group))
+                .then_with(|| a.question.cmp(&b.question))
         });
         Ok(LeadDemand {
             project: p.key,
@@ -412,6 +445,7 @@ impl Service {
             reasons,
             lead_lease: status.lease,
             last_release: status.last_release,
+            client_questions,
         })
     }
 }
@@ -421,6 +455,7 @@ fn reason(kind: &str, r: TaskRow) -> DemandReason {
         kind: kind.into(),
         task: r.task,
         group: r.group_id,
+        question: None,
         since: r.since,
     }
 }

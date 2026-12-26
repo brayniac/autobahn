@@ -162,6 +162,7 @@ fn viewer() -> Actor {
         role: None,
         job: None,
         token_id: None,
+        answer_only: false,
     }
 }
 

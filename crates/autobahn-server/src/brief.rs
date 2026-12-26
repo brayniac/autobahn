@@ -148,6 +148,10 @@ pub struct TaskView {
     /// newest. Omitted when the task has never had one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group: Option<Group>,
+    /// The task's owner questions (ask_owner), oldest first, with their
+    /// state and answers. Omitted when it has none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<crate::service::questions::OwnerQuestion>,
 }
 
 impl TaskView {
@@ -159,6 +163,7 @@ impl TaskView {
             history_total: None,
             history_counts: None,
             group: d.group,
+            questions: d.questions,
         }
     }
 
@@ -182,6 +187,7 @@ impl TaskView {
             history_total: Some(total),
             history_counts: Some(counts),
             group: d.group,
+            questions: d.questions,
         }
     }
 }

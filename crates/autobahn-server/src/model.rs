@@ -57,6 +57,11 @@ pub struct Actor {
     /// read some other way.
     #[serde(skip)]
     pub token_id: Option<String>,
+    /// True for an answer token: a human user's token that may only answer
+    /// owner questions and make the reads the inbox needs
+    /// ([`Actor::refuse_answer_only`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub answer_only: bool,
 }
 
 /// The dispatched job a job token authenticates.
@@ -96,6 +101,20 @@ impl Actor {
             true => Err(Error::Forbidden(format!(
                 "the token of {} may call only whoami, mint_job_token and revoke_job_token; \
                  a job of the role uses the token minted for it",
+                self.display
+            ))),
+            false => Ok(()),
+        }
+    }
+
+    /// Refuse an answer token ([`Actor::answer_only`]) a call other than
+    /// `answer_question` and the inbox's reads, which `mcp.rs` and `api.rs`
+    /// let through.
+    pub(crate) fn refuse_answer_only(&self) -> Result<()> {
+        match self.answer_only {
+            true => Err(Error::Forbidden(format!(
+                "the answer token of {} may only answer owner questions \
+                 (answer_question) and read them; use a full token for anything else",
                 self.display
             ))),
             false => Ok(()),
@@ -879,6 +898,8 @@ pub struct TaskDetail {
     /// The task's attempt group: the one that is open or abandoning, else
     /// the newest. None when the task has never had one.
     pub group: Option<Group>,
+    /// The task's owner questions (ask_owner), oldest first, in every state.
+    pub questions: Vec<crate::service::questions::OwnerQuestion>,
 }
 
 /// State of an attempt group (docs/design.md, "Attempt groups").
