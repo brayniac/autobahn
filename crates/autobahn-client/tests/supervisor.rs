@@ -21,6 +21,8 @@ use autobahn_server::model::{Actor, TaskState};
 use autobahn_server::service::{ActorSettings, NewTask, Service};
 use serde_json::{Value, json};
 
+#[path = "supervisor/bundle_push.rs"]
+mod bundle_push;
 #[path = "supervisor/gateway.rs"]
 mod gateway;
 #[path = "supervisor/groups.rs"]

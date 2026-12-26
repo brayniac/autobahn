@@ -39,6 +39,7 @@ pub mod memory_cli;
 pub mod notices;
 pub mod procs;
 pub mod progress;
+pub mod push_repo;
 pub mod review_tier;
 pub mod review_usage;
 pub mod roles;

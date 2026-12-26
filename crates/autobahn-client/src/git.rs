@@ -82,6 +82,9 @@ pub struct Repo {
     /// cleared for a job with no sandbox ([`Repo::for_job`]) and by
     /// [`Repo::with_submodule_changes`].
     hide_dirty_submodules: bool,
+    /// A bare repository's git directory (`GIT_DIR`), for
+    /// [`Repo::open_bare`]; `root` is the same directory.
+    git_dir: bool,
 }
 
 /// What [`run_output`] runs git with, besides its arguments.
@@ -94,6 +97,7 @@ struct RunOpts<'a> {
     sandbox: Option<&'a str>,
     job_tree: bool,
     hide_dirty_submodules: bool,
+    git_dir: bool,
 }
 
 /// Config every git command in a worker's tree runs with (AB-87): no
@@ -225,6 +229,34 @@ impl Repo {
             sandbox: None,
             job_tree,
             hide_dirty_submodules: job_tree,
+            git_dir: false,
+        })
+    }
+
+    /// The bare repository at `dir`, a git directory the supervisor made and
+    /// only it writes (the bundle push's, `crate::push_repo`). git runs with
+    /// `GIT_DIR` set to it, so `safe.bareRepository=explicit` does not stop
+    /// it, and with hooks off.
+    pub async fn open_bare(dir: &Path) -> Result<Self> {
+        let opts = RunOpts {
+            git_dir: true,
+            ..Default::default()
+        };
+        let user_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
+            || std::env::var_os("GIT_SSH").is_some()
+            || run(dir, &["config", "--get", "core.sshCommand"], opts, None)
+                .await
+                .is_ok_and(|v| !v.is_empty());
+        Ok(Self {
+            root: dir.to_path_buf(),
+            batch_ssh: !user_ssh,
+            strip_billing_env: false,
+            index_file: None,
+            hooks_path: Some(PathBuf::from("/dev/null")),
+            sandbox: None,
+            job_tree: false,
+            hide_dirty_submodules: false,
+            git_dir: true,
         })
     }
 
@@ -237,6 +269,7 @@ impl Repo {
             sandbox: self.sandbox.as_deref(),
             job_tree: self.job_tree,
             hide_dirty_submodules: self.hide_dirty_submodules,
+            git_dir: self.git_dir,
         }
     }
 
@@ -1227,6 +1260,7 @@ async fn run_output(
         sandbox,
         job_tree,
         hide_dirty_submodules,
+        git_dir,
     } = opts;
     let sandbox =
         sandbox.filter(|_| !subcommand(args).is_some_and(|c| NETWORK_COMMANDS.contains(&c)));
@@ -1303,6 +1337,9 @@ async fn run_output(
     }
     if let Some(i) = index_file {
         cmd.env("GIT_INDEX_FILE", i);
+    }
+    if git_dir {
+        cmd.env("GIT_DIR", dir);
     }
     if strip_billing_env {
         for (k, _) in std::env::vars_os() {
