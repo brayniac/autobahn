@@ -10,7 +10,8 @@ package when that version is new.
 Worker isolation (AB-87), off by default, a lead lease per project (AB-2510),
 `lead_demand` (AB-2511), structured owner questions answered from the web
 inbox (AB-2529) with push notifications by command or URL (AB-2530), lead
-status per project on the inbox (AB-2543), the
+status per project on the inbox (AB-2543), a client capability registry with
+project lead settings and a no-capable-client alert (AB-2531), the
 gateway's job-end call (AB-2347), and an option for
 researcher to judge only the papers in each profile's categories (AB-2348).
 autobahn-skills goes to 0.4.18.
@@ -20,16 +21,26 @@ autobahn-skills goes to 0.4.18.
 - Back up the server's database first, with the backup snippet under
   "Upgrading from 0.1.25" below and `v=0.1.35`. This release adds migrations
   0028 (table `lead_leases`), 0029 (table `owner_questions` and column
-  `tokens.kind`) and 0030 (table `notifications`), so a 0.1.35
-  `autobahn-server` refuses the migrated database. To go back without losing
-  what was written since the upgrade, stop the service, run this on the
-  database as root with sqlite3, and install 0.1.35. Lead leases, last
-  releases, owner questions, answer tokens and notifications are lost; the
-  `lead_*` and `owner_*` events stay. The answer tokens are deleted first
-  because 0.1.35 would accept them as full tokens.
+  `tokens.kind`), 0030 (table `notifications`) and 0031 (tables `clients`
+  and `lead_alerts`, columns `projects.lead_enabled`, `lead_requires` and
+  `lead_allow_merge`), so a 0.1.35 `autobahn-server` refuses the migrated
+  database. To go back without losing what was written since the upgrade,
+  stop the service, run this on the database as root with sqlite3, and
+  install 0.1.35. Lead leases, last releases, owner questions, answer
+  tokens, notifications, registered clients, lead settings and lead alerts
+  are lost; the `lead_*` and `owner_*` events stay. The answer tokens are
+  deleted first because 0.1.35 would accept them as full tokens.
 
   ```sql
   BEGIN;
+  DROP INDEX lead_alerts_open;
+  DROP TABLE lead_alerts;
+  ALTER TABLE projects DROP COLUMN lead_allow_merge;
+  ALTER TABLE projects DROP COLUMN lead_requires;
+  ALTER TABLE projects DROP COLUMN lead_enabled;
+  DROP INDEX clients_last_seen;
+  DROP TABLE clients;
+  DELETE FROM _sqlx_migrations WHERE version = 31;
   DROP INDEX notifications_project;
   DROP INDEX notifications_due;
   DROP TABLE notifications;
@@ -108,6 +119,36 @@ autobahn-skills goes to 0.4.18.
   then marked failed and listed under "Failed notifications" on `/inbox`
   (`/inbox.json`: `notifications`). With neither flag set, notifications are
   recorded only. The packaged unit's sandbox applies to the command.
+- autobahn-server: a client capability registry and project lead settings
+  (AB-2531). MCP tool `register_client {client, display, version, tags,
+  facts?, lead_projects}` (`PUT /api/clients/{id}`) upserts an
+  autobahn-client's row as the token's actor; an id another actor
+  registered is refused, and each lead project must be one the caller can
+  see. `facts` (e.g. `{"cores": 24, "mem_gb": 128}`) is shown and never
+  matched. `list_clients {project}` lists the clients that may lead a
+  project. `update_project` takes `lead: {enabled, requires, allow_merge}`
+  (defaults true, `[]`, true), and projects carry them as `lead`.
+  `lead_demand` returns them as `settings` and, with `client`, moves that
+  client's `last_seen` and returns `capable`, `missing` and `capable_note`:
+  a client is capable when the project is in its `lead_projects`, it has
+  every tag in `lead.requires` and it was seen within 5 minutes.
+  `claim_lead` with `client` now refuses (403) a client that is not capable;
+  an autobahn-client must register before its claims name it. A claim
+  without `client` is not checked. Clients unseen for 30 days are deleted.
+  Migration 0031.
+- autobahn-server: the no-capable-client alert (AB-2531). `serve` gains
+  `--no-lead-alert-minutes N` (`AUTOBAHN_NO_LEAD_ALERT_MINUTES`, default
+  30). When an active project with `lead.enabled` needs a lead, holds no
+  lead lease and has had no capable client alive for that long, the 60 s
+  background loop raises one alert for it: listed in the new Alerts section
+  of `/inbox` (`/inbox.json`: `alerts`) and sent as a `lead_alert`
+  notification. It clears itself, with the time and the reason, when a
+  capable client is alive, the demand ends, a lease is held or the
+  automatic lead is turned off. `catch_up` reports `lead_alert_raised` and
+  `lead_alert_cleared`. No task is filed.
+- autobahn-server web UI: `/p/{key}` shows the project's lead settings and
+  the clients that list it, with their tags, facts, last seen, alive or
+  stale, and the required tags each lacks (AB-2531).
 - autobahn-client: `sandbox-run --spec <file> -- <program>`, the Linux
   sandbox wrapper (AB-2516). It runs the program in a user, PID and mount
   namespace with its own `/proc`, under a small init that forwards SIGTERM,

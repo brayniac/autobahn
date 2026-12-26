@@ -962,6 +962,18 @@ recorded only, and the inbox shows the questions as always. Example:
 
 See "Push notifications" in `docs/design.md`.
 
+### Lead placement alerts
+
+autobahn-client services register their capability tags with the server,
+and a project's lead settings (`update_project`'s `lead`: `enabled`,
+`requires`, `allow_merge`) say which clients may lead it. When a project
+with `lead.enabled` needs a lead, holds no lead lease and has no capable
+client alive for `--no-lead-alert-minutes` (`AUTOBAHN_NO_LEAD_ALERT_MINUTES`,
+default 30), the server lists an alert in the inbox's Alerts section and
+sends a `lead_alert` notification, once per project, with the channels
+above. The alert clears itself when a capable client is alive again or the
+demand ends. See "Client registry and lead placement" in `docs/design.md`.
+
 ## JSON API
 
 All routes need `Authorization: Bearer <token>`.

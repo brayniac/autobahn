@@ -1869,10 +1869,10 @@ Calls (MCP tools, and `POST /api/projects/{key}/lead/claim`, `/renew` and
 
 "Same session" means the same session id and the same person: another agent
 token of the lease holder's user counts, so the lead's own claim converts the
-reservation its client's token took. A claim with `client` will be refused
-when that client is not capable for the project (AB-2531); until then the
-hook in `check_client_capable` passes every client. A claim without `client`
-is never checked.
+reservation its client's token took. A claim with `client`, a reservation
+included, is refused (forbidden, saying why) when that client is not capable
+for the project ("Client registry and lead placement" below). A claim
+without `client`, a hand-run lead, is never checked.
 
 The background loop that sweeps task leases every 60 seconds also clears
 lead leases and reservations past their expiry and records `lead_expired`.
@@ -1907,11 +1907,13 @@ project answers not found), and it stores nothing. The code is
 Calls: MCP tool `lead_demand {project, client?, research_inbox?,
 finished_experiments?}` and `GET /api/lead_demand?project=KEY[&client=ID]
 [&research_inbox=true][&finished=ID@TIME,...]`. `client` is the caller's
-autobahn-client id; until the client registry (AB-2531) it is checked for
-form only.
+autobahn-client id (`register_client`); with it the call moves that
+client's `last_seen` and reports whether it is capable ("Client registry
+and lead placement" below).
 
 Response: `{project, needed, reasons, oldest_since, lead_lease,
-last_release, expired_lease?, last_end?, client_questions}`. Each reason
+last_release, expired_lease?, last_end?, client_questions, settings,
+capable, missing, capable_note?}`. Each reason
 is `{kind, task, group?, question?, since}`, `since` being when it became
 true as near as the tables record it. Reasons are ordered by
 kind as listed below, then oldest `since` first, then task. `oldest_since`
@@ -1920,8 +1922,9 @@ launch reservation and `last_release` its last release, both from
 `Service::lead_lease`; a topic lead's scoped lease is not reported, since v1
 runs one automatic lead per project, unscoped. With `client`, the response
 also carries `client_questions` (see "Owner questions"); without it, that
-list is empty. AB-2531 adds `settings`, `capable` and `missing`; they are new
-fields, so a client that reads this shape keeps working.
+list is empty. `settings` is the project's lead settings, and `capable`,
+`missing` and `capable_note` describe the calling client (false, empty and
+absent without `client`); see the next section.
 
 | kind | true when | since |
 |---|---|---|
@@ -1962,6 +1965,123 @@ case, an open owner question (an `open` structured question, a
 answer it), a question the asking client applies itself (it is in
 `client_questions` instead), and a ready task not named
 in "Next dispatches" (adopted Q3 (a) of the design doc).
+
+## Client registry and lead placement
+
+Automatic leads start only on a client that can lead the project: the
+right OS, the workers the project uses, the person's hardware labels
+(AB-2531; section 7 of the project doc `design/lead-sessions-in-tmux`, and
+its decided Q10 (a) and Q12 (c)). Clients register their capabilities, a
+project declares what it requires, and the server matches. The code is
+`service/clients.rs`; migration 0031 adds tables `clients` and
+`lead_alerts` and three `projects` columns. The client side (computing the
+tags and calling `register_client`) is AB-2513.
+
+### Registration
+
+`register_client {client, display, version, tags, facts?, lead_projects}`
+(MCP; over HTTP `PUT /api/clients/{id}` with the rest as JSON) upserts the
+client's row as the token's actor:
+
+- `client` is the client's own id, a uuid it keeps per state directory
+  (letters, digits, `-` or `_`, at most 128). An id registered by another
+  actor is refused (forbidden), another token of the same person included;
+  a new state directory makes a new id.
+- `display` (1-100 characters) and `version` (1-64) are shown.
+- `tags` replace the registered list: each trimmed and lower-cased, 1-64
+  characters of `a-z`, `0-9` and `:-_./+=`, at most 64, sorted and
+  deduplicated. The design's tags are `os:*`, `arch:*`, `worker:<name>`,
+  `isolated:<name>` and `label:<x>`; the server treats them as opaque
+  strings.
+- `facts` is a JSON object of at most 2 KiB, e.g. `{"cores": 24,
+  "mem_gb": 128}`, stored and shown beside the tags on the project page and
+  never matched (Q12 (c)). Omitted means `{}`.
+- `lead_projects` are the keys of the projects the client may lead. Each
+  must name a project the caller can see (a former key resolves), or the
+  call is refused as not found. They are stored as project ids, so a rename
+  keeps the match; the response gives the current keys.
+
+A held actor and a job's worker cannot register. Registration moves
+`last_seen` and `registered_at` and keeps `first_seen`. It records no event.
+`list_clients {project}` (MCP) returns the clients whose `lead_projects`
+hold the project, to anyone who can see it, each with only the lead project
+keys the reader can see.
+
+Liveness: `lead_demand` with `client` moves that client's `last_seen` when a
+token of the person who registered it calls, so liveness costs no extra
+call. A client is **alive** while `last_seen` is at most 5 minutes old
+(`CLIENT_ALIVE_MINUTES`; at exactly 5 minutes it is alive), **stale** after.
+The 60 s background loop deletes clients unseen for more than 30 days
+(`sweep_stale_clients`).
+
+### Project lead settings
+
+`update_project` takes `lead: {enabled?, requires?, allow_merge?}`; each
+field left out keeps its value. `get_project`, `update_project` and
+`list_projects` return the settings as `lead`, and `lead_demand` as
+`settings`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `lead.enabled` | true | false: no automatic lead for the project on any client; hand-run leads are unaffected |
+| `lead.requires` | `[]` | tags a client must all have, normalized as client tags (at most 32) |
+| `lead.allow_merge` | true | whether an unattended lead may merge a reviewed PR with green CI (design section 5) |
+
+The server does not stop an agent from changing them; that an unattended
+lead does not is the lead skill's rule (design section 5), as for the rest
+of `update_project`. A change records `project_updated` with the changed
+`lead.*` fields.
+
+### Matching
+
+A client is **capable** for project P when P is in its `lead_projects`,
+the person who registered it can still see P (removing a member stops their
+clients from leading), it has every tag in P's `lead.requires`, and it is
+alive. A client registered by another person counts as not registered, so
+one person cannot launch under another's client. Checked twice:
+
+- `lead_demand` with `client` returns `capable`, `missing` (the required
+  tags it lacks, in `requires` order; every required tag for a client not
+  registered) and `capable_note` (why not, when it is not). `facts` change
+  neither.
+- `claim_lead` with `client` refuses an incapable client with the note, so a
+  client on older rules, or one whose config changed between the two calls,
+  cannot take the lease or a reservation. A claim without `client` is not
+  checked.
+
+### No capable client alive
+
+Each pass of the background loop runs `check_lead_alerts` with
+`--no-lead-alert-minutes` (`AUTOBAHN_NO_LEAD_ALERT_MINUTES`, default 30,
+1-10080). For each active, unmerged project with `lead.enabled` whose
+`lead_demand` is `needed`, with no lead lease or reservation held and no
+capable client alive, it raises an alert once that has lasted the
+threshold. `lead_demand` is read as an in-memory admin, without
+`research_inbox` or `finished_experiments`, so research flags and returned
+experiments do not count. The threshold counts from the latest of: the
+oldest reason's `since`, the last moment a capable client was alive (its
+`last_seen` plus 5 minutes), and the last lead session's end (`last_end`).
+The server keeps no timer of its own, so a restart does not reset the
+count.
+
+An alert is a row in `lead_alerts`, at most one open per project, with a
+text such as "no client can lead AB: needs os:macos; capable clients: none
+registered" or "... none alive, last seen 2026-12-25T10:00:00Z
+(mac-studio)", plus "; 2 other clients list AB but lack a required tag or
+access" when some do. Raising it records `lead_alert_raised` and queues a
+`lead_alert` notification through `Service::queue_lead_alert` ("Push
+notifications" below); the inbox's Alerts section lists the open ones. It
+clears itself on the first pass where the condition stops holding,
+recording the time, the reason (`capable_client_alive`, `demand_ended`,
+`lease_held`, `lead_disabled` or `project_inactive`) and
+`lead_alert_cleared`. Clearing sends no notification. No `needs-owner` task
+is filed (Q10 (a)): no lead can act on one; the fix is the person's (start
+or fix a client, change `requires`, or turn `lead.enabled` off). The service
+call behind the inbox, `lead_alerts`, also lists cleared alerts.
+
+The web UI's project page shows the settings and the clients that list the
+project: display, tags, facts, last seen, alive or stale, and the required
+tags each lacks.
 
 ## Owner questions
 
@@ -2012,8 +2132,8 @@ client's "keeps dying" question) needs `client`. It is never an
 `client` returns it, open or answered and not applied, in
 `client_questions`, and no other caller sees it there. `apply_answer` for it
 is refused unless the call names that client, whoever the actor is, so two
-machines sharing a token do not both act on the answer. Until the client
-registry (AB-2531), a client id is checked for form only.
+machines sharing a token do not both act on the answer. The id is checked
+for form and compared; it is not looked up in the client registry.
 
 ### Answer tokens
 
