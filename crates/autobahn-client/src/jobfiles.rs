@@ -50,8 +50,12 @@ pub const CANCEL_FILE: &str = "cancel";
 pub const START_TIMEOUT_FILE: &str = "cancel.start-timeout";
 pub const LOCK_FILE: &str = "supervisor.lock";
 pub const SUPERVISOR_LOG: &str = "supervisor.log";
-/// The prefix of an `extend_job` request file in the control directory.
+/// The prefix of an `extend_job` request file in [`EXTEND_DIR`].
 pub const EXTEND_PREFIX: &str = "extend.";
+/// The directory in the control directory that holds `extend_job` request
+/// files (AB-2518). A sandboxed worker may write beneath it, which on Linux
+/// cannot be granted for some names in the control directory alone.
+pub const EXTEND_DIR: &str = "extend";
 
 macro_rules! string_enum {
     ($(#[$m:meta])* $name:ident { $($var:ident => $s:literal),* $(,)? }) => {
@@ -935,8 +939,11 @@ pub fn request_extend(ctl: &Path, req: ExtendRequest) -> Result<PathBuf> {
         std::process::id(),
         crate::procs::random_hex()
     );
-    let tmp = ctl.join(format!(".{name}.tmp"));
-    let p = ctl.join(name);
+    let dir = ctl.join(EXTEND_DIR);
+    // Dispatch makes it for a sandboxed job, whose worker could not.
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let tmp = dir.join(format!(".{name}.tmp"));
+    let p = dir.join(name);
     std::fs::write(&tmp, serde_json::to_vec(&req)?)
         .with_context(|| format!("creating {}", tmp.display()))?;
     if let Err(e) = std::fs::rename(&tmp, &p) {
@@ -950,27 +957,33 @@ pub fn request_extend(ctl: &Path, req: ExtendRequest) -> Result<PathBuf> {
 /// dozen bytes of JSON.
 pub const MAX_EXTEND_BYTES: u64 = 64 * 1024;
 
-/// Every `extend_job` request file in `ctl` and what it asks for; `None`
-/// for a file that does not parse, or is not a regular file. A sandboxed
-/// worker may create these files (AB-87), so each is opened without
-/// following a symlink or blocking on a FIFO, and read up to
-/// [`MAX_EXTEND_BYTES`]. The caller removes each file once it has recorded
-/// the result.
+/// Every `extend_job` request file in `ctl`'s [`EXTEND_DIR`], and in `ctl`
+/// itself where a client from before AB-2518 wrote them, and what each
+/// asks for; `None` for a file that does not parse, or is not a regular
+/// file. A sandboxed worker may create these files (AB-87), so each is
+/// opened without following a symlink or blocking on a FIFO, and read up
+/// to [`MAX_EXTEND_BYTES`]. The caller removes each file once it has
+/// recorded the result.
 pub fn read_extend_requests(ctl: &Path) -> Vec<(PathBuf, Option<ExtendRequest>)> {
-    let Ok(entries) = std::fs::read_dir(ctl) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(EXTEND_PREFIX))
-        .map(|e| {
-            let p = e.path();
-            let r = crate::dispatch::read_regular_limited(&p, MAX_EXTEND_BYTES + 1)
-                .filter(|b| b.len() as u64 <= MAX_EXTEND_BYTES)
-                .and_then(|b| serde_json::from_slice::<ExtendRequest>(&b).ok());
-            (p, r)
-        })
-        .collect()
+    let mut out = Vec::new();
+    for dir in [ctl.join(EXTEND_DIR), ctl.to_path_buf()] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        out.extend(
+            entries
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(EXTEND_PREFIX))
+                .map(|e| {
+                    let p = e.path();
+                    let r = crate::dispatch::read_regular_limited(&p, MAX_EXTEND_BYTES + 1)
+                        .filter(|b| b.len() as u64 <= MAX_EXTEND_BYTES)
+                        .and_then(|b| serde_json::from_slice::<ExtendRequest>(&b).ok());
+                    (p, r)
+                }),
+        );
+    }
+    out
 }
 
 /// Remove `state.json.*.tmp` files in `ctl` older than ten minutes.
@@ -1007,6 +1020,9 @@ mod tests {
     fn extend_requests_skip_fifos_symlinks_and_large_files() {
         let d = tmpdir();
         let ok = request_extend(&d, ExtendRequest { until_ms: 7 }).unwrap();
+        // AB-2518: requests go in `extend/`; the names below are where an
+        // older client wrote them, which is still read.
+        assert_eq!(ok.parent(), Some(d.join(EXTEND_DIR).as_path()));
         let fifo = d.join("extend.fifo");
         let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
         // SAFETY: a valid C string.

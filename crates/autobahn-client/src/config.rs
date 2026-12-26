@@ -180,7 +180,7 @@ pub struct Config {
 ///
 /// For a job, the project's entry wins over the worker's, which wins over
 /// the table's own `enabled`; `read` and `ports` add up.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct IsolationConfig {
     #[serde(default)]
@@ -196,6 +196,30 @@ pub struct IsolationConfig {
     /// Per project key.
     #[serde(default)]
     pub projects: BTreeMap<String, IsolationGrant>,
+    /// Linux only: the TCP ports a sandboxed worker may connect to on any
+    /// host, besides the server's, the gateway's and `ports` grants
+    /// (Landlock filters TCP by port, not by address). macOS ignores it.
+    #[serde(default = "default_tcp_ports")]
+    pub tcp_ports: Vec<u16>,
+}
+
+/// `[isolation] tcp_ports` when unset: HTTP and HTTPS.
+pub const DEFAULT_TCP_PORTS: [u16; 2] = [80, 443];
+
+fn default_tcp_ports() -> Vec<u16> {
+    DEFAULT_TCP_PORTS.to_vec()
+}
+
+impl Default for IsolationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            deny_read: Vec::new(),
+            workers: BTreeMap::new(),
+            projects: BTreeMap::new(),
+            tcp_ports: default_tcp_ports(),
+        }
+    }
 }
 
 /// One `[isolation.workers.<name>]` or `[isolation.projects.<KEY>]` table.
@@ -210,7 +234,7 @@ pub struct IsolationGrant {
     #[serde(default)]
     pub read: Vec<PathBuf>,
     /// Ports on this Mac the worker may connect to, in addition to the
-    /// server's and the gateway's.
+    /// server's and the gateway's. On Linux, TCP ports on any host.
     #[serde(default)]
     pub ports: Vec<u16>,
 }
@@ -222,6 +246,8 @@ pub struct JobIsolation {
     pub ports: Vec<u16>,
     /// `[isolation] deny_read`.
     pub deny: Vec<PathBuf>,
+    /// `[isolation] tcp_ports` (Linux).
+    pub tcp_ports: Vec<u16>,
 }
 
 impl IsolationConfig {
@@ -268,6 +294,7 @@ impl IsolationConfig {
         }
         let mut out = JobIsolation {
             deny: self.deny_read.clone(),
+            tcp_ports: self.tcp_ports.clone(),
             ..Default::default()
         };
         for g in [w, p].into_iter().flatten() {
@@ -1682,6 +1709,21 @@ mod tests {
         );
         assert!(!e.contains("isolation.workers"), "{e}");
         assert!(toml::from_str::<Config>("[isolation]\nenable = true\n").is_err());
+    }
+
+    #[test]
+    fn isolation_tcp_ports_parse_and_default_to_http_and_https() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.isolation.tcp_ports, [80, 443]);
+        let cfg: Config = toml::from_str("[isolation]\nenabled = true\n").unwrap();
+        assert_eq!(cfg.isolation.tcp_ports, [80, 443]);
+        let got = cfg.isolation.for_job("w", "claude", "AB").unwrap().unwrap();
+        assert_eq!(got.tcp_ports, [80, 443]);
+        let cfg: Config =
+            toml::from_str("[isolation]\nenabled = true\ntcp_ports = [443, 22]\n").unwrap();
+        assert_eq!(cfg.isolation.tcp_ports, [443, 22]);
+        let cfg: Config = toml::from_str("[isolation]\ntcp_ports = []\n").unwrap();
+        assert!(cfg.isolation.tcp_ports.is_empty());
     }
 
     #[test]

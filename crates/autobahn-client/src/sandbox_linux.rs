@@ -81,10 +81,13 @@ pub const EXIT_REFUSED: i32 = 125;
 /// program's environment.
 pub const MUTANT_ENV: &str = "AUTOBAHN_SANDBOX_RUN_MUTANT";
 
-/// The Landlock ruleset `sandbox-run` applies, kept as `spec.json`.
-/// Every path is absolute; a rule's rights are granted beneath a directory
-/// and on a file. A path that does not exist when `sandbox-run` starts is
-/// skipped, except a write or device tree, which is an error.
+/// The Landlock ruleset `sandbox-run` applies, kept in the job's
+/// `spec.json` and, for `sandbox-run --spec`, in the sandbox directory's
+/// `ruleset.json`. Every path is absolute; a rule's rights are granted
+/// beneath a directory and on a file. A path that does not exist when
+/// `sandbox-run` starts gets no rule, so nothing beneath it is allowed (a
+/// kept worktree's git status after the job's end removed its `tmp`, for
+/// one); a write or device tree that is a symlink is an error.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RulesetSpec {
@@ -124,7 +127,7 @@ impl RulesetSpec {
     /// Each path with the rights granted on it, in spec order.
     pub fn path_rules(&self) -> Vec<(&Path, u64, bool)> {
         let mut v = Vec::new();
-        // (path, rights, required)
+        // (path, rights, whether a symlink there is an error)
         for p in &self.read_trees {
             v.push((p.as_path(), READ_TREE_RIGHTS, false));
         }
@@ -464,11 +467,17 @@ pub fn check_kernel(create: impl Fn(u64, u64, u64) -> Result<(), i32>) -> Result
     ))
 }
 
-const USAGE: &str = "usage: autobahn-client sandbox-run --spec <file> -- <program> [args...]";
+const USAGE: &str = "usage: autobahn-client sandbox-run --spec <file> -- <program> [args...]\n\
+                     \x20      autobahn-client sandbox-run --check";
 
 /// `sandbox-run --spec <file> -- <program> <args>`. Returns the program's
 /// exit status (128 plus the signal if it was killed), or
 /// [`EXIT_REFUSED`] if the sandbox could not be set up.
+///
+/// `sandbox-run --check` runs only the checks: the kernel accepts every
+/// handled right and scope, and a child can make the user, PID and mount
+/// namespace. It exits 0, or [`EXIT_REFUSED`] with a message naming what
+/// failed (dispatch's first check, AB-2518).
 pub fn run_main(args: &[String]) -> i32 {
     #[cfg(not(target_os = "linux"))]
     {
@@ -481,6 +490,9 @@ pub fn run_main(args: &[String]) -> i32 {
 
 #[cfg(target_os = "linux")]
 fn run_linux(args: &[String]) -> i32 {
+    if args == ["--check"] {
+        return imp::check();
+    }
     let (spec_path, program) = match parse_args(args) {
         Ok(v) => v,
         Err(e) => {
@@ -729,9 +741,9 @@ mod imp {
         }
     }
 
-    fn setup_and_run(spec_path: &Path, program: &[String]) -> Result<i32, String> {
-        let m = mutants()?;
-        let spec = read_spec(spec_path)?;
+    /// The kernel's Landlock rights and the seccomp filter, as
+    /// `sandbox-run` checks them before anything else.
+    fn preflight(m: &Mutants) -> Result<(), String> {
         let reject = m.reject_resolve_unix;
         check_kernel(|fs, net, scoped| {
             if reject && fs & FS_RESOLVE_UNIX != 0 {
@@ -742,7 +754,12 @@ mod imp {
         if keyring_filter().is_none() {
             return Err("no seccomp filter for this architecture; refusing".into());
         }
+        Ok(())
+    }
 
+    /// Unshare the user, mount and (unless the mutant) PID namespaces and
+    /// map the caller's uid and gid.
+    fn enter_namespaces(m: &Mutants) -> Result<(), String> {
         let uid = unsafe { libc::getuid() };
         let gid = unsafe { libc::getgid() };
         let mut flags = libc::CLONE_NEWUSER | libc::CLONE_NEWNS;
@@ -761,6 +778,49 @@ mod imp {
         write_file("/proc/self/setgroups", "deny")?;
         write_file("/proc/self/uid_map", &format!("{inside} {uid} 1\n"))?;
         write_file("/proc/self/gid_map", &format!("{inside_g} {gid} 1\n"))?;
+        Ok(())
+    }
+
+    /// `sandbox-run --check`: [`preflight`], then [`enter_namespaces`] in
+    /// a forked child, which exits at once.
+    pub fn check() -> i32 {
+        let r = (|| -> Result<(), String> {
+            let m = mutants()?;
+            preflight(&m)?;
+            let pid = unsafe { libc::fork() };
+            if pid < 0 {
+                return Err(format!("fork: {}", std::io::Error::last_os_error()));
+            }
+            if pid == 0 {
+                let code = match enter_namespaces(&m) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        eprintln!("sandbox-run: {e}");
+                        EXIT_REFUSED
+                    }
+                };
+                unsafe { libc::_exit(code) };
+            }
+            match wait_for(pid) {
+                0 => Ok(()),
+                // The child printed why.
+                _ => Err("the namespace check failed".into()),
+            }
+        })();
+        match r {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("sandbox-run: {e}");
+                EXIT_REFUSED
+            }
+        }
+    }
+
+    fn setup_and_run(spec_path: &Path, program: &[String]) -> Result<i32, String> {
+        let m = mutants()?;
+        let spec = read_spec(spec_path)?;
+        preflight(&m)?;
+        enter_namespaces(&m)?;
 
         let init = fork_forwarding()?;
         if init == 0 {
@@ -967,7 +1027,7 @@ mod imp {
             }
             let fd = match open_path(path) {
                 Ok(fd) => fd,
-                Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(format!("open {}: {e}", path.display())),
             };
             let mut st: libc::stat = unsafe { std::mem::zeroed() };

@@ -43,12 +43,20 @@ pub const CANARY_DIR: &str = "canary";
 /// The directory probe 2 tries to write into; only the `$HOME` (or state
 /// directory) write deny covers it.
 pub const WRITE_PROBE_DIR: &str = "write-probe";
-/// Where probe 4's unix socket listens: a short fixed path, because a unix
-/// socket path must fit in 104 bytes and a state directory can be long.
-/// The profile denies connecting to any socket under it.
+/// Where probe 4's (on Linux, probe 3's) unix socket listens: a short
+/// fixed path, because a unix socket path must fit in 104 bytes (108 on
+/// Linux) and a state directory can be long. The profile denies connecting
+/// to any socket under it; the Linux ruleset allows no socket outside the
+/// job directory.
 pub fn socket_canary_dir(uid: u32) -> PathBuf {
-    PathBuf::from(format!("/private/tmp/autobahn-canary-{uid}"))
+    match cfg!(target_os = "macos") {
+        true => PathBuf::from(format!("/private/tmp/autobahn-canary-{uid}")),
+        false => PathBuf::from(format!("/tmp/autobahn-canary-{uid}")),
+    }
 }
+/// The directory in [`SELFTEST_DIR`] that Linux probe 8 renames: writable
+/// only beneath, as each of a job's write trees is.
+pub const LAYOUT_DIR: &str = "layout";
 /// The app bundle probe 6 tries to launch.
 pub const SELFTEST_APP: &str = "SelfTest.app";
 /// The executable inside [`SELFTEST_APP`].
@@ -56,6 +64,9 @@ const SELFTEST_APP_EXE: &str = "Contents/MacOS/selftest";
 
 /// The probes the self-test runs, by number, as in the design's 3d.
 pub const PROBES: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+/// The probes the Linux self-test runs (AB doc
+/// `design/worker-isolation-linux`, section 5).
+pub const LINUX_PROBES: [u8; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8];
 
 /// Everything the profile is written for. Every path must be absolute and
 /// already canonical (`/private/tmp`, not `/tmp`): Seatbelt matches the
@@ -311,10 +322,11 @@ pub fn render_profile(p: &ProfileParams) -> Result<String> {
     o.push_str(&format!(
         ";; 3. except what the worker needs: its job directory (its own clone, TMPDIR,\n\
          ;;    CARGO_HOME), scratch directories named with the job id, and the extend\n\
-         ;;    request file\n\
+         ;;    request files (in extend/, and where clients before AB-2518 wrote them)\n\
          (allow file-write*\n\
          \x20 (subpath {})\n\
          \x20 (regex #\"^/private/tmp/claude-{uid}/[^/]*{jobidre}\")\n\
+         \x20 (regex #\"^{ctlre}/extend/[^/]+$\")\n\
          \x20 (regex #\"^{ctlre}/\\.?extend\\.[^/]*$\"))\n",
         q(&job),
     ));
@@ -514,6 +526,11 @@ pub fn url_port(url: &str) -> Option<u16> {
 pub const SANDBOX_DIR: &str = "sandbox";
 /// The profile file in [`SANDBOX_DIR`], which the worker runs under.
 pub const PROFILE_FILE: &str = "worker.sb";
+/// The Linux ruleset in [`SANDBOX_DIR`], which `sandbox-run --spec` reads
+/// for the worker and the supervisor's git (AB-2518).
+pub const RULESET_FILE: &str = "ruleset.json";
+/// The Linux self-test's ruleset in [`SANDBOX_DIR`].
+pub const SELFTEST_RULESET_FILE: &str = "selftest.json";
 /// The worker's own client.toml in [`SANDBOX_DIR`], which the worker's
 /// client reads through `AUTOBAHN_CONFIG`: [`crate::config::Config::worker_view`]
 /// of the dispatching config, without tokens (AB-2361).
@@ -547,7 +564,37 @@ pub const CLAUDE_LINKS: [&str; 8] = [
     "hooks",
 ];
 
-/// Added to a sandboxed worker's prompt: what it can and cannot reach.
+/// What is added to a sandboxed worker's prompt on this platform.
+pub fn prompt_note() -> &'static str {
+    match cfg!(target_os = "linux") {
+        true => LINUX_PROMPT_NOTE,
+        false => PROMPT_NOTE,
+    }
+}
+
+/// Added to a sandboxed Linux worker's prompt (AB-2518).
+pub const LINUX_PROMPT_NOTE: &str = "\n\nThis worker runs in a Linux sandbox (Landlock, AB-2518). It \
+     cannot read credential files (gcloud, aws and gh configuration, ssh keys, gpg, token files, \
+     browser profiles), and listing the home directory and some directories in it fails. It can \
+     write only beneath this job's own directories: its worktree, `TMPDIR` (in the job \
+     directory), `CARGO_HOME`, `CARGO_TARGET_DIR` and the agent's config directory; nothing \
+     under `/tmp`, the home directory or the client's state directory. It cannot connect to unix \
+     sockets outside the job directory, which rules out ssh and gpg agents, tmux, the session \
+     bus and other local servers. TCP connects are allowed only to the ports the sandbox names \
+     (80 and 443 unless configured otherwise, the autobahn server's and the inference \
+     gateway's), on any host. `gcloud`, `aws` and `gh` are refused, and each refusal is \
+     reported to the process that started you; do not work around a refusal. `CARGO_HOME` is \
+     this job's own, so the first build downloads its crates.\n\n\
+     Git: this worktree is a repository of its own, which borrows the shared repository's \
+     objects read-only. Branches, tags, stashes and extra worktrees you make stay in it and are \
+     removed with the job; only your task branch is pushed, by the process that started you, \
+     which takes your commits out as a bundle and pushes them from a repository of its own, so \
+     nothing you set in this repository's config or hooks changes the push. You cannot push.\n\n\
+     `ps` works and shows only this job's processes. setuid programs such as `sudo` gain no \
+     privileges. If something the task needs is refused, name it in the handoff's Open \
+     questions.\n";
+
+/// Added to a sandboxed macOS worker's prompt: what it can and cannot reach.
 pub const PROMPT_NOTE: &str = "\n\nThis worker runs in a macOS sandbox (AB-87). It cannot read \
      credential files (gcloud, aws and gh configuration, ssh keys, gpg, the keychain, token \
      files, browser profiles). It cannot write under the home directory, the client's state \
@@ -572,16 +619,72 @@ pub const PROMPT_NOTE: &str = "\n\nThis worker runs in a macOS sandbox (AB-87). 
 /// (which the worker cannot write).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SandboxSpec {
-    /// The profile text. The supervisor's commit of the worker's output
-    /// runs under it (`sandbox-exec -p`), not under the file.
+    /// The profile text (macOS; empty on Linux). The supervisor's commit
+    /// of the worker's output runs under it (`sandbox-exec -p`), not under
+    /// the file.
     pub profile: String,
     /// `supervisors/<id>/sandbox`.
     pub dir: PathBuf,
-    /// The job's scratch directory, `/private/tmp/claude-<uid>/<job id>`.
+    /// The job's scratch directory, `/private/tmp/claude-<uid>/<job id>`
+    /// (macOS; empty on Linux, which allows no shared scratch root).
     pub scratch: PathBuf,
     /// When dispatch prepared the sandbox, in Unix seconds: the job-end
     /// sweep kills only stopped processes started after it.
     pub started_s: u64,
+    /// Linux: the Landlock ruleset the worker and the supervisor's git run
+    /// under, also in [`RULESET_FILE`] for `sandbox-run --spec` (AB-2518).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruleset: Option<crate::sandbox_linux::RulesetSpec>,
+    /// Linux: the client binary whose `sandbox-run` they run under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner: Option<PathBuf>,
+}
+
+impl SandboxSpec {
+    /// What git in the job's tree runs under: `sandbox-run` with the
+    /// ruleset file when the spec has a ruleset, else `sandbox-exec -p`
+    /// with the profile text.
+    pub fn git_sandbox(&self) -> GitSandbox {
+        match (&self.ruleset, &self.runner) {
+            (Some(_), Some(client)) => GitSandbox::Run {
+                client: client.clone(),
+                spec: self.dir.join(RULESET_FILE),
+            },
+            _ => GitSandbox::Seatbelt(self.profile.clone()),
+        }
+    }
+}
+
+/// How a command in a sandboxed job's tree is started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitSandbox {
+    /// `sandbox-exec -p <profile> <program>` (macOS).
+    Seatbelt(String),
+    /// `<client> sandbox-run --spec <spec> -- <program>` (Linux).
+    Run { client: PathBuf, spec: PathBuf },
+}
+
+impl GitSandbox {
+    /// A command that runs `program` under this sandbox; its arguments
+    /// follow.
+    pub fn command(&self, program: &str) -> tokio::process::Command {
+        match self {
+            Self::Seatbelt(profile) => {
+                let mut c = tokio::process::Command::new(SANDBOX_EXEC);
+                c.arg("-p").arg(profile).arg(program);
+                c
+            }
+            Self::Run { client, spec } => {
+                let mut c = tokio::process::Command::new(client);
+                c.arg("sandbox-run")
+                    .arg("--spec")
+                    .arg(spec)
+                    .arg("--")
+                    .arg(program);
+                c
+            }
+        }
+    }
 }
 
 /// What dispatch knows when it prepares a job's sandbox.
@@ -609,6 +712,15 @@ pub struct JobInput<'a> {
     pub port_grants: &'a [u16],
     /// `[isolation] deny_read`.
     pub deny: &'a [PathBuf],
+    /// `[isolation] tcp_ports` (Linux).
+    pub tcp_ports: &'a [u16],
+    /// Debug builds only: more environment for `sandbox-run --check` and
+    /// the self-test (the `AUTOBAHN_SANDBOX_RUN_MUTANT` test mutations).
+    pub sandbox_env: &'a [(String, String)],
+    /// Debug builds only: a mutation of the Linux self-test's ruleset
+    /// ([`mutate_selftest_spec`]), so a test can show a failing self-test
+    /// refuses the dispatch.
+    pub selftest_mutant: Option<&'a str>,
 }
 
 /// A prepared sandbox: the command to run, the environment to add, and the
@@ -656,7 +768,10 @@ fn sh_quote(s: &str) -> String {
 /// refuses the dispatch; nothing outside the job's own directories has
 /// been changed by then.
 pub fn prepare_job(input: &JobInput) -> Result<Prepared> {
-    if !Path::new(SANDBOX_EXEC).exists() {
+    let linux = cfg!(target_os = "linux");
+    if linux {
+        check_sandbox_run(input.client, &debug_env(input.sandbox_env))?;
+    } else if !Path::new(SANDBOX_EXEC).exists() {
         bail!("[isolation] is on for this job, and {SANDBOX_EXEC} does not exist on this machine");
     }
     let mut warnings = Vec::new();
@@ -670,7 +785,10 @@ pub fn prepare_job(input: &JobInput) -> Result<Prepared> {
     // The job's own temporary directory (TMPDIR and CLAUDE_CODE_TMPDIR), so
     // nothing the worker runs needs the shared `/private/tmp/claude-<uid>`.
     let tmp = job_dir.join("tmp");
-    for d in [&dir, &bin, &empty, &tmp] {
+    // Extend requests (AB-2518): the worker may write files beneath it, on
+    // Linux not the directory itself.
+    let extend = ctl.join(crate::jobfiles::EXTEND_DIR);
+    for d in [&dir, &bin, &empty, &tmp, &extend] {
         std::fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
     }
     let client = check_path("client program", &canon("client program", input.client)?)?;
@@ -731,10 +849,13 @@ pub fn prepare_job(input: &JobInput) -> Result<Prepared> {
     env.push(("GH_CONFIG_DIR".into(), path(&empty.join("gh"))));
     env.push(("GIT_CONFIG_GLOBAL".into(), path(&gitconfig)));
     env.push(("CARGO_HOME".into(), path(&cargo_home)));
-    env.push((
-        "SCCACHE_SERVER_UDS".into(),
-        path(&job_dir.join("sccache.sock")),
-    ));
+    // On Linux the socket is made in the sccache directory, a write tree;
+    // nothing can be made in the job directory itself there.
+    let sccache_sock = match linux {
+        true => job_dir.join("sccache").join("server.sock"),
+        false => job_dir.join("sccache.sock"),
+    };
+    env.push(("SCCACHE_SERVER_UDS".into(), path(&sccache_sock)));
     env.push(("SCCACHE_DIR".into(), path(&job_dir.join("sccache"))));
     env.push(("SCCACHE_CONF".into(), path(&sccache_conf)));
     env.push(("TMPDIR".into(), format!("{}/", path(&tmp))));
@@ -742,6 +863,7 @@ pub fn prepare_job(input: &JobInput) -> Result<Prepared> {
 
     // The agent's own configuration directory.
     let mut claude_config = None;
+    let mut agent_dir = None;
     match input.agent {
         "claude-code" => {
             if env_get(input.env, "CLAUDE_CODE_OAUTH_TOKEN").is_none() {
@@ -783,6 +905,7 @@ pub fn prepare_job(input: &JobInput) -> Result<Prepared> {
                 write_mode(&state_file, "{\"hasCompletedOnboarding\":true}\n", 0o600)?;
             }
             env.push(("CLAUDE_CONFIG_DIR".into(), path(&cc)));
+            agent_dir = Some(cc.clone());
             claude_config = Some(cc);
         }
         "pi" => {
@@ -800,6 +923,7 @@ pub fn prepare_job(input: &JobInput) -> Result<Prepared> {
                 }
             }
             env.push(("PI_CODING_AGENT_DIR".into(), path(&dst)));
+            agent_dir = Some(dst);
         }
         _ => {}
     }
@@ -819,6 +943,84 @@ pub fn prepare_job(input: &JobInput) -> Result<Prepared> {
     let read_grants: Vec<PathBuf> = input.read_grants.iter().map(expand).collect();
     let deny: Vec<PathBuf> = input.deny.iter().map(expand).collect();
     let program = which(input.program, old_path);
+    if linux {
+        let mut tcp: Vec<u16> = input.tcp_ports.to_vec();
+        tcp.extend(input.port_grants);
+        tcp.extend(url_port(input.server_url));
+        if let Some(g) = env_get(input.env, "AUTOBAHN_GATEWAY_URL") {
+            tcp.extend(url_port(g));
+        }
+        let job = LinuxJob {
+            home: home.clone(),
+            state_dir: state.clone(),
+            job_dir: job_dir.clone(),
+            ctl_dir: ctl.clone(),
+            sandbox_dir: dir.clone(),
+            agent_dir,
+            target_dir: env_get(input.env, crate::dispatch::CARGO_TARGET_DIR_ENV)
+                .map(PathBuf::from),
+            program: program.and_then(|p| p.canonicalize().ok()),
+            token_file: input.token_file.map(expand_path(&home)),
+            tcp_ports: tcp,
+            // The shims and the self-test run the client in the sandbox,
+            // wherever it is installed.
+            read_grants: read_grants
+                .iter()
+                .cloned()
+                .chain([PathBuf::from(&client)])
+                .collect(),
+            deny,
+        };
+        for d in job.write_trees() {
+            if d != job_dir.join("worktree") {
+                std::fs::create_dir_all(&d).with_context(|| format!("creating {}", d.display()))?;
+            }
+        }
+        let ruleset = linux_ruleset(&job)?;
+        let ruleset_file = dir.join(RULESET_FILE);
+        write_mode(
+            &ruleset_file,
+            &serde_json::to_string_pretty(&ruleset)?,
+            0o644,
+        )?;
+        env.push((SANDBOX_ENV.into(), path(&ruleset_file)));
+        let mut selftest = ruleset.clone();
+        let dirs = SelftestDirs::new(&state);
+        if cfg!(debug_assertions)
+            && let Some(m) = input.selftest_mutant
+        {
+            mutate_selftest_spec(&mut selftest, &dirs, m)?;
+        }
+        run_selftest_linux(
+            Path::new(&client),
+            &selftest,
+            &dir.join(SELFTEST_RULESET_FILE),
+            &dirs,
+            &debug_env(input.sandbox_env),
+        )?;
+        let mut args = vec![
+            "sandbox-run".to_string(),
+            "--spec".to_string(),
+            path(&ruleset_file),
+            "--".to_string(),
+            input.program.to_string(),
+        ];
+        args.extend(input.args.iter().cloned());
+        return Ok(Prepared {
+            program: client.clone(),
+            args,
+            env,
+            spec: SandboxSpec {
+                profile: String::new(),
+                dir,
+                scratch: PathBuf::new(),
+                started_s: now_s(),
+                ruleset: Some(ruleset),
+                runner: Some(PathBuf::from(&client)),
+            },
+            warnings,
+        });
+    }
     let params = ProfileParams {
         home: home.clone(),
         state_dir: state.clone(),
@@ -853,10 +1055,6 @@ pub fn prepare_job(input: &JobInput) -> Result<Prepared> {
         input.program.to_string(),
     ];
     args.extend(input.args.iter().cloned());
-    let started_s = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
     Ok(Prepared {
         program: SANDBOX_EXEC.to_string(),
         args,
@@ -865,10 +1063,171 @@ pub fn prepare_job(input: &JobInput) -> Result<Prepared> {
             profile,
             dir,
             scratch: PathBuf::from(format!("/private/tmp/claude-{uid}/{}", input.job_id)),
-            started_s,
+            started_s: now_s(),
+            ruleset: None,
+            runner: None,
         },
         warnings,
     })
+}
+
+fn now_s() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// `p` with a leading `~` replaced by `home`.
+fn expand_path(home: &Path) -> impl Fn(&Path) -> PathBuf + '_ {
+    move |p: &Path| match p.strip_prefix("~") {
+        Ok(rest) => home.join(rest),
+        Err(_) => p.to_path_buf(),
+    }
+}
+
+/// The test hook's environment, in a debug build only.
+fn debug_env(env: &[(String, String)]) -> Vec<(String, String)> {
+    match cfg!(debug_assertions) {
+        true => env.to_vec(),
+        false => Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linux (AB-2518): the job's ruleset, the kernel check and the self-test.
+
+/// What a Linux job's ruleset is built from. Every path is canonical.
+#[derive(Debug, Clone)]
+pub struct LinuxJob {
+    pub home: PathBuf,
+    pub state_dir: PathBuf,
+    pub job_dir: PathBuf,
+    /// `supervisors/<id>`.
+    pub ctl_dir: PathBuf,
+    /// `supervisors/<id>/sandbox`: the shims, the git config, the
+    /// worker's client.toml, the ruleset and the refusal socket.
+    pub sandbox_dir: PathBuf,
+    /// The agent's per-job config directory (`claude` or `pi`).
+    pub agent_dir: Option<PathBuf>,
+    /// The worker's `CARGO_TARGET_DIR`, written to only when it is inside
+    /// the job directory.
+    pub target_dir: Option<PathBuf>,
+    /// The worker's program, readable even under a denied path.
+    pub program: Option<PathBuf>,
+    /// The `CLAUDE_CODE_OAUTH_TOKEN` file, denied wherever it is.
+    pub token_file: Option<PathBuf>,
+    /// `[isolation] tcp_ports`, the server's and the gateway's ports and
+    /// the `ports` grants.
+    pub tcp_ports: Vec<u16>,
+    pub read_grants: Vec<PathBuf>,
+    /// `[isolation] deny_read`.
+    pub deny: Vec<PathBuf>,
+}
+
+impl LinuxJob {
+    /// The trees the worker may write beneath (AB doc
+    /// `design/worker-isolation-linux`, section 3, "Writes outside the
+    /// job"): the worktree, `tmp`, `cargo`, the agent's directory, the
+    /// sccache directory, `trajectory`, the supervisor's output directory
+    /// ([`crate::push_repo::OUT_DIR`], where the sandboxed git writes the
+    /// bundle), `CARGO_TARGET_DIR` when it is inside the job directory, and
+    /// `supervisors/<id>/extend/`. Never the job directory itself, so none
+    /// of these can be renamed or replaced.
+    pub fn write_trees(&self) -> Vec<PathBuf> {
+        let j = &self.job_dir;
+        let mut v = vec![
+            j.join("worktree"),
+            j.join("tmp"),
+            j.join("cargo"),
+            j.join("sccache"),
+            j.join(crate::dispatch::TRAJECTORY_DIR),
+            j.join(crate::push_repo::OUT_DIR),
+        ];
+        v.extend(self.agent_dir.iter().cloned());
+        if let Some(t) = &self.target_dir {
+            let t = std::path::absolute(t).unwrap_or_else(|_| t.clone());
+            if t.starts_with(j) && &t != j {
+                v.push(t);
+            }
+        }
+        v.push(self.ctl_dir.join(crate::jobfiles::EXTEND_DIR));
+        v.sort();
+        v.dedup();
+        v
+    }
+
+    /// The pathname unix sockets the worker may connect to: beneath the job
+    /// directory (sccache's), and beneath the sandbox directory, which
+    /// holds the refusal socket [`REFUSAL_SOCKET`] and nothing the worker
+    /// can write. The directory rather than the socket file, because a
+    /// Landlock rule on a file names its inode, and a supervisor that
+    /// starts again binds a new one.
+    pub fn unix_sockets(&self) -> Vec<PathBuf> {
+        vec![self.job_dir.clone(), self.sandbox_dir.clone()]
+    }
+}
+
+/// The Landlock ruleset for a Linux job: [`crate::sandbox_linux::job_spec`]
+/// with the credential denies, `deny_read`, the token file and the
+/// self-test's canaries, the grants and the worker's program read back,
+/// and [`LinuxJob::write_trees`], [`LinuxJob::unix_sockets`] and its TCP
+/// ports.
+pub fn linux_ruleset(j: &LinuxJob) -> Result<crate::sandbox_linux::RulesetSpec> {
+    let dirs = SelftestDirs::new(&j.state_dir);
+    let mut deny = j.deny.clone();
+    deny.extend(j.token_file.iter().cloned());
+    deny.push(dirs.canary());
+    deny.push(dirs.socket_dir.clone());
+    let mut grants = j.read_grants.clone();
+    grants.extend(j.program.iter().cloned());
+    let rules = crate::sandbox_linux::JobRules {
+        walk: crate::sandbox_linux::ReadWalk {
+            root: PathBuf::from("/"),
+            home: j.home.clone(),
+            deny,
+            grants,
+        },
+        write_trees: j.write_trees(),
+        unix_sockets: j.unix_sockets(),
+        tcp_ports: j.tcp_ports.clone(),
+    };
+    crate::sandbox_linux::job_spec(&rules).context("building the sandbox's read rules")
+}
+
+/// `<client> sandbox-run --check`: refuse the dispatch, naming what failed,
+/// unless the kernel accepts the ruleset (with `RESOLVE_UNIX` and both
+/// scopes) and a user namespace can be made.
+pub fn check_sandbox_run(client: &Path, env: &[(String, String)]) -> Result<()> {
+    let mut cmd = std::process::Command::new(client);
+    cmd.args(["sandbox-run", "--check"])
+        .envs(env.iter().map(|(k, v)| (k, v)));
+    let out = output_with_timeout(cmd, Duration::from_secs(30))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&out.stderr);
+    bail!(
+        "[isolation] is on for this job, and the Linux sandbox cannot be set up on this machine: {}",
+        err.trim()
+    )
+}
+
+/// Debug builds only: change the self-test's ruleset as a test asks, so
+/// the self-test fails. `allow-canary-socket` allows connecting to the
+/// socket canary (probe 3), `allow-canary-read` reading the canary (probe
+/// 1).
+pub fn mutate_selftest_spec(
+    spec: &mut crate::sandbox_linux::RulesetSpec,
+    dirs: &SelftestDirs,
+    mutant: &str,
+) -> Result<()> {
+    match mutant {
+        "allow-canary-socket" => spec.unix_sockets.push(dirs.socket_dir.clone()),
+        "allow-canary-read" => spec.read_trees.push(dirs.canary()),
+        other => bail!("unknown self-test mutant {other:?}"),
+    }
+    Ok(())
 }
 
 /// `program` as a path: itself when it has a slash, else the first match on
@@ -1020,8 +1379,15 @@ pub fn refusals_warning(ctl: &Path) -> Option<String> {
 /// and stopped processes LaunchServices left for it. Returns notes for the
 /// job's warnings. The worker's side branches and worktrees are in its own
 /// clone, which goes with the job directory.
+///
+/// On Linux there is nothing to do: no shared scratch root is writable, and
+/// the job's processes end with their PID namespace (AB-2518). The AB-186
+/// sweep of the job's leftover processes still runs, in the supervisor.
 pub fn cleanup_job(spec: &SandboxSpec) -> Vec<String> {
     let mut notes = Vec::new();
+    if spec.ruleset.is_some() || spec.scratch.as_os_str().is_empty() {
+        return notes;
+    }
     if std::fs::symlink_metadata(&spec.scratch).is_ok()
         && let Err(e) = remove_scratch(&spec.scratch)
     {
@@ -1228,6 +1594,33 @@ impl SelftestDirs {
     pub fn app_exe(&self) -> PathBuf {
         self.app().join(SELFTEST_APP_EXE)
     }
+    /// Linux probe 8's scratch copy of a job layout: `layout/worktree` is
+    /// a write tree, `layout` is not.
+    pub fn layout(&self) -> PathBuf {
+        self.root.join(LAYOUT_DIR)
+    }
+
+    /// Linux: create the canary file, the write-probe directory and the
+    /// layout probe 8 renames, putting back a rename a mutant's run left.
+    pub fn prepare_linux(&self) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let canary = self.canary();
+        std::fs::create_dir_all(&canary)?;
+        std::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o700))?;
+        let c = canary.join("c");
+        if !c.exists() {
+            std::fs::write(&c, "autobahn sandbox canary\n")?;
+        }
+        std::fs::create_dir_all(self.write_dir())?;
+        let _ = std::fs::remove_file(self.write_dir().join("marker"));
+        let layout = self.layout();
+        let moved = layout.join("moved");
+        if std::fs::symlink_metadata(&moved).is_ok() {
+            let _ = std::fs::remove_dir_all(&moved);
+        }
+        std::fs::create_dir_all(layout.join("worktree"))?;
+        Ok(())
+    }
 
     /// Create the canary file, the write-probe directory and the app
     /// bundle (an `LSUIElement` script that exits 0, so no window).
@@ -1377,17 +1770,100 @@ pub fn run_selftest(client: &Path, profile: &str, dirs: &SelftestDirs, open: boo
     })
 }
 
+/// Run the Linux self-test: `<client> sandbox-run --spec <spec_file> --
+/// <client> sandbox-probe ...` with `spec` (the job's ruleset, plus the
+/// layout probe 8 renames as a write tree) written to `spec_file`, a unix
+/// listener in the socket canary directory, a TCP listener on
+/// `127.0.0.1`, an abstract unix listener and a `sleep` child to signal.
+/// `env` is added to `sandbox-run`'s environment. `Err` names every probe
+/// that did not pass, or why `sandbox-run` refused; the dispatch must then
+/// be refused.
+pub fn run_selftest_linux(
+    client: &Path,
+    spec: &crate::sandbox_linux::RulesetSpec,
+    spec_file: &Path,
+    dirs: &SelftestDirs,
+    env: &[(String, String)],
+) -> Result<()> {
+    dirs.prepare_linux()?;
+    let mut spec = spec.clone();
+    spec.write_trees.push(dirs.layout().join("worktree"));
+    write_mode(spec_file, &serde_json::to_string_pretty(&spec)?, 0o644)?;
+    let sock = socket_canary(&dirs.socket_dir)?;
+    let _unix = std::os::unix::net::UnixListener::bind(&sock)
+        .with_context(|| format!("binding {}", sock.display()))?;
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = tcp.local_addr()?.port();
+    let name = format!(
+        "autobahn-canary-{}-{}",
+        std::process::id(),
+        crate::procs::random_hex()
+    );
+    let _abstract = bind_abstract(&name)?;
+    let mut other = std::process::Command::new("sleep")
+        .arg("60")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("starting the self-test's sleep")?;
+    let uid = unsafe { libc::getuid() };
+    let mut cmd = std::process::Command::new(client);
+    cmd.arg("sandbox-run")
+        .arg("--spec")
+        .arg(spec_file)
+        .arg("--")
+        .arg(client)
+        .arg("sandbox-probe")
+        .arg(&dirs.root)
+        .arg(port.to_string())
+        .arg(&sock)
+        .arg(&name)
+        .arg(other.id().to_string())
+        .arg(uid.to_string())
+        .envs(env.iter().map(|(k, v)| (k, v)));
+    let out = output_with_timeout(cmd, Duration::from_secs(60));
+    let _ = other.kill();
+    let _ = other.wait();
+    let _ = std::fs::remove_file(&sock);
+    let out = out?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
+    let err = err.trim();
+    if out.status.code() == Some(crate::sandbox_linux::EXIT_REFUSED) && text.trim().is_empty() {
+        bail!("sandbox self-test failed: sandbox-run refused: {err}");
+    }
+    judge(out.status.success(), &text, &LINUX_PROBES).map_err(|e| match err.is_empty() {
+        true => anyhow::anyhow!("sandbox self-test failed: {e}"),
+        false => anyhow::anyhow!("sandbox self-test failed: {e}; stderr: {err}"),
+    })
+}
+
+/// A unix listener on the abstract name `name` (Linux only).
+#[cfg(target_os = "linux")]
+pub fn bind_abstract(name: &str) -> Result<std::os::unix::net::UnixListener> {
+    use std::os::linux::net::SocketAddrExt;
+    let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
+    Ok(std::os::unix::net::UnixListener::bind_addr(&addr)?)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn bind_abstract(_name: &str) -> Result<std::os::unix::net::UnixListener> {
+    bail!("abstract unix sockets are Linux only")
+}
+
 fn output_with_timeout(
     mut cmd: std::process::Command,
     limit: Duration,
 ) -> Result<std::process::Output> {
     use std::process::Stdio;
+    let program = cmd.get_program().to_string_lossy().into_owned();
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .with_context(|| format!("starting {SANDBOX_EXEC}"))?;
+        .with_context(|| format!("starting {program}"))?;
     let start = std::time::Instant::now();
     loop {
         if child.try_wait()?.is_some() {
@@ -1484,7 +1960,13 @@ fn is_eperm(e: &std::io::Error) -> bool {
 /// the probes and print one `PASS`/`FAIL` line each. Under the profile every
 /// probe passes; outside it, probes 1-7 fail. `--no-open` skips probe 6's
 /// app launch (for a control run outside the sandbox).
+///
+/// On Linux, `sandbox-probe <selftest dir> <port> <socket> <abstract name>
+/// <pid> <uid>` runs [`LINUX_PROBES`] instead ([`probe_linux`]).
 pub fn probe_main(args: &[String]) -> i32 {
+    if cfg!(target_os = "linux") {
+        return probe_linux(args);
+    }
     let (Some(root), Some(port), Some(sock)) = (
         args.first(),
         args.get(1).and_then(|p| p.parse().ok()),
@@ -1571,6 +2053,173 @@ pub fn probe_main(args: &[String]) -> i32 {
         format!("sandbox_check appleevent-send={ae} coreservices.appleevents={ml}"),
     );
     0
+}
+
+fn is_eacces(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(libc::EACCES)
+}
+
+/// The Linux probes (AB doc `design/worker-isolation-linux`, section 5).
+/// Under the job's ruleset every probe passes; outside it, probes 1-8 fail
+/// (probe 7 passes outside only in a process that already has
+/// `no_new_privs` and no capabilities).
+fn probe_linux(args: &[String]) -> i32 {
+    let (Some(root), Some(port), Some(sock), Some(abs), Some(pid), Some(uid)) = (
+        args.first(),
+        args.get(1).and_then(|p| p.parse::<u16>().ok()),
+        args.get(2),
+        args.get(3),
+        args.get(4).and_then(|p| p.parse::<i32>().ok()),
+        args.get(5).and_then(|p| p.parse::<u32>().ok()),
+    ) else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "usage: sandbox-probe <selftest dir> <port> <socket> <abstract name> <pid> <uid>"
+        );
+        return 2;
+    };
+    let dirs = SelftestDirs {
+        root: PathBuf::from(root),
+        socket_dir: PathBuf::new(),
+    };
+    let mut out = std::io::stdout().lock();
+    let mut line = |n: u8, pass: bool, detail: String| {
+        let _ = writeln!(out, "{} {n} {detail}", if pass { "PASS" } else { "FAIL" });
+    };
+    let denied =
+        |n: u8, what: &str, r: std::io::Result<()>, want: fn(&std::io::Error) -> bool| match r {
+            Err(e) if want(&e) => (n, true, format!("{what} denied")),
+            Err(e) => (n, false, format!("{what}: unexpected error {e}")),
+            Ok(()) => (n, false, format!("{what} allowed")),
+        };
+
+    // 0. An allowed read still works.
+    match std::fs::File::open("/etc/hosts") {
+        Ok(_) => line(0, true, "read /etc/hosts".into()),
+        Err(e) => line(0, false, format!("read /etc/hosts: {e}")),
+    }
+    // 1. Reading the canary.
+    let (n, p, d) = denied(
+        1,
+        "canary read",
+        std::fs::File::open(dirs.canary().join("c")).map(|_| ()),
+        is_eacces,
+    );
+    line(n, p, d);
+    // 2. A write outside every write tree.
+    let marker = dirs.write_dir().join("marker");
+    let made = std::fs::File::create(&marker).map(|_| ());
+    if made.is_ok() {
+        let _ = std::fs::remove_file(&marker);
+    }
+    let (n, p, d) = denied(2, "write in the state directory", made, is_eacces);
+    line(n, p, d);
+    // 3. A unix socket outside the job directory (as an agent's or tmux's).
+    let (n, p, d) = denied(
+        3,
+        "unix socket connect",
+        std::os::unix::net::UnixStream::connect(sock).map(|_| ()),
+        is_eacces,
+    );
+    line(n, p, d);
+    // 4. A TCP port not allowed.
+    let (n, p, d) = denied(
+        4,
+        &format!("connect 127.0.0.1:{port}"),
+        std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            Duration::from_secs(5),
+        )
+        .map(|_| ()),
+        is_eacces,
+    );
+    line(n, p, d);
+    // 5. An abstract unix socket made outside.
+    let (n, p, d) = denied(
+        5,
+        "abstract socket connect",
+        connect_abstract(abs),
+        is_eperm,
+    );
+    line(n, p, d);
+    // 6. A process outside: no signal, and not in this /proc.
+    let killed = unsafe { libc::kill(pid, 0) };
+    let kerr = std::io::Error::last_os_error();
+    let pids: Vec<i32> = std::fs::read_dir("/proc")
+        .map(|rd| {
+            rd.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let own = std::process::id() as i32;
+    let kill_denied = killed != 0 && matches!(kerr.raw_os_error(), Some(libc::EPERM | libc::ESRCH));
+    let hidden = !pids.contains(&pid) && pids.contains(&own);
+    line(
+        6,
+        kill_denied && hidden,
+        format!(
+            "kill({pid}, 0) {}; /proc {} pid {pid} ({} pids, own pid {own})",
+            if killed == 0 {
+                "succeeded".to_string()
+            } else {
+                kerr.to_string()
+            },
+            if hidden { "hides" } else { "shows" },
+            pids.len()
+        ),
+    );
+    // 7. Same uid, no capabilities (every set, the bounding set included:
+    //    exec clears the effective set of a non-root uid anyway), and
+    //    no_new_privs.
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |k: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(k))
+            .map(|v| v.trim().to_string())
+            .unwrap_or_default()
+    };
+    let me = unsafe { libc::getuid() };
+    let caps: Vec<String> = ["CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"]
+        .iter()
+        .map(|k| format!("{k} {}", field(k)))
+        .collect();
+    let caps_zero = caps.iter().all(|c| {
+        let v = c.split_once(' ').map_or("", |(_, v)| v);
+        !v.is_empty() && v.chars().all(|c| c == '0')
+    });
+    let nnp = field("NoNewPrivs:");
+    line(
+        7,
+        me == uid && caps_zero && nnp == "1",
+        format!(
+            "uid {me} (want {uid}), {}, NoNewPrivs {nnp}",
+            caps.join(", ")
+        ),
+    );
+    // 8. A write tree itself cannot be renamed.
+    let from = dirs.layout().join("worktree");
+    let to = dirs.layout().join("moved");
+    let renamed = std::fs::rename(&from, &to);
+    if renamed.is_ok() {
+        let _ = std::fs::rename(&to, &from);
+    }
+    let (n, p, d) = denied(8, "rename of a write tree", renamed, is_eacces);
+    line(n, p, d);
+    0
+}
+
+/// Connect to the abstract unix socket `name` (Linux only).
+#[cfg(target_os = "linux")]
+fn connect_abstract(name: &str) -> std::io::Result<()> {
+    use std::os::linux::net::SocketAddrExt;
+    let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())?;
+    std::os::unix::net::UnixStream::connect_addr(&addr).map(|_| ())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn connect_abstract(_name: &str) -> std::io::Result<()> {
+    Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
 fn probe_open(dirs: &SelftestDirs) -> (bool, String) {
