@@ -7,23 +7,31 @@ package when that version is new.
 
 ## Unreleased
 
-Worker isolation (AB-87), off by default, a lead lease per project (AB-2510) and
-`lead_demand` (AB-2511), the gateway's job-end call (AB-2347), and an option for
+Worker isolation (AB-87), off by default, a lead lease per project (AB-2510),
+`lead_demand` (AB-2511), structured owner questions answered from the web
+inbox (AB-2529), the gateway's job-end call (AB-2347), and an option for
 researcher to judge only the papers in each profile's categories (AB-2348).
 autobahn-skills goes to 0.4.18.
 
 ### Upgrading from 0.1.35
 
 - Back up the server's database first, with the backup snippet under
-  "Upgrading from 0.1.25" below and `v=0.1.35`. This release adds migration
-  0028 (table `lead_leases`), so a 0.1.35 `autobahn-server` refuses the
-  migrated database. To go back without losing what was written since the
-  upgrade, stop the service, run this on the database as root with sqlite3,
-  and install 0.1.35. Lead leases and last releases are lost; the `lead_*`
-  events stay.
+  "Upgrading from 0.1.25" below and `v=0.1.35`. This release adds migrations
+  0028 (table `lead_leases`) and 0029 (table `owner_questions` and column
+  `tokens.kind`), so a 0.1.35 `autobahn-server` refuses the migrated
+  database. To go back without losing what was written since the upgrade,
+  stop the service, run this on the database as root with sqlite3, and
+  install 0.1.35. Lead leases, last releases, owner questions and answer
+  tokens are lost; the `lead_*` and `owner_*` events stay. The answer tokens
+  are deleted first because 0.1.35 would accept them as full tokens.
 
   ```sql
   BEGIN;
+  DELETE FROM tokens WHERE kind IS NOT NULL;
+  ALTER TABLE tokens DROP COLUMN kind;
+  DROP INDEX owner_questions_state;
+  DROP TABLE owner_questions;
+  DELETE FROM _sqlx_migrations WHERE version = 29;
   DROP TABLE lead_leases;
   DELETE FROM _sqlx_migrations WHERE version = 28;
   COMMIT;
@@ -37,6 +45,34 @@ autobahn-skills goes to 0.4.18.
 
 ### Added
 
+- autobahn-server: structured owner questions (AB-2529). MCP tools and HTTP
+  routes `ask_owner` (`POST /api/tasks/{ref}/questions`), `get_question`
+  (`GET /api/questions/{id}`), `answer_question`
+  (`POST /api/questions/{id}/answer`), `apply_answer` (`.../apply`) and
+  `withdraw_question` (`.../withdraw`). A question has 2 to 8 options and a
+  recommendation, and an id `<task ref>#q<n>`. `ask_owner` adds the
+  `needs-owner` label and returns the open question with the same text
+  instead of asking twice; only a person may answer, and the label goes
+  when no open question is left. `get_task` returns a task's questions.
+  `lead_demand` gains the reason `owner_answered` (an answered question not
+  yet applied) and, with `client`, `client_questions`: the questions that
+  client asked with `applied_by: "client"`, which wake no lead and which
+  only that client may apply. `catch_up` reports `owner_question_asked`,
+  `owner_answered`, `owner_answer_applied` and `owner_question_withdrawn`.
+  Migration 0029 adds table `owner_questions` and column `tokens.kind`.
+- autobahn-server: answer tokens, `autobahn-admin token-create HANDLE
+  --answer` (AB-2529). The server accepts one only for `answer_question`,
+  `get_question`, `whoami`, `GET /api/me` and the question read and answer
+  routes.
+- autobahn-server web UI: `/inbox` gains a Questions section, one card per
+  open owner question with its options as radio buttons, the
+  recommendation marked and an "other" note when allowed, and lists
+  `needs-owner` tasks with no structured question as unstructured;
+  `/inbox.json` carries both (AB-2529). The answer is posted to
+  `POST /api/questions/{id}/answer` with the answer token that the new
+  `/inbox/token` page keeps in the browser's local storage. `/t/{ref}`
+  shows the task's questions and answers. The UI's own routes stay GET-only
+  and the CSP is unchanged.
 - autobahn-server: `lead_demand`, MCP tool and `GET /api/lead_demand`,
   says whether a project needs a lead session now (AB-2511). It returns
   `needed`, the reasons (`review`, `group_decision`, `ready_dispatch`,

@@ -1901,15 +1901,17 @@ autobahn-client id; until the client registry (AB-2531) it is checked for
 form only.
 
 Response: `{project, needed, reasons, oldest_since, lead_lease,
-last_release}`. Each reason is `{kind, task, group?, since}`, `since` being
+last_release, client_questions}`. Each reason is `{kind, task, group?,
+question?, since}`, `since` being
 when it became true as near as the tables record it. Reasons are ordered by
 kind as listed below, then oldest `since` first, then task. `oldest_since`
 is the earliest `since`, or null. `lead_lease` is the live unscoped lease or
 launch reservation and `last_release` its last release, both from
 `Service::lead_lease`; a topic lead's scoped lease is not reported, since v1
-runs one automatic lead per project, unscoped. AB-2531 adds `settings`,
-`capable` and `missing`, and AB-2529 the `owner_answered` reason; they are
-new fields and a new kind, so a client that reads this shape keeps working.
+runs one automatic lead per project, unscoped. With `client`, the response
+also carries `client_questions` (see "Owner questions"); without it, that
+list is empty. AB-2531 adds `settings`, `capable` and `missing`; they are new
+fields, so a client that reads this shape keeps working.
 
 | kind | true when | since |
 |---|---|---|
@@ -1917,6 +1919,7 @@ new fields and a new kind, so a client that reads this shape keeps working.
 | `group_decision` | a task that is not done or canceled has a newest attempt group (by insertion) that is `finished`, no live lease is held, and the group has no selection, or its newest selection chose an attempt | the group's finish (no selection), or the selection |
 | `ready_dispatch` | the newest `handoffs/lead-YYYY-MM-DD` doc's "Next dispatches, in order" (or "Next dispatches") section names a task of this project that is `ready`, not proposed, held by no one and in no `open` or `abandoning` group | the later of that doc version and the task's last update |
 | `research_flag` | `research_inbox` is true and an open research flag exists (proposed, open, labelled `research-flag` by an actor that files flags, unchanged by others) | the flag's creation |
+| `owner_answered` | an owner question is `answered`, not `applied`, and was not asked with `applied_by: "client"`; one reason per question, with `question` its id | the answer |
 | `experiment_returned` | a `blocked` task labelled `experiment`, held by no one, whose latest handoff parks on experiments that are all in `finished_experiments` | the latest of those finishes, or the park handoff if it is later |
 
 Notes on the reasons:
@@ -1944,9 +1947,80 @@ Notes on the reasons:
 
 Deliberately not reasons: a running job or group slot (it becomes `review`
 or `group_decision` when it ends), a blocked task other than the experiment
-case, an open owner question (a `needs-owner` task or a handoff's open
-questions: an unattended lead cannot answer it), and a ready task not named
+case, an open owner question (an `open` structured question, a
+`needs-owner` task or a handoff's open questions: an unattended lead cannot
+answer it), a question the asking client applies itself (it is in
+`client_questions` instead), and a ready task not named
 in "Next dispatches" (adopted Q3 (a) of the design doc).
+
+## Owner questions
+
+Owner questions (AB-2529) replace AskUserQuestion for a lead that nobody
+watches. The lead files a structured question on a task with `ask_owner`;
+the owner answers it in the web inbox (or with the MCP tool); the answer is
+`lead_demand`'s `owner_answered` reason until the lead acts on it and marks
+it with `apply_answer`. Design: section 6 and decided Q9 (a) of the project
+doc `design/lead-sessions-in-tmux`. The code is `service/questions.rs`;
+migration 0029 adds table `owner_questions` and `tokens.kind`.
+
+A question has an id `<task ref>#q<n>` (`AB-12#q1`), numbered per task. The
+id is built from the task's current reference when read, so it follows a
+project rename or merge, and a former reference still finds it (the lookup
+resolves the reference as `get_task` does). Over HTTP the `#` is sent as
+`%23`. Fields: `question` and `context` (markdown), `options` (2 to 8, each
+`{id, label, detail?}`; ids 1-16 characters of `a-z`, `0-9` and `-`, unique,
+not `other`; a label is one line), `recommendation` (an option id),
+`allow_other` (default true), `applied_by` (`client` or null), `client` (the
+asking client's id), `asked_by`, `asked_session`, `state`, `answer` (an
+option id or `other`), `answer_note`, `answered_by`, `answered_at`,
+`applied_note`, `applied_at`, and `withdrawn_by`, `withdrawn_note`,
+`withdrawn_at`. The design's column list has no withdrawal fields; they are
+added so a withdrawal keeps its reason.
+
+States: `open` to `answered` (answer_question), `answered` to `applied`
+(apply_answer), `open` or `answered` to `withdrawn` (withdraw_question).
+
+| Tool | HTTP | Who | What |
+|---|---|---|---|
+| `ask_owner {task, question, context?, options, recommendation, allow_other?, applied_by?, client?, session?}` | `POST /api/tasks/{ref}/questions` | any actor that can see the task, a job token only on its own task; not on a done or canceled task | Creates the question, adds `needs-owner` to the task if missing, records `owner_question_asked`. The same question text while one is open on the task returns that one, with `created: false`. |
+| `get_question {id}` | `GET /api/questions/{id}` | any actor that can see the task, answer tokens included | One question. `get_task` returns every question of the task, oldest first, in `questions`. |
+| `answer_question {id, answer, note?}` | `POST /api/questions/{id}/answer` | a human actor (not a job token) with access to the project | Sets `answered`, records `owner_answered`, removes `needs-owner` when no open question is left on the task. `other` needs `allow_other` and a note. The same answer by the same person again returns the question; another answer to an answered question is refused. |
+| `apply_answer {id, note, client?}` | `POST /api/questions/{id}/apply` | any actor that can see the task; for a client-applied question, only with `client` equal to the asking client's id | Sets `applied`, records `owner_answer_applied`. Refused for an open question. |
+| `withdraw_question {id, reason}` | `POST /api/questions/{id}/withdraw` | the asking actor, or a human | Sets `withdrawn`, records `owner_question_withdrawn`, removes `needs-owner` as `answer_question` does. |
+
+`needs-owner` is added by `ask_owner` and removed only by an answer or a
+withdrawal that leaves no open question, so a person can still add the label
+by hand for a question written in the task body; the inbox lists such a task
+as unstructured. The label change is recorded in the question's event
+(`label_added`, `label_removed`), not as a `task_updated` event, and does
+not move the task's `updated_at`, which `review` and `ready_dispatch` read
+as their `since`. `catch_up` reports the four `owner_*` events.
+
+A question asked with `applied_by: "client"` (section 4 of the design: the
+client's "keeps dying" question) needs `client`. It is never an
+`owner_answered` reason, so its answer wakes no lead; `lead_demand` with that
+`client` returns it, open or answered and not applied, in
+`client_questions`, and no other caller sees it there. `apply_answer` for it
+is refused unless the call names that client, whoever the actor is, so two
+machines sharing a token do not both act on the answer. Until the client
+registry (AB-2531), a client id is checked for form only.
+
+### Answer tokens
+
+An answer token is a token on a user's human actor with `tokens.kind =
+'answer'`, issued by `autobahn-admin token-create HANDLE --answer` (refused
+with `--agent`, `--role` and the actor flags). `Actor::answer_only` is set
+for it, and the server accepts it only for:
+
+- MCP: `whoami`, `answer_question` and `get_question` (`Mcp::call_tool`
+  refuses every other tool, like the role-token rule);
+- HTTP: `GET /api/me`, `GET /api/questions/{id}` and
+  `POST /api/questions/{id}/answer` (the bearer middleware in `api.rs`
+  refuses every other route with 403).
+
+A token whose row says `answer` but whose actor is an agent, or which is a
+job token, is refused as unauthorized. `token-list` shows answer tokens like
+any other token of the user, as `human`; revoke one with `token-revoke`.
 
 ## Roles and job tokens
 
@@ -14814,7 +14888,7 @@ a copy of a live database rather than the live file.
 | `project_brief` | One call for orientation: summary, open tasks, their refs grouped by workstream (paused workstreams separately), recent events, doc index, the shared memories that apply. `detail` brief (default) or full. |
 | `create_customer`, `create_project`, `update_project` | Setup. `create_customer` is admin-only. `update_project` sets `repos`, the GitHub repositories the maintainer sweeps. Writes are refused for held actors; see "Intake gate". |
 | `search_tasks` | Filter by text, project, state, `mine`, workstream, label. `detail` brief (default) or full. |
-| `get_task` | Task detail and its event history. `detail` full (default) or brief. |
+| `get_task` | Task detail, its event history and its owner questions. `detail` full (default) or brief. |
 | `create_task`, `update_task` | Task edits, including workstream and labels. Return an acknowledgement. A held actor's tasks and text edits are proposed; see "Intake gate". |
 | `accept_task` | Accept a proposed task at the `updated_at` the caller read, to `backlog` or `ready`. Refused for held actors and actors that cannot accept. See "Intake gate". |
 | `create_workstream`, `update_workstream`, `list_workstreams` | A project's goals. See "Workstreams and labels". Writes are refused for held actors; see "Intake gate". |
@@ -14828,6 +14902,7 @@ a copy of a live database rather than the live file.
 | `list_docs`, `read_doc`, `write_doc` | Knowledge base docs. |
 | `attention` | Everything waiting on a person across visible projects. See "Attention and catch-up". |
 | `claim_lead`, `renew_lead`, `release_lead`, `lead_demand` | A project's lead lease, and whether the project needs a lead now. See "Lead leases" and "Lead demand". |
+| `ask_owner`, `get_question`, `answer_question`, `apply_answer`, `withdraw_question` | Structured owner questions on a task, answered by a person. See "Owner questions". |
 | `catch_up` | Structured events since a time, an event id or your last catch-up, plus who holds what. See "Attention and catch-up". |
 
 ### Result shapes
@@ -14939,8 +15014,9 @@ The app:
 | `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked (open proposed tasks left out), proposed tasks that are not research flags, open research flags, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). When any `owner` or `user`-scoped memory was activated in the last 14 days, a "Recent memory activations" table below the projects (omitting descriptions for `user`-scoped activations and leaving `memory_activated` out of badges). Below that, the three heatmaps across every visible project. Served by the Svelte app (`web/src/pages/Overview.svelte`, heatmaps in `web/src/lib/Heatmap.svelte`); the badge, its reason and the relative last-activity time are decided in Rust (`status_badge`, `rel_age`) and reach the page as data. While the tab is visible, `Overview.svelte` polls `/overview.json?days=<current>` every 30 s (`OVERVIEW_REFRESH_MS` in `web/src/lib/overviewRefresh.ts`) and updates badges, counts, last activity, memory activations and heatmaps in place without recreating SVG nodes or losing the spend heatmap toggle (AB-177). Polling pauses while `document.visibilityState === "hidden"`, fetches once on becoming visible, and skips ticks while a request is in flight. On a non-2xx, network or malformed-JSON failure, the page keeps the last snapshot and shows a stale note with the last UTC update time until the next successful poll; a `401` stops silent interval retries and shows a session-expired note with a `Retry` button until `Retry` or a visibility resume succeeds. |
 | `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked), after an Inbox column of the open proposed tasks (left out of backlog), with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. The Inbox column shows only with neither `?ws=` nor `?state=`; its "+N more" links to `?proposed=true`, which shows the Inbox column alone with up to 500 cards; `?proposed=false` leaves it out. The links that clear `?ws=` or `?state=`, and a column's "+N more", keep a known `?proposed=`. Recent activity leaves out events of proposed tasks. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. Below the board and the legend, a usage section for the period (`?days=`, default 30; the period links keep a known `?ws=`, `?state=` and `?proposed=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the board's columns and cards with each workstream's palette index, the legend, the usage `Report`, the heatmaps, the period links, the recent events and the docs). `workstream_colors` stays in Rust. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." Served by the Svelte app (`web/src/pages/About.svelte`); the server renders the markdown and the page inserts it with `{@html}`. |
-| `/inbox` | Proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
-| `/t/{KEY-N}` | Body, acceptance, handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with an attempt group has an "Attempt group" section: the group's base and state, each slot with its worker, model, attempt, verdict and branch, and the selection with its tiers once made. A task without a group is unchanged. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
+| `/inbox/token` | Keeps an answer token in this browser's `localStorage` (key `autobahn-answer-token`) after checking it with `GET /api/me`, or forgets it. Sends nothing else. Served by the Svelte app (`web/src/pages/InboxToken.svelte`). |
+| `/inbox` | First a "Questions" section: one card per open owner question, newest first, with the task reference (linked) and title, who asked and when, the question, the context folded, each option as a radio button with its label and detail, the recommendation marked, an "Other" choice and note box when the question allows it, and an Answer button. The button posts to `POST /api/questions/{id}/answer` with the answer token from `/inbox/token` as `Authorization: Bearer`, through the bearer layer; the page shows the server's refusal if any. Below, "Unstructured": open tasks labelled `needs-owner` with no open question, linked. Then proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
+| `/t/{KEY-N}` | Body, acceptance, the task's owner questions (each with its state, options, recommendation, answer, application or withdrawal, and a link to the inbox card while open), handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with an attempt group has an "Attempt group" section: the group's base and state, each slot with its worker, model, attempt, verdict and branch, and the selection with its tiers once made. A task without a group is unchanged. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
 | `/d/{KEY}/{path}` | One project doc, rendered. Served by the Svelte app (`web/src/pages/Doc.svelte`) like the about page. |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most, leaving out events of proposed tasks (open or declined) before that limit. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
 | `/usage?days=N` | Notional spend over the last N UTC days, today included (default 30; 7, 30, 90 and 365 offered; 1 to 365 accepted): by project (attempts, reviews, lead sessions, the unattributed part of lead), per day by kind (chart), by kind, by model and worker, and the top 20 tasks by spend, each linked to `/t/{REF}`; and the model scorecard for the same period (see "Rollups"). |
@@ -14955,7 +15031,7 @@ JSON endpoints, beside the pages and under the same Host check, no token:
 
 | Route | Data |
 |---|---|
-| `/inbox.json` | The inbox's data, as embedded in `/inbox`: `items`, each with `reference`, `project`, `title`, `creator`, `created` and `excerpt`, and `flags`, each with `project`, `count`, `oldest`, `oldest_age` and `href`. |
+| `/inbox.json` | The inbox's data, as embedded in `/inbox`: `questions`, each with `id`, `anchor` (the card's element id, `KEY-N-qM`), `task`, `project`, `title`, `question_html` and `context_html` (through `markdown::render`), `options` (`id`, `label`, `detail_html`, `recommended`), `recommendation`, `allow_other`, `asked_by`, `asked`, `asked_age` and `client_applied`; `unstructured`, each with `reference`, `project` and `title`; `items`, each with `reference`, `project`, `title`, `creator`, `created` and `excerpt`, and `flags`, each with `project`, `count`, `oldest`, `oldest_age` and `href`. |
 | `/activity.json?hours=N` | The activity page's data, as embedded in `/activity`: `hours` (after clamping), `dropped_older`, `stopped_at` (the time of the newest event shown when the read stopped early, else null), `events_read_max`, `limit`, and `items`, each with `at`, `actor`, `kind`, `project`, `task`, `task_title`, `data`, `handoff_title` and `left_to_do`. Hidden projects' events are left out. |
 | `/p/{KEY}/about.json` | The about page's data: `key`, `name` and `summary_html` (the summary through `markdown::render`, or null when the summary is empty). A hidden or missing key answers 404. |
 | `/d.json/{KEY}/{path}` | The doc page's data: `title`, `project`, `path`, `version`, `updated_by`, `updated_at` and `html` (the body through `markdown::render`). The prefix is `/d.json/` because a doc path may itself end in `.json`. A hidden project or a missing doc answers 404. |
@@ -14995,6 +15071,14 @@ Access:
   valid token and 404 with one, so an unauthenticated caller cannot tell
   real `/api` routes from missing ones. Accepting or
   declining a proposed task stays in MCP (`accept_task`, `update_task`).
+- The one write a page makes is the inbox's answer to an owner question,
+  which a script posts to the JSON API (`POST /api/questions/{id}/answer`)
+  with an answer token as a bearer header; it goes through the bearer layer,
+  not the UI router, and is recorded as the token's person. A bearer header,
+  not a cookie, so a page on another site cannot make the browser send it,
+  and there is no CSRF exposure. The CSP is unchanged: the request is
+  same-origin (`connect-src 'self'`), and no `<form>` is submitted
+  (`form-action 'none'`).
 - The server is multi-tenant, so any client that can connect sees every
   customer's projects. `--ui-exclude-project` and `AUTOBAHN_UI_EXCLUDE_PROJECTS`
   list project keys the UI hides: they are left out of the overview, the inbox,
