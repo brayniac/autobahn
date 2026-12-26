@@ -57,6 +57,7 @@ describe("Questions on the inbox", () => {
       unstructured: [{ reference: "WEB-9", project: "WEB", title: "Old ask" }],
       items: [],
       flags: [],
+      notifications: [],
     };
     const { container } = render(Inbox, { data });
     const card = container.querySelector("article#WEB-3-q1")!;
@@ -86,7 +87,13 @@ describe("Questions on the inbox", () => {
 
   it("says when there are no questions", () => {
     render(Inbox, {
-      data: { questions: [], unstructured: [], items: [], flags: [] },
+      data: {
+        questions: [],
+        unstructured: [],
+        items: [],
+        flags: [],
+        notifications: [],
+      },
     });
     expect(screen.getByText("No open owner questions.")).toBeTruthy();
   });

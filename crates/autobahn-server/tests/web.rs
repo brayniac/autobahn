@@ -5099,3 +5099,50 @@ async fn inbox_shows_owner_questions() {
     assert!(t.contains("Answered by alice"), "{t}");
     assert!(t.contains("after the release"), "{t}");
 }
+
+/// A push notification that failed its last retry (AB-2530) is listed on
+/// the inbox with its error; one in a hidden project is left out, and one
+/// still pending is not listed.
+#[tokio::test]
+async fn inbox_lists_failed_notifications() {
+    let w = world(&["SECRET"]).await;
+    let fail = |id: String| {
+        let svc = w.svc.clone();
+        async move {
+            for _ in 0..4 {
+                svc.record_notification_attempt(&id, &[], Some("url: POST x: 500"))
+                    .await
+                    .unwrap();
+            }
+        }
+    };
+    let id = w
+        .svc
+        .queue_lead_alert("WEB", Some("WEB-1"), "no client can lead WEB")
+        .await
+        .unwrap();
+    fail(id).await;
+    let hidden = w
+        .svc
+        .queue_lead_alert("SECRET", None, "hidden-alert")
+        .await
+        .unwrap();
+    fail(hidden).await;
+    w.svc
+        .queue_lead_alert("WEB", None, "still pending")
+        .await
+        .unwrap();
+
+    let body = page(&w, "/inbox").await;
+    assert_no_hidden("/inbox", &body);
+    assert!(!body.contains("hidden-alert"), "{body}");
+    let data = page_data("/inbox", &body);
+    let ns = data["notifications"].as_array().unwrap();
+    assert_eq!(ns.len(), 1, "{data}");
+    assert_eq!(ns[0]["kind"], "lead_alert");
+    assert_eq!(ns[0]["project"], "WEB");
+    assert_eq!(ns[0]["task"], "WEB-1");
+    assert_eq!(ns[0]["about"], "no client can lead WEB");
+    assert_eq!(ns[0]["attempts"], 4);
+    assert_eq!(ns[0]["error"], "url: POST x: 500");
+}

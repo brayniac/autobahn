@@ -42,6 +42,45 @@
     {/if}
   </section>
 
+  {#if data.notifications.length > 0}
+    <section>
+      <h2>Failed notifications</h2>
+      <p class="muted">
+        Push notifications that failed after their last retry in the last week.
+        The questions are still open above; check the server's --notify-command
+        or --notify-url.
+      </p>
+      <div class="scroll-x">
+        <table class="notifications">
+          <thead>
+            <tr>
+              <th>Project</th><th>Task</th><th>Kind</th><th>About</th><th
+                class="n"
+              >
+                Attempts
+              </th><th>Failed</th><th>Error</th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each data.notifications as n (n.id)}
+              <tr>
+                <td><a href={projectHref(n.project)}>{n.project}</a></td>
+                <td>
+                  {#if n.task}<a href={taskHref(n.task)}>{n.task}</a>{/if}
+                </td>
+                <td>{n.kind}</td>
+                <td>{n.about}</td>
+                <td class="n">{n.attempts}</td>
+                <td title={n.failed}>{n.failed_age}</td>
+                <td>{n.error}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  {/if}
+
   <h2>Proposed tasks</h2>
   <p class="muted">
     Proposed tasks, newest first, research flags counted below. Accept one with

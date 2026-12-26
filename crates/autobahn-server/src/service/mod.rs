@@ -21,6 +21,7 @@ mod memory_lint;
 mod memory_search;
 mod memory_similarity;
 mod merge;
+pub mod notifications;
 mod projects;
 pub mod questions;
 pub mod roles;
