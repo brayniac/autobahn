@@ -52,6 +52,11 @@ pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self' '
 
 pub use app::THEME_CSS_PATH;
 
+/// How far back the inbox lists failed push notifications.
+pub(super) const FAILED_NOTIFICATION_DAYS: i64 = 7;
+/// Most failed push notifications the inbox lists.
+const FAILED_NOTIFICATION_LIMIT: i64 = 50;
+
 /// Body excerpt length on the inbox, in characters.
 const EXCERPT_CHARS: usize = 300;
 /// Length of an event's data shown in a feed, in characters.
@@ -1280,11 +1285,43 @@ async fn inbox_data(svc: &Service, ui: &Ui) -> Result<app::InboxData, Error> {
             title,
         })
         .collect();
+    let since = now - FAILED_NOTIFICATION_DAYS * 24 * 3_600_000;
+    let notifications = svc
+        .failed_notifications(&v, since, FAILED_NOTIFICATION_LIMIT)
+        .await?
+        .into_iter()
+        .filter(|n| !hidden.has(&n.project))
+        .map(|n| {
+            let failed_at = n.failed_at.unwrap_or(n.created_at);
+            let about = match &n.payload.alert {
+                Some(a) => a.clone(),
+                None => n
+                    .payload
+                    .questions
+                    .iter()
+                    .map(|q| q.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            };
+            app::InboxNotification {
+                id: n.id,
+                kind: n.kind,
+                project: n.project,
+                task: n.task,
+                about,
+                attempts: n.attempts,
+                error: n.error.unwrap_or_default(),
+                failed: ts::fmt(failed_at),
+                failed_age: rel_age(now, failed_at),
+            }
+        })
+        .collect();
     Ok(app::InboxData {
         questions,
         unstructured,
         items,
         flags,
+        notifications,
     })
 }
 

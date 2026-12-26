@@ -290,7 +290,13 @@ afterEach(() => {
 describe("Layout Research nav tab", () => {
   it("hides Research tab when #autobahn-ui is absent and shows it when present", () => {
     const first = render(Inbox, {
-      data: { questions: [], unstructured: [], items: [], flags: [] },
+      data: {
+        questions: [],
+        unstructured: [],
+        items: [],
+        flags: [],
+        notifications: [],
+      },
     });
     expect(
       first.container.querySelector('header a[href="/research"]'),
@@ -304,7 +310,13 @@ describe("Layout Research nav tab", () => {
     document.body.appendChild(script);
 
     const second = render(Inbox, {
-      data: { questions: [], unstructured: [], items: [], flags: [] },
+      data: {
+        questions: [],
+        unstructured: [],
+        items: [],
+        flags: [],
+        notifications: [],
+      },
     });
     expect(
       second.container.querySelector('header a[href="/research"]')?.textContent,
