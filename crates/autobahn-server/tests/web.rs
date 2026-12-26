@@ -299,9 +299,10 @@ fn assert_no_hidden(path: &str, body: &str) {
     }
 }
 
-const PAGES: [&str; 7] = [
+const PAGES: [&str; 8] = [
     "/",
     "/inbox",
+    "/inbox/token",
     "/activity",
     "/p/WEB",
     "/p/WEB/about",
@@ -4955,4 +4956,146 @@ async fn overview_json_reflects_task_claim_and_move_to_review_with_connect_src_c
     assert_eq!(row["in_progress"], 0);
     assert_eq!(row["review"], 1);
     assert_eq!(row["attention"], 1);
+}
+
+/// An owner question (AB-2529) on the inbox and in `/inbox.json`: its
+/// options, the recommendation, the other box, markdown rendered without raw
+/// HTML; a question in a hidden project left out; a needs-owner task with no
+/// question listed as unstructured; and the task page's question list.
+#[tokio::test]
+async fn inbox_shows_owner_questions() {
+    use autobahn_server::service::questions::{NewQuestion, QuestionOption};
+    let w = world(&["SECRET"]).await;
+    let pi = w.svc.authenticate(&w.token).await.unwrap();
+    let opt = |id: &str, label: &str, detail: Option<&str>| QuestionOption {
+        id: id.into(),
+        label: label.into(),
+        detail: detail.map(Into::into),
+    };
+    let asked = w
+        .svc
+        .ask_owner(
+            &pi,
+            "WEB-1",
+            &NewQuestion {
+                question: "Ship the **new** form? <script>alert('q')</script>".into(),
+                context: Some("Seen in the logs.".into()),
+                options: vec![
+                    opt("ship", "Ship it", Some("behind a *flag*")),
+                    opt("wait", "Wait a week", None),
+                ],
+                recommendation: "ship".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(asked.question.id, "WEB-1#q1");
+    let hidden = task(
+        &w.svc,
+        &pi,
+        NewTask {
+            project: "SECRET".into(),
+            title: "hidden-task-title 2".into(),
+            state: Some(TaskState::Ready),
+            ..Default::default()
+        },
+    )
+    .await;
+    w.svc
+        .ask_owner(
+            &pi,
+            &hidden,
+            &NewQuestion {
+                question: "hidden-question".into(),
+                options: vec![opt("a", "A", None), opt("b", "B", None)],
+                recommendation: "a".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let unstructured = task(
+        &w.svc,
+        &pi,
+        NewTask {
+            project: "WEB".into(),
+            title: "Old style question".into(),
+            state: Some(TaskState::Blocked),
+            labels: vec!["needs-owner".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let body = page(&w, "/inbox").await;
+    assert_no_hidden("/inbox", &body);
+    assert!(!body.contains("hidden-question"), "{body}");
+    let data = page_data("/inbox", &body);
+    let qs = data["questions"].as_array().unwrap();
+    assert_eq!(qs.len(), 1, "{data}");
+    let q = &qs[0];
+    assert_eq!(q["id"], "WEB-1#q1");
+    assert_eq!(q["anchor"], "WEB-1-q1");
+    assert_eq!(q["task"], "WEB-1");
+    assert_eq!(q["project"], "WEB");
+    assert_eq!(q["title"], format!("Fix the login form {T_TASK}"));
+    assert_eq!(q["recommendation"], "ship");
+    assert_eq!(q["allow_other"], true);
+    assert_eq!(q["asked_by"], "alice/pi");
+    let html = q["question_html"].as_str().unwrap();
+    assert!(html.contains("<strong>new</strong>"), "{html}");
+    assert!(!html.contains("<script"), "{html}");
+    assert!(html.contains("&lt;script&gt;"), "{html}");
+    assert_eq!(q["context_html"], "<p>Seen in the logs.</p>\n");
+    let opts = q["options"].as_array().unwrap();
+    assert_eq!(opts.len(), 2);
+    assert_eq!(opts[0]["id"], "ship");
+    assert_eq!(opts[0]["label"], "Ship it");
+    assert_eq!(opts[0]["recommended"], true);
+    assert_eq!(opts[0]["detail_html"], "<p>behind a <em>flag</em></p>\n");
+    assert_eq!(opts[1]["recommended"], false);
+    assert!(opts[1]["detail_html"].is_null());
+    let un = data["unstructured"].as_array().unwrap();
+    assert_eq!(un.len(), 1, "{data}");
+    assert_eq!(un[0]["reference"], unstructured.as_str());
+    assert_eq!(un[0]["title"], "Old style question");
+
+    let resp = reqwest::get(format!("{}/inbox.json", w.base))
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let json = resp.text().await.unwrap();
+    assert!(!json.contains("hidden-question"), "{json}");
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value, data);
+
+    // The task page lists the question with its options and state.
+    let t = page(&w, "/t/WEB-1").await;
+    assert!(t.contains(r#"id="WEB-1-q1""#), "{t}");
+    assert!(t.contains("WEB-1#q1 · open"), "{t}");
+    assert!(t.contains("Ship it"), "{t}");
+    assert!(t.contains("recommended"), "{t}");
+    assert!(t.contains(r#"href="/inbox#WEB-1-q1""#), "{t}");
+    assert!(!t.contains("<script>alert('q')"), "{t}");
+
+    // Answered, it leaves the inbox and the task page shows the answer.
+    let (alice, _) = w.svc.create_token("alice", None, "").await.unwrap();
+    w.svc
+        .answer_question(
+            &alice,
+            "WEB-1#q1",
+            &autobahn_server::service::questions::NewAnswer {
+                answer: "wait".into(),
+                note: Some("after the release".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    assert_eq!(data["questions"].as_array().unwrap().len(), 0, "{data}");
+    let t = page(&w, "/t/WEB-1").await;
+    assert!(t.contains("WEB-1#q1 · answered"), "{t}");
+    assert!(t.contains("Answered by alice"), "{t}");
+    assert!(t.contains("after the release"), "{t}");
 }
