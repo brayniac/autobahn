@@ -8,6 +8,7 @@ const EMPTY = {
   unstructured: [],
   notifications: [],
   leads: [],
+  alerts: [],
 };
 
 const DATA: InboxData = {
@@ -45,6 +46,29 @@ describe("Inbox", () => {
     ).toBeTruthy();
     expect(container.querySelector("main u")).toBeNull();
     expect(container.querySelector("main script")).toBeNull();
+  });
+
+  it("lists open lead alerts, and says when there are none", () => {
+    const { container } = render(Inbox, {
+      data: {
+        ...DATA,
+        alerts: [
+          {
+            project: "WEB",
+            href: "/p/WEB",
+            text: "no client can lead WEB: needs os:macos; capable clients: none registered",
+            raised: "2026-12-10T09:00:00Z",
+            raised_age: "1 h ago",
+          },
+        ],
+      },
+    });
+    const items = container.querySelectorAll("ul.alerts li");
+    expect(items).toHaveLength(1);
+    expect(items[0].textContent).toContain("needs os:macos");
+    expect(items[0].querySelector("a")!.getAttribute("href")).toBe("/p/WEB");
+    const empty = render(Inbox, { data: DATA });
+    expect(empty.getAllByText("No alerts.")).toBeTruthy();
   });
 
   it("says when there are no proposed tasks", () => {

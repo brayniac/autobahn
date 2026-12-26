@@ -133,6 +133,53 @@ pub(super) struct InboxData {
     /// demand waits. Projects that need a lead and have none first, then
     /// held leases, then expired ones, then quiet projects.
     pub leads: Vec<LeadRow>,
+    /// Open no-capable-client alerts (AB-2531), newest first: a project
+    /// that needs a lead and has no client alive that can lead it.
+    pub alerts: Vec<InboxAlert>,
+}
+
+/// An open no-capable-client alert on the inbox.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct InboxAlert {
+    /// The project key.
+    pub project: String,
+    /// The project page, `/p/KEY`.
+    pub href: String,
+    /// "no client can lead AB: needs os:macos; capable clients: none
+    /// registered".
+    pub text: String,
+    /// When it was raised, formatted by `ts::fmt` (UTC).
+    pub raised: String,
+    /// `rel_age` of `raised`.
+    pub raised_age: String,
+}
+
+/// A registered autobahn-client that may lead the project, on its page.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct ClientRowView {
+    /// The client's id.
+    pub id: String,
+    /// The machine's name.
+    pub display: String,
+    /// The actor that registered it, `user/agent`.
+    pub owner: String,
+    pub version: String,
+    /// Capability tags, sorted.
+    pub tags: Vec<String>,
+    /// The display-only facts as `key: value` items, e.g. "cores: 24".
+    pub facts: Vec<String>,
+    /// Whether it has every tag the project's `lead.requires` lists.
+    pub capable: bool,
+    /// The required tags it lacks.
+    pub missing: Vec<String>,
+    /// Seen within 5 minutes.
+    pub alive: bool,
+    /// When it was last seen, formatted by `ts::fmt` (UTC).
+    pub last_seen: String,
+    /// `rel_age` of `last_seen`.
+    pub last_seen_age: String,
 }
 
 /// One project's lead status (AB-2543), from `Service::lead_demand` for the
@@ -553,6 +600,14 @@ pub(super) struct ProjectData {
     pub docs: Vec<DocRow>,
     /// The project's lead status, as on the inbox.
     pub lead: LeadRow,
+    /// The project's lead settings: enabled, the required tags, and
+    /// whether an unattended lead may merge.
+    pub lead_enabled: bool,
+    pub lead_requires: Vec<String>,
+    pub lead_allow_merge: bool,
+    /// The clients that list the project in their lead projects, by
+    /// display.
+    pub clients: Vec<ClientRowView>,
 }
 
 /// One column of the board.
@@ -1227,6 +1282,8 @@ mod tests {
             LeadLeaseView::decl(&cfg),
             LeadEndView::decl(&cfg),
             LeadDemandCount::decl(&cfg),
+            InboxAlert::decl(&cfg),
+            ClientRowView::decl(&cfg),
             ActivityData::decl(&cfg),
             ActivityItem::decl(&cfg),
             AboutData::decl(&cfg),
@@ -1356,6 +1413,7 @@ mod tests {
             flags: vec![],
             notifications: vec![],
             leads: vec![],
+            alerts: vec![],
         };
         let Html(body) = shell("inbox.html", &data, false).unwrap();
         assert!(!body.contains(DATA_MARKER), "{body}");

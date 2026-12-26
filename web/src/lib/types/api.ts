@@ -25,7 +25,12 @@ notifications: Array<InboxNotification>,
  * demand waits. Projects that need a lead and have none first, then
  * held leases, then expired ones, then quiet projects.
  */
-leads: Array<LeadRow>, };
+leads: Array<LeadRow>, 
+/**
+ * Open no-capable-client alerts (AB-2531), newest first: a project
+ * that needs a lead and has no client alive that can lead it.
+ */
+alerts: Array<InboxAlert>, };
 
 export type InboxQuestion = { 
 /**
@@ -301,6 +306,71 @@ kind: string, count: number,
  * "2 reviews", "1 answered question".
  */
 label: string, };
+
+export type InboxAlert = { 
+/**
+ * The project key.
+ */
+project: string, 
+/**
+ * The project page, `/p/KEY`.
+ */
+href: string, 
+/**
+ * "no client can lead AB: needs os:macos; capable clients: none
+ * registered".
+ */
+text: string, 
+/**
+ * When it was raised, formatted by `ts::fmt` (UTC).
+ */
+raised: string, 
+/**
+ * `rel_age` of `raised`.
+ */
+raised_age: string, };
+
+export type ClientRowView = { 
+/**
+ * The client's id.
+ */
+id: string, 
+/**
+ * The machine's name.
+ */
+display: string, 
+/**
+ * The actor that registered it, `user/agent`.
+ */
+owner: string, version: string, 
+/**
+ * Capability tags, sorted.
+ */
+tags: Array<string>, 
+/**
+ * The display-only facts as `key: value` items, e.g. "cores: 24".
+ */
+facts: Array<string>, 
+/**
+ * Whether it has every tag the project's `lead.requires` lists.
+ */
+capable: boolean, 
+/**
+ * The required tags it lacks.
+ */
+missing: Array<string>, 
+/**
+ * Seen within 5 minutes.
+ */
+alive: boolean, 
+/**
+ * When it was last seen, formatted by `ts::fmt` (UTC).
+ */
+last_seen: string, 
+/**
+ * `rel_age` of `last_seen`.
+ */
+last_seen_age: string, };
 
 export type ActivityData = { 
 /**
@@ -724,7 +794,17 @@ period_links: Array<PeriodLink>, events: Array<EventRow>, docs: Array<DocRow>,
 /**
  * The project's lead status, as on the inbox.
  */
-lead: LeadRow, };
+lead: LeadRow, 
+/**
+ * The project's lead settings: enabled, the required tags, and
+ * whether an unattended lead may merge.
+ */
+lead_enabled: boolean, lead_requires: Array<string>, lead_allow_merge: boolean, 
+/**
+ * The clients that list the project in their lead projects, by
+ * display.
+ */
+clients: Array<ClientRowView>, };
 
 export type BoardColumn = { 
 /**

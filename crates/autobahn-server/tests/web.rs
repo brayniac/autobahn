@@ -5403,3 +5403,115 @@ async fn project_page_shows_its_own_lead_status() {
     assert_eq!(data["lead"]["status"], "needed");
     assert_eq!(data["lead"]["demand_text"], "2 reviews");
 }
+
+// ---- Clients and lead alerts (AB-2531) ------------------------------------
+
+#[tokio::test]
+async fn project_page_lists_clients_with_facts_and_inbox_lists_alerts() {
+    use autobahn_server::service::clients::{LeadSettingsUpdate, NewClientRegistration};
+    let w = lead_world().await;
+    let alice = w.svc.authenticate(&w.token).await.unwrap();
+    w.svc
+        .update_project(
+            &alice,
+            "WEB",
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&LeadSettingsUpdate {
+                requires: Some(vec!["os:macos".into()]),
+                allow_merge: Some(false),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    let reg = |display: &str, tags: &[&str], facts: serde_json::Value| NewClientRegistration {
+        display: display.into(),
+        version: "0.1.36".into(),
+        tags: tags.iter().map(|t| t.to_string()).collect(),
+        facts: facts.as_object().cloned(),
+        lead_projects: vec!["WEB".into()],
+    };
+    w.svc
+        .register_client(
+            &alice,
+            "c1",
+            &reg(
+                "mac-studio",
+                &["os:macos"],
+                serde_json::json!({"cores": 24, "mem_gb": 128}),
+            ),
+        )
+        .await
+        .unwrap();
+    w.svc
+        .register_client(
+            &alice,
+            "c2",
+            &reg("linux-box", &["os:linux"], serde_json::json!({})),
+        )
+        .await
+        .unwrap();
+    // c2 goes stale; c1 stays alive.
+    w.svc.clock().advance(6 * LEAD_MIN);
+    w.svc
+        .register_client(
+            &alice,
+            "c1",
+            &reg(
+                "mac-studio",
+                &["os:macos"],
+                serde_json::json!({"cores": 24, "mem_gb": 128}),
+            ),
+        )
+        .await
+        .unwrap();
+    let data = page_data("/p/WEB", &page(&w, "/p/WEB").await);
+    assert_eq!(data["lead_requires"], serde_json::json!(["os:macos"]));
+    assert_eq!(data["lead_allow_merge"], false);
+    assert_eq!(data["lead_enabled"], true);
+    let clients = data["clients"].as_array().unwrap();
+    assert_eq!(clients.len(), 2, "{clients:?}");
+    let linux = &clients[0];
+    assert_eq!(linux["display"], "linux-box");
+    assert_eq!(linux["alive"], false);
+    assert_eq!(linux["capable"], false);
+    assert_eq!(linux["missing"], serde_json::json!(["os:macos"]));
+    let mac = &clients[1];
+    assert_eq!(mac["display"], "mac-studio");
+    assert_eq!(mac["alive"], true);
+    assert_eq!(mac["capable"], true);
+    assert_eq!(
+        mac["facts"],
+        serde_json::json!(["cores: 24", "mem_gb: 128"])
+    );
+    assert_eq!(mac["tags"], serde_json::json!(["os:macos"]));
+    // Another project lists none.
+    let data = page_data("/p/OPS", &page(&w, "/p/OPS").await);
+    assert_eq!(data["clients"], serde_json::json!([]));
+
+    // WEB needs a lead; once c1 has been stale for 30 minutes, the alert
+    // shows on the inbox.
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    assert_eq!(data["alerts"], serde_json::json!([]));
+    w.svc.clock().advance(40 * LEAD_MIN);
+    w.svc.check_lead_alerts(30).await.unwrap();
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    let alerts = data["alerts"].as_array().unwrap();
+    assert!(alerts.iter().any(|a| {
+        a["project"] == "WEB"
+            && a["href"] == "/p/WEB"
+            && a["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("no client can lead WEB: needs os:macos; capable clients: none alive")
+    }));
+    // The hidden project's alert is left out.
+    assert!(
+        alerts.iter().all(|a| a["project"] != "SECRET"),
+        "{alerts:?}"
+    );
+}

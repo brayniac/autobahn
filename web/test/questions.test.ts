@@ -59,6 +59,7 @@ describe("Questions on the inbox", () => {
       flags: [],
       notifications: [],
       leads: [],
+      alerts: [],
     };
     const { container } = render(Inbox, { data });
     const card = container.querySelector("article#WEB-3-q1")!;
@@ -95,6 +96,7 @@ describe("Questions on the inbox", () => {
         flags: [],
         notifications: [],
         leads: [],
+        alerts: [],
       },
     });
     expect(screen.getByText("No open owner questions.")).toBeTruthy();

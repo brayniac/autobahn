@@ -43,6 +43,28 @@
     {/if}
   </section>
 
+  <section class="alerts">
+    <h2>Alerts</h2>
+    {#if data.alerts.length === 0}
+      <p class="muted">No alerts.</p>
+    {:else}
+      <p class="muted">
+        Projects that need a lead while no client that can lead them is alive.
+        Start or fix a client, change the project's lead requires, or turn its
+        automatic lead off. An alert clears itself.
+      </p>
+      <ul class="alerts">
+        {#each data.alerts as a (a.project)}
+          <li>
+            <a href={a.href}>{a.project}</a>
+            {a.text}
+            <span class="muted" title={a.raised}>({a.raised_age})</span>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </section>
+
   <section class="leads">
     <h2>Leads</h2>
     <p class="muted">
