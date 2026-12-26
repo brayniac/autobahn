@@ -724,7 +724,8 @@ impl Service {
             .into_values()
             .map(|(mut w, tasks)| {
                 w.tasks_accepted = tasks.len();
-                w.acceptance_rate = (w.reviewed > 0).then(|| w.accepted as f64 / w.reviewed as f64);
+                w.acceptance_rate =
+                    (w.reviewed > 0).then_some(w.accepted as f64 / w.reviewed as f64);
                 w.attempts_with_cost = w.attempt_totals.with_cost;
                 w.cost_per_accepted_task_usd = (w.tasks_accepted > 0 && w.attempts_with_cost > 0)
                     .then(|| {

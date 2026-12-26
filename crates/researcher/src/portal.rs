@@ -999,7 +999,7 @@ impl ActivityData {
         let remaining = remaining_pairs_in_window.max(0);
         let rate_per_min = a.recent as f64 / RECENT_MINUTES as f64;
         let eta_seconds = (remaining > 0 && a.recent > 0)
-            .then(|| (remaining as f64 / rate_per_min * 60.0) as i64);
+            .then_some((remaining as f64 / rate_per_min * 60.0) as i64);
         Self {
             recent_minutes: RECENT_MINUTES,
             recent_judged: a.recent,
