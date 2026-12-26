@@ -235,7 +235,12 @@ impl Service {
         let pq = PayloadQuestion {
             id: q.id.to_string(),
             task: q.task_ref.to_string(),
-            question: q.question.trim().chars().take(QUESTION_EXCERPT_CHARS).collect(),
+            question: q
+                .question
+                .trim()
+                .chars()
+                .take(QUESTION_EXCERPT_CHARS)
+                .collect(),
             options: q.options,
             recommendation: q.recommendation.to_string(),
         };

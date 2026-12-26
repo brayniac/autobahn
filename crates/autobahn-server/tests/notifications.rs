@@ -239,7 +239,10 @@ async fn one_notification_per_ask_with_the_full_payload() {
 
     // Nothing is sent twice.
     w.clock.advance(60 * MIN);
-    assert_eq!(notify::drain(&w.svc, &cfg).await.unwrap(), DrainReport::default());
+    assert_eq!(
+        notify::drain(&w.svc, &cfg).await.unwrap(),
+        DrainReport::default()
+    );
     assert_eq!(received(&out).len(), 1);
 }
 
@@ -306,7 +309,10 @@ async fn a_failing_command_is_retried_at_1_5_and_30_minutes_then_failed() {
         assert!(n.error.as_deref().unwrap().contains("exited"), "{n:?}");
         // Not tried again before the delay.
         w.clock.advance(delay - 1);
-        assert_eq!(notify::drain(&w.svc, &cfg).await.unwrap(), DrainReport::default());
+        assert_eq!(
+            notify::drain(&w.svc, &cfg).await.unwrap(),
+            DrainReport::default()
+        );
         w.clock.advance(1);
         at += delay;
     }
@@ -322,7 +328,10 @@ async fn a_failing_command_is_retried_at_1_5_and_30_minutes_then_failed() {
     assert_eq!(failed.len(), 1);
     assert_eq!(failed[0].task.as_deref(), Some(t.as_str()));
     w.clock.advance(24 * 60 * MIN);
-    assert_eq!(notify::drain(&w.svc, &cfg).await.unwrap(), DrainReport::default());
+    assert_eq!(
+        notify::drain(&w.svc, &cfg).await.unwrap(),
+        DrainReport::default()
+    );
 }
 
 #[tokio::test]
@@ -372,7 +381,7 @@ async fn minimal_payload_carries_kind_project_task_and_url_only() {
         "task": t,
         "url": format!("https://ab.example/inbox#{}", id.replace('#', "-")),
     });
-    assert_eq!(received(&out), [want.clone()]);
+    assert_eq!(received(&out), std::slice::from_ref(&want));
     assert_eq!(l.bodies.lock().unwrap()[0].1, want);
 }
 
@@ -411,11 +420,17 @@ async fn with_no_delivery_configured_notifications_are_recorded_only() {
         .unwrap();
     assert_eq!(r.unsent, 1);
     let n = &all(&w.svc).await[0];
-    assert_eq!((n.state.as_str(), n.attempts, n.next_at), ("unsent", 0, None));
+    assert_eq!(
+        (n.state.as_str(), n.attempts, n.next_at),
+        ("unsent", 0, None)
+    );
     // Turning delivery on later does not send the backlog.
     let out = w.dir.path().join("out.jsonl");
     let cfg = command(&script(w.dir.path(), "notify", &out, 0));
-    assert_eq!(notify::drain(&w.svc, &cfg).await.unwrap(), DrainReport::default());
+    assert_eq!(
+        notify::drain(&w.svc, &cfg).await.unwrap(),
+        DrainReport::default()
+    );
     assert!(received(&out).is_empty());
 }
 
@@ -449,7 +464,10 @@ async fn a_missing_command_is_a_failed_attempt() {
     let cfg = command(&w.dir.path().join("does-not-exist"));
     assert_eq!(notify::drain(&w.svc, &cfg).await.unwrap().retrying, 1);
     let n = &all(&w.svc).await[0];
-    assert!(n.error.as_deref().unwrap().contains("could not run"), "{n:?}");
+    assert!(
+        n.error.as_deref().unwrap().contains("could not run"),
+        "{n:?}"
+    );
 }
 
 #[tokio::test]

@@ -169,11 +169,7 @@ fn clip(bytes: &[u8]) -> String {
 }
 
 /// Run `program` directly (no shell, no arguments) with `body` on stdin.
-async fn run_command(
-    program: &PathBuf,
-    body: &[u8],
-    id: &str,
-) -> std::result::Result<(), String> {
+async fn run_command(program: &PathBuf, body: &[u8], id: &str) -> std::result::Result<(), String> {
     let mut child = tokio::process::Command::new(program)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -4,9 +4,9 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use autobahn_server::api;
+use autobahn_server::model::{MemoryAuthority, MemoryScope, MemoryType, ProjectMerge, Role, ts};
 use autobahn_server::notify::NotifyConfig;
 use autobahn_server::service::notifications::PayloadMode;
-use autobahn_server::model::{MemoryAuthority, MemoryScope, MemoryType, ProjectMerge, Role, ts};
 use autobahn_server::service::{
     MemoryImpact, MemoryReview, MemoryReviewAction, MemoryRoute, MergeOptions, ProposeTasksReport,
     RetractActorReport, Service,
