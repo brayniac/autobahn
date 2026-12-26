@@ -514,3 +514,23 @@ async fn queued_rows_are_drained_after_the_database_is_reopened() {
     assert_eq!(notify::drain(&svc, &cfg).await.unwrap().sent, 1);
     assert_eq!(received(&out)[0]["questions"][0]["id"], id.as_str());
 }
+
+/// A question short enough to survive the excerpt cut whole: a context
+/// wrongly concatenated into the text would be visible here, where the
+/// long-question test above truncates it away.
+#[tokio::test]
+async fn a_short_question_still_carries_no_context() {
+    let w = world().await;
+    let t = task(&w.svc, &w.alice, "WEB", "Pick a database").await;
+    ask(&w.svc, &w.lead, &t, "Short question").await;
+    let out = w.dir.path().join("out.jsonl");
+    let cfg = command(&script(w.dir.path(), "notify", &out, 0));
+    w.clock.advance(COALESCE_MS);
+    assert_eq!(notify::drain(&w.svc, &cfg).await.unwrap().sent, 1);
+    let got = received(&out);
+    assert_eq!(got.len(), 1);
+    let q = &got[0]["questions"][0];
+    assert_eq!(q["question"], "Short question");
+    let text = got[0].to_string();
+    assert!(!text.contains("SECRET"), "{text}");
+}
