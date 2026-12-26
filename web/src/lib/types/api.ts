@@ -19,7 +19,13 @@ flags: Array<InboxFlags>,
  * Push notifications that failed their last retry in the last
  * [`super::FAILED_NOTIFICATION_DAYS`] days, newest first.
  */
-notifications: Array<InboxNotification>, };
+notifications: Array<InboxNotification>, 
+/**
+ * One row per project the UI shows: who holds its lead lease and what
+ * demand waits. Projects that need a lead and have none first, then
+ * held leases, then expired ones, then quiet projects.
+ */
+leads: Array<LeadRow>, };
 
 export type InboxQuestion = { 
 /**
@@ -179,6 +185,122 @@ oldest_age: string,
  * The project's board with only its Inbox column, `/p/KEY?proposed=true`.
  */
 href: string, };
+
+export type LeadRow = { 
+/**
+ * The project key.
+ */
+project: string, 
+/**
+ * The project page, `/p/KEY`.
+ */
+href: string, 
+/**
+ * `needed`: demand and no live lease (highlighted). `held`: a live
+ * lease or launch reservation. `expired`: a lease past its expiry that
+ * the sweep has not cleared, and no demand. `quiet`: neither.
+ */
+status: string, 
+/**
+ * The live lease or launch reservation.
+ */
+lease: LeadLeaseView | null, 
+/**
+ * A lease past its expiry, not yet swept: not held.
+ */
+expired_lease: LeadLeaseView | null, 
+/**
+ * How the last session ended, shown when no lease is held.
+ */
+last_end: LeadEndView | null, 
+/**
+ * The demand reasons counted by kind, in `lead_demand`'s kind order.
+ */
+demand: Array<LeadDemandCount>, 
+/**
+ * The counts as one line, e.g. "2 reviews, 1 ready dispatch"; empty
+ * without demand.
+ */
+demand_text: string, 
+/**
+ * The oldest reason's `since`, formatted by `ts::fmt` (UTC).
+ */
+oldest: string | null, 
+/**
+ * `rel_age` of `oldest`.
+ */
+oldest_age: string | null, };
+
+export type LeadLeaseView = { 
+/**
+ * The holder's actor, `user/agent`.
+ */
+holder: string, 
+/**
+ * The lead session's id.
+ */
+session: string, 
+/**
+ * The launching autobahn-client's id, for an automatic lead.
+ */
+client: string | null, 
+/**
+ * True for a launch reservation, not yet the lease.
+ */
+reserved: boolean, 
+/**
+ * When the session claimed it, formatted by `ts::fmt` (UTC).
+ */
+claimed: string, 
+/**
+ * `rel_age` of `claimed`.
+ */
+claimed_age: string, 
+/**
+ * The last claim or renewal: the expiry less the lease length.
+ */
+renewed: string, 
+/**
+ * `rel_age` of `renewed`.
+ */
+renewed_age: string, 
+/**
+ * The expiry, formatted by `ts::fmt` (UTC).
+ */
+expires: string, 
+/**
+ * "in 12 min", or for an expired lease "12 min ago".
+ */
+expires_in: string, };
+
+export type LeadEndView = { 
+/**
+ * `released` (a clean release) or `expired` (the session died).
+ */
+kind: string, 
+/**
+ * The session's actor, `user/agent`.
+ */
+by: string, session: string, 
+/**
+ * When, formatted by `ts::fmt` (UTC).
+ */
+at: string, 
+/**
+ * `rel_age` of `at`.
+ */
+at_age: string, };
+
+export type LeadDemandCount = { 
+/**
+ * review, group_decision, ready_dispatch, research_flag,
+ * owner_answered or experiment_returned.
+ */
+kind: string, count: number, 
+/**
+ * "2 reviews", "1 answered question".
+ */
+label: string, };
 
 export type ActivityData = { 
 /**
@@ -598,7 +720,11 @@ usage: Report, heatmaps: Heatmaps,
  * The offered periods as links that keep a known `?ws=`, `?state=` and
  * `?proposed=`.
  */
-period_links: Array<PeriodLink>, events: Array<EventRow>, docs: Array<DocRow>, };
+period_links: Array<PeriodLink>, events: Array<EventRow>, docs: Array<DocRow>, 
+/**
+ * The project's lead status, as on the inbox.
+ */
+lead: LeadRow, };
 
 export type BoardColumn = { 
 /**

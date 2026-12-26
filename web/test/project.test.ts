@@ -160,6 +160,29 @@ const DATA: ProjectData = {
     },
   ],
   docs: [{ path: "notes/a b.md", title: "Notes", version: 2, updated_by: "x" }],
+  lead: {
+    project: "WEB",
+    href: "/p/WEB",
+    status: "held",
+    lease: {
+      holder: "alice/claude-code",
+      session: "lead-1",
+      client: null,
+      reserved: false,
+      claimed: "2026-12-10T09:00:00Z",
+      claimed_age: "1 h ago",
+      renewed: "2026-12-10T09:50:00Z",
+      renewed_age: "10 min ago",
+      expires: "2026-12-10T10:20:00Z",
+      expires_in: "in 20 min",
+    },
+    expired_lease: null,
+    last_end: null,
+    demand: [{ kind: "review", count: 1, label: "1 review" }],
+    demand_text: "1 review",
+    oldest: "2026-12-10T08:00:00Z",
+    oldest_age: "2 h ago",
+  },
 };
 
 let listeners: ((e?: unknown) => void)[] = [];
@@ -199,6 +222,16 @@ describe("Project page", () => {
     expect(container.querySelector("h1 a.about")!.getAttribute("href")).toBe(
       "/p/WEB/about",
     );
+  });
+
+  it("shows the project's lead lease and demand", () => {
+    const { container } = render(Project, { data: DATA });
+    const row = container.querySelector("section.lead .lead-row")!;
+    expect(row.classList.contains("lead-held")).toBe(true);
+    expect(row.textContent).toContain("alice/claude-code");
+    expect(row.textContent).toContain("in 20 min");
+    expect(row.textContent).toContain("1 review");
+    expect(row.querySelector("a.lead-project")).toBeNull();
   });
 
   it("shows no filter heading or note when unfiltered", () => {
@@ -314,7 +347,7 @@ describe("Project page", () => {
 
   it("links the legend, the activity and the docs", () => {
     const { container } = render(Project, { data: DATA });
-    const legend = container.querySelectorAll("section")[1];
+    const legend = container.querySelectorAll("section")[2];
     const a = legend.querySelector("a.tag.ws3")!;
     expect(a.getAttribute("href")).toBe("/p/WEB?ws=log-in");
     expect(a.getAttribute("title")).toBe("a login");
@@ -323,7 +356,7 @@ describe("Project page", () => {
     );
     expect(hrefs).toContain("/d/WEB/notes/a%20b.md");
     expect(
-      within(container.querySelectorAll("section")[3] as HTMLElement).getByText(
+      within(container.querySelectorAll("section")[4] as HTMLElement).getByText(
         "WEB-1",
       ),
     ).toBeTruthy();

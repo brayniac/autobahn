@@ -5146,3 +5146,232 @@ async fn inbox_lists_failed_notifications() {
     assert_eq!(ns[0]["attempts"], 4);
     assert_eq!(ns[0]["error"], "url: POST x: 500");
 }
+
+// ---- Lead status (AB-2543) ------------------------------------------------
+
+/// 2026-12-25T00:00:00Z.
+const LEAD_T0: i64 = 1_798_156_800_000;
+const LEAD_MIN: i64 = 60_000;
+
+/// A manual-clock world for the inbox's Leads section, at `LEAD_T0 + 40
+/// min`: WEB has two tasks in review and no lease (it needs a lead), OPS a
+/// live lease and one review, DOCS a lease that expired 10 minutes ago and
+/// that the sweep has not cleared, QUIET a lease released cleanly, IDLE
+/// nothing, and SECRET (hidden) a review task.
+async fn lead_world() -> World {
+    use autobahn_server::service::leads::{NewLeadClaim, NewLeadRelease};
+    let clock = Clock::manual(LEAD_T0);
+    let svc = Service::open_with_clock("sqlite::memory:", clock.clone())
+        .await
+        .unwrap();
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    let (lead, token) = svc
+        .create_token("alice", Some("claude-code"), "")
+        .await
+        .unwrap();
+    for key in ["WEB", "OPS", "DOCS", "QUIET", "IDLE", "SECRET"] {
+        svc.create_project(&alice, "acme", key, key, "", None)
+            .await
+            .unwrap();
+    }
+    for (project, n) in [("WEB", 2), ("OPS", 1), ("SECRET", 1)] {
+        for i in 0..n {
+            task(
+                &svc,
+                &alice,
+                NewTask {
+                    project: project.into(),
+                    title: format!("review me {i}"),
+                    state: Some(TaskState::Review),
+                    ..Default::default()
+                },
+            )
+            .await;
+        }
+    }
+    let claim = |session: &str| NewLeadClaim {
+        session: session.into(),
+        ..Default::default()
+    };
+    svc.claim_lead(&lead, "DOCS", &claim("docs-lead"))
+        .await
+        .unwrap();
+    svc.claim_lead(&lead, "QUIET", &claim("quiet-lead"))
+        .await
+        .unwrap();
+    svc.release_lead(
+        &lead,
+        "QUIET",
+        &NewLeadRelease {
+            session: "quiet-lead".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    clock.advance(30 * LEAD_MIN);
+    svc.claim_lead(&lead, "OPS", &claim("ops-lead"))
+        .await
+        .unwrap();
+    clock.advance(10 * LEAD_MIN);
+
+    let app = api::router(
+        svc.clone(),
+        api::Config {
+            allowed_hosts: vec!["autobahn.internal".into()],
+            metrics_exclude_projects: vec![],
+            ui_exclude_projects: vec!["SECRET".into()],
+            researcher_url: None,
+        },
+    );
+    let base = listen(app).await;
+    World { base, svc, token }
+}
+
+fn lead_rows(data: &serde_json::Value) -> Vec<serde_json::Value> {
+    data["leads"].as_array().expect("leads").clone()
+}
+
+fn lead_of(data: &serde_json::Value, key: &str) -> serde_json::Value {
+    lead_rows(data)
+        .into_iter()
+        .find(|r| r["project"] == key)
+        .unwrap_or_else(|| panic!("no lead row for {key}: {data}"))
+}
+
+#[tokio::test]
+async fn inbox_leads_put_demand_without_a_lead_first_and_highlighted() {
+    let w = lead_world().await;
+    let body = page(&w, "/inbox").await;
+    assert_no_hidden("/inbox", &body);
+    let data = page_data("/inbox", &body);
+    let order: Vec<String> = lead_rows(&data)
+        .iter()
+        .map(|r| r["project"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(order, ["WEB", "OPS", "DOCS", "IDLE", "QUIET"], "{data}");
+    let web = lead_of(&data, "WEB");
+    assert_eq!(web["status"], "needed");
+    assert!(web["lease"].is_null(), "{web}");
+    assert_eq!(web["demand_text"], "2 reviews");
+    assert_eq!(web["demand"][0]["kind"], "review");
+    assert_eq!(web["demand"][0]["count"], 2);
+    assert_eq!(web["href"], "/p/WEB");
+    let idle = lead_of(&data, "IDLE");
+    assert_eq!(idle["status"], "quiet");
+    assert!(idle["last_end"].is_null(), "{idle}");
+    assert_eq!(idle["demand_text"], "");
+}
+
+#[tokio::test]
+async fn inbox_leads_show_a_held_lease_with_holder_and_expiry() {
+    let w = lead_world().await;
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    let ops = lead_of(&data, "OPS");
+    assert_eq!(ops["status"], "held", "{ops}");
+    let lease = &ops["lease"];
+    assert_eq!(lease["holder"], "alice/claude-code");
+    assert_eq!(lease["session"], "ops-lead");
+    assert_eq!(lease["reserved"], false);
+    assert_eq!(lease["claimed"], "2026-12-25T00:30:00Z");
+    assert_eq!(lease["renewed"], "2026-12-25T00:30:00Z");
+    assert_eq!(lease["expires"], "2026-12-25T01:00:00Z");
+    assert_eq!(lease["expires_in"], "in 20 min");
+    assert!(ops["expired_lease"].is_null(), "{ops}");
+    // A held lead with demand still shows the demand.
+    assert_eq!(ops["demand_text"], "1 review");
+    // A clean release is shown as such.
+    let quiet = lead_of(&data, "QUIET");
+    assert_eq!(quiet["status"], "quiet");
+    assert_eq!(quiet["last_end"]["kind"], "released");
+    assert_eq!(quiet["last_end"]["session"], "quiet-lead");
+}
+
+#[tokio::test]
+async fn inbox_leads_show_an_unswept_expired_lease_as_expired() {
+    let w = lead_world().await;
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    let docs = lead_of(&data, "DOCS");
+    assert_eq!(docs["status"], "expired", "{docs}");
+    assert!(docs["lease"].is_null(), "{docs}");
+    assert_eq!(docs["expired_lease"]["session"], "docs-lead");
+    assert_eq!(docs["expired_lease"]["expires"], "2026-12-25T00:30:00Z");
+    assert_eq!(docs["expired_lease"]["expires_in"], "10 min ago");
+
+    // After the sweep the lease is gone and the last session reads as died.
+    assert_eq!(w.svc.sweep_expired_lead_leases().await.unwrap(), 1);
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    let docs = lead_of(&data, "DOCS");
+    assert_eq!(docs["status"], "quiet", "{docs}");
+    assert!(docs["expired_lease"].is_null(), "{docs}");
+    assert_eq!(docs["last_end"]["kind"], "expired");
+    assert_eq!(docs["last_end"]["session"], "docs-lead");
+    assert_eq!(docs["last_end"]["at"], "2026-12-25T00:30:00Z");
+}
+
+#[tokio::test]
+async fn inbox_json_carries_the_lead_rows_from_lead_demand() {
+    use autobahn_server::service::lead_demand::LeadDemandQuery;
+    let w = lead_world().await;
+    let body = page(&w, "/inbox").await;
+    let json = reqwest::get(format!("{}/inbox.json", w.base))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_no_hidden("/inbox.json", &json);
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value, page_data("/inbox", &body));
+    // The counts are lead_demand's, the call autobahn-client makes.
+    let alice = w.svc.authenticate(&w.token).await.unwrap();
+    for key in ["WEB", "OPS", "DOCS", "QUIET", "IDLE"] {
+        let d = w
+            .svc
+            .lead_demand(&alice, key, &LeadDemandQuery::default())
+            .await
+            .unwrap();
+        let row = lead_of(&value, key);
+        let total: i64 = row["demand"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["count"].as_i64().unwrap())
+            .sum();
+        assert_eq!(total as usize, d.reasons.len(), "{key}: {row}");
+        assert_eq!(row["lease"].is_null(), d.lead_lease.is_none(), "{key}");
+    }
+    // The UI router still routes only GET.
+    let client = reqwest::Client::new();
+    for path in ["/inbox", "/inbox.json", "/p/WEB"] {
+        for method in [
+            reqwest::Method::POST,
+            reqwest::Method::PUT,
+            reqwest::Method::PATCH,
+            reqwest::Method::DELETE,
+        ] {
+            let resp = client
+                .request(method.clone(), format!("{}{path}", w.base))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 405, "{method} {path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn project_page_shows_its_own_lead_status() {
+    let w = lead_world().await;
+    let data = page_data("/p/OPS", &page(&w, "/p/OPS").await);
+    let lead = &data["lead"];
+    assert_eq!(lead["project"], "OPS");
+    assert_eq!(lead["status"], "held");
+    assert_eq!(lead["lease"]["session"], "ops-lead");
+    assert_eq!(lead["demand_text"], "1 review");
+    let data = page_data("/p/WEB", &page(&w, "/p/WEB").await);
+    assert_eq!(data["lead"]["status"], "needed");
+    assert_eq!(data["lead"]["demand_text"], "2 reviews");
+}

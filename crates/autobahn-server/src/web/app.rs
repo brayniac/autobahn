@@ -129,6 +129,93 @@ pub(super) struct InboxData {
     /// Push notifications that failed their last retry in the last
     /// [`super::FAILED_NOTIFICATION_DAYS`] days, newest first.
     pub notifications: Vec<InboxNotification>,
+    /// One row per project the UI shows: who holds its lead lease and what
+    /// demand waits. Projects that need a lead and have none first, then
+    /// held leases, then expired ones, then quiet projects.
+    pub leads: Vec<LeadRow>,
+}
+
+/// One project's lead status (AB-2543), from `Service::lead_demand` for the
+/// unscoped lead: the lease, how the last session ended, and the demand.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct LeadRow {
+    /// The project key.
+    pub project: String,
+    /// The project page, `/p/KEY`.
+    pub href: String,
+    /// `needed`: demand and no live lease (highlighted). `held`: a live
+    /// lease or launch reservation. `expired`: a lease past its expiry that
+    /// the sweep has not cleared, and no demand. `quiet`: neither.
+    pub status: String,
+    /// The live lease or launch reservation.
+    pub lease: Option<LeadLeaseView>,
+    /// A lease past its expiry, not yet swept: not held.
+    pub expired_lease: Option<LeadLeaseView>,
+    /// How the last session ended, shown when no lease is held.
+    pub last_end: Option<LeadEndView>,
+    /// The demand reasons counted by kind, in `lead_demand`'s kind order.
+    pub demand: Vec<LeadDemandCount>,
+    /// The counts as one line, e.g. "2 reviews, 1 ready dispatch"; empty
+    /// without demand.
+    pub demand_text: String,
+    /// The oldest reason's `since`, formatted by `ts::fmt` (UTC).
+    pub oldest: Option<String>,
+    /// `rel_age` of `oldest`.
+    pub oldest_age: Option<String>,
+}
+
+/// A lead lease on the inbox and the project page.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct LeadLeaseView {
+    /// The holder's actor, `user/agent`.
+    pub holder: String,
+    /// The lead session's id.
+    pub session: String,
+    /// The launching autobahn-client's id, for an automatic lead.
+    pub client: Option<String>,
+    /// True for a launch reservation, not yet the lease.
+    pub reserved: bool,
+    /// When the session claimed it, formatted by `ts::fmt` (UTC).
+    pub claimed: String,
+    /// `rel_age` of `claimed`.
+    pub claimed_age: String,
+    /// The last claim or renewal: the expiry less the lease length.
+    pub renewed: String,
+    /// `rel_age` of `renewed`.
+    pub renewed_age: String,
+    /// The expiry, formatted by `ts::fmt` (UTC).
+    pub expires: String,
+    /// "in 12 min", or for an expired lease "12 min ago".
+    pub expires_in: String,
+}
+
+/// How the last lead session on a project ended.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct LeadEndView {
+    /// `released` (a clean release) or `expired` (the session died).
+    pub kind: String,
+    /// The session's actor, `user/agent`.
+    pub by: String,
+    pub session: String,
+    /// When, formatted by `ts::fmt` (UTC).
+    pub at: String,
+    /// `rel_age` of `at`.
+    pub at_age: String,
+}
+
+/// One kind of demand reason and how many there are.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct LeadDemandCount {
+    /// review, group_decision, ready_dispatch, research_flag,
+    /// owner_answered or experiment_returned.
+    pub kind: String,
+    pub count: i64,
+    /// "2 reviews", "1 answered question".
+    pub label: String,
 }
 
 /// A push notification (owner question or lead alert) whose delivery
@@ -464,6 +551,8 @@ pub(super) struct ProjectData {
     pub period_links: Vec<PeriodLink>,
     pub events: Vec<EventRow>,
     pub docs: Vec<DocRow>,
+    /// The project's lead status, as on the inbox.
+    pub lead: LeadRow,
 }
 
 /// One column of the board.
@@ -1134,6 +1223,10 @@ mod tests {
             InboxTokenData::decl(&cfg),
             InboxItem::decl(&cfg),
             InboxFlags::decl(&cfg),
+            LeadRow::decl(&cfg),
+            LeadLeaseView::decl(&cfg),
+            LeadEndView::decl(&cfg),
+            LeadDemandCount::decl(&cfg),
             ActivityData::decl(&cfg),
             ActivityItem::decl(&cfg),
             AboutData::decl(&cfg),
@@ -1262,6 +1355,7 @@ mod tests {
             }],
             flags: vec![],
             notifications: vec![],
+            leads: vec![],
         };
         let Html(body) = shell("inbox.html", &data, false).unwrap();
         assert!(!body.contains(DATA_MARKER), "{body}");
