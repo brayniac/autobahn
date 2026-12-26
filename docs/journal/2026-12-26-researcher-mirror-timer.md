@@ -31,8 +31,10 @@ by hand); this makes the run a packaged daily job.
 
 - `--jobs 2`, in `mirror.sh` (`FETCH_JOBS` overrides): the root is a ZFS
   dataset whose write bursts stall the VM's SQLite
-  (`2026-12-19-vm-disk-write-stalls.md`). The 2026-12-26 hand run, 25.3 GB at
-  about 19 MB/s with 2 jobs, produced 4 slow statements.
+  (`2026-12-19-vm-disk-write-stalls.md`). The 2026-12-26 hand run, 25.3 GB
+  at about 19 MB/s with 2 jobs, produced 4 slow statements. These figures,
+  the 2026-12-10 last-run date and the 617k pending extractions are from
+  that run's log and the VM's journal, not from this tree.
 - The root is not in the unit: `/etc/researcher/mirror.env`, like
   `daily.env`, so upgrades never touch it and a host with no share fails
   loudly instead of writing to a local directory.
@@ -41,6 +43,17 @@ by hand); this makes the run a packaged daily job.
 ## Ruled out
 
 - `mirror extract` (617k PDFs pending): a separate decision.
+
+## Verification
+
+- `bash -n crates/researcher/scripts/mirror.sh`: ok.
+- Smoke runs with a stub `RESEARCHER`: a missing marker or unset
+  `RESEARCHER_MIRROR` exits 1 before any command, naming the marker or the
+  variable; with the marker, exit 0 and the log at
+  `<logs>/mirror/<UTC date>.log`; a failed `mirror index` still runs the
+  fetch and the run exits 1. Reproduced in review, with both smoke tests
+  shown to catch a broken marker check and a swallowed fetch failure.
+- `.autobahn/pre-handoff` against the base: ok.
 
 ## Left to do
 
