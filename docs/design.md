@@ -1982,7 +1982,7 @@ States: `open` to `answered` (answer_question), `answered` to `applied`
 
 | Tool | HTTP | Who | What |
 |---|---|---|---|
-| `ask_owner {task, question, context?, options, recommendation, allow_other?, applied_by?, client?, session?}` | `POST /api/tasks/{ref}/questions` | any actor that can see the task, a job token only on its own task; not on a done or canceled task | Creates the question, adds `needs-owner` to the task if missing, records `owner_question_asked`. The same question text while one is open on the task returns that one, with `created: false`. |
+| `ask_owner {task, question, context?, options, recommendation, allow_other?, applied_by?, client?, session?}` | `POST /api/tasks/{ref}/questions` | any actor that can see the task, a job token only on its own task; not on a done or canceled task | Creates the question, adds `needs-owner` to the task if missing, records `owner_question_asked`, and queues a push notification ("Push notifications" below). The same question text while one is open on the task returns that one, with `created: false`. |
 | `get_question {id}` | `GET /api/questions/{id}` | any actor that can see the task, answer tokens included | One question. `get_task` returns every question of the task, oldest first, in `questions`. |
 | `answer_question {id, answer, note?}` | `POST /api/questions/{id}/answer` | a human actor (not a job token) with access to the project | Sets `answered`, records `owner_answered`, removes `needs-owner` when no open question is left on the task. `other` needs `allow_other` and a note. The same answer by the same person again returns the question; another answer to an answered question is refused. |
 | `apply_answer {id, note, client?}` | `POST /api/questions/{id}/apply` | any actor that can see the task; for a client-applied question, only with `client` equal to the asking client's id | Sets `applied`, records `owner_answer_applied`. Refused for an open question. |
@@ -2021,6 +2021,85 @@ for it, and the server accepts it only for:
 A token whose row says `answer` but whose actor is an agent, or which is a
 job token, is refused as unauthorized. `token-list` shows answer tokens like
 any other token of the user, as `human`; revoke one with `token-revoke`.
+
+### Push notifications
+
+The owner is told that a question waits without watching the inbox
+(AB-2530; section 6 and decided Q11 (a) of the project doc
+`design/lead-sessions-in-tmux`). The code is `service/notifications.rs`
+(the outbox) and `notify.rs` (delivery); migration 0030 adds table
+`notifications`.
+
+Queueing. `ask_owner` queues a notification in its own transaction, so a
+question is never recorded without one. Kinds: `owner_question` (every
+question, the client's "keeps dying" question included, which is an
+ordinary owner question with `applied_by: "client"`) and `lead_alert`
+(`Service::queue_lead_alert`, for the server's own alerts such as AB-2531's
+no-capable-client alert). An `ask_owner` that returns an open question
+instead of asking again queues nothing.
+
+Coalescing. A new `owner_question` notification is due 2 minutes after its
+first question (`COALESCE_MS`). A question asked on the same project while
+that notification is pending, untried and less than 2 minutes old is added
+to it instead of starting another, whatever its task. So a lead asking three
+questions in a row sends one push, at most 2 minutes late. A `lead_alert` is
+due at once and not coalesced.
+
+Delivery. The 60 s background loop in `serve` (the lease sweeper) calls
+`notify::drain` after its sweeps. It takes at most 20 due rows, oldest due
+first, and tries every configured channel that has not taken the row yet:
+
+| Flag | Env | Delivery | Sent when |
+|---|---|---|---|
+| `--notify-command PROGRAM` | `AUTOBAHN_NOTIFY_COMMAND` | `PROGRAM` run directly, with no shell and no arguments, the payload as JSON on stdin; stdout and stderr logged; killed after 10 s | exit 0 |
+| `--notify-url URL` | `AUTOBAHN_NOTIFY_URL` | `POST` of the payload with `Content-Type: application/json`, 10 s timeout | a 2xx status |
+| `--public-url URL` | `AUTOBAHN_PUBLIC_URL` | the base put before the links in the payload; without it they are paths | |
+| `--notify-payload full\|minimal` | `AUTOBAHN_NOTIFY_PAYLOAD` | what the payload carries (default `full`) | |
+
+Either or both channels. With both, a row is sent once both have taken it,
+and `delivered` records each channel that has, so a retry after one channel
+failed does not deliver twice to the other. The URLs must be `http` or
+`https` with a host, or the server does not start; an empty value counts as
+unset. Delivery is at least once: a server that stops between a delivery and
+recording it delivers the row again after the restart.
+
+Payload, `full`:
+
+```json
+{"kind": "owner_question", "project": "AB", "task": "AB-2479",
+ "title": "<task title>",
+ "questions": [{"id": "AB-2479#q1", "task": "AB-2479",
+                "question": "<first 200 characters>",
+                "options": ["a: <label>", "b: <label>"],
+                "recommendation": "a"}],
+ "url": "<public url>/inbox#AB-2479-q1"}
+```
+
+`task` and `title` are the first question's. Each question carries its own
+`task`, which the design's payload lacks, because a coalesced notification
+can hold questions on several tasks of the project. `url` points at the
+question's card when the notification holds one question and at `/inbox`
+otherwise. A question's context and its options' details are never sent. A
+`lead_alert` carries `alert` (the text) instead of `questions`, `url`
+`/inbox`, and `task` and `title` when the alert names a task. `minimal`
+sends only `kind`, `project`, `task` and `url`. The row stores the full
+payload with paths; `--public-url` and `--notify-payload` apply when it is
+delivered.
+
+Retries and states. A row is `pending` until delivered. A failed attempt is
+retried 1, 5 and 30 minutes later (`RETRY_DELAYS_MS`); a failure of the
+fourth attempt marks it `failed`, with the last error. The inbox lists
+failed notifications of the last 7 days in a "Failed notifications" section
+(`/inbox.json`: `notifications`); the questions themselves are unaffected.
+With neither `--notify-command` nor `--notify-url`, a due row becomes
+`unsent`: recorded only, and the inbox shows the question as always. An
+`unsent` row is never delivered later, so setting a flag afterwards does not
+send a backlog.
+
+The packaged unit's sandbox (`ProtectSystem=strict`, `ProtectHome=yes`,
+`PrivateTmp=yes`, `MemoryDenyWriteExecute=yes`) applies to the command as
+well: put it outside `/home`, and expect it to write only under
+`/var/lib/autobahn`.
 
 ## Roles and job tokens
 

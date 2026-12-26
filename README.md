@@ -921,6 +921,47 @@ no judge model (the feedback page needs none), 504 when it is too slow, and 502
 when it fails. The rest of the UI is not affected. The design is in
 `docs/research-portal.md`.
 
+### Push notifications
+
+The owner can be told when a lead files an owner question, without watching
+the inbox. Set either or both:
+
+- `--notify-command PROGRAM` or `AUTOBAHN_NOTIFY_COMMAND=PROGRAM`: the server
+  runs `PROGRAM` with no shell and no arguments, with the notification as
+  JSON on stdin. Exit 0 means sent; it is killed after 10 seconds, and its
+  output is logged. A small script can forward it to any push service.
+- `--notify-url URL` or `AUTOBAHN_NOTIFY_URL=URL`: the server POSTs the JSON
+  to `URL`. A 2xx status means sent.
+
+Also:
+
+- `--public-url URL` or `AUTOBAHN_PUBLIC_URL=URL`: the server's address as
+  the owner's browser reaches it, for example `https://autobahn.example`. The
+  link in a notification starts with it; without it the link is a path such
+  as `/inbox#AB-12-q1`.
+- `--notify-payload minimal` or `AUTOBAHN_NOTIFY_PAYLOAD=minimal`: send only
+  `kind`, `project`, `task` and `url`. The default, `full`, also sends the
+  task title and, for each question, its first 200 characters, its option
+  labels and the recommendation, but never its context.
+
+Questions asked on one project within 2 minutes go out as one notification,
+2 minutes after the first. A failed delivery is retried after 1, 5 and 30
+minutes; after that the notification is marked failed and listed under
+"Failed notifications" on `/inbox`. With neither flag set, notifications are
+recorded only, and the inbox shows the questions as always. Example:
+
+```json
+{"kind": "owner_question", "project": "AB", "task": "AB-12",
+ "title": "Pick a database",
+ "questions": [{"id": "AB-12#q1", "task": "AB-12",
+                "question": "Postgres or SQLite?",
+                "options": ["a: Postgres", "b: SQLite"],
+                "recommendation": "b"}],
+ "url": "https://autobahn.example/inbox#AB-12-q1"}
+```
+
+See "Push notifications" in `docs/design.md`.
+
 ## JSON API
 
 All routes need `Authorization: Bearer <token>`.
@@ -982,6 +1023,8 @@ AUTOBAHN_ALLOWED_HOSTS=autobahn,autobahn.localdomain
 AUTOBAHN_METRICS_EXCLUDE_PROJECTS=KEY1,KEY2
 AUTOBAHN_UI_EXCLUDE_PROJECTS=KEY1,KEY2
 AUTOBAHN_RESEARCHER_URL=http://127.0.0.1:8095
+AUTOBAHN_NOTIFY_COMMAND=/usr/local/bin/autobahn-notify
+AUTOBAHN_PUBLIC_URL=https://autobahn.example
 ```
 
 `AUTOBAHN_ALLOWED_HOSTS` is the `--allowed-host` list above.
@@ -992,6 +1035,10 @@ it is the metrics list.
 `AUTOBAHN_RESEARCHER_URL` turns on the [research pages](#research-pages);
 leave the line out when there is no `researcher serve`, since an empty value
 stops the server from starting.
+`AUTOBAHN_NOTIFY_COMMAND`, `AUTOBAHN_NOTIFY_URL` and `AUTOBAHN_PUBLIC_URL` are
+the [push notification](#push-notifications) settings. The unit's sandbox
+applies to the notify command: keep it outside `/home`, and it can write only
+under `/var/lib/autobahn`.
 
 The server speaks plain HTTP. On `0.0.0.0`, bearer tokens cross the network
 in cleartext, so listen there only on a trusted LAN or put a TLS-terminating
