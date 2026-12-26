@@ -98,7 +98,7 @@ pub struct ProfileParams {
 /// Paths under `$HOME` that hold credentials, tokens, or a browser's
 /// cookies and saved logins: no read, no write. Not exhaustive; a tool
 /// that keeps a token elsewhere needs `[isolation] deny_read`.
-const HOME_SECRET_DIRS: &[&str] = &[
+pub(crate) const HOME_SECRET_DIRS: &[&str] = &[
     ".config/gcloud",
     ".aws",
     ".config/gh",
@@ -119,7 +119,7 @@ const HOME_SECRET_DIRS: &[&str] = &[
 ];
 
 /// Files under `$HOME` that hold credentials or tokens.
-const HOME_SECRET_FILES: &[&str] = &[
+pub(crate) const HOME_SECRET_FILES: &[&str] = &[
     ".cargo/credentials.toml",
     ".cargo/credentials",
     ".env",

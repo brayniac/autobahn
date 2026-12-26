@@ -73,6 +73,17 @@ autobahn-skills goes to 0.4.18.
   `/inbox/token` page keeps in the browser's local storage. `/t/{ref}`
   shows the task's questions and answers. The UI's own routes stay GET-only
   and the CSP is unchanged.
+- autobahn-client: `sandbox-run --spec <file> -- <program>`, the Linux
+  sandbox wrapper (AB-2516). It runs the program in a user, PID and mount
+  namespace with its own `/proc`, under a small init that forwards SIGTERM,
+  SIGINT and SIGHUP and whose exit ends everything the program started. The
+  program has no capabilities, `no_new_privs`, a seccomp filter denying
+  `keyctl`, `add_key` and `request_key`, and the Landlock ruleset from the
+  spec. It refuses with exit 125 on a kernel whose Landlock lacks any right
+  it handles (including `RESOLVE_UNIX`, so stock 6.12 kernels) or without
+  unprivileged user namespaces, and off Linux. The spec builder computes
+  reads as the complement of the isolation deny list. Dispatch does not use
+  it yet.
 - autobahn-server: `lead_demand`, MCP tool and `GET /api/lead_demand`,
   says whether a project needs a lead session now (AB-2511). It returns
   `needed`, the reasons (`review`, `group_decision`, `ready_dispatch`,
