@@ -3556,6 +3556,11 @@ pub(crate) async fn refuse_handoff_in_history(
 /// job on the same remote. Before a replace, `base` is pushed to
 /// `<side>-replaced`; if that fails, the tip goes to `side` instead. The
 /// returned code names the branch pushed to.
+///
+/// With `bundle` (a sandboxed job on Linux), the commit is taken out of the
+/// worktree as a bundle and the checks after the commit, the push and its
+/// `ls-remote` run in the supervisor's own repository
+/// ([`crate::push_repo`]), never in the worktree.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finish(
     worktree: &Path,
@@ -3567,6 +3572,7 @@ pub(crate) async fn finish(
     side: &str,
     push: bool,
     sandbox: Option<&str>,
+    bundle: Option<&crate::push_repo::BundlePush>,
     fhooks: &FinishHooks<'_>,
 ) -> std::result::Result<Pushed, FinishError> {
     let before = |err: anyhow::Error| FinishError {
@@ -3638,6 +3644,14 @@ pub(crate) async fn finish(
         .await
         .map_err(before)?;
     let tip = repo.head().await.map_err(before)?;
+    // From here on, git runs where the push runs from.
+    let repo = match bundle {
+        Some(b) => b
+            .load(&repo, &tip, base, &target.remote)
+            .await
+            .map_err(before)?,
+        None => repo,
+    };
     refuse_handoff_in_history(&repo, &target.remote, base, &tip)
         .await
         .map_err(before)?;

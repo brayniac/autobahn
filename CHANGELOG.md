@@ -106,6 +106,18 @@ autobahn-skills goes to 0.4.18.
   unprivileged user namespaces, and off Linux. The spec builder computes
   reads as the complement of the isolation deny list. Dispatch does not use
   it yet.
+- autobahn-client: a sandboxed job on Linux pushes its work through a
+  verified bundle, not from its clone (AB-2517). The supervisor makes a
+  bare repository of its own under `supervisors/<id>/push.git` before the
+  worker starts, with the push target's URLs and transport and hooks off.
+  After its commit, git in the job's tree writes `out.bundle` in the job
+  directory. The supervisor opens it without following a symlink, refuses
+  it unless it is a regular file of at most 4 GiB, and verifies it with
+  `git bundle unbundle` into that repository. The history check, the push
+  and `ls-remote` then run there, so no git command outside the sandbox
+  reads the clone's config or hooks. macOS keeps pushing from the clone.
+  Linux dispatch still refuses sandboxed jobs until AB-2518 wires in
+  `sandbox-run`.
 - autobahn-server: `lead_demand`, MCP tool and `GET /api/lead_demand`,
   says whether a project needs a lead session now (AB-2511). It returns
   `needed`, the reasons (`review`, `group_decision`, `ready_dispatch`,

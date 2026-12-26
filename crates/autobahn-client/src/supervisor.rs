@@ -45,6 +45,7 @@ use crate::procs::{self, ProcRead, SUPERVISOR_ENV};
 use crate::progress::{
     CLAUDE_STREAM_JSON, Deadline, Kind, PROGRESS_EVERY, Probe, ResultEvent, ResultWatch, TERM_GRACE,
 };
+use crate::push_repo::BundlePush;
 use crate::roles::JobAuth;
 use crate::shared_state::{self, Snapshot};
 use crate::tracker::{RetryPolicy, Tracker, is_refusal, is_unreachable};
@@ -162,6 +163,15 @@ pub struct Hooks {
     /// gateway's job-end call (`crate::gateway`). Debug builds only.
     #[serde(default)]
     pub gateway_try_ms: Option<u64>,
+    /// Push through a bundle and the supervisor's own repository
+    /// ([`crate::push_repo`]) as a sandboxed job on Linux does, for a job
+    /// with no sandbox. Debug builds only.
+    #[serde(default)]
+    pub bundle_push: bool,
+    /// With the bundle push, replace the bundle after git writes it:
+    /// `symlink`, `fifo` or `corrupt`. Debug builds only.
+    #[serde(default)]
+    pub bundle_tamper: Option<String>,
 }
 
 impl Hooks {
@@ -1142,17 +1152,24 @@ impl PushCheck {
 }
 
 /// Whether `<remote>/<remote_branch>` is at `commit`, retried after each of
-/// `delays` while `ls-remote` fails.
+/// `delays` while `ls-remote` fails. With `bundle`, `ls-remote` runs in the
+/// supervisor's own repository, not in the worktree.
 async fn check_pushed(
     worktree: &Path,
     hooks: &Path,
+    bundle: Option<&BundlePush>,
     target: &PushTarget,
     commit: &str,
     delays: &[Duration],
 ) -> PushCheck {
-    let repo = match Repo::open_job_tree(worktree).await {
-        Ok(r) => r.with_hooks_path(hooks.to_path_buf()),
-        Err(_) => return PushCheck::Failed,
+    let opened = match bundle {
+        Some(b) => b.repo().await,
+        None => Repo::open_job_tree(worktree)
+            .await
+            .map(|r| r.with_hooks_path(hooks.to_path_buf())),
+    };
+    let Ok(repo) = opened else {
+        return PushCheck::Failed;
     };
     let refname = format!("refs/heads/{}", target.remote_branch);
     let mut tries = 0;
@@ -1375,6 +1392,25 @@ impl Sup {
     /// The job's Seatbelt profile text, for a sandboxed job.
     fn profile(&self) -> Option<&str> {
         self.spec.sandbox.as_ref().map(|sb| sb.profile.as_str())
+    }
+
+    /// Where the job's bundle push reads and writes, when its work is
+    /// pushed through a bundle and the supervisor's own repository
+    /// ([`crate::push_repo`]): a sandboxed job on Linux, whose worker can
+    /// write its clone's config and hooks (Landlock cannot re-deny them), or
+    /// a test's job with [`Hooks::bundle_push`]. macOS pushes from the
+    /// clone, whose config and hooks the profile write-denies.
+    fn bundle_push(&self) -> Option<BundlePush> {
+        let sandboxed = cfg!(target_os = "linux") && self.spec.sandbox.is_some();
+        let test = cfg!(debug_assertions) && self.hooks.bundle_push;
+        if self.spec.no_push || !(sandboxed || test) {
+            return None;
+        }
+        let mut b = BundlePush::new(&self.spec.job_dir, &self.ctl, &self.spec.repo_root);
+        if cfg!(debug_assertions) {
+            b.tamper = self.hooks.bundle_tamper.clone();
+        }
+        Some(b)
     }
 
     fn hooks_dir(&self) -> PathBuf {
@@ -2709,6 +2745,17 @@ async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
             &autobahn_types::redact_repo_url(&url),
             &spec.push,
         )?;
+    }
+    // The supervisor's own repository for the bundle push, with the push
+    // target read above, before the worker can change the job's config.
+    if let Some(b) = sup.bundle_push() {
+        let common = repo
+            .git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .await?;
+        let objects = Path::new(common.trim()).join("objects");
+        crate::push_repo::create(&job_repo, &objects, &b.bare, &spec.remote, &push_target)
+            .await
+            .context("could not make the job's push repository")?;
     }
     let base_commit = job_repo.head().await?;
     let (default_branch_commit, default_branch_warning) = if sup.st().group.is_some()
@@ -4138,7 +4185,17 @@ async fn push_side_branch(
         .await
         .map_err(|e| (None, e))?;
     let tip = repo.head().await.map_err(|e| (None, e))?;
-    dispatch::refuse_handoff_in_history(&repo, &target.remote, &sup.st().job.base_commit, &tip)
+    let base = sup.st().job.base_commit;
+    // With the bundle push, git runs in the supervisor's own repository
+    // from here on, never in the worktree.
+    let repo = match sup.bundle_push() {
+        Some(b) => b
+            .load(&repo, &tip, &base, &target.remote)
+            .await
+            .map_err(|e| (Some(tip.clone()), e))?,
+        None => repo,
+    };
+    dispatch::refuse_handoff_in_history(&repo, &target.remote, &base, &tip)
         .await
         .map_err(|e| (Some(tip.clone()), e))?;
     dispatch::check_remote_unchanged(&repo, target)
@@ -4681,6 +4738,7 @@ async fn finish_job(
                 &side_branch_name(&target, &sup.id),
                 !sup.spec.no_push,
                 sup.spec.sandbox.as_ref().map(|s| s.profile.as_str()),
+                sup.bundle_push().as_ref(),
                 &fhooks,
             )
             .await
@@ -4904,6 +4962,7 @@ async fn fallback(
             let c = check_pushed(
                 sup.worktree(),
                 &sup.hooks_dir(),
+                sup.bundle_push().as_ref(),
                 &target,
                 tip,
                 &sup.spec.retry_delays(),
@@ -5117,6 +5176,9 @@ async fn job_end_cleanup(sup: &Sup) -> Vec<String> {
     if let Some(sb) = &sup.spec.sandbox {
         notes.extend(crate::sandbox::refusals_warning(&sup.ctl));
         notes.extend(crate::sandbox::cleanup_job(sb));
+    }
+    if let Some(b) = sup.bundle_push() {
+        notes.extend(b.cleanup());
     }
     let freed: u64 = items
         .iter()
@@ -6537,9 +6599,11 @@ async fn recovery_handoff(
             ..task_target.clone()
         };
         let mut t = task_target;
+        let bundle = sup.bundle_push();
         let mut c = check_pushed(
             sup.worktree(),
             &sup.hooks_dir(),
+            bundle.as_ref(),
             t,
             h,
             &sup.spec.retry_delays(),
@@ -6549,6 +6613,7 @@ async fn recovery_handoff(
             && check_pushed(
                 sup.worktree(),
                 &sup.hooks_dir(),
+                bundle.as_ref(),
                 &side,
                 h,
                 &sup.spec.retry_delays(),
