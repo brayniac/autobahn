@@ -795,7 +795,9 @@ pub fn prepare_job(input: &JobInput) -> Result<Prepared> {
 
     // Refusal shims.
     let sock = dir.join(REFUSAL_SOCKET);
-    if sock.as_os_str().len() >= 104 {
+    // `sun_path` holds 104 bytes on macOS and 108 on Linux, with the NUL.
+    let max = if linux { 108 } else { 104 };
+    if sock.as_os_str().len() >= max {
         warnings.push(format!(
             "the refusal socket path {} is too long for a unix socket; refused commands are \
              not logged",

@@ -186,11 +186,17 @@ impl BundlePush {
         if !base.is_empty() {
             args.push(&not_base);
         }
-        let made = job.git(&args).await;
+        let mut made = job.git(&args).await;
+        if cfg!(debug_assertions) && made.is_ok() && self.tamper.as_deref() == Some("other-commit")
+        {
+            // A worker that swaps in a valid bundle of another commit, as
+            // it could between git's write and the supervisor's copy.
+            made = swap_in_other_commit(job, tip, &args).await;
+        }
         let _ = job.git(&["update-ref", "-d", JOB_TIP_REF]).await;
         made.context("git bundle create failed in the job's tree")?;
         if cfg!(debug_assertions)
-            && let Some(how) = &self.tamper
+            && let Some(how) = self.tamper.as_deref().filter(|h| *h != "other-commit")
         {
             tamper(&self.bundle, how)?;
         }
@@ -373,6 +379,21 @@ fn copy_bundle_capped(from: &Path, to: &Path, cap: u64) -> Result<()> {
 }
 
 /// Debug builds only: replace the bundle at `path` as a worker could.
+/// Debug builds only (the `other-commit` tamper): rewrite the bundle with
+/// `args` after pointing [`JOB_TIP_REF`] at a new commit on `tip`, so the
+/// bundle verifies and names a commit other than the one made.
+async fn swap_in_other_commit(job: &Repo, tip: &str, args: &[&str]) -> Result<String> {
+    let tree = format!("{tip}^{{tree}}");
+    let other = job
+        .git(&["commit-tree", &tree, "-p", tip, "-m", "swapped in"])
+        .await?;
+    job.git(&["update-ref", JOB_TIP_REF, other.trim()]).await?;
+    if let Some(bundle) = args.get(3) {
+        let _ = std::fs::remove_file(bundle);
+    }
+    job.git(args).await
+}
+
 fn tamper(path: &Path, how: &str) -> Result<()> {
     match how {
         "symlink" => {
