@@ -1911,9 +1911,9 @@ autobahn-client id; until the client registry (AB-2531) it is checked for
 form only.
 
 Response: `{project, needed, reasons, oldest_since, lead_lease,
-last_release, expired_lease?, last_end?, client_questions}`. Each reason is `{kind, task, group?,
-question?, since}`, `since` being
-when it became true as near as the tables record it. Reasons are ordered by
+last_release, expired_lease?, last_end?, client_questions}`. Each reason
+is `{kind, task, group?, question?, since}`, `since` being when it became
+true as near as the tables record it. Reasons are ordered by
 kind as listed below, then oldest `since` first, then task. `oldest_since`
 is the earliest `since`, or null. `lead_lease` is the live unscoped lease or
 launch reservation and `last_release` its last release, both from

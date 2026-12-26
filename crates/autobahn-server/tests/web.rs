@@ -5309,6 +5309,32 @@ async fn inbox_leads_show_an_unswept_expired_lease_as_expired() {
     assert_eq!(docs["last_end"]["kind"], "expired");
     assert_eq!(docs["last_end"]["session"], "docs-lead");
     assert_eq!(docs["last_end"]["at"], "2026-12-25T00:30:00Z");
+
+    // DOCS's newer expiry event must not leak into QUIET's row: QUIET's
+    // own end stays its clean release (pins last_expiry's project filter).
+    let quiet = lead_of(&data, "QUIET");
+    assert_eq!(quiet["last_end"]["kind"], "released", "{quiet}");
+}
+
+#[tokio::test]
+async fn an_expired_lease_with_demand_reads_as_needed() {
+    let w = lead_world().await;
+    let alice = w.svc.authenticate(&w.token).await.unwrap();
+    task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "DOCS".into(),
+            title: "review me".into(),
+            state: Some(TaskState::Review),
+            ..Default::default()
+        },
+    )
+    .await;
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    let docs = lead_of(&data, "DOCS");
+    assert_eq!(docs["status"], "needed", "{docs}");
+    assert_eq!(docs["expired_lease"]["session"], "docs-lead");
 }
 
 #[tokio::test]
