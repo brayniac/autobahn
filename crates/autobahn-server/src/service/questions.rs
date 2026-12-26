@@ -2,8 +2,9 @@
 //! for the owner, answered in the web inbox or over MCP.
 //!
 //! - `ask_owner` creates a question (2-8 options, a recommendation), adds
-//!   the `needs-owner` label to the task when it is missing and records
-//!   `owner_question_asked`. The same open question text on the same task
+//!   the `needs-owner` label to the task when it is missing, records
+//!   `owner_question_asked` and queues a push notification
+//!   (`super::notifications`). The same open question text on the same task
 //!   returns the existing question, so a respawned lead does not ask twice.
 //! - `answer_question` is open only to a human actor with access to the
 //!   project, so an agent cannot answer its own question. It records
@@ -26,6 +27,7 @@ use serde_json::json;
 use sqlx::SqliteConnection;
 
 use super::leads::normalize_client;
+use super::notifications::QueuedQuestion;
 use super::tasks::find_task;
 use super::{EventScope, Service, new_id};
 use crate::error::{Error, Result};
@@ -528,12 +530,13 @@ impl Service {
         .await?;
         let now = self.clock.now();
         let options = serde_json::to_string(&c.options).expect("options serialize");
+        let row_id = new_id();
         sqlx::query(
             "INSERT INTO owner_questions (id, task_id, number, asked_by, asked_session, \
              question, context, options, recommendation, allow_other, applied_by, client_id, \
              created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
-        .bind(new_id())
+        .bind(&row_id)
         .bind(&t.id)
         .bind(number)
         .bind(&actor.id)
@@ -557,6 +560,27 @@ impl Service {
                 .rows_affected()
                 > 0;
         let id = question_id(&t.reference, number);
+        let notification = self
+            .queue_question_notification(
+                &mut tx,
+                QueuedQuestion {
+                    question_row_id: &row_id,
+                    project_id: &t.project_id,
+                    project_key: &t.project,
+                    task_id: &t.id,
+                    task_ref: &t.reference,
+                    task_title: &t.title,
+                    id: &id,
+                    question: &c.question,
+                    options: c
+                        .options
+                        .iter()
+                        .map(|o| format!("{}: {}", o.id, o.label))
+                        .collect(),
+                    recommendation: &c.recommendation,
+                },
+            )
+            .await?;
         self.record(
             &mut tx,
             Some(actor),
@@ -570,6 +594,7 @@ impl Service {
                 "client": c.client,
                 "session": c.session,
                 "label_added": label_added,
+                "notification": notification,
             }),
         )
         .await?;

@@ -14,7 +14,12 @@ unstructured: Array<InboxUnstructured>, items: Array<InboxItem>,
 /**
  * Projects with open research flags, by key.
  */
-flags: Array<InboxFlags>, };
+flags: Array<InboxFlags>, 
+/**
+ * Push notifications that failed their last retry in the last
+ * [`super::FAILED_NOTIFICATION_DAYS`] days, newest first.
+ */
+notifications: Array<InboxNotification>, };
 
 export type InboxQuestion = { 
 /**
@@ -90,6 +95,44 @@ reference: string,
  * The project key.
  */
 project: string, title: string, };
+
+export type InboxNotification = { 
+/**
+ * The notification's id.
+ */
+id: string, 
+/**
+ * `owner_question` or `lead_alert`.
+ */
+kind: string, 
+/**
+ * The project key.
+ */
+project: string, 
+/**
+ * The task's reference, `KEY-N`, if any.
+ */
+task: string | null, 
+/**
+ * The question ids it carried, `KEY-N#qM`, or the alert's text.
+ */
+about: string, 
+/**
+ * Delivery attempts made.
+ */
+attempts: number, 
+/**
+ * The last attempt's error.
+ */
+error: string, 
+/**
+ * When it failed, formatted by `ts::fmt` (UTC).
+ */
+failed: string, 
+/**
+ * `rel_age` of `failed`.
+ */
+failed_age: string, };
 
 export type InboxTokenData = Record<symbol, never>;
 

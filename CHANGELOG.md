@@ -9,7 +9,8 @@ package when that version is new.
 
 Worker isolation (AB-87), off by default, a lead lease per project (AB-2510),
 `lead_demand` (AB-2511), structured owner questions answered from the web
-inbox (AB-2529), the gateway's job-end call (AB-2347), and an option for
+inbox (AB-2529) with push notifications by command or URL (AB-2530), the
+gateway's job-end call (AB-2347), and an option for
 researcher to judge only the papers in each profile's categories (AB-2348).
 autobahn-skills goes to 0.4.18.
 
@@ -17,16 +18,21 @@ autobahn-skills goes to 0.4.18.
 
 - Back up the server's database first, with the backup snippet under
   "Upgrading from 0.1.25" below and `v=0.1.35`. This release adds migrations
-  0028 (table `lead_leases`) and 0029 (table `owner_questions` and column
-  `tokens.kind`), so a 0.1.35 `autobahn-server` refuses the migrated
-  database. To go back without losing what was written since the upgrade,
-  stop the service, run this on the database as root with sqlite3, and
-  install 0.1.35. Lead leases, last releases, owner questions and answer
-  tokens are lost; the `lead_*` and `owner_*` events stay. The answer tokens
-  are deleted first because 0.1.35 would accept them as full tokens.
+  0028 (table `lead_leases`), 0029 (table `owner_questions` and column
+  `tokens.kind`) and 0030 (table `notifications`), so a 0.1.35
+  `autobahn-server` refuses the migrated database. To go back without losing
+  what was written since the upgrade, stop the service, run this on the
+  database as root with sqlite3, and install 0.1.35. Lead leases, last
+  releases, owner questions, answer tokens and notifications are lost; the
+  `lead_*` and `owner_*` events stay. The answer tokens are deleted first
+  because 0.1.35 would accept them as full tokens.
 
   ```sql
   BEGIN;
+  DROP INDEX notifications_project;
+  DROP INDEX notifications_due;
+  DROP TABLE notifications;
+  DELETE FROM _sqlx_migrations WHERE version = 30;
   DELETE FROM tokens WHERE kind IS NOT NULL;
   ALTER TABLE tokens DROP COLUMN kind;
   DROP INDEX owner_questions_state;
@@ -73,6 +79,22 @@ autobahn-skills goes to 0.4.18.
   `/inbox/token` page keeps in the browser's local storage. `/t/{ref}`
   shows the task's questions and answers. The UI's own routes stay GET-only
   and the CSP is unchanged.
+- autobahn-server: push notifications for owner questions (AB-2530). `serve`
+  gains `--notify-command PROGRAM` (`AUTOBAHN_NOTIFY_COMMAND`), run with no
+  shell and no arguments with the notification as JSON on stdin and a 10 s
+  timeout, exit 0 meaning sent; `--notify-url URL` (`AUTOBAHN_NOTIFY_URL`),
+  POSTed the JSON, 2xx meaning sent; `--public-url URL`
+  (`AUTOBAHN_PUBLIC_URL`), the base for the links; and `--notify-payload
+  full|minimal` (`AUTOBAHN_NOTIFY_PAYLOAD`). The full payload has the task
+  title and each question's first 200 characters, option labels and
+  recommendation, never its context; minimal has kind, project, task and
+  url only. Questions on one project within 2 minutes go out as one
+  notification, 2 minutes after the first. Delivery runs in the 60 s
+  background loop from the new `notifications` table (migration 0030), so a
+  restart loses nothing; a failure is retried after 1, 5 and 30 minutes,
+  then marked failed and listed under "Failed notifications" on `/inbox`
+  (`/inbox.json`: `notifications`). With neither flag set, notifications are
+  recorded only. The packaged unit's sandbox applies to the command.
 - autobahn-client: `sandbox-run --spec <file> -- <program>`, the Linux
   sandbox wrapper (AB-2516). It runs the program in a user, PID and mount
   namespace with its own `/proc`, under a small init that forwards SIGTERM,
@@ -155,6 +177,13 @@ autobahn-skills goes to 0.4.18.
   worker never started normally sends nothing. A 404 is
   ignored; any other failure, after up to 3 tries of 3 s, is a job warning
   and does not change the job's outcome (AB-2347).
+- researcher: `researcher-mirror.service` and `researcher-mirror.timer` run
+  `mirror index` and `mirror fetch --jobs 2` daily at 06:00 UTC through a new
+  `mirror.sh`, so the PDF mirror no longer depends on a hand run on the
+  machine that holds the database. The root is `RESEARCHER_MIRROR` in
+  `/etc/researcher/mirror.env`; a root without its `.researcher-mirror` file
+  (an unmounted share) fails the run. The timer is installed disabled
+  (AB-2544).
 - autobahn-skills 0.4.18: the delegate skill says what a dispatched worker
   can reach with `[isolation]` off and on (AB-87).
 - researcher: `profile_categories = true` under `[judge]` in an instance's

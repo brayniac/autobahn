@@ -436,6 +436,10 @@ both in parallel and degrade gracefully when talking to an older `researcher`.
     }
   }
   ```
+- **Mirror runs**: `researcher-mirror.service` (daily at 06:00 UTC, running
+  `mirror index` then `mirror fetch --jobs 2` through `mirror.sh`) records a
+  `kind = 'mirror'` row per command, which `recent` and the `mirror` summary's
+  `last_run_at` show. See the README's Debian package section.
 - **Stale crashed runs and URL hygiene**: if a `judge` or `daily` process is
   killed with `SIGKILL` before recording `finished_at`, `/api/v1/runs` treats
   an unfinished row whose `updated_at` is older than a staleness threshold

@@ -1,0 +1,14 @@
+[Unit]
+Description=Start researcher-mirror.service every day at 06:00 UTC
+Documentation=https://github.com/brayniac/autobahn/tree/main/crates/researcher
+
+[Timer]
+# Away from the daily run (14:00 UTC) and the backup (10:12 UTC).
+OnCalendar=*-*-* 06:00:00 UTC
+# A start missed while the machine was off runs at the next boot.
+Persistent=true
+
+# The package installs this timer disabled: systemctl enable --now
+# researcher-mirror.timer starts the schedule.
+[Install]
+WantedBy=timers.target

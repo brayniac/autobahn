@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import Inbox from "../src/pages/Inbox.svelte";
 import type { InboxData } from "../src/lib/types/api";
 
-const EMPTY = { questions: [], unstructured: [] };
+const EMPTY = { questions: [], unstructured: [], notifications: [] };
 
 const DATA: InboxData = {
   ...EMPTY,
@@ -86,5 +86,44 @@ describe("Inbox", () => {
     for (const name of ["Projects", "Inbox", "Activity", "Usage"]) {
       expect(screen.getByRole("link", { name })).toBeTruthy();
     }
+  });
+  it("lists failed notifications only when there are some", () => {
+    const { container, unmount } = render(Inbox, {
+      data: { ...EMPTY, items: [], flags: [] },
+    });
+    expect(screen.queryByText("Failed notifications")).toBeNull();
+    unmount();
+    render(Inbox, {
+      data: {
+        ...EMPTY,
+        items: [],
+        flags: [],
+        notifications: [
+          {
+            id: "n1",
+            kind: "owner_question",
+            project: "WEB",
+            task: "WEB-3",
+            about: "WEB-3#q1, WEB-4#q1",
+            attempts: 4,
+            error: "command: notify exited with exit status: 3",
+            failed: "2026-12-25T00:38:00Z",
+            failed_age: "5 minutes ago",
+          },
+        ],
+      },
+    });
+    expect(screen.getByText("Failed notifications")).toBeTruthy();
+    const rows = document.querySelectorAll("table.notifications tbody tr");
+    expect(rows).toHaveLength(1);
+    expect(rows[0].textContent).toContain("WEB-3#q1, WEB-4#q1");
+    expect(rows[0].textContent).toContain("exit status: 3");
+    expect(
+      screen.getByRole("link", { name: "WEB-3" }).getAttribute("href"),
+    ).toBe("/t/WEB-3");
+    expect(screen.getByText("5 minutes ago").getAttribute("title")).toBe(
+      "2026-12-25T00:38:00Z",
+    );
+    expect(container).toBeTruthy();
   });
 });

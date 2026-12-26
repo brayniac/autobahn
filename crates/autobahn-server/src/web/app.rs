@@ -112,8 +112,9 @@ pub(super) fn shell<T: Serialize>(
 
 /// `/inbox` and `/inbox.json`: the open owner questions, newest first; the
 /// tasks labelled `needs-owner` with no open question; the proposed tasks of
-/// every project the UI shows, newest first, research flags left out; and
-/// the open research flags as one row per project.
+/// every project the UI shows, newest first, research flags left out; the
+/// open research flags as one row per project; and the push notifications
+/// that failed in the last week.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct InboxData {
@@ -125,6 +126,34 @@ pub(super) struct InboxData {
     pub items: Vec<InboxItem>,
     /// Projects with open research flags, by key.
     pub flags: Vec<InboxFlags>,
+    /// Push notifications that failed their last retry in the last
+    /// [`super::FAILED_NOTIFICATION_DAYS`] days, newest first.
+    pub notifications: Vec<InboxNotification>,
+}
+
+/// A push notification (owner question or lead alert) whose delivery
+/// failed after its last retry.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct InboxNotification {
+    /// The notification's id.
+    pub id: String,
+    /// `owner_question` or `lead_alert`.
+    pub kind: String,
+    /// The project key.
+    pub project: String,
+    /// The task's reference, `KEY-N`, if any.
+    pub task: Option<String>,
+    /// The question ids it carried, `KEY-N#qM`, or the alert's text.
+    pub about: String,
+    /// Delivery attempts made.
+    pub attempts: i64,
+    /// The last attempt's error.
+    pub error: String,
+    /// When it failed, formatted by `ts::fmt` (UTC).
+    pub failed: String,
+    /// `rel_age` of `failed`.
+    pub failed_age: String,
 }
 
 /// One open owner question on the inbox, answered with the form the page
@@ -1101,6 +1130,7 @@ mod tests {
             InboxQuestion::decl(&cfg),
             InboxOption::decl(&cfg),
             InboxUnstructured::decl(&cfg),
+            InboxNotification::decl(&cfg),
             InboxTokenData::decl(&cfg),
             InboxItem::decl(&cfg),
             InboxFlags::decl(&cfg),
@@ -1231,6 +1261,7 @@ mod tests {
                 excerpt: String::new(),
             }],
             flags: vec![],
+            notifications: vec![],
         };
         let Html(body) = shell("inbox.html", &data, false).unwrap();
         assert!(!body.contains(DATA_MARKER), "{body}");
