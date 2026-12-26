@@ -1630,6 +1630,7 @@ async fn set_project_repo(s: &Setup, url: &Path) {
             None,
             Some(url.to_str().unwrap()),
             None,
+            None,
         )
         .await
         .unwrap();

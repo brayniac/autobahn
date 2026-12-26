@@ -1329,6 +1329,7 @@ async fn pickup_without_a_handoff_leaves_a_clone_of_another_repository_alone() {
             None,
             Some("https://example.invalid/other.git"),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1366,7 +1367,7 @@ async fn pickup_without_a_handoff_uses_the_remote_of_the_projects_repository() {
     );
     let origin = git(&s.bob_dir, &["remote", "get-url", "origin"]);
     s.svc
-        .update_project(&admin, "WEB", None, None, None, Some(&origin), None)
+        .update_project(&admin, "WEB", None, None, None, Some(&origin), None, None)
         .await
         .unwrap();
     let p = bob_pickup(&s).await;

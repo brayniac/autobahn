@@ -485,7 +485,7 @@ async fn a_changed_project_repo_replaces_the_journal() {
     git(&w.checkout, &["remote", "add", "other", url]);
     let user = w.svc.human_actor("alice").await.unwrap();
     w.svc
-        .update_project(&user, "WEB", None, None, None, Some(url), None)
+        .update_project(&user, "WEB", None, None, None, Some(url), None, None)
         .await
         .unwrap();
     let r = w.sync().await.unwrap();

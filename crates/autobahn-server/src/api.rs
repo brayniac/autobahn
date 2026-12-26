@@ -749,6 +749,15 @@ async fn catch_up(
     Ok(Json(svc.catch_up(&a, &query).await?))
 }
 
+async fn register_client(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(id): Path<String>,
+    Json(body): Json<crate::service::clients::NewClientRegistration>,
+) -> Result<Json<crate::service::clients::ClientInfo>> {
+    Ok(Json(svc.register_client(&a, &id, &body).await?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,13 +771,4 @@ mod tests {
         h.insert("host", HeaderValue::from_static("127.0.0.1:7400"));
         assert!(host_allowed(&h, &[]));
     }
-}
-
-async fn register_client(
-    State(svc): State<Service>,
-    axum::Extension(a): Me,
-    Path(id): Path<String>,
-    Json(body): Json<crate::service::clients::NewClientRegistration>,
-) -> Result<Json<crate::service::clients::ClientInfo>> {
-    Ok(Json(svc.register_client(&a, &id, &body).await?))
 }
