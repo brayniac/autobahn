@@ -886,3 +886,38 @@ fn roles_are_set_at_token_create_and_by_actor_role() {
         &["actor-intake", "brian", "--agent", "integrator", "trusted"],
     ));
 }
+
+/// `token-create --answer` issues an answer token for the user's human
+/// actor (AB-2529); it refuses `--agent` and the actor settings.
+#[tokio::test]
+async fn token_create_answer_issues_an_answer_token() {
+    use autobahn_server::service::Service;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("autobahn.db");
+    stdout(&run(&db, &["user-add", "brian", "--name", "Brian"]));
+    let out = run(
+        &db,
+        &["token-create", "brian", "--answer", "--label", "phone"],
+    );
+    let token = stdout(&out).trim().to_string();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("answer token for brian"), "{err}");
+    for extra in [["--agent", "pi"], ["--role", "lead"]] {
+        let o = run(
+            &db,
+            &["token-create", "brian", "--answer", extra[0], extra[1]],
+        );
+        assert!(!o.status.success(), "{extra:?}");
+    }
+    let o = run(&db, &["token-create", "brian", "--answer", "--held"]);
+    assert!(!o.status.success());
+    let svc = Service::open(&format!("sqlite://{}", db.display()))
+        .await
+        .unwrap();
+    let a = svc.authenticate(&token).await.unwrap();
+    assert!(a.answer_only);
+    assert_eq!(a.kind, "human");
+    // The user's own full token is not an answer token.
+    let (_, full) = svc.create_token("brian", None, "").await.unwrap();
+    assert!(!svc.authenticate(&full).await.unwrap().answer_only);
+}

@@ -110,16 +110,86 @@ pub(super) fn shell<T: Serialize>(
 
 // ---- Page data ------------------------------------------------------------
 
-/// `/inbox` and `/inbox.json`: the proposed tasks of every project the UI
-/// shows, newest first, research flags left out; and the open research
-/// flags as one row per project.
+/// `/inbox` and `/inbox.json`: the open owner questions, newest first; the
+/// tasks labelled `needs-owner` with no open question; the proposed tasks of
+/// every project the UI shows, newest first, research flags left out; and
+/// the open research flags as one row per project.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct InboxData {
+    /// Open owner questions (ask_owner), newest first.
+    pub questions: Vec<InboxQuestion>,
+    /// Open tasks labelled `needs-owner` with no open question: a question
+    /// written in the task body, answered by editing the task.
+    pub unstructured: Vec<InboxUnstructured>,
     pub items: Vec<InboxItem>,
     /// Projects with open research flags, by key.
     pub flags: Vec<InboxFlags>,
 }
+
+/// One open owner question on the inbox, answered with the form the page
+/// posts to `POST /api/questions/<id>/answer` with an answer token.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct InboxQuestion {
+    /// The question's id, `KEY-N#qM`.
+    pub id: String,
+    /// The card's element id and URL fragment, `KEY-N-qM`.
+    pub anchor: String,
+    /// The task's reference, `KEY-N`.
+    pub task: String,
+    /// The project key.
+    pub project: String,
+    /// The task's title.
+    pub title: String,
+    /// The question, rendered from markdown by `markdown::render`, which
+    /// escapes raw HTML; the page inserts it with `{@html}`.
+    pub question_html: String,
+    /// The context, rendered the same way, if any.
+    pub context_html: Option<String>,
+    pub options: Vec<InboxOption>,
+    /// The recommended option's id.
+    pub recommendation: String,
+    /// Whether "other" with a note is accepted.
+    pub allow_other: bool,
+    /// The asking actor, `user/agent`.
+    pub asked_by: String,
+    /// When it was asked, formatted by `ts::fmt` (UTC).
+    pub asked: String,
+    /// `rel_age` of `asked`.
+    pub asked_age: String,
+    /// True when the asking client, not a lead, applies the answer.
+    pub client_applied: bool,
+}
+
+/// One choice of an inbox question.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct InboxOption {
+    pub id: String,
+    pub label: String,
+    /// The detail, rendered like `question_html`, if any.
+    pub detail_html: Option<String>,
+    /// Whether this is the question's recommendation.
+    pub recommended: bool,
+}
+
+/// A task labelled `needs-owner` with no open structured question.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct InboxUnstructured {
+    /// The task's reference, `KEY-N`.
+    pub reference: String,
+    /// The project key.
+    pub project: String,
+    pub title: String,
+}
+
+/// `/inbox/token`: the page that keeps an answer token in the browser's
+/// `localStorage`. It has no data from the server.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct InboxTokenData {}
 
 /// One project's open research flags on the inbox.
 #[derive(Serialize)]
@@ -1028,6 +1098,10 @@ mod tests {
         let cfg = ts_rs::Config::new().with_large_int("number");
         let decls = [
             InboxData::decl(&cfg),
+            InboxQuestion::decl(&cfg),
+            InboxOption::decl(&cfg),
+            InboxUnstructured::decl(&cfg),
+            InboxTokenData::decl(&cfg),
             InboxItem::decl(&cfg),
             InboxFlags::decl(&cfg),
             ActivityData::decl(&cfg),
@@ -1146,6 +1220,8 @@ mod tests {
     #[test]
     fn the_shell_escapes_the_data_and_fills_the_marker() {
         let data = InboxData {
+            questions: vec![],
+            unstructured: vec![],
             items: vec![InboxItem {
                 reference: "WEB-1".into(),
                 project: "WEB".into(),

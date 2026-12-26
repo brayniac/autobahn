@@ -1,11 +1,97 @@
 // Generated from crates/autobahn-server/src/web/app.rs by ts-rs. Do not edit.
 // Regenerate: UPDATE_TS_BINDINGS=1 cargo test -p autobahn-server --lib ts_bindings
 
-export type InboxData = { items: Array<InboxItem>, 
+export type InboxData = { 
+/**
+ * Open owner questions (ask_owner), newest first.
+ */
+questions: Array<InboxQuestion>, 
+/**
+ * Open tasks labelled `needs-owner` with no open question: a question
+ * written in the task body, answered by editing the task.
+ */
+unstructured: Array<InboxUnstructured>, items: Array<InboxItem>, 
 /**
  * Projects with open research flags, by key.
  */
 flags: Array<InboxFlags>, };
+
+export type InboxQuestion = { 
+/**
+ * The question's id, `KEY-N#qM`.
+ */
+id: string, 
+/**
+ * The card's element id and URL fragment, `KEY-N-qM`.
+ */
+anchor: string, 
+/**
+ * The task's reference, `KEY-N`.
+ */
+task: string, 
+/**
+ * The project key.
+ */
+project: string, 
+/**
+ * The task's title.
+ */
+title: string, 
+/**
+ * The question, rendered from markdown by `markdown::render`, which
+ * escapes raw HTML; the page inserts it with `{@html}`.
+ */
+question_html: string, 
+/**
+ * The context, rendered the same way, if any.
+ */
+context_html: string | null, options: Array<InboxOption>, 
+/**
+ * The recommended option's id.
+ */
+recommendation: string, 
+/**
+ * Whether "other" with a note is accepted.
+ */
+allow_other: boolean, 
+/**
+ * The asking actor, `user/agent`.
+ */
+asked_by: string, 
+/**
+ * When it was asked, formatted by `ts::fmt` (UTC).
+ */
+asked: string, 
+/**
+ * `rel_age` of `asked`.
+ */
+asked_age: string, 
+/**
+ * True when the asking client, not a lead, applies the answer.
+ */
+client_applied: boolean, };
+
+export type InboxOption = { id: string, label: string, 
+/**
+ * The detail, rendered like `question_html`, if any.
+ */
+detail_html: string | null, 
+/**
+ * Whether this is the question's recommendation.
+ */
+recommended: boolean, };
+
+export type InboxUnstructured = { 
+/**
+ * The task's reference, `KEY-N`.
+ */
+reference: string, 
+/**
+ * The project key.
+ */
+project: string, title: string, };
+
+export type InboxTokenData = Record<symbol, never>;
 
 export type InboxItem = { 
 /**

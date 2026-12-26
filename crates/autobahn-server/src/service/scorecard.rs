@@ -223,7 +223,7 @@ impl Group {
         (kind_source, kind, worker, model): (KindSource, String, Option<String>, Option<String>),
     ) -> ScorecardRow {
         self.durations.sort_unstable();
-        let per = |n: f64, d: usize| (d > 0).then(|| n / d as f64);
+        let per = |n: f64, d: usize| (d > 0).then_some(n / d as f64);
         let day = |ms: i64| day_string(ms.div_euclid(DAY_MS));
         ScorecardRow {
             kind,

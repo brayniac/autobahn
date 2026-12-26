@@ -1,9 +1,11 @@
 //! HTTP server: bearer-token auth, the MCP endpoint at `/mcp`, a JSON API at
 //! `/api`, and the read-only web UI ([`crate::web`]) at `/`, `/p`, `/t`,
-//! `/d`, `/inbox` and `/activity`. The JSON API is read-only, except two
-//! routes autobahn-client uses: `POST /api/attempts`, to record a worker run
-//! (too large for an MCP call, with its trajectory), and
-//! `POST /api/projects/{key}/journal`, to sync a repository's journal.
+//! `/d`, `/inbox` and `/activity`. The JSON API is mostly read-only; its
+//! writes are `POST /api/attempts`, to record a worker run (too large for an
+//! MCP call, with its trajectory), `POST /api/projects/{key}/journal`, to
+//! sync a repository's journal, the lead lease routes, and the owner
+//! question routes, which the web inbox's answer form posts to with an
+//! answer token.
 
 use std::sync::Arc;
 
@@ -26,6 +28,7 @@ use crate::model::{
 };
 use crate::service::accounting::{AttemptUsage, ProjectUsage, TaskUsage, UsageByDay};
 use crate::service::leads::{LeadClaim, LeadLease, LeadRelease, NewLeadClaim, NewLeadRelease};
+use crate::service::questions::{AskedQuestion, NewAnswer, NewQuestion, OwnerQuestion};
 use crate::service::{DocScope, MemoryContextQuery, Service, TaskFilter};
 
 /// Request body limit for `POST /api/attempts`: the largest trajectory,
@@ -88,6 +91,11 @@ pub fn router(svc: Service, config: Config) -> Router {
         .route("/tasks", get(tasks))
         .route("/tasks/{reference}", get(task))
         .route("/tasks/{reference}/handoffs", get(handoffs))
+        .route("/tasks/{reference}/questions", post(ask_owner))
+        .route("/questions/{id}", get(get_question))
+        .route("/questions/{id}/answer", post(answer_question))
+        .route("/questions/{id}/apply", post(apply_answer))
+        .route("/questions/{id}/withdraw", post(withdraw_question))
         .route("/tasks/{reference}/usage", get(task_usage))
         .route("/projects/{key}/usage", get(project_usage))
         .route("/projects/{key}/usage/daily", get(usage_by_day))
@@ -149,12 +157,32 @@ async fn authenticate(
         .ok_or(Error::Unauthorized)?;
     let actor = svc.authenticate(token.trim()).await?;
     // The long-lived token of a role that runs jobs may call three MCP tools,
-    // which `Mcp::call_tool` checks, and `/api/me`.
-    if !matches!(req.uri().path(), "/api/me" | "/mcp" | "/mcp/") {
+    // which `Mcp::call_tool` checks, and `/api/me`. An answer token may call
+    // the MCP tools `Mcp::call_tool` lets it, `/api/me`, and read and answer
+    // a question.
+    let path = req.uri().path();
+    let mcp_or_me = matches!(path, "/api/me" | "/mcp" | "/mcp/");
+    if !mcp_or_me {
         actor.refuse_only_mints()?;
+        if !answer_token_route(req.method(), path) {
+            actor.refuse_answer_only()?;
+        }
     }
     req.extensions_mut().insert(actor);
     Ok(next.run(req).await)
+}
+
+/// Whether an answer token may call `method path`, besides `/api/me` and
+/// `/mcp`: `GET /api/questions/{id}` and `POST /api/questions/{id}/answer`.
+fn answer_token_route(method: &axum::http::Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/questions/") else {
+        return false;
+    };
+    match rest.split_once('/') {
+        None => method == axum::http::Method::GET && !rest.is_empty(),
+        Some((id, "answer")) => method == axum::http::Method::POST && !id.is_empty(),
+        Some(_) => false,
+    }
 }
 
 /// Normalise metrics exclusion entries, from `--metrics-exclude-project` and
@@ -441,6 +469,66 @@ async fn release_lead(
     Json(body): Json<NewLeadRelease>,
 ) -> Result<Json<LeadRelease>> {
     Ok(Json(svc.release_lead(&a, &key, &body).await?))
+}
+
+async fn ask_owner(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(reference): Path<String>,
+    Json(body): Json<NewQuestion>,
+) -> Result<Json<AskedQuestion>> {
+    Ok(Json(svc.ask_owner(&a, &reference, &body).await?))
+}
+
+/// The question id in a path: "AB-12#q1", sent with `#` as `%23`.
+async fn get_question(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(id): Path<String>,
+) -> Result<Json<OwnerQuestion>> {
+    Ok(Json(svc.get_question(&a, &id).await?))
+}
+
+async fn answer_question(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(id): Path<String>,
+    Json(body): Json<NewAnswer>,
+) -> Result<Json<OwnerQuestion>> {
+    Ok(Json(svc.answer_question(&a, &id, &body).await?))
+}
+
+#[derive(Deserialize)]
+struct ApplyAnswerBody {
+    note: String,
+    #[serde(default)]
+    client: Option<String>,
+}
+
+async fn apply_answer(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(id): Path<String>,
+    Json(body): Json<ApplyAnswerBody>,
+) -> Result<Json<OwnerQuestion>> {
+    Ok(Json(
+        svc.apply_answer(&a, &id, &body.note, body.client.as_deref())
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct WithdrawBody {
+    reason: String,
+}
+
+async fn withdraw_question(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(id): Path<String>,
+    Json(body): Json<WithdrawBody>,
+) -> Result<Json<OwnerQuestion>> {
+    Ok(Json(svc.withdraw_question(&a, &id, &body.reason).await?))
 }
 
 async fn record_attempt(
