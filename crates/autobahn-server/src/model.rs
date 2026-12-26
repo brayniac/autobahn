@@ -247,6 +247,36 @@ pub struct Project {
     pub training: bool,
     /// Where `training` comes from: `project` or `customer`.
     pub training_source: String,
+    /// The project's automatic-lead settings (AB-2531), set with
+    /// update_project's `lead`.
+    #[sqlx(json)]
+    pub lead: LeadSettings,
+}
+
+/// A project's settings for automatic lead sessions (design doc
+/// `design/lead-sessions-in-tmux`, section 7). Every client reads the same
+/// values from `lead_demand`'s `settings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LeadSettings {
+    /// False: no automatic lead for the project on any client. Hand-run
+    /// leads are unaffected. Default true.
+    pub enabled: bool,
+    /// Capability tags a client must all have to lead the project, e.g.
+    /// "os:macos", "worker:claude", "label:gpu". Default empty.
+    pub requires: Vec<String>,
+    /// Whether an unattended lead may merge a reviewed pull request with
+    /// green CI. Default true.
+    pub allow_merge: bool,
+}
+
+impl Default for LeadSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            requires: Vec::new(),
+            allow_merge: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema, sqlx::FromRow)]

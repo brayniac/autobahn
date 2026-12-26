@@ -15,6 +15,7 @@ use serde_json::json;
 use sqlx::SqliteConnection;
 
 use super::accounting::check_stream_ids;
+use super::clients::capability;
 use super::projects::{ProjectRef, refuse_merged};
 use super::tasks::MINUTE_MS;
 use super::{EventScope, Service};
@@ -304,16 +305,28 @@ async fn fetch(conn: &mut SqliteConnection, project_id: &str, scope: &str) -> Re
     .await?)
 }
 
-/// Where AB-2531 refuses a claim naming a `client` that is not capable for
-/// the project (design section 7, "Matching"). Until the client registry
-/// exists every client passes; a claim without `client` (a hand-run lead) is
-/// never checked.
+/// Refuse a claim naming a `client` that is not capable for the project
+/// (design section 7, "Matching"): not registered by this person, the
+/// project not in its `lead_projects`, a required tag missing, or stale. A
+/// claim without `client` (a hand-run lead) is never checked.
 async fn check_client_capable(
-    _conn: &mut SqliteConnection,
-    _project: &ProjectRef,
-    _client: Option<&str>,
+    conn: &mut SqliteConnection,
+    actor: &Actor,
+    project: &ProjectRef,
+    client: Option<&str>,
+    now: i64,
 ) -> Result<()> {
-    Ok(())
+    let Some(client) = client else {
+        return Ok(());
+    };
+    let c = capability(conn, actor, project, client, now).await?;
+    match c.note {
+        None => Ok(()),
+        Some(why) => Err(Error::Forbidden(format!(
+            "client {client} is not capable of leading {}: {why}",
+            project.key
+        ))),
+    }
 }
 
 impl Service {
@@ -348,7 +361,7 @@ impl Service {
         let p = self.resolve_project(actor, project).await?;
         let mut tx = self.write_tx().await?;
         refuse_merged(&mut tx, &p.id).await?;
-        check_client_capable(&mut tx, &p, client.as_deref()).await?;
+        check_client_capable(&mut tx, actor, &p, client.as_deref(), self.clock.now()).await?;
         let now = self.clock.now();
         let mut row = fetch(&mut tx, &p.id, &scope).await?;
         if let Some(r) = row

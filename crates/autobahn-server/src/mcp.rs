@@ -24,6 +24,7 @@ use crate::model::{
 use crate::service::accounting::{
     AttemptUsage, LeadMark, NewLeadUsage, ProjectUsage, RecordedLeadUsage, TaskUsage, UsageByDay,
 };
+use crate::service::clients::{ClientInfo, LeadSettingsUpdate, NewClientRegistration};
 use crate::service::lead_demand::{LeadDemand, LeadDemandQuery};
 use crate::service::leads::{LeadClaim, LeadLease, LeadRelease, NewLeadClaim, NewLeadRelease};
 use crate::service::questions::{AskedQuestion, NewAnswer, NewQuestion, OwnerQuestion};
@@ -198,6 +199,12 @@ pub struct UpdateProjectArgs {
     /// Replaces the list; an empty list makes it sweep the GitHub repository
     /// in repo.
     pub repos: Option<Vec<String>>,
+    /// Automatic-lead settings; each field left out keeps its value.
+    /// enabled (default true): false means no automatic lead on any client.
+    /// requires (default []): capability tags a client must all have, e.g.
+    /// "os:macos", "worker:claude", "label:gpu". allow_merge (default
+    /// true): whether an unattended lead may merge.
+    pub lead: Option<LeadSettingsUpdate>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -425,6 +432,21 @@ pub struct LeadDemandArgs {
     pub project: String,
     #[serde(flatten)]
     pub query: LeadDemandQuery,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RegisterClientArgs {
+    /// The client's id: the uuid autobahn-client keeps in
+    /// <state_dir>/client-id.
+    pub client: String,
+    #[serde(flatten)]
+    pub registration: NewClientRegistration,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ListClientsArgs {
+    /// Project key, e.g. "WEB".
+    pub project: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -979,7 +1001,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Change a project's name, summary, status, repo or the repos its maintainer sweeps. Refused for a held actor."
+        description = "Change a project's name, summary, status, repo, the repos its maintainer sweeps, or its automatic-lead settings (lead: enabled, requires, allow_merge). Returns the project with its lead settings. Refused for a held actor. An unattended lead does not change the lead settings; the person does."
     )]
     async fn update_project(
         &self,
@@ -997,6 +1019,7 @@ impl Mcp {
                 p.status,
                 p.repo.as_deref(),
                 p.repos.as_deref(),
+                p.lead.as_ref(),
             )
             .await)
     }
@@ -1383,7 +1406,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Claim the lead lease on a project, so at most one lead session reviews, merges and dispatches there. One lease per project and scope: omit scope for the whole project; a topic lead passes its own scope (e.g. \"memory\"), which is independent of the unscoped lease. session is the lead session's id; client is the autobahn-client id that launched it, for an automatic lead. The lease expires 30 minutes after the last claim, renew_lead or record_lead_usage by that session. A claim by the session that holds it renews it. Held by another session: refused, naming the holder, session, client and since when; with force the claim takes it over and records forced_over (event lead_forced). reserve takes a 5-minute launch reservation instead (needs client), which a later claim without reserve by the same session converts to the lease; another claim or reservation is refused while it stands."
+        description = "Claim the lead lease on a project, so at most one lead session reviews, merges and dispatches there. One lease per project and scope: omit scope for the whole project; a topic lead passes its own scope (e.g. \"memory\"), which is independent of the unscoped lease. session is the lead session's id; client is the autobahn-client id that launched it, for an automatic lead; a claim with client is refused unless that client is capable for the project (registered by you, the project in its lead_projects, every required tag present, seen within 5 minutes), and a claim without client (a hand-run lead) is not checked. The lease expires 30 minutes after the last claim, renew_lead or record_lead_usage by that session. A claim by the session that holds it renews it. Held by another session: refused, naming the holder, session, client and since when; with force the claim takes it over and records forced_over (event lead_forced). reserve takes a 5-minute launch reservation instead (needs client), which a later claim without reserve by the same session converts to the lease; another claim or reservation is refused while it stands."
     )]
     async fn claim_lead(
         &self,
@@ -1422,7 +1445,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Whether a project needs a lead session now, and why: autobahn-client's leads loop calls it each pass before launching an automatic lead. Returns project, needed (true when any reason exists), reasons (kind, task, group for group_decision, question for owner_answered, and since, when the reason became true, RFC 3339), oldest_since, lead_lease (the live unscoped lead lease or launch reservation, if any; a held one means do not launch) last_release (the last release of that lease, with its handoff doc), expired_lease (a lease past its expiry the sweep has not cleared, if any) and last_end (how the last lead session ended: kind released or expired, by, session, at). Reason kinds, in this order, then oldest first: review (a task in review that no one holds), group_decision (a task's newest attempt group finished with no selection, since it finished; or its newest selection chose an attempt and the task is not done yet, since the selection), ready_dispatch (the newest handoffs/lead-YYYY-MM-DD doc's Next dispatches section names a task that is ready, not proposed, held by no one and in no running attempt group; since is the later of that doc version and the task's last update), research_flag (an open research flag; only with research_inbox true), owner_answered (an owner question answered and not yet marked with apply_answer, since the answer; a question asked with applied_by \"client\" is never one), experiment_returned (a blocked task labelled experiment, held by no one, whose latest handoff parks on experiments that are all in finished_experiments; the server cannot read SystemsLab, so the caller passes each finished experiment's id and finished_at; since is the latest finish, or the handoff if later). Not reasons: running jobs, other blocked tasks, open owner questions, ready tasks not in Next dispatches. client is the caller's autobahn-client id; with it, client_questions lists the questions that client asked with applied_by \"client\", open or answered and not yet applied, with their answers, for the client to act on and apply_answer."
+        description = "Whether a project needs a lead session now, and why: autobahn-client's leads loop calls it each pass before launching an automatic lead. Returns project, needed (true when any reason exists), reasons (kind, task, group for group_decision, question for owner_answered, and since, when the reason became true, RFC 3339), oldest_since, lead_lease (the live unscoped lead lease or launch reservation, if any; a held one means do not launch) last_release (the last release of that lease, with its handoff doc), expired_lease (a lease past its expiry the sweep has not cleared, if any) and last_end (how the last lead session ended: kind released or expired, by, session, at). Reason kinds, in this order, then oldest first: review (a task in review that no one holds), group_decision (a task's newest attempt group finished with no selection, since it finished; or its newest selection chose an attempt and the task is not done yet, since the selection), ready_dispatch (the newest handoffs/lead-YYYY-MM-DD doc's Next dispatches section names a task that is ready, not proposed, held by no one and in no running attempt group; since is the later of that doc version and the task's last update), research_flag (an open research flag; only with research_inbox true), owner_answered (an owner question answered and not yet marked with apply_answer, since the answer; a question asked with applied_by \"client\" is never one), experiment_returned (a blocked task labelled experiment, held by no one, whose latest handoff parks on experiments that are all in finished_experiments; the server cannot read SystemsLab, so the caller passes each finished experiment's id and finished_at; since is the latest finish, or the handoff if later). Not reasons: running jobs, other blocked tasks, open owner questions, ready tasks not in Next dispatches. client is the caller's autobahn-client id; with it, client_questions lists the questions that client asked with applied_by \"client\", open or answered and not yet applied, with their answers, for the client to act on and apply_answer; the call moves that client's last_seen, and capable and missing say whether it may lead the project now (the project in its lead_projects, every tag of settings.requires present, seen within 5 minutes) and which required tags it lacks, with capable_note saying why not. settings are the project's lead settings: enabled, requires, allow_merge."
     )]
     async fn lead_demand(
         &self,
@@ -1431,6 +1454,33 @@ impl Mcp {
     ) -> Out<LeadDemand> {
         let a = actor(&parts)?;
         out(self.svc.lead_demand(&a, &p.project, &p.query).await)
+    }
+
+    #[tool(
+        description = "Register this autobahn-client (or re-register it) so automatic leads start only where they can run: client is its id, display its machine name, version its version, tags its capability tags (os:macos, os:linux, arch:aarch64, arch:x86_64, worker:<name>, isolated:<name>, label:<x>), facts a JSON object shown beside the tags and never matched (e.g. {\"cores\": 24, \"mem_gb\": 128}), lead_projects the keys of the projects it may lead. Upserts the row and moves last_seen; tags, facts and lead_projects replace the stored ones. Refused when another actor registered that client id, or a project key is unknown. lead_demand with client keeps the client alive (seen within 5 minutes); a client unseen for 30 days is deleted."
+    )]
+    async fn register_client(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<RegisterClientArgs>,
+    ) -> Out<ClientInfo> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .register_client(&a, &p.client, &p.registration)
+            .await)
+    }
+
+    #[tool(
+        description = "The autobahn-clients that may lead a project (it is in their lead_projects): id, owner, display, version, tags, facts, lead_projects, alive (seen within 5 minutes), first_seen, last_seen, registered_at."
+    )]
+    async fn list_clients(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ListClientsArgs>,
+    ) -> Out<Vec<ClientInfo>> {
+        let a = actor(&parts)?;
+        out(self.svc.list_clients(&a, &p.project).await)
     }
 
     #[tool(
@@ -1784,7 +1834,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed, updated or accepted, handoffs (title line and Left to do), attempts and review verdicts, expired leases, attempt groups created, abandoned and selected from; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include lead_claimed, lead_released, lead_expired and lead_forced (lead leases; data has scope, session, client and, for lead_forced, forced_over), owner_question_asked, owner_answered, owner_answer_applied and owner_question_withdrawn (owner questions; data has question, the id), doc_written, journal_synced, project_created, project_updated, project_renamed, project_merged, workstream_created and workstream_updated."
+        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed, updated or accepted, handoffs (title line and Left to do), attempts and review verdicts, expired leases, attempt groups created, abandoned and selected from; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include lead_claimed, lead_released, lead_expired and lead_forced (lead leases; data has scope, session, client and, for lead_forced, forced_over), lead_alert_raised and lead_alert_cleared (no capable client alive for a project that needs a lead; data has alert, the id, and text and since or reason), owner_question_asked, owner_answered, owner_answer_applied and owner_question_withdrawn (owner questions; data has question, the id), doc_written, journal_synced, project_created, project_updated, project_renamed, project_merged, workstream_created and workstream_updated."
     )]
     async fn catch_up(
         &self,

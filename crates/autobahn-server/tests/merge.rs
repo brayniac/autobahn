@@ -834,7 +834,7 @@ async fn the_emptied_project_takes_no_writes() {
         (
             "update_project",
             w.svc
-                .update_project(&w.alice, key, Some("x"), None, None, None, None)
+                .update_project(&w.alice, key, Some("x"), None, None, None, None, None)
                 .await
                 .err(),
         ),

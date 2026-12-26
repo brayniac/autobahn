@@ -4,6 +4,7 @@
 pub mod accounting;
 mod attention;
 mod auth;
+pub mod clients;
 pub mod content;
 pub mod daily;
 mod docs;

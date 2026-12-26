@@ -7,6 +7,7 @@ use autobahn_server::error::Error;
 use autobahn_server::model::{
     Actor, AgentInfo, AttemptOutcome, CodeRef, NewAttempt, NewHandoff, TaskState,
 };
+use autobahn_server::service::clients::NewClientRegistration;
 use autobahn_server::service::lead_demand::{
     DemandReason, FinishedExperiment, LeadDemand, LeadDemandQuery,
 };
@@ -36,6 +37,23 @@ struct World {
     papers: Actor,
     /// Member of globex only (project OPS).
     bob: Actor,
+}
+
+/// Register `id` as `actor`'s client, leading WEB, so a claim naming it
+/// passes the capability check (AB-2531).
+async fn register(svc: &Service, actor: &Actor, id: &str) {
+    svc.register_client(
+        actor,
+        id,
+        &NewClientRegistration {
+            display: "mac".into(),
+            version: "0.1.36".into(),
+            lead_projects: vec!["WEB".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
 }
 
 async fn world() -> World {
@@ -79,6 +97,7 @@ async fn world() -> World {
     svc.create_project(&bob, "globex", "OPS", "Ops", "", None)
         .await
         .unwrap();
+    register(&svc, &lead, "client-1").await;
     World {
         svc,
         clock,

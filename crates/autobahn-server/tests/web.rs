@@ -1823,6 +1823,7 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         Some(ProjectStatus::Paused),
         None,
         None,
+        None,
     )
     .await
     .unwrap();
@@ -1833,6 +1834,7 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         None,
         None,
         Some(ProjectStatus::Done),
+        None,
         None,
         None,
     )

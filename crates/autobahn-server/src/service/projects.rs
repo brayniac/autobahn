@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::json;
 use sqlx::{QueryBuilder, Sqlite, SqliteConnection};
 
+use super::clients::{LeadSettingsUpdate, MAX_REQUIRED_TAGS, normalize_tags};
 use super::{
     EventScope, OPEN_FLAG, OPEN_PROPOSED, Service, TaskFilter, new_id, push_visible,
     unique_to_conflict,
@@ -20,7 +21,10 @@ pub(super) const PROJECT_SELECT: &str = "SELECT p.id, c.slug AS customer, p.key,
     (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.state NOT IN ('done', 'canceled') AND t.proposed = 0) AS open_tasks, \
     p.created_at, p.updated_at, \
     COALESCE(p.training, c.training_opt_in) != 0 AS training, \
-    CASE WHEN p.training IS NULL THEN 'customer' ELSE 'project' END AS training_source \
+    CASE WHEN p.training IS NULL THEN 'customer' ELSE 'project' END AS training_source, \
+    json_object('enabled', json(CASE WHEN p.lead_enabled THEN 'true' ELSE 'false' END), \
+    'requires', json(p.lead_requires), \
+    'allow_merge', json(CASE WHEN p.lead_allow_merge THEN 'true' ELSE 'false' END)) AS lead \
     FROM projects p JOIN customers c ON c.id = p.customer_id WHERE 1=1";
 
 /// Push a condition matching the project whose current key, or one of whose
@@ -384,10 +388,15 @@ impl Service {
         status: Option<ProjectStatus>,
         repo: Option<&str>,
         repos: Option<&[String]>,
+        lead: Option<&LeadSettingsUpdate>,
     ) -> Result<Project> {
         refuse_held_project_write(actor, "update_project")?;
         let p = self.resolve_project(actor, key).await?;
         let new_repos = repos.map(normalize_repos).transpose()?;
+        let lead_requires = lead
+            .and_then(|l| l.requires.as_deref())
+            .map(|r| normalize_tags(r, MAX_REQUIRED_TAGS, "lead.requires"))
+            .transpose()?;
         // Some("") clears the repo; None leaves it unchanged.
         let new_repo = match repo {
             None => None,
@@ -398,7 +407,9 @@ impl Service {
         sqlx::query(
             "UPDATE projects SET name = COALESCE(?, name), summary = COALESCE(?, summary), \
              status = COALESCE(?, status), repo = CASE WHEN ? THEN ? ELSE repo END, \
-             repos = COALESCE(?, repos), updated_at = ? WHERE id = ?",
+             repos = COALESCE(?, repos), lead_enabled = COALESCE(?, lead_enabled), \
+             lead_requires = COALESCE(?, lead_requires), \
+             lead_allow_merge = COALESCE(?, lead_allow_merge), updated_at = ? WHERE id = ?",
         )
         .bind(name)
         .bind(summary)
@@ -410,6 +421,13 @@ impl Service {
                 .as_ref()
                 .map(|r| serde_json::to_string(r).expect("a list of strings serializes")),
         )
+        .bind(lead.and_then(|l| l.enabled))
+        .bind(
+            lead_requires
+                .as_ref()
+                .map(|r| serde_json::to_string(r).expect("a list of strings serializes")),
+        )
+        .bind(lead.and_then(|l| l.allow_merge))
         .bind(self.clock.now())
         .bind(&p.id)
         .execute(&mut *tx)
@@ -429,6 +447,15 @@ impl Service {
         }
         if let Some(r) = &new_repos {
             changed.insert("repos".into(), json!(r));
+        }
+        if let Some(e) = lead.and_then(|l| l.enabled) {
+            changed.insert("lead.enabled".into(), json!(e));
+        }
+        if let Some(r) = &lead_requires {
+            changed.insert("lead.requires".into(), json!(r));
+        }
+        if let Some(m) = lead.and_then(|l| l.allow_merge) {
+            changed.insert("lead.allow_merge".into(), json!(m));
         }
         let scope = EventScope {
             customer_id: &p.customer_id,
