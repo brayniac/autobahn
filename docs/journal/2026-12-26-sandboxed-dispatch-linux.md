@@ -76,7 +76,8 @@ Before this, `sandbox::prepare_job` refused every Linux dispatch because
   create anything in the sandbox directory, which holds no other socket.
   A test in `tests/sandbox/linux.rs` checks no write tree is in, beneath
   or above it:
-  `the_ruleset_allows_unix_connects_only_in_the_job_and_to_the_refusal_socket`. Reopen if anything else is ever put in the sandbox directory that
+  `the_ruleset_allows_unix_connects_only_in_the_job_and_to_the_refusal_socket`.
+  Reopen if anything else is ever put in the sandbox directory that
   listens.
 - `sandbox-run` now skips a write tree that does not exist, as it did a
   read path (`sandbox_linux.rs`, `build_ruleset`; a symlink is still an
