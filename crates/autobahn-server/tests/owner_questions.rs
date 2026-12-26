@@ -288,6 +288,26 @@ async fn ask_answer_apply_with_the_label_and_the_demand() {
             "owner_answer_applied"
         ]
     );
+    // catch_up reports them.
+    let c = w
+        .svc
+        .catch_up(
+            &w.alice,
+            &autobahn_server::service::CatchUpQuery {
+                projects: vec!["WEB".into()],
+                since: Some(T0 - MIN),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let kinds: Vec<&str> = c
+        .events
+        .iter()
+        .map(|e| e.kind.as_str())
+        .filter(|k| k.starts_with("owner_"))
+        .collect();
+    assert_eq!(kinds.len(), 5, "{kinds:?}");
     assert_eq!(
         w.svc
             .get_question(&w.lead, &q2.question.id)
