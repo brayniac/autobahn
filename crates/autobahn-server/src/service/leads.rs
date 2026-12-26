@@ -116,6 +116,24 @@ pub struct LeadRelease {
     pub handoff_version: Option<i64>,
 }
 
+/// How the last lead session on a lease ended (AB-2543): released with
+/// `release_lead`, or lost because the lease expired.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct LeadEnd {
+    /// "released": the session gave the lease up with `release_lead`, the
+    /// server's half of a clean suspend. "expired": the lease (or launch
+    /// reservation) ran out without a release, so the session died, was
+    /// killed or lost its connection.
+    pub kind: String,
+    /// The holder's actor, e.g. "alice/claude-code".
+    pub by: String,
+    pub session: String,
+    /// When it was released, or when the lease expired.
+    #[serde(serialize_with = "ts::ser")]
+    #[schemars(with = "String")]
+    pub at: i64,
+}
+
 /// A project's lead lease for one scope: the live holder, if any, and the
 /// last release.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -124,6 +142,15 @@ pub struct LeadStatus {
     pub scope: Option<String>,
     pub lease: Option<LeadLease>,
     pub last_release: Option<LeadRelease>,
+    /// A lease or reservation past its expiry that the sweep has not cleared
+    /// yet. It is not held: `lease` is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expired_lease: Option<LeadLease>,
+    /// How the last session to hold the lease ended: the newer of the last
+    /// release and the last expiry the server recorded. None when no session
+    /// has ended yet. An unswept expiry is in `expired_lease`, not here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_end: Option<LeadEnd>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -625,7 +652,20 @@ impl Service {
         let scope = normalize_scope(scope)?;
         let p = self.resolve_project(actor, project).await?;
         let now = self.clock.now();
-        let row = fetch(&mut *self.pool.acquire().await?, &p.id, &scope).await?;
+        let mut conn = self.pool.acquire().await?;
+        let row = fetch(&mut conn, &p.id, &scope).await?;
+        let last_release = row.as_ref().and_then(|r| r.last_release(&p, &scope));
+        let expiry = last_expiry(&mut conn, &p.id, &scope).await?;
+        let last_end = match (&last_release, expiry) {
+            (Some(r), Some(e)) if e.at > r.at => Some(e),
+            (Some(r), _) => Some(LeadEnd {
+                kind: "released".into(),
+                by: r.by.clone(),
+                session: r.session.clone(),
+                at: r.at,
+            }),
+            (None, e) => e,
+        };
         Ok(LeadStatus {
             project: p.key.clone(),
             scope: scope_out(&scope),
@@ -633,7 +673,12 @@ impl Service {
                 .as_ref()
                 .filter(|r| r.live(now))
                 .and_then(|r| r.lease(&p, &scope)),
-            last_release: row.as_ref().and_then(|r| r.last_release(&p, &scope)),
+            expired_lease: row
+                .as_ref()
+                .filter(|r| !r.live(now))
+                .and_then(|r| r.lease(&p, &scope)),
+            last_release,
+            last_end,
         })
     }
 
@@ -688,6 +733,44 @@ impl Service {
         self.record(conn, None, event_scope(p), "lead_expired", data)
             .await
     }
+}
+
+/// The newest `lead_expired` event of the lease on `project_id` for `scope`,
+/// as a [`LeadEnd`] at the lease's expiry (the event's time when its data
+/// has none). The sweep and a claim over an unswept lease record it.
+async fn last_expiry(
+    conn: &mut SqliteConnection,
+    project_id: &str,
+    scope: &str,
+) -> Result<Option<LeadEnd>> {
+    #[derive(sqlx::FromRow)]
+    struct Expiry {
+        at: i64,
+        holder: Option<String>,
+        session: Option<String>,
+        expires_at: Option<String>,
+    }
+    let row: Option<Expiry> = sqlx::query_as(
+        "SELECT at, json_extract(data, '$.holder') AS holder, \
+         json_extract(data, '$.session') AS session, \
+         json_extract(data, '$.expires_at') AS expires_at FROM events \
+         WHERE project_id = ? AND kind = 'lead_expired' \
+         AND COALESCE(json_extract(data, '$.scope'), '') = ? \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(scope)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|r| LeadEnd {
+        kind: "expired".into(),
+        by: r.holder.unwrap_or_else(|| "?".into()),
+        session: r.session.unwrap_or_default(),
+        at: r
+            .expires_at
+            .and_then(|e| chrono::DateTime::parse_from_rfc3339(&e).ok())
+            .map_or(r.at, |e| e.timestamp_millis()),
+    }))
 }
 
 /// The error for a renewal or release by `session`, which does not hold the

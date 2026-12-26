@@ -9,7 +9,8 @@ package when that version is new.
 
 Worker isolation (AB-87), off by default, a lead lease per project (AB-2510),
 `lead_demand` (AB-2511), structured owner questions answered from the web
-inbox (AB-2529) with push notifications by command or URL (AB-2530), the
+inbox (AB-2529) with push notifications by command or URL (AB-2530), lead
+status per project on the inbox (AB-2543), the
 gateway's job-end call (AB-2347), and an option for
 researcher to judge only the papers in each profile's categories (AB-2348).
 autobahn-skills goes to 0.4.18.
@@ -79,6 +80,18 @@ autobahn-skills goes to 0.4.18.
   `/inbox/token` page keeps in the browser's local storage. `/t/{ref}`
   shows the task's questions and answers. The UI's own routes stay GET-only
   and the CSP is unchanged.
+- autobahn-server web UI: lead status per project (AB-2543). `/inbox` gains
+  a Leads section, one row per project: the lead lease (holder, session,
+  claimed, renewed, expires in), or a lease that expired and is not yet
+  swept, shown as expired; otherwise how the last session ended (released
+  cleanly, or died when its lease expired); and the open `lead_demand`
+  reasons counted by kind, e.g. "2 reviews, 1 answered question". Projects
+  that need a lead and have none come first, highlighted. `/inbox.json`
+  carries the rows as `leads` and `/p/{key}` shows its own as `lead`. The
+  rows come from `lead_demand` without `research_inbox` or
+  `finished_experiments`, so research flags and returned experiments do not
+  count there. `lead_lease` and `lead_demand` gain `expired_lease` and
+  `last_end` (`kind` `released` or `expired`), present only when set.
 - autobahn-server: push notifications for owner questions (AB-2530). `serve`
   gains `--notify-command PROGRAM` (`AUTOBAHN_NOTIFY_COMMAND`), run with no
   shell and no arguments with the notification as JSON on stdin and a 10 s

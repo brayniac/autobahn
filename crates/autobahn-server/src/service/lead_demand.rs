@@ -42,7 +42,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
 
-use super::leads::{LeadLease, LeadRelease, normalize_client};
+use super::leads::{LeadEnd, LeadLease, LeadRelease, normalize_client};
 use super::projects::ProjectRef;
 use super::questions::OwnerQuestion;
 use super::{OPEN_FLAG, Service};
@@ -134,6 +134,12 @@ pub struct LeadDemand {
     pub lead_lease: Option<LeadLease>,
     /// The last release of the unscoped lead lease, with its handoff doc.
     pub last_release: Option<LeadRelease>,
+    /// The unscoped lease past its expiry, not yet swept; not held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expired_lease: Option<LeadLease>,
+    /// How the last unscoped lead session ended: released or expired.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_end: Option<LeadEnd>,
     /// Only with client: the questions that client asked with
     /// `applied_by: "client"`, open or answered (with the answer) and not
     /// yet applied, oldest first. The client acts on each answer and marks
@@ -445,6 +451,8 @@ impl Service {
             reasons,
             lead_lease: status.lease,
             last_release: status.last_release,
+            expired_lease: status.expired_lease,
+            last_end: status.last_end,
             client_questions,
         })
     }

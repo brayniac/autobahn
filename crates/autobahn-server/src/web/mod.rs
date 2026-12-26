@@ -32,6 +32,8 @@ use crate::model::{
     Actor, Attempt, Event, INTAKE_TRUSTED, Project, Task, TaskState, Workstream, ts,
 };
 use crate::service::accounting::TaskUsage;
+use crate::service::lead_demand::LeadDemandQuery;
+use crate::service::leads::{LEAD_LEASE_MINUTES, LEAD_RESERVATION_MINUTES, LeadLease};
 use crate::service::{CatchUpEvent, CatchUpQuery, DocScope, Service, TaskFilter};
 
 /// The Content-Security-Policy on every page. Every page links the theme
@@ -1095,7 +1097,9 @@ async fn project_data(
         }
     });
     let usage::ProjectUsageData { usage, heatmaps } = usage_data;
+    let lead = lead_row(svc, &v, &p.key, svc.clock().now()).await?;
     Ok(app::ProjectData {
+        lead,
         key: p.key,
         name: p.name,
         customer: p.customer,
@@ -1316,13 +1320,157 @@ async fn inbox_data(svc: &Service, ui: &Ui) -> Result<app::InboxData, Error> {
             }
         })
         .collect();
+    let leads = lead_rows(svc, &v, &hidden, now).await?;
     Ok(app::InboxData {
+        leads,
         questions,
         unstructured,
         items,
         flags,
         notifications,
     })
+}
+
+// ---- Lead status (AB-2543) ------------------------------------------------
+//
+// Read-only: the rows come from `Service::lead_demand`, the call the
+// autobahn-client leads loop makes, so the web layer has no demand SQL of
+// its own. Called with no client, so nothing is recorded, and without
+// `research_inbox` or `finished_experiments`: whether research flags count is
+// a client.toml setting the server does not have, and only the client reads
+// SystemsLab, so `research_flag` and `experiment_returned` never show here.
+
+/// The inbox's lead rows: every active project the UI shows, and an
+/// inactive one that has a lease or demand; sorted by [`lead_rank`].
+async fn lead_rows(
+    svc: &Service,
+    v: &Actor,
+    hidden: &Hidden,
+    now: i64,
+) -> Result<Vec<app::LeadRow>, Error> {
+    let mut rows = Vec::new();
+    for p in svc.list_projects(v, None, true).await? {
+        if hidden.has(&p.key) {
+            continue;
+        }
+        let row = lead_row(svc, v, &p.key, now).await?;
+        if row.status == "quiet" && p.status != "active" {
+            continue;
+        }
+        rows.push(row);
+    }
+    // Oldest demand first among the projects that need a lead; by key in
+    // the other groups.
+    let key = |r: &app::LeadRow| {
+        let oldest = (r.status == "needed").then(|| r.oldest.clone());
+        (lead_rank(&r.status), oldest, r.project.clone())
+    };
+    rows.sort_by_key(key);
+    Ok(rows)
+}
+
+/// The order of a lead row's status on the inbox.
+fn lead_rank(status: &str) -> usize {
+    ["needed", "held", "expired", "quiet"]
+        .iter()
+        .position(|s| *s == status)
+        .unwrap_or(usize::MAX)
+}
+
+/// `key`'s lead status, from `lead_demand`.
+async fn lead_row(svc: &Service, v: &Actor, key: &str, now: i64) -> Result<app::LeadRow, Error> {
+    let d = svc.lead_demand(v, key, &LeadDemandQuery::default()).await?;
+    let mut demand: Vec<app::LeadDemandCount> = Vec::new();
+    for r in &d.reasons {
+        match demand.iter_mut().find(|c| c.kind == r.kind) {
+            Some(c) => c.count += 1,
+            None => demand.push(app::LeadDemandCount {
+                kind: r.kind.clone(),
+                count: 1,
+                label: String::new(),
+            }),
+        }
+    }
+    for c in &mut demand {
+        c.label = demand_label(&c.kind, c.count);
+    }
+    let status = if d.lead_lease.is_some() {
+        "held"
+    } else if d.needed {
+        "needed"
+    } else if d.expired_lease.is_some() {
+        "expired"
+    } else {
+        "quiet"
+    };
+    Ok(app::LeadRow {
+        href: format!("/p/{}", d.project),
+        project: d.project,
+        status: status.into(),
+        lease: d.lead_lease.as_ref().map(|l| lease_view(l, now)),
+        expired_lease: d.expired_lease.as_ref().map(|l| lease_view(l, now)),
+        last_end: d.last_end.map(|e| app::LeadEndView {
+            kind: e.kind,
+            by: e.by,
+            session: e.session,
+            at: ts::fmt(e.at),
+            at_age: rel_age(now, e.at),
+        }),
+        demand_text: demand
+            .iter()
+            .map(|c| c.label.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+        demand,
+        oldest: d.oldest_since.map(ts::fmt),
+        oldest_age: d.oldest_since.map(|t| rel_age(now, t)),
+    })
+}
+
+fn lease_view(l: &LeadLease, now: i64) -> app::LeadLeaseView {
+    let minutes = if l.reserved {
+        LEAD_RESERVATION_MINUTES
+    } else {
+        LEAD_LEASE_MINUTES
+    };
+    let renewed = (l.expires_at - minutes * MINUTE_MS).max(l.since);
+    app::LeadLeaseView {
+        holder: l.holder.clone(),
+        session: l.session.clone(),
+        client: l.client.clone(),
+        reserved: l.reserved,
+        claimed: ts::fmt(l.since),
+        claimed_age: rel_age(now, l.since),
+        renewed: ts::fmt(renewed),
+        renewed_age: rel_age(now, renewed),
+        expires: ts::fmt(l.expires_at),
+        expires_in: if l.expires_at > now {
+            let left = l.expires_at - now;
+            if left < MINUTE_MS {
+                "in under a minute".into()
+            } else if left < HOUR_MS {
+                format!("in {} min", left / MINUTE_MS)
+            } else {
+                format!("in {} h", left / HOUR_MS)
+            }
+        } else {
+            rel_age(now, l.expires_at)
+        },
+    }
+}
+
+/// "1 review", "2 ready dispatches", "1 answered question".
+fn demand_label(kind: &str, n: i64) -> String {
+    let (one, many) = match kind {
+        "review" => ("review", "reviews"),
+        "group_decision" => ("group decision", "group decisions"),
+        "ready_dispatch" => ("ready dispatch", "ready dispatches"),
+        "research_flag" => ("research flag", "research flags"),
+        "owner_answered" => ("answered question", "answered questions"),
+        "experiment_returned" => ("returned experiment", "returned experiments"),
+        other => (other, other),
+    };
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// `/inbox/token`: keep an answer token in this browser. The page's script
