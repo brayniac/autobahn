@@ -201,6 +201,38 @@ impl Repo {
             .with_hooks_path(PathBuf::from("/dev/null")))
     }
 
+    /// The bare repository at `dir`, which has no working tree for
+    /// [`Repo::open`] to find: a sandboxed job's push repository
+    /// (`crate::bundle_push`). Hooks are off (`core.hooksPath=/dev/null`)
+    /// and billing variables removed.
+    pub async fn open_bare(dir: &Path) -> Result<Self> {
+        let opts = RunOpts {
+            hooks_path: Some(Path::new("/dev/null")),
+            ..Default::default()
+        };
+        let bare = run(dir, &["rev-parse", "--is-bare-repository"], opts, None)
+            .await
+            .with_context(|| format!("{} is not a git repository", dir.display()))?;
+        if bare != "true" {
+            bail!("{} is not a bare repository", dir.display());
+        }
+        let user_ssh = std::env::var_os("GIT_SSH_COMMAND").is_some()
+            || std::env::var_os("GIT_SSH").is_some()
+            || run(dir, &["config", "--get", "core.sshCommand"], opts, None)
+                .await
+                .is_ok_and(|v| !v.is_empty());
+        Ok(Self {
+            root: dir.to_path_buf(),
+            batch_ssh: !user_ssh,
+            strip_billing_env: true,
+            index_file: None,
+            hooks_path: Some(PathBuf::from("/dev/null")),
+            sandbox: None,
+            job_tree: false,
+            hide_dirty_submodules: false,
+        })
+    }
+
     async fn open_with(dir: &Path, job_tree: bool) -> Result<Self> {
         let opts = RunOpts {
             job_tree,

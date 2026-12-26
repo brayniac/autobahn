@@ -246,6 +246,11 @@ pub struct State {
     pub worker: Option<WorkerProc>,
     #[serde(default)]
     pub push_target: Option<PushTarget>,
+    /// Whether the job pushes through a verified bundle from its push
+    /// repository (`crate::bundle_push`), which the supervisor made before
+    /// the worker started. Set for a sandboxed job on Linux.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bundle_push: bool,
     #[serde(default)]
     pub finish_input: Option<FinishInput>,
     #[serde(default)]
@@ -416,6 +421,7 @@ impl State {
             owner: None,
             worker: None,
             push_target: None,
+            bundle_push: false,
             finish_input: None,
             side_branch: None,
             updated_at_ms: 0,

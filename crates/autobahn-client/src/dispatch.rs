@@ -3567,6 +3567,7 @@ pub(crate) async fn finish(
     side: &str,
     push: bool,
     sandbox: Option<&str>,
+    bundle: Option<&crate::bundle_push::BundlePush>,
     fhooks: &FinishHooks<'_>,
 ) -> std::result::Result<Pushed, FinishError> {
     let before = |err: anyhow::Error| FinishError {
@@ -3638,15 +3639,37 @@ pub(crate) async fn finish(
         .await
         .map_err(before)?;
     let tip = repo.head().await.map_err(before)?;
-    refuse_handoff_in_history(&repo, &target.remote, base, &tip)
-        .await
-        .map_err(before)?;
-    // The commit is WIP on a task branch; review and CI gate the merge. The
-    // repository's pre-push gate (a cold build in a fresh worktree can pass
-    // the git timeout) is not run here.
-    let url_now = check_remote_unchanged(&repo, &target)
-        .await
-        .map_err(before)?;
+    // The repository the history check, the choice of push and the push
+    // run in: the job's tree, or, for a bundle push, the push repository
+    // the bundle was verified into (`crate::bundle_push`), so that no git
+    // command outside the sandbox reads the tree's config, hooks or objects.
+    let (pusher, url_now) = match bundle {
+        None => {
+            refuse_handoff_in_history(&repo, &target.remote, base, &tip)
+                .await
+                .map_err(before)?;
+            // The commit is WIP on a task branch; review and CI gate the
+            // merge. The repository's pre-push gate (a cold build in a fresh
+            // worktree can pass the git timeout) is not run here.
+            let url_now = check_remote_unchanged(&repo, &target)
+                .await
+                .map_err(before)?;
+            (repo.clone(), url_now)
+        }
+        Some(bp) => {
+            let bare =
+                crate::bundle_push::fetch_verified(&repo, bp, &branch, base, &tip, &target.remote)
+                    .await
+                    .map_err(before)?;
+            refuse_handoff_in_history(&bare, &target.remote, base, &tip)
+                .await
+                .map_err(before)?;
+            let url_now = crate::bundle_push::push_repo_url(&bare, &target)
+                .await
+                .map_err(before)?;
+            (bare, url_now)
+        }
+    };
     // Set when the push goes somewhere `code.repo` does not name.
     let push_url_note = target
         .push_urls
@@ -3661,7 +3684,7 @@ pub(crate) async fn finish(
                 target.push_urls.join(", ")
             )
         });
-    let plan = match choose_push(&repo, &target, &tip, base).await {
+    let plan = match choose_push(&pusher, &target, &tip, base).await {
         Ok(p) => p,
         Err(err) => {
             return Err(FinishError {
@@ -3681,7 +3704,7 @@ pub(crate) async fn finish(
     // as done.
     let (target, pushed, push_note, tried) = match plan {
         PushPlan::FastForward => {
-            let r = repo.push_no_verify(&target, &tip).await;
+            let r = pusher.push_no_verify(&target, &tip).await;
             (target, r, None, None)
         }
         PushPlan::Replace { base } => {
@@ -3699,9 +3722,9 @@ pub(crate) async fn finish(
                 remote_branch: backup.clone(),
                 set_upstream: false,
             };
-            match repo.push_no_verify(&backup_target, &base).await {
+            match pusher.push_no_verify(&backup_target, &base).await {
                 Ok(()) => {
-                    let r = repo.push_no_verify_lease(&target, &tip, &base).await;
+                    let r = pusher.push_no_verify_lease(&target, &tip, &base).await;
                     let note = format!(
                         "the worker's head {tip} does not descend from {}/{} at {base}, the \
                          commit the job started from, and nobody else pushed it; the branch was \
@@ -3735,7 +3758,7 @@ pub(crate) async fn finish(
                          remote), so {}/{} was left as it was; tried to push the work to {}/{side}",
                         target.remote, target.remote, target.remote_branch, target.remote
                     );
-                    let r = repo.push_no_verify(&side_target, &tip).await;
+                    let r = pusher.push_no_verify(&side_target, &tip).await;
                     (side_target, r, Some(note), Some(tried))
                 }
             }
@@ -3759,7 +3782,7 @@ pub(crate) async fn finish(
                  descend from it; tried to push the work to {}/{side}",
                 target.remote, target.remote_branch, target.remote
             );
-            let r = repo.push_no_verify(&side_target, &tip).await;
+            let r = pusher.push_no_verify(&side_target, &tip).await;
             (side_target, r, Some(note), Some(tried))
         }
     };
@@ -3794,6 +3817,16 @@ pub(crate) async fn finish(
                 target: Box::new(target),
             },
         });
+    }
+    if bundle.is_some() {
+        // The push from the push repository did not move the tree's
+        // remote-tracking ref, as a push from the tree does; gc's check for
+        // unpushed work reads it ([`crate::gc::unpushed_work`]). Under the
+        // sandbox, like the commit. If it fails, gc keeps the worktree.
+        let r = format!("refs/remotes/{}/{}", target.remote, target.remote_branch);
+        if let Err(e) = repo.git(&["update-ref", &r, &tip]).await {
+            tracing::warn!("could not set {r} in the job's tree after the push: {e:#}");
+        }
     }
     if let Some(f) = fhooks.after_push {
         f();

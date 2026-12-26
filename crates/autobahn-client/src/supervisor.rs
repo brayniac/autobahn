@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
+use crate::bundle_push::BundlePush;
 use crate::dispatch::{
     self, FinishFail, FinishHooks, HANDOFF_FILE, HANDOFF_FILE_BYTES, Job, JobState,
     PROMPT_TEMPLATE_NAME, REJECTED_ATTEMPT_FILE, RENEW_EVERY, TRAJECTORY_DIR,
@@ -162,6 +163,14 @@ pub struct Hooks {
     /// gateway's job-end call (`crate::gateway`). Debug builds only.
     #[serde(default)]
     pub gateway_try_ms: Option<u64>,
+    /// Push through a verified bundle (`crate::bundle_push`) and give the
+    /// job a clone of its own, as for a sandboxed job on Linux, without a
+    /// sandbox. Debug builds only.
+    #[serde(default)]
+    pub bundle_push: bool,
+    /// [`crate::bundle_push::BundlePush::swap`]. Debug builds only.
+    #[serde(default)]
+    pub bundle_swap: Option<String>,
 }
 
 impl Hooks {
@@ -1144,15 +1153,13 @@ impl PushCheck {
 /// Whether `<remote>/<remote_branch>` is at `commit`, retried after each of
 /// `delays` while `ls-remote` fails.
 async fn check_pushed(
-    worktree: &Path,
-    hooks: &Path,
+    sup: &Sup,
     target: &PushTarget,
     commit: &str,
     delays: &[Duration],
 ) -> PushCheck {
-    let repo = match Repo::open_job_tree(worktree).await {
-        Ok(r) => r.with_hooks_path(hooks.to_path_buf()),
-        Err(_) => return PushCheck::Failed,
+    let Ok(repo) = sup.remote_repo().await else {
+        return PushCheck::Failed;
     };
     let refname = format!("refs/heads/{}", target.remote_branch);
     let mut tries = 0;
@@ -1375,6 +1382,44 @@ impl Sup {
     /// The job's Seatbelt profile text, for a sandboxed job.
     fn profile(&self) -> Option<&str> {
         self.spec.sandbox.as_ref().map(|sb| sb.profile.as_str())
+    }
+
+    /// Whether the job should push through a verified bundle: a sandboxed
+    /// job on Linux, where Landlock cannot write-deny the clone's config and
+    /// hooks (`crate::bundle_push`), or a job with the test hook.
+    fn wants_bundle_push(&self) -> bool {
+        (cfg!(target_os = "linux") && self.spec.sandbox.is_some())
+            || (cfg!(debug_assertions) && self.hooks.bundle_push)
+    }
+
+    /// Whether the job's tree is a clone of its own ([`add_job_clone`]).
+    fn own_clone(&self) -> bool {
+        self.spec.sandbox.is_some() || (cfg!(debug_assertions) && self.hooks.bundle_push)
+    }
+
+    /// Where the job's bundle push reads and writes, when it pushes through
+    /// one: `prepare` recorded it in `state.json`, and a sandboxed job on
+    /// Linux always does, so a push repository that is missing refuses the
+    /// push rather than falling back to a push from the clone.
+    fn bundle_push(&self) -> Option<BundlePush> {
+        (self.st().bundle_push || self.wants_bundle_push()).then(|| {
+            let mut bp = BundlePush::for_job(&self.ctl, &self.spec.job_dir, &self.spec.repo_root);
+            if cfg!(debug_assertions) {
+                bp.swap = self.hooks.bundle_swap.clone();
+            }
+            bp
+        })
+    }
+
+    /// The repository a check of what the remote holds runs `ls-remote` in:
+    /// the push repository for a bundle push, else the job's tree.
+    async fn remote_repo(&self) -> Result<Repo> {
+        match self.bundle_push() {
+            Some(bp) => Repo::open_bare(&bp.push_repo).await,
+            None => Ok(Repo::open_job_tree(self.worktree())
+                .await?
+                .with_hooks_path(self.hooks_dir())),
+        }
     }
 
     fn hooks_dir(&self) -> PathBuf {
@@ -2667,7 +2712,7 @@ async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
         &spec.remote_branch,
         &spec.base_rev,
     );
-    match spec.sandbox.is_some() {
+    match sup.own_clone() {
         true => add_job_clone(&repo, b, r, rb, wt, base).await?,
         false => add_job_worktree(&repo, b, r, rb, wt, base).await?,
     }
@@ -2710,6 +2755,16 @@ async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
             &spec.push,
         )?;
     }
+    // For a bundle push, the push repository is made now, before the
+    // worker starts, from the shared repository's config, which must match
+    // the push target just read and checked.
+    let bundle_push = !spec.no_push && sup.wants_bundle_push();
+    if bundle_push {
+        let dir = sup.ctl.join(crate::bundle_push::PUSH_REPO_DIR);
+        crate::bundle_push::create_push_repo(&dir, &repo, &push_target)
+            .await
+            .context("could not make the job's push repository")?;
+    }
     let base_commit = job_repo.head().await?;
     let (default_branch_commit, default_branch_warning) = if sup.st().group.is_some()
         && !spec.remote.is_empty()
@@ -2729,7 +2784,7 @@ async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
     };
     // Before the snapshot, so this job does not report its own line as a
     // change to `info/exclude`.
-    let exclude_repo = match spec.sandbox.is_some() {
+    let exclude_repo = match sup.own_clone() {
         true => &job_repo,
         false => &repo,
     };
@@ -2760,6 +2815,7 @@ async fn prepare(sup: &Sup, prep: &mut Prepared) -> Result<(File, File)> {
     prep.shared_before = Some(shared_before);
     sup.save(|s| {
         s.push_target = Some(push_target);
+        s.bundle_push = bundle_push;
         s.job.base_commit = base_commit;
         s.default_branch_commit = default_branch_commit;
         s.job.warnings.extend(exclude_warning);
@@ -4138,12 +4194,41 @@ async fn push_side_branch(
         .await
         .map_err(|e| (None, e))?;
     let tip = repo.head().await.map_err(|e| (None, e))?;
-    dispatch::refuse_handoff_in_history(&repo, &target.remote, &sup.st().job.base_commit, &tip)
-        .await
-        .map_err(|e| (Some(tip.clone()), e))?;
-    dispatch::check_remote_unchanged(&repo, target)
-        .await
-        .map_err(|e| (Some(tip.clone()), e))?;
+    let base = sup.st().job.base_commit;
+    let fail = |e: anyhow::Error| (Some(tip.clone()), e);
+    // As in `dispatch::finish`: a bundle push checks and pushes from the
+    // push repository, and reads nothing in the tree outside the sandbox.
+    let bundle = sup.bundle_push();
+    let pusher = match &bundle {
+        None => {
+            dispatch::refuse_handoff_in_history(&repo, &target.remote, &base, &tip)
+                .await
+                .map_err(fail)?;
+            dispatch::check_remote_unchanged(&repo, target)
+                .await
+                .map_err(fail)?;
+            repo.clone()
+        }
+        Some(bp) => {
+            let bare = crate::bundle_push::fetch_verified(
+                &repo,
+                bp,
+                &branch,
+                &base,
+                &tip,
+                &target.remote,
+            )
+            .await
+            .map_err(fail)?;
+            dispatch::refuse_handoff_in_history(&bare, &target.remote, &base, &tip)
+                .await
+                .map_err(fail)?;
+            crate::bundle_push::push_repo_url(&bare, target)
+                .await
+                .map_err(fail)?;
+            bare
+        }
+    };
     let side_target = PushTarget {
         remote: target.remote.clone(),
         url: target.url.clone(),
@@ -4152,9 +4237,16 @@ async fn push_side_branch(
         remote_branch: side.to_string(),
         set_upstream: false,
     };
-    repo.push_no_verify(&side_target, &tip)
+    pusher
+        .push_no_verify(&side_target, &tip)
         .await
         .map_err(|e| (Some(tip.clone()), e))?;
+    if bundle.is_some() {
+        let r = format!("refs/remotes/{}/{side}", target.remote);
+        if let Err(e) = repo.git(&["update-ref", &r, &tip]).await {
+            tracing::warn!("could not set {r} in the job's tree after the push: {e:#}");
+        }
+    }
     Ok(tip)
 }
 
@@ -4681,6 +4773,7 @@ async fn finish_job(
                 &side_branch_name(&target, &sup.id),
                 !sup.spec.no_push,
                 sup.spec.sandbox.as_ref().map(|s| s.profile.as_str()),
+                sup.bundle_push().as_ref(),
                 &fhooks,
             )
             .await
@@ -4902,8 +4995,7 @@ async fn fallback(
         }
         FinishFail::Push { tip, .. } => {
             let c = check_pushed(
-                sup.worktree(),
-                &sup.hooks_dir(),
+                sup,
                 &target,
                 tip,
                 &sup.spec.retry_delays(),
@@ -6538,8 +6630,7 @@ async fn recovery_handoff(
         };
         let mut t = task_target;
         let mut c = check_pushed(
-            sup.worktree(),
-            &sup.hooks_dir(),
+            sup,
             t,
             h,
             &sup.spec.retry_delays(),
@@ -6547,8 +6638,7 @@ async fn recovery_handoff(
         .await;
         if c == PushCheck::NotMade
             && check_pushed(
-                sup.worktree(),
-                &sup.hooks_dir(),
+                sup,
                 &side,
                 h,
                 &sup.spec.retry_delays(),
