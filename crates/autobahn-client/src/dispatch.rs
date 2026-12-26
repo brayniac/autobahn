@@ -372,6 +372,12 @@ pub struct DispatchHooks {
     pub dispatch_first_poll_after: Option<PathBuf>,
     /// Overrides the 360 s wait.
     pub dispatch_wait_ms: Option<u64>,
+    /// Debug builds only: environment added to the Linux sandbox's checks
+    /// and self-test (`AUTOBAHN_SANDBOX_RUN_MUTANT`, AB-2518).
+    pub sandbox_env: Vec<(String, String)>,
+    /// Debug builds only: a mutation of the Linux self-test's ruleset
+    /// ([`crate::sandbox::mutate_selftest_spec`]).
+    pub sandbox_selftest_mutant: Option<String>,
 }
 
 /// The client.toml a [`Dispatcher`] was built from.
@@ -1470,7 +1476,7 @@ impl Dispatcher {
                 return Ok(None);
             };
             // The prompt says what a sandboxed worker can reach.
-            prepared.prompt.push_str(crate::sandbox::PROMPT_NOTE);
+            prepared.prompt.push_str(crate::sandbox::prompt_note());
             std::fs::write(job_dir.join(PROMPT_FILE), &prepared.prompt)?;
             let (program, args, stdin_prompt) =
                 render_command(&w, &prepared.prompt, &job_dir.join(TRAJECTORY_DIR));
@@ -1504,6 +1510,9 @@ impl Dispatcher {
                 read_grants: &grants.read,
                 port_grants: &grants.ports,
                 deny: &grants.deny,
+                tcp_ports: &grants.tcp_ports,
+                sandbox_env: &self.dispatch_hooks.sandbox_env,
+                selftest_mutant: self.dispatch_hooks.sandbox_selftest_mutant.as_deref(),
             };
             // The self-test blocks for about 1.5 s.
             let multi = tokio::runtime::Handle::current().runtime_flavor()
@@ -3571,7 +3580,7 @@ pub(crate) async fn finish(
     base: &str,
     side: &str,
     push: bool,
-    sandbox: Option<&str>,
+    sandbox: Option<&crate::sandbox::SandboxSpec>,
     bundle: Option<&crate::push_repo::BundlePush>,
     fhooks: &FinishHooks<'_>,
 ) -> std::result::Result<Pushed, FinishError> {
@@ -4117,7 +4126,7 @@ pub(crate) async fn worktree_diff(
     worktree: &Path,
     hooks: &Path,
     base: &str,
-    sandbox: Option<&str>,
+    sandbox: Option<&crate::sandbox::SandboxSpec>,
 ) -> Option<String> {
     let repo = Repo::open_job_tree(worktree)
         .await
@@ -4131,9 +4140,40 @@ pub(crate) async fn worktree_diff(
         .git(&["rev-parse", "--path-format=absolute", "--git-path", "index"])
         .await
         .ok()?;
-    // Absolute: git resolves GIT_INDEX_FILE after `-C <worktree>`.
-    let copy = std::path::absolute(worktree.parent()?.join("diff.index")).ok()?;
-    std::fs::copy(&index, &copy).ok()?;
+    // Absolute: git resolves GIT_INDEX_FILE after `-C <worktree>`. In the
+    // job's output directory, which git under a Linux sandbox can write
+    // (AB-2518); in the job directory for a job with no sandbox.
+    let job_dir = worktree.parent()?;
+    let out = job_dir.join(crate::push_repo::OUT_DIR);
+    let copy = match sandbox.is_some() && out.is_dir() {
+        true => std::path::absolute(out.join("diff.index")).ok()?,
+        false => std::path::absolute(job_dir.join("diff.index")).ok()?,
+    };
+    match sandbox {
+        // Under the job's sandbox: the worker can make the index, or the
+        // copy's path, a symlink to a file it may not read or write, which
+        // a copy outside would follow.
+        Some(sb) => {
+            let ok = sb
+                .git_sandbox()
+                .command("cp")
+                .arg("--")
+                .arg(&index)
+                .arg(&copy)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await
+                .is_ok_and(|s| s.success());
+            if !ok {
+                return None;
+            }
+        }
+        None => {
+            std::fs::copy(&index, &copy).ok()?;
+        }
+    }
     let repo = repo.with_index_file(copy.clone());
     // Untracked cargo build directories are left out, as from the commit,
     // and for a sandboxed job the submodules, so git does not start in

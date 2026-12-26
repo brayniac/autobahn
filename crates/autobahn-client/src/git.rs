@@ -68,10 +68,11 @@ pub struct Repo {
     index_file: Option<PathBuf>,
     /// Run git with `core.hooksPath` set to this directory (`-c`).
     hooks_path: Option<PathBuf>,
-    /// Run git under this Seatbelt profile text (`sandbox-exec -p`): every
-    /// local command in a sandboxed worker's tree (AB-87). Commands that
-    /// talk to a remote run outside it ([`NETWORK_COMMANDS`]).
-    sandbox: Option<std::sync::Arc<str>>,
+    /// Run git under the job's sandbox: the Seatbelt profile text
+    /// (`sandbox-exec -p`, AB-87) on macOS, `sandbox-run --spec` on Linux
+    /// (AB-2518). Every local command in a sandboxed worker's tree runs so.
+    /// Commands that talk to a remote run outside it ([`NETWORK_COMMANDS`]).
+    sandbox: Option<std::sync::Arc<crate::sandbox::GitSandbox>>,
     /// The tree is a worker's ([`Repo::open_job_tree`]): git runs with
     /// [`JOB_TREE_CONFIG`], so nothing in the tree or in a repository
     /// nested in it runs a program.
@@ -94,7 +95,7 @@ struct RunOpts<'a> {
     strip_billing_env: bool,
     index_file: Option<&'a Path>,
     hooks_path: Option<&'a Path>,
-    sandbox: Option<&'a str>,
+    sandbox: Option<&'a crate::sandbox::GitSandbox>,
     job_tree: bool,
     hide_dirty_submodules: bool,
     git_dir: bool,
@@ -281,10 +282,10 @@ impl Repo {
     }
 
     /// Set up a job tree ([`Repo::open_job_tree`]) for its job: under
-    /// `sandbox`, the profile text from the job's spec, when it has one;
-    /// else with `status` and `diff` seeing changes inside submodules, as
-    /// they do outside a job tree ([`JOB_TREE_SUBMODULE_CONFIG`]).
-    pub fn for_job(self, sandbox: Option<&str>) -> Self {
+    /// `sandbox`, the sandbox from the job's spec, when it has one; else
+    /// with `status` and `diff` seeing changes inside submodules, as they
+    /// do outside a job tree ([`JOB_TREE_SUBMODULE_CONFIG`]).
+    pub fn for_job(self, sandbox: Option<&crate::sandbox::SandboxSpec>) -> Self {
         match sandbox {
             Some(p) => self.with_sandbox(p),
             None => self.with_submodule_changes(),
@@ -353,10 +354,12 @@ impl Repo {
         self
     }
 
-    /// Run git under the Seatbelt profile `profile` (the text, not a file
-    /// the worker could have replaced).
-    pub fn with_sandbox(mut self, profile: &str) -> Self {
-        self.sandbox = Some(profile.into());
+    /// Run git under the job's sandbox `spec`: on macOS its Seatbelt
+    /// profile text (not a file the worker could have replaced), on Linux
+    /// `sandbox-run` with its ruleset file, which is in the supervisor's
+    /// sandbox directory, where the worker cannot write.
+    pub fn with_sandbox(mut self, spec: &crate::sandbox::SandboxSpec) -> Self {
+        self.sandbox = Some(std::sync::Arc::new(spec.git_sandbox()));
         self
     }
 
@@ -1285,11 +1288,7 @@ async fn run_output(
         }
     }
     let mut cmd = match sandbox {
-        Some(profile) => {
-            let mut c = Command::new(crate::sandbox::SANDBOX_EXEC);
-            c.arg("-p").arg(profile).arg("git");
-            c
-        }
+        Some(sb) => sb.command("git"),
         None => Command::new("git"),
     };
     if job_tree {

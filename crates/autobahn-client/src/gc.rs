@@ -623,7 +623,7 @@ pub async fn ignored_cache_dirs(worktree: &Path) -> Vec<(PathBuf, String)> {
 pub async fn unpushed_work(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Work {
     let repo = match open_worktree(worktree).await {
         Ok(r) => match spec.and_then(|s| s.sandbox.as_ref()) {
-            Some(sb) => r.with_sandbox(&sb.profile).with_submodule_changes(),
+            Some(sb) => r.with_sandbox(sb).with_submodule_changes(),
             None if spec.is_none() && crate::dispatch::is_own_clone(worktree) => r,
             None => r.with_submodule_changes(),
         },

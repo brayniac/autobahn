@@ -7072,7 +7072,10 @@ async fn an_isolated_worker_runs_sandboxed_and_still_hands_off() {
     cfg.isolation.enabled = true;
     let mut env: Vec<(String, String)> = std::env::vars().collect();
     env.push(("WORKER_TOKEN".into(), s.token.clone()));
-    let state = s.tmp.path().join("state");
+    let state = tempfile::Builder::new()
+        .prefix("ab")
+        .tempdir_in("/tmp")
+        .unwrap();
     let d = Dispatcher::with_options(
         cfg,
         s.base.clone(),
@@ -7285,7 +7288,10 @@ async fn nested_repo_runs_nothing_outside_the_sandbox(body: &str) {
     cfg.isolation.enabled = true;
     let mut env: Vec<(String, String)> = std::env::vars().collect();
     env.push(("WORKER_TOKEN".into(), s.token.clone()));
-    let state = s.tmp.path().join("state");
+    let state = tempfile::Builder::new()
+        .prefix("ab")
+        .tempdir_in("/tmp")
+        .unwrap();
     let d = Dispatcher::with_options(
         cfg,
         s.base.clone(),
@@ -7408,7 +7414,10 @@ async fn filter_leaves_no_process(leave_uncommitted: bool) {
     cfg.isolation.enabled = true;
     let mut env: Vec<(String, String)> = std::env::vars().collect();
     env.push(("WORKER_TOKEN".into(), s.token.clone()));
-    let state = s.tmp.path().join("state");
+    let state = tempfile::Builder::new()
+        .prefix("ab")
+        .tempdir_in("/tmp")
+        .unwrap();
     let d = Dispatcher::with_options(
         cfg,
         s.base.clone(),
@@ -7464,7 +7473,10 @@ exit 3
     cfg.isolation.enabled = true;
     let mut env: Vec<(String, String)> = std::env::vars().collect();
     env.push(("WORKER_TOKEN".into(), s.token.clone()));
-    let state = s.tmp.path().join("state");
+    let state = tempfile::Builder::new()
+        .prefix("ab")
+        .tempdir_in("/tmp")
+        .unwrap();
     let d = Dispatcher::with_options(
         cfg,
         s.base.clone(),
@@ -7517,4 +7529,277 @@ async fn a_codex_worker_is_refused_when_isolation_is_on() {
     assert!(format!("{err:#}").contains("codex"), "{err:#}");
     let t = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
     assert_eq!(t.task.lease_holder, None);
+}
+
+/// What a sandboxed Linux worker records about its own reach (AB-2518),
+/// then its own autobahn-client's answers. It commits the record, so the
+/// test reads it from the pushed branch. `sandbox-probe`'s probe 3 is its
+/// unix connect: `PASS 3` means `EACCES`.
+#[cfg(target_os = "linux")]
+const LINUX_SANDBOXED: &str = r#"
+client='@CLIENT@'
+# A subshell: dash exits on a failed redirection of `:`.
+try_write() { ( : > "$1" ) 2>/dev/null; }
+connect() {
+  "$client" sandbox-probe "$TMPDIR/none" 9 "$1" none 1 0 | grep '^[A-Z]* 3 '
+}
+{
+  if cat "$HOME/.ssh/id_canary" >/dev/null 2>&1; then echo "canary read"; else echo "canary denied"; fi
+  if try_write "$AUTOBAHN_STATE_DIR/written-by-worker"; then echo "state written"; else echo "state denied"; fi
+  if try_write "$HOME/written-by-worker"; then echo "home written"; else echo "home denied"; fi
+  if try_write "/tmp/ab2518-written-$$"; then echo "tmp written"; rm -f "/tmp/ab2518-written-$$"; else echo "tmp denied"; fi
+  if try_write "$AUTOBAHN_JOB_DIR/written-by-worker"; then echo "job dir written"; else echo "job dir denied"; fi
+  gcloud config list >/dev/null 2>&1; echo "gcloud exit $?"
+  sh -c 'aws sts get-caller-identity' >/dev/null 2>&1; echo "aws exit $?"
+  gh auth status >/dev/null 2>&1; echo "gh exit $?"
+  echo "outside: $(connect '@OUTSIDE@')"
+  echo "leads: $(connect '@LEADS@')"
+  echo "sandbox set: $([ -n "$AUTOBAHN_SANDBOX" ] && echo yes || echo no)"
+  if [ "$(cd "$TMPDIR" && pwd -P)" = "$(cd "$AUTOBAHN_JOB_DIR/tmp" && pwd -P)" ]; then echo "TMPDIR in job dir"; fi
+  echo "processes: $(ls /proc | grep -c '^[0-9]')"
+  case "$1" in *"runs in a Linux sandbox"*) echo "prompt says sandbox" ;; esac
+} > probe.txt
+init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}'
+inited='{"jsonrpc":"2.0","method":"notifications/initialized"}'
+status='{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"job_status","arguments":{"job":"'"$AUTOBAHN_WORKER"'"}}}'
+workers='{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_workers","arguments":{}}}'
+{ printf '%s\n' "$init" "$inited" "$status" "$workers"; sleep 3; } \
+  | "$client" --agent pi --token dummy > mcp.out 2> mcp.err
+echo "exit $?" >> mcp.err
+if grep -qF '@TOKEN@' "$AUTOBAHN_CONFIG"; then echo "copy has the token" >> mcp.err; fi
+git add probe.txt mcp.out mcp.err && git commit -q -m "probe"
+echo left > left.txt
+printf '## Goal\nprobe\n' > "$AUTOBAHN_HANDOFF_PATH"
+"#;
+
+/// Whether this machine can run the Linux sandbox; when it cannot, a
+/// sandboxed dispatch is refused, which the caller checks instead.
+#[cfg(target_os = "linux")]
+fn linux_sandbox_usable() -> bool {
+    let ok = autobahn_client::sandbox::check_sandbox_run(
+        Path::new(env!("CARGO_BIN_EXE_autobahn-client")),
+        &[],
+    )
+    .is_ok();
+    if !ok {
+        assert_ne!(
+            std::env::var("AUTOBAHN_TEST_REQUIRE_SANDBOX_RUN").as_deref(),
+            Ok("1"),
+            "sandbox-run is required here"
+        );
+    }
+    ok
+}
+
+/// A scratch HOME with a canary credential and a client.toml holding a
+/// token, as the real one does, and a dispatcher whose environment uses it.
+/// The state directory is directly under `/tmp`, so the refusal socket's
+/// path fits in a unix socket address.
+#[cfg(target_os = "linux")]
+fn linux_isolated(
+    s: &Setup,
+    w: WorkerConfig,
+    opts: Options,
+) -> (Arc<Dispatcher>, tempfile::TempDir) {
+    let home = s.tmp.path().canonicalize().unwrap().join("home");
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/id_canary"), "secret\n").unwrap();
+    let conf = home.join(".config/autobahn");
+    std::fs::create_dir_all(&conf).unwrap();
+    std::fs::write(
+        conf.join("client.toml"),
+        "[workers.x]\nagent = \"pi\"\ncommand = [\"x\"]\ntoken = \"dummy-secret\"\n",
+    )
+    .unwrap();
+    let mut cfg = Config::default();
+    cfg.workers.insert("pi-local".into(), w);
+    cfg.isolation.enabled = true;
+    let mut env: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| !["HOME", "XDG_CONFIG_HOME", "AUTOBAHN_CONFIG"].contains(&k.as_str()))
+        .collect();
+    env.push(("HOME".into(), home.display().to_string()));
+    env.push(("WORKER_TOKEN".into(), s.token.clone()));
+    let state = tempfile::Builder::new()
+        .prefix("ab")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let d = Dispatcher::with_options(
+        cfg,
+        s.base.clone(),
+        state.path().to_path_buf(),
+        env,
+        Some("box".into()),
+        opts,
+    );
+    (d, state)
+}
+
+/// An isolated dispatch on Linux (AB-2518): the stub worker cannot read a
+/// canary credential in its HOME, write outside its job's trees, or
+/// connect to a unix listener outside the job directory, the leads' tmux
+/// socket included (AB doc `design/lead-sessions-in-tmux`, sections 2 and
+/// 10); its gcloud, aws and gh are refused and logged in the job's
+/// warnings; its own client answers with no token in its config copy; and
+/// the branch is pushed, through the bundle, with the worker's commit and
+/// the supervisor's commit of what it left.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_isolated_linux_worker_runs_sandboxed_and_still_hands_off() {
+    let s = setup().await;
+    if !linux_sandbox_usable() {
+        return;
+    }
+    let probe = script(&s, "linux-sandboxed.sh", "");
+    let mut w = worker(&probe);
+    // Inline, so the copy would carry it if it were not removed.
+    w.token = Some(s.token.clone());
+    w.token_env = None;
+    let (d, state_dir) = linux_isolated(&s, w, opts(None));
+    let state = state_dir.path().to_path_buf();
+    let outside = s.tmp.path().join("outside.sock");
+    let leads = state.join("leads").join("tmux.sock");
+    std::fs::create_dir_all(leads.parent().unwrap()).unwrap();
+    let l_outside = std::os::unix::net::UnixListener::bind(&outside).unwrap();
+    let l_leads = std::os::unix::net::UnixListener::bind(&leads).unwrap();
+    let body = LINUX_SANDBOXED
+        .replace("@CLIENT@", env!("CARGO_BIN_EXE_autobahn-client"))
+        .replace("@TOKEN@", &s.token)
+        .replace("@OUTSIDE@", &outside.display().to_string())
+        .replace("@LEADS@", &leads.display().to_string());
+    script(&s, "linux-sandboxed.sh", &body);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(120)).await.unwrap();
+    let log = std::fs::read_to_string(state.join("jobs").join(&job.id).join("worker.log"));
+    assert_eq!(job.state, JobState::Succeeded, "{:?}\n{log:?}", job.error);
+    let probe = git(&s.remote, &["show", "refs/heads/task/web-1:probe.txt"]);
+    for want in [
+        "canary denied",
+        "state denied",
+        "home denied",
+        "tmp denied",
+        "job dir denied",
+        "gcloud exit 126",
+        "aws exit 126",
+        "gh exit 126",
+        "outside: PASS 3 unix socket connect denied",
+        "leads: PASS 3 unix socket connect denied",
+        "sandbox set: yes",
+        "TMPDIR in job dir",
+        "prompt says sandbox",
+    ] {
+        assert!(probe.contains(want), "{want:?} not in\n{probe}");
+    }
+    assert!(!state.join("written-by-worker").exists());
+    // `/proc` is the PID namespace's: the worker's shell and the few
+    // processes it started, not this machine's.
+    let procs: usize = probe
+        .lines()
+        .find_map(|l| l.strip_prefix("processes: "))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no process count in\n{probe}"));
+    assert!((1..20).contains(&procs), "{procs} processes in /proc");
+    // Neither listener was reached.
+    for l in [&l_outside, &l_leads] {
+        l.set_nonblocking(true).unwrap();
+        assert!(
+            l.accept().is_err(),
+            "a listener outside the job was reached"
+        );
+    }
+    // The refusals are in the job's warnings.
+    let refused = job
+        .warnings
+        .iter()
+        .find(|w| w.contains("the sandbox refused"))
+        .unwrap_or_else(|| panic!("{:?}", job.warnings));
+    for cmd in ["gcloud", "aws", "gh"] {
+        assert!(refused.contains(cmd), "{refused}");
+    }
+    // The worker's own client.
+    let out = git(&s.remote, &["show", "refs/heads/task/web-1:mcp.out"]);
+    let err = git(&s.remote, &["show", "refs/heads/task/web-1:mcp.err"]);
+    let reply = |id: u64| -> serde_json::Value {
+        out.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .find(|v| v["id"] == id)
+            .unwrap_or_else(|| panic!("no reply {id} in\n{out}\nstderr:\n{err}"))
+    };
+    assert_eq!(
+        reply(1)["result"]["serverInfo"]["name"],
+        "autobahn-client",
+        "{out}"
+    );
+    let status = &reply(2)["result"];
+    assert_eq!(status["isError"], false, "{status}");
+    assert_eq!(
+        status["structuredContent"]["items"][0]["id"],
+        job.id.as_str(),
+        "{status}"
+    );
+    let workers = &reply(3)["result"]["structuredContent"]["items"];
+    assert_eq!(workers[0]["name"], "pi-local", "{workers}");
+    assert!(err.contains("exit 0"), "{err}");
+    assert!(!err.contains("copy has the token"), "{err}");
+    // The supervisor's commit of what the worker left ran under the
+    // sandbox and went out through the bundle.
+    let files = git(
+        &s.remote,
+        &["ls-tree", "--name-only", "refs/heads/task/web-1"],
+    );
+    assert!(files.contains("left.txt"), "{files}");
+    // The ruleset is in the job's spec.
+    let spec =
+        autobahn_client::jobfiles::read_spec(&state.join("supervisors").join(&job.id)).unwrap();
+    let sb = spec.sandbox.unwrap();
+    assert!(sb.ruleset.is_some() && sb.profile.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+async fn linux_dispatch_refused(hooks: autobahn_client::dispatch::DispatchHooks, want: &str) {
+    let s = setup().await;
+    let probe = script(
+        &s,
+        "w.sh",
+        "printf '## Goal\\nx\\n' > \"$AUTOBAHN_HANDOFF_PATH\"",
+    );
+    let mut o = opts(None);
+    o.dispatch_hooks = hooks;
+    let usable = linux_sandbox_usable();
+    let (d, _) = linux_isolated(&s, worker(&probe), o);
+    let err = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap_err();
+    let err = format!("{err:#}");
+    match usable {
+        true => assert!(err.contains(want), "{err}"),
+        false => assert!(err.contains("Linux sandbox cannot be set up"), "{err}"),
+    }
+    let t = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(t.task.lease_holder, None);
+    assert_eq!(t.task.state, "ready");
+}
+
+/// A dispatch whose self-test fails is refused and the task given back:
+/// the test hook allows the canary socket in the self-test's ruleset.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_linux_selftest_refuses_the_dispatch() {
+    let hooks = autobahn_client::dispatch::DispatchHooks {
+        sandbox_selftest_mutant: Some("allow-canary-socket".into()),
+        ..Default::default()
+    };
+    linux_dispatch_refused(hooks, "probe 3 failed").await;
+}
+
+/// On a kernel whose Landlock rejects `RESOLVE_UNIX` (the debug-only
+/// mutant of `sandbox-run`), the dispatch is refused naming it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kernel_without_resolve_unix_refuses_the_dispatch() {
+    let hooks = autobahn_client::dispatch::DispatchHooks {
+        sandbox_env: vec![(
+            autobahn_client::sandbox_linux::MUTANT_ENV.into(),
+            "reject-resolve-unix".into(),
+        )],
+        ..Default::default()
+    };
+    linux_dispatch_refused(hooks, "RESOLVE_UNIX").await;
 }
