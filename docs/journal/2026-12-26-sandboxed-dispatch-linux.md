@@ -137,6 +137,11 @@ On this Linux machine (kernel `7.2.12+deb13-amd64`), with
   answered `initialize`, `job_status` and `list_workers` with no token in
   its config copy; the branch was pushed with the worker's commit and the
   supervisor's commit of `left.txt`.
+- `cargo test -p autobahn-client --no-fail-fast`, twice: every target
+  passed except one timing test in `tests/supervisor.rs` per run, a
+  different one each time (the AB-195 sweep race, then
+  `roles::token_files_left_on_a_done_job_are_revoked_by_a_later_pass`
+  waiting 15 s). Neither touches the sandbox, and each passed 3 of 3 alone.
 - `cargo test -p autobahn-client --test supervisor bundle`: 8 passed. With
   the tip check in `BundlePush::load` replaced by `if false && ...`, the new
   test failed (something was pushed); restored.
