@@ -165,6 +165,13 @@ autobahn-skills goes to 0.4.18.
   worker never started normally sends nothing. A 404 is
   ignored; any other failure, after up to 3 tries of 3 s, is a job warning
   and does not change the job's outcome (AB-2347).
+- researcher: `researcher-mirror.service` and `researcher-mirror.timer` run
+  `mirror index` and `mirror fetch --jobs 2` daily at 06:00 UTC through a new
+  `mirror.sh`, so the PDF mirror no longer depends on a hand run on the
+  machine that holds the database. The root is `RESEARCHER_MIRROR` in
+  `/etc/researcher/mirror.env`; a root without its `.researcher-mirror` file
+  (an unmounted share) fails the run. The timer is installed disabled
+  (AB-2544).
 - autobahn-skills 0.4.18: the delegate skill says what a dispatched worker
   can reach with `[isolation]` off and on (AB-87).
 - researcher: `profile_categories = true` under `[judge]` in an instance's

@@ -1467,7 +1467,8 @@ here; data only flows from the producer to it.
 installs:
 
 - `/usr/bin/researcher`;
-- `daily.sh`, `backfill.sh`, `post.sh`, `pull-profiles.sh` and `lib.sh` in
+- `daily.sh`, `backfill.sh`, `mirror.sh`, `post.sh`, `pull-profiles.sh` and
+  `lib.sh` in
   `/usr/share/researcher/scripts`,
   with a file `/usr/share/researcher/packaged` that marks this copy. There,
   `RESEARCHER` defaults to `/usr/bin/researcher` instead of
@@ -1475,7 +1476,8 @@ installs:
   `INSTANCE` is set (the `data/` defaults of `daily.sh` and `backfill.sh`
   would be under `/usr/share/researcher`);
 - `researcher-daily.service`, `researcher-daily.timer`,
-  `researcher-daily-retry.timer`, `researcher-post.service`,
+  `researcher-daily-retry.timer`, `researcher-mirror.service`,
+  `researcher-mirror.timer`, `researcher-post.service`,
   `researcher-post.timer`, `researcher-feedback.service`,
   `researcher-feedback.timer` and `researcher-serve.service` in
   `/usr/lib/systemd/system`.
@@ -1592,6 +1594,30 @@ judge run.
 sudo -u researcher /usr/bin/researcher --instance /var/lib/researcher match post
 sudo systemctl enable --now researcher-post.timer researcher-feedback.timer
 journalctl -u researcher-post.service -u researcher-feedback.service
+```
+
+`researcher-mirror.service` runs `mirror.sh` as `researcher`: `mirror index`,
+then `mirror fetch --root "$RESEARCHER_MIRROR" --jobs 2`, appending to
+`/var/lib/researcher/logs/mirror/<UTC date>.log` (the instance's log
+directory) and exiting 1 if either failed. `mirror` opens the database
+directly, so it runs where the database lives. `/etc/researcher/mirror.env`,
+which the package does not ship, must set `RESEARCHER_MIRROR` to the mirror
+root, for example `RESEARCHER_MIRROR=/srv/arxiv`; it may set `FETCH_JOBS`.
+Without the root, or without a `.researcher-mirror` file in it (an unmounted
+share), the script exits 1 before any command and names what is missing.
+The unit can write only `/var/lib/researcher` and `/srv/arxiv`; another root
+needs a drop-in that adds it to `ReadWritePaths`. Downloads run 2 at a time on
+purpose: the root is a dataset on a ZFS pool whose write bursts stall the
+VM's own SQLite (`docs/journal/2026-12-19-vm-disk-write-stalls.md`). A run
+that stored 25.3 GB at about 19 MB/s with `--jobs 2` produced 4 slow
+statements. `researcher-mirror.timer` starts it daily at 06:00 UTC, away from
+the 14:00 daily run, and is installed disabled. `mirror extract` is not part
+of it.
+
+```sh
+echo RESEARCHER_MIRROR=/srv/arxiv | sudo tee /etc/researcher/mirror.env
+sudo systemctl enable --now researcher-mirror.timer
+journalctl -u researcher-mirror.service
 ```
 
 `researcher-serve.service` runs `researcher serve` on the instance as
