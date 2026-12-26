@@ -153,6 +153,10 @@ fn every_probe_fails_outside_the_sandbox() {
     assert!(!f.dirs.layout().join("moved").exists());
 }
 
+/// (the probe that must fail, what the mutant changes, its ruleset, its
+/// `sandbox-run` environment)
+type Mutant<'a> = (u8, &'a str, RulesetSpec, Vec<(String, String)>);
+
 /// One mutant per probe; each must fail its probe and only its probe.
 #[test]
 fn each_probe_catches_its_rule_removed() {
@@ -162,7 +166,7 @@ fn each_probe_catches_its_rule_removed() {
     let f = fixture();
     let spec = sandbox::linux_ruleset(&f.job).unwrap();
     let env = |m: &str| vec![(MUTANT_ENV.to_string(), m.to_string())];
-    let mut mutants: Vec<(u8, &str, RulesetSpec, Vec<(String, String)>)> = Vec::new();
+    let mut mutants: Vec<Mutant> = Vec::new();
     let mut m = spec.clone();
     let before = m.read_trees.len();
     m.read_trees.retain(|p| p != Path::new("/etc"));

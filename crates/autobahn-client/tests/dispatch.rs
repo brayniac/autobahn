@@ -7690,6 +7690,14 @@ async fn an_isolated_linux_worker_runs_sandboxed_and_still_hands_off() {
         assert!(probe.contains(want), "{want:?} not in\n{probe}");
     }
     assert!(!state.join("written-by-worker").exists());
+    // `/proc` is the PID namespace's: the worker's shell and the few
+    // processes it started, not this machine's.
+    let procs: usize = probe
+        .lines()
+        .find_map(|l| l.strip_prefix("processes: "))
+        .and_then(|n| n.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no process count in\n{probe}"));
+    assert!((1..20).contains(&procs), "{procs} processes in /proc");
     // Neither listener was reached.
     for l in [&l_outside, &l_leads] {
         l.set_nonblocking(true).unwrap();
