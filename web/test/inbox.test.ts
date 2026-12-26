@@ -1,9 +1,14 @@
 import { render, screen } from "@testing-library/svelte";
 import { describe, expect, it } from "vitest";
 import Inbox from "../src/pages/Inbox.svelte";
-import type { InboxData } from "../src/lib/types/api";
+import type { InboxData, LeadRow } from "../src/lib/types/api";
 
-const EMPTY = { questions: [], unstructured: [], notifications: [] };
+const EMPTY = {
+  questions: [],
+  unstructured: [],
+  notifications: [],
+  leads: [],
+};
 
 const DATA: InboxData = {
   ...EMPTY,
@@ -125,5 +130,97 @@ describe("Inbox", () => {
       "2026-12-25T00:38:00Z",
     );
     expect(container).toBeTruthy();
+  });
+});
+
+const QUIET: LeadRow = {
+  project: "OPS",
+  href: "/p/OPS",
+  status: "quiet",
+  lease: null,
+  expired_lease: null,
+  last_end: null,
+  demand: [],
+  demand_text: "",
+  oldest: null,
+  oldest_age: null,
+};
+
+describe("Inbox leads", () => {
+  it("highlights a project that needs a lead and shows its demand", () => {
+    const { container } = render(Inbox, {
+      data: {
+        ...EMPTY,
+        items: [],
+        flags: [],
+        leads: [
+          {
+            ...QUIET,
+            project: "WEB",
+            href: "/p/WEB",
+            status: "needed",
+            last_end: {
+              kind: "expired",
+              by: "alice/claude-code",
+              session: "lead-1",
+              at: "2026-12-10T08:00:00Z",
+              at_age: "2 h ago",
+            },
+            demand: [
+              { kind: "review", count: 2, label: "2 reviews" },
+              {
+                kind: "owner_answered",
+                count: 1,
+                label: "1 answered question",
+              },
+            ],
+            demand_text: "2 reviews, 1 answered question",
+            oldest: "2026-12-10T07:00:00Z",
+            oldest_age: "3 h ago",
+          },
+          QUIET,
+        ],
+      },
+    });
+    const rows = container.querySelectorAll("section.leads .lead-row");
+    expect(rows).toHaveLength(2);
+    expect(rows[0].classList.contains("lead-needed")).toBe(true);
+    expect(rows[0].textContent).toContain("Needs a lead");
+    expect(rows[0].textContent).toContain("2 reviews, 1 answered question");
+    expect(rows[0].textContent).toContain("died (lease expired)");
+    expect(rows[1].classList.contains("lead-quiet")).toBe(true);
+    expect(rows[1].textContent).toContain("No lead and no demand.");
+  });
+
+  it("shows an expired, unswept lease as expired, not held", () => {
+    const { container } = render(Inbox, {
+      data: {
+        ...EMPTY,
+        items: [],
+        flags: [],
+        leads: [
+          {
+            ...QUIET,
+            status: "expired",
+            expired_lease: {
+              holder: "bob/claude-code",
+              session: "s9",
+              client: null,
+              reserved: false,
+              claimed: "2026-12-10T07:00:00Z",
+              claimed_age: "3 h ago",
+              renewed: "2026-12-10T08:00:00Z",
+              renewed_age: "2 h ago",
+              expires: "2026-12-10T08:30:00Z",
+              expires_in: "90 min ago",
+            },
+          },
+        ],
+      },
+    });
+    const row = container.querySelector("section.leads .lead-row")!;
+    expect(row.textContent).toContain("Lease expired");
+    expect(row.textContent).not.toContain("Lead held");
+    expect(row.textContent).toContain("bob/claude-code");
   });
 });

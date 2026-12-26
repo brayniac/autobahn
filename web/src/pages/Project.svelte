@@ -1,6 +1,7 @@
 <script lang="ts">
   import Layout from "../lib/Layout.svelte";
   import Heatmap from "../lib/Heatmap.svelte";
+  import LeadStatus from "../lib/LeadStatus.svelte";
   import UsageChart from "../lib/UsageChart.svelte";
   import UsageTables from "../lib/UsageTables.svelte";
   import { docHref, projectHref, taskHref, wsHref } from "../lib/data";
@@ -25,6 +26,11 @@
       .filter((x) => x !== null)
       .join(" · ")}
   </p>
+
+  <section class="lead">
+    <h2>Lead</h2>
+    <LeadStatus row={data.lead} showProject={false} />
+  </section>
 
   <section>
     <h2>Board</h2>

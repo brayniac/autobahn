@@ -1,5 +1,6 @@
 <script lang="ts">
   import Layout from "../lib/Layout.svelte";
+  import LeadStatus from "../lib/LeadStatus.svelte";
   import QuestionCard from "../lib/QuestionCard.svelte";
   import { projectHref, taskHref } from "../lib/data";
   import type { InboxData } from "../lib/types/api";
@@ -40,6 +41,19 @@
         {/each}
       </ul>
     {/if}
+  </section>
+
+  <section class="leads">
+    <h2>Leads</h2>
+    <p class="muted">
+      Each project's lead lease and the demand for a lead. Projects that need a
+      lead and have none come first, then held leases, then quiet projects.
+    </p>
+    {#each data.leads as row (row.project)}
+      <LeadStatus {row} />
+    {:else}
+      <p class="muted">No projects.</p>
+    {/each}
   </section>
 
   {#if data.notifications.length > 0}

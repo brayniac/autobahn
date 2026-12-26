@@ -285,6 +285,82 @@ async fn claim_over_an_expired_unswept_lease_records_the_expiry() {
     );
 }
 
+/// AB-2543: an expired, unswept lease is reported in `expired_lease`; once
+/// swept, `last_end` says the session expired; a later clean release makes
+/// `last_end` a release. A scoped lease's expiry is not the unscoped one's.
+#[tokio::test]
+async fn lead_status_reports_the_expired_lease_and_how_the_last_session_ended() {
+    let w = world().await;
+    let s = w.svc.lead_lease(&w.alice, "WEB", None).await.unwrap();
+    assert!(s.last_end.is_none() && s.expired_lease.is_none());
+    w.svc
+        .claim_lead(&w.alice, "WEB", &claim("s1"))
+        .await
+        .unwrap();
+    w.svc
+        .claim_lead(
+            &w.alice,
+            "WEB",
+            &NewLeadClaim {
+                scope: Some("memory".into()),
+                ..claim("m1")
+            },
+        )
+        .await
+        .unwrap();
+    w.clock.advance(31 * MIN);
+    let s = w.svc.lead_lease(&w.alice, "WEB", None).await.unwrap();
+    assert!(s.lease.is_none());
+    assert_eq!(s.expired_lease.as_ref().unwrap().session, "s1");
+    assert!(s.last_end.is_none());
+
+    assert_eq!(w.svc.sweep_expired_lead_leases().await.unwrap(), 2);
+    let s = w.svc.lead_lease(&w.alice, "WEB", None).await.unwrap();
+    assert!(s.expired_lease.is_none());
+    let end = s.last_end.unwrap();
+    assert_eq!(
+        (end.kind.as_str(), end.session.as_str(), end.at),
+        ("expired", "s1", T0 + 30 * MIN)
+    );
+    assert_eq!(end.by, "alice/claude-code");
+
+    w.svc.claim_lead(&w.bob, "WEB", &claim("s2")).await.unwrap();
+    w.clock.advance(MIN);
+    w.svc
+        .release_lead(
+            &w.bob,
+            "WEB",
+            &NewLeadRelease {
+                session: "s2".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let end = w
+        .svc
+        .lead_lease(&w.alice, "WEB", None)
+        .await
+        .unwrap()
+        .last_end
+        .unwrap();
+    assert_eq!(
+        (end.kind.as_str(), end.session.as_str()),
+        ("released", "s2")
+    );
+    let scoped = w
+        .svc
+        .lead_lease(&w.alice, "WEB", Some("memory"))
+        .await
+        .unwrap()
+        .last_end
+        .unwrap();
+    assert_eq!(
+        (scoped.kind.as_str(), scoped.session.as_str()),
+        ("expired", "m1")
+    );
+}
+
 fn window(start: i64, end: i64) -> LeadWindow {
     LeadWindow {
         started_at: start,
