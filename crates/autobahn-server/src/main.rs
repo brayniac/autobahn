@@ -226,6 +226,12 @@ enum Cmd {
         /// already exists without that role; use actor-role to change it.
         #[arg(long, value_parser = parse_role, conflicts_with_all = ["held", "worker", "no_claim"])]
         role: Option<Role>,
+        /// Issue an answer token for the user: accepted only to answer owner
+        /// questions (answer_question, `POST /api/questions/<id>/answer`),
+        /// read them and whoami; refused for everything else. Paste it once
+        /// on the web UI's /inbox/token page to answer from the inbox.
+        #[arg(long, conflicts_with_all = ["agent", "held", "worker", "no_claim", "role"])]
+        answer: bool,
     },
     /// Set an actor's factory role: lead, researcher, maintainer,
     /// security_auditor, worker, reviewer, security_reviewer, integrator,
@@ -739,7 +745,17 @@ async fn main() -> anyhow::Result<()> {
             worker,
             no_claim,
             role,
+            answer,
         } => {
+            if answer {
+                let (actor, token) = svc.create_answer_token(&handle, &label).await?;
+                eprintln!(
+                    "answer token for {} (answers owner questions only, shown once):",
+                    actor.display
+                );
+                println!("{token}");
+                return Ok(());
+            }
             let settings = autobahn_server::service::ActorSettings {
                 held,
                 can_accept: !worker,

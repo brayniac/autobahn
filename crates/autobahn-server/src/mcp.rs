@@ -26,6 +26,7 @@ use crate::service::accounting::{
 };
 use crate::service::lead_demand::{LeadDemand, LeadDemandQuery};
 use crate::service::leads::{LeadClaim, LeadLease, LeadRelease, NewLeadClaim, NewLeadRelease};
+use crate::service::questions::{AskedQuestion, NewAnswer, NewQuestion, OwnerQuestion};
 use crate::service::scorecard::Scorecard;
 use crate::service::{
     AttentionItem, CatchUp, CatchUpQuery, ClaimOptions, DocScope, GroupClaim, GroupJobsAdded,
@@ -72,6 +73,10 @@ impl Mcp {
 /// The tools open to the long-lived token of a role that runs jobs
 /// ([`Actor::only_mints`]). `call_tool` refuses it every other one.
 const ROLE_TOKEN_TOOLS: [&str; 3] = ["whoami", "mint_job_token", "revoke_job_token"];
+
+/// The tools open to an answer token ([`Actor::answer_only`]). `call_tool`
+/// refuses it every other one.
+const ANSWER_TOKEN_TOOLS: [&str; 3] = ["whoami", "answer_question", "get_question"];
 
 /// The calling actor.
 fn actor(parts: &Parts) -> Result<Actor, String> {
@@ -447,6 +452,48 @@ pub struct ReleaseLeadArgs {
     pub project: String,
     #[serde(flatten)]
     pub release: NewLeadRelease,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AskOwnerArgs {
+    /// Task reference, e.g. "WEB-12".
+    pub task: String,
+    #[serde(flatten)]
+    pub question: NewQuestion,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct QuestionArg {
+    /// Question id, e.g. "WEB-12#q1".
+    pub id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AnswerQuestionArgs {
+    /// Question id, e.g. "WEB-12#q1".
+    pub id: String,
+    #[serde(flatten)]
+    pub answer: NewAnswer,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ApplyAnswerArgs {
+    /// Question id, e.g. "WEB-12#q1".
+    pub id: String,
+    /// What you did with the answer.
+    pub note: String,
+    /// For a question asked with applied_by "client": the asking client's
+    /// registry id. Refused without it, or with another client's.
+    #[serde(default)]
+    pub client: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct WithdrawQuestionArgs {
+    /// Question id, e.g. "WEB-12#q1".
+    pub id: String,
+    /// Why the question no longer matters.
+    pub reason: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -997,7 +1044,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Get a task, its latest handoff and its history (claims, progress notes, state changes, completion summary). detail full (default) returns the whole history; brief leaves the handoff body out and returns the newest 10 events with history_total and history_counts per kind."
+        description = "Get a task, its latest handoff, its history (claims, progress notes, state changes, completion summary) and its owner questions (ask_owner) with their state and answers. detail full (default) returns the whole history; brief leaves the handoff body out and returns the newest 10 events with history_total and history_counts per kind."
     )]
     async fn get_task(
         &self,
@@ -1375,7 +1422,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Whether a project needs a lead session now, and why: autobahn-client's leads loop calls it each pass before launching an automatic lead. Returns project, needed (true when any reason exists), reasons (kind, task, group for group_decision, and since, when the reason became true, RFC 3339), oldest_since, lead_lease (the live unscoped lead lease or launch reservation, if any; a held one means do not launch) and last_release (the last release of that lease, with its handoff doc). Reason kinds, in this order, then oldest first: review (a task in review that no one holds), group_decision (a task's newest attempt group finished with no selection, since it finished; or its newest selection chose an attempt and the task is not done yet, since the selection), ready_dispatch (the newest handoffs/lead-YYYY-MM-DD doc's Next dispatches section names a task that is ready, not proposed, held by no one and in no running attempt group; since is the later of that doc version and the task's last update), research_flag (an open research flag; only with research_inbox true), experiment_returned (a blocked task labelled experiment, held by no one, whose latest handoff parks on experiments that are all in finished_experiments; the server cannot read SystemsLab, so the caller passes each finished experiment's id and finished_at; since is the latest finish, or the handoff if later). Not reasons: running jobs, other blocked tasks, open owner questions, ready tasks not in Next dispatches. client is the caller's autobahn-client id."
+        description = "Whether a project needs a lead session now, and why: autobahn-client's leads loop calls it each pass before launching an automatic lead. Returns project, needed (true when any reason exists), reasons (kind, task, group for group_decision, question for owner_answered, and since, when the reason became true, RFC 3339), oldest_since, lead_lease (the live unscoped lead lease or launch reservation, if any; a held one means do not launch) and last_release (the last release of that lease, with its handoff doc). Reason kinds, in this order, then oldest first: review (a task in review that no one holds), group_decision (a task's newest attempt group finished with no selection, since it finished; or its newest selection chose an attempt and the task is not done yet, since the selection), ready_dispatch (the newest handoffs/lead-YYYY-MM-DD doc's Next dispatches section names a task that is ready, not proposed, held by no one and in no running attempt group; since is the later of that doc version and the task's last update), research_flag (an open research flag; only with research_inbox true), owner_answered (an owner question answered and not yet marked with apply_answer, since the answer; a question asked with applied_by \"client\" is never one), experiment_returned (a blocked task labelled experiment, held by no one, whose latest handoff parks on experiments that are all in finished_experiments; the server cannot read SystemsLab, so the caller passes each finished experiment's id and finished_at; since is the latest finish, or the handoff if later). Not reasons: running jobs, other blocked tasks, open owner questions, ready tasks not in Next dispatches. client is the caller's autobahn-client id; with it, client_questions lists the questions that client asked with applied_by \"client\", open or answered and not yet applied, with their answers, for the client to act on and apply_answer."
     )]
     async fn lead_demand(
         &self,
@@ -1384,6 +1431,69 @@ impl Mcp {
     ) -> Out<LeadDemand> {
         let a = actor(&parts)?;
         out(self.svc.lead_demand(&a, &p.project, &p.query).await)
+    }
+
+    #[tool(
+        description = "Ask the project's owner a question on a task, instead of AskUserQuestion when nobody watches the session. question and context are markdown; options are 2 to 8 choices, each {id, label, detail?} with id 1-16 characters of a-z, 0-9 or '-' (not \"other\"), unique; recommendation names the option you recommend; allow_other (default true) lets the owner answer \"other\" with a note. Adds the needs-owner label to the task if missing and records owner_question_asked. Returns the question with its id (\"<task ref>#q<n>\"); the same question text asked again while it is open on the task returns the existing one, with created false. The owner answers in the web inbox; an answered question shows in lead_demand as owner_answered until you mark it with apply_answer. Do not dispatch work that depends on the answer. applied_by \"client\" with client (the asking autobahn-client's id) is for a question the client applies itself: it wakes no lead, and only that client sees it in lead_demand and may apply it."
+    )]
+    async fn ask_owner(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<AskOwnerArgs>,
+    ) -> Out<AskedQuestion> {
+        let a = actor(&parts)?;
+        out(self.svc.ask_owner(&a, &p.task, &p.question).await)
+    }
+
+    #[tool(
+        description = "Read one owner question by id (\"<task ref>#q<n>\"), with its state and answer. get_task lists a task's questions."
+    )]
+    async fn get_question(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<QuestionArg>,
+    ) -> Out<OwnerQuestion> {
+        let a = actor(&parts)?;
+        out(self.svc.get_question(&a, &p.id).await)
+    }
+
+    #[tool(
+        description = "Answer an open owner question as the owner: answer is an option id, or \"other\" (when the question allows it) with a note saying what you want; note is optional otherwise. Only a person (a human actor with access to the project) may answer; an agent is refused, so an agent cannot answer its own question. Records owner_answered and removes the task's needs-owner label when no open question is left on it. Repeating the same answer returns the question; another answer to an answered question is refused."
+    )]
+    async fn answer_question(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<AnswerQuestionArgs>,
+    ) -> Out<OwnerQuestion> {
+        let a = actor(&parts)?;
+        out(self.svc.answer_question(&a, &p.id, &p.answer).await)
+    }
+
+    #[tool(
+        description = "Mark an answered owner question applied, after you acted on the answer: note says what you did. This ends its owner_answered demand. A question asked with applied_by \"client\" is applied only with client set to the asking client's id. A question with no answer is refused: only the owner answers. Records owner_answer_applied."
+    )]
+    async fn apply_answer(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<ApplyAnswerArgs>,
+    ) -> Out<OwnerQuestion> {
+        let a = actor(&parts)?;
+        out(self
+            .svc
+            .apply_answer(&a, &p.id, &p.note, p.client.as_deref())
+            .await)
+    }
+
+    #[tool(
+        description = "Withdraw an open or answered owner question that no longer matters, with a reason. Only its asker or a person may. Removes the task's needs-owner label when no open question is left on it. Records owner_question_withdrawn."
+    )]
+    async fn withdraw_question(
+        &self,
+        Extension(parts): Extension<Parts>,
+        Parameters(p): Parameters<WithdrawQuestionArgs>,
+    ) -> Out<OwnerQuestion> {
+        let a = actor(&parts)?;
+        out(self.svc.withdraw_question(&a, &p.id, &p.reason).await)
     }
 
     #[tool(description = "A task's handoffs, newest first.")]
@@ -1674,7 +1784,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed, updated or accepted, handoffs (title line and Left to do), attempts and review verdicts, expired leases, attempt groups created, abandoned and selected from; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include lead_claimed, lead_released, lead_expired and lead_forced (lead leases; data has scope, session, client and, for lead_forced, forced_over), doc_written, journal_synced, project_created, project_updated, project_renamed, project_merged, workstream_created and workstream_updated."
+        description = "Structured events in a time window for one project, a list of projects or every project you can see: tasks created, claimed, released, completed, updated or accepted, handoffs (title line and Left to do), attempts and review verdicts, expired leases, attempt groups created, abandoned and selected from; plus which tasks are held now and by whom. Events are oldest first. This returns data only: summarise it and pick out themes yourself. With neither since nor after_event, the window starts after your mark (24 hours back if you have none). A call with no since and no after_event over all visible projects moves that mark: to the last event returned if the result is truncated (call again for the rest), otherwise to the newest event. A call that names projects, or gives since or after_event, leaves the mark alone; continue a truncated one by repeating it with after_event set to the last event's id. The mark is shared by every session of your actor; another session's catch-up moves it. Event kinds also include lead_claimed, lead_released, lead_expired and lead_forced (lead leases; data has scope, session, client and, for lead_forced, forced_over), owner_question_asked, owner_answered, owner_answer_applied and owner_question_withdrawn (owner questions; data has question, the id), doc_written, journal_synced, project_created, project_updated, project_renamed, project_merged, workstream_created and workstream_updated."
     )]
     async fn catch_up(
         &self,
@@ -1707,10 +1817,22 @@ impl ServerHandler for Mcp {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        if !ROLE_TOKEN_TOOLS.contains(&request.name.as_ref()) {
+        let name: &str = request.name.as_ref();
+        let (mints, answers) = (
+            ROLE_TOKEN_TOOLS.contains(&name),
+            ANSWER_TOKEN_TOOLS.contains(&name),
+        );
+        if !(mints && answers) {
             let refused = match context.extensions.get::<Parts>() {
                 Some(parts) => actor(parts)
-                    .and_then(|a| a.refuse_only_mints().map_err(|e| e.tool_text()))
+                    .and_then(|a| {
+                        let r = if mints { Ok(()) } else { a.refuse_only_mints() };
+                        r.and_then(|()| match answers {
+                            true => Ok(()),
+                            false => a.refuse_answer_only(),
+                        })
+                        .map_err(|e| e.tool_text())
+                    })
                     .err(),
                 None => Some("no HTTP request attached".into()),
             };

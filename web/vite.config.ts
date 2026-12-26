@@ -50,6 +50,7 @@ export default defineConfig({
       input: {
         theme: THEME,
         inbox: "inbox.html",
+        "inbox-token": "inbox-token.html",
         activity: "activity.html",
         about: "about.html",
         doc: "doc.html",

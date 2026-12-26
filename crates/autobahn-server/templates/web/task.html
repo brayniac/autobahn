@@ -29,6 +29,27 @@
 <div class="md">{{ acceptance_html|safe }}</div>
 </section>
 
+{% if !questions.is_empty() %}
+<section id="questions">
+<h2>Owner questions</h2>
+{% for q in questions %}
+<div class="question" id="{{ q.anchor }}">
+<h3>{{ q.id }} · {{ q.state }}</h3>
+<p class="muted">asked by {{ q.asked_by }}, {{ q.asked }}{% if q.state == "open" %} · <a href="/inbox#{{ q.anchor }}">answer in the inbox</a>{% endif %}</p>
+<div class="md">{{ q.question_html|safe }}</div>
+{% if let Some(c) = q.context_html %}<details><summary>Context</summary><div class="md">{{ c|safe }}</div></details>{% endif %}
+<ul>
+{% for (id, label, recommended, chosen) in q.options %}<li>{% if *chosen %}<strong>{% endif %}<code>{{ id }}</code> {{ label }}{% if *chosen %}</strong> (answer){% endif %}{% if *recommended %} <span class="tag">recommended</span>{% endif %}</li>
+{% endfor %}{% if q.other %}<li><strong>other</strong> (answer)</li>{% endif %}
+</ul>
+{% if let Some(a) = q.answered %}<p>Answered {{ a }}{% if let Some(n) = q.answer_note %}: {{ n }}{% endif %}</p>{% endif %}
+{% if let Some(a) = q.applied %}<p>Applied {{ a }}{% if let Some(n) = q.applied_note %}: {{ n }}{% endif %}</p>{% endif %}
+{% if let Some(w) = q.withdrawn %}<p>Withdrawn {{ w }}{% if let Some(n) = q.withdrawn_note %}: {{ n }}{% endif %}</p>{% endif %}
+</div>
+{% endfor %}
+</section>
+{% endif %}
+
 {% if let Some(g) = group %}
 <section id="group">
 <h2>Attempt group</h2>

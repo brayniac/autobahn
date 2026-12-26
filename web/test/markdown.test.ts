@@ -73,10 +73,10 @@ describe("Doc", () => {
   });
 });
 
-// {@html} is allowed on two lines only, each marked with a per-line eslint
-// exception. The sanitiser is the server's: crates/autobahn-server/tests/web.rs
-// checks that a <script> or an onerror= in markdown does not reach the JSON
-// these pages read.
+// {@html} is allowed on the lines listed below only, each marked with a
+// per-line eslint exception. The sanitiser is the server's:
+// crates/autobahn-server/tests/web.rs checks that a <script> or an onerror= in
+// markdown does not reach the JSON these pages read.
 describe("{@html}", () => {
   const SRC = join(import.meta.dirname, "../src");
   function files(dir: string): string[] {
@@ -89,22 +89,27 @@ describe("{@html}", () => {
     );
   }
 
-  // The exact expression allowed on each file's one {@html} line. A line
-  // count is not enough: a second {@html data.title} on the same line would
-  // pass it and be stored XSS.
-  const ALLOWED: Record<string, string> = {
-    "pages/About.svelte": "{@html data.summary_html}",
-    "pages/Doc.svelte": "{@html data.html}",
+  // The exact expressions allowed on each file's {@html} lines, one per
+  // line. A line count is not enough: a second {@html data.title} on the
+  // same line would pass it and be stored XSS. QuestionCard.svelte inserts
+  // an owner question's markdown, rendered by the server (AB-2529).
+  const ALLOWED: Record<string, string[]> = {
+    "lib/QuestionCard.svelte": [
+      "{@html q.question_html}",
+      "{@html q.context_html}",
+      "{@html o.detail_html}",
+    ],
+    "pages/About.svelte": ["{@html data.summary_html}"],
+    "pages/Doc.svelte": ["{@html data.html}"],
   };
 
-  it("appears only in About.svelte and Doc.svelte, once, with the allowed expression, after its exception", () => {
-    const found: string[] = [];
+  it("appears only on the allowed lines, once each, with the allowed expression, after its exception", () => {
+    const found: Record<string, string[]> = {};
     for (const f of files(SRC)) {
       const rel = f.slice(SRC.length + 1);
       const lines = readFileSync(f, "utf8").split("\n");
       lines.forEach((line, i) => {
         if (!line.includes("{@html")) return;
-        found.push(rel);
         expect(lines[i - 1]).toContain(
           "eslint-disable-next-line svelte/no-at-html-tags",
         );
@@ -112,9 +117,10 @@ describe("{@html}", () => {
         const expr = line
           .slice(line.indexOf("{@html"))
           .match(/^\{@html [^}]*\}/);
-        expect(expr?.[0]).toBe(ALLOWED[rel]);
+        expect(ALLOWED[rel] ?? []).toContain(expr?.[0]);
+        (found[rel] ??= []).push(expr![0]);
       });
     }
-    expect(found.sort()).toEqual(Object.keys(ALLOWED));
+    expect(found).toEqual(ALLOWED);
   });
 });

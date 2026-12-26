@@ -1,0 +1,87 @@
+// The inbox's answer form (AB-2529): the answer token kept in this browser,
+// and the POST that answers an owner question. The web UI's own routes are
+// GET-only; the answer goes to the JSON API, through the server's bearer
+// layer, with the answer token as `Authorization: Bearer`. A bearer header,
+// not a cookie, so a page on another site cannot send it.
+
+/** The `localStorage` key of the answer token. */
+export const TOKEN_KEY = "autobahn-answer-token";
+
+/** The stored answer token, or null. */
+export function getToken(store: Storage = localStorage): string | null {
+  const t = store.getItem(TOKEN_KEY);
+  return t === null || t.trim() === "" ? null : t.trim();
+}
+
+export function setToken(token: string, store: Storage = localStorage): void {
+  store.setItem(TOKEN_KEY, token.trim());
+}
+
+export function clearToken(store: Storage = localStorage): void {
+  store.removeItem(TOKEN_KEY);
+}
+
+/** The API path of a question's answer: the id's `#` is encoded. */
+export function answerPath(id: string): string {
+  return `/api/questions/${encodeURIComponent(id)}/answer`;
+}
+
+export type AnswerResult =
+  | { ok: true; state: string; answer: string }
+  | { ok: false; status: number; error: string };
+
+/** Post an answer with the stored token. */
+export async function postAnswer(
+  id: string,
+  answer: string,
+  note: string,
+  token: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<AnswerResult> {
+  const body: { answer: string; note?: string } = { answer };
+  if (note.trim() !== "") body.note = note.trim();
+  let resp: Response;
+  try {
+    resp = await fetchImpl(answerPath(id), {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+    });
+  } catch (e) {
+    return { ok: false, status: 0, error: String(e) };
+  }
+  const text = await resp.text();
+  if (!resp.ok) {
+    let error = text;
+    try {
+      const j = JSON.parse(text) as { error?: string };
+      if (typeof j.error === "string") error = j.error;
+    } catch {
+      // Not JSON: keep the text.
+    }
+    return { ok: false, status: resp.status, error: error || resp.statusText };
+  }
+  const q = JSON.parse(text) as { state: string; answer: string };
+  return { ok: true, state: q.state, answer: q.answer };
+}
+
+/** Check a token with `GET /api/me`; returns the actor's display name. */
+export async function checkToken(
+  token: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ ok: true; who: string } | { ok: false; error: string }> {
+  try {
+    const resp = await fetchImpl("/api/me", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!resp.ok)
+      return { ok: false, error: `${resp.status} ${resp.statusText}` };
+    const me = (await resp.json()) as { actor?: { display?: string } };
+    return { ok: true, who: me.actor?.display ?? "?" };
+  } catch (e) {
+    return { ok: false, error: String(e) };
+  }
+}

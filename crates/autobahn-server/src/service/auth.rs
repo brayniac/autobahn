@@ -38,6 +38,9 @@ impl Default for ActorSettings {
 /// queues behind any other writer.
 pub const LAST_USED_INTERVAL_MS: i64 = 60_000;
 
+/// `tokens.kind` of an answer token.
+const TOKEN_KIND_ANSWER: &str = "answer";
+
 const ACTOR_SELECT: &str = "SELECT a.id, u.id AS user_id, u.handle, a.kind, an.display, u.is_admin, a.intake, a.can_accept, a.can_claim, a.role \
     FROM actors a JOIN users u ON u.id = a.user_id JOIN actor_names an ON an.id = a.id";
 
@@ -75,6 +78,8 @@ struct AuthRow {
     job_id: Option<String>,
     task_id: Option<String>,
     job_side: Option<String>,
+    /// `answer` for an answer token, else NULL.
+    kind: Option<String>,
     /// The reference of `task_id`'s task.
     task: Option<String>,
     last_used_at: Option<i64>,
@@ -126,6 +131,7 @@ fn actor_from_row(r: ActorRow) -> Result<Actor> {
         role: r.role.as_deref().map(Role::parse).transpose()?,
         job: None,
         token_id: None,
+        answer_only: false,
     })
 }
 
@@ -372,6 +378,25 @@ impl Service {
             .await
     }
 
+    /// Issue an answer token for `handle`'s human actor (created if it does
+    /// not exist): a token the server accepts only for `answer_question` and
+    /// the reads the web inbox needs (AB-2529). The person pastes it once on
+    /// the inbox's token page.
+    pub async fn create_answer_token(&self, handle: &str, label: &str) -> Result<(Actor, String)> {
+        let (mut actor, token) = self
+            .issue_token_of_kind(
+                handle,
+                None,
+                label,
+                ActorSettings::default(),
+                None,
+                Some(TOKEN_KIND_ANSWER),
+            )
+            .await?;
+        actor.answer_only = true;
+        Ok((actor, token))
+    }
+
     async fn issue_token(
         &self,
         handle: &str,
@@ -379,6 +404,19 @@ impl Service {
         label: &str,
         settings: ActorSettings,
         role: Option<Role>,
+    ) -> Result<(Actor, String)> {
+        self.issue_token_of_kind(handle, agent, label, settings, role, None)
+            .await
+    }
+
+    async fn issue_token_of_kind(
+        &self,
+        handle: &str,
+        agent: Option<&str>,
+        label: &str,
+        settings: ActorSettings,
+        role: Option<Role>,
+        token_kind: Option<&str>,
     ) -> Result<(Actor, String)> {
         let ActorSettings {
             held,
@@ -471,12 +509,13 @@ impl Service {
             }
         };
         let token = new_token();
-        sqlx::query("INSERT INTO tokens (id, actor_id, token_hash, label, created_at) VALUES (?, ?, ?, ?, ?)")
+        sqlx::query("INSERT INTO tokens (id, actor_id, token_hash, label, created_at, kind) VALUES (?, ?, ?, ?, ?, ?)")
             .bind(new_id())
             .bind(&actor_id)
             .bind(hash_token(&token))
             .bind(label)
             .bind(self.clock.now())
+            .bind(token_kind)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -774,7 +813,7 @@ impl Service {
         let hash = hash_token(token);
         let now = self.clock.now();
         let row: Option<AuthRow> = sqlx::query_as(
-            "SELECT k.id, k.actor_id, k.job_id, k.task_id, k.job_side, k.last_used_at, \
+            "SELECT k.id, k.actor_id, k.job_id, k.task_id, k.job_side, k.kind, k.last_used_at, \
              p.key || '-' || t.number AS task FROM tokens k \
              LEFT JOIN tasks t ON t.id = k.task_id LEFT JOIN projects p ON p.id = t.project_id \
              WHERE k.token_hash = ? AND k.revoked_at IS NULL \
@@ -787,6 +826,15 @@ impl Service {
         let row = row.ok_or(Error::Unauthorized)?;
         let mut actor = self.actor_by_id(&row.actor_id).await?;
         actor.token_id = Some(row.id);
+        match row.kind.as_deref() {
+            None => {}
+            // Issued for a user's human actor only; a row that says
+            // otherwise must not pass as a full token.
+            Some(TOKEN_KIND_ANSWER) if actor.kind == "human" && row.job_id.is_none() => {
+                actor.answer_only = true;
+            }
+            Some(_) => return Err(Error::Unauthorized),
+        }
         if let Some(job_id) = row.job_id {
             // actor-role revokes these; this covers a row it did not.
             if !actor.role.is_some_and(Role::runs_jobs) {

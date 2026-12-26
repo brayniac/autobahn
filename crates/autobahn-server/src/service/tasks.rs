@@ -484,7 +484,9 @@ impl Service {
         let history = self.task_history(&task.id).await?;
         let latest_handoff = self.latest_handoff(&task.id).await?;
         let group = self.task_group(&task.id).await?;
+        let questions = self.task_questions(&task.id).await?;
         Ok(TaskDetail {
+            questions,
             task,
             latest_handoff,
             history,

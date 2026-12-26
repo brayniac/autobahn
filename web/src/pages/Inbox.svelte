@@ -1,5 +1,6 @@
 <script lang="ts">
   import Layout from "../lib/Layout.svelte";
+  import QuestionCard from "../lib/QuestionCard.svelte";
   import { projectHref, taskHref } from "../lib/data";
   import type { InboxData } from "../lib/types/api";
 
@@ -8,6 +9,40 @@
 
 <Layout>
   <h1>Inbox</h1>
+
+  <section>
+    <h2>Questions</h2>
+    {#if data.questions.length === 0}
+      <p class="muted">No open owner questions.</p>
+    {:else}
+      <p class="muted">
+        Owner questions from leads, newest first. Answering needs an answer
+        token in this browser: set it on the <a href="/inbox/token">
+          token page
+        </a>.
+      </p>
+      {#each data.questions as q (q.id)}
+        <QuestionCard {q} />
+      {/each}
+    {/if}
+    {#if data.unstructured.length > 0}
+      <h3>Unstructured</h3>
+      <p class="muted">
+        Tasks labelled needs-owner with the question in the task body. Answer by
+        editing the task.
+      </p>
+      <ul class="unstructured">
+        {#each data.unstructured as u (u.reference)}
+          <li>
+            <a href={taskHref(u.reference)}>{u.reference}</a>
+            {u.title}
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  </section>
+
+  <h2>Proposed tasks</h2>
   <p class="muted">
     Proposed tasks, newest first, research flags counted below. Accept one with
     the accept_task MCP tool; decline it by setting its state to canceled with

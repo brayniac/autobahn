@@ -162,6 +162,7 @@ fn viewer() -> Actor {
         role: None,
         job: None,
         token_id: None,
+        answer_only: false,
     }
 }
 
@@ -190,6 +191,7 @@ pub fn router(
         .route("/assets/{*file}", get(app::assets))
         .route("/inbox", get(inbox))
         .route("/inbox.json", get(inbox_json))
+        .route("/inbox/token", get(inbox_token))
         .route("/activity", get(activity))
         .route("/activity.json", get(activity_json))
         .route("/p/{key}", get(project))
@@ -1234,7 +1236,68 @@ async fn inbox_data(svc: &Service, ui: &Ui) -> Result<app::InboxData, Error> {
             creator: t.created_by,
         })
         .collect();
-    Ok(app::InboxData { items, flags })
+    let mut questions = Vec::new();
+    for q in svc.open_questions(&v).await? {
+        let project = q.task.rsplit_once('-').map_or("", |(k, _)| k).to_string();
+        if hidden.has(&project) {
+            continue;
+        }
+        let title = svc.resolve_task(&v, &q.task).await?.title;
+        questions.push(app::InboxQuestion {
+            anchor: q.id.replace('#', "-"),
+            question_html: markdown::render(&q.question),
+            context_html: q.context.as_deref().map(markdown::render),
+            options: q
+                .options
+                .into_iter()
+                .map(|o| app::InboxOption {
+                    recommended: o.id == q.recommendation,
+                    detail_html: o.detail.as_deref().map(markdown::render),
+                    id: o.id,
+                    label: o.label,
+                })
+                .collect(),
+            recommendation: q.recommendation,
+            allow_other: q.allow_other,
+            asked_by: q.asked_by,
+            asked: ts::fmt(q.created_at),
+            asked_age: rel_age(now, q.created_at),
+            client_applied: q.applied_by.is_some(),
+            id: q.id,
+            task: q.task,
+            project,
+            title,
+        });
+    }
+    let unstructured = svc
+        .unstructured_owner_tasks(&v)
+        .await?
+        .into_iter()
+        .filter(|(_, _, project)| !hidden.has(project))
+        .map(|(reference, title, project)| app::InboxUnstructured {
+            reference,
+            project,
+            title,
+        })
+        .collect();
+    Ok(app::InboxData {
+        questions,
+        unstructured,
+        items,
+        flags,
+    })
+}
+
+/// `/inbox/token`: keep an answer token in this browser. The page's script
+/// stores it in `localStorage`; nothing is sent to the server but the
+/// token check, `GET /api/me` with the token as a bearer header.
+async fn inbox_token(Extension(ui): Extension<Arc<Ui>>) -> Page {
+    app::shell(
+        "inbox-token.html",
+        &app::InboxTokenData {},
+        ui.research_enabled(),
+    )
+    .map_err(|e| ui.fail(e))
 }
 
 async fn inbox(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>) -> Page {
@@ -1426,11 +1489,81 @@ struct TaskPage {
     body_html: String,
     acceptance_html: String,
     history: Vec<EventView>,
+    questions: Vec<QuestionView>,
     handoffs: Vec<HandoffView>,
     attempts: Vec<AttemptView>,
     usage: TaskUsage,
     usage_rows: Vec<UsageRow>,
     research_enabled: bool,
+}
+
+/// One owner question on the task page, with its state and answer.
+struct QuestionView {
+    id: String,
+    /// The element id, `KEY-N-qM`.
+    anchor: String,
+    state: String,
+    asked_by: String,
+    asked: String,
+    question_html: String,
+    context_html: Option<String>,
+    /// (id, label, recommended, chosen) per option.
+    options: Vec<(String, String, bool, bool)>,
+    /// "other" when the owner answered with a note only.
+    other: bool,
+    answer_note: Option<String>,
+    /// "by alice, 2026-12-26 10:00".
+    answered: Option<String>,
+    applied: Option<String>,
+    applied_note: Option<String>,
+    withdrawn: Option<String>,
+    withdrawn_note: Option<String>,
+}
+
+impl From<crate::service::questions::OwnerQuestion> for QuestionView {
+    fn from(q: crate::service::questions::OwnerQuestion) -> Self {
+        let answer = q.answer.as_deref();
+        QuestionView {
+            anchor: q.id.replace('#', "-"),
+            asked: ts::fmt(q.created_at),
+            question_html: markdown::render(&q.question),
+            context_html: q.context.as_deref().map(markdown::render),
+            options: q
+                .options
+                .iter()
+                .map(|o| {
+                    (
+                        o.id.clone(),
+                        o.label.clone(),
+                        o.id == q.recommendation,
+                        answer == Some(o.id.as_str()),
+                    )
+                })
+                .collect(),
+            other: answer == Some(crate::service::questions::OTHER_ANSWER),
+            answered: q.answered_at.map(|at| {
+                format!(
+                    "by {}, {}",
+                    q.answered_by.as_deref().unwrap_or("?"),
+                    ts::fmt(at)
+                )
+            }),
+            applied: q.applied_at.map(ts::fmt),
+            withdrawn: q.withdrawn_at.map(|at| {
+                format!(
+                    "by {}, {}",
+                    q.withdrawn_by.as_deref().unwrap_or("?"),
+                    ts::fmt(at)
+                )
+            }),
+            id: q.id,
+            state: q.state,
+            asked_by: q.asked_by,
+            answer_note: q.answer_note,
+            applied_note: q.applied_note,
+            withdrawn_note: q.withdrawn_note,
+        }
+    }
 }
 
 /// One row of the task page's usage table.
@@ -1567,6 +1700,7 @@ async fn task_page(svc: &Service, ui: &Ui, reference: &str) -> Result<TaskPage, 
         body_html: markdown::render(&t.body),
         acceptance_html: markdown::render(&t.acceptance),
         history: detail.history.into_iter().map(Into::into).collect(),
+        questions: detail.questions.into_iter().map(Into::into).collect(),
         handoffs,
         attempts,
         usage_rows: vec![
