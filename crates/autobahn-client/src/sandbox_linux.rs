@@ -64,8 +64,10 @@ pub const READ_FILE_RIGHTS: u64 = FS_EXECUTE | FS_READ_FILE;
 /// A write tree: everything but making devices and connecting to sockets
 /// (those are [`RulesetSpec::unix_sockets`]).
 pub const WRITE_TREE_RIGHTS: u64 = HANDLED_FS & !(FS_MAKE_CHAR | FS_MAKE_BLOCK | FS_RESOLVE_UNIX);
-/// A device tree (`/dev`): write and ioctl existing files, make nothing.
-pub const DEVICE_TREE_RIGHTS: u64 = FS_WRITE_FILE | FS_IOCTL_DEV;
+/// A device tree (`/dev`): write existing files, make nothing. No
+/// `IOCTL_DEV`: device ioctls on a device the program opens itself are
+/// refused (descriptors inherited from outside are not affected).
+pub const DEVICE_TREE_RIGHTS: u64 = FS_WRITE_FILE;
 
 /// The exit status of `sandbox-run` when it refuses or fails before the
 /// program starts.
