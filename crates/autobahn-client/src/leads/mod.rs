@@ -930,7 +930,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         });
         let exit_ok = ended.status.unwrap_or(0) == 0;
         let handed_off = d.last_release.as_ref().is_some_and(|r| {
-            r.session == cur.session && r.at >= cur.started_ms && r.handoff_path.is_some()
+            r.session == cur.session && r.at >= floor_s(cur.started_ms) && r.handoff_path.is_some()
         });
         let clean = if exit_ok && handed_off && released_by(d, &cur) {
             match self.server.usage_recorded(key, &cur.session).await {
@@ -945,8 +945,10 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         };
         if clean {
             let _ = pd.set_deaths(&Deaths::default());
+            // The release's own time: reasons newer than it count again.
+            let at = d.last_release.as_ref().map_or(ended.at_ms, |r| r.at);
             let _ = pd.set_last_end(&LastEnd {
-                at_ms: ended.at_ms,
+                at_ms: at,
                 clean: true,
                 session: cur.session.clone(),
             });
@@ -1056,16 +1058,23 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
     }
 }
 
+/// `ms` rounded down to the second: the server's timestamps are whole
+/// seconds.
+fn floor_s(ms: i64) -> i64 {
+    ms.div_euclid(1000) * 1000
+}
+
 /// Whether the session gave its lease up with `release_lead` after it
 /// started.
 fn released_by(d: &Demand, cur: &Current) -> bool {
+    let after = floor_s(cur.started_ms);
     d.last_end
         .as_ref()
-        .is_some_and(|e| e.kind == "released" && e.session == cur.session && e.at >= cur.started_ms)
+        .is_some_and(|e| e.kind == "released" && e.session == cur.session && e.at >= after)
         || d.last_end.is_none()
             && d.last_release
                 .as_ref()
-                .is_some_and(|r| r.session == cur.session && r.at >= cur.started_ms)
+                .is_some_and(|r| r.session == cur.session && r.at >= after)
 }
 
 /// The service's leads loop: a round now, then one every `every`, each

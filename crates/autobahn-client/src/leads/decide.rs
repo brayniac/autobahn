@@ -31,12 +31,14 @@ pub fn scaled(d: Duration, minute_ms: i64) -> i64 {
 
 /// The reasons that count: after a clean suspend, only those that became
 /// true after it, so demand the last lead left (owner questions it waits on)
-/// does not relaunch a lead every cooldown.
+/// does not relaunch a lead every cooldown. The server's times are whole
+/// seconds, so a reason of the suspend's own second counts: a relaunch too
+/// many rather than a reason lost.
 pub fn effective_reasons<'a>(d: &'a Demand, last: Option<&LastEnd>) -> Vec<&'a Reason> {
     d.reasons
         .iter()
         .filter(|r| match last {
-            Some(e) if e.clean => r.since > e.at_ms,
+            Some(e) if e.clean => r.since >= e.at_ms.div_euclid(1000) * 1000,
             _ => true,
         })
         .collect()
