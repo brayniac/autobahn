@@ -656,12 +656,9 @@ async fn a_lowered_max_concurrent_winds_the_newest_down() {
     lp.round(&two).await;
     lp.round(&two).await;
     assert_eq!(w.mux.launches().len(), 2);
-    let one = cfg(&format!(
-        "{}",
-        toml::to_string(&two)
-            .unwrap()
-            .replace("[leads]\n", "[leads]\nmax_concurrent = 1\n")
-    ));
+    let one = cfg(&toml::to_string(&two)
+        .unwrap()
+        .replace("[leads]\n", "[leads]\nmax_concurrent = 1\n"));
     assert_eq!(one.leads.max_concurrent(), 1);
     lp.round(&one).await;
     assert!(w.pd("AB").current().unwrap().wind_down.is_none());
