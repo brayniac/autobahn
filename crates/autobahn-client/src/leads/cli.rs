@@ -99,7 +99,20 @@ fn load_config(a: &Args) -> Result<Config> {
 pub fn run(a: Args) -> Result<(String, i32)> {
     let sd = state_dir(&a)?;
     match &a.command {
-        None | Some(Cmd::List) => Ok((list(&load_config(&a)?, &sd), 0)),
+        None | Some(Cmd::List) => {
+            let cfg = load_config(&a)?;
+            let mut s = list(&cfg, &sd);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            if let Some(line) = rt.block_on(budget_line(&cfg)) {
+                s.push_str(&line);
+            }
+            if let Some(line) = unbudgeted_line(&cfg) {
+                s.push_str(&line);
+            }
+            Ok((s, 0))
+        }
         Some(Cmd::Stop { key }) => {
             let pd = ProjectDir::new(&sd, key);
             if pd.current().is_none() {
@@ -252,6 +265,65 @@ pub fn list(cfg: &Config, sd: &Path) -> String {
     s
 }
 
+/// The `[leads]` subscription's weekly usage against the automatic share
+/// (AB-2514), or `None` when `[leads]` names no subscription.
+async fn budget_line(cfg: &Config) -> Option<String> {
+    use crate::budget::{Budget, Standing};
+    let (name, sub) = cfg.lead_subscription()?;
+    let now = chrono::Utc::now().timestamp_millis();
+    Some(match Budget::new().standing(name, sub, now).await {
+        Standing::Unlimited => format!(
+            "budget: subscription {name}: automatic_share is 1; automatic work is never paused\n"
+        ),
+        Standing::Under {
+            used_percent,
+            share,
+            resets_at_ms,
+        } => format!(
+            "budget: subscription {name}: {used_percent:.1}% of the weekly quota used, under \
+             the automatic share ({:.0}%){}\n",
+            share * 100.0,
+            resets_at_ms
+                .map(|t| format!("; resets {}", rfc3339(t)))
+                .unwrap_or_default()
+        ),
+        Standing::Spent { message } => format!("budget: {message}; no automatic launches\n"),
+        Standing::Unknown { message } => {
+            format!("budget: {message}; automatic work is not paused\n")
+        }
+    })
+}
+
+/// The headless subscription-billed workers that name no `[subscriptions]`
+/// entry and are therefore outside every budget (AB-2514): the key is
+/// explicit by design (other vendors' workers are subscription-billed
+/// too), so the gap is shown rather than guessed closed. Nothing is shown
+/// while no `[subscriptions]` entry exists: the owner has not adopted the
+/// budget, so there is no budget to be outside of.
+pub(crate) fn unbudgeted_line(cfg: &Config) -> Option<String> {
+    if cfg.subscriptions.is_empty() {
+        return None;
+    }
+    let mut names: Vec<&str> = cfg
+        .workers
+        .iter()
+        .filter(|(_, w)| {
+            w.headless
+                && w.billing == crate::config::Billing::Subscription
+                && w.subscription.is_none()
+        })
+        .map(|(n, _)| n.as_str())
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    names.sort_unstable();
+    Some(format!(
+        "budget: subscription-billed workers with no subscription key (not budgeted): {}\n",
+        names.join(", ")
+    ))
+}
+
 async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(String, i32)> {
     let mut s = String::new();
     let mut bad = false;
@@ -284,6 +356,12 @@ async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(
     let client = registry::client_id(sd)?;
     let _ = writeln!(s, "client id: {client}");
     let _ = writeln!(s, "tags: {}", registry::tags(cfg).join(", "));
+    if let Some(line) = budget_line(cfg).await {
+        s.push_str(&line);
+    }
+    if let Some(line) = unbudgeted_line(cfg) {
+        s.push_str(&line);
+    }
     let projects: Vec<String> = match key {
         Some(k) => vec![k.to_ascii_uppercase()],
         None => cfg

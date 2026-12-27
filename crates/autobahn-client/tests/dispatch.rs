@@ -181,6 +181,7 @@ fn worker(script: &Path) -> WorkerConfig {
         agent: "pi".into(),
         model: Some("qwen3-coder".into()),
         billing: Billing::Local,
+        subscription: None,
         headless: true,
         command: vec!["sh".into(), script.display().to_string(), "{prompt}".into()],
         token: None,
@@ -234,6 +235,10 @@ fn dispatcher_with(
     for (n, w) in workers {
         cfg.workers.insert(n.into(), w);
     }
+    dispatcher_cfg(s, cfg, options)
+}
+
+fn dispatcher_cfg(s: &Setup, cfg: Config, options: Options) -> Arc<Dispatcher> {
     let mut env: Vec<(String, String)> = std::env::vars().collect();
     env.push(("WORKER_TOKEN".into(), s.token.clone()));
     // Present in the client's environment; must not reach a non-API worker.
@@ -8075,4 +8080,66 @@ async fn a_kernel_without_resolve_unix_refuses_the_dispatch() {
         ..Default::default()
     };
     linux_dispatch_refused(hooks, "RESOLVE_UNIX").await;
+}
+
+/// The automatic-work budget (AB-2514): a dispatch of a subscription-billed
+/// worker past the automatic share warns on the job and leaves a notice,
+/// and the job still runs; one under the share carries neither.
+#[tokio::test]
+async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
+    use autobahn_client::budget::{FakeUsage, Reading};
+    use autobahn_client::config::SubscriptionConfig;
+
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let mut w = worker(&good);
+    w.billing = Billing::Subscription;
+    w.subscription = Some("anthropic".into());
+    let cfg = || {
+        let mut cfg = Config::default();
+        cfg.workers.insert("claude".into(), w.clone());
+        cfg.subscriptions
+            .insert("anthropic".into(), SubscriptionConfig::default());
+        cfg
+    };
+    let with_usage = |used: f64| {
+        let mut o = opts(None);
+        o.dispatch_hooks.fake_usage = Some(FakeUsage(Arc::new(move |_, _| {
+            Ok(Reading {
+                used_percent: used,
+                resets_at_ms: None,
+            })
+        })));
+        o
+    };
+    let notices = || autobahn_client::leads::read_notices(&s.tmp.path().join("state"));
+
+    // Over the default share (0.5): a warning and a notice, and the job runs.
+    let d = dispatcher_cfg(&s, cfg(), with_usage(80.0));
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    assert!(
+        job.warnings
+            .iter()
+            .any(|w| w.contains("weekly quota is spent") && w.contains("runs anyway")),
+        "{:?}",
+        job.warnings
+    );
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert!(
+        notices()
+            .iter()
+            .any(|n| n.kind == "budget-anthropic-spent" && n.message.contains("spent")),
+        "{:?}",
+        notices()
+    );
+
+    // Under the share (a fresh dispatcher, so no cached reading): no budget
+    // warning, and the notice clears.
+    let d = dispatcher_cfg(&s, cfg(), with_usage(10.0));
+    let job = d.dispatch("WEB-2", "claude", &s.repo).await.unwrap();
+    assert_eq!(but_argv(&job.warnings), Vec::<&String>::new());
+    assert!(notices().is_empty(), "{:?}", notices());
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 }

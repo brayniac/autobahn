@@ -75,6 +75,8 @@ pub struct Input<'a> {
     /// Why launching is refused on this client (tmux missing, socket path,
     /// unsandboxed workers).
     pub refusal: Option<&'a str>,
+    /// The automatic-work budget's word that the share is spent (AB-2514).
+    pub over_budget: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +100,9 @@ pub fn decide(i: &Input) -> Verdict {
     }
     if let Some(r) = i.refusal {
         return wait(format!("refused: {r}"));
+    }
+    if let Some(b) = i.over_budget {
+        return wait(format!("no budget for automatic work: {b}"));
     }
     if i.has_session {
         return wait("a tmux session for it exists".into());
@@ -192,6 +197,7 @@ mod tests {
         has_session: bool,
         disabled: Option<String>,
         refusal: Option<String>,
+        over_budget: Option<String>,
         now: i64,
     }
 
@@ -208,6 +214,7 @@ mod tests {
                 has_session: false,
                 disabled: None,
                 refusal: None,
+                over_budget: None,
                 now: NOW,
             }
         }
@@ -226,6 +233,7 @@ mod tests {
                 has_session: self.has_session,
                 disabled: self.disabled.as_deref(),
                 refusal: self.refusal.as_deref(),
+                over_budget: self.over_budget.as_deref(),
             })
         }
         fn waits(&self, what: &str) {
@@ -353,5 +361,14 @@ mod tests {
         let mut c = Case::new();
         c.disabled = Some("owner answered disable".into());
         c.waits("disabled on this client");
+    }
+
+    #[test]
+    fn a_spent_budget_stops_launches() {
+        let mut c = Case::new();
+        c.over_budget = Some("the automatic share (50%) is spent".into());
+        c.waits("no budget for automatic work");
+        c.over_budget = None;
+        assert_eq!(c.run(), Verdict::Launch);
     }
 }

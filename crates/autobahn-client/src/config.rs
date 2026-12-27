@@ -40,7 +40,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 /// Environment variables that switch an agent CLI to per-token API billing
@@ -166,6 +166,50 @@ pub struct Config {
     /// added.
     #[serde(default)]
     pub leads: LeadsConfig,
+    /// Agent subscriptions whose weekly quota automatic work shares with
+    /// the owner (docs/design.md, "The automatic-work budget"; AB-2514). A
+    /// client.toml with this table is refused by clients from before it was
+    /// added.
+    #[serde(default)]
+    pub subscriptions: BTreeMap<String, SubscriptionConfig>,
+}
+
+/// `[subscriptions.<name>] automatic_share` when unset.
+pub const DEFAULT_AUTOMATIC_SHARE: f64 = 0.5;
+
+/// One `[subscriptions.<name>]` table: an agent subscription whose weekly
+/// quota automatic work must share with the owner's interactive use
+/// (AB-2514). A `billing = "subscription"` worker names its entry with
+/// `subscription = "<name>"`, and `[leads]` names the one its lead
+/// sessions bill. At or past the share, the leads loop stops launching and
+/// every dispatch of a worker on the subscription carries a warning;
+/// nothing running is stopped.
+///
+/// ```toml
+/// [subscriptions.anthropic]
+/// automatic_share = 0.5
+/// ```
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SubscriptionConfig {
+    /// The share of the weekly quota automatic work may spend, 0 to 1.
+    /// Default 0.5. 0 pauses automatic work on this subscription; 1 never
+    /// pauses it.
+    pub automatic_share: Option<f64>,
+    /// The agent CLI's OAuth credentials file, whose access token reads the
+    /// account's usage. A leading `~/` expands against HOME. Default
+    /// `$CLAUDE_CONFIG_DIR/.credentials.json` when that variable is set,
+    /// else `~/.claude/.credentials.json`.
+    pub credentials: Option<PathBuf>,
+    /// The usage endpoint. Default [`crate::budget::USAGE_URL`], the OAuth
+    /// endpoint behind Claude Code's `/usage` display.
+    pub usage_url: Option<String>,
+}
+
+impl SubscriptionConfig {
+    pub fn automatic_share(&self) -> f64 {
+        self.automatic_share.unwrap_or(DEFAULT_AUTOMATIC_SHARE)
+    }
 }
 
 /// `[leads] max_concurrent` when unset.
@@ -215,6 +259,11 @@ pub struct LeadsConfig {
     /// Default false.
     #[serde(default)]
     pub allow_unsandboxed_workers: bool,
+    /// The `[subscriptions.<name>]` entry lead sessions bill (one login per
+    /// profile, so one for every project), for the automatic-work budget
+    /// (AB-2514). Without it, no budget applies to leads. A client.toml
+    /// with this key is refused by clients from before it was added.
+    pub subscription: Option<String>,
     /// Per project key, matched without regard to case. A project not listed
     /// is never led automatically by this client.
     #[serde(default)]
@@ -860,6 +909,14 @@ pub struct WorkerConfig {
     pub agent: String,
     pub model: Option<String>,
     pub billing: Billing,
+    /// The `[subscriptions.<name>]` entry this worker's jobs bill, for the
+    /// automatic-work budget (AB-2514). Only on a `billing = "subscription"`
+    /// worker; without it, no budget applies to the worker. A client.toml
+    /// with this key is refused by clients from before it was added. Never
+    /// written to a job's `spec.json`, so a client from before this key can
+    /// still read the spec.
+    #[serde(default, skip_serializing)]
+    pub subscription: Option<String>,
     /// Whether this agent+model may run headless at all. A pair whose
     /// headless use would not bill against a subscription stays false and
     /// is interactive-only.
@@ -999,6 +1056,7 @@ impl WorkerConfig {
             agent,
             model,
             billing,
+            subscription,
             headless,
             command,
             token: _,
@@ -1023,6 +1081,7 @@ impl WorkerConfig {
             agent: agent.clone(),
             model: model.clone(),
             billing: *billing,
+            subscription: subscription.clone(),
             headless: *headless,
             command: command.clone(),
             token: None,
@@ -1107,6 +1166,8 @@ impl Config {
     pub(crate) fn parse(path: &Path, text: &str) -> Result<Self> {
         let cfg: Config =
             toml::from_str(text).with_context(|| format!("parsing {}", path.display()))?;
+        cfg.check_subscriptions()
+            .with_context(|| format!("in {}", path.display()))?;
         #[cfg(unix)]
         if cfg
             .workers
@@ -1125,6 +1186,97 @@ impl Config {
             }
         }
         Ok(cfg)
+    }
+
+    /// The `[subscriptions]` references of workers and `[leads]`, and each
+    /// entry's share (AB-2514).
+    fn check_subscriptions(&self) -> Result<()> {
+        for (name, s) in &self.subscriptions {
+            // The name becomes part of a notice file's name, so keep it to
+            // one path segment's worth of safe characters.
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+            {
+                bail!(
+                    "subscriptions.{name:?}: the name may hold only ASCII letters, digits, \
+                     '-', '_' and '.'"
+                );
+            }
+            if let Some(share) = s.automatic_share
+                && !(0.0..=1.0).contains(&share)
+            {
+                bail!("subscriptions.{name}: automatic_share must be between 0 and 1");
+            }
+            // The usage request carries the account's OAuth token as a
+            // bearer header; a plain-http URL would send it in clear text.
+            // Loopback is allowed so tests can run a local endpoint. Parse
+            // the URL rather than match prefixes: in
+            // "http://localhost:x@evil.example/" the host is evil.example,
+            // the text before the "@" is userinfo.
+            if let Some(url) = &s.usage_url {
+                let parsed = url::Url::parse(url)
+                    .map_err(|e| anyhow!("subscriptions.{name}: usage_url: {e}"))?;
+                if !parsed.username().is_empty() || parsed.password().is_some() {
+                    bail!("subscriptions.{name}: usage_url must not carry userinfo");
+                }
+                let loopback = match parsed.host() {
+                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                    Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+                    None => false,
+                };
+                if !(parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback)) {
+                    bail!(
+                        "subscriptions.{name}: usage_url must use https (the request \
+                         carries the account's OAuth token); plain http is allowed only \
+                         to a loopback address"
+                    );
+                }
+            }
+        }
+        let named = |what: &str, sub: &str| -> Result<()> {
+            if !self.subscriptions.contains_key(sub) {
+                bail!("{what} names subscription {sub:?}, which [subscriptions] does not have");
+            }
+            Ok(())
+        };
+        for (name, w) in &self.workers {
+            if let Some(sub) = &w.subscription {
+                named(&format!("worker {name}"), sub)?;
+                if w.billing != Billing::Subscription {
+                    bail!(
+                        "worker {name} names a subscription but its billing is not \
+                         \"subscription\", so no subscription quota applies to it"
+                    );
+                }
+            }
+        }
+        if let Some(sub) = &self.leads.subscription {
+            named("[leads]", sub)?;
+        }
+        Ok(())
+    }
+
+    /// The `[subscriptions]` entry `w`'s jobs bill, when its billing is
+    /// subscription and it names one (AB-2514).
+    pub fn subscription_of<'a>(
+        &'a self,
+        w: &'a WorkerConfig,
+    ) -> Option<(&'a str, &'a SubscriptionConfig)> {
+        if w.billing != Billing::Subscription {
+            return None;
+        }
+        let name = w.subscription.as_deref()?;
+        Some((name, self.subscriptions.get(name)?))
+    }
+
+    /// The `[subscriptions]` entry lead sessions bill, when `[leads]` names
+    /// one (AB-2514).
+    pub fn lead_subscription(&self) -> Option<(&str, &SubscriptionConfig)> {
+        let name = self.leads.subscription.as_deref()?;
+        Some((name, self.subscriptions.get(name)?))
     }
 
     /// Why `name` may not be dispatched, or `Ok` if it may.
@@ -1399,6 +1551,7 @@ mod tests {
             agent: "claude-code".into(),
             model: None,
             billing: Billing::Subscription,
+            subscription: None,
             headless: true,
             command: vec!["claude".into(), "-p".into(), "{prompt}".into()],
             token: Some("t".into()),
@@ -1425,6 +1578,78 @@ mod tests {
         toml::from_str(&format!(
             "agent = \"pi\"\nbilling = \"local\"\ncommand = [\"pi\"]\n{extra}"
         ))
+    }
+
+    #[test]
+    fn subscriptions_resolve_and_bad_references_are_refused() {
+        let parse = |text: &str| Config::parse(Path::new("client.toml"), text);
+        let err = |text: &str| format!("{:#}", parse(text).unwrap_err());
+        let cfg = parse(
+            "[subscriptions.anthropic]\nautomatic_share = 0.5\n\
+             [workers.claude]\nagent = \"claude-code\"\nbilling = \"subscription\"\n\
+             command = [\"claude\"]\nsubscription = \"anthropic\"\n\
+             [leads]\nsubscription = \"anthropic\"\n",
+        )
+        .unwrap();
+        let w = &cfg.workers["claude"];
+        assert_eq!(cfg.subscription_of(w).unwrap().0, "anthropic");
+        assert_eq!(cfg.lead_subscription().unwrap().0, "anthropic");
+        // spec.json never carries the key, so older clients read the spec.
+        let v = serde_json::to_value(w).unwrap();
+        assert!(v.get("subscription").is_none());
+        // A local-billed worker is outside every subscription quota.
+        let mut local = w.clone();
+        local.billing = Billing::Local;
+        assert_eq!(cfg.subscription_of(&local), None);
+
+        let e = err(
+            "[workers.c]\nagent = \"a\"\nbilling = \"subscription\"\ncommand = [\"c\"]\n\
+             subscription = \"x\"\n",
+        );
+        assert!(e.contains("names subscription \"x\""), "{e}");
+        let e = err(
+            "[subscriptions.a]\n[workers.c]\nagent = \"a\"\nbilling = \"local\"\n\
+             command = [\"c\"]\nsubscription = \"a\"\n",
+        );
+        assert!(e.contains("billing is not \"subscription\""), "{e}");
+        let e = err("[leads]\nsubscription = \"x\"\n");
+        assert!(e.contains("[leads] names subscription \"x\""), "{e}");
+        let e = err("[subscriptions.a]\nautomatic_share = 1.5\n");
+        assert!(e.contains("between 0 and 1"), "{e}");
+
+        // The name becomes part of a notice file name: "org/one" would
+        // write outside the notices directory and never be read back.
+        let e = err("[subscriptions.\"org/one\"]\n");
+        assert!(e.contains("ASCII letters"), "{e}");
+
+        // The usage request carries the account's OAuth token: https only,
+        // except to a loopback address for tests.
+        let e = err("[subscriptions.a]\nusage_url = \"http://api.evil.example/usage\"\n");
+        assert!(e.contains("https"), "{e}");
+        for ok in [
+            "https://api.anthropic.com/api/oauth/usage",
+            "http://127.0.0.1:7999/usage",
+            "http://localhost/usage",
+            "http://[::1]:7999/usage",
+        ] {
+            parse(&format!("[subscriptions.a]\nusage_url = \"{ok}\"\n")).unwrap();
+        }
+        // A non-loopback host that merely starts with a loopback prefix.
+        let e = err("[subscriptions.a]\nusage_url = \"http://localhost.evil.example/\"\n");
+        assert!(e.contains("https"), "{e}");
+        // Userinfo: in "http://localhost:x@evil.example/" the host is
+        // evil.example ("localhost:x" is userinfo), and the token would go
+        // to it over plain http. Refused in every scheme.
+        for bad in [
+            "http://localhost:x@evil.example/",
+            "http://localhost:x@127.0.0.2:7999/",
+            "https://u:p@api.example/usage",
+        ] {
+            let e = err(&format!("[subscriptions.a]\nusage_url = \"{bad}\"\n"));
+            assert!(e.contains("userinfo"), "{bad}: {e}");
+        }
+        let e = err("[subscriptions.a]\nusage_url = \"not a url\"\n");
+        assert!(e.contains("usage_url"), "{e}");
     }
 
     #[test]

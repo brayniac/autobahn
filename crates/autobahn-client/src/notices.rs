@@ -177,8 +177,12 @@ pub const LEAD_WORKER: &str = "(lead)";
 
 /// The notices of the service's leads loop (`crate::leads`): tmux missing,
 /// the socket path too long, unsandboxed workers, a failed launch, a lead
-/// that keeps dying. Each is reported while it holds; a new one (another
-/// message or start) has a new key.
+/// that keeps dying, and the automatic-work budget spent or unreadable
+/// (AB-2514, written by the loop and by `dispatch`). Each is reported while
+/// it holds; a new one (another message or start) has a new key, except a
+/// budget notice, whose message moves with the live percentage: it keeps
+/// its key while its state (spent, or unreadable) holds, and the two
+/// states are different kinds (`crate::leads::set_budget_notice`).
 fn lead_notices(state_dir: &Path) -> Vec<Notice> {
     crate::leads::read_notices(state_dir)
         .into_iter()

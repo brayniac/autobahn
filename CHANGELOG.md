@@ -13,7 +13,10 @@ inbox (AB-2529) with push notifications by command or URL (AB-2530), lead
 status per project on the inbox (AB-2543), a client capability registry with
 project lead settings and a no-capable-client alert (AB-2531), the
 gateway's job-end call (AB-2347), automatic lead sessions that the client
-service launches and manages in tmux (AB-2513), and an option for
+service launches and manages in tmux (AB-2513), an automatic-work budget
+that pauses lead launches and warns on dispatches at a share (default half)
+of the subscription account's weekly quota, read the way Claude Code's
+`/usage` reads it (`[subscriptions.<name>]`, AB-2514), and an option for
 researcher to judge only the papers in each profile's categories (AB-2348).
 autobahn-skills goes to 0.4.21.
 

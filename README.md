@@ -869,6 +869,26 @@ socket and type into a lead. So the service launches no lead while any
 headless worker runs unsandboxed for the project, unless you set
 `allow_unsandboxed_workers = true` to accept that.
 
+Automatic work can be held to a share of the account's weekly quota
+(docs/design.md, "The automatic-work budget"), read the way Claude Code's
+`/usage` reads it:
+
+```toml
+[subscriptions.anthropic]
+automatic_share = 0.5          # the default; 0 pauses automatic work, 1 never does
+# credentials = "~/.claude/.credentials.json"   # the default
+
+[workers.claude]
+subscription = "anthropic"     # billing = "subscription" workers only
+
+[leads]
+subscription = "anthropic"     # the account lead sessions bill
+```
+
+At or past the share, the service launches no lead (a notice says so;
+running leads finish under the idle rule), and a `dispatch` of a worker
+naming the subscription warns on the job and proceeds.
+
 `autobahn-client leads` lists each project's session and state; `leads stop
 AB` winds AB's lead down; `leads reset AB` clears its death count and an
 owner's "disable"; `leads check [AB]` says why a lead does not launch.
