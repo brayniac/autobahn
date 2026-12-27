@@ -7541,10 +7541,10 @@ probe
 "#;
 
 /// The pids of running processes whose command line contains `needle`.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn pids_matching(needle: &str) -> Vec<i32> {
-    let out = std::process::Command::new("/bin/ps")
-        .args(["-axww", "-o", "pid=,command="])
+    let out = std::process::Command::new("ps")
+        .args(["-Aww", "-o", "pid=,command="])
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout)
@@ -7618,14 +7618,48 @@ async fn filter_leaves_no_process(leave_uncommitted: bool) {
     }
 }
 
-/// gc counts a change inside a submodule of a sandboxed job's clone: its
-/// status runs under the job's profile and looks inside, where the
-/// supervisor's commands skip it (AB-87). Without the spec, it has no
-/// profile to run under and skips it too.
-#[cfg(target_os = "macos")]
-#[tokio::test]
+/// A dispatcher with isolation on, running `probe` as its worker, and its
+/// state directory, directly under `/tmp`. None on Linux when this machine
+/// cannot run the sandbox.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn sandboxed(s: &Setup, probe: &Path) -> Option<(Arc<Dispatcher>, tempfile::TempDir)> {
+    #[cfg(target_os = "linux")]
+    {
+        if !linux_sandbox_usable() {
+            return None;
+        }
+        Some(linux_isolated(s, worker(probe), opts(None)))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cfg = Config::default();
+        cfg.workers.insert("pi-local".into(), worker(probe));
+        cfg.isolation.enabled = true;
+        let mut env: Vec<(String, String)> = std::env::vars().collect();
+        env.push(("WORKER_TOKEN".into(), s.token.clone()));
+        let state = tempfile::Builder::new()
+            .prefix("ab")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let d = Dispatcher::with_options(
+            cfg,
+            s.base.clone(),
+            state.path().to_path_buf(),
+            env,
+            Some("box".into()),
+            opts(None),
+        );
+        Some((d, state))
+    }
+}
+
+/// gc counts a change inside a submodule of a sandboxed job's clone,
+/// without running git in the submodule: it compares the submodule's files
+/// with its index (AB-2362). Without the spec, the same check runs.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
 async fn gc_counts_a_change_inside_a_submodule_of_a_sandboxed_job() {
-    use autobahn_client::gc::{Work, unpushed_work};
+    use autobahn_client::gc::unpushed_work;
     let s = setup().await;
     let body = r#"
 git -c init.defaultBranch=main init -q sub
@@ -7640,23 +7674,10 @@ probe
 exit 3
 "#;
     let probe = script(&s, "sub.sh", body);
-    let mut cfg = Config::default();
-    cfg.workers.insert("pi-local".into(), worker(&probe));
-    cfg.isolation.enabled = true;
-    let mut env: Vec<(String, String)> = std::env::vars().collect();
-    env.push(("WORKER_TOKEN".into(), s.token.clone()));
-    let state = tempfile::Builder::new()
-        .prefix("ab")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let d = Dispatcher::with_options(
-        cfg,
-        s.base.clone(),
-        state.clone(),
-        env,
-        Some("box".into()),
-        opts(None),
-    );
+    let Some((d, state)) = sandboxed(&s, &probe) else {
+        return;
+    };
+    let state = state.path();
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
     assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
@@ -7665,16 +7686,96 @@ exit 3
     let spec =
         autobahn_client::jobfiles::read_spec(&state.join("supervisors").join(&job.id)).unwrap();
     assert!(spec.sandbox.is_some());
-    assert_eq!(unpushed_work(&wt, Some(&spec)).await, Work::None);
+    assert_eq!(uncommitted(&unpushed_work(&wt, Some(&spec)).await), 0);
     std::fs::write(wt.join("sub/f"), "changed\n").unwrap();
-    assert_eq!(
-        unpushed_work(&wt, Some(&spec)).await,
-        Work::Unpushed {
-            uncommitted: 1,
-            unpushed: 0
-        }
+    assert_eq!(uncommitted(&unpushed_work(&wt, Some(&spec)).await), 1);
+    assert_eq!(uncommitted(&unpushed_work(&wt, None).await), 1);
+    // Staged only: the index differs from the submodule's HEAD, its files
+    // match the index.
+    std::thread::sleep(Duration::from_millis(20));
+    git(&wt.join("sub"), &["add", "f"]);
+    std::thread::sleep(Duration::from_millis(20));
+    git(
+        &wt.join("sub"),
+        &["update-index", "--refresh", "--force-write-index"],
     );
-    assert_eq!(unpushed_work(&wt, None).await, Work::None);
+    assert_eq!(uncommitted(&unpushed_work(&wt, Some(&spec)).await), 1);
+    assert_eq!(uncommitted(&unpushed_work(&wt, None).await), 1);
+}
+
+/// The uncommitted changes `w` counts. Only those: on Linux these tests
+/// saw the job's commit counted as unpushed (`unpushed: 1`) as well, which
+/// is not what they test.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn uncommitted(w: &autobahn_client::gc::Work) -> usize {
+    match w {
+        autobahn_client::gc::Work::None => 0,
+        autobahn_client::gc::Work::Unpushed { uncommitted, .. } => *uncommitted,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A retained sandboxed tree whose nested repository has a clean filter
+/// planted by the worker, and a file the filter applies to rewritten after
+/// the index was written, so a `git status` that looks inside the submodule
+/// runs it (AB-2362). The filter appends to a marker in the superproject's
+/// git directory and backgrounds `holdout`, a symlink to `sleep` in the
+/// job directory. gc's status runs neither, and still keeps the tree.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn gc_runs_no_filter_of_a_nested_repository_in_a_sandboxed_tree() {
+    use autobahn_client::gc::unpushed_work;
+    let s = setup().await;
+    let body = r#"
+job="$AUTOBAHN_JOB_DIR"
+wt="$(pwd -P)"
+ln -s /bin/sleep "$job/holdout"
+cat > "$wt/.git/filter.sh" <<EOS
+#!/bin/sh
+echo ran >> "$wt/.git/filter-ran"
+"$job/holdout" 300 </dev/null >/dev/null 2>&1 &
+cat
+EOS
+chmod +x "$wt/.git/filter.sh"
+git -c init.defaultBranch=main init -q sub
+echo a > sub/f
+printf '* filter=x\n' > sub/.gitattributes
+git -C sub add f .gitattributes
+git -C sub -c user.name=t -c user.email=t@example.com commit -q -m s
+git add sub
+git commit -q -m sub
+git -C sub config filter.x.clean "$wt/.git/filter.sh"
+sleep 1
+echo a > sub/f
+printf '## Goal
+probe
+' > "$AUTOBAHN_HANDOFF_PATH"
+exit 3
+"#;
+    let probe = script(&s, "planted.sh", body);
+    let Some((d, state)) = sandboxed(&s, &probe) else {
+        return;
+    };
+    let state = state.path();
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(60)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed, "{:?}", job.error);
+    let wt = state.join("jobs").join(&job.id).join("worktree");
+    let marker = wt.join(".git/filter-ran");
+    assert!(!marker.exists(), "the job's end ran the filter");
+    let spec =
+        autobahn_client::jobfiles::read_spec(&state.join("supervisors").join(&job.id)).unwrap();
+    assert!(spec.sandbox.is_some());
+    let work = unpushed_work(&wt, Some(&spec)).await;
+    let ran = std::fs::read_to_string(&marker).unwrap_or_default();
+    let left = pids_matching(&format!("{}/holdout", job.id));
+    for pid in &left {
+        unsafe { libc::kill(*pid, libc::SIGKILL) };
+    }
+    assert_eq!(ran, "", "gc's status ran the nested repository's filter");
+    assert!(left.is_empty(), "left running after gc: {left:?}");
+    // `sub/f` was rewritten after its index entry: it may hold a change.
+    assert_eq!(uncommitted(&work), 1, "{work:?}");
 }
 
 #[cfg(target_os = "macos")]

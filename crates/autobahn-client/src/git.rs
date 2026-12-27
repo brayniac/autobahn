@@ -129,8 +129,8 @@ pub const JOB_TREE_CONFIG: [&str; 5] = [
 /// Not for a job with no sandbox, whose worker can already run any
 /// program: gc must see changes inside a submodule there, or it would
 /// remove the worktree with them. gc's status of a sandboxed job's tree
-/// runs under the job's profile without it, for the same reason
-/// ([`Repo::with_submodule_changes`]).
+/// keeps it, and gc finds changes inside a submodule there with a check
+/// that runs no git in it ([`crate::submodule_stat`], AB-2362).
 pub const JOB_TREE_SUBMODULE_CONFIG: &str = "diff.ignoreSubmodules=dirty";
 
 /// git subcommands that reach a remote. In a sandboxed tree they run
@@ -294,7 +294,9 @@ impl Repo {
 
     /// Let `status` and `diff` in a job tree look inside submodules, which
     /// starts git there with the submodule's config. Only for a job with no
-    /// sandbox, or under the job's profile ([`Repo::with_sandbox`]).
+    /// sandbox: under the job's profile, a program that config names would
+    /// run with the job's access and outlive the command (AB-2357,
+    /// AB-2362).
     pub fn with_submodule_changes(mut self) -> Self {
         self.hide_dirty_submodules = false;
         self
@@ -317,12 +319,23 @@ impl Repo {
         if !self.hides_dirty_submodules() {
             return Ok(Vec::new());
         }
+        Ok(self
+            .gitlinks()
+            .await?
+            .into_iter()
+            .map(|path| format!(":(top,literal,exclude){path}"))
+            .collect())
+    }
+
+    /// The paths of the submodules (gitlinks) in the index. Reads the
+    /// index only; starts no git in a submodule.
+    pub(crate) async fn gitlinks(&self) -> Result<Vec<String>> {
         let out = self.git(&["ls-files", "--stage", "-z"]).await?;
         Ok(out
             .split('\0')
             .filter_map(|e| e.strip_prefix("160000 "))
             .filter_map(|e| e.split_once('\t'))
-            .map(|(_, path)| format!(":(top,literal,exclude){path}"))
+            .map(|(_, path)| path.to_string())
             .collect())
     }
 

@@ -1,7 +1,7 @@
 ---
 status: open
 opened: 2026-12-22
-updated: 2026-12-25
+updated: 2026-12-27
 task: AB-87
 branch: task/ab-87
 prs: []
@@ -355,6 +355,78 @@ helper's stdout pipe open and the test's read never ends. The sweep in the
 test is limited to the test's two pids. Mutation: with `cpu_ns == 0` as
 the rule, the test fails on "suspended orphan kept".
 
+## gc's status ran a nested repository's filter (AB-2362)
+
+The AB-2357 review found that gc still looked inside a sandboxed job's
+submodules: `gc::unpushed_work` ran its status under the job's profile with
+`Repo::with_submodule_changes`, kept since AB-87 so gc counts a change
+inside a submodule and never removes it. That status starts git in the
+submodule, so a clean filter the worker set there ran on every sweep after
+`worktree_retention`, and since the dirty submodule counted as work, gc kept
+the tree and the next sweep ran it again.
+
+- gc's status of a sandboxed tree now keeps `--ignore-submodules=dirty`
+  (a moved submodule commit still shows). For each submodule in the index
+  that is checked out, `submodule_stat::may_hold_changes` decides, without
+  running git, whether it may hold changes: it parses the submodule's index
+  file (versions 2 to 4, SHA-1 or SHA-256), compares each entry's size,
+  mtime (ns when recorded), type and executable bit with `lstat`, and walks
+  the submodule's tree for files the index does not list. One that may
+  counts as one uncommitted change (`gc::changed_submodules`).
+- It errs toward keeping: an unparsable, split (`link`) or sparse (`sdir`,
+  directory entries) index, an unmerged entry, an entry not older than the
+  index file (racily clean), a checked-out nested submodule and an
+  untracked file git would ignore all count. An untracked directory with
+  cargo's `CACHEDIR.TAG` is skipped, as at the top level. The index and the
+  `.git` file are opened `O_NONBLOCK` and must be regular files under a
+  size cap, so a FIFO there does not hang gc (unit test).
+- A tree with no spec that is a sandboxed job's own clone gets the same
+  check. Before, it skipped changes inside submodules, since it had no
+  profile to run status under; the new check needs none.
+  `gc_counts_a_change_inside_a_submodule_of_a_sandboxed_job` now expects
+  the change counted there too, and runs on Linux as well as macOS.
+- Test: `tests/dispatch.rs`,
+  `gc_runs_no_filter_of_a_nested_repository_in_a_sandboxed_tree` (Linux and
+  macOS): a retained tree whose submodule has a planted clean filter that
+  appends to a marker and backgrounds a `sleep`; after `unpushed_work` with
+  the spec, no marker and no process, and one uncommitted change. Run on
+  Linux with `sandbox-run`: with the old status
+  (`with_submodule_changes`), it fails with the marker holding two runs.
+  Not run on macOS in this change.
+- The T2 review rejected the first version (commit 64dc588): it compared
+  a submodule's files with its index only, so a change staged in the
+  submodule (index differs from HEAD, files match the index) counted as
+  none, and gc would remove it. The superproject's status does not see it
+  under `--ignore-submodules=dirty`, and `rev-list` runs in the
+  superproject only. Now `may_hold_changes` also compares the index with
+  the submodule's HEAD tree (`submodule_stat::staged_differs`): HEAD is
+  resolved from `HEAD`, loose refs and `packed-refs` (a `commondir` is
+  followed; a reftable repository counts as a change), and
+  `git diff-index --cached --quiet <commit>` runs with the submodule's
+  index as `GIT_INDEX_FILE` in a scratch bare repository under the
+  temporary directory whose `objects/info/alternates` names the
+  submodule's objects. git there reads the scratch config and no worktree,
+  so nothing the worker put in the submodule's config, attributes or files
+  is read or run. It has a 60 s limit; an error, a timeout or an unborn
+  HEAD with entries counts as a change. Reading the commit's tree in Rust
+  was not done: packed objects need delta resolution, a second git
+  implementation to keep correct.
+- Unit tests in `src/submodule_stat.rs`: a staged edit, a staged `git rm`,
+  a staged new file, a staged change under packed refs, an unborn HEAD with
+  entries all count; a committed one does not; a planted clean filter,
+  textconv and fsmonitor in the submodule's config do not run. With
+  `staged_differs` disabled, the six that expect a change fail, and
+  `gc_counts_a_change_inside_a_submodule_of_a_sandboxed_job`, which now
+  also stages the change, fails on that step (`left: 0, right: 1`).
+- Also from the review: an entry recorded with no nanoseconds (git built
+  without `USE_NSEC`) in the index's own second was not treated as racy,
+  where such a git compares seconds only. It is now
+  (`submodule_stat::racy`, unit test that fails without the change).
+- Seen on Linux and not looked into: after a sandboxed job that commits
+  and fails, `unpushed_work` counts the job's commit as unpushed
+  (`unpushed: 1`, from `git rev-list HEAD --not --remotes`, which this
+  change does not touch); the tests compare only the uncommitted count.
+
 ## Ruled out
 
 - For AB-2361, the other suspects in the task: the state directory and
@@ -371,6 +443,13 @@ the rule, the test fails on "suspended orphan kept".
 - Killing a process group around the attempt diff's git (AB-2357): a
   program that calls `setsid` escapes it. Reopen if the attempt diff of a
   sandboxed job must show changes inside submodules.
+- Running gc's status in a process group, or under a watchdog that kills
+  what it started (AB-2362): the filter would still start, with the
+  profile's access, and a program that calls `setsid` leaves the group.
+  Reopen if the stat check keeps too many trees.
+- For AB-2362, judging a submodule by the mtimes of its files against the
+  job's start or end: a worker's uncommitted edit and its checkout of the
+  submodule both fall within the job, so that cannot tell them apart.
 - `--ignore-submodules=all` for job trees: hides a moved submodule commit,
   which the supervisor's commit should keep; `dirty` gives the same
   protection, measured above.

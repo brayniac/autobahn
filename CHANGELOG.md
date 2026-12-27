@@ -298,10 +298,21 @@ autobahn-skills goes to 0.4.19.
   supervisor's commit, and a moved submodule commit is still committed.
   The attempt's diff of such a job shows a submodule whose commit moved,
   and leaves out changes inside a submodule's own files; with
-  `[isolation]` off it still shows them. gc still counts such a change,
-  with its status run under the job's profile, and keeps the worktree.
-  With `[isolation]` off, status in a job's worktree is as before (AB-87,
-  AB-2357).
+  `[isolation]` off it still shows them. gc still counts such a change
+  and keeps the worktree, without running git inside the submodule: its
+  status, under the job's profile, skips changes inside submodules, and gc
+  then compares each checked-out submodule's files with that submodule's
+  index file (size, mtime, type, files it does not list), and the index
+  with the submodule's HEAD commit, for a change staged there and not
+  committed. That comparison is `git diff-index --cached` run in a scratch
+  repository that borrows the submodule's objects, so git reads none of
+  the submodule's config: a filter a worker sets in a nested repository
+  runs nothing at gc. A submodule it cannot judge so (a racily clean
+  entry, a split or sparse index, a checked-out nested submodule, an
+  untracked file git would ignore, a HEAD it cannot resolve) counts as a
+  change, and gc keeps the worktree for the person to look at. With
+  `[isolation]` off, status in a job's worktree is as before (AB-87,
+  AB-2357, AB-2362).
 
 ## 0.1.35 - 2026-12-22
 
