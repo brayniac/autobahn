@@ -363,7 +363,11 @@ pub fn render(notices: &[Notice]) -> String {
     for n in notices.iter().filter(|n| n.worker == LEAD_WORKER) {
         s.push_str(&format!(
             "- automatic lead {}: {}\n",
-            if n.task.is_empty() { "(all projects)" } else { &n.task },
+            if n.task.is_empty() {
+                "(all projects)"
+            } else {
+                &n.task
+            },
             one_line(n.error.as_deref().unwrap_or(&n.state))
         ));
     }

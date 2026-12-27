@@ -308,5 +308,5 @@ first item in Next dispatches. Name `lead-resume` as the skill for the next
 session.
 
 Unattended, nobody reads this but the session log; say it in two lines,
-then exit the CLI (`/exit`). If you cannot, end your turn; the client winds
-an idle session down.
+then end your turn. The agent cannot run `/exit` itself; the client exits
+the CLI (`/exit`) once it sees the lease released and the session idle.

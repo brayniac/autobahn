@@ -249,7 +249,11 @@ impl World {
     }
 
     fn exit(&self, session: &str, status: i32) {
-        std::fs::write(self.repo().join(format!("exit-{session}")), status.to_string()).unwrap();
+        std::fs::write(
+            self.repo().join(format!("exit-{session}")),
+            status.to_string(),
+        )
+        .unwrap();
     }
 
     fn typed(&self, session: &str) -> String {
@@ -257,14 +261,21 @@ impl World {
     }
 
     fn kill_tmux(&self) {
-        let _ = self.tmux().arg("kill-server").stderr(Stdio::null()).status();
+        let _ = self
+            .tmux()
+            .arg("kill-server")
+            .stderr(Stdio::null())
+            .status();
     }
 }
 
 async fn until(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
     let end = std::time::Instant::now() + Duration::from_secs(secs);
     while !f() {
-        assert!(std::time::Instant::now() < end, "timed out waiting for {what}");
+        assert!(
+            std::time::Instant::now() < end,
+            "timed out waiting for {what}"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -275,8 +286,7 @@ fn log_text(pd: &ProjectDir, session: &str) -> String {
         .flatten()
         .map(|e| e.path())
         .find(|p| {
-            p.extension().is_some_and(|x| x == "log")
-                && p.to_string_lossy().contains(session)
+            p.extension().is_some_and(|x| x == "log") && p.to_string_lossy().contains(session)
         })
         .expect("a scrollback log");
     std::fs::read_to_string(p).unwrap()
@@ -334,7 +344,9 @@ async fn a_real_tmux_lead_is_launched_and_its_clean_and_died_exits_classified() 
     assert!(end.clean && end.session == s);
     let log = log_text(&w.pd(), &s);
     assert!(
-        log.contains(&format!("stub lead session={s} unattended=1 client={client}")),
+        log.contains(&format!(
+            "stub lead session={s} unattended=1 client={client}"
+        )),
         "{log}"
     );
     assert!(log.contains("lead-resume skill"), "{log}");
@@ -357,7 +369,10 @@ async fn a_real_tmux_lead_is_launched_and_its_clean_and_died_exits_classified() 
     })
     .await;
     let did = lp.round(&cfg).await;
-    assert!(did.iter().any(|l| l.contains("died (exit status 3)")), "{did:?}");
+    assert!(
+        did.iter().any(|l| l.contains("died (exit status 3)")),
+        "{did:?}"
+    );
     assert_eq!(w.pd().deaths().count, 1);
     assert!(!w.pd().last_end().unwrap().clean);
     assert!(log_text(&w.pd(), &s2).contains(&s2));
@@ -431,7 +446,11 @@ async fn a_lead_survives_a_service_restart_and_the_new_service_adopts_it() {
 
     let mut svc2 = spawn_service(&w);
     tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(w.pd().current().unwrap().session, s, "adopted, not replaced");
+    assert_eq!(
+        w.pd().current().unwrap().session,
+        s,
+        "adopted, not replaced"
+    );
     assert_eq!(w.pd().launches().times_ms.len(), 1, "no second launch");
 
     // The new service watches it: `leads stop` winds it down.
@@ -442,7 +461,8 @@ async fn a_lead_survives_a_service_restart_and_the_new_service_adopts_it() {
         .unwrap();
     assert!(out.status.success());
     until("the suspend instruction", 30, || {
-        w.typed(&s).contains("Suspend now with the lead-suspend skill.")
+        w.typed(&s)
+            .contains("Suspend now with the lead-suspend skill.")
     })
     .await;
     w.suspend(&s).await;
@@ -460,7 +480,10 @@ async fn a_lead_survives_a_service_restart_and_the_new_service_adopts_it() {
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&list.stdout);
-    assert!(text.contains("ended clean") && text.contains("AB: listed"), "{text}");
+    assert!(
+        text.contains("ended clean") && text.contains("AB: listed"),
+        "{text}"
+    );
     kill_group(&mut svc2);
     w.kill_tmux();
 }

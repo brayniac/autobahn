@@ -8491,12 +8491,14 @@ then client.toml's `server`). It:
    neither launchd (`KeepAlive.SuccessfulExit = false`) nor systemd
    (`Restart=on-failure`) restarts a successful exit, so a second service
    that exited would stay down after the first one stopped.
-4. Runs one pass (below), then spawns two loops: the `[resume.projects]`
+4. Runs one pass (below), then spawns three loops: the `[resume.projects]`
    passes (`experiment::resume_configured_every`, every `[resume]
-   interval_minutes`) and the hourly job-directory sweep
-   (`Dispatcher::sweep_job_dirs`). The MCP client's third loop, for kept
-   releases (`resume_kept_releases_every`), is not needed: every pass sends
-   them.
+   interval_minutes`), the hourly job-directory sweep
+   (`Dispatcher::sweep_job_dirs`) and the `[leads]` loop
+   (`leads::run_every`, every 60 s; Lead sessions in tmux, below). The MCP
+   client's third loop, for kept releases (`resume_kept_releases_every`),
+   is not needed: every pass sends them. The MCP client never runs the
+   leads loop.
 5. Every `--every` seconds (default 60): checks its binary and env file
    (Upgrade, below), re-reads client.toml (`Dispatcher::refresh`), and runs
    a pass. Passes run one after another; a long pass delays the next.
@@ -8807,6 +8809,155 @@ alike. The hook is `service::spawn_loops`, which spawns the loops the
 service runs beside its passes: the panel runner would be one more, with
 the panel actor's token from client.toml's `[panel]`.
 
+#### Lead sessions in tmux (AB-2513)
+
+The design is the AB doc `design/lead-sessions-in-tmux`; this is what the
+client does. The server decides which projects need a lead (`lead_demand`,
+AB-2511); the service launches and manages the sessions
+(`crates/autobahn-client/src/leads/`).
+
+Configuration, in client.toml (`LeadsConfig`, `LeadProject`; keys matched
+without regard to case, unknown keys refused):
+
+```toml
+[leads]
+enabled = false                    # default false
+max_concurrent = 2                 # all projects on this client
+tmux = "tmux"                      # default tmux on PATH
+labels = []                        # registered as label:<x>
+allow_unsandboxed_workers = false
+
+[leads.projects.AB]
+repo = "/Users/me/src/autobahn"
+command = ["claude"]               # interactive CLI, argv, no shell
+enabled = true
+research_inbox = false
+start_after_minutes = 10
+min_gap_minutes = 30
+max_sessions_per_day = 6
+suspend_grace_minutes = 15
+idle_minutes = 30
+```
+
+Live reload: each round of the loop takes `Dispatcher::current_config()`,
+which re-reads the file and keeps the last good config when it does not
+load, so a broken edit winds nothing down. client.toml is not in the
+service's `Watch`. A project unlisted or set `enabled = false`, or
+`[leads] enabled` off, winds its lead down; a lowered `max_concurrent`
+winds the newest leads down; a changed `command`, `repo` or limit applies
+at the next launch and does not touch a running session.
+
+State, under `<state_dir>/leads/<KEY>/` (`leads::state`): `current` (the
+session's uuid, start, argv, the wind-down's progress), `launches` (two
+days of launch times), `deaths` (consecutive count, next allowed launch),
+`last_end`, `question` (the keeps-dying owner question), `disabled` (the
+owner's "disable" answer) and `stop` (`leads stop`). Only the debounce
+counter is in memory, so removing a project from the config and adding it
+back keeps its deaths and launches.
+
+Registration: the client's id is a uuid in `<state_dir>/client-id`. Its
+tags are `os:*`, `arch:*`, `worker:<name>` for each worker allowed
+headless, `isolated:<name>` for each of those `[isolation]` turns on, and
+`label:<x>`; `facts` carries `cores` and `mem_gb`, for display. It calls
+`register_client` at its first round, when the tags or the enabled
+projects change, and every 6 hours, and passes `client` to every
+`lead_demand`.
+
+A round, per enabled project: `lead_demand`; answers to its own questions
+(below); then, with no session on record, a launch when every one of
+these holds (`leads::decide`): demand on two consecutive rounds, the
+oldest reason at least `start_after_minutes` old, `min_gap_minutes` since
+the last session ended, past the death backoff, under
+`max_sessions_per_day` (UTC) and `max_concurrent`, `capable`, no lead lease
+or reservation held, no tmux session `lead-<KEY>`, tmux found, the socket
+path under the platform's limit (104 bytes on macOS, 108 on Linux), and no
+headless worker that runs without `[isolation]` for the project unless
+`allow_unsandboxed_workers` is true. After a clean suspend only reasons
+whose `since` is at or after the release count. No launch without a
+successful `lead_demand`.
+
+A launch reserves the lease (`claim_lead {client, session, reserve: true}`),
+writes `current`, then runs one tmux command on the dedicated socket
+`<state_dir>/leads/tmux.sock`: `start-server`, `set-option -g
+remain-on-exit on`, `set-option -g history-limit 100000`, `new-session -d
+-s lead-<KEY> -c <repo>` with `AUTOBAHN_LEAD_UNATTENDED=1`,
+`AUTOBAHN_LEAD_SESSION=<uuid>` and `AUTOBAHN_LEAD_CLIENT=<client id>`, and
+the command plus the compiled-in resume prompt (`leads::prompt`) as the
+last argument. For a command whose program is `claude` the client adds
+`--session-id <uuid>` (unless the command already picks a session), so the
+lead's session id is `AUTOBAHN_LEAD_SESSION` and its `record_lead_usage`
+renews the lease. After a death the prompt adds "The previous lead session
+died without a handoff at TIME ...".
+
+Watching a running session, every round:
+
+- the reservation must become the lease within 3 minutes, or the screen is
+  saved, the session killed and counted as died (an update, login or trust
+  prompt);
+- a session that released its lease and sits idle at its prompt gets
+  `/exit` typed into it. Claude Code gives an agent no way to run a
+  built-in slash command, and an interactive session does not end with the
+  turn, so the client does it; it kills the session if it still runs
+  `suspend_grace_minutes` later;
+- a wind-down (config, `max_concurrent`, `leads stop`, the owner's
+  "disable", or the pane at its prompt and unchanged for `idle_minutes`)
+  waits for the pane to be idle (the screen unchanged across two reads 30 s
+  apart, a `>` or `❯` prompt on its last lines and no "esc to interrupt"),
+  types "Suspend now with the lead-suspend skill." and Enter, and kills the
+  session `suspend_grace_minutes` later; one never idle is killed after
+  twice that. The client never types into a busy pane.
+
+An ended session (pane dead, session gone, or killed) has its scrollback
+saved to `<state_dir>/leads/<KEY>/<start>-<uuid>.log` (the last 16 MiB;
+removed by the job-directory sweep after `[gc] job_dir_retention_days`) and
+is classified from `lead_demand`: **clean** when its exit status was 0 (or
+it was killed), `last_release` names the session at or after its start
+with a handoff path, `last_end` is that release, and `lead_usage_mark` has
+a mark for the session; else **died**. Without the server's answer the
+record is kept and classified at a later round. Clean: the death count is
+cleared. Died: the client records the session's usage from its transcript
+(`record_lead_usage`, best effort), releases the lease if the session still
+holds it, and backs off 30 minutes, doubling to 4 hours. The server's
+times are whole seconds, so comparisons with the session's start are made
+at second precision.
+
+After 3 deaths in a row the project is not launched again. The client
+raises a notice, files (or reuses, by title) the task "automatic lead for
+KEY keeps dying" (`blocked`, `needs-owner`), and asks one owner question on
+it with `ask_owner` (`applied_by: "client"`, its own `client` id): the last
+40 lines of the newest log, options `reset` and `disable`, recommending
+`reset` when the excerpt looks transient. It reads the answer from
+`lead_demand`'s `client_questions`: `reset` clears the count, `disable`
+writes the `disabled` file; it then calls `apply_answer` with its `client`
+id. `autobahn-client leads reset KEY` clears the count, the question file
+and the disable answer.
+
+Restart and reboot: the tmux server is a separate daemon and the units
+leave started processes alive (`KillMode=process`, `AbandonProcessGroup`),
+so leads run on through a service restart. A new service watches every
+`current` record it finds, which adopts the running sessions; a record
+whose session is gone (a reboot) is classified as above. A `lead-*`
+session with no record counts toward `max_concurrent` and is left alone.
+
+Notices (`<state_dir>/leads/notices/`, reported by `autobahn-client
+notices` while they hold): tmux not found, the socket path too long,
+unsandboxed workers, a failed launch, a lead that keeps dying.
+
+`autobahn-client leads [list | stop KEY | reset KEY | check [KEY]]`:
+`list` prints the socket, each project's session, launches, deaths, last
+end, owner question and the attach command (`tmux -S <socket> attach -t
+lead-<KEY>`); `stop` asks the service to wind a lead down; `check` reports
+tmux, the socket, the client id and tags, each project's repo and
+unsandboxed workers, and with a token the server's demand, capability and
+lease. `check` does not launch a lead.
+
+Not done here: `service uninstall`, which the design has wind every lead
+down first, does not exist (remove leads with `leads stop` or by turning
+`[leads]` off before removing the unit); `experiment_returned` demand,
+which needs the finished experiments the loop does not read (the leads loop
+sends none); a quota message seen in the pane stopping launches for the
+day.
+
 #### Ruled out
 
 - A launchd `StartInterval` job or systemd timer running one pass and
@@ -8873,6 +9024,24 @@ nothing and redacts the profile's token, a worker's `token_env`, a worker's
 `env` value and an `--env` value; install writes the env file mode 0600 and a
 unit naming it, for both kinds; `--token-stdin`; refusing a unit for
 another state directory without `--force`; refusing without a token.
+
+In `crates/autobahn-client/src/leads/tests.rs`, the leads loop against a
+fake server, tmux and clock: the debounce, cooldown, caps,
+`max_concurrent`, no launch while a lease is held or when not capable,
+respawn after clean and after died, backoff, 3 deaths and the owner's
+answers, the unsandboxed-workers refusal and its opt-in, the 3-minute
+conversion, idle wind-down and `/exit`, adoption, reboot recovery, and the
+live reload (unlisting winds down, a changed command waits for the next
+launch, a broken client.toml winds nothing down, removing and re-adding a
+project keeps its deaths and launches). In
+`crates/autobahn-client/tests/leads.rs`, with a real server and tmux
+(skipped without tmux) and a stub lead: a launch and a clean and a died
+exit with their scrollback; and the service binary killed with its whole
+process group while a lead runs, the lead still running, a new service
+adopting it and winding it down on `leads stop`. In
+`crates/autobahn-client/tests/sandbox/macos.rs` (macOS only, not run on
+Linux): a job under the generated profile cannot connect to a live leads
+socket and `tmux -S <socket> ls` fails, while it works outside.
 
 Not tested: loading either unit into launchd or systemd, a worker's limits
 under launchd, and linger.

@@ -215,7 +215,10 @@ mod tests {
     fn unsandboxed_workers_refuse_leads_unless_allowed() {
         let off = cfg(WORKERS);
         let r = unsandboxed_refusal(&off, "AB").unwrap();
-        assert!(r.contains("claude") && r.contains("allow_unsandboxed_workers"), "{r}");
+        assert!(
+            r.contains("claude") && r.contains("allow_unsandboxed_workers"),
+            "{r}"
+        );
         let allowed = cfg(&format!(
             "{WORKERS}\n[leads]\nallow_unsandboxed_workers = true\n"
         ));

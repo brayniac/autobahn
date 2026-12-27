@@ -299,7 +299,10 @@ async fn a_launch_reserves_then_starts_the_session_with_its_env_and_prompt() {
     assert_eq!(env["AUTOBAHN_LEAD_UNATTENDED"], "1");
     assert_eq!(env["AUTOBAHN_LEAD_SESSION"], cur.session);
     assert_eq!(env["AUTOBAHN_LEAD_CLIENT"], "client-1");
-    assert_eq!(&l.argv[..3], ["claude", "--session-id", cur.session.as_str()]);
+    assert_eq!(
+        &l.argv[..3],
+        ["claude", "--session-id", cur.session.as_str()]
+    );
     assert!(l.argv[3].contains("lead-resume skill") && l.argv[3].contains(&cur.session));
     assert!(!l.argv[3].contains("died"));
     assert_eq!(cur.argv, l.argv);
@@ -390,7 +393,13 @@ async fn a_death_backs_off_records_usage_releases_and_says_so_in_the_next_prompt
     w.clock.advance(MIN);
     lp.round(&c).await;
     assert!(w.mux.exists("AB"));
-    assert!(w.mux.launches()[1].argv.last().unwrap().contains("died without a handoff"));
+    assert!(
+        w.mux.launches()[1]
+            .argv
+            .last()
+            .unwrap()
+            .contains("died without a handoff")
+    );
 }
 
 #[tokio::test]
@@ -408,10 +417,17 @@ async fn three_deaths_stop_launches_and_ask_the_owner_whose_answer_is_applied() 
     w.mux.with("AB", |p| p.dead = Some(Some(1)));
     let did = lp.round(&c).await;
     assert_eq!(w.pd("AB").deaths().count, 3, "{did:?}");
-    assert!(w.server.called("owner_task AB automatic lead for AB keeps dying"));
+    assert!(
+        w.server
+            .called("owner_task AB automatic lead for AB keeps dying")
+    );
     assert!(w.server.called("ask_owner AB-99 disable"));
     assert_eq!(w.pd("AB").asked().unwrap().question, "AB-99#q1");
-    assert!(read_notices(w.tmp.path()).iter().any(|n| n.kind == "keeps-dying"));
+    assert!(
+        read_notices(w.tmp.path())
+            .iter()
+            .any(|n| n.kind == "keeps-dying")
+    );
     // No launch, at any time, and the question is asked once.
     w.clock.advance(600 * MIN);
     w.server.set("AB", |d| {
@@ -503,7 +519,10 @@ async fn a_session_that_never_claims_the_lease_is_killed_as_died_after_3_minutes
     w.clock.advance(MIN);
     let did = lp.round(&c).await;
     assert!(!w.mux.exists("AB"), "{did:?}");
-    assert!(did.iter().any(|l| l.contains("did not claim the lead lease")));
+    assert!(
+        did.iter()
+            .any(|l| l.contains("did not claim the lead lease"))
+    );
     assert_eq!(w.pd("AB").deaths().count, 1);
 }
 
@@ -548,8 +567,9 @@ async fn a_busy_pane_is_not_typed_into_and_is_killed_after_twice_the_grace() {
     w.lead_claims("AB");
     w.pd("AB").set_stop(true).unwrap();
     for i in 0..30 {
-        w.mux
-            .with("AB", |p| p.screen = format!("✻ working {i} (esc to interrupt)"));
+        w.mux.with("AB", |p| {
+            p.screen = format!("✻ working {i} (esc to interrupt)")
+        });
         w.clock.advance(MIN);
         lp.round(&c).await;
         assert!(w.mux.typed("AB").is_empty());
@@ -572,10 +592,17 @@ async fn unsandboxed_workers_refuse_launches_unless_opted_in() {
     lp.round(&refused).await;
     assert!(!w.mux.exists("AB"));
     let n = read_notices(w.tmp.path());
-    assert!(n.iter().any(|n| n.kind == "unsandboxed" && n.message.contains("claude")), "{n:?}");
+    assert!(
+        n.iter()
+            .any(|n| n.kind == "unsandboxed" && n.message.contains("claude")),
+        "{n:?}"
+    );
     let allowed = cfg(&format!(
         "{W}{}",
-        AB.replace("enabled = true\n", "enabled = true\nallow_unsandboxed_workers = true\n")
+        AB.replace(
+            "enabled = true\n",
+            "enabled = true\nallow_unsandboxed_workers = true\n"
+        )
     ));
     lp.round(&allowed).await;
     assert!(w.mux.exists("AB"));
@@ -725,7 +752,8 @@ async fn unlisting_a_project_winds_its_lead_down_without_a_restart() {
     std::fs::write(&file, "[leads]\nenabled = true\n").unwrap();
     let did = lp.round(&d.current_config()).await;
     assert!(
-        did.iter().any(|l| l.contains("AB is not in [leads.projects]")),
+        did.iter()
+            .any(|l| l.contains("AB is not in [leads.projects]")),
         "{did:?}"
     );
     w.clock.advance(MIN);
@@ -745,7 +773,10 @@ async fn unlisting_a_project_winds_its_lead_down_without_a_restart() {
     assert!(w.mux.exists("AB"));
     std::fs::write(&file, AB.replace("enabled = true", "enabled = false")).unwrap();
     let did = lp.round(&d.current_config()).await;
-    assert!(did.iter().any(|l| l.contains("[leads] enabled is off")), "{did:?}");
+    assert!(
+        did.iter().any(|l| l.contains("[leads] enabled is off")),
+        "{did:?}"
+    );
 }
 
 #[tokio::test]
@@ -759,7 +790,10 @@ async fn a_changed_command_leaves_the_running_session_and_applies_at_the_next_la
     let before = w.pd("AB").current().unwrap();
     std::fs::write(
         &file,
-        AB.replace("repo = \"/src/ab\"", "repo = \"/src/ab2\"\ncommand = [\"/opt/claude\", \"--model\", \"opus\"]"),
+        AB.replace(
+            "repo = \"/src/ab\"",
+            "repo = \"/src/ab2\"\ncommand = [\"/opt/claude\", \"--model\", \"opus\"]",
+        ),
     )
     .unwrap();
     for _ in 0..3 {
@@ -781,7 +815,16 @@ async fn a_changed_command_leaves_the_running_session_and_applies_at_the_next_la
     lp.round(&d.current_config()).await;
     let l = &w.mux.launches()[1];
     assert_eq!(l.dir, PathBuf::from("/src/ab2"));
-    assert_eq!(&l.argv[..5], ["/opt/claude", "--model", "opus", "--session-id", &l.env[1].1]);
+    assert_eq!(
+        &l.argv[..5],
+        [
+            "/opt/claude",
+            "--model",
+            "opus",
+            "--session-id",
+            &l.env[1].1
+        ]
+    );
 }
 
 #[tokio::test]

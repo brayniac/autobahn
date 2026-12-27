@@ -51,11 +51,7 @@ pub struct Tmux {
 }
 
 /// The platform's limit on a unix socket path, with its NUL.
-pub const SOCKET_PATH_MAX: usize = if cfg!(target_os = "macos") {
-    104
-} else {
-    108
-};
+pub const SOCKET_PATH_MAX: usize = if cfg!(target_os = "macos") { 104 } else { 108 };
 
 /// Why `socket` cannot be a unix socket path here, if it cannot.
 pub fn socket_problem(socket: &Path) -> Option<String> {
@@ -149,7 +145,16 @@ impl Mux for Tmux {
         c.args(["start-server", ";"]);
         c.args(["set-option", "-g", "remain-on-exit", "on", ";"]);
         c.args(["set-option", "-g", "history-limit", "100000", ";"]);
-        c.args(["new-session", "-d", "-s", &l.session, "-x", "200", "-y", "50"]);
+        c.args([
+            "new-session",
+            "-d",
+            "-s",
+            &l.session,
+            "-x",
+            "200",
+            "-y",
+            "50",
+        ]);
         c.arg("-c").arg(&l.dir);
         for (k, v) in &l.env {
             c.arg("-e").arg(format!("{k}={v}"));
@@ -222,7 +227,9 @@ mod tests {
 
     #[test]
     fn a_prompt_is_seen_only_without_a_turn_running() {
-        assert!(at_prompt("hello\n╭────╮\n│ > \n╰────╯\n  ? for shortcuts\n"));
+        assert!(at_prompt(
+            "hello\n╭────╮\n│ > \n╰────╯\n  ? for shortcuts\n"
+        ));
         assert!(at_prompt("done\n❯ \n"));
         assert!(!at_prompt("✻ Thinking… (esc to interrupt)\n│ > \n"));
         assert!(!at_prompt("working\n"));

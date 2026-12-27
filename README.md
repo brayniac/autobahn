@@ -825,6 +825,55 @@ unreadable runs on one parked handoff the task gets a progress note. To
 stop a parked task from resuming, remove its `experiment` label or record a
 handoff with no park lines.
 
+
+### Automatic lead sessions
+
+The client service (`autobahn-client service`, not the MCP client) can
+start a lead session for a project when the server reports it needs one,
+and manage it in tmux (docs/design.md, "Lead sessions in tmux"). It is off
+by default:
+
+```toml
+[leads]
+enabled = true
+max_concurrent = 2                  # leads at once on this machine
+labels = ["gpu"]                    # optional: matched against the project's lead.requires
+# tmux = "/opt/homebrew/bin/tmux"   # optional: else tmux on PATH
+# allow_unsandboxed_workers = true  # see below
+
+[leads.projects.AB]
+repo = "/Users/me/src/autobahn"     # the checkout the lead starts in
+command = ["claude"]                # an interactive CLI; no -p
+# enabled = true
+# research_inbox = false            # count research flags as demand
+# start_after_minutes = 10          # the oldest reason must be this old
+# min_gap_minutes = 30              # after a session ends
+# max_sessions_per_day = 6          # UTC
+# suspend_grace_minutes = 15        # after the suspend instruction, then a kill
+# idle_minutes = 30                 # idle at the prompt, then a wind-down
+```
+
+The service reads the file again every minute: unlisting a project (or
+turning `[leads]` off) winds its lead down, and other changes apply at the
+next launch. Leads run on the service's own tmux server, so your own tmux
+is never touched; attach with the command `autobahn-client leads` prints
+(`tmux -S <state_dir>/leads/tmux.sock attach -t lead-AB`). The repository
+must have been trusted once by hand in Claude Code, and its update and
+login prompts dealt with: a session that has not claimed the lead lease 3
+minutes after its launch is killed and counted as a death. After 3 deaths
+in a row the client stops, and asks you on a task "automatic lead for AB
+keeps dying" whether to reset or disable.
+
+A job's worker that runs without `[isolation]` can reach the leads' tmux
+socket and type into a lead. So the service launches no lead while any
+headless worker runs unsandboxed for the project, unless you set
+`allow_unsandboxed_workers = true` to accept that.
+
+`autobahn-client leads` lists each project's session and state; `leads stop
+AB` winds AB's lead down; `leads reset AB` clears its death count and an
+owner's "disable"; `leads check [AB]` says why a lead does not launch.
+Problems also show in `autobahn-client notices`.
+
 ## Commands
 
 | Command | Purpose |

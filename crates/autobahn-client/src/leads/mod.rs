@@ -368,11 +368,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         let tmux_msg = (leads.enabled && self.tmux_ok == Some(false)).then(|| {
             format!(
                 "[leads] enabled but tmux not found ({}); no lead is launched",
-                leads
-                    .tmux
-                    .as_deref()
-                    .unwrap_or(Path::new("tmux"))
-                    .display()
+                leads.tmux.as_deref().unwrap_or(Path::new("tmux")).display()
             )
         });
         set_notice(&self.state_dir, "", "tmux", tmux_msg.as_deref(), now);
@@ -476,14 +472,16 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 continue;
             };
             let last = pd.last_end();
-            let passes = next_count(
-                self.debounce.get(k).copied().unwrap_or(0),
-                d,
-                last.as_ref(),
-            );
+            let passes = next_count(self.debounce.get(k).copied().unwrap_or(0), d, last.as_ref());
             self.debounce.insert(k.clone(), passes);
             let unsandboxed = registry::unsandboxed_refusal(cfg, k);
-            set_notice(&self.state_dir, k, "unsandboxed", unsandboxed.as_deref(), now);
+            set_notice(
+                &self.state_dir,
+                k,
+                "unsandboxed",
+                unsandboxed.as_deref(),
+                now,
+            );
             let refused = refusal.clone().or(unsandboxed);
             let launches = pd.launches();
             let deaths = pd.deaths();
@@ -536,9 +534,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         let due = match &self.registered {
             None => true,
             Some((t, p, at)) => {
-                *t != tags
-                    || *p != projects
-                    || now - at >= REGISTER_EVERY.as_millis() as i64
+                *t != tags || *p != projects || now - at >= REGISTER_EVERY.as_millis() as i64
             }
         };
         if !wanted || !due {
@@ -633,7 +629,9 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                  {key} on this client?",
                 self.display
             ),
-            context: format!("The last session's screen, its last {EXCERPT_LINES} lines:\n\n```\n{log}\n```"),
+            context: format!(
+                "The last session's screen, its last {EXCERPT_LINES} lines:\n\n```\n{log}\n```"
+            ),
             options: vec![
                 serde_json::json!({"id": "reset", "label": "Reset and retry",
                     "detail": "The client clears the death count and launches again when there is demand."}),
@@ -804,7 +802,9 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     if self.mux.type_line(&name, EXIT_COMMAND).is_ok() {
                         cur.exit_sent_ms = Some(now);
                         let _ = pd.set_current(Some(&cur));
-                        did.push(format!("{key}: typed {EXIT_COMMAND} after the lead released its lease"));
+                        did.push(format!(
+                            "{key}: typed {EXIT_COMMAND} after the lead released its lease"
+                        ));
                     }
                 }
                 Some(at) if now - at >= grace => {
@@ -823,7 +823,12 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 cur = pd.current().unwrap_or(cur);
             } else if idle && idle_ms >= self.mins(proj.idle()) {
                 let m = proj.idle().as_secs() / 60;
-                self.start_wind_down(key, &format!("idle at its prompt for {m} minutes"), now, did);
+                self.start_wind_down(
+                    key,
+                    &format!("idle at its prompt for {m} minutes"),
+                    now,
+                    did,
+                );
                 cur = pd.current().unwrap_or(cur);
             }
         }
@@ -844,7 +849,10 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     self.kill_and_end(
                         key,
                         cur,
-                        &format!("never idle at its prompt during the wind-down ({})", w.reason),
+                        &format!(
+                            "never idle at its prompt during the wind-down ({})",
+                            w.reason
+                        ),
                         demand,
                         did,
                     )
@@ -956,11 +964,11 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         } else {
             // The usage the dead session did not record, and its lease.
             if let Err(e) = self.server.record_usage(key, &cur.session).await {
-                tracing::info!(
-                    "leads {key}: recording the dead session's usage: {e:#}"
-                );
+                tracing::info!("leads {key}: recording the dead session's usage: {e:#}");
             }
-            if d.lead_lease.as_ref().is_some_and(|l| l.session == cur.session)
+            if d.lead_lease
+                .as_ref()
+                .is_some_and(|l| l.session == cur.session)
                 && let Err(e) = self.server.release(key, &cur.session).await
             {
                 tracing::warn!("leads {key}: releasing the dead session's lease: {e:#}");

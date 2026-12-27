@@ -145,7 +145,10 @@ pub fn decide(i: &Input) -> Verdict {
         return wait("max_sessions_per_day reached".into());
     }
     if i.running >= i.max_concurrent {
-        return wait(format!("max_concurrent ({}) leads running", i.max_concurrent));
+        return wait(format!(
+            "max_concurrent ({}) leads running",
+            i.max_concurrent
+        ));
     }
     Verdict::Launch
 }
