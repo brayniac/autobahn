@@ -625,9 +625,10 @@ out, as above, so the prompt goes on stdin. A bare word such as `plugin`
 would be read as a subcommand. An `--mcp-config`
 file path must be absolute, because the worker runs in the job's worktree.
 `--mcp-config` and `--allowedTools` take every following argument up to
-the next flag, so keep a flag between them and `{prompt}` if you use it. `maintain` also
-dispatches the job with `no_push`, so the supervisor commits and pushes
-nothing the worker leaves, and a changed worktree is kept for inspection.
+the next flag, so keep a flag between them and `{prompt}` if you use it.
+`maintain` also dispatches the job with `no_push`, so the supervisor
+commits and pushes nothing the worker leaves, and a changed worktree is
+kept for inspection.
 
 `autobahn-client maintain AB --dry-run` prints the diff without storing
 anything; it does not check the worker. A run less than `interval_minutes`
