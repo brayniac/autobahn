@@ -8,14 +8,18 @@
 //! submodule whose commit moved, and asks this module about the rest. It
 //! reads the submodule's index file and compares each entry's recorded size,
 //! mtime and type with `lstat` of the file, as git's own first check does,
-//! and walks the submodule's tree for files the index does not list. It
-//! reads no config and runs no program.
+//! and walks the submodule's tree for files the index does not list. For a
+//! change staged and not committed, it compares the index with the
+//! submodule's HEAD tree by `git diff-index --cached`, run in a scratch
+//! bare repository that borrows the submodule's objects
+//! ([`staged_differs`]). It reads none of the submodule's config and runs
+//! no program the worker could name.
 //!
 //! It errs toward "may hold changes", which keeps the tree: an index it
 //! cannot read or parse, a split or sparse index, an unmerged entry, a
 //! racily clean entry (mtime not before the index's own), a nested
-//! submodule that is checked out, and an untracked file git would ignore,
-//! all count. Only an untracked directory holding cargo's `CACHEDIR.TAG` is
+//! submodule that is checked out, an untracked file git would ignore, a
+//! HEAD it cannot resolve and a comparison that fails, all count. Only an untracked directory holding cargo's `CACHEDIR.TAG` is
 //! skipped, as gc skips one in the top-level tree.
 
 use std::collections::HashSet;
@@ -37,8 +41,8 @@ const MAX_WALK_ENTRIES: usize = 1_000_000;
 const MAX_GITFILE_BYTES: u64 = 4096;
 
 /// Whether the submodule checked out at `dir` may hold changes inside its
-/// own files: a tracked file that differs from its index entry, or a file
-/// the index does not list. False when `dir` is not a checked-out
+/// own files: a tracked file that differs from its index entry, a file the
+/// index does not list, or an index that differs from HEAD's tree. False when `dir` is not a checked-out
 /// repository (no `.git`), as git status then does not look inside either.
 pub fn may_hold_changes(dir: &Path) -> bool {
     match std::fs::symlink_metadata(dir) {
@@ -761,18 +765,21 @@ mod tests {
             format!("#!/bin/sh\necho ran >> '{}'\ncat\n", marker.display()),
         )
         .unwrap();
-        std::fs::set_permissions(
-            &filter,
-            std::os::unix::fs::PermissionsExt::from_mode(0o755),
-        )
-        .unwrap();
+        std::fs::set_permissions(&filter, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
         std::fs::write(sub.join(".git/info/attributes"), "* filter=x diff=x\n").unwrap();
         git(
             &sub,
             &["config", "filter.x.clean", filter.to_str().unwrap()],
         );
-        git(&sub, &["config", "diff.x.textconv", filter.to_str().unwrap()]);
-        git(&sub, &["config", "core.fsmonitor", filter.to_str().unwrap()]);
+        git(
+            &sub,
+            &["config", "diff.x.textconv", filter.to_str().unwrap()],
+        );
+        git(
+            &sub,
+            &["config", "core.fsmonitor", filter.to_str().unwrap()],
+        );
         assert!(may_hold_changes(&sub));
         assert!(!marker.exists(), "the planted filter ran");
     }

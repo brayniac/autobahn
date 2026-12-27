@@ -393,6 +393,35 @@ the tree and the next sweep ran it again.
   Linux with `sandbox-run`: with the old status
   (`with_submodule_changes`), it fails with the marker holding two runs.
   Not run on macOS in this change.
+- The T2 review rejected the first version (commit 64dc588): it compared
+  a submodule's files with its index only, so a change staged in the
+  submodule (index differs from HEAD, files match the index) counted as
+  none, and gc would remove it. The superproject's status does not see it
+  under `--ignore-submodules=dirty`, and `rev-list` runs in the
+  superproject only. Now `may_hold_changes` also compares the index with
+  the submodule's HEAD tree (`submodule_stat::staged_differs`): HEAD is
+  resolved from `HEAD`, loose refs and `packed-refs` (a `commondir` is
+  followed; a reftable repository counts as a change), and
+  `git diff-index --cached --quiet <commit>` runs with the submodule's
+  index as `GIT_INDEX_FILE` in a scratch bare repository under the
+  temporary directory whose `objects/info/alternates` names the
+  submodule's objects. git there reads the scratch config and no worktree,
+  so nothing the worker put in the submodule's config, attributes or files
+  is read or run. It has a 60 s limit; an error, a timeout or an unborn
+  HEAD with entries counts as a change. Reading the commit's tree in Rust
+  was not done: packed objects need delta resolution, a second git
+  implementation to keep correct.
+- Unit tests in `src/submodule_stat.rs`: a staged edit, a staged `git rm`,
+  a staged new file, a staged change under packed refs, an unborn HEAD with
+  entries all count; a committed one does not; a planted clean filter,
+  textconv and fsmonitor in the submodule's config do not run. With
+  `staged_differs` disabled, the six that expect a change fail, and
+  `gc_counts_a_change_inside_a_submodule_of_a_sandboxed_job`, which now
+  also stages the change, fails on that step (`left: 0, right: 1`).
+- Also from the review: an entry recorded with no nanoseconds (git built
+  without `USE_NSEC`) in the index's own second was not treated as racy,
+  where such a git compares seconds only. It is now
+  (`submodule_stat::racy`, unit test that fails without the change).
 - Seen on Linux and not looked into: after a sandboxed job that commits
   and fails, `unpushed_work` counts the job's commit as unpushed
   (`unpushed: 1`, from `git rev-list HEAD --not --remotes`, which this

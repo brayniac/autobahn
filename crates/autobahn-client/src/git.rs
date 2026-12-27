@@ -130,7 +130,7 @@ pub const JOB_TREE_CONFIG: [&str; 5] = [
 /// program: gc must see changes inside a submodule there, or it would
 /// remove the worktree with them. gc's status of a sandboxed job's tree
 /// keeps it, and gc finds changes inside a submodule there with a check
-/// that runs no git ([`crate::submodule_stat`], AB-2362).
+/// that runs no git in it ([`crate::submodule_stat`], AB-2362).
 pub const JOB_TREE_SUBMODULE_CONFIG: &str = "diff.ignoreSubmodules=dirty";
 
 /// git subcommands that reach a remote. In a sandboxed tree they run

@@ -622,7 +622,7 @@ pub async fn ignored_cache_dirs(worktree: &Path) -> Vec<(PathBuf, String)> {
 /// git in the submodule with its config, where the worker can name a clean
 /// filter (AB-2362); each submodule that is checked out and may hold
 /// changes by [`crate::submodule_stat::may_hold_changes`], which runs no
-/// git, counts as one uncommitted change instead. A tree with no spec gets
+/// git in it, counts as one uncommitted change instead. A tree with no spec gets
 /// plain status, unless it is a sandboxed job's own clone: that gets the
 /// sandboxed check, run outside a profile, which it does not need, since
 /// it starts no git in a submodule.

@@ -3734,17 +3734,28 @@ submodule setting too: a status that looked inside a submodule started git
 there, so a clean filter the worker set ran on every gc sweep after the
 worktree's retention, with the profile's access (measured: 2 filter runs per
 `unpushed_work`; with the setting, none). gc still counts a change inside a
-submodule, and keeps the worktree, by a check that runs no git
-(`submodule_stat::may_hold_changes`): for each submodule in the index whose
+submodule, and keeps the worktree, by a check that runs no git in the
+submodule (`submodule_stat::may_hold_changes`): for each submodule in the index whose
 directory has a `.git`, it reads the submodule's index file (a regular file,
 opened non-blocking) and compares each entry's size, mtime, type and
 executable bit with `lstat` of the file, as git's own first check does, and
 walks the submodule's directory for files the index does not list, skipping
-an untracked directory with cargo's `CACHEDIR.TAG`. It reads no config. What
-it cannot judge counts as a change: an index it cannot parse, a split or
-sparse index, an unmerged entry, an entry whose mtime is not before the
-index's own (racily clean, when git would compare contents), a checked-out
-nested submodule, and an untracked file git would ignore. Such a submodule
+an untracked directory with cargo's `CACHEDIR.TAG`. Then, for a change that
+is staged and not committed, it compares the index with the submodule's
+HEAD tree: it resolves HEAD from the submodule's `HEAD`, loose refs and
+`packed-refs`, and runs `git diff-index --cached --quiet` on that commit
+with the submodule's index file, in a bare repository it makes in the
+temporary directory whose only objects are the submodule's, named as an
+alternate. That is the only git it runs; it reads the scratch repository's
+config, not the submodule's, and no worktree, so no filter, textconv or
+fsmonitor of the submodule runs. What it cannot judge counts as a change:
+an index it cannot parse, a split or sparse index, an unmerged entry, an
+entry whose mtime is not before the index's own (racily clean, when git
+would compare contents; at second precision for an entry with no
+nanoseconds), a checked-out nested submodule, an untracked file git would
+ignore, a HEAD it cannot resolve, a reftable repository, an unborn HEAD with
+entries, and a `diff-index` that fails or runs past 60 s (a FIFO the worker
+left among the objects would block it; it is killed then). Such a submodule
 counts as one uncommitted change. A job directory with no spec gets the same
 check when its worktree is a sandboxed job's own clone; it needs no profile,
 because it starts no git in a submodule.
