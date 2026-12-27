@@ -69,7 +69,7 @@ agent = "pi"
 model = "qwen3-coder"
 billing = "local"          # subscription | local | api
 headless = true            # false = interactive-only; dispatch refuses it
-command = ["pi", "-p", "--no-skills", "--no-extensions", "--no-mcp", "--no-prompt-templates", "--no-context-files", "--session-dir", "{trajectory_dir}", "--model", "{model}", "{prompt}"]
+command = ["pi", "-p", "--no-skills", "--no-extensions", "--no-mcp", "--no-prompt-templates", "--no-context-files", "--session-dir", "{trajectory_dir}", "--model", "{model}"]
 trajectory_format = "pi-session-jsonl"   # upload pi's session with each attempt
 token_env = "AUTOBAHN_TOKEN_PI_LOCAL"
 notes = "Small edits and test scaffolding."
@@ -79,7 +79,7 @@ agent = "claude-code"
 model = "claude-sonnet-5-5"
 billing = "subscription"
 headless = true
-command = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--model", "{model}", "{prompt}"]
+command = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--model", "{model}"]
 trajectory_format = "claude-stream-json"   # the format the uploaded trajectory is labelled with
 trajectory_stdout = true                   # upload stdout as the trajectory; needs autobahn-client 0.1.2 or later
 token_env = "AUTOBAHN_TOKEN_CLAUDE_WORKER"
@@ -90,12 +90,27 @@ model = "gemini-4-hydrogen-high"    # an id from `agy models`
 billing = "subscription"            # the Google account signed in with `agy login`; no API key
 headless = true
 # -p takes the prompt as its value, so "-p", "{prompt}" must come last.
+# agy documents no plain-text stdin prompt, so this is the one example with
+# {prompt} in its arguments, and its dispatches warn (see below).
 # The deny rule keeps a headless worker off the interactive profile's autobahn tools.
 command = ["/path/to/agy", "--dangerously-skip-permissions", "--disable-slash-commands", "--settings", '{"permissions":{"deny":["mcp(autobahn/*)","mcp(autobahn-client/*)"]}}', "--output-format", "stream-json", "--model", "{model}", "-p", "{prompt}"]
 trajectory_format = "antigravity-stream-json"  # usage-only: extracts counts, never uploads transcript content
 trajectory_stdout = true                       # capture stdout into trajectory/stdout.jsonl (stderr stays in worker.log)
 token_env = "AUTOBAHN_TOKEN_AGY_WORKER"
 ```
+
+A command with no `{prompt}` gets the prompt on stdin. Keep it that way:
+any process on the machine can read a process's arguments, and `pkill -f`
+matches them, so a worker whose command ends in `{prompt}` carries its whole
+prompt where an agent's `pkill -f "autobahn/pre-handoff"`, meant for its own
+gate run, kills it (AB-2359). `claude -p` reads its prompt from stdin when
+it gets none as an argument; so does `pi -p` (`readPipedStdin` in pi's
+`packages/coding-agent/src/main.ts`). agy's headless docs give the prompt
+only as the value of `-p`, or as JSON lines with `--input-format
+stream-json`, which dispatch does not write, so the agy example keeps
+`{prompt}`. Dispatch warns for every job whose worker's command has
+`{prompt}`; it does not refuse one, so an agent that cannot read stdin can
+still run.
 
 `model` for an `agy` worker may also be a Claude id from `agy models`
 (`claude-opus-5-5-medium`, `claude-sonnet-5-5-medium`); those draw on the
@@ -288,7 +303,7 @@ agent = "claude-code"
 model = "claude-sonnet-5-5"
 billing = "subscription"
 headless = true
-command = ["claude", "--strict-mcp-config", "--mcp-config", "/Users/me/.config/autobahn/worker-mcp.json", "-p", "--output-format", "stream-json", "--verbose", "--model", "{model}", "{prompt}"]
+command = ["claude", "--strict-mcp-config", "--mcp-config", "/Users/me/.config/autobahn/worker-mcp.json", "-p", "--output-format", "stream-json", "--verbose", "--model", "{model}"]
 trajectory_format = "claude-stream-json"
 trajectory_stdout = true
 token_env = "AUTOBAHN_TOKEN_CLAUDE_WORKER"   # for its jobs with no role
@@ -559,7 +574,7 @@ command = ["claude", "-p",
   "--setting-sources", "",
   "--strict-mcp-config", "--mcp-config", "/Users/me/.config/autobahn/triage-mcp.json",
   "--allowedTools", "mcp__autobahn__get_task,mcp__autobahn__search_tasks,mcp__autobahn__create_task,mcp__autobahn__log_progress,mcp__autobahn__list_docs,mcp__autobahn__write_doc",
-  "--output-format", "stream-json", "--verbose", "--model", "{model}", "{prompt}"]
+  "--output-format", "stream-json", "--verbose", "--model", "{model}"]
 trajectory_format = "claude-stream-json"
 trajectory_stdout = true
 token_env = "AUTOBAHN_TOKEN_TRIAGE_WORKER"
@@ -605,11 +620,12 @@ permission mode, `--settings`, `--add-dir`, `--plugin-dir` or
 --mcp-config, --allowedTools, --disallowedTools (or their dashed
 spellings), --output-format, --input-format, --verbose, --model,
 --max-budget-usd and --effort. Every other argument must be a value of
-the flag before it, except `{prompt}`, which may only come last; a bare
-word such as `plugin` would be read as a subcommand. An `--mcp-config`
+the flag before it, except `{prompt}`, which may only come last; leave it
+out, as above, so the prompt goes on stdin. A bare word such as `plugin`
+would be read as a subcommand. An `--mcp-config`
 file path must be absolute, because the worker runs in the job's worktree.
 `--mcp-config` and `--allowedTools` take every following argument up to
-the next flag, so keep a flag between them and `{prompt}`. `maintain` also
+the next flag, so keep a flag between them and `{prompt}` if you use it. `maintain` also
 dispatches the job with `no_push`, so the supervisor commits and pushes
 nothing the worker leaves, and a changed worktree is kept for inspection.
 

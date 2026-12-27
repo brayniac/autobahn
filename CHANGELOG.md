@@ -13,7 +13,7 @@ inbox (AB-2529) with push notifications by command or URL (AB-2530), lead
 status per project on the inbox (AB-2543), the
 gateway's job-end call (AB-2347), and an option for
 researcher to judge only the papers in each profile's categories (AB-2348).
-autobahn-skills goes to 0.4.18.
+autobahn-skills goes to 0.4.19.
 
 ### Upgrading from 0.1.35
 
@@ -238,6 +238,15 @@ autobahn-skills goes to 0.4.18.
 
 ### Changed
 
+- autobahn-client: a dispatch warns when the worker's command has `{prompt}`.
+  Any process on the machine can read a process's arguments, and an agent's
+  `pkill -f` on a phrase from the prompt (such as `autobahn/pre-handoff`,
+  which every dispatch prompt names) kills every worker started that way.
+  Leave `{prompt}` out of a worker's `command` so the prompt goes on stdin.
+  `claude -p` and `pi -p` read it there. The README's examples now do this,
+  except agy's, which documents no plain-text prompt on stdin. The worker
+  prompt and the delegate, lead-resume and lead-suspend skills say not to use
+  `pkill -f` or `killall`. The prompt template's version changes (AB-2359).
 - autobahn-client: git commands the client runs in a job's worktree (the
   supervisor's commit and status, the attempt diff, gc, `complete`) run with
   `core.fsmonitor=false`, no submodule recursion and no replace refs

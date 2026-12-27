@@ -1197,6 +1197,18 @@ fn the_readme_triage_worker_passes_the_restriction_check() {
     );
 }
 
+/// The README's triage command has no `{prompt}`, so the prompt goes on
+/// stdin and not into argv, where `pkill -f` can match it (AB-2359).
+#[test]
+fn a_triage_worker_with_its_prompt_on_stdin_passes_the_restriction_check() {
+    let cmd = &RESTRICTED[..RESTRICTED.len() - 1];
+    assert!(!cmd.contains(&"{prompt}"));
+    assert_eq!(
+        triage_worker_problems(&triage_worker(cmd), SERVER),
+        Vec::<String>::new()
+    );
+}
+
 /// Each way a worker could reach GitHub is refused: a mutation of the
 /// accepted command per row.
 #[test]

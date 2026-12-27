@@ -554,7 +554,10 @@ Google account, signed in with `agy login`; no API key is set or passed, and
 Findings:
 
 - `-p` takes the prompt as its value, so `-p "{prompt}"` must be the last two
-  arguments in `command`.
+  arguments in `command`. The headless docs show no plain-text prompt on
+  stdin (only JSON lines with `--input-format stream-json`), so an agy
+  worker's prompt is in its arguments, where `pkill -f` can match it, and
+  each dispatch warns (AB-2359). Not tested on a machine with agy.
 - agy runs commands in zsh under a PTY. A supervisor test that failed under a
   PTY was fixed in AB-544 (PR #181).
 - In always-proceed mode (`--dangerously-skip-permissions`) agy gives the

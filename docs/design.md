@@ -3344,7 +3344,11 @@ and pushes to `task/<ref>` on the current branch's upstream remote (else the
 only remote, else `origin`). If the default branch cannot be found it falls
 back to HEAD and says so in the job's warnings. A prompt goes
 to the command line through `{prompt}`, or to stdin when the command has no
-`{prompt}`; a prompt over 96 KiB is refused as an argument.
+`{prompt}`; a prompt over 96 KiB is refused as an argument. A job whose
+worker's command has `{prompt}` gets a warning: any process can read the
+worker's arguments, and a `pkill -f` on a phrase from the prompt kills it
+(AB-2359). Dispatch does not refuse such a command, because an agent that
+cannot read its prompt from stdin (agy, `docs/agents.md`) still needs it.
 
 Each job runs in its own supervisor process, detached from the client
 (Job supervisors), so it survives the client exiting or being killed. The
@@ -8951,7 +8955,8 @@ worker whose command:
   `--output-format`, `--input-format`, `--verbose`, `--model`,
   `--max-budget-usd` and `--effort`, so a Claude Code flag added later is
   refused until the check lists it;
-- passes no positional argument other than `{prompt}` as the last one.
+- passes no positional argument other than `{prompt}` as the last one
+  (the documented triage command has none and reads its prompt on stdin).
   Every other argument is a value of the flag before it; a bare word such
   as `plugin install` would make claude run a subcommand;
 - gives an `--mcp-config` file as an absolute path. The worker runs in the
