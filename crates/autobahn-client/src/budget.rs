@@ -65,10 +65,13 @@ pub enum Standing {
     Unknown { message: String },
 }
 
-/// A test's stand-in for the provider: a function from the subscription's
-/// name and table to a reading.
+/// What a [`FakeUsage`] holds: a function from the subscription's name and
+/// table to a reading.
+pub type UsageFn = Arc<dyn Fn(&str, &SubscriptionConfig) -> Result<Reading> + Send + Sync>;
+
+/// A test's stand-in for the provider.
 #[derive(Clone)]
-pub struct FakeUsage(pub Arc<dyn Fn(&str, &SubscriptionConfig) -> Result<Reading> + Send + Sync>);
+pub struct FakeUsage(pub UsageFn);
 
 impl std::fmt::Debug for FakeUsage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -157,12 +160,7 @@ impl Budget {
     /// A reading for `name`: the cache while it is fresh and its window has
     /// not reset, else a fetch. When a fetch fails, the last reading of the
     /// current window still serves.
-    async fn reading(
-        &self,
-        name: &str,
-        sub: &SubscriptionConfig,
-        now_ms: i64,
-    ) -> Result<Reading> {
+    async fn reading(&self, name: &str, sub: &SubscriptionConfig, now_ms: i64) -> Result<Reading> {
         let current = |c: &Cached| c.reading.resets_at_ms.is_none_or(|t| now_ms < t);
         {
             let cache = self.0.cache.lock().unwrap();
@@ -221,18 +219,17 @@ async fn fetch(sub: &SubscriptionConfig, now_ms: i64) -> Result<Reading> {
     let status = resp.status();
     let body = resp.text().await.with_context(|| format!("GET {url}"))?;
     if !status.is_success() {
-        bail!(
-            "GET {url} returned {status}{}",
-            (status.as_u16() == 401)
-                .then(|| format!(
-                    "; the token in {} was refused (an interactive session refreshes it)",
-                    path.display()
-                ))
-                .unwrap_or_default()
-        );
+        let refused = if status.as_u16() == 401 {
+            format!(
+                "; the token in {} was refused (an interactive session refreshes it)",
+                path.display()
+            )
+        } else {
+            String::new()
+        };
+        bail!("GET {url} returned {status}{refused}");
     }
-    let v: Value =
-        serde_json::from_str(&body).with_context(|| format!("GET {url}: not JSON"))?;
+    let v: Value = serde_json::from_str(&body).with_context(|| format!("GET {url}: not JSON"))?;
     parse_usage(&v).with_context(|| format!("GET {url}"))
 }
 
@@ -242,17 +239,19 @@ fn credentials_path(sub: &SubscriptionConfig) -> Result<PathBuf> {
         return Ok(p.clone());
     }
     let home = std::env::var_os("HOME").context("HOME is not set")?;
-    Ok(PathBuf::from(home).join(".claude").join(".credentials.json"))
+    Ok(PathBuf::from(home)
+        .join(".claude")
+        .join(".credentials.json"))
 }
 
 /// The OAuth access token of the CLI's credentials file. The agent CLI
 /// refreshes the file itself; an expired token is an error that says so
 /// rather than a refused request.
 fn token_of(path: &Path, now_ms: i64) -> Result<String> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("reading {}", path.display()))?;
-    let v: Value = serde_json::from_str(&text)
-        .with_context(|| format!("parsing {}", path.display()))?;
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let v: Value =
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
     let oauth = &v["claudeAiOauth"];
     let token = oauth["accessToken"]
         .as_str()
@@ -459,7 +458,8 @@ mod tests {
         b.standing("a", &s, NOW).await;
         b.standing("a", &s, NOW + MIN).await;
         assert_eq!(*calls.lock().unwrap(), 1);
-        b.standing("a", &s, NOW + CACHE_TTL.as_millis() as i64).await;
+        b.standing("a", &s, NOW + CACHE_TTL.as_millis() as i64)
+            .await;
         assert_eq!(*calls.lock().unwrap(), 2);
     }
 }

@@ -645,9 +645,10 @@ fn serve_usage(lp: &mut L<'_>) -> Arc<Mutex<Option<crate::budget::Reading>>> {
     use anyhow::Context as _;
     let reading: Arc<Mutex<Option<crate::budget::Reading>>> = Arc::new(Mutex::new(None));
     let r = reading.clone();
-    lp.budget = crate::budget::Budget::with_fake(Some(crate::budget::FakeUsage(Arc::new(
-        move |_, _| r.lock().unwrap().clone().context("no reading"),
-    ))));
+    lp.budget =
+        crate::budget::Budget::with_fake(Some(crate::budget::FakeUsage(Arc::new(move |_, _| {
+            r.lock().unwrap().clone().context("no reading")
+        }))));
     reading
 }
 
@@ -685,8 +686,7 @@ async fn a_spent_budget_stops_launches_with_a_notice_and_under_it_launches() {
     // Under the share: the launch proceeds and the notice clears. The
     // cached reading serves for CACHE_TTL, so step past it.
     set_usage(&reading, 49.9, None);
-    w.clock
-        .advance(crate::budget::CACHE_TTL.as_millis() as i64);
+    w.clock.advance(crate::budget::CACHE_TTL.as_millis() as i64);
     let did = lp.round(&c).await;
     assert!(w.mux.exists("AB"), "{did:?}");
     assert!(read_notices(w.tmp.path()).is_empty());
@@ -702,8 +702,7 @@ async fn a_spent_budget_never_winds_a_running_lead_down() {
     launched(&w, &mut lp, &c).await;
     w.lead_claims("AB");
     set_usage(&reading, 99.0, None);
-    w.clock
-        .advance(crate::budget::CACHE_TTL.as_millis() as i64);
+    w.clock.advance(crate::budget::CACHE_TTL.as_millis() as i64);
     lp.round(&c).await;
     let cur = w.pd("AB").current().unwrap();
     assert!(cur.ended.is_none() && cur.wind_down.is_none());

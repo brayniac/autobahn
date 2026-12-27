@@ -8870,7 +8870,8 @@ oldest reason at least `start_after_minutes` old, `min_gap_minutes` since
 the last session ended, past the death backoff, under
 `max_sessions_per_day` (UTC) and `max_concurrent`, `capable`, no lead lease
 or reservation held, no tmux session `lead-<KEY>`, tmux found, the socket
-path under the platform's limit (104 bytes on macOS, 108 on Linux), and no
+path under the platform's limit (104 bytes on macOS, 108 on Linux), the
+automatic-work budget not spent (below), and no
 headless worker that runs without `[isolation]` for the project unless
 `allow_unsandboxed_workers` is true. After a clean suspend only reasons
 whose `since` is at or after the release count. No launch without a
@@ -8941,7 +8942,9 @@ session with no record counts toward `max_concurrent` and is left alone.
 
 Notices (`<state_dir>/leads/notices/`, reported by `autobahn-client
 notices` while they hold): tmux not found, the socket path too long,
-unsandboxed workers, a failed launch, a lead that keeps dying.
+unsandboxed workers, a failed launch, a lead that keeps dying, and the
+automatic-work budget spent or unreadable (below; also written by
+`dispatch`).
 
 `autobahn-client leads [list | stop KEY | reset KEY | check [KEY]]`:
 `list` prints the socket, each project's session, launches, deaths, last
@@ -8957,6 +8960,84 @@ down first, does not exist (remove leads with `leads stop` or by turning
 which needs the finished experiments the loop does not read (the leads loop
 sends none); a quota message seen in the pane stopping launches for the
 day.
+
+#### The automatic-work budget (AB-2514)
+
+Owner decision (2026-12-27): automatic work gets a share, default half, of
+the Anthropic account's weekly subscription quota; the rest is reserved
+for the owner's interactive use. One shared pool per subscription, rather
+than the superseded per-project `max_tokens_per_day`, which would strand
+budget on idle projects and starve busy ones. Automatic means every
+headless worker job on subscription billing, whoever dispatched it,
+unattended leads, and the reviewer subagents they record (which spend
+inside those sessions); attended sessions draw on the reserved half by
+using the same account. API-billed, gateway and local-model workers touch
+no subscription quota and are never paused.
+
+The budget reads the account's weekly usage as a percentage, the way
+Claude Code's own `/usage` display does (basis (a) of AB-2514; the
+investigation, with the commands tried, is in
+`docs/journal/2026-12-27-automatic-work-budget.md`): `GET` the OAuth usage
+endpoint `https://api.anthropic.com/api/oauth/usage` with the access token
+of the CLI's credentials file (default `~/.claude/.credentials.json`) and
+the `anthropic-beta: oauth-2025-04-20` header, reading
+`seven_day.utilization_precise` and `seven_day.resets_at`, with the
+`limits` entry whose `kind` is `weekly_all` as the fallback. No token
+arithmetic, no attribution, and consistent across machines: every client
+reads the same account. The interactive agent refreshes the credentials
+file itself; the client only reads it.
+
+Readings are cached for five minutes per subscription (`budget::Budget`),
+shared between `dispatch` and the leads loop. A reading whose `resets_at`
+passed counts as a fresh, unspent window until the provider serves a new
+one, so the weekly rollover frees the budget without a successful fetch.
+When a read fails, the last reading of the current window still serves;
+without one the budget is unknown: a notice, and no pause (the daily
+session and concurrency caps still bound spend; reopen if an outage ever
+lets automatic work eat the reserve).
+
+Configuration (`SubscriptionConfig`; unknown keys refused):
+
+```toml
+[subscriptions.anthropic]
+automatic_share = 0.5          # 0 to 1; 0 pauses automatic work, 1 never does
+credentials = "~/.claude/.credentials.json"   # the default
+# usage_url = "https://api.anthropic.com/api/oauth/usage"  # the default
+
+[workers.claude]
+# ...
+subscription = "anthropic"     # billing = "subscription" workers only
+
+[leads]
+subscription = "anthropic"     # the account lead sessions bill
+```
+
+The budget is per subscription, not global, because AB-3041 routes
+automatic work across several subscriptions by reset time; today one entry
+names the one Anthropic account. A worker or `[leads]` naming a missing
+entry, a share outside 0 to 1, or a `subscription` key on a worker whose
+billing is not `"subscription"` refuses the client.toml at parse. The key
+is never written to a job's `spec.json`, so older clients still read the
+spec.
+
+At or past the share (used percent at or above `automatic_share` × 100):
+
+- the leads loop launches nothing and raises the notice `budget-<name>`; a
+  running lead is never wound down for it (the idle rule ends it
+  naturally);
+- `dispatch` of a worker naming the subscription attaches a warning to the
+  job and raises the same notice, and proceeds; no dispatch is refused
+  (owner decision: warn, not refuse).
+
+`autobahn-client leads` and `leads check` print the subscription's usage
+against the share.
+
+Not done here: the fallback basis (b) of AB-2514 (tracker-attributed
+tokens against an owner-entered `weekly_quota_tokens`) is not implemented,
+since the provider percentage is readable; reopen if the endpoint goes
+away. The per-model scoped limits the endpoint also reports
+(`weekly_scoped`) are not read: the budget's basis is the account's
+overall weekly limit.
 
 #### Ruled out
 
