@@ -78,6 +78,8 @@ pub fn launch_argv(command: &[String], session: &str, prompt: String) -> Vec<Str
             a.as_str(),
             "--session-id" | "--resume" | "-r" | "--continue" | "-c"
         ) || a.starts_with("--session-id=")
+            || a.starts_with("--resume=")
+            || a.starts_with("--continue=")
     });
     if is_claude && !picks_session {
         argv.push("--session-id".into());
@@ -795,8 +797,11 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         let grace = self.mins(proj.suspend_grace());
 
         // A lead that suspended (released its lease) and sits at its prompt:
-        // the client exits it, since the agent cannot.
+        // the client exits it, since the agent cannot. One that releases and
+        // never goes idle is killed after twice the grace, like a wind-down,
+        // so it cannot hold the project forever.
         if released {
+            let rel_at = demand.and_then(|d| released_at(d, &cur)).unwrap_or(now);
             match cur.exit_sent_ms {
                 None if idle => {
                     if self.mux.type_line(&name, EXIT_COMMAND).is_ok() {
@@ -806,6 +811,17 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                             "{key}: typed {EXIT_COMMAND} after the lead released its lease"
                         ));
                     }
+                }
+                None if now - rel_at >= 2 * grace => {
+                    self.kill_and_end(
+                        key,
+                        cur,
+                        "never idle at its prompt after releasing its lease",
+                        demand,
+                        did,
+                    )
+                    .await;
+                    return;
                 }
                 Some(at) if now - at >= grace => {
                     self.kill_and_end(key, cur, "still running after /exit", demand, did)
@@ -1075,14 +1091,20 @@ fn floor_s(ms: i64) -> i64 {
 /// Whether the session gave its lease up with `release_lead` after it
 /// started.
 fn released_by(d: &Demand, cur: &Current) -> bool {
+    released_at(d, cur).is_some()
+}
+
+/// The server time of the session's `release_lead`, when it released its
+/// lease after it started.
+fn released_at(d: &Demand, cur: &Current) -> Option<i64> {
     let after = floor_s(cur.started_ms);
-    d.last_end
-        .as_ref()
-        .is_some_and(|e| e.kind == "released" && e.session == cur.session && e.at >= after)
-        || d.last_end.is_none()
-            && d.last_release
-                .as_ref()
-                .is_some_and(|r| r.session == cur.session && r.at >= after)
+    if let Some(e) = d.last_end.as_ref() {
+        (e.kind == "released" && e.session == cur.session && e.at >= after).then_some(e.at)
+    } else {
+        d.last_release
+            .as_ref()
+            .and_then(|r| (r.session == cur.session && r.at >= after).then_some(r.at))
+    }
 }
 
 /// The service's leads loop: a round now, then one every `every`, each

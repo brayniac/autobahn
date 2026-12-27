@@ -559,6 +559,32 @@ async fn an_idle_lead_is_wound_down_and_a_released_one_is_exited() {
 }
 
 #[tokio::test]
+async fn a_released_lead_that_never_goes_idle_is_killed_after_twice_the_grace() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.lead_suspends("AB");
+    for i in 0..29 {
+        w.mux.with("AB", |p| {
+            p.screen = format!("✻ working {i} (esc to interrupt)")
+        });
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+        assert!(w.mux.typed("AB").is_empty());
+        assert!(w.mux.exists("AB"), "not past twice the grace yet");
+    }
+    w.clock.advance(2 * MIN);
+    let did = lp.round(&c).await;
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    // Released with a handoff and recorded usage: the kill is still a
+    // clean end, and the deaths count stays clear.
+    assert!(w.pd("AB").last_end().unwrap().clean);
+    assert_eq!(w.pd("AB").deaths().count, 0);
+}
+
+#[tokio::test]
 async fn a_busy_pane_is_not_typed_into_and_is_killed_after_twice_the_grace() {
     let w = World::new();
     let mut lp = w.lp();
@@ -873,8 +899,16 @@ fn the_argv_adds_claudes_session_id_only_for_claude() {
     );
     assert_eq!(launch_argv(&["pi".into()], "u", p.clone()), ["pi", "go"]);
     assert_eq!(
-        launch_argv(&["claude".into(), "--resume".into(), "x".into()], "u", p),
+        launch_argv(
+            &["claude".into(), "--resume".into(), "x".into()],
+            "u",
+            p.clone()
+        ),
         ["claude", "--resume", "x", "go"]
+    );
+    assert_eq!(
+        launch_argv(&["claude".into(), "--resume=x".into()], "u", p),
+        ["claude", "--resume=x", "go"]
     );
 }
 
