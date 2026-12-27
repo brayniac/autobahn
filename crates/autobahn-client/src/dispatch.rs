@@ -4818,7 +4818,10 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
      instructions say to share one; other jobs build there from other commits.\n\n\
      Do not start an inference server on this machine (llama-server, vLLM, ollama, \
      mlx_lm.server or any other). If the task needs a model, use the gateway at \
-     `$AUTOBAHN_GATEWAY_URL` when it is set.\n";
+     `$AUTOBAHN_GATEWAY_URL` when it is set.\n\n\
+     Do not use `pkill -f` or `killall`: other jobs' workers and builds run on this \
+     machine, and a pattern or a program name can match them. Stop only the processes \
+     you started, by their process ids.\n";
 
 // Added after the task's text (and handoff) for a task labelled
 // `experiment`, followed by the experiment skill.
@@ -5261,6 +5264,17 @@ mod tests {
         let p = render_prompt("WEB-1", &serde_json::json!({"title": "t"}), None);
         assert!(
             p.contains("`CARGO_TARGET_DIR` is set to this job's own directory. Keep it, and do not point it or any other build-output directory at another checkout, even if the repository's instructions say to share one; other jobs build there from other commits."),
+            "{p}"
+        );
+    }
+
+    /// AB-2359: the prompt forbids `pkill -f` and `killall`, which killed
+    /// other jobs' workers whose arguments held their prompts.
+    #[test]
+    fn prompt_forbids_pkill_and_killall() {
+        let p = render_prompt("WEB-1", &serde_json::json!({"title": "t"}), None);
+        assert!(
+            p.contains("Do not use `pkill -f` or `killall`: other jobs' workers and builds run on this machine, and a pattern or a program name can match them. Stop only the processes you started, by their process ids."),
             "{p}"
         );
     }

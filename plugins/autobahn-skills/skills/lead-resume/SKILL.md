@@ -51,6 +51,15 @@ pass `detail: "full"` when you need a body or acceptance criteria, or use
 pass the job id for one job's handoff. Write tools return ids, state and
 lease, not the text you sent.
 
+## Stopping a process
+
+Do not use `pkill -f` or `killall`. Other jobs' workers and builds run on
+this machine, and a pattern or a program name can match them: a worker
+whose command puts `{prompt}` in its arguments carries its whole prompt
+there, so `pkill -f "autobahn/pre-handoff"` meant for your own gate run
+kills every such worker (AB-2359). Stop only the processes you started, by
+the process ids you started them with, or with `cancel_job` for a job.
+
 ## 1. Find the doc
 
 First call `record_lead_usage` with the project key. It records this
