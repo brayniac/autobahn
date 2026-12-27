@@ -12,9 +12,10 @@ Worker isolation (AB-87), off by default, a lead lease per project (AB-2510),
 inbox (AB-2529) with push notifications by command or URL (AB-2530), lead
 status per project on the inbox (AB-2543), a client capability registry with
 project lead settings and a no-capable-client alert (AB-2531), the
-gateway's job-end call (AB-2347), and an option for
+gateway's job-end call (AB-2347), automatic lead sessions that the client
+service launches and manages in tmux (AB-2513), and an option for
 researcher to judge only the papers in each profile's categories (AB-2348).
-autobahn-skills goes to 0.4.20.
+autobahn-skills goes to 0.4.21.
 
 ### Upgrading from 0.1.35
 
@@ -69,9 +70,40 @@ autobahn-skills goes to 0.4.20.
 - autobahn-skills 0.4.20's lead-resume claims the lead lease, and
   lead-suspend releases it, with tools this release's server adds. Against
   a 0.1.35 server the skill says it has no lease and carries on as before.
+- Clients of 0.1.35 and earlier refuse a client.toml that has `[leads]`.
+  Upgrade every client that reads the file, and restart the service, before
+  adding it.
+- autobahn-skills 0.4.21 tells an unattended lead to end its turn after
+  lead-suspend instead of running `/exit`, which Claude Code does not let an
+  agent run; the client service exits the session. Update it as under
+  "Upgrading from 0.1.34" below.
 
 ### Added
 
+- autobahn-client: automatic lead sessions (AB-2513). With `[leads] enabled
+  = true` and a project in `[leads.projects.<KEY>]` (`repo`, `command`),
+  `autobahn-client service` asks the server's `lead_demand` every minute and
+  starts a lead for the project in tmux, on its own socket
+  `<state_dir>/leads/tmux.sock`, when demand has lasted two passes, its
+  oldest reason is `start_after_minutes` old (default 10), and the cooldown
+  (`min_gap_minutes`, 30), the daily cap (`max_sessions_per_day`, 6),
+  `max_concurrent` (2), the server's capability match and the lead lease
+  allow. It registers the machine with `register_client` (tags `os:`,
+  `arch:`, `worker:`, `isolated:`, `label:` from `[leads] labels`; cores and
+  memory for display), reserves the lease before each launch, winds a lead
+  down when the project is unlisted or disabled, `[leads]` is turned off,
+  `leads stop` asks, or it sits idle at its prompt for `idle_minutes` (30),
+  and kills it `suspend_grace_minutes` (15) after the suspend instruction. A
+  session that ends is classified clean (handoff released, usage recorded)
+  or died; deaths back off from 30 minutes to 4 hours, and after 3 in a row
+  the client stops and asks the owner, on a task "automatic lead for KEY
+  keeps dying", whether to reset or disable. Leads survive a service
+  restart, which adopts them. No lead is launched while a headless worker
+  runs without `[isolation]` unless `allow_unsandboxed_workers = true`.
+  client.toml changes apply without a restart. New command
+  `autobahn-client leads [list | stop KEY | reset KEY | check [KEY]]`;
+  problems show in `autobahn-client notices`. See README, "Automatic lead
+  sessions".
 - autobahn-server: structured owner questions (AB-2529). MCP tools and HTTP
   routes `ask_owner` (`POST /api/tasks/{ref}/questions`), `get_question`
   (`GET /api/questions/{id}`), `answer_question`

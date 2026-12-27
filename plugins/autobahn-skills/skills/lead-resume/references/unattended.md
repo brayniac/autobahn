@@ -13,7 +13,7 @@ attended.
 `lead-resume` step 0 claims it with `AUTOBAHN_LEAD_SESSION` and
 `AUTOBAHN_LEAD_CLIENT`. Held by another session: stop; never pass `force`.
 A refused `renew_lead` at any point: the lease is lost; write the handoff
-with `lead-suspend` at once, then exit the CLI.
+with `lead-suspend` at once, then end your turn (see "When to stop").
 
 ## Owner questions
 
@@ -101,5 +101,11 @@ at most 10 minutes for a job expected to finish within that time, with
 `wait_job` (calls of under 120 s each in Claude Code), because a relaunch
 costs a full resume.
 
-After `lead-suspend`, exit the CLI (`/exit`). If you cannot, end your turn;
-the client winds an idle session down.
+After `lead-suspend`, end your turn. Claude Code gives an agent no way to
+run a built-in command such as `/exit`, and an interactive session does not
+end with the turn. The client sees the released lease, waits until the
+session sits idle at its prompt, and exits the CLI (`/exit`) for you; it
+kills a session still running `suspend_grace_minutes` later. A session that
+never suspends is wound down when it sits idle at its prompt for
+`idle_minutes`: the client types "Suspend now with the lead-suspend skill."
+Do that when you see it.

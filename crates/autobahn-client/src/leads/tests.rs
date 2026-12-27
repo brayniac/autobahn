@@ -1,0 +1,928 @@
+//! The leads loop against a fake server, a fake tmux and a fake clock.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use anyhow::{Result, bail};
+
+use super::server::{End, Lease, Question, Reason, Release};
+use super::tmux::Launch;
+use super::*;
+
+const MIN: i64 = 60_000;
+const T0: i64 = 1_000_000 * MIN;
+
+#[derive(Default)]
+struct FakeServer {
+    demand: Mutex<HashMap<String, Demand>>,
+    down: Mutex<bool>,
+    usage: Mutex<bool>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl FakeServer {
+    fn set(&self, key: &str, f: impl FnOnce(&mut Demand)) {
+        let mut m = self.demand.lock().unwrap();
+        let d = m.entry(key.to_string()).or_insert_with(|| Demand {
+            capable: true,
+            ..Default::default()
+        });
+        f(d);
+    }
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+    fn called(&self, prefix: &str) -> bool {
+        self.calls().iter().any(|c| c.starts_with(prefix))
+    }
+    fn log(&self, s: String) {
+        self.calls.lock().unwrap().push(s);
+    }
+}
+
+impl LeadServer for &FakeServer {
+    async fn demand(&self, project: &str, _client: &str, _r: bool) -> Result<Demand> {
+        if *self.down.lock().unwrap() {
+            bail!("unreachable");
+        }
+        Ok(self
+            .demand
+            .lock()
+            .unwrap()
+            .get(project)
+            .cloned()
+            .unwrap_or(Demand {
+                capable: true,
+                ..Default::default()
+            }))
+    }
+    async fn reserve(&self, project: &str, session: &str, client: &str) -> Result<()> {
+        self.log(format!("reserve {project} {session} {client}"));
+        Ok(())
+    }
+    async fn release(&self, project: &str, session: &str) -> Result<()> {
+        self.log(format!("release {project} {session}"));
+        Ok(())
+    }
+    async fn usage_recorded(&self, _p: &str, _s: &str) -> Result<bool> {
+        Ok(*self.usage.lock().unwrap())
+    }
+    async fn record_usage(&self, project: &str, session: &str) -> Result<()> {
+        self.log(format!("record_usage {project} {session}"));
+        Ok(())
+    }
+    async fn register(&self, r: &Registration) -> Result<()> {
+        self.log(format!("register {}", r.lead_projects.join(",")));
+        Ok(())
+    }
+    async fn owner_task(&self, project: &str, title: &str, _b: &str) -> Result<String> {
+        self.log(format!("owner_task {project} {title}"));
+        Ok(format!("{project}-99"))
+    }
+    async fn ask_owner(&self, task: &str, q: &OwnerQuestion, _c: &str) -> Result<String> {
+        self.log(format!("ask_owner {task} {}", q.recommendation));
+        Ok(format!("{task}#q1"))
+    }
+    async fn apply_answer(&self, id: &str, note: &str, _c: &str) -> Result<()> {
+        self.log(format!("apply_answer {id} {note}"));
+        Ok(())
+    }
+}
+
+struct FakePane {
+    dead: Option<Option<i32>>,
+    screen: String,
+    typed: Vec<String>,
+}
+
+#[derive(Default)]
+struct FakeMux {
+    panes: Mutex<HashMap<String, FakePane>>,
+    launched: Mutex<Vec<Launch>>,
+    no_tmux: bool,
+}
+
+impl FakeMux {
+    fn with<R>(&self, key: &str, f: impl FnOnce(&mut FakePane) -> R) -> R {
+        let mut p = self.panes.lock().unwrap();
+        f(p.get_mut(&state::session_name(key)).expect("a pane"))
+    }
+    fn exists(&self, key: &str) -> bool {
+        self.panes
+            .lock()
+            .unwrap()
+            .contains_key(&state::session_name(key))
+    }
+    fn typed(&self, key: &str) -> Vec<String> {
+        self.with(key, |p| p.typed.clone())
+    }
+    fn launches(&self) -> Vec<Launch> {
+        self.launched.lock().unwrap().clone()
+    }
+}
+
+impl Mux for &FakeMux {
+    fn version(&self) -> Result<String> {
+        if self.no_tmux {
+            bail!("no tmux");
+        }
+        Ok("tmux 3.5".into())
+    }
+    fn pane(&self, session: &str) -> Pane {
+        match self.panes.lock().unwrap().get(session) {
+            None => Pane::Missing,
+            Some(p) => match p.dead {
+                Some(s) => Pane::Dead(s),
+                None => Pane::Alive,
+            },
+        }
+    }
+    fn sessions(&self) -> Vec<String> {
+        self.panes.lock().unwrap().keys().cloned().collect()
+    }
+    fn launch(&self, l: &Launch) -> Result<()> {
+        self.launched.lock().unwrap().push(l.clone());
+        self.panes.lock().unwrap().insert(
+            l.session.clone(),
+            FakePane {
+                dead: None,
+                screen: "starting".into(),
+                typed: vec![],
+            },
+        );
+        Ok(())
+    }
+    fn screen(&self, session: &str) -> Result<String> {
+        Ok(self.panes.lock().unwrap()[session].screen.clone())
+    }
+    fn scrollback(&self, session: &str) -> Result<String> {
+        Ok(format!("scrollback of {session}\n"))
+    }
+    fn type_line(&self, session: &str, text: &str) -> Result<()> {
+        if let Some(p) = self.panes.lock().unwrap().get_mut(session) {
+            p.typed.push(text.into());
+            p.screen = format!("{}\n{text}", p.screen);
+        }
+        Ok(())
+    }
+    fn kill(&self, session: &str) -> Result<()> {
+        self.panes.lock().unwrap().remove(session);
+        Ok(())
+    }
+}
+
+struct FakeClock(AtomicI64);
+
+impl Clock for &FakeClock {
+    fn now_ms(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl FakeClock {
+    fn advance(&self, ms: i64) {
+        self.0.fetch_add(ms, Ordering::SeqCst);
+    }
+    fn now(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+struct World {
+    server: FakeServer,
+    mux: FakeMux,
+    clock: FakeClock,
+    tmp: tempfile::TempDir,
+}
+
+type L<'a> = Loop<&'a FakeServer, &'a FakeMux, &'a FakeClock>;
+
+impl World {
+    fn new() -> Self {
+        Self::with_mux(FakeMux::default())
+    }
+    fn with_mux(mux: FakeMux) -> Self {
+        World {
+            server: FakeServer::default(),
+            mux,
+            clock: FakeClock(AtomicI64::new(T0)),
+            tmp: tempfile::tempdir().unwrap(),
+        }
+    }
+    fn lp(&self) -> L<'_> {
+        Loop::new(
+            &self.server,
+            &self.mux,
+            &self.clock,
+            self.tmp.path().to_path_buf(),
+            "client-1".into(),
+            "box".into(),
+            Timing::default(),
+        )
+    }
+    fn pd(&self, key: &str) -> ProjectDir {
+        ProjectDir::new(self.tmp.path(), key)
+    }
+    /// Demand on `key` with one reason `age` old.
+    fn demand(&self, key: &str, age: i64) {
+        let since = self.clock.now() - age;
+        self.server.set(key, |d| {
+            d.needed = true;
+            d.reasons = vec![Reason {
+                kind: "review".into(),
+                task: format!("{key}-1"),
+                since,
+            }];
+        });
+    }
+    /// The lead converted its reservation into the lease.
+    fn lead_claims(&self, key: &str) {
+        let s = self.pd(key).current().unwrap().session;
+        self.server.set(key, |d| {
+            d.lead_lease = Some(Lease {
+                session: s,
+                holder: "me/claude-code".into(),
+                client: Some("client-1".into()),
+                reserved: false,
+            })
+        });
+    }
+    /// The lead suspended: handoff, usage, release.
+    fn lead_suspends(&self, key: &str) {
+        let s = self.pd(key).current().unwrap().session;
+        let at = self.clock.now();
+        *self.server.usage.lock().unwrap() = true;
+        self.server.set(key, |d| {
+            d.lead_lease = None;
+            d.last_release = Some(Release {
+                session: s.clone(),
+                at,
+                handoff_path: Some("handoffs/lead-2026-12-27".into()),
+            });
+            d.last_end = Some(End {
+                kind: "released".into(),
+                session: s,
+                at,
+            });
+        });
+    }
+}
+
+fn cfg(text: &str) -> Config {
+    toml::from_str(text).unwrap()
+}
+
+const AB: &str = "[leads]\nenabled = true\n[leads.projects.AB]\nrepo = \"/src/ab\"\n";
+
+/// Launch AB: demand 20 minutes old, two rounds.
+async fn launched(w: &World, lp: &mut L<'_>, c: &Config) {
+    w.demand("AB", 20 * MIN);
+    lp.round(c).await;
+    assert!(!w.mux.exists("AB"), "one pass of demand launches nothing");
+    w.clock.advance(MIN);
+    let did = lp.round(c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+}
+
+#[tokio::test]
+async fn a_launch_reserves_then_starts_the_session_with_its_env_and_prompt() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    let cur = w.pd("AB").current().unwrap();
+    let l = &w.mux.launches()[0];
+    assert_eq!(l.session, "lead-AB");
+    assert_eq!(l.dir, PathBuf::from("/src/ab"));
+    let env: HashMap<_, _> = l.env.iter().cloned().collect();
+    assert_eq!(env["AUTOBAHN_LEAD_UNATTENDED"], "1");
+    assert_eq!(env["AUTOBAHN_LEAD_SESSION"], cur.session);
+    assert_eq!(env["AUTOBAHN_LEAD_CLIENT"], "client-1");
+    assert_eq!(
+        &l.argv[..3],
+        ["claude", "--session-id", cur.session.as_str()]
+    );
+    assert!(l.argv[3].contains("lead-resume skill") && l.argv[3].contains(&cur.session));
+    assert!(!l.argv[3].contains("died"));
+    assert_eq!(cur.argv, l.argv);
+    let calls = w.server.calls();
+    assert!(calls.contains(&format!("reserve AB {} client-1", cur.session)));
+    assert!(calls.contains(&"register AB".to_string()));
+    assert_eq!(w.pd("AB").launches().today(w.clock.now()), 1);
+    // The next round with the same demand does not launch a second.
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.launches().len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_demand_call_resets_the_debounce_and_launches_nothing() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    *w.server.down.lock().unwrap() = true;
+    lp.round(&c).await;
+    *w.server.down.lock().unwrap() = false;
+    lp.round(&c).await;
+    assert!(!w.mux.exists("AB"));
+    lp.round(&c).await;
+    assert!(w.mux.exists("AB"));
+}
+
+#[tokio::test]
+async fn a_clean_suspend_respawns_only_for_newer_reasons() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.pd("AB").current().unwrap().converted);
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(did.iter().any(|l| l.contains("ended clean")), "{did:?}");
+    assert!(w.pd("AB").current().is_none());
+    assert_eq!(w.pd("AB").deaths().count, 0);
+    assert!(w.pd("AB").last_end().unwrap().clean);
+    let log = w
+        .pd("AB")
+        .log_path(T0 + MIN, &w.pd("AB").last_end().unwrap().session);
+    assert!(std::fs::read_to_string(log).unwrap().contains("scrollback"));
+    // The reason the lead left behind does not relaunch, past the cooldown.
+    w.clock.advance(60 * MIN);
+    lp.round(&c).await;
+    lp.round(&c).await;
+    assert!(!w.mux.exists("AB"));
+    // A new one does, once it is older than start_after.
+    w.demand("AB", 10 * MIN);
+    lp.round(&c).await;
+    lp.round(&c).await;
+    assert!(w.mux.exists("AB"));
+    assert!(!w.mux.launches()[1].argv.last().unwrap().contains("died"));
+}
+
+#[tokio::test]
+async fn a_death_backs_off_records_usage_releases_and_says_so_in_the_next_prompt() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    lp.round(&c).await;
+    let s = w.pd("AB").current().unwrap().session;
+    w.mux.with("AB", |p| p.dead = Some(Some(1)));
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(did.iter().any(|l| l.contains("exit status 1")), "{did:?}");
+    assert!(w.server.called(&format!("record_usage AB {s}")));
+    assert!(w.server.called(&format!("release AB {s}")));
+    let d = w.pd("AB").deaths();
+    assert_eq!(d.count, 1);
+    assert_eq!(d.next_ms, Some(w.clock.now() + 30 * MIN));
+    w.server.set("AB", |d| d.lead_lease = None);
+    w.clock.advance(29 * MIN);
+    lp.round(&c).await;
+    lp.round(&c).await;
+    assert!(!w.mux.exists("AB"), "within the backoff");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.mux.exists("AB"));
+    assert!(
+        w.mux.launches()[1]
+            .argv
+            .last()
+            .unwrap()
+            .contains("died without a handoff")
+    );
+}
+
+#[tokio::test]
+async fn three_deaths_stop_launches_and_ask_the_owner_whose_answer_is_applied() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    w.pd("AB")
+        .set_deaths(&Deaths {
+            count: 2,
+            next_ms: None,
+        })
+        .unwrap();
+    launched(&w, &mut lp, &c).await;
+    w.mux.with("AB", |p| p.dead = Some(Some(1)));
+    let did = lp.round(&c).await;
+    assert_eq!(w.pd("AB").deaths().count, 3, "{did:?}");
+    assert!(
+        w.server
+            .called("owner_task AB automatic lead for AB keeps dying")
+    );
+    assert!(w.server.called("ask_owner AB-99 disable"));
+    assert_eq!(w.pd("AB").asked().unwrap().question, "AB-99#q1");
+    assert!(
+        read_notices(w.tmp.path())
+            .iter()
+            .any(|n| n.kind == "keeps-dying")
+    );
+    // No launch, at any time, and the question is asked once.
+    w.clock.advance(600 * MIN);
+    w.server.set("AB", |d| {
+        d.client_questions = vec![Question {
+            id: "AB-99#q1".into(),
+            state: "open".into(),
+            answer: None,
+            answer_note: None,
+        }]
+    });
+    lp.round(&c).await;
+    lp.round(&c).await;
+    assert!(!w.mux.exists("AB"));
+    assert_eq!(
+        w.server
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("ask_owner"))
+            .count(),
+        1
+    );
+    // The owner answers reset.
+    w.server.set("AB", |d| {
+        d.client_questions[0].state = "answered".into();
+        d.client_questions[0].answer = Some("reset".into());
+    });
+    lp.round(&c).await;
+    assert!(w.server.called("apply_answer AB-99#q1 the client reset"));
+    assert_eq!(w.pd("AB").deaths().count, 0);
+    assert!(w.pd("AB").asked().is_none());
+    lp.round(&c).await;
+    assert!(w.mux.exists("AB"));
+}
+
+#[tokio::test]
+async fn a_disable_answer_disables_the_project_on_this_client() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    let pd = w.pd("AB");
+    pd.set_deaths(&Deaths {
+        count: 3,
+        next_ms: None,
+    })
+    .unwrap();
+    pd.set_asked(Some(&state::Asked {
+        task: "AB-99".into(),
+        question: "AB-99#q1".into(),
+    }))
+    .unwrap();
+    w.demand("AB", 20 * MIN);
+    w.server.set("AB", |d| {
+        d.client_questions = vec![Question {
+            id: "AB-99#q1".into(),
+            state: "answered".into(),
+            answer: Some("disable".into()),
+            answer_note: None,
+        }]
+    });
+    lp.round(&c).await;
+    assert!(pd.disabled().is_some());
+    assert!(w.server.called("apply_answer AB-99#q1 the client disabled"));
+    lp.round(&c).await;
+    assert!(!w.mux.exists("AB"));
+    assert!(!w.server.called("ask_owner"), "disabled: not asked again");
+    pd.reset().unwrap();
+    lp.round(&c).await;
+    lp.round(&c).await;
+    assert!(w.mux.exists("AB"));
+}
+
+#[tokio::test]
+async fn a_session_that_never_claims_the_lease_is_killed_as_died_after_3_minutes() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.server.set("AB", |d| {
+        d.lead_lease = Some(Lease {
+            session: "x".into(),
+            holder: "h".into(),
+            client: Some("client-1".into()),
+            reserved: true,
+        })
+    });
+    w.clock.advance(2 * MIN);
+    lp.round(&c).await;
+    assert!(w.mux.exists("AB"));
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    assert!(
+        did.iter()
+            .any(|l| l.contains("did not claim the lead lease"))
+    );
+    assert_eq!(w.pd("AB").deaths().count, 1);
+}
+
+#[tokio::test]
+async fn an_idle_lead_is_wound_down_and_a_released_one_is_exited() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.mux.with("AB", |p| p.screen = "done\n│ > \n".into());
+    for _ in 0..30 {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+    }
+    assert!(w.mux.typed("AB").is_empty(), "not idle for 30 minutes yet");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.pd("AB").current().unwrap().wind_down.is_some());
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION]);
+    // It suspends and ends its turn; the client exits it.
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.screen = "suspended\n│ > \n".into());
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION, EXIT_COMMAND]);
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    lp.round(&c).await;
+    assert!(w.pd("AB").last_end().unwrap().clean);
+}
+
+#[tokio::test]
+async fn a_released_lead_that_never_goes_idle_is_killed_after_twice_the_grace() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.lead_suspends("AB");
+    for i in 0..29 {
+        w.mux.with("AB", |p| {
+            p.screen = format!("✻ working {i} (esc to interrupt)")
+        });
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+        assert!(w.mux.typed("AB").is_empty());
+        assert!(w.mux.exists("AB"), "not past twice the grace yet");
+    }
+    w.clock.advance(2 * MIN);
+    let did = lp.round(&c).await;
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    // Released with a handoff and recorded usage: the kill is still a
+    // clean end, and the deaths count stays clear.
+    assert!(w.pd("AB").last_end().unwrap().clean);
+    assert_eq!(w.pd("AB").deaths().count, 0);
+}
+
+#[tokio::test]
+async fn a_busy_pane_is_not_typed_into_and_is_killed_after_twice_the_grace() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.pd("AB").set_stop(true).unwrap();
+    for i in 0..30 {
+        w.mux.with("AB", |p| {
+            p.screen = format!("✻ working {i} (esc to interrupt)")
+        });
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+        assert!(w.mux.typed("AB").is_empty());
+    }
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    assert!(w.pd("AB").deaths().count == 1 && !w.pd("AB").stop_requested());
+}
+
+#[tokio::test]
+async fn unsandboxed_workers_refuse_launches_unless_opted_in() {
+    const W: &str = "[workers.claude]\nagent = \"claude-code\"\nmodel = \"m\"\n\
+        billing = \"subscription\"\nheadless = true\ncommand = [\"claude\", \"-p\", \"{prompt}\"]\n";
+    let w = World::new();
+    let mut lp = w.lp();
+    let refused = cfg(&format!("{W}{AB}"));
+    w.demand("AB", 20 * MIN);
+    lp.round(&refused).await;
+    lp.round(&refused).await;
+    assert!(!w.mux.exists("AB"));
+    let n = read_notices(w.tmp.path());
+    assert!(
+        n.iter()
+            .any(|n| n.kind == "unsandboxed" && n.message.contains("claude")),
+        "{n:?}"
+    );
+    let allowed = cfg(&format!(
+        "{W}{}",
+        AB.replace(
+            "enabled = true\n",
+            "enabled = true\nallow_unsandboxed_workers = true\n"
+        )
+    ));
+    lp.round(&allowed).await;
+    assert!(w.mux.exists("AB"));
+    assert!(read_notices(w.tmp.path()).is_empty());
+}
+
+#[tokio::test]
+async fn no_tmux_is_a_notice_and_no_launch() {
+    let w = World::with_mux(FakeMux {
+        no_tmux: true,
+        ..Default::default()
+    });
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    lp.round(&c).await;
+    assert!(w.mux.launches().is_empty());
+    assert!(
+        read_notices(w.tmp.path())
+            .iter()
+            .any(|n| n.kind == "tmux" && n.message.contains("tmux not found"))
+    );
+}
+
+#[tokio::test]
+async fn max_concurrent_counts_every_project() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg("[leads]\nenabled = true\nmax_concurrent = 1\n\
+        [leads.projects.AB]\nrepo = \"/a\"\n[leads.projects.WEB]\nrepo = \"/w\"\n");
+    w.demand("AB", 20 * MIN);
+    w.demand("WEB", 20 * MIN);
+    lp.round(&c).await;
+    lp.round(&c).await;
+    lp.round(&c).await;
+    assert_eq!(w.mux.launches().len(), 1);
+}
+
+#[tokio::test]
+async fn a_lowered_max_concurrent_winds_the_newest_down() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let two = cfg("[leads]\nenabled = true\n\
+        [leads.projects.AB]\nrepo = \"/a\"\n[leads.projects.WEB]\nrepo = \"/w\"\n");
+    w.demand("AB", 20 * MIN);
+    lp.round(&two).await;
+    lp.round(&two).await;
+    w.clock.advance(MIN);
+    w.demand("WEB", 20 * MIN);
+    lp.round(&two).await;
+    lp.round(&two).await;
+    assert_eq!(w.mux.launches().len(), 2);
+    let one = cfg(&toml::to_string(&two)
+        .unwrap()
+        .replace("[leads]\n", "[leads]\nmax_concurrent = 1\n"));
+    assert_eq!(one.leads.max_concurrent(), 1);
+    lp.round(&one).await;
+    assert!(w.pd("AB").current().unwrap().wind_down.is_none());
+    assert!(w.pd("WEB").current().unwrap().wind_down.is_some());
+}
+
+#[tokio::test]
+async fn a_restarted_service_adopts_the_running_session() {
+    let w = World::new();
+    let c = cfg(AB);
+    {
+        let mut lp = w.lp();
+        launched(&w, &mut lp, &c).await;
+        w.lead_claims("AB");
+        lp.round(&c).await;
+    }
+    // A new loop: the service started again.
+    let mut lp = w.lp();
+    for _ in 0..3 {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+    }
+    assert_eq!(w.mux.launches().len(), 1, "no second launch");
+    assert!(w.pd("AB").current().is_some());
+    // And it still watches it: a leads stop winds it down.
+    w.pd("AB").set_stop(true).unwrap();
+    w.mux.with("AB", |p| p.screen = "│ > ".into());
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION]);
+}
+
+#[tokio::test]
+async fn after_a_reboot_a_vanished_session_is_classified() {
+    let w = World::new();
+    let c = cfg(AB);
+    {
+        let mut lp = w.lp();
+        launched(&w, &mut lp, &c).await;
+        w.lead_claims("AB");
+        lp.round(&c).await;
+    }
+    // Reboot: the tmux server is gone; the lease is still held.
+    w.mux.panes.lock().unwrap().clear();
+    let mut lp = w.lp();
+    *w.server.down.lock().unwrap() = true;
+    lp.round(&c).await;
+    assert!(
+        w.pd("AB").current().unwrap().ended.is_some(),
+        "kept until the server can be asked"
+    );
+    *w.server.down.lock().unwrap() = false;
+    let s = w.pd("AB").current().unwrap().session;
+    lp.round(&c).await;
+    assert!(w.pd("AB").current().is_none());
+    assert!(w.server.called(&format!("release AB {s}")));
+    assert_eq!(w.pd("AB").deaths().count, 1);
+}
+
+// Live reload: the config each round comes from the Dispatcher, which
+// re-reads client.toml.
+
+fn dispatcher(path: &Path, text: &str) -> Arc<crate::dispatch::Dispatcher> {
+    std::fs::write(path, text).unwrap();
+    crate::dispatch::Dispatcher::with_options(
+        cfg(text),
+        "http://127.0.0.1:9".into(),
+        path.parent().unwrap().to_path_buf(),
+        vec![],
+        None,
+        crate::dispatch::Options {
+            config_path: Some(path.to_path_buf()),
+            ..Default::default()
+        },
+    )
+}
+
+#[tokio::test]
+async fn unlisting_a_project_winds_its_lead_down_without_a_restart() {
+    let w = World::new();
+    let file = w.tmp.path().join("client.toml");
+    let d = dispatcher(&file, AB);
+    let mut lp = w.lp();
+    launched(&w, &mut lp, &d.current_config()).await;
+    w.lead_claims("AB");
+    w.mux.with("AB", |p| p.screen = "│ > ".into());
+    std::fs::write(&file, "[leads]\nenabled = true\n").unwrap();
+    let did = lp.round(&d.current_config()).await;
+    assert!(
+        did.iter()
+            .any(|l| l.contains("AB is not in [leads.projects]")),
+        "{did:?}"
+    );
+    w.clock.advance(MIN);
+    lp.round(&d.current_config()).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION]);
+    // It suspends and exits: classified clean though unlisted.
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    lp.round(&d.current_config()).await;
+    assert!(w.pd("AB").last_end().unwrap().clean);
+    // [leads] turned off winds every lead down.
+    std::fs::write(&file, AB).unwrap();
+    w.clock.advance(120 * MIN);
+    w.demand("AB", 20 * MIN);
+    lp.round(&d.current_config()).await;
+    lp.round(&d.current_config()).await;
+    assert!(w.mux.exists("AB"));
+    std::fs::write(&file, AB.replace("enabled = true", "enabled = false")).unwrap();
+    let did = lp.round(&d.current_config()).await;
+    assert!(
+        did.iter().any(|l| l.contains("[leads] enabled is off")),
+        "{did:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_changed_command_leaves_the_running_session_and_applies_at_the_next_launch() {
+    let w = World::new();
+    let file = w.tmp.path().join("client.toml");
+    let d = dispatcher(&file, AB);
+    let mut lp = w.lp();
+    launched(&w, &mut lp, &d.current_config()).await;
+    w.lead_claims("AB");
+    let before = w.pd("AB").current().unwrap();
+    std::fs::write(
+        &file,
+        AB.replace(
+            "repo = \"/src/ab\"",
+            "repo = \"/src/ab2\"\ncommand = [\"/opt/claude\", \"--model\", \"opus\"]",
+        ),
+    )
+    .unwrap();
+    for _ in 0..3 {
+        w.clock.advance(MIN);
+        lp.round(&d.current_config()).await;
+    }
+    assert_eq!(w.pd("AB").current().unwrap(), {
+        let mut b = before.clone();
+        b.converted = true;
+        b
+    });
+    assert!(w.mux.typed("AB").is_empty() && w.mux.exists("AB"));
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    lp.round(&d.current_config()).await;
+    w.clock.advance(60 * MIN);
+    w.demand("AB", 15 * MIN);
+    lp.round(&d.current_config()).await;
+    lp.round(&d.current_config()).await;
+    let l = &w.mux.launches()[1];
+    assert_eq!(l.dir, PathBuf::from("/src/ab2"));
+    assert_eq!(
+        &l.argv[..5],
+        [
+            "/opt/claude",
+            "--model",
+            "opus",
+            "--session-id",
+            &l.env[1].1
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_broken_client_toml_winds_nothing_down() {
+    let w = World::new();
+    let file = w.tmp.path().join("client.toml");
+    let d = dispatcher(&file, AB);
+    let mut lp = w.lp();
+    launched(&w, &mut lp, &d.current_config()).await;
+    w.lead_claims("AB");
+    w.mux.with("AB", |p| p.screen = "│ > ".into());
+    std::fs::write(&file, "[leads\nthis is not toml").unwrap();
+    for _ in 0..5 {
+        w.clock.advance(MIN);
+        let did = lp.round(&d.current_config()).await;
+        assert!(did.is_empty(), "{did:?}");
+    }
+    assert!(w.pd("AB").current().unwrap().wind_down.is_none());
+    assert!(w.mux.typed("AB").is_empty());
+}
+
+#[tokio::test]
+async fn removing_and_re_adding_a_project_keeps_its_deaths_and_launches() {
+    let w = World::new();
+    let file = w.tmp.path().join("client.toml");
+    let d = dispatcher(&file, AB);
+    let mut lp = w.lp();
+    launched(&w, &mut lp, &d.current_config()).await;
+    w.mux.with("AB", |p| p.dead = Some(Some(1)));
+    lp.round(&d.current_config()).await;
+    assert_eq!(w.pd("AB").deaths().count, 1);
+    std::fs::write(&file, "[leads]\nenabled = true\n").unwrap();
+    lp.round(&d.current_config()).await;
+    std::fs::write(&file, AB).unwrap();
+    w.server.set("AB", |d| d.lead_lease = None);
+    lp.round(&d.current_config()).await;
+    lp.round(&d.current_config()).await;
+    assert!(!w.mux.exists("AB"), "still backing off");
+    assert_eq!(w.pd("AB").deaths().count, 1);
+    assert_eq!(w.pd("AB").launches().today(w.clock.now()), 1);
+}
+
+#[test]
+fn the_argv_adds_claudes_session_id_only_for_claude() {
+    let p = "go".to_string();
+    assert_eq!(
+        launch_argv(&["claude".into()], "u", p.clone()),
+        ["claude", "--session-id", "u", "go"]
+    );
+    assert_eq!(launch_argv(&["pi".into()], "u", p.clone()), ["pi", "go"]);
+    assert_eq!(
+        launch_argv(
+            &["claude".into(), "--resume".into(), "x".into()],
+            "u",
+            p.clone()
+        ),
+        ["claude", "--resume", "x", "go"]
+    );
+    assert_eq!(
+        launch_argv(&["claude".into(), "--resume=x".into()], "u", p),
+        ["claude", "--resume=x", "go"]
+    );
+}
+
+#[test]
+fn old_logs_are_swept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pd = ProjectDir::new(tmp.path(), "AB");
+    let log = pd.log_path(0, "s");
+    state::write_text(&log, "x").unwrap();
+    state::write_text(&pd.dir.join("deaths"), "{}").unwrap();
+    assert_eq!(sweep_logs(tmp.path(), Duration::from_secs(3600)), 0);
+    let f = std::fs::File::options().write(true).open(&log).unwrap();
+    f.set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))
+        .unwrap();
+    assert_eq!(sweep_logs(tmp.path(), Duration::from_secs(3600)), 1);
+    assert!(!log.exists() && pd.dir.join("deaths").exists());
+}

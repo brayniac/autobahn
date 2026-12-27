@@ -510,6 +510,75 @@ fn unix_sockets_outside_the_job_directory_are_denied() {
     assert!(connect(&mutant, &outside).status.success());
 }
 
+/// The leads' tmux socket (design `design/lead-sessions-in-tmux`, section
+/// 10, the macOS re-check): with a lead's tmux server running on
+/// `<state_dir>/leads/tmux.sock`, a job under the profile cannot connect to
+/// it, and `tmux -S <socket> ls` fails inside the job, while it works
+/// outside. Skipped without tmux on PATH.
+#[test]
+fn the_leads_tmux_socket_is_unreachable_from_a_sandboxed_job() {
+    let tmux = match Command::new("tmux").arg("-V").output() {
+        Ok(o) if o.status.success() => "tmux",
+        _ => {
+            eprintln!("skipped: tmux is not installed");
+            return;
+        }
+    };
+    let f = fixture();
+    let p = &f.params;
+    let socket = autobahn_client::leads::state::socket(&p.state_dir);
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    assert!(autobahn_client::leads::tmux::socket_problem(&socket).is_none());
+    let started = Command::new(tmux)
+        .arg("-S")
+        .arg(&socket)
+        .args(["new-session", "-d", "-s", "lead-AB", "--", "sleep", "60"])
+        .status()
+        .unwrap();
+    assert!(started.success());
+    struct Kill<'a>(&'a str, &'a Path);
+    impl Drop for Kill<'_> {
+        fn drop(&mut self) {
+            let _ = Command::new(self.0)
+                .arg("-S")
+                .arg(self.1)
+                .arg("kill-server")
+                .status();
+        }
+    }
+    let _kill = Kill(tmux, &socket);
+    let profile = sandbox::render_profile(p).unwrap();
+    let ls = format!("{tmux} -S '{}' ls", socket.display());
+    // Outside the sandbox the session is listed.
+    let out = Command::new("/bin/sh").args(["-c", &ls]).output().unwrap();
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("lead-AB"),
+        "{out:?}"
+    );
+    let inside = sandboxed(&profile, &p.job_dir, &ls);
+    assert!(!inside.status.success(), "{inside:?}");
+    let connect = |profile: &str| {
+        sandboxed(
+            profile,
+            &p.job_dir,
+            &format!(
+                "/usr/bin/python3 -I -c 'import socket,sys; socket.socket(socket.AF_UNIX).connect(sys.argv[1])' '{}'",
+                socket.display()
+            ),
+        )
+    };
+    let refused = connect(&profile);
+    assert!(
+        !refused.status.success()
+            && String::from_utf8_lossy(&refused.stderr).contains("Operation not permitted"),
+        "{refused:?}"
+    );
+    // The rule that refuses it: without it the job reaches the socket.
+    let mutant = without(&profile, "(deny network-outbound (remote unix-socket))\n");
+    let through = connect(&mutant);
+    assert!(through.status.success(), "{through:?}");
+}
+
 /// Run `autobahn-client` under `profile` as a worker's MCP config starts it,
 /// send it `initialize`, and return its output.
 fn client_under(profile: &str, p: &ProfileParams, worker: bool) -> std::process::Output {

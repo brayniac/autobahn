@@ -1,0 +1,315 @@
+//! The server calls the leads loop makes, behind [`LeadServer`] so the
+//! decision logic is tested with a fake. [`TrackerServer`] is the real one.
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Value, json};
+
+use crate::Client;
+use crate::tracker::Tracker;
+
+/// What the loop reads of `lead_demand`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Demand {
+    #[serde(default)]
+    pub needed: bool,
+    #[serde(default)]
+    pub reasons: Vec<Reason>,
+    #[serde(default)]
+    pub lead_lease: Option<Lease>,
+    #[serde(default)]
+    pub last_release: Option<Release>,
+    #[serde(default)]
+    pub last_end: Option<End>,
+    #[serde(default)]
+    pub client_questions: Vec<Question>,
+    #[serde(default)]
+    pub capable: bool,
+    #[serde(default)]
+    pub missing: Vec<String>,
+    #[serde(default)]
+    pub capable_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Reason {
+    pub kind: String,
+    #[serde(default)]
+    pub task: String,
+    #[serde(deserialize_with = "de_ts")]
+    pub since: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Lease {
+    pub session: String,
+    #[serde(default)]
+    pub holder: String,
+    #[serde(default)]
+    pub client: Option<String>,
+    #[serde(default)]
+    pub reserved: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Release {
+    pub session: String,
+    #[serde(deserialize_with = "de_ts")]
+    pub at: i64,
+    #[serde(default)]
+    pub handoff_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct End {
+    /// "released" or "expired".
+    pub kind: String,
+    pub session: String,
+    #[serde(deserialize_with = "de_ts")]
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Question {
+    pub id: String,
+    pub state: String,
+    #[serde(default)]
+    pub answer: Option<String>,
+    #[serde(default)]
+    pub answer_note: Option<String>,
+}
+
+fn de_ts<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<i64, D::Error> {
+    let v = Value::deserialize(d)?;
+    match &v {
+        Value::Number(n) => n
+            .as_i64()
+            .ok_or_else(|| serde::de::Error::custom("timestamp out of range")),
+        Value::String(s) => chrono::DateTime::parse_from_rfc3339(s)
+            .map(|t| t.timestamp_millis())
+            .map_err(serde::de::Error::custom),
+        _ => Err(serde::de::Error::custom("timestamp is not a string")),
+    }
+}
+
+/// What `register_client` sends.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Registration {
+    pub client: String,
+    pub display: String,
+    pub version: String,
+    pub tags: Vec<String>,
+    pub facts: serde_json::Map<String, Value>,
+    pub lead_projects: Vec<String>,
+}
+
+/// The owner question the client asks when a project's lead keeps dying.
+#[derive(Debug, Clone, Serialize)]
+pub struct OwnerQuestion {
+    pub question: String,
+    pub context: String,
+    pub options: Vec<Value>,
+    pub recommendation: String,
+}
+
+/// The server calls of the leads loop.
+#[allow(async_fn_in_trait)]
+pub trait LeadServer {
+    async fn demand(&self, project: &str, client: &str, research_inbox: bool) -> Result<Demand>;
+    /// `claim_lead {client, session, reserve: true}`.
+    async fn reserve(&self, project: &str, session: &str, client: &str) -> Result<()>;
+    /// `release_lead {session}`.
+    async fn release(&self, project: &str, session: &str) -> Result<()>;
+    /// Whether `record_lead_usage` recorded anything for `session`
+    /// (`lead_usage_mark` has a mark).
+    async fn usage_recorded(&self, project: &str, session: &str) -> Result<bool>;
+    /// Record a dead session's usage from its transcript.
+    async fn record_usage(&self, project: &str, session: &str) -> Result<()>;
+    async fn register(&self, r: &Registration) -> Result<()>;
+    /// The open task titled `title` in `project`, else a new one, blocked
+    /// and labelled needs-owner. Returns its reference.
+    async fn owner_task(&self, project: &str, title: &str, body: &str) -> Result<String>;
+    /// `ask_owner` with `applied_by: "client"`. Returns the question id.
+    async fn ask_owner(&self, task: &str, q: &OwnerQuestion, client: &str) -> Result<String>;
+    async fn apply_answer(&self, id: &str, note: &str, client: &str) -> Result<()>;
+}
+
+/// [`LeadServer`] over the client's [`Tracker`].
+pub struct TrackerServer {
+    pub client: Client,
+    /// The Claude Code profile a dead session's transcript is read from.
+    pub profile: Option<PathBuf>,
+}
+
+impl TrackerServer {
+    pub fn new(tracker: Tracker, profile: Option<PathBuf>, state_dir: PathBuf) -> Self {
+        Self {
+            client: Client {
+                tracker,
+                agent: "autobahn-client".into(),
+                default_dir: state_dir.clone(),
+                machine: None,
+                state_dir: Some(state_dir),
+            },
+            profile,
+        }
+    }
+
+    fn t(&self) -> &Tracker {
+        &self.client.tracker
+    }
+}
+
+impl LeadServer for TrackerServer {
+    async fn demand(&self, project: &str, client: &str, research_inbox: bool) -> Result<Demand> {
+        // Over MCP: the `finished=` timestamps of the HTTP form are not
+        // sent, so nothing needs percent-encoding.
+        self.t()
+            .call(
+                "lead_demand",
+                json!({"project": project, "client": client, "research_inbox": research_inbox}),
+            )
+            .await
+    }
+
+    async fn reserve(&self, project: &str, session: &str, client: &str) -> Result<()> {
+        let _: Value = self
+            .t()
+            .call(
+                "claim_lead",
+                json!({"project": project, "session": session, "client": client, "reserve": true}),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn release(&self, project: &str, session: &str) -> Result<()> {
+        let _: Value = self
+            .t()
+            .call(
+                "release_lead",
+                json!({"project": project, "session": session}),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn usage_recorded(&self, project: &str, session: &str) -> Result<bool> {
+        let v: Value = self
+            .t()
+            .call(
+                "lead_usage_mark",
+                json!({"project": project, "session_id": session}),
+            )
+            .await?;
+        Ok(!v["mark"].is_null())
+    }
+
+    async fn record_usage(&self, project: &str, session: &str) -> Result<()> {
+        let profile = self
+            .profile
+            .as_ref()
+            .context("no Claude Code profile (CLAUDE_CONFIG_DIR or HOME) to read from")?;
+        self.client
+            .record_lead_usage(profile, project, session)
+            .await?;
+        Ok(())
+    }
+
+    async fn register(&self, r: &Registration) -> Result<()> {
+        let _: Value = self
+            .t()
+            .call("register_client", serde_json::to_value(r)?)
+            .await?;
+        Ok(())
+    }
+
+    async fn owner_task(&self, project: &str, title: &str, body: &str) -> Result<String> {
+        let found: Value = self
+            .t()
+            .call(
+                "search_tasks",
+                json!({"project": project, "query": title, "open_only": true, "limit": 50}),
+            )
+            .await?;
+        if let Some(t) = found["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|t| t["title"].as_str() == Some(title))
+            && let Some(r) = t["ref"].as_str()
+        {
+            return Ok(r.to_string());
+        }
+        let made: Value = self
+            .t()
+            .call(
+                "create_task",
+                json!({"project": project, "title": title, "body": body, "state": "blocked",
+                       "labels": ["needs-owner"]}),
+            )
+            .await?;
+        made["ref"]
+            .as_str()
+            .map(String::from)
+            .context("create_task returned no ref")
+    }
+
+    async fn ask_owner(&self, task: &str, q: &OwnerQuestion, client: &str) -> Result<String> {
+        let v: Value = self
+            .t()
+            .call(
+                "ask_owner",
+                json!({"task": task, "question": q.question, "context": q.context,
+                       "options": q.options, "recommendation": q.recommendation,
+                       "allow_other": true, "applied_by": "client", "client": client}),
+            )
+            .await?;
+        v["id"]
+            .as_str()
+            .map(String::from)
+            .context("ask_owner returned no id")
+    }
+
+    async fn apply_answer(&self, id: &str, note: &str, client: &str) -> Result<()> {
+        let _: Value = self
+            .t()
+            .call(
+                "apply_answer",
+                json!({"id": id, "note": note, "client": client}),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demand_parses_the_servers_shape() {
+        let d: Demand = serde_json::from_value(json!({
+            "project": "AB", "needed": true,
+            "reasons": [{"kind": "review", "task": "AB-1", "since": "2026-12-27T10:00:00+00:00"}],
+            "oldest_since": "2026-12-27T10:00:00Z",
+            "lead_lease": {"project": "AB", "scope": null, "holder": "a/b", "session": "s",
+                           "client": "c", "reserved": true, "since": "2026-12-27T10:00:00Z",
+                           "expires_at": "2026-12-27T10:05:00Z"},
+            "last_release": null,
+            "last_end": {"kind": "released", "by": "a", "session": "s0",
+                         "at": "2026-12-27T09:00:00Z"},
+            "client_questions": [{"id": "AB-2#q1", "state": "answered", "answer": "reset"}],
+            "settings": {"enabled": true, "requires": [], "allow_merge": true},
+            "capable": true, "missing": []
+        }))
+        .unwrap();
+        assert!(d.needed && d.capable);
+        assert_eq!(d.reasons[0].since, 1_798_365_600_000);
+        assert!(d.lead_lease.unwrap().reserved);
+        assert_eq!(d.last_end.unwrap().kind, "released");
+        assert_eq!(d.client_questions[0].answer.as_deref(), Some("reset"));
+    }
+}

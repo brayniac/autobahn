@@ -225,6 +225,7 @@ fn the_lead_skills_state_the_lease_and_unattended_rules() {
         "`ask_owner`",
         "`references/unattended.md`",
         "(`/exit`)",
+        "then end your turn",
     ] {
         assert!(suspend.contains(must), "lead-suspend lacks {must:?}");
     }
@@ -254,6 +255,8 @@ fn the_lead_skills_state_the_lease_and_unattended_rules() {
         "never pass `force`",
         "at most 10 minutes",
         "(`/exit`)",
+        "After `lead-suspend`, end your turn",
+        "\"Suspend now with the lead-suspend skill.\"",
     ] {
         assert!(
             unattended.contains(must),

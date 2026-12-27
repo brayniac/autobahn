@@ -168,7 +168,37 @@ pub fn collect(layout: &Layout, scope: &Scope, now_ms: u64) -> Vec<Notice> {
             out.push(n);
         }
     }
+    out.extend(lead_notices(&layout.state_dir));
     out
+}
+
+/// The `worker` of a notice the leads loop raised.
+pub const LEAD_WORKER: &str = "(lead)";
+
+/// The notices of the service's leads loop (`crate::leads`): tmux missing,
+/// the socket path too long, unsandboxed workers, a failed launch, a lead
+/// that keeps dying. Each is reported while it holds; a new one (another
+/// message or start) has a new key.
+fn lead_notices(state_dir: &Path) -> Vec<Notice> {
+    crate::leads::read_notices(state_dir)
+        .into_iter()
+        .map(|n| Notice {
+            key: format!("lead:{}:{}:{}", n.project, n.kind, n.since_ms),
+            job: if n.project.is_empty() {
+                "leads".into()
+            } else {
+                crate::leads::state::session_name(&n.project)
+            },
+            task: n.project.clone(),
+            worker: LEAD_WORKER.into(),
+            state: n.kind,
+            error: Some(n.message),
+            attempt: None,
+            dispatcher_session: None,
+            dispatcher_socket: None,
+            since_ms: n.since_ms.max(0) as u64,
+        })
+        .collect()
 }
 
 /// A done job whose kept release a client start could not send.
@@ -330,7 +360,23 @@ pub fn render(notices: &[Notice]) -> String {
         "autobahn: {} dispatched job(s) on this machine need attention:\n",
         notices.len()
     );
-    for n in notices {
+    for n in notices.iter().filter(|n| n.worker == LEAD_WORKER) {
+        s.push_str(&format!(
+            "- automatic lead {}: {}\n",
+            if n.task.is_empty() {
+                "(all projects)"
+            } else {
+                &n.task
+            },
+            one_line(n.error.as_deref().unwrap_or(&n.state))
+        ));
+    }
+    let jobs: Vec<&Notice> = notices.iter().filter(|n| n.worker != LEAD_WORKER).collect();
+    if jobs.is_empty() {
+        s.push_str("`autobahn-client leads` shows the leads' state; `leads check` says why one does not launch.\n");
+        return s;
+    }
+    for n in jobs {
         s.push_str(&format!(
             "- {} job {}: worker {} {}",
             n.task, n.job, n.worker, n.state
@@ -492,11 +538,18 @@ pub fn take_as(
     } else {
         // Keep only keys whose job record still exists, so the file stays
         // bounded by the records on disk.
-        let live: BTreeSet<String> = layout.job_ids().into_iter().collect();
-        let mut keys: BTreeSet<String> = seen
-            .into_iter()
-            .filter(|k| k.split(':').next().is_some_and(|id| live.contains(id)))
-            .collect();
+        // A lead notice's key stays while the notice holds.
+        let mut live: BTreeSet<String> = layout.job_ids().into_iter().collect();
+        live.extend(
+            current
+                .iter()
+                .filter(|n| n.worker == LEAD_WORKER)
+                .map(|n| n.key.clone()),
+        );
+        let kept = |k: &String| {
+            live.contains(k) || k.split(':').next().is_some_and(|id| live.contains(id))
+        };
+        let mut keys: BTreeSet<String> = seen.into_iter().filter(|k| kept(k)).collect();
         keys.extend(fresh.iter().map(|n| n.key.clone()));
         if let Err(e) = marker.write(&keys) {
             eprintln!("autobahn-client notices: writing the seen-marker: {e}");
@@ -511,11 +564,7 @@ pub fn take_as(
                 .collect();
             if !taken.is_empty() {
                 let sm = Marker::new(&layout.state_dir, sock);
-                let mut sk: BTreeSet<String> = sm
-                    .read()
-                    .into_iter()
-                    .filter(|k| k.split(':').next().is_some_and(|id| live.contains(id)))
-                    .collect();
+                let mut sk: BTreeSet<String> = sm.read().into_iter().filter(|k| kept(k)).collect();
                 sk.extend(taken.iter().map(|n| n.key.clone()));
                 if let Err(e) = sm.write(&sk) {
                     eprintln!("autobahn-client notices: writing the socket marker: {e}");

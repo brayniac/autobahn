@@ -1,0 +1,1181 @@
+//! Lead sessions the client service launches and manages in tmux (design
+//! `design/lead-sessions-in-tmux`; docs/design.md, "Lead sessions in
+//! tmux").
+//!
+//! A loop of the service ([`run_every`]) does one [`Loop::round`] per pass.
+//! A round reads the current client.toml (so a change applies without a
+//! restart), registers the client's capabilities, asks `lead_demand` for
+//! each project in `[leads.projects]`, watches the sessions it launched
+//! (wind-down, idle, exit, classification) and launches where the demand,
+//! the hysteresis and the caps allow ([`decide`]).
+//!
+//! Sessions run on a tmux server of their own, `<state_dir>/leads/tmux.sock`,
+//! that outlives the service. What a round needs to carry on after a
+//! restart is on disk ([`state`]), so a new service adopts the sessions its
+//! predecessor launched, and after a reboot classifies the ones that are
+//! gone.
+
+pub mod cli;
+pub mod decide;
+pub mod registry;
+pub mod server;
+pub mod state;
+pub mod tmux;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::{Config, LeadProject};
+use decide::{Input, MAX_DEATHS, Verdict, backoff, next_count, scaled};
+use server::{Demand, LeadServer, OwnerQuestion, Registration};
+use state::{Current, Deaths, Ended, LastEnd, ProjectDir, WindDown};
+use tmux::{Mux, Pane};
+
+/// What the client types to wind a lead down.
+pub const SUSPEND_INSTRUCTION: &str = "Suspend now with the lead-suspend skill.";
+/// What the client types into a session that released its lease and sits
+/// at its prompt. The agent cannot run a built-in slash command itself.
+pub const EXIT_COMMAND: &str = "/exit";
+/// How often the registration is sent with nothing changed.
+pub const REGISTER_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// Largest scrollback log kept; a longer one keeps its end.
+pub const LOG_LIMIT: usize = 16 << 20;
+/// Lines of the last log put in the owner question.
+const EXCERPT_LINES: usize = 40;
+
+/// The resume prompt, compiled in (design section 3).
+pub fn prompt(key: &str, session: &str, died_at_ms: Option<i64>) -> String {
+    let mut p = format!(
+        "Resume as lead on project {key} with the lead-resume skill. You are unattended \
+         (AUTOBAHN_LEAD_UNATTENDED=1): follow the skill's \"Unattended\" rules. Lead session \
+         id: {session}."
+    );
+    if let Some(at) = died_at_ms {
+        p.push_str(&format!(
+            " The previous lead session died without a handoff at {}. Resume from the newest \
+             handoff and check every job and task in review against the tracker.",
+            rfc3339(at)
+        ));
+    }
+    p
+}
+
+/// The argv of a launch: the configured command, Claude Code's
+/// `--session-id` so the lead's session id is `AUTOBAHN_LEAD_SESSION`
+/// (then `record_lead_usage` renews the lease), and the prompt.
+pub fn launch_argv(command: &[String], session: &str, prompt: String) -> Vec<String> {
+    let mut argv = command.to_vec();
+    let is_claude = argv
+        .first()
+        .and_then(|p| Path::new(p).file_name())
+        .is_some_and(|n| n == "claude");
+    let picks_session = argv.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "--session-id" | "--resume" | "-r" | "--continue" | "-c"
+        ) || a.starts_with("--session-id=")
+            || a.starts_with("--resume=")
+            || a.starts_with("--continue=")
+    });
+    if is_claude && !picks_session {
+        argv.push("--session-id".into());
+        argv.push(session.into());
+    }
+    argv.push(prompt);
+    argv
+}
+
+pub(crate) fn rfc3339(ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ms)
+        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_else(|| ms.to_string())
+}
+
+/// The lengths the loop works with. Tests shorten them.
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    /// A minute of config (`*_minutes`, backoff), in ms.
+    pub minute_ms: i64,
+    /// Two screens this far apart with no change: the pane is idle.
+    pub idle_check_ms: i64,
+    /// A launched session must claim the lease within this.
+    pub convert_ms: i64,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self::with_minute(60_000)
+    }
+}
+
+impl Timing {
+    pub fn with_minute(minute_ms: i64) -> Self {
+        Timing {
+            minute_ms,
+            idle_check_ms: minute_ms / 2,
+            convert_ms: 3 * minute_ms,
+        }
+    }
+}
+
+pub trait Clock {
+    fn now_ms(&self) -> i64;
+}
+
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> i64 {
+        chrono::Utc::now().timestamp_millis()
+    }
+}
+
+/// A notice the loop raises, kept in `<state_dir>/leads/notices/` while the
+/// condition holds; `autobahn-client notices` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeadNotice {
+    /// The project, or empty for the whole client.
+    pub project: String,
+    pub kind: String,
+    pub message: String,
+    pub since_ms: i64,
+}
+
+fn notices_dir(state_dir: &Path) -> PathBuf {
+    state::root(state_dir).join("notices")
+}
+
+/// The current lead notices.
+pub fn read_notices(state_dir: &Path) -> Vec<LeadNotice> {
+    let Ok(rd) = std::fs::read_dir(notices_dir(state_dir)) else {
+        return Vec::new();
+    };
+    let mut out: Vec<LeadNotice> = rd
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".json")))
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .filter_map(|t| serde_json::from_str(&t).ok())
+        .collect();
+    out.sort_by(|a, b| (&a.project, &a.kind).cmp(&(&b.project, &b.kind)));
+    out
+}
+
+fn set_notice(state_dir: &Path, project: &str, kind: &str, message: Option<&str>, now: i64) {
+    let name = if project.is_empty() {
+        format!("{kind}.json")
+    } else {
+        format!("{project}-{kind}.json")
+    };
+    let path = notices_dir(state_dir).join(name);
+    match message {
+        None => {
+            let _ = std::fs::remove_file(&path);
+        }
+        Some(m) => {
+            let old: Option<LeadNotice> = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| serde_json::from_str(&t).ok());
+            if old.as_ref().is_some_and(|o| o.message == m) {
+                return;
+            }
+            tracing::warn!(
+                "leads{}: {m}",
+                if project.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {project}")
+                }
+            );
+            let n = LeadNotice {
+                project: project.into(),
+                kind: kind.into(),
+                message: m.into(),
+                since_ms: now,
+            };
+            if let Ok(t) = serde_json::to_string(&n) {
+                let _ = state::write_text(&path, &t);
+            }
+        }
+    }
+}
+
+/// Remove the scrollback logs older than `retention` (the job-directory
+/// sweep's retention). Returns how many were removed.
+pub fn sweep_logs(state_dir: &Path, retention: Duration) -> usize {
+    let mut n = 0;
+    for key in state::project_keys(state_dir) {
+        let dir = ProjectDir::new(state_dir, &key).dir;
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().is_none_or(|x| x != "log") {
+                continue;
+            }
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > retention);
+            if old && std::fs::remove_file(&p).is_ok() {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// The newest scrollback log of a project, if any.
+fn newest_log(dir: &Path) -> Option<PathBuf> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    rd.flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "log"))
+        .max()
+}
+
+fn excerpt(text: &str, lines: usize) -> String {
+    let all: Vec<&str> = text.lines().map(str::trim_end).collect();
+    let end = all
+        .iter()
+        .rposition(|l| !l.is_empty())
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    all[end.saturating_sub(lines)..end].join("\n")
+}
+
+/// Whether an excerpt looks like a transient failure (network, rate
+/// limit, overload), for the owner question's recommendation.
+fn looks_transient(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    [
+        "rate limit",
+        "rate_limit",
+        "overloaded",
+        "timed out",
+        "timeout",
+        "network",
+        "econn",
+        "503",
+        "529",
+        "connection",
+    ]
+    .iter()
+    .any(|w| t.contains(w))
+}
+
+/// A screen seen on the last pass.
+struct Seen {
+    hash: u64,
+    /// When the screen last changed.
+    since_ms: i64,
+}
+
+/// The leads loop's state between rounds. Everything else is on disk.
+pub struct Loop<S, M, C> {
+    pub server: S,
+    pub mux: M,
+    pub clock: C,
+    pub state_dir: PathBuf,
+    /// The client's registry id.
+    pub client: String,
+    /// The machine's name, registered as `display`.
+    pub display: String,
+    pub timing: Timing,
+    debounce: HashMap<String, u32>,
+    screens: HashMap<String, Seen>,
+    registered: Option<(Vec<String>, Vec<String>, i64)>,
+    tmux_ok: Option<bool>,
+    was_enabled: bool,
+    warned_unknown: HashSet<String>,
+}
+
+fn hash(s: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+fn defaults() -> LeadProject {
+    LeadProject {
+        repo: PathBuf::new(),
+        command: vec!["claude".into()],
+        enabled: None,
+        research_inbox: false,
+        start_after_minutes: None,
+        min_gap_minutes: None,
+        max_sessions_per_day: None,
+        suspend_grace_minutes: None,
+        idle_minutes: None,
+    }
+}
+
+impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
+    pub fn new(
+        server: S,
+        mux: M,
+        clock: C,
+        state_dir: PathBuf,
+        client: String,
+        display: String,
+        timing: Timing,
+    ) -> Self {
+        Loop {
+            server,
+            mux,
+            clock,
+            state_dir,
+            client,
+            display,
+            timing,
+            debounce: HashMap::new(),
+            screens: HashMap::new(),
+            registered: None,
+            tmux_ok: None,
+            was_enabled: false,
+            warned_unknown: HashSet::new(),
+        }
+    }
+
+    fn mins(&self, d: Duration) -> i64 {
+        scaled(d, self.timing.minute_ms)
+    }
+
+    fn pd(&self, key: &str) -> ProjectDir {
+        ProjectDir::new(&self.state_dir, key)
+    }
+
+    /// One pass over `cfg`, the client.toml now in force (the last good one
+    /// when the file does not load). Returns what it did, one line each.
+    pub async fn round(&mut self, cfg: &Config) -> Vec<String> {
+        let mut did = Vec::new();
+        let now = self.clock.now_ms();
+        let leads = &cfg.leads;
+
+        // tmux and the socket path, checked at start and when [leads] turns
+        // on.
+        if leads.enabled && (self.tmux_ok.is_none() || !self.was_enabled) {
+            self.tmux_ok = Some(self.mux.version().is_ok());
+        }
+        self.was_enabled = leads.enabled;
+        let socket = state::socket(&self.state_dir);
+        let mut refusal = None;
+        let tmux_msg = (leads.enabled && self.tmux_ok == Some(false)).then(|| {
+            format!(
+                "[leads] enabled but tmux not found ({}); no lead is launched",
+                leads.tmux.as_deref().unwrap_or(Path::new("tmux")).display()
+            )
+        });
+        set_notice(&self.state_dir, "", "tmux", tmux_msg.as_deref(), now);
+        refusal = refusal.or(tmux_msg);
+        let sock_msg = leads
+            .enabled
+            .then(|| tmux::socket_problem(&socket))
+            .flatten();
+        set_notice(&self.state_dir, "", "socket", sock_msg.as_deref(), now);
+        refusal = refusal.or(sock_msg);
+
+        self.register(cfg, now).await;
+
+        // Demand: each enabled project, and each project with a session on
+        // record (to classify its end), listed or not.
+        let enabled = leads.enabled_projects();
+        let mut want: Vec<(String, bool)> = enabled
+            .iter()
+            .filter(|(k, _)| self.pd(k).disabled().is_none())
+            .map(|(k, p)| (k.clone(), p.research_inbox))
+            .collect();
+        let keys = state::project_keys(&self.state_dir);
+        for k in &keys {
+            if self.pd(k).current().is_some() && !want.iter().any(|(w, _)| w == k) {
+                want.push((k.clone(), false));
+            }
+        }
+        let mut demands: HashMap<String, Demand> = HashMap::new();
+        for (k, research) in &want {
+            match self.server.demand(k, &self.client, *research).await {
+                Ok(d) => {
+                    demands.insert(k.clone(), d);
+                }
+                Err(e) => {
+                    tracing::warn!("leads {k}: lead_demand failed: {e:#}");
+                    self.debounce.insert(k.clone(), 0);
+                }
+            }
+        }
+
+        for (k, d) in &demands {
+            self.apply_answers(k, d, &mut did).await;
+        }
+
+        // Watch every session on record.
+        for k in &keys {
+            if let Some(cur) = self.pd(k).current() {
+                self.watch(k, cur, cfg, demands.get(k), &mut did).await;
+            }
+        }
+
+        // max_concurrent lowered: wind the newest sessions down.
+        let mut live: Vec<(i64, String)> = state::project_keys(&self.state_dir)
+            .into_iter()
+            .filter_map(|k| {
+                let c = self.pd(&k).current()?;
+                (c.ended.is_none() && c.wind_down.is_none()).then_some((c.started_ms, k))
+            })
+            .collect();
+        live.sort();
+        let cap = leads.max_concurrent() as usize;
+        if leads.enabled && live.len() > cap {
+            for (_, k) in live.split_off(cap) {
+                self.start_wind_down(&k, "max_concurrent lowered", now, &mut did);
+            }
+        }
+
+        // Launches.
+        let sessions = self.mux.sessions();
+        let recorded: HashSet<String> = state::project_keys(&self.state_dir)
+            .into_iter()
+            .filter(|k| self.pd(k).current().is_some())
+            .collect();
+        let unknown: Vec<&String> = sessions
+            .iter()
+            .filter(|s| {
+                s.strip_prefix("lead-")
+                    .is_some_and(|k| !recorded.contains(k))
+            })
+            .collect();
+        for s in &unknown {
+            if self.warned_unknown.insert((*s).clone()) {
+                tracing::warn!(
+                    "leads: tmux session {s} on {} has no record; it counts toward \
+                     max_concurrent and is left alone",
+                    socket.display()
+                );
+            }
+        }
+        let mut running = (recorded.len() + unknown.len()) as u32;
+        for (k, p) in &enabled {
+            let pd = self.pd(k);
+            if pd.deaths().count >= MAX_DEATHS && pd.asked().is_none() && pd.disabled().is_none() {
+                self.ask_keeps_dying(k, now, &mut did).await;
+            }
+            if pd.current().is_some() {
+                continue;
+            }
+            let has_session = sessions.contains(&state::session_name(k));
+            let Some(d) = demands.get(k) else {
+                continue;
+            };
+            let last = pd.last_end();
+            let passes = next_count(self.debounce.get(k).copied().unwrap_or(0), d, last.as_ref());
+            self.debounce.insert(k.clone(), passes);
+            let unsandboxed = registry::unsandboxed_refusal(cfg, k);
+            set_notice(
+                &self.state_dir,
+                k,
+                "unsandboxed",
+                unsandboxed.as_deref(),
+                now,
+            );
+            let refused = refusal.clone().or(unsandboxed);
+            let launches = pd.launches();
+            let deaths = pd.deaths();
+            let disabled = pd.disabled();
+            let v = decide::decide(&Input {
+                now_ms: now,
+                minute_ms: self.timing.minute_ms,
+                project: p,
+                launches: &launches,
+                deaths: &deaths,
+                last_end: last.as_ref(),
+                demand: d,
+                passes,
+                running,
+                max_concurrent: leads.max_concurrent(),
+                has_session,
+                disabled: disabled.as_deref(),
+                refusal: refused.as_deref(),
+            });
+            match v {
+                Verdict::Launch => {
+                    if self.launch(k, p, last.as_ref(), now, &mut did).await {
+                        running += 1;
+                    }
+                }
+                Verdict::Wait(why) => {
+                    if passes > 0 {
+                        tracing::info!("leads {k}: demand, no launch: {why}");
+                    }
+                }
+            }
+        }
+        did
+    }
+
+    async fn register(&mut self, cfg: &Config, now: i64) {
+        let tags = registry::tags(cfg);
+        let projects: Vec<String> = cfg
+            .leads
+            .enabled_projects()
+            .into_iter()
+            .map(|(k, _)| k)
+            .filter(|k| self.pd(k).disabled().is_none())
+            .collect();
+        let wanted = cfg.leads.enabled
+            || self
+                .registered
+                .as_ref()
+                .is_some_and(|(_, p, _)| !p.is_empty());
+        let due = match &self.registered {
+            None => true,
+            Some((t, p, at)) => {
+                *t != tags || *p != projects || now - at >= REGISTER_EVERY.as_millis() as i64
+            }
+        };
+        if !wanted || !due {
+            return;
+        }
+        let r = Registration {
+            client: self.client.clone(),
+            display: self.display.clone(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            tags: tags.clone(),
+            facts: registry::facts(),
+            lead_projects: projects.clone(),
+        };
+        match self.server.register(&r).await {
+            Ok(()) => self.registered = Some((tags, projects, now)),
+            Err(e) => tracing::warn!("leads: register_client failed: {e:#}"),
+        }
+    }
+
+    async fn apply_answers(&mut self, key: &str, d: &Demand, did: &mut Vec<String>) {
+        let pd = self.pd(key);
+        let Some(asked) = pd.asked() else {
+            return;
+        };
+        let Some(q) = d.client_questions.iter().find(|q| q.id == asked.question) else {
+            // Applied or withdrawn elsewhere.
+            let _ = pd.set_asked(None);
+            return;
+        };
+        if q.state != "answered" {
+            return;
+        }
+        let note = match q.answer.as_deref() {
+            Some("reset") => {
+                let _ = pd.set_deaths(&Deaths::default());
+                format!("the client reset the death count; automatic leads for {key} resume")
+            }
+            Some("disable") => {
+                let _ = pd.set_disabled(Some(&format!(
+                    "the owner answered disable on {}; `autobahn-client leads reset {key}` \
+                     undoes it\n",
+                    q.id
+                )));
+                format!(
+                    "the client disabled automatic leads for {key} on {}; `autobahn-client \
+                     leads reset {key}` undoes it",
+                    self.display
+                )
+            }
+            other => format!(
+                "the client took no action on the answer {}{}: run `autobahn-client leads reset \
+                 {key}` on {} or change client.toml",
+                other.unwrap_or("?"),
+                q.answer_note
+                    .as_deref()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default(),
+                self.display
+            ),
+        };
+        match self.server.apply_answer(&q.id, &note, &self.client).await {
+            Ok(()) => {
+                let _ = pd.set_asked(None);
+                set_notice(&self.state_dir, key, "keeps-dying", None, 0);
+                did.push(format!("{key}: applied the answer to {}: {note}", q.id));
+            }
+            Err(e) => tracing::warn!("leads {key}: apply_answer {} failed: {e:#}", q.id),
+        }
+    }
+
+    async fn ask_keeps_dying(&mut self, key: &str, now: i64, did: &mut Vec<String>) {
+        let pd = self.pd(key);
+        let title = format!("automatic lead for {key} keeps dying");
+        let body = format!(
+            "The autobahn-client service on {} (client {}) stopped launching automatic leads \
+             for {key} after {MAX_DEATHS} sessions in a row ended without a clean suspend. The \
+             scrollback logs are in {} on that machine. The owner question on this task says \
+             what the client does next.",
+            self.display,
+            self.client,
+            pd.dir.display()
+        );
+        let log = newest_log(&pd.dir)
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|t| excerpt(&t, EXCERPT_LINES))
+            .unwrap_or_default();
+        let transient = looks_transient(&log);
+        let q = OwnerQuestion {
+            question: format!(
+                "The automatic lead for {key} on {} died {MAX_DEATHS} times in a row, so the \
+                 client stopped launching it. Reset and retry, or disable automatic leads for \
+                 {key} on this client?",
+                self.display
+            ),
+            context: format!(
+                "The last session's screen, its last {EXCERPT_LINES} lines:\n\n```\n{log}\n```"
+            ),
+            options: vec![
+                serde_json::json!({"id": "reset", "label": "Reset and retry",
+                    "detail": "The client clears the death count and launches again when there is demand."}),
+                serde_json::json!({"id": "disable", "label": format!("Disable automatic leads for {key} on this client"),
+                    "detail": format!("`autobahn-client leads reset {key}` on the machine undoes it.")}),
+            ],
+            recommendation: if transient { "reset" } else { "disable" }.into(),
+        };
+        let asked = async {
+            let task = self.server.owner_task(key, &title, &body).await?;
+            let id = self.server.ask_owner(&task, &q, &self.client).await?;
+            anyhow::Ok((task, id))
+        };
+        match asked.await {
+            Ok((task, question)) => {
+                let _ = pd.set_asked(Some(&state::Asked {
+                    task: task.clone(),
+                    question: question.clone(),
+                }));
+                set_notice(
+                    &self.state_dir,
+                    key,
+                    "keeps-dying",
+                    Some(&format!(
+                        "the automatic lead for {key} died {MAX_DEATHS} times in a row; no more \
+                         launches until the owner answers {question} on {task} or `leads reset \
+                         {key}`"
+                    )),
+                    now,
+                );
+                did.push(format!("{key}: asked the owner {question} on {task}"));
+            }
+            Err(e) => tracing::warn!("leads {key}: asking the owner failed: {e:#}"),
+        }
+    }
+
+    fn start_wind_down(&self, key: &str, reason: &str, now: i64, did: &mut Vec<String>) {
+        let pd = self.pd(key);
+        let Some(mut cur) = pd.current() else {
+            return;
+        };
+        if cur.wind_down.is_some() || cur.ended.is_some() {
+            return;
+        }
+        cur.wind_down = Some(WindDown {
+            reason: reason.into(),
+            since_ms: now,
+            sent_ms: None,
+        });
+        let _ = pd.set_current(Some(&cur));
+        tracing::info!("leads {key}: winding the lead down: {reason}");
+        did.push(format!("{key}: wind-down: {reason}"));
+    }
+
+    /// Why `key`'s running lead must be wound down under `cfg`, if it must.
+    fn wind_down_reason(&self, key: &str, cfg: &Config) -> Option<String> {
+        let pd = self.pd(key);
+        if !cfg.leads.enabled {
+            return Some("[leads] enabled is off".into());
+        }
+        match cfg.leads.project(key) {
+            None => return Some(format!("{key} is not in [leads.projects]")),
+            Some(p) if !p.enabled() => {
+                return Some(format!("[leads.projects.{key}] enabled is false"));
+            }
+            _ => {}
+        }
+        if pd.stop_requested() {
+            return Some("autobahn-client leads stop".into());
+        }
+        pd.disabled()
+            .map(|_| "disabled by the owner's answer".into())
+    }
+
+    async fn watch(
+        &mut self,
+        key: &str,
+        mut cur: Current,
+        cfg: &Config,
+        demand: Option<&Demand>,
+        did: &mut Vec<String>,
+    ) {
+        let pd = self.pd(key);
+        let now = self.clock.now_ms();
+        let name = state::session_name(key);
+        let proj = cfg.leads.project(key).cloned().unwrap_or_else(defaults);
+        if cur.ended.is_some() {
+            self.finish(key, cur, demand, did).await;
+            return;
+        }
+        match self.mux.pane(&name) {
+            Pane::Missing => {
+                cur.ended = Some(Ended {
+                    at_ms: now,
+                    status: None,
+                    killed: None,
+                    log: None,
+                });
+                let _ = pd.set_current(Some(&cur));
+                self.screens.remove(key);
+                self.finish(key, cur, demand, did).await;
+                return;
+            }
+            Pane::Dead(status) => {
+                let log = self.save_log(&pd, &cur, &name);
+                let _ = self.mux.kill(&name);
+                cur.ended = Some(Ended {
+                    at_ms: now,
+                    status,
+                    killed: None,
+                    log,
+                });
+                let _ = pd.set_current(Some(&cur));
+                self.screens.remove(key);
+                self.finish(key, cur, demand, did).await;
+                return;
+            }
+            Pane::Alive => {}
+        }
+
+        let released = demand.is_some_and(|d| released_by(d, &cur));
+        // The launch reservation must become the lease.
+        if !cur.converted
+            && let Some(d) = demand
+        {
+            let holds = d
+                .lead_lease
+                .as_ref()
+                .is_some_and(|l| l.session == cur.session && !l.reserved);
+            if holds || released {
+                cur.converted = true;
+                let _ = pd.set_current(Some(&cur));
+            } else if now - cur.started_ms >= self.timing.convert_ms {
+                let mins = self.timing.convert_ms / self.timing.minute_ms.max(1);
+                self.kill_and_end(
+                    key,
+                    cur,
+                    &format!("the session did not claim the lead lease within {mins} minutes of its launch"),
+                    demand,
+                    did,
+                )
+                .await;
+                return;
+            }
+        }
+
+        let screen = self.mux.screen(&name).unwrap_or_default();
+        let h = hash(&screen);
+        let seen = self.screens.entry(key.to_string()).or_insert(Seen {
+            hash: h,
+            since_ms: now,
+        });
+        if seen.hash != h {
+            *seen = Seen {
+                hash: h,
+                since_ms: now,
+            };
+        }
+        let idle_ms = now - seen.since_ms;
+        let idle = idle_ms >= self.timing.idle_check_ms && tmux::at_prompt(&screen);
+        let grace = self.mins(proj.suspend_grace());
+
+        // A lead that suspended (released its lease) and sits at its prompt:
+        // the client exits it, since the agent cannot. One that releases and
+        // never goes idle is killed after twice the grace, like a wind-down,
+        // so it cannot hold the project forever.
+        if released {
+            let rel_at = demand.and_then(|d| released_at(d, &cur)).unwrap_or(now);
+            match cur.exit_sent_ms {
+                None if idle => {
+                    if self.mux.type_line(&name, EXIT_COMMAND).is_ok() {
+                        cur.exit_sent_ms = Some(now);
+                        let _ = pd.set_current(Some(&cur));
+                        did.push(format!(
+                            "{key}: typed {EXIT_COMMAND} after the lead released its lease"
+                        ));
+                    }
+                }
+                None if now - rel_at >= 2 * grace => {
+                    self.kill_and_end(
+                        key,
+                        cur,
+                        "never idle at its prompt after releasing its lease",
+                        demand,
+                        did,
+                    )
+                    .await;
+                    return;
+                }
+                Some(at) if now - at >= grace => {
+                    self.kill_and_end(key, cur, "still running after /exit", demand, did)
+                        .await;
+                    return;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if cur.wind_down.is_none() {
+            if let Some(reason) = self.wind_down_reason(key, cfg) {
+                self.start_wind_down(key, &reason, now, did);
+                cur = pd.current().unwrap_or(cur);
+            } else if idle && idle_ms >= self.mins(proj.idle()) {
+                let m = proj.idle().as_secs() / 60;
+                self.start_wind_down(
+                    key,
+                    &format!("idle at its prompt for {m} minutes"),
+                    now,
+                    did,
+                );
+                cur = pd.current().unwrap_or(cur);
+            }
+        }
+        if let Some(w) = cur.wind_down.clone() {
+            match w.sent_ms {
+                None if idle => {
+                    if self.mux.type_line(&name, SUSPEND_INSTRUCTION).is_ok() {
+                        cur.wind_down = Some(WindDown {
+                            sent_ms: Some(now),
+                            ..w
+                        });
+                        let _ = pd.set_current(Some(&cur));
+                        self.screens.remove(key);
+                        did.push(format!("{key}: typed the suspend instruction"));
+                    }
+                }
+                None if now - w.since_ms >= 2 * grace => {
+                    self.kill_and_end(
+                        key,
+                        cur,
+                        &format!(
+                            "never idle at its prompt during the wind-down ({})",
+                            w.reason
+                        ),
+                        demand,
+                        did,
+                    )
+                    .await;
+                }
+                Some(at) if now - at >= grace => {
+                    self.kill_and_end(
+                        key,
+                        cur,
+                        &format!(
+                            "still running suspend_grace_minutes after the suspend instruction ({})",
+                            w.reason
+                        ),
+                        demand,
+                        did,
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn save_log(&self, pd: &ProjectDir, cur: &Current, name: &str) -> Option<PathBuf> {
+        let text = self.mux.scrollback(name).ok()?;
+        let path = pd.log_path(cur.started_ms, &cur.session);
+        let start = text.len().saturating_sub(LOG_LIMIT);
+        let start = (start..text.len())
+            .find(|i| text.is_char_boundary(*i))
+            .unwrap_or(text.len());
+        match state::write_text(&path, &text[start..]) {
+            Ok(()) => Some(path),
+            Err(e) => {
+                tracing::warn!("leads {}: saving the scrollback: {e:#}", pd.key);
+                None
+            }
+        }
+    }
+
+    async fn kill_and_end(
+        &mut self,
+        key: &str,
+        mut cur: Current,
+        why: &str,
+        demand: Option<&Demand>,
+        did: &mut Vec<String>,
+    ) {
+        let pd = self.pd(key);
+        let name = state::session_name(key);
+        let log = self.save_log(&pd, &cur, &name);
+        let _ = self.mux.kill(&name);
+        self.screens.remove(key);
+        did.push(format!("{key}: killed the session: {why}"));
+        cur.ended = Some(Ended {
+            at_ms: self.clock.now_ms(),
+            status: None,
+            killed: Some(why.into()),
+            log,
+        });
+        let _ = pd.set_current(Some(&cur));
+        self.finish(key, cur, demand, did).await;
+    }
+
+    /// Classify an ended session (design section 4) and apply the respawn
+    /// rules. Without the server's answer the record stays for the next
+    /// round.
+    async fn finish(
+        &mut self,
+        key: &str,
+        cur: Current,
+        demand: Option<&Demand>,
+        did: &mut Vec<String>,
+    ) {
+        let pd = self.pd(key);
+        let Some(d) = demand else {
+            return;
+        };
+        let ended = cur.ended.clone().unwrap_or(Ended {
+            at_ms: self.clock.now_ms(),
+            status: None,
+            killed: None,
+            log: None,
+        });
+        let exit_ok = ended.status.unwrap_or(0) == 0;
+        let handed_off = d.last_release.as_ref().is_some_and(|r| {
+            r.session == cur.session && r.at >= floor_s(cur.started_ms) && r.handoff_path.is_some()
+        });
+        let clean = if exit_ok && handed_off && released_by(d, &cur) {
+            match self.server.usage_recorded(key, &cur.session).await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!("leads {key}: lead_usage_mark failed: {e:#}");
+                    return;
+                }
+            }
+        } else {
+            false
+        };
+        if clean {
+            let _ = pd.set_deaths(&Deaths::default());
+            // The release's own time: reasons newer than it count again.
+            let at = d.last_release.as_ref().map_or(ended.at_ms, |r| r.at);
+            let _ = pd.set_last_end(&LastEnd {
+                at_ms: at,
+                clean: true,
+                session: cur.session.clone(),
+            });
+            did.push(format!("{key}: session {} ended clean", cur.session));
+        } else {
+            // The usage the dead session did not record, and its lease.
+            if let Err(e) = self.server.record_usage(key, &cur.session).await {
+                tracing::info!("leads {key}: recording the dead session's usage: {e:#}");
+            }
+            if d.lead_lease
+                .as_ref()
+                .is_some_and(|l| l.session == cur.session)
+                && let Err(e) = self.server.release(key, &cur.session).await
+            {
+                tracing::warn!("leads {key}: releasing the dead session's lease: {e:#}");
+            }
+            let mut deaths = pd.deaths();
+            deaths.count += 1;
+            deaths.next_ms =
+                Some(ended.at_ms + scaled(backoff(deaths.count), self.timing.minute_ms));
+            let _ = pd.set_deaths(&deaths);
+            let _ = pd.set_last_end(&LastEnd {
+                at_ms: ended.at_ms,
+                clean: false,
+                session: cur.session.clone(),
+            });
+            let why = match (&ended.killed, ended.status) {
+                (Some(k), _) => k.clone(),
+                (None, Some(s)) if s != 0 => format!("exit status {s}"),
+                _ if !handed_off => "no lead handoff released by this session".into(),
+                _ => "its usage was not recorded".into(),
+            };
+            did.push(format!(
+                "{key}: session {} died ({why}); death {} in a row",
+                cur.session, deaths.count
+            ));
+        }
+        let _ = pd.set_current(None);
+        let _ = pd.set_stop(false);
+        self.debounce.insert(key.to_string(), 0);
+    }
+
+    async fn launch(
+        &mut self,
+        key: &str,
+        p: &LeadProject,
+        last: Option<&LastEnd>,
+        now: i64,
+        did: &mut Vec<String>,
+    ) -> bool {
+        let pd = self.pd(key);
+        let session = registry::new_uuid();
+        let died_at = last.filter(|e| !e.clean).map(|e| e.at_ms);
+        let argv = launch_argv(&p.command, &session, prompt(key, &session, died_at));
+        if let Err(e) = self.server.reserve(key, &session, &self.client).await {
+            tracing::warn!("leads {key}: the launch reservation was refused: {e:#}");
+            return false;
+        }
+        let cur = Current {
+            session: session.clone(),
+            started_ms: now,
+            argv: argv.clone(),
+            client: self.client.clone(),
+            converted: false,
+            wind_down: None,
+            exit_sent_ms: None,
+            ended: None,
+        };
+        if let Err(e) = pd.set_current(Some(&cur)) {
+            tracing::warn!("leads {key}: {e:#}");
+            let _ = self.server.release(key, &session).await;
+            return false;
+        }
+        let mut launches = pd.launches();
+        launches.push(now);
+        let _ = pd.set_launches(&launches);
+        let l = tmux::Launch {
+            session: state::session_name(key),
+            dir: p.repo.clone(),
+            env: vec![
+                ("AUTOBAHN_LEAD_UNATTENDED".into(), "1".into()),
+                ("AUTOBAHN_LEAD_SESSION".into(), session.clone()),
+                ("AUTOBAHN_LEAD_CLIENT".into(), self.client.clone()),
+            ],
+            argv,
+        };
+        self.debounce.insert(key.to_string(), 0);
+        match self.mux.launch(&l) {
+            Ok(()) => {
+                set_notice(&self.state_dir, key, "launch", None, now);
+                did.push(format!("{key}: launched session {session}"));
+                true
+            }
+            Err(e) => {
+                let _ = pd.set_current(None);
+                let _ = self.server.release(key, &session).await;
+                set_notice(
+                    &self.state_dir,
+                    key,
+                    "launch",
+                    Some(&format!("launching the lead failed: {e:#}")),
+                    now,
+                );
+                false
+            }
+        }
+    }
+}
+
+/// `ms` rounded down to the second: the server's timestamps are whole
+/// seconds.
+fn floor_s(ms: i64) -> i64 {
+    ms.div_euclid(1000) * 1000
+}
+
+/// Whether the session gave its lease up with `release_lead` after it
+/// started.
+fn released_by(d: &Demand, cur: &Current) -> bool {
+    released_at(d, cur).is_some()
+}
+
+/// The server time of the session's `release_lead`, when it released its
+/// lease after it started.
+fn released_at(d: &Demand, cur: &Current) -> Option<i64> {
+    let after = floor_s(cur.started_ms);
+    if let Some(e) = d.last_end.as_ref() {
+        (e.kind == "released" && e.session == cur.session && e.at >= after).then_some(e.at)
+    } else {
+        d.last_release
+            .as_ref()
+            .and_then(|r| (r.session == cur.session && r.at >= after).then_some(r.at))
+    }
+}
+
+/// The service's leads loop: a round now, then one every `every`, each
+/// with the client.toml `d` has now. Never returns.
+pub async fn run_every(
+    d: Arc<crate::dispatch::Dispatcher>,
+    token: String,
+    state_dir: PathBuf,
+    every: Duration,
+    timing: Timing,
+) {
+    let client = loop {
+        match registry::client_id(&state_dir) {
+            Ok(c) => break c,
+            Err(e) => {
+                tracing::error!("leads: {e:#}");
+                tokio::time::sleep(every).await;
+            }
+        }
+    };
+    let display = d.machine().unwrap_or_else(|| "unknown".into());
+    let profile = d.profile().map(PathBuf::from);
+    let policy = d.running_resume_policy();
+    let mut server_url = d.server();
+    let make = |url: &str| {
+        server::TrackerServer::new(
+            crate::tracker::Tracker::with_policy(url, &token, policy),
+            profile.clone(),
+            state_dir.clone(),
+        )
+    };
+    let cfg = d.current_config();
+    let mux = tmux::Tmux {
+        bin: cfg.leads.tmux.clone().unwrap_or_else(|| "tmux".into()),
+        socket: state::socket(&state_dir),
+    };
+    let mut lp = Loop::new(
+        make(&server_url),
+        mux,
+        SystemClock,
+        state_dir.clone(),
+        client,
+        display,
+        timing,
+    );
+    loop {
+        let cfg = d.current_config();
+        let url = d.server_of(&cfg);
+        if url != server_url {
+            server_url = url;
+            lp.server = make(&server_url);
+        }
+        let bin = cfg.leads.tmux.clone().unwrap_or_else(|| "tmux".into());
+        if bin != lp.mux.bin {
+            lp.mux.bin = bin;
+            lp.tmux_ok = None;
+        }
+        // A config with no [leads] and nothing on record costs nothing.
+        if cfg.leads.enabled
+            || lp.registered.is_some()
+            || state::project_keys(&state_dir)
+                .iter()
+                .any(|k| ProjectDir::new(&state_dir, k).current().is_some())
+        {
+            for line in lp.round(&cfg).await {
+                tracing::info!("leads {line}");
+            }
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+#[cfg(test)]
+mod tests;

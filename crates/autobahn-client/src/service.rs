@@ -131,6 +131,13 @@ pub async fn sweep_every(d: Arc<Dispatcher>, token: String) {
                 );
             }
         }
+        let logs = crate::leads::sweep_logs(
+            &d.layout().state_dir,
+            d.current_config().gc.job_dir_retention(),
+        );
+        if logs > 0 {
+            tracing::info!("gc: removed {logs} lead scrollback log(s)");
+        }
         let groups = crate::groups::sweep(&d, &token).await;
         if !groups.is_empty() {
             tracing::info!("gc: removed the files of group(s) {}", groups.join(", "));
@@ -678,7 +685,8 @@ fn log_resume(project: &str, r: Result<Option<Vec<crate::experiment::Outcome>>>)
 }
 
 /// Spawn the loops the service runs beside its passes: the
-/// `[resume.projects]` passes and the job-directory sweep. The MCP client's
+/// `[resume.projects]` passes, the job-directory sweep and the `[leads]`
+/// loop. The MCP client's
 /// third loop, kept releases, is covered by the passes. A later loop (the
 /// review-panel runner, docs/review-panel.md) goes here.
 pub fn spawn_loops(d: &Arc<Dispatcher>, token: &str, state_dir: &Path) {
@@ -689,6 +697,18 @@ pub fn spawn_loops(d: &Arc<Dispatcher>, token: &str, state_dir: &Path) {
         test_ms("AUTOBAHN_TEST_RESUME_EVERY_MS"),
     ));
     tokio::spawn(sweep_every(d.clone(), token.to_string()));
+    // The leads loop (docs/design.md, "Lead sessions in tmux"): the service
+    // only, never the MCP client, whose life is one agent session's.
+    let minute = test_ms("AUTOBAHN_TEST_LEADS_MINUTE_MS")
+        .map(|m| crate::leads::Timing::with_minute(m.as_millis() as i64))
+        .unwrap_or_default();
+    tokio::spawn(crate::leads::run_every(
+        d.clone(),
+        token.to_string(),
+        state_dir.to_path_buf(),
+        test_ms("AUTOBAHN_TEST_LEADS_EVERY_MS").unwrap_or(DEFAULT_EVERY),
+        minute,
+    ));
 }
 
 fn default_state_dir() -> Result<PathBuf> {
