@@ -42,7 +42,13 @@ before acting on it.
 | `complete_task` | autobahn | finish a task with no git repository |
 | `checkpoint` | autobahn-client | send a task back with a handoff listing the findings |
 | `dispatch` | autobahn-client | start the next listed single or attempt-group dispatch, or advance/extend a group |
-| `record_lead_usage` | autobahn-client | start recording this session's token usage for the project |
+| `record_lead_usage` | autobahn-client | start recording this session's token usage for the project; renews the lead lease |
+| `claim_lead` | autobahn | take the project's lead lease (step 0) |
+| `renew_lead` | autobahn | keep the lead lease; a refusal means it is lost |
+| `lead_demand` | autobahn | the project's `allow_merge` setting, unattended |
+| `ask_owner` | autobahn | file an owner question, unattended |
+| `get_question` | autobahn | one owner question's state and answer |
+| `apply_answer` | autobahn | mark an answered owner question applied |
 
 `search_tasks` and `project_brief` return a brief by default (ref, title,
 state, priority, assignee, lease holder and a 200-character body excerpt);
@@ -59,6 +65,44 @@ whose command puts `{prompt}` in its arguments carries its whole prompt
 there, so `pkill -f "autobahn/pre-handoff"` meant for your own gate run
 kills every such worker (AB-2359). Stop only the processes you started, by
 the process ids you started them with, or with `cancel_job` for a job.
+
+## 0. Claim the lead lease
+
+Before anything else, take the project's lead lease with `claim_lead`, so
+no other lead session reviews, merges or dispatches here at the same time.
+Read `AUTOBAHN_LEAD_SESSION`, `AUTOBAHN_LEAD_CLIENT` and
+`AUTOBAHN_LEAD_UNATTENDED` with the shell tool (`echo`).
+
+- `session`: `AUTOBAHN_LEAD_SESSION` when it is set. Otherwise this
+  session's own id: under pi `$PI_SESSION_ID`; in Claude Code, make step 1's
+  `record_lead_usage` call first and use the `session_id` its result names.
+- `client`: `AUTOBAHN_LEAD_CLIENT` when it is set; otherwise leave it out.
+- `scope`: leave it out, unless the person leads one topic (for example
+  `memory`); then pass that scope here, to `renew_lead` and to
+  `release_lead`.
+
+`renew_lead` and lead-suspend's `release_lead` take the same session id.
+
+If the claim is refused because another session holds the lease, say who
+holds it (holder and session), since when, and its client if it names one.
+A lease with a client is an automatic lead: give the attach command, which
+`autobahn-client leads` on that client prints (`tmux -S <socket> attach -t
+lead-<KEY>`). Then stop, unless the person asks to force: then claim again
+with `force: true` (recorded as `forced_over`); the other session finds the
+lease lost at its next renewal and suspends. Unattended, never force.
+
+### Keeping the lease
+
+The lease expires 30 minutes after the last claim or renewal.
+`record_lead_usage` renews it when it records the lease's session, and its
+result's `lease_renewed` says whether it did. Call `renew_lead` (project,
+session, scope if any) before each merge, `select_attempt` and `dispatch`,
+after any wait or review that took more than 20 minutes, and whenever a
+`record_lead_usage` result says `lease_renewed: false`.
+
+**A refused renewal means the lease is lost**: another session forced it
+over, or it expired. Start nothing more, not even the step in hand: write
+the handoff with `lead-suspend` at once and stop.
 
 ## 1. Find the doc
 
@@ -104,7 +148,8 @@ If there is none, say so and orient from `project_brief` alone.
 
 ## 2. Ask the owner what is waiting on them
 
-Before dispatching anything:
+Unattended (`AUTOBAHN_LEAD_UNATTENDED=1`), follow "Owner questions" in
+`references/unattended.md` instead. Otherwise, before dispatching anything:
 
 1. `search_tasks` for the project with `label: "needs-owner"` and no
    `states` (it then returns only open tasks). The lead labels a task this
@@ -288,3 +333,29 @@ command to name it after the project, for example `/rename AB`; it is a
 built-in command that only they can run.
 
 When this session ends, write the next handoff with `lead-suspend`.
+
+## Unattended
+
+When `AUTOBAHN_LEAD_UNATTENDED=1`, the client started this session and
+nobody watches it. Read `references/unattended.md` in this skill's
+directory at step 0 and follow it for the whole session; it overrides the
+steps above where they differ. In short:
+
+- no AskUserQuestion: file each owner question with `ask_owner` (question,
+  context, 2 to 8 options with ids, a recommendation); step 2 lists open
+  questions in the handoff instead of asking, carries out answered ones and
+  marks each with `apply_answer`; work that depends on an open question is
+  not dispatched;
+- merge only when `lead_demand`'s `settings.allow_merge` is true and the
+  PR has a recorded accepting review and green CI; otherwise list it under
+  "Ready to merge" in the handoff;
+- nothing on the reference's may-not list: no tag or release, no direct
+  push, no config, tracker-settings or lead-settings change, no accepting
+  what needs an owner, never answering its own questions, no new line of
+  work, nothing outward beyond PRs on the project's repository;
+- when only running jobs, open owner questions or blocked tasks remain,
+  suspend with `lead-suspend` (at most one wait of up to 10 minutes first),
+  then exit the CLI (`/exit`).
+
+If the owner attaches to the session and says they are there, treat the
+rest of the session as attended.
