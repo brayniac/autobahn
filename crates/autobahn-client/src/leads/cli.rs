@@ -1,0 +1,384 @@
+//! `autobahn-client leads [list | stop KEY | reset KEY | check [KEY]]`.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+
+use super::server::LeadServer;
+use super::state::{self, ProjectDir};
+use super::tmux::{self, Mux, Tmux};
+use super::{read_notices, registry, rfc3339};
+use crate::config::Config;
+
+/// The lead sessions the client service launches in tmux (`[leads]` in
+/// client.toml). `list`, `stop` and `reset` read and write only this
+/// machine's state directory; `check` also asks the server when it has a
+/// token.
+#[derive(Parser, Debug)]
+#[command(name = "autobahn-client leads")]
+pub struct Args {
+    /// Client config. Default: $AUTOBAHN_CONFIG, else
+    /// ~/.config/autobahn/client.toml.
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
+    /// The state directory. Default: $AUTOBAHN_STATE_DIR, else
+    /// ~/.local/state/autobahn.
+    #[arg(long, global = true, env = "AUTOBAHN_STATE_DIR")]
+    pub state_dir: Option<PathBuf>,
+    /// autobahn-server base URL, for `check`. Default: the config file's
+    /// `server`, else http://127.0.0.1:7400.
+    #[arg(long, global = true, env = "AUTOBAHN_URL")]
+    pub server: Option<String>,
+    /// Bearer token, for `check`.
+    #[arg(long, global = true, env = "AUTOBAHN_TOKEN", hide_env_values = true)]
+    pub token: Option<String>,
+    #[command(subcommand)]
+    pub command: Option<Cmd>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Cmd {
+    /// The socket, each project's session and state, and the attach command
+    /// (the default).
+    List,
+    /// Wind KEY's running lead down: the service types the suspend
+    /// instruction when the lead is idle at its prompt, and kills it after
+    /// suspend_grace_minutes.
+    Stop { key: String },
+    /// Clear KEY's death count, its keeps-dying question and an owner's
+    /// "disable" answer, so the service launches it again. Today's launches
+    /// still count toward max_sessions_per_day.
+    Reset { key: String },
+    /// Say whether the service can launch leads, and why not: tmux, the
+    /// socket path, unsandboxed workers, and with a token the server's
+    /// demand and capability for each project (or KEY).
+    Check { key: Option<String> },
+}
+
+pub fn main(args: &[String]) -> i32 {
+    let argv = std::iter::once("leads".to_string()).chain(args.iter().cloned());
+    let a = match Args::try_parse_from(argv) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = e.print();
+            return if e.use_stderr() { 2 } else { 0 };
+        }
+    };
+    match run(a) {
+        Ok((text, code)) => {
+            print!("{text}");
+            code
+        }
+        Err(e) => {
+            eprintln!("leads: {e:#}");
+            1
+        }
+    }
+}
+
+fn state_dir(a: &Args) -> Result<PathBuf> {
+    match &a.state_dir {
+        Some(d) => Ok(d.clone()),
+        None => Ok(
+            PathBuf::from(std::env::var_os("HOME").context("HOME is not set")?)
+                .join(".local/state/autobahn"),
+        ),
+    }
+}
+
+fn load_config(a: &Args) -> Result<Config> {
+    match a.config.clone().or_else(Config::default_path) {
+        Some(p) => Config::load(&p),
+        None => Ok(Config::default()),
+    }
+}
+
+/// The text to print and the exit status.
+pub fn run(a: Args) -> Result<(String, i32)> {
+    let sd = state_dir(&a)?;
+    match &a.command {
+        None | Some(Cmd::List) => Ok((list(&load_config(&a)?, &sd), 0)),
+        Some(Cmd::Stop { key }) => {
+            let pd = ProjectDir::new(&sd, key);
+            if pd.current().is_none() {
+                return Ok((format!("{}: no lead session on record\n", pd.key), 0));
+            }
+            pd.set_stop(true)?;
+            Ok((
+                format!(
+                    "{}: the service winds the lead down at its next pass (the suspend \
+                     instruction once the lead is idle, a kill after suspend_grace_minutes)\n",
+                    pd.key
+                ),
+                0,
+            ))
+        }
+        Some(Cmd::Reset { key }) => {
+            let pd = ProjectDir::new(&sd, key);
+            let asked = pd.asked();
+            pd.reset()?;
+            let mut s = format!(
+                "{}: death count, keeps-dying question and disable answer cleared\n",
+                pd.key
+            );
+            if let Some(q) = asked {
+                let _ = writeln!(
+                    s,
+                    "the owner question {} on {} stays open on the server; withdraw it with \
+                     withdraw_question if it no longer matters",
+                    q.question, q.task
+                );
+            }
+            Ok((s, 0))
+        }
+        Some(Cmd::Check { key }) => {
+            let cfg = load_config(&a)?;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(check(&a, &cfg, &sd, key.as_deref()))
+        }
+    }
+}
+
+/// `leads list`.
+pub fn list(cfg: &Config, sd: &Path) -> String {
+    let mut s = String::new();
+    let socket = state::socket(sd);
+    let tmux_bin = cfg.leads.tmux.clone().unwrap_or_else(|| "tmux".into());
+    let _ = writeln!(
+        s,
+        "[leads] {}; max_concurrent {}; socket {}",
+        if cfg.leads.enabled { "enabled" } else { "off" },
+        cfg.leads.max_concurrent(),
+        socket.display()
+    );
+    let mut keys: Vec<String> = cfg
+        .leads
+        .projects
+        .keys()
+        .map(|k| k.to_ascii_uppercase())
+        .chain(state::project_keys(sd))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    let now = chrono::Utc::now().timestamp_millis();
+    for k in keys {
+        let pd = ProjectDir::new(sd, &k);
+        let listed = match cfg.leads.project(&k) {
+            None => "not listed".to_string(),
+            Some(p) if !p.enabled() => "listed, enabled = false".to_string(),
+            Some(p) => format!(
+                "listed, {} of {} launches today",
+                pd.launches().today(now),
+                p.max_sessions_per_day()
+            ),
+        };
+        let _ = writeln!(s, "\n{k}: {listed}");
+        match pd.current() {
+            Some(c) => {
+                let _ = writeln!(
+                    s,
+                    "  session {} since {}{}{}",
+                    c.session,
+                    rfc3339(c.started_ms),
+                    c.wind_down
+                        .as_ref()
+                        .map(|w| format!(", winding down ({})", w.reason))
+                        .unwrap_or_default(),
+                    if c.ended.is_some() {
+                        ", ended, not yet classified"
+                    } else {
+                        ""
+                    }
+                );
+                let _ = writeln!(
+                    s,
+                    "  attach: {} -S {} attach -t {}",
+                    tmux_bin.display(),
+                    socket.display(),
+                    state::session_name(&k)
+                );
+            }
+            None => {
+                let _ = writeln!(s, "  no session");
+            }
+        }
+        let d = pd.deaths();
+        if d.count > 0 {
+            let _ = writeln!(
+                s,
+                "  {} death(s) in a row{}",
+                d.count,
+                d.next_ms
+                    .map(|t| format!(", next launch not before {}", rfc3339(t)))
+                    .unwrap_or_default()
+            );
+        }
+        if let Some(e) = pd.last_end() {
+            let _ = writeln!(
+                s,
+                "  last session {} ended {} at {}",
+                e.session,
+                if e.clean { "clean" } else { "died" },
+                rfc3339(e.at_ms)
+            );
+        }
+        if let Some(why) = pd.disabled() {
+            let _ = writeln!(s, "  disabled: {}", why.trim());
+        }
+        if let Some(q) = pd.asked() {
+            let _ = writeln!(s, "  waiting on the owner: {} on {}", q.question, q.task);
+        }
+    }
+    let notices = read_notices(sd);
+    if !notices.is_empty() {
+        let _ = writeln!(s, "\nnotices:");
+        for n in notices {
+            let _ = writeln!(
+                s,
+                "- {}{}",
+                if n.project.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}: ", n.project)
+                },
+                n.message
+            );
+        }
+    }
+    s
+}
+
+async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(String, i32)> {
+    let mut s = String::new();
+    let mut bad = false;
+    let socket = state::socket(sd);
+    let mux = Tmux {
+        bin: cfg.leads.tmux.clone().unwrap_or_else(|| "tmux".into()),
+        socket: socket.clone(),
+    };
+    if !cfg.leads.enabled {
+        let _ = writeln!(s, "[leads] enabled is off: the service launches no lead");
+    }
+    match mux.version() {
+        Ok(v) => {
+            let _ = writeln!(s, "tmux: {v}");
+        }
+        Err(e) => {
+            bad = true;
+            let _ = writeln!(s, "tmux: not found ({e:#}); no lead is launched");
+        }
+    }
+    match tmux::socket_problem(&socket) {
+        Some(p) => {
+            bad = true;
+            let _ = writeln!(s, "socket: {p}");
+        }
+        None => {
+            let _ = writeln!(s, "socket: {}", socket.display());
+        }
+    }
+    let client = registry::client_id(sd)?;
+    let _ = writeln!(s, "client id: {client}");
+    let _ = writeln!(s, "tags: {}", registry::tags(cfg).join(", "));
+    let projects: Vec<String> = match key {
+        Some(k) => vec![k.to_ascii_uppercase()],
+        None => cfg
+            .leads
+            .projects
+            .keys()
+            .map(|k| k.to_ascii_uppercase())
+            .collect(),
+    };
+    let server = a
+        .server
+        .clone()
+        .or_else(|| cfg.server.clone())
+        .unwrap_or_else(|| "http://127.0.0.1:7400".into());
+    let tracker_server = a.token.as_ref().filter(|t| !t.is_empty()).map(|t| {
+        super::server::TrackerServer::new(
+            crate::tracker::Tracker::new(&server, t),
+            None,
+            sd.to_path_buf(),
+        )
+    });
+    for k in projects {
+        let _ = writeln!(s, "\n{k}:");
+        let Some(p) = cfg.leads.project(&k) else {
+            bad = true;
+            let _ = writeln!(s, "  not in [leads.projects]");
+            continue;
+        };
+        if !p.enabled() {
+            let _ = writeln!(s, "  enabled = false");
+        }
+        if !p.repo.is_dir() {
+            bad = true;
+            let _ = writeln!(s, "  repo {} is not a directory", p.repo.display());
+        }
+        match registry::unsandboxed_refusal(cfg, &k) {
+            Some(r) => {
+                bad = true;
+                let _ = writeln!(s, "  refused: {r}");
+            }
+            None if !registry::unsandboxed_workers(cfg, &k).is_empty() => {
+                let _ = writeln!(
+                    s,
+                    "  allow_unsandboxed_workers: workers {} run without [isolation] and could \
+                     reach the socket",
+                    registry::unsandboxed_workers(cfg, &k).join(", ")
+                );
+            }
+            None => {}
+        }
+        if let Some(why) = ProjectDir::new(sd, &k).disabled() {
+            bad = true;
+            let _ = writeln!(s, "  disabled: {}", why.trim());
+        }
+        let Some(ts) = &tracker_server else {
+            let _ = writeln!(s, "  (no token: the server's demand is not checked)");
+            continue;
+        };
+        match ts.demand(&k, &client, p.research_inbox).await {
+            Ok(d) => {
+                let _ = writeln!(
+                    s,
+                    "  demand: {}; capable: {}{}",
+                    if d.needed {
+                        format!("{} reason(s)", d.reasons.len())
+                    } else {
+                        "none".into()
+                    },
+                    d.capable,
+                    if d.capable {
+                        String::new()
+                    } else {
+                        format!(
+                            " ({})",
+                            d.capable_note
+                                .clone()
+                                .unwrap_or_else(|| format!("missing {}", d.missing.join(", ")))
+                        )
+                    }
+                );
+                if let Some(l) = d.lead_lease {
+                    let _ = writeln!(
+                        s,
+                        "  lead lease {} by {} (session {})",
+                        if l.reserved { "reserved" } else { "held" },
+                        l.holder,
+                        l.session
+                    );
+                }
+            }
+            Err(e) => {
+                bad = true;
+                let _ = writeln!(s, "  lead_demand failed: {e:#}");
+            }
+        }
+    }
+    Ok((s, i32::from(bad)))
+}

@@ -31,6 +31,7 @@ pub mod groups;
 pub mod jobfiles;
 pub mod journal_sync;
 pub mod lead_usage;
+pub mod leads;
 pub mod lease;
 pub mod maintain;
 pub mod mcp;

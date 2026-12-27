@@ -697,6 +697,11 @@ impl Dispatcher {
             .map(|(_, v)| v.as_str())
     }
 
+    /// The machine label recorded in jobs (`--machine` or the host name).
+    pub(crate) fn machine(&self) -> Option<String> {
+        self.machine.clone()
+    }
+
     /// This client's Claude Code profile, as [`jobfiles::profile_dir`] names
     /// it.
     pub(crate) fn profile(&self) -> Option<String> {

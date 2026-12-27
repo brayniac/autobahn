@@ -1,0 +1,320 @@
+//! What the leads loop keeps on disk for each project, under
+//! `<state_dir>/leads/<KEY>/`, so it survives a config change and a service
+//! restart (design `design/lead-sessions-in-tmux`, section 2):
+//!
+//! - `current`: the running session (uuid, start time, argv) and how far its
+//!   wind-down has gone;
+//! - `launches`: the launch times of the last two UTC days, for the daily
+//!   cap;
+//! - `deaths`: the consecutive death count and the next allowed launch;
+//! - `last_end`: when the last session ended and whether it was clean;
+//! - `question`: the owner question the client asked after 3 deaths;
+//! - `disabled`: the owner answered "disable" (removed by `leads reset`);
+//! - `stop`: `leads stop` asked for a wind-down.
+//!
+//! Only the debounce counter is kept in memory.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+/// One UTC day in ms.
+pub const DAY_MS: i64 = 24 * 3600 * 1000;
+
+/// The socket of the leads' own tmux server.
+pub fn socket(state_dir: &Path) -> PathBuf {
+    root(state_dir).join("tmux.sock")
+}
+
+/// `<state_dir>/leads`.
+pub fn root(state_dir: &Path) -> PathBuf {
+    state_dir.join("leads")
+}
+
+/// The tmux session name of `key`'s lead.
+pub fn session_name(key: &str) -> String {
+    format!("lead-{}", key.to_ascii_uppercase())
+}
+
+/// A running (or ended, not yet classified) session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Current {
+    /// `AUTOBAHN_LEAD_SESSION`.
+    pub session: String,
+    pub started_ms: i64,
+    pub argv: Vec<String>,
+    /// The client id it was launched with.
+    pub client: String,
+    /// The lead's own claim converted the launch reservation into the lease.
+    #[serde(default)]
+    pub converted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wind_down: Option<WindDown>,
+    /// When the client typed `/exit` into a session that had released its
+    /// lease and sat at its prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_sent_ms: Option<i64>,
+    /// Set when the session is gone and its end not yet classified (the
+    /// server could not be asked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<Ended>,
+}
+
+/// A wind-down the client started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindDown {
+    pub reason: String,
+    pub since_ms: i64,
+    /// When the suspend instruction was typed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_ms: Option<i64>,
+}
+
+/// How a session ended, before it is classified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ended {
+    pub at_ms: i64,
+    /// `#{pane_dead_status}`; none when the session vanished or was killed.
+    #[serde(default)]
+    pub status: Option<i32>,
+    /// Why the client ended it, if it did.
+    #[serde(default)]
+    pub killed: Option<String>,
+    /// The saved scrollback.
+    #[serde(default)]
+    pub log: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Launches {
+    pub times_ms: Vec<i64>,
+}
+
+impl Launches {
+    /// Launches on `now`'s UTC day.
+    pub fn today(&self, now_ms: i64) -> u32 {
+        let day = now_ms.div_euclid(DAY_MS);
+        self.times_ms
+            .iter()
+            .filter(|t| t.div_euclid(DAY_MS) == day)
+            .count() as u32
+    }
+
+    /// Add a launch at `now`, keeping two days.
+    pub fn push(&mut self, now_ms: i64) {
+        self.times_ms.retain(|t| *t > now_ms - 2 * DAY_MS);
+        self.times_ms.push(now_ms);
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deaths {
+    /// Deaths in a row.
+    pub count: u32,
+    /// No launch before this.
+    #[serde(default)]
+    pub next_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastEnd {
+    pub at_ms: i64,
+    pub clean: bool,
+    pub session: String,
+}
+
+/// The owner question the client asked about a project whose lead keeps
+/// dying.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Asked {
+    pub task: String,
+    pub question: String,
+}
+
+/// `<state_dir>/leads/<KEY>/`, one project's files.
+#[derive(Debug, Clone)]
+pub struct ProjectDir {
+    pub key: String,
+    pub dir: PathBuf,
+}
+
+impl ProjectDir {
+    pub fn new(state_dir: &Path, key: &str) -> Self {
+        let key = key.to_ascii_uppercase();
+        Self {
+            dir: root(state_dir).join(&key),
+            key,
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    pub fn current(&self) -> Option<Current> {
+        read(&self.path("current"))
+    }
+    pub fn set_current(&self, c: Option<&Current>) -> Result<()> {
+        write_or_remove(&self.path("current"), c)
+    }
+    pub fn launches(&self) -> Launches {
+        read(&self.path("launches")).unwrap_or_default()
+    }
+    pub fn set_launches(&self, l: &Launches) -> Result<()> {
+        write(&self.path("launches"), l)
+    }
+    pub fn deaths(&self) -> Deaths {
+        read(&self.path("deaths")).unwrap_or_default()
+    }
+    pub fn set_deaths(&self, d: &Deaths) -> Result<()> {
+        write(&self.path("deaths"), d)
+    }
+    pub fn last_end(&self) -> Option<LastEnd> {
+        read(&self.path("last_end"))
+    }
+    pub fn set_last_end(&self, e: &LastEnd) -> Result<()> {
+        write(&self.path("last_end"), e)
+    }
+    pub fn asked(&self) -> Option<Asked> {
+        read(&self.path("question"))
+    }
+    pub fn set_asked(&self, a: Option<&Asked>) -> Result<()> {
+        write_or_remove(&self.path("question"), a)
+    }
+    /// Why the project is disabled on this client, if it is.
+    pub fn disabled(&self) -> Option<String> {
+        std::fs::read_to_string(self.path("disabled")).ok()
+    }
+    pub fn set_disabled(&self, why: Option<&str>) -> Result<()> {
+        match why {
+            Some(w) => write_text(&self.path("disabled"), w),
+            None => remove(&self.path("disabled")),
+        }
+    }
+    /// `leads stop` asked for a wind-down.
+    pub fn stop_requested(&self) -> bool {
+        self.path("stop").exists()
+    }
+    pub fn set_stop(&self, on: bool) -> Result<()> {
+        match on {
+            true => write_text(&self.path("stop"), "leads stop\n"),
+            false => remove(&self.path("stop")),
+        }
+    }
+
+    /// `leads reset`: deaths, the question and the disable answer cleared.
+    /// Launches stay, so a reset does not skip the daily cap.
+    pub fn reset(&self) -> Result<()> {
+        self.set_deaths(&Deaths::default())?;
+        self.set_asked(None)?;
+        self.set_disabled(None)
+    }
+
+    /// Where the scrollback of a session started at `started_ms` goes.
+    pub fn log_path(&self, started_ms: i64, session: &str) -> PathBuf {
+        let t = chrono::DateTime::from_timestamp_millis(started_ms)
+            .map(|t| t.format("%Y%m%dT%H%M%SZ").to_string())
+            .unwrap_or_else(|| started_ms.to_string());
+        self.dir.join(format!("{t}-{session}.log"))
+    }
+}
+
+/// Keys of the project directories under `<state_dir>/leads/`.
+pub fn project_keys(state_dir: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(root(state_dir)) else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().to_str().map(String::from))
+        .filter(|n| !n.starts_with('.') && n != "notices")
+        .collect();
+    keys.sort();
+    keys
+}
+
+fn read<T: DeserializeOwned>(p: &Path) -> Option<T> {
+    let text = std::fs::read_to_string(p).ok()?;
+    match serde_json::from_str(&text) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!("leads: {} does not parse: {e}", p.display());
+            None
+        }
+    }
+}
+
+fn write<T: Serialize>(p: &Path, v: &T) -> Result<()> {
+    let text = serde_json::to_string_pretty(v)?;
+    write_text(p, &(text + "\n"))
+}
+
+fn write_or_remove<T: Serialize>(p: &Path, v: Option<&T>) -> Result<()> {
+    match v {
+        Some(v) => write(p, v),
+        None => remove(p),
+    }
+}
+
+pub(crate) fn write_text(p: &Path, text: &str) -> Result<()> {
+    let dir = p.parent().context("a state file has a parent")?;
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let tmp = dir.join(format!(
+        ".{}.tmp",
+        p.file_name().and_then(|n| n.to_str()).unwrap_or("f")
+    ));
+    std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, p).with_context(|| format!("writing {}", p.display()))
+}
+
+fn remove(p: &Path) -> Result<()> {
+    match std::fs::remove_file(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("removing {}", p.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_round_trip_and_reset_keeps_launches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = ProjectDir::new(tmp.path(), "ab");
+        assert_eq!(p.key, "AB");
+        assert!(p.current().is_none());
+        let c = Current {
+            session: "s".into(),
+            started_ms: 5,
+            argv: vec!["claude".into()],
+            client: "c".into(),
+            converted: false,
+            wind_down: None,
+            exit_sent_ms: None,
+            ended: None,
+        };
+        p.set_current(Some(&c)).unwrap();
+        assert_eq!(p.current(), Some(c));
+        let mut l = Launches::default();
+        l.push(DAY_MS + 1);
+        l.push(DAY_MS + 2);
+        p.set_launches(&l).unwrap();
+        p.set_deaths(&Deaths {
+            count: 2,
+            next_ms: Some(9),
+        })
+        .unwrap();
+        p.set_disabled(Some("owner")).unwrap();
+        p.reset().unwrap();
+        assert_eq!(p.deaths(), Deaths::default());
+        assert!(p.disabled().is_none());
+        assert_eq!(p.launches().today(DAY_MS + 3), 2);
+        assert_eq!(p.launches().today(2 * DAY_MS + 3), 0);
+        assert_eq!(project_keys(tmp.path()), ["AB"]);
+    }
+}

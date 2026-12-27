@@ -160,6 +160,162 @@ pub struct Config {
     /// refused by clients from before it was added.
     #[serde(default)]
     pub isolation: IsolationConfig,
+    /// Lead sessions the client service launches and manages in tmux
+    /// (docs/design.md, "Lead sessions in tmux"). Off by default. A
+    /// client.toml with this table is refused by clients from before it was
+    /// added.
+    #[serde(default)]
+    pub leads: LeadsConfig,
+}
+
+/// `[leads] max_concurrent` when unset.
+pub const DEFAULT_LEADS_MAX_CONCURRENT: u32 = 2;
+/// `[leads.projects.<KEY>] start_after_minutes` when unset.
+pub const DEFAULT_LEAD_START_AFTER_MINUTES: u64 = 10;
+/// `min_gap_minutes` when unset.
+pub const DEFAULT_LEAD_MIN_GAP_MINUTES: u64 = 30;
+/// `max_sessions_per_day` when unset.
+pub const DEFAULT_LEAD_MAX_SESSIONS_PER_DAY: u32 = 6;
+/// `suspend_grace_minutes` when unset.
+pub const DEFAULT_LEAD_SUSPEND_GRACE_MINUTES: u64 = 15;
+/// `idle_minutes` when unset.
+pub const DEFAULT_LEAD_IDLE_MINUTES: u64 = 30;
+
+/// The `[leads]` table: which projects the client service starts lead
+/// sessions for, in tmux, when the server reports that they need one.
+///
+/// ```toml
+/// [leads]
+/// enabled = true
+/// max_concurrent = 2
+/// labels = ["gpu"]
+///
+/// [leads.projects.AB]
+/// repo = "/Users/me/src/autobahn"
+/// command = ["claude"]
+/// ```
+///
+/// The service reads it again before every pass, so a change takes effect
+/// without a restart.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LeadsConfig {
+    /// The master switch. Default false.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Lead sessions at once on this client, all projects. Default 2.
+    pub max_concurrent: Option<u32>,
+    /// The tmux binary. Default `tmux` on PATH.
+    pub tmux: Option<PathBuf>,
+    /// Capability labels for this client, registered as `label:<x>`.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Launch leads even though a headless worker on this client runs
+    /// without `[isolation]`, and so could reach the leads' tmux socket.
+    /// Default false.
+    #[serde(default)]
+    pub allow_unsandboxed_workers: bool,
+    /// Per project key, matched without regard to case. A project not listed
+    /// is never led automatically by this client.
+    #[serde(default)]
+    pub projects: BTreeMap<String, LeadProject>,
+}
+
+/// One `[leads.projects.<KEY>]` table.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LeadProject {
+    /// The checkout of the project's repository the lead starts in.
+    pub repo: PathBuf,
+    /// The interactive agent CLI, as an argv list (no shell). Default
+    /// `["claude"]`. The resume prompt is added as the last argument.
+    #[serde(default = "default_lead_command")]
+    pub command: Vec<String>,
+    /// Default true.
+    pub enabled: Option<bool>,
+    /// Count open research flags as demand. Default false.
+    #[serde(default)]
+    pub research_inbox: bool,
+    /// The oldest reason must be this old before a launch. Default 10.
+    pub start_after_minutes: Option<u64>,
+    /// No launch within this long of the last session's end. Default 30.
+    pub min_gap_minutes: Option<u64>,
+    /// Launches per UTC day. Default 6.
+    pub max_sessions_per_day: Option<u32>,
+    /// After the suspend instruction, the session is killed when it still
+    /// runs this long after. Default 15.
+    pub suspend_grace_minutes: Option<u64>,
+    /// A session at its prompt with no output change for this long is wound
+    /// down. Default 30.
+    pub idle_minutes: Option<u64>,
+}
+
+fn default_lead_command() -> Vec<String> {
+    vec!["claude".to_string()]
+}
+
+impl LeadsConfig {
+    pub fn max_concurrent(&self) -> u32 {
+        self.max_concurrent.unwrap_or(DEFAULT_LEADS_MAX_CONCURRENT)
+    }
+
+    /// `project`'s table and its key as written, matching the key without
+    /// regard to case.
+    pub fn project(&self, project: &str) -> Option<&LeadProject> {
+        self.projects
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(project))
+            .map(|(_, v)| v)
+    }
+
+    /// The listed projects whose own switch is on, by upper-case key. Empty
+    /// when `enabled` is off.
+    pub fn enabled_projects(&self) -> Vec<(String, &LeadProject)> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let mut out: Vec<(String, &LeadProject)> = self
+            .projects
+            .iter()
+            .filter(|(_, p)| p.enabled())
+            .map(|(k, p)| (k.to_ascii_uppercase(), p))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.dedup_by(|a, b| a.0 == b.0);
+        out
+    }
+}
+
+impl LeadProject {
+    pub fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+    pub fn start_after(&self) -> Duration {
+        minutes(
+            self.start_after_minutes
+                .unwrap_or(DEFAULT_LEAD_START_AFTER_MINUTES),
+        )
+    }
+    pub fn min_gap(&self) -> Duration {
+        minutes(self.min_gap_minutes.unwrap_or(DEFAULT_LEAD_MIN_GAP_MINUTES))
+    }
+    pub fn max_sessions_per_day(&self) -> u32 {
+        self.max_sessions_per_day
+            .unwrap_or(DEFAULT_LEAD_MAX_SESSIONS_PER_DAY)
+    }
+    pub fn suspend_grace(&self) -> Duration {
+        minutes(
+            self.suspend_grace_minutes
+                .unwrap_or(DEFAULT_LEAD_SUSPEND_GRACE_MINUTES),
+        )
+    }
+    pub fn idle(&self) -> Duration {
+        minutes(self.idle_minutes.unwrap_or(DEFAULT_LEAD_IDLE_MINUTES))
+    }
+}
+
+fn minutes(n: u64) -> Duration {
+    Duration::from_secs(n.saturating_mul(60))
 }
 
 /// The `[isolation]` table: whether dispatched workers run under the
@@ -1546,6 +1702,57 @@ mod tests {
         );
         let text = toml::to_string(&view).unwrap();
         assert!(!text.contains("dummy"), "{text}");
+    }
+
+    #[test]
+    fn leads_tables_parse_with_defaults_and_case_insensitive_keys() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [leads]
+            enabled = true
+            labels = ["gpu"]
+
+            [leads.projects.ab]
+            repo = "/src/ab"
+
+            [leads.projects.WEB]
+            repo = "/src/web"
+            command = ["claude", "--model", "opus"]
+            enabled = false
+            research_inbox = true
+            start_after_minutes = 1
+            min_gap_minutes = 2
+            max_sessions_per_day = 3
+            suspend_grace_minutes = 4
+            idle_minutes = 5
+            "#,
+        )
+        .unwrap();
+        let l = &cfg.leads;
+        assert!(l.enabled && !l.allow_unsandboxed_workers);
+        assert_eq!(l.max_concurrent(), 2);
+        assert_eq!(l.labels, ["gpu"]);
+        let ab = l.project("AB").unwrap();
+        assert_eq!(ab.command, ["claude"]);
+        assert!(ab.enabled() && !ab.research_inbox);
+        assert_eq!(ab.start_after(), Duration::from_secs(600));
+        assert_eq!(ab.min_gap(), Duration::from_secs(1800));
+        assert_eq!(ab.max_sessions_per_day(), 6);
+        assert_eq!(ab.suspend_grace(), Duration::from_secs(900));
+        assert_eq!(ab.idle(), Duration::from_secs(1800));
+        let web = l.project("web").unwrap();
+        assert!(!web.enabled() && web.research_inbox);
+        assert_eq!(web.idle(), Duration::from_secs(300));
+        let on: Vec<String> = l.enabled_projects().into_iter().map(|(k, _)| k).collect();
+        assert_eq!(on, ["AB"]);
+        // Off by default, and the master switch hides every project.
+        assert!(!Config::default().leads.enabled);
+        let off: Config = toml::from_str("[leads.projects.AB]\nrepo = \"/x\"\n").unwrap();
+        assert!(off.leads.enabled_projects().is_empty());
+        assert!(toml::from_str::<Config>("[leads]\nbogus = 1\n").is_err());
+        assert!(
+            toml::from_str::<Config>("[leads.projects.AB]\nrepo = \"/x\"\nbogus = 1\n").is_err()
+        );
     }
 
     #[test]

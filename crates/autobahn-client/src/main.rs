@@ -93,6 +93,9 @@ fn main() -> Result<()> {
         Some("maintain") => std::process::exit(autobahn_client::maintain::main(&args[2..])),
         // By hand or from a timer, with its own token; see `resume --help`.
         Some("resume") => std::process::exit(autobahn_client::experiment::main(&args[2..])),
+        // The lead sessions the service runs in tmux; offline except
+        // `check`, which asks the server when it has a token.
+        Some("leads") => std::process::exit(autobahn_client::leads::cli::main(&args[2..])),
         // The start-up work on an interval, with no MCP session; see
         // `service --help`.
         Some("service") => std::process::exit(autobahn_client::service::main(&args[2..])),
