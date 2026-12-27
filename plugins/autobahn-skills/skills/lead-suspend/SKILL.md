@@ -34,6 +34,10 @@ is for the lead's view across tasks.
 | `read_doc` | autobahn | read it, and its version |
 | `write_doc` | autobahn | write the lead handoff |
 | `record_lead_usage` | autobahn-client | record this session's token usage for the project, up to now |
+| `renew_lead` | autobahn | keep the lead lease while suspending; a refusal means it is lost |
+| `release_lead` | autobahn | release the lead lease, the last step |
+| `ask_owner` | autobahn | unattended: the one "Ready to merge" owner question |
+| `withdraw_question` | autobahn | unattended: withdraw an earlier suspend's open merge question |
 
 `search_tasks` and `project_brief` return a brief by default (ref, title,
 state, priority, assignee, lease holder and a 200-character body excerpt),
@@ -41,9 +45,13 @@ and `job_status` with no job id lists jobs without handoff bodies. Call
 `get_task` or `job_status` with the job id for what the handoff doc must
 quote. `write_doc` returns the doc's path and version, not its body.
 
+Unattended (`AUTOBAHN_LEAD_UNATTENDED=1`), the rules in the `lead-resume`
+skill's `references/unattended.md` apply here too: no AskUserQuestion, and
+nothing on its may-not list.
+
 ## 1. Stop starting things
 
-From the moment the person asks to suspend:
+From the moment the person asks to suspend, or the session decides to:
 
 - Do not call `dispatch`, `pickup`, `select_attempt`, `add_group_jobs` or
   `abandon_group`, and do not merge, tag or release. Call `checkpoint` only as
@@ -53,6 +61,10 @@ From the moment the person asks to suspend:
   planned slots on its `[resume]` interval) and the next lead reviews it.
 - Finish only the step in hand if stopping halfway would leave a mess, such
   as a half-recorded review. Say in the doc which steps you finished.
+- **Lease lost.** If a `renew_lead` was refused (another session forced
+  the lead lease over, or it expired), suspend at once: do not finish the
+  step in hand; record in the doc what was half done, and go on with steps
+  2 to 6. Step 5's `release_lead` is then refused; that is expected.
 - A background agent or task watching jobs for you ends with the session.
   List the jobs it watched under "Jobs running" so the next lead watches
   them.
@@ -145,7 +157,20 @@ From the moment the person asks to suspend:
     body or its latest handoff (`get_task`). A blocked one is listed too, so
     it is not lost, but the next lead does not ask about it until it is
     unblocked. The label stays until the owner answers; do not remove it to
-    tidy up.
+    tidy up. `get_task` lists the task's owner questions: give each one's
+    id and state (`open`, or `answered` and not yet applied, with the
+    answer).
+13. Unattended, PRs reviewed and accepted but not merged because the
+    project's `allow_merge` is false: list each (task, PR, attempt, head,
+    CI) for "Ready to merge", and ask the owner about them in one question
+    with `ask_owner`, on the task of the oldest PR: "Merge these N PRs?",
+    the PRs in `context`, options `all` and `none`, recommendation `all`;
+    the owner names a subset with "other". Ask once per suspend: if an
+    earlier suspend's merge question is still open, `withdraw_question` it
+    (you asked it) before asking the new one; if the withdrawal is refused
+    because a different actor asked it, leave it open, skip the new
+    question and name the old one's id instead. Put the question id in the
+    doc.
 
 ## 3. Write the doc
 
@@ -196,6 +221,10 @@ whether review_attempt is recorded.
 ## Other projects' jobs on this machine
 Job, task, worker. Leave them alone.
 
+## Ready to merge
+Unattended with allow_merge false; with the owner question's id.
+| Task | PR | Attempt | Head | CI |
+
 ## Done this session
 Merged PRs with their merge commits, releases and tags, tasks filed,
 reviews recorded (task and attempt id), attempt-group selections recorded
@@ -237,9 +266,9 @@ the last recording (counts only, no message text) as a project-level row,
 with that of its subagents (reviewers, watchers, searches) except what a
 review recorded with `reviewer_agent_id` already counts;
 calling it twice does not count anything twice. If it fails, give the
-error in step 5 and do not retry it in a loop. It can be recorded later
+error in step 6 and do not retry it in a loop. It can be recorded later
 from this machine by calling `record_lead_usage` with this session's id as
-`session_id`; give the id in step 5.
+`session_id`; give the id in step 6.
 
 Under pi, pass `session_id` on the call: run `echo $PI_SESSION_ID` with the
 shell tool and use the result. pi does not give its MCP servers the session
@@ -261,8 +290,23 @@ result note (grep the directory for the note's text), where `<profile>` is
 session open in the same directory may have written it. If no file or more
 than one matches, ask the person for the session id.
 
-## 5. Tell the person
+## 5. Release the lead lease
+
+Last, after the doc and `record_lead_usage`: call `release_lead` with the
+project, the session id `lead-resume` step 0 claimed with
+(`AUTOBAHN_LEAD_SESSION` when set), the scope if it claimed one,
+`handoff_path` (the doc's path, `handoffs/lead-<YYYY-MM-DD>`) and
+`handoff_version` (the version `write_doc` returned). A refusal as not held
+means the lease was lost or never claimed; say so in step 6. Do not claim
+it again to release it. A server with no `release_lead` has no lease to
+release; skip this step.
+
+## 6. Tell the person
 
 Give the doc's title and path, the number of jobs still running, and the
 first item in Next dispatches. Name `lead-resume` as the skill for the next
 session.
+
+Unattended, nobody reads this but the session log; say it in two lines,
+then exit the CLI (`/exit`). If you cannot, end your turn; the client winds
+an idle session down.

@@ -1,0 +1,105 @@
+# Unattended lead sessions
+
+Part of the `lead-resume` skill; `lead-suspend` applies it too.
+
+These rules apply when `AUTOBAHN_LEAD_UNATTENDED=1`: the client started
+the session and nobody watches it. They override the steps of
+`lead-resume` and `lead-suspend` where they differ. If the owner attaches
+to the session and says they are there, treat the rest of the session as
+attended.
+
+## The lead lease
+
+`lead-resume` step 0 claims it with `AUTOBAHN_LEAD_SESSION` and
+`AUTOBAHN_LEAD_CLIENT`. Held by another session: stop; never pass `force`.
+A refused `renew_lead` at any point: the lease is lost; write the handoff
+with `lead-suspend` at once, then exit the CLI.
+
+## Owner questions
+
+Never use AskUserQuestion: the session would block on it. File every owner
+question with `ask_owner` on the task it concerns:
+`question` stated in full, `context` (what you saw and why you ask), 2 to 8
+`options` each with a short `id` (`a`-`z`, `0`-`9`, `-`) and a `label`, and
+a `recommendation` naming one of them. The owner answers in the web inbox.
+Do not dispatch work that depends on an open question. Never answer your
+own question, and never `apply_answer` one that has no answer.
+
+`lead-resume` step 2 becomes:
+
+1. `search_tasks` with `label: "needs-owner"` and no `states`, as in
+   `lead-resume` step 2, and `get_task` each one for its questions and
+   their state.
+2. **Answered** (not yet applied): carry the answer out (record it in the
+   task body, dispatch or merge what it allows), then `apply_answer` with
+   a `note` saying what you did. An answer you cannot act on yet stays
+   unapplied; say why in the handoff.
+3. **Open**: do not ask. List it in the handoff's "Tasks labelled
+   needs-owner" with its question id.
+4. A question written only in a task body or the doc's "Questions for the
+   person", with no question record: file it with `ask_owner` on the task
+   it concerns or the task whose work waits on it. One with neither stays
+   listed in the handoff.
+
+An owner question that comes up during the session (in a review's Open
+questions, `lead-resume` step 4) is filed the same way, not asked.
+
+## Merging
+
+At resume, call `lead_demand` with the project (and `client` when
+`AUTOBAHN_LEAD_CLIENT` is set) and read `settings.allow_merge`. Merge a PR,
+including a selected group attempt, only when all hold:
+
+- `allow_merge` is true;
+- the attempt the PR carries has an accepting `review_attempt` recorded,
+  and the PR's head is the commit that review checked;
+- the PR's CI is green on that head.
+
+With `allow_merge` false, review and record the verdict as usual, then list
+the PR under "Ready to merge" in the handoff; lead-suspend asks the owner
+about the list once per suspend. An owner's answer to that question naming
+PRs is their decision to merge those: merge each that still has an
+accepting review and green CI on its head, then `apply_answer`.
+
+## May and may not
+
+An unattended lead may review, record verdicts, select, merge as above,
+send work back, make the dispatches the handoff lists and the follow-ups
+its own reviews file (within the worker budget, to workers `list_workers`
+names), triage research flags when client.toml's `[leads.projects]`
+`research_inbox` opts the project in (the launching client passes
+`research_inbox` to `lead_demand`, which returns the `research_flag`
+reason only to such a call), file tasks, ask owner questions, and write
+docs and the lead handoff.
+
+It may not:
+
+- merge with `allow_merge` false (except as the owner's answer says), or
+  merge a PR without a recorded accepting review or with CI not green;
+- tag, publish or release anything, or bump versions for a release;
+- push to the default branch other than by merging a reviewed PR;
+  force-push, rewrite history, or delete branches other than through the
+  client's `complete`;
+- change `client.toml`, the service, the skills or tracker settings
+  (`update_project`, the project's lead settings, roles, tokens);
+- accept proposed tasks or memories that need an owner, or activate owner
+  memory rules;
+- answer its own owner questions, or mark one applied without an answer;
+- start a new line of work: dispatch a task not named in the handoff or
+  filed by its own review;
+- act outward beyond PRs on the project's own repository (no email, chat
+  or other repositories).
+
+## When to stop
+
+Do not poll running jobs in a loop, and do not keep a running job watched
+as `lead-resume` step 4 says for an attended session. When all that is
+left is running jobs, open owner questions or blocked tasks, suspend with
+`lead-suspend`: a job that finishes comes back as review demand and the
+client starts a new lead for it. The one wait allowed is a single wait of
+at most 10 minutes for a job expected to finish within that time, with
+`wait_job` (calls of under 120 s each in Claude Code), because a relaunch
+costs a full resume.
+
+After `lead-suspend`, exit the CLI (`/exit`). If you cannot, end your turn;
+the client winds an idle session down.

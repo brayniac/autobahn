@@ -190,6 +190,78 @@ fn the_lead_skills_forbid_pkill_and_killall() {
     }
 }
 
+const LEAD_UNATTENDED: &str =
+    include_str!("../../../plugins/autobahn-skills/skills/lead-resume/references/unattended.md");
+
+/// The lead skills claim, renew and release the lead lease, and an
+/// unattended lead follows the rules of `design/lead-sessions-in-tmux`,
+/// sections 5, 6 and 8 (AB-2512).
+#[test]
+fn the_lead_skills_state_the_lease_and_unattended_rules() {
+    let resume = collapse_ws(LEAD_RESUME);
+    for must in [
+        "## 0. Claim the lead lease",
+        "`claim_lead`",
+        "`AUTOBAHN_LEAD_SESSION`",
+        "`AUTOBAHN_LEAD_CLIENT`",
+        "`autobahn-client leads`",
+        "`force: true`",
+        "A refused renewal means the lease is lost",
+        "## Unattended",
+        "`references/unattended.md`",
+        "`AUTOBAHN_LEAD_UNATTENDED=1`",
+    ] {
+        assert!(resume.contains(must), "lead-resume lacks {must:?}");
+    }
+
+    let suspend = collapse_ws(LEAD_SUSPEND);
+    for must in [
+        "## 5. Release the lead lease",
+        "`release_lead`",
+        "`handoff_path`",
+        "`handoff_version`",
+        "**Lease lost.**",
+        "## Ready to merge",
+        "`ask_owner`",
+        "`references/unattended.md`",
+        "(`/exit`)",
+    ] {
+        assert!(suspend.contains(must), "lead-suspend lacks {must:?}");
+    }
+    let release = suspend.find("## 5. Release the lead lease").unwrap();
+    let usage = suspend.find("## 4. Record the session's usage").unwrap();
+    let doc = suspend.find("## 3. Write the doc").unwrap();
+    assert!(doc < usage && usage < release, "release_lead comes last");
+
+    let unattended = collapse_ws(LEAD_UNATTENDED);
+    for must in [
+        "Never use AskUserQuestion",
+        "`ask_owner`",
+        "`apply_answer`",
+        "2 to 8 `options`",
+        "`recommendation`",
+        "Do not dispatch work that depends on an open question",
+        "`settings.allow_merge`",
+        "\"Ready to merge\"",
+        "green",
+        "tag, publish or release",
+        "push to the default branch",
+        "`update_project`, the project's lead settings",
+        "accept proposed tasks or memories that need an owner",
+        "answer its own owner questions",
+        "start a new line of work",
+        "act outward beyond PRs on the project's own repository",
+        "never pass `force`",
+        "at most 10 minutes",
+        "(`/exit`)",
+    ] {
+        assert!(
+            unattended.contains(must),
+            "lead-resume references/unattended.md lacks {must:?}"
+        );
+    }
+}
+
 const EXPERIMENT: &str =
     include_str!("../../../plugins/autobahn-skills/skills/experiment/SKILL.md");
 const METHOD_REVIEW: &str =
