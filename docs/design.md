@@ -9039,7 +9039,8 @@ and `leads check` list such headless workers so the gap is visible.
 
 At or past the share (used percent at or above `automatic_share` × 100):
 
-- the leads loop launches nothing and raises the notice `budget-<name>`; a
+- the leads loop launches nothing and raises the notice
+  `budget-<name>-spent`; a
   running lead is never wound down for it (the idle rule ends it
   naturally);
 - `dispatch` of a worker naming the subscription attaches a warning to the

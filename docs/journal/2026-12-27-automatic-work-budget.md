@@ -57,7 +57,8 @@ attribution, multi-machine consistent for free.
   `[leads]`, with parse-time checks (missing entry, share outside 0..1, a
   subscription key on a non-subscription-billed worker).
 - `leads/`: the loop evaluates the budget each round; spent means no
-  launch (`decide::Input::over_budget`) and the notice `budget-<name>`;
+  launch (`decide::Input::over_budget`) and the notice
+  `budget-<name>-spent` (one kind per state since the review fixes);
   a running lead is never wound down for it. `leads list` and `leads
   check` print the usage against the share.
 - `dispatch.rs`: a dispatch of a worker naming the subscription, past the
@@ -133,14 +134,20 @@ applied the fixes on the branch:
   `CLAUDE_CONFIG_DIR` (`resolve_credentials_path`, with tests).
 - The Spent notice's message carries the live percentage, and `set_notice`
   stamped every message change with a fresh `since_ms` — the key sessions'
-  seen-markers use — so each new reading re-notified every session.
-  `set_notice` now keeps `since_ms` while a notice of the kind holds
+  seen-markers use — so each new reading re-notified every session. Only
+  `set_budget_notice` now keeps `since_ms`, and it keeps it per state: the
+  spent and unreadable states are different kinds (`budget-<name>-spent`,
+  `budget-<name>-unknown`), so a state change is a new notice and a moving
+  percentage is not, while every other notice keeps the old behaviour
   (`a_budget_notices_since_holds_while_the_usage_moves`).
 - `usage_url` accepted any scheme and host silently; the request carries
   the account's OAuth token as a bearer header, and the reviewer's probe
-  received it over plain http. The parse now requires https (loopback http
-  allowed for tests), subscription names are restricted to characters safe
-  in a notice file name, and a non-default endpoint is logged at fetch.
+  received it over plain http. The URL is now parsed (the `url` crate):
+  https required, plain http only to a parsed loopback host (for tests),
+  userinfo refused in every scheme (the re-review's probe passed
+  `http://localhost:x@evil.example/` through the first, prefix-matching
+  check). Subscription names are restricted to characters safe in a notice
+  file name, and a non-default endpoint is logged at fetch.
 - `token_of` and the share-0 short-circuit had no direct tests (the
   reviewer's expiry and read-anyway mutations survived); both have them
   now, and `leads check`/`leads list` name subscription-billed workers
