@@ -62,9 +62,9 @@ From the moment the person asks to suspend, or the session decides to:
 - Finish only the step in hand if stopping halfway would leave a mess, such
   as a half-recorded review. Say in the doc which steps you finished.
 - **Lease lost.** If a `renew_lead` was refused (another session forced
-  the lead lease over, or it expired), suspend at once: finish no step,
-  merge nothing, record what was half done, write the doc and stop. Step 5's
-  `release_lead` is then refused; that is expected.
+  the lead lease over, or it expired), suspend at once: do not finish the
+  step in hand; record in the doc what was half done, and go on with steps
+  2 to 6. Step 5's `release_lead` is then refused; that is expected.
 - A background agent or task watching jobs for you ends with the session.
   List the jobs it watched under "Jobs running" so the next lead watches
   them.
@@ -220,8 +220,8 @@ whether review_attempt is recorded.
 Job, task, worker. Leave them alone.
 
 ## Ready to merge
-Unattended with allow_merge false: | Task | PR | Attempt | Head | CI |, and
-the owner question id.
+Unattended with allow_merge false; with the owner question's id.
+| Task | PR | Attempt | Head | CI |
 
 ## Done this session
 Merged PRs with their merge commits, releases and tags, tasks filed,
