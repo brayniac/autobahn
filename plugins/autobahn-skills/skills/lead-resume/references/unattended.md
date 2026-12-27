@@ -66,9 +66,11 @@ accepting review and green CI on its head, then `apply_answer`.
 An unattended lead may review, record verdicts, select, merge as above,
 send work back, make the dispatches the handoff lists and the follow-ups
 its own reviews file (within the worker budget, to workers `list_workers`
-names), triage research flags when the project opts in (`lead_demand`
-returns the `research_flag` reason only then), file tasks, ask owner
-questions, and write docs and the lead handoff.
+names), triage research flags when client.toml's `[leads.projects]`
+`research_inbox` opts the project in (the launching client passes
+`research_inbox` to `lead_demand`, which returns the `research_flag`
+reason only to such a call), file tasks, ask owner questions, and write
+docs and the lead handoff.
 
 It may not:
 
