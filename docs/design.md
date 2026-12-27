@@ -3574,9 +3574,11 @@ For a sandboxed job, `status` and `diff` also run with
 `--ignore-submodules=dirty` and `diff.ignoreSubmodules=dirty`, so no git
 command is started inside a repository the worker nests in the tree and adds
 as a submodule, and that repository's config (an fsmonitor, a filter, a
-textconv) runs nothing. Measured with one whose `core.fsmonitor` names a
-script: plain `git status` ran it twice, and either
-`-c core.fsmonitor=false` or `--ignore-submodules=dirty` alone ran it never.
+textconv) runs nothing. gc's status of such a tree is one of them (AB-2362);
+how gc still sees a change inside a submodule is below. Measured with one
+whose `core.fsmonitor` names a script: plain `git status` ran it twice, and
+either `-c core.fsmonitor=false` or `--ignore-submodules=dirty` alone ran it
+never.
 `dirty` rather than `all`, because `all` also hides a submodule whose commit
 moved, which the supervisor's commit should keep; and a change inside a
 submodule's own files then does not stop that commit. The supervisor's
@@ -3603,11 +3605,25 @@ which are gone; git does not ask a submodule for its status when its commit
 changed. A repository the worker nests and has not added is added by the
 first `git add`, which reads its `HEAD` without starting git in it.
 
-gc reads the job's spec and
-runs its status under the profile without the submodule setting, so it
-counts a change inside a submodule and keeps the worktree. A job directory
-with no spec has no profile to run under: gc's status of a sandboxed job's
-clone there keeps the setting and skips such a change.
+gc reads the job's spec and runs its status under the profile with the
+submodule setting too: a status that looked inside a submodule started git
+there, so a clean filter the worker set ran on every gc sweep after the
+worktree's retention, with the profile's access (measured: 2 filter runs per
+`unpushed_work`; with the setting, none). gc still counts a change inside a
+submodule, and keeps the worktree, by a check that runs no git
+(`submodule_stat::may_hold_changes`): for each submodule in the index whose
+directory has a `.git`, it reads the submodule's index file (a regular file,
+opened non-blocking) and compares each entry's size, mtime, type and
+executable bit with `lstat` of the file, as git's own first check does, and
+walks the submodule's directory for files the index does not list, skipping
+an untracked directory with cargo's `CACHEDIR.TAG`. It reads no config. What
+it cannot judge counts as a change: an index it cannot parse, a split or
+sparse index, an unmerged entry, an entry whose mtime is not before the
+index's own (racily clean, when git would compare contents), a checked-out
+nested submodule, and an untracked file git would ignore. Such a submodule
+counts as one uncommitted change. A job directory with no spec gets the same
+check when its worktree is a sandboxed job's own clone; it needs no profile,
+because it starts no git in a submodule.
 
 A job with no sandbox gets neither the submodule setting nor the profile:
 its worker can already run any program, and gc and `complete` must see a
