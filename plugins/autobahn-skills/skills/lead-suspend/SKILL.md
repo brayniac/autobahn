@@ -167,7 +167,9 @@ From the moment the person asks to suspend, or the session decides to:
     the PRs in `context`, options `all` and `none`, recommendation `all`;
     the owner names a subset with "other". Ask once per suspend: if an
     earlier suspend's merge question is still open, `withdraw_question` it
-    (you asked it) before asking the new one. Put the question id in the
+    (you asked it) before asking the new one; if the withdrawal is refused
+    because a different actor asked it, leave it open, skip the new
+    question and name the old one's id instead. Put the question id in the
     doc.
 
 ## 3. Write the doc
