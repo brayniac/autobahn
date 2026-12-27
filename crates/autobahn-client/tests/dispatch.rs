@@ -5017,7 +5017,11 @@ async fn a_failed_upload_is_retried_and_stored_once() {
             "{fault:?}: {:?}",
             job.warnings
         );
-        assert!(but_argv(&job.warnings).is_empty(), "{fault:?}: {:?}", job.warnings);
+        assert!(
+            but_argv(&job.warnings).is_empty(),
+            "{fault:?}: {:?}",
+            job.warnings
+        );
         assert_eq!(front.posts.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert!(pending_files(&s).is_empty());
     }
