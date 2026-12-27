@@ -108,6 +108,9 @@ pub fn run(a: Args) -> Result<(String, i32)> {
             if let Some(line) = rt.block_on(budget_line(&cfg)) {
                 s.push_str(&line);
             }
+            if let Some(line) = unbudgeted_line(&cfg) {
+                s.push_str(&line);
+            }
             Ok((s, 0))
         }
         Some(Cmd::Stop { key }) => {
@@ -291,6 +294,29 @@ async fn budget_line(cfg: &Config) -> Option<String> {
     })
 }
 
+/// The subscription-billed workers that name no `[subscriptions]` entry and
+/// are therefore outside every budget (AB-2514): the key is explicit by
+/// design (other vendors' workers are subscription-billed too), so the gap
+/// is shown rather than guessed closed.
+fn unbudgeted_line(cfg: &Config) -> Option<String> {
+    let mut names: Vec<&str> = cfg
+        .workers
+        .iter()
+        .filter(|(_, w)| {
+            w.billing == crate::config::Billing::Subscription && w.subscription.is_none()
+        })
+        .map(|(n, _)| n.as_str())
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    names.sort_unstable();
+    Some(format!(
+        "budget: subscription-billed workers with no subscription key (not budgeted): {}\n",
+        names.join(", ")
+    ))
+}
+
 async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(String, i32)> {
     let mut s = String::new();
     let mut bad = false;
@@ -324,6 +350,9 @@ async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(
     let _ = writeln!(s, "client id: {client}");
     let _ = writeln!(s, "tags: {}", registry::tags(cfg).join(", "));
     if let Some(line) = budget_line(cfg).await {
+        s.push_str(&line);
+    }
+    if let Some(line) = unbudgeted_line(cfg) {
         s.push_str(&line);
     }
     let projects: Vec<String> = match key {

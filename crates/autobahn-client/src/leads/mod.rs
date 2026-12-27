@@ -182,19 +182,26 @@ fn set_notice(state_dir: &Path, project: &str, kind: &str, message: Option<&str>
             if old.as_ref().is_some_and(|o| o.message == m) {
                 return;
             }
-            tracing::warn!(
-                "leads{}: {m}",
-                if project.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {project}")
-                }
-            );
+            // While a notice of this kind holds, a changed message (a
+            // budget notice carries the live percentage) updates the text
+            // in place and keeps since_ms: sessions' seen-markers key on
+            // it, so a new since_ms would tell every session again.
+            let since_ms = old.as_ref().map(|o| o.since_ms).unwrap_or(now);
+            if old.is_none() {
+                tracing::warn!(
+                    "leads{}: {m}",
+                    if project.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {project}")
+                    }
+                );
+            }
             let n = LeadNotice {
                 project: project.into(),
                 kind: kind.into(),
                 message: m.into(),
-                since_ms: now,
+                since_ms,
             };
             if let Ok(t) = serde_json::to_string(&n) {
                 let _ = state::write_text(&path, &t);

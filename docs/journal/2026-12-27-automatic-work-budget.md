@@ -121,6 +121,35 @@ doc `design/lead-sessions-in-tmux` sections 8 and 11 updated to version 9
   `a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds`).
 - `.autobahn/pre-handoff`: clean.
 
+## Review fixes (2026-12-27)
+
+The T2 review reproduced two defects and probed the token paths; the lead
+applied the fixes on the branch:
+
+- A `credentials` value of `~/.claude/.credentials.json` (the documented
+  example) was read literally, found no file, and the budget failed open.
+  A leading `~/` now expands against HOME, and the unset default honors
+  `CLAUDE_CONFIG_DIR` (`resolve_credentials_path`, with tests).
+- The Spent notice's message carries the live percentage, and `set_notice`
+  stamped every message change with a fresh `since_ms` — the key sessions'
+  seen-markers use — so each new reading re-notified every session.
+  `set_notice` now keeps `since_ms` while a notice of the kind holds
+  (`a_budget_notices_since_holds_while_the_usage_moves`).
+- `usage_url` accepted any scheme and host silently; the request carries
+  the account's OAuth token as a bearer header, and the reviewer's probe
+  received it over plain http. The parse now requires https (loopback http
+  allowed for tests), subscription names are restricted to characters safe
+  in a notice file name, and a non-default endpoint is logged at fetch.
+- `token_of` and the share-0 short-circuit had no direct tests (the
+  reviewer's expiry and read-anyway mutations survived); both have them
+  now, and `leads check`/`leads list` name subscription-billed workers
+  that carry no `subscription` key, which no budget covers.
+
+The review's remaining notes (budget notices can outlive a removed
+`[leads]` subscription, failed reads are retried every round, no test
+pins the service sharing the dispatcher's budget cache) are follow-up
+work, filed on the tracker.
+
 ## Left to do
 
 - AB-3041: several subscriptions, routing automatic work by reset time
@@ -128,3 +157,5 @@ doc `design/lead-sessions-in-tmux` sections 8 and 11 updated to version 9
   here is shaped for it.
 - The share may be adjusted up once everything is fully automated (owner
   note on AB-2514).
+- The follow-up task from the review (stale budget notices, failed-read
+  retry pacing, the shared-cache test).

@@ -1190,10 +1190,41 @@ impl Config {
     /// entry's share (AB-2514).
     fn check_subscriptions(&self) -> Result<()> {
         for (name, s) in &self.subscriptions {
+            // The name becomes part of a notice file's name, so keep it to
+            // one path segment's worth of safe characters.
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+            {
+                bail!(
+                    "subscriptions.{name:?}: the name may hold only ASCII letters, digits, \
+                     '-', '_' and '.'"
+                );
+            }
             if let Some(share) = s.automatic_share
                 && !(0.0..=1.0).contains(&share)
             {
                 bail!("subscriptions.{name}: automatic_share must be between 0 and 1");
+            }
+            // The usage request carries the account's OAuth token as a
+            // bearer header; a plain-http URL would send it in clear text.
+            // Loopback is allowed so tests can run a local endpoint.
+            if let Some(url) = &s.usage_url {
+                let https = url.starts_with("https://");
+                let loopback = ["http://127.0.0.1", "http://[::1]", "http://localhost"]
+                    .iter()
+                    .any(|p| {
+                        url.strip_prefix(p)
+                            .is_some_and(|r| r.is_empty() || r.starts_with([':', '/']))
+                    });
+                if !https && !loopback {
+                    bail!(
+                        "subscriptions.{name}: usage_url must use https (the request \
+                         carries the account's OAuth token); plain http is allowed only \
+                         to a loopback address"
+                    );
+                }
             }
         }
         let named = |what: &str, sub: &str| -> Result<()> {
@@ -1576,6 +1607,27 @@ mod tests {
         assert!(e.contains("[leads] names subscription \"x\""), "{e}");
         let e = err("[subscriptions.a]\nautomatic_share = 1.5\n");
         assert!(e.contains("between 0 and 1"), "{e}");
+
+        // The name becomes part of a notice file name: "org/one" would
+        // write outside the notices directory and never be read back.
+        let e = err("[subscriptions.\"org/one\"]\n");
+        assert!(e.contains("ASCII letters"), "{e}");
+
+        // The usage request carries the account's OAuth token: https only,
+        // except to a loopback address for tests.
+        let e = err("[subscriptions.a]\nusage_url = \"http://api.evil.example/usage\"\n");
+        assert!(e.contains("https"), "{e}");
+        for ok in [
+            "https://api.anthropic.com/api/oauth/usage",
+            "http://127.0.0.1:7999/usage",
+            "http://localhost/usage",
+            "http://[::1]:7999/usage",
+        ] {
+            parse(&format!("[subscriptions.a]\nusage_url = \"{ok}\"\n")).unwrap();
+        }
+        // A non-loopback host that merely starts with a loopback prefix.
+        let e = err("[subscriptions.a]\nusage_url = \"http://localhost.evil.example/\"\n");
+        assert!(e.contains("https"), "{e}");
     }
 
     #[test]

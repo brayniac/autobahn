@@ -208,6 +208,12 @@ async fn fetch(sub: &SubscriptionConfig, now_ms: i64) -> Result<Reading> {
     let path = credentials_path(sub)?;
     let token = token_of(&path, now_ms)?;
     let url = sub.usage_url.as_deref().unwrap_or(USAGE_URL);
+    // The parse requires https (or loopback) for a custom usage_url; a
+    // non-default host is legal but worth a line in the log, since the
+    // token in this request belongs to the account.
+    if url != USAGE_URL {
+        tracing::warn!("budget: reading usage from the non-default endpoint {url}");
+    }
     let resp = reqwest::Client::new()
         .get(url)
         .bearer_auth(token)
@@ -233,15 +239,40 @@ async fn fetch(sub: &SubscriptionConfig, now_ms: i64) -> Result<Reading> {
     parse_usage(&v).with_context(|| format!("GET {url}"))
 }
 
-/// `credentials`, else `~/.claude/.credentials.json`.
+/// `credentials` (a leading `~/` expanded against HOME), else
+/// `$CLAUDE_CONFIG_DIR/.credentials.json` when that variable is set (the
+/// agent CLI keeps its credentials in the profile it runs with), else
+/// `~/.claude/.credentials.json`.
 fn credentials_path(sub: &SubscriptionConfig) -> Result<PathBuf> {
-    if let Some(p) = &sub.credentials {
-        return Ok(p.clone());
+    resolve_credentials_path(
+        sub.credentials.as_deref(),
+        std::env::var_os("CLAUDE_CONFIG_DIR"),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn resolve_credentials_path(
+    configured: Option<&Path>,
+    config_dir: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Result<PathBuf> {
+    let home_dir =
+        || -> Result<PathBuf> { Ok(PathBuf::from(home.clone().context("HOME is not set")?)) };
+    if let Some(p) = configured {
+        // The documented example is "~/.claude/.credentials.json"; without
+        // this a copied example reads a file that does not exist and the
+        // budget silently fails open.
+        if let Ok(rest) = p.strip_prefix("~") {
+            return Ok(home_dir()?.join(rest));
+        }
+        return Ok(p.to_path_buf());
     }
-    let home = std::env::var_os("HOME").context("HOME is not set")?;
-    Ok(PathBuf::from(home)
-        .join(".claude")
-        .join(".credentials.json"))
+    if let Some(dir) = config_dir
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir).join(".credentials.json"));
+    }
+    Ok(home_dir()?.join(".claude").join(".credentials.json"))
 }
 
 /// The OAuth access token of the CLI's credentials file. The agent CLI
@@ -387,6 +418,90 @@ mod tests {
             b.standing("a", &one, NOW).await,
             Standing::Unlimited
         ));
+    }
+
+    /// Share 0 pauses without reading the usage at all: the pause must not
+    /// depend on the endpoint, the credentials file or the cache.
+    #[tokio::test]
+    async fn share_zero_and_share_one_make_no_read() {
+        let calls = Arc::new(Mutex::new(0));
+        let c = calls.clone();
+        let b = Budget::with_fake(Some(FakeUsage(Arc::new(move |_, _| {
+            *c.lock().unwrap() += 1;
+            Ok(Reading {
+                used_percent: 10.0,
+                resets_at_ms: None,
+            })
+        }))));
+        b.standing("a", &sub("automatic_share = 0.0"), NOW).await;
+        b.standing("a", &sub("automatic_share = 1.0"), NOW).await;
+        assert_eq!(*calls.lock().unwrap(), 0);
+    }
+
+    fn creds_file(dir: &std::path::Path, body: &str) -> PathBuf {
+        let p = dir.join(".credentials.json");
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    #[test]
+    fn token_of_reads_a_live_token_and_refuses_an_expired_or_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = creds_file(
+            dir.path(),
+            &format!(
+                r#"{{"claudeAiOauth": {{"accessToken": "tok-1", "expiresAt": {}}}}}"#,
+                NOW + MIN
+            ),
+        );
+        assert_eq!(token_of(&live, NOW).unwrap(), "tok-1");
+
+        let expired = creds_file(
+            dir.path(),
+            &format!(
+                r#"{{"claudeAiOauth": {{"accessToken": "tok-1", "expiresAt": {}}}}}"#,
+                NOW - MIN
+            ),
+        );
+        let e = token_of(&expired, NOW).unwrap_err().to_string();
+        assert!(e.contains("expired"), "{e}");
+
+        let empty = creds_file(dir.path(), r#"{"claudeAiOauth": {}}"#);
+        let e = token_of(&empty, NOW).unwrap_err().to_string();
+        assert!(e.contains("no claudeAiOauth.accessToken"), "{e}");
+
+        // A garbled file errors with the path, never with its contents.
+        let garbled = creds_file(dir.path(), "tok-secret-not-json");
+        let err = format!("{:#}", token_of(&garbled, NOW).unwrap_err());
+        assert!(!err.contains("tok-secret"), "{err}");
+    }
+
+    #[test]
+    fn the_credentials_path_expands_tilde_and_honors_the_profile_dir() {
+        let home = Some(std::ffi::OsString::from("/home/u"));
+        let profile = Some(std::ffi::OsString::from("/profiles/p"));
+        // A configured "~/..." reads under HOME, as the README's example.
+        let p = resolve_credentials_path(
+            Some(Path::new("~/.claude/.credentials.json")),
+            profile.clone(),
+            home.clone(),
+        )
+        .unwrap();
+        assert_eq!(p, Path::new("/home/u/.claude/.credentials.json"));
+        // An absolute path is taken as given.
+        let p = resolve_credentials_path(
+            Some(Path::new("/etc/c.json")),
+            profile.clone(),
+            home.clone(),
+        )
+        .unwrap();
+        assert_eq!(p, Path::new("/etc/c.json"));
+        // Unset: the agent profile's file when CLAUDE_CONFIG_DIR is set,
+        // else ~/.claude/.credentials.json.
+        let p = resolve_credentials_path(None, profile, home.clone()).unwrap();
+        assert_eq!(p, Path::new("/profiles/p/.credentials.json"));
+        let p = resolve_credentials_path(None, None, home).unwrap();
+        assert_eq!(p, Path::new("/home/u/.claude/.credentials.json"));
     }
 
     #[tokio::test]

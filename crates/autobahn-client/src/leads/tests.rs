@@ -692,6 +692,40 @@ async fn a_spent_budget_stops_launches_with_a_notice_and_under_it_launches() {
     assert!(read_notices(w.tmp.path()).is_empty());
 }
 
+/// The budget notice's message carries the live percentage, which moves
+/// between readings. Sessions' seen-markers key on since_ms, so it must
+/// hold while the notice does; a new since_ms per reading would tell every
+/// session again about every 5 minutes for the rest of the week.
+#[tokio::test]
+async fn a_budget_notices_since_holds_while_the_usage_moves() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    let c = cfg(AB_BUDGET);
+    set_usage(&reading, 50.0, None);
+    lp.round(&c).await;
+    let first = read_notices(w.tmp.path());
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(first[0].message.contains("50.0%"), "{first:?}");
+    // A new reading past the cache TTL changes the message's percentage
+    // (and an unreadable one changes the kindred Unknown text): the file
+    // updates, since_ms does not.
+    for (pct, step) in [(50.3, true), (77.7, false)] {
+        if step {
+            w.clock
+                .advance(crate::budget::CACHE_TTL.as_millis() as i64 + MIN);
+        }
+        set_usage(&reading, pct, None);
+        w.clock
+            .advance(crate::budget::CACHE_TTL.as_millis() as i64 + MIN);
+        lp.round(&c).await;
+        let n = read_notices(w.tmp.path());
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].message.contains(&format!("{pct}%")), "{n:?}");
+        assert_eq!(n[0].since_ms, first[0].since_ms, "{n:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_spent_budget_never_winds_a_running_lead_down() {
     let w = World::new();

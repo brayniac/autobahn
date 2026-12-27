@@ -9015,10 +9015,27 @@ subscription = "anthropic"     # the account lead sessions bill
 The budget is per subscription, not global, because AB-3041 routes
 automatic work across several subscriptions by reset time; today one entry
 names the one Anthropic account. A worker or `[leads]` naming a missing
-entry, a share outside 0 to 1, or a `subscription` key on a worker whose
-billing is not `"subscription"` refuses the client.toml at parse. The key
+entry, a share outside 0 to 1, a `subscription` key on a worker whose
+billing is not `"subscription"`, a subscription name with characters
+outside ASCII letters, digits, `-`, `_` and `.` (the name becomes part of
+a notice file's name), or a `usage_url` that is not https (the request
+carries the account's OAuth token; plain http is allowed only to a
+loopback address, for tests) refuses the client.toml at parse. The key
 is never written to a job's `spec.json`, so older clients still read the
 spec.
+
+A `credentials` value starting `~/` is expanded against HOME, so the
+example above works as written. When the key is unset, the default is
+`$CLAUDE_CONFIG_DIR/.credentials.json` when the service runs with that
+variable (the agent CLI keeps its credentials in the profile it runs
+with), else `~/.claude/.credentials.json`. On a machine whose agent CLI
+holds its credentials elsewhere (macOS can use the keychain), the file
+does not exist and the budget is unknown: automatic work is not paused
+there, and the notice says so. A worker that is subscription-billed but
+names no `[subscriptions]` entry is outside every budget; the key is
+explicit by design (other vendors' workers are subscription-billed too),
+and `autobahn-client leads` and `leads check` list such workers so the
+gap is visible.
 
 At or past the share (used percent at or above `automatic_share` × 100):
 
