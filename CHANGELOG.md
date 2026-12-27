@@ -14,7 +14,7 @@ status per project on the inbox (AB-2543), a client capability registry with
 project lead settings and a no-capable-client alert (AB-2531), the
 gateway's job-end call (AB-2347), and an option for
 researcher to judge only the papers in each profile's categories (AB-2348).
-autobahn-skills goes to 0.4.19.
+autobahn-skills goes to 0.4.20.
 
 ### Upgrading from 0.1.35
 
@@ -66,6 +66,9 @@ autobahn-skills goes to 0.4.19.
   deadline.
 - autobahn-skills 0.4.18 changes the delegate skill's text only. Update it
   as under "Upgrading from 0.1.34" below.
+- autobahn-skills 0.4.20's lead-resume claims the lead lease, and
+  lead-suspend releases it, with tools this release's server adds. Against
+  a 0.1.35 server the skill says it has no lease and carries on as before.
 
 ### Added
 
@@ -288,6 +291,22 @@ autobahn-skills goes to 0.4.19.
   except agy's, which documents no plain-text prompt on stdin. The worker
   prompt and the delegate, lead-resume and lead-suspend skills say not to use
   `pkill -f` or `killall`. The prompt template's version changes (AB-2359).
+- autobahn-skills 0.4.20: lead-resume gains a step 0 that claims the
+  project's lead lease with `claim_lead` (session `AUTOBAHN_LEAD_SESSION`
+  and client `AUTOBAHN_LEAD_CLIENT` when set). Held by another session, it
+  says who and since when, gives the attach command for an automatic lead,
+  and stops unless the person asks to force. Both lead skills write the
+  handoff and stop at once when a `renew_lead` is refused; lead-suspend
+  releases the lease last, after the handoff doc and `record_lead_usage`,
+  with the doc's path and version. With `AUTOBAHN_LEAD_UNATTENDED=1` a lead
+  follows lead-resume's `references/unattended.md`: owner questions go
+  through `ask_owner` and `apply_answer` instead of AskUserQuestion, it
+  merges only when the project's `allow_merge` is true and the PR has an
+  accepting review and green CI (otherwise lead-suspend lists it under
+  "Ready to merge" and asks one owner question), a list of what it may not
+  do, and it suspends and exits when only running jobs, open owner
+  questions or blocked tasks remain. Attended sessions work as before
+  (AB-2512).
 - autobahn-client: git commands the client runs in a job's worktree (the
   supervisor's commit and status, the attempt diff, gc, `complete`) run with
   `core.fsmonitor=false`, no submodule recursion and no replace refs

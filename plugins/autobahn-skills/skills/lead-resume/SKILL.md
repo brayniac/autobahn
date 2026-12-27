@@ -91,6 +91,10 @@ lead-<KEY>`). Then stop, unless the person asks to force: then claim again
 with `force: true` (recorded as `forced_over`); the other session finds the
 lease lost at its next renewal and suspends. Unattended, never force.
 
+If the server has no `claim_lead` tool (a server older than the lease),
+say the session runs without a lead lease and carry on; skip the renewals
+below. Unattended, suspend instead.
+
 ### Keeping the lease
 
 The lease expires 30 minutes after the last claim or renewal.
