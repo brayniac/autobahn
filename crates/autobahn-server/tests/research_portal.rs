@@ -334,6 +334,7 @@ async fn task_states_by_refs_resolves_aliases_triage_cases_and_chunks() {
         Some(ProjectStatus::Paused),
         None,
         None,
+        None,
     )
     .await
     .unwrap();

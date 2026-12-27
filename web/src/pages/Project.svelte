@@ -30,6 +30,44 @@
   <section class="lead">
     <h2>Lead</h2>
     <LeadStatus row={data.lead} showProject={false} />
+    <p class="muted lead-settings">
+      Automatic lead {data.lead_enabled ? "on" : "off"} · requires {data
+        .lead_requires.length > 0
+        ? data.lead_requires.join(", ")
+        : "no tags"} · unattended merge {data.lead_allow_merge
+        ? "allowed"
+        : "not allowed"}
+    </p>
+    <h3>Clients</h3>
+    {#if data.clients.length === 0}
+      <p class="muted">No registered client lists this project.</p>
+    {:else}
+      <div class="scroll-x">
+        <table class="clients">
+          <thead>
+            <tr>
+              <th>Client</th><th>Tags</th><th>Facts</th><th>Last seen</th><th>
+                State
+              </th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each data.clients as c (c.id)}
+              <tr>
+                <td title="{c.id} · {c.owner} · {c.version}">{c.display}</td>
+                <td>{c.tags.join(", ")}</td>
+                <td>{c.facts.join(", ")}</td>
+                <td title={c.last_seen}>{c.last_seen_age}</td>
+                <td>
+                  {c.alive ? "alive" : "stale"}{#if !c.capable}
+                    · missing {c.missing.join(", ")}{/if}
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {/if}
   </section>
 
   <section>

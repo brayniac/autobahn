@@ -6,6 +6,7 @@ use autobahn_server::clock::Clock;
 use autobahn_server::error::Error;
 use autobahn_server::model::{Actor, Role, TaskState};
 use autobahn_server::service::accounting::NewLeadUsage;
+use autobahn_server::service::clients::NewClientRegistration;
 use autobahn_server::service::leads::{NewLeadClaim, NewLeadRelease};
 use autobahn_server::service::{CatchUpQuery, NewTask, Service};
 use autobahn_types::lead::LeadWindow;
@@ -23,6 +24,23 @@ struct World {
     /// alice's autobahn-client service token, another agent of alice.
     alice_client: Actor,
     bob: Actor,
+}
+
+/// Register `id` as `actor`'s client, leading WEB, so a claim naming it
+/// passes the capability check (AB-2531).
+async fn register(svc: &Service, actor: &Actor, id: &str) {
+    svc.register_client(
+        actor,
+        id,
+        &NewClientRegistration {
+            display: "mac".into(),
+            version: "0.1.36".into(),
+            lead_projects: vec!["WEB".into()],
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
 }
 
 async fn world() -> World {
@@ -50,6 +68,8 @@ async fn world() -> World {
     svc.create_project(&admin, "acme", "WEB", "Web", "", None)
         .await
         .unwrap();
+    register(&svc, &alice_client, "client-1").await;
+    register(&svc, &bob, "client-2").await;
     World {
         svc,
         clock,
@@ -1034,6 +1054,20 @@ mod http {
             .unwrap();
         let (_, alice_tok) = svc.create_token("alice", None, "").await.unwrap();
         let (_, bob_tok) = svc.create_token("bob", None, "").await.unwrap();
+
+        // Register the client over HTTP (AB-2531), so the claim naming it
+        // passes the capability check.
+        let resp = reqwest::Client::new()
+            .put(format!("{base}/api/clients/c1"))
+            .bearer_auth(&alice_tok)
+            .json(&json!({ "display": "mac", "version": "0.1.36", "lead_projects": ["WEB"] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let v: Value = resp.json().await.unwrap();
+        assert_eq!(v["lead_projects"], json!(["WEB"]));
+        assert_eq!(v["alive"], true);
 
         // Claim over MCP, with a client.
         let cfg = StreamableHttpClientTransportConfig::with_uri(format!("{base}/mcp"))

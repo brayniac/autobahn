@@ -14,7 +14,7 @@ use autobahn_types::memory::{MemoryContext, MemorySurface};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
@@ -111,6 +111,7 @@ pub fn router(svc: Service, config: Config) -> Router {
         .route("/activity", get(activity))
         .route("/attention", get(attention))
         .route("/lead_demand", get(lead_demand))
+        .route("/clients/{id}", put(register_client))
         .route("/catchup", get(catch_up));
 
     // The fallback sits inside the authentication layer, so an unknown path
@@ -746,6 +747,15 @@ async fn catch_up(
         limit: q.limit,
     };
     Ok(Json(svc.catch_up(&a, &query).await?))
+}
+
+async fn register_client(
+    State(svc): State<Service>,
+    axum::Extension(a): Me,
+    Path(id): Path<String>,
+    Json(body): Json<crate::service::clients::NewClientRegistration>,
+) -> Result<Json<crate::service::clients::ClientInfo>> {
+    Ok(Json(svc.register_client(&a, &id, &body).await?))
 }
 
 #[cfg(test)]
