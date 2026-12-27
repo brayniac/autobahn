@@ -67,6 +67,16 @@ in the machine-wide list. This is the test's positive control.
   `a_triage_worker_with_its_prompt_on_stdin_passes_the_restriction_check`,
   holds that.
 
+## Verification
+
+`cargo test --locked -p autobahn-client --no-fail-fast` on Linux, run on
+2026-12-27, over two invocations. Every test binary passed: lib 402,
+dispatch 176, supervisor 273 and skill 9, among others. Before the fix,
+eight dispatch tests asserted that a job had no warnings while using a
+worker with `{prompt}`. They now filter out this warning (`but_argv` in
+`tests/dispatch.rs`). The pinned template version in
+`template_version_is_pinned` was updated on purpose.
+
 ## Decisions
 
 - **Warn, do not refuse.** agy has no documented plain-text stdin prompt

@@ -161,6 +161,15 @@ async fn setup_inner(record_requests: bool) -> Setup {
     }
 }
 
+/// A job's warnings other than the one for `{prompt}` in the worker's
+/// arguments, which `worker`'s command carries (AB-2359).
+fn but_argv(warnings: &[String]) -> Vec<&String> {
+    warnings
+        .iter()
+        .filter(|w| !w.contains("puts {prompt} in its arguments"))
+        .collect()
+}
+
 fn script(s: &Setup, name: &str, body: &str) -> PathBuf {
     let p = s.tmp.path().join(name);
     write_exe::write_exe(&p, &format!("#!/bin/sh\n{body}\n"));
@@ -2239,7 +2248,7 @@ async fn a_worker_that_rewires_another_jobs_branch_is_still_reported() {
     let first = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     let first = d.wait(&first.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(first.state, JobState::Succeeded, "{:?}", first.error);
-    assert!(first.warnings.is_empty(), "{:?}", first.warnings);
+    assert!(but_argv(&first.warnings).is_empty(), "{:?}", first.warnings);
     git(
         &s.repo,
         &[
@@ -2712,7 +2721,7 @@ async fn a_new_task_starts_from_the_remote_default_branch() {
     let d = dispatcher(&s, vec![("pi-local", worker(&good))]);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     assert_eq!(job.base, format!("origin/main ({main})"));
-    assert!(job.warnings.is_empty(), "{:?}", job.warnings);
+    assert!(but_argv(&job.warnings).is_empty(), "{:?}", job.warnings);
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     // The other task's commit is not in the worker's branch.
@@ -3107,7 +3116,7 @@ async fn attempt_is_recorded_and_exported() {
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
-    assert!(job.warnings.is_empty(), "{:?}", job.warnings);
+    assert!(but_argv(&job.warnings).is_empty(), "{:?}", job.warnings);
     let id = job.attempt.clone().expect("attempt recorded");
     assert_eq!(job.base_commit, git(&s.repo, &["rev-parse", "main"]));
 
@@ -3330,7 +3339,7 @@ printf '## Done\nadded feature.txt\n' > "$AUTOBAHN_HANDOFF_PATH""#;
     let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
-    assert!(job.warnings.is_empty(), "{:?}", job.warnings);
+    assert!(but_argv(&job.warnings).is_empty(), "{:?}", job.warnings);
     let stored = s.svc.training_attempts().await.unwrap();
     let t = &stored[0];
     assert_eq!(t.trajectory_format.as_deref(), Some("claude-stream-json"));
@@ -3371,7 +3380,7 @@ printf '## Done\nadded feature.txt\n' > "$AUTOBAHN_HANDOFF_PATH""#;
     let job = d.dispatch("WEB-1", "agy", &s.repo).await.unwrap();
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
-    assert!(job.warnings.is_empty(), "{:?}", job.warnings);
+    assert!(but_argv(&job.warnings).is_empty(), "{:?}", job.warnings);
     let attempt_id = job.attempt.as_deref().expect("attempt recorded");
 
     // Check what the client actually sent over HTTP: no trajectory, no
@@ -5008,7 +5017,7 @@ async fn a_failed_upload_is_retried_and_stored_once() {
             "{fault:?}: {:?}",
             job.warnings
         );
-        assert!(job.warnings.is_empty(), "{fault:?}: {:?}", job.warnings);
+        assert!(but_argv(&job.warnings).is_empty(), "{fault:?}: {:?}", job.warnings);
         assert_eq!(front.posts.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert!(pending_files(&s).is_empty());
     }
@@ -5802,7 +5811,7 @@ async fn extend_job_just_before_the_idle_deadline_keeps_the_worker() {
     // which it does after the deadline branch's write. The deadline is at
     // most `idle_timeout_ms` (4 s) away, inside that 5 s.
     let v = d.extend(&job.id, 1).await.unwrap();
-    assert!(v.warnings.is_empty(), "{:?}", v.warnings);
+    assert!(but_argv(&v.warnings).is_empty(), "{:?}", v.warnings);
     assert!(
         v.deadline_ms.unwrap() > deadline + 50_000,
         "deadline_ms {:?}, was {deadline}",
@@ -6402,7 +6411,7 @@ async fn dispatch_uses_the_current_client_toml() {
 
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     assert_eq!(job.model.as_deref(), Some("model-b"));
-    assert!(job.warnings.is_empty(), "{:?}", job.warnings);
+    assert!(but_argv(&job.warnings).is_empty(), "{:?}", job.warnings);
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     let t = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
