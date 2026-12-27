@@ -7583,6 +7583,17 @@ exit 3
     std::fs::write(wt.join("sub/f"), "changed\n").unwrap();
     assert_eq!(uncommitted(&unpushed_work(&wt, Some(&spec)).await), 1);
     assert_eq!(uncommitted(&unpushed_work(&wt, None).await), 1);
+    // Staged only: the index differs from the submodule's HEAD, its files
+    // match the index.
+    std::thread::sleep(Duration::from_millis(20));
+    git(&wt.join("sub"), &["add", "f"]);
+    std::thread::sleep(Duration::from_millis(20));
+    git(
+        &wt.join("sub"),
+        &["update-index", "--refresh", "--force-write-index"],
+    );
+    assert_eq!(uncommitted(&unpushed_work(&wt, Some(&spec)).await), 1);
+    assert_eq!(uncommitted(&unpushed_work(&wt, None).await), 1);
 }
 
 /// The uncommitted changes `w` counts. Only those: on Linux these tests

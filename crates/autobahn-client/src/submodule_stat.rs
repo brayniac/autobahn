@@ -90,7 +90,227 @@ pub fn may_hold_changes(dir: &Path) -> bool {
             return true;
         }
     }
-    has_untracked(dir, &tracked, &nested)
+    has_untracked(dir, &tracked, &nested) || staged_differs(&git_dir, !entries.is_empty())
+}
+
+/// The most symbolic refs followed from HEAD.
+const MAX_REF_DEPTH: usize = 5;
+
+/// How long the index-vs-HEAD comparison may run before it counts as
+/// possible changes.
+const DIFF_INDEX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether the submodule's index (in `git_dir`) may differ from its HEAD
+/// commit's tree: a staged change. `has_entries` is whether the index lists
+/// anything, for an unborn HEAD.
+///
+/// HEAD is resolved here, from the submodule's `HEAD`, loose refs and
+/// `packed-refs`. The comparison is `git diff-index --cached` with the
+/// submodule's index file, run in a bare repository this function makes in
+/// the temporary directory, whose only objects are the submodule's, named
+/// as an alternate. git then reads the temporary repository's config, not
+/// the submodule's, and no worktree: no filter, textconv or fsmonitor the
+/// worker named can run.
+fn staged_differs(git_dir: &Path, has_entries: bool) -> bool {
+    let common = match read_regular(&git_dir.join("commondir"), MAX_GITFILE_BYTES) {
+        Some((b, _)) => match std::str::from_utf8(&b) {
+            Ok(t) if !t.trim_end().is_empty() => git_dir.join(t.trim_end()),
+            _ => return true,
+        },
+        None if std::fs::symlink_metadata(git_dir.join("commondir")).is_ok() => return true,
+        None => git_dir.to_path_buf(),
+    };
+    // A reftable repository keeps its refs where this does not read them.
+    if std::fs::symlink_metadata(common.join("reftable")).is_ok() {
+        return true;
+    }
+    let oid = match resolve_head(git_dir, &common) {
+        Ok(Some(oid)) => oid,
+        Ok(None) => return has_entries,
+        Err(()) => return true,
+    };
+    diff_index_differs(git_dir, &common, &oid).unwrap_or(true)
+}
+
+/// The commit HEAD names: None when HEAD is unborn, Err when it cannot be
+/// read.
+fn resolve_head(git_dir: &Path, common: &Path) -> Result<Option<String>, ()> {
+    let mut name = "HEAD".to_string();
+    for _ in 0..MAX_REF_DEPTH {
+        let base = if name == "HEAD" { git_dir } else { common };
+        let path = base.join(&name);
+        let value = match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if name == "HEAD" {
+                    return Err(());
+                }
+                match packed_ref(common, &name)? {
+                    Some(oid) => return Ok(Some(oid)),
+                    None => return Ok(None),
+                }
+            }
+            Err(_) => return Err(()),
+            Ok(_) => {
+                let (b, _) = read_regular(&path, MAX_GITFILE_BYTES).ok_or(())?;
+                String::from_utf8(b).map_err(|_| ())?
+            }
+        };
+        let value = value.trim_end();
+        match value.strip_prefix("ref: ") {
+            Some(target) if is_ref_name(target) => name = target.to_string(),
+            Some(_) => return Err(()),
+            None if is_oid(value) => return Ok(Some(value.to_string())),
+            None => return Err(()),
+        }
+    }
+    Err(())
+}
+
+/// The oid `packed-refs` in `common` records for `name`, if any.
+fn packed_ref(common: &Path, name: &str) -> Result<Option<String>, ()> {
+    let path = common.join("packed-refs");
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+        Ok(_) => {}
+    }
+    let (b, _) = read_regular(&path, MAX_INDEX_BYTES).ok_or(())?;
+    let text = std::str::from_utf8(&b).map_err(|_| ())?;
+    for line in text.lines() {
+        if line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        if let Some((oid, r)) = line.split_once(' ')
+            && r == name
+        {
+            return if is_oid(oid) {
+                Ok(Some(oid.to_string()))
+            } else {
+                Err(())
+            };
+        }
+    }
+    Ok(None)
+}
+
+/// A ref under `refs/` whose components are plain names.
+fn is_ref_name(s: &str) -> bool {
+    s.strip_prefix("refs/").is_some_and(|rest| {
+        rest.split('/')
+            .all(|c| !c.is_empty() && c != "." && c != ".." && !c.starts_with('.'))
+    }) && !s.contains(['\\', '\0', '\n', ' ', ':', '~', '^', '?', '*', '['])
+}
+
+/// A SHA-1 or SHA-256 object name in lower-case hex.
+fn is_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `git diff-index --cached <oid>` finds a difference between the
+/// index in `git_dir` and the tree of commit `oid`, read from the objects in
+/// `common`. None when it cannot tell.
+fn diff_index_differs(git_dir: &Path, common: &Path, oid: &str) -> Option<bool> {
+    let objects = std::fs::canonicalize(common.join("objects")).ok()?;
+    let objects = objects.to_str()?;
+    if objects.contains(['\n', '\r']) {
+        return None;
+    }
+    let scratch = Scratch::new()?;
+    let repo = scratch.0.as_path();
+    std::fs::create_dir_all(repo.join("objects/info")).ok()?;
+    std::fs::create_dir(repo.join("refs")).ok()?;
+    std::fs::write(repo.join("HEAD"), "ref: refs/heads/main\n").ok()?;
+    let config = if oid.len() == 64 {
+        "[core]\n\trepositoryformatversion = 1\n\tbare = true\n\
+         [extensions]\n\tobjectformat = sha256\n"
+    } else {
+        "[core]\n\trepositoryformatversion = 0\n\tbare = true\n"
+    };
+    std::fs::write(repo.join("config"), config).ok()?;
+    std::fs::write(repo.join("objects/info/alternates"), format!("{objects}\n")).ok()?;
+    let mut cmd = std::process::Command::new("git");
+    for var in [
+        "GIT_WORK_TREE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.env("GIT_DIR", repo)
+        .env("GIT_INDEX_FILE", git_dir.join("index"))
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .current_dir(repo)
+        .args([
+            "diff-index",
+            "--cached",
+            "--quiet",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=dirty",
+            oid,
+            "--",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let deadline = std::time::Instant::now() + DIFF_INDEX_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    match status.code() {
+        Some(0) => Some(false),
+        Some(1) => Some(true),
+        _ => None,
+    }
+}
+
+/// A directory of this process's own in the temporary directory, removed
+/// on drop.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Option<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .subsec_nanos();
+        let name = format!(
+            "autobahn-substat-{}-{}-{nanos}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let path = std::env::temp_dir().join(name);
+        std::fs::DirBuilder::new().mode(0o700).create(&path).ok()?;
+        Some(Self(path))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// A nested submodule may hold changes when it is checked out at all:
@@ -265,8 +485,18 @@ fn entry_differs(e: &Entry, m: &Metadata, index_mtime: (i64, i64)) -> bool {
     if m.mtime() as u32 != e.mtime.0 || (e.mtime.1 != 0 && m.mtime_nsec() as u32 != e.mtime.1) {
         return true;
     }
-    let entry = (i64::from(e.mtime.0), i64::from(e.mtime.1));
-    entry >= index_mtime
+    racy(e, index_mtime)
+}
+
+/// Whether entry `e` is racily clean: its mtime is not before the index's
+/// own (`index_mtime`), so git would compare the contents. An entry
+/// recorded with no nanoseconds (git built without `USE_NSEC`) is compared
+/// at second precision, as such a git does.
+fn racy(e: &Entry, index_mtime: (i64, i64)) -> bool {
+    if e.mtime.1 == 0 {
+        return i64::from(e.mtime.0) >= index_mtime.0;
+    }
+    (i64::from(e.mtime.0), i64::from(e.mtime.1)) >= index_mtime
 }
 
 /// Whether the tree at `dir` holds a file or symlink not in `tracked`,
@@ -448,6 +678,123 @@ mod tests {
         let (_t, sub) = repo(&[]);
         std::fs::write(sub.join(".git/index"), "not an index").unwrap();
         assert!(may_hold_changes(&sub));
+    }
+
+    /// Stages a change in `sub` with `args`, then rewrites the index after
+    /// the files' mtimes, so only the staged change can count.
+    fn stage(sub: &Path, args: &[&str]) {
+        git(sub, args);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        git(sub, &["update-index", "--refresh", "--force-write-index"]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    #[test]
+    fn a_staged_edit_counts() {
+        let (_t, sub) = repo(&[]);
+        std::fs::write(sub.join("f"), "staged\n").unwrap();
+        stage(&sub, &["add", "f"]);
+        assert!(may_hold_changes(&sub));
+    }
+
+    #[test]
+    fn a_staged_removal_counts() {
+        let (_t, sub) = repo(&[]);
+        stage(&sub, &["rm", "-q", "d/g"]);
+        assert!(may_hold_changes(&sub));
+    }
+
+    #[test]
+    fn a_staged_new_file_counts() {
+        let (_t, sub) = repo(&[]);
+        std::fs::write(sub.join("new"), "x\n").unwrap();
+        stage(&sub, &["add", "new"]);
+        assert!(may_hold_changes(&sub));
+    }
+
+    #[test]
+    fn a_committed_staged_change_does_not_count() {
+        let (_t, sub) = repo(&[]);
+        std::fs::write(sub.join("f"), "staged\n").unwrap();
+        stage(&sub, &["add", "f"]);
+        git(&sub, &["commit", "-q", "-m", "t"]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        git(&sub, &["update-index", "--refresh", "--force-write-index"]);
+        assert!(!may_hold_changes(&sub));
+    }
+
+    #[test]
+    fn a_staged_change_on_a_packed_ref_counts() {
+        let (_t, sub) = repo(&[]);
+        git(&sub, &["pack-refs", "--all"]);
+        git(&sub, &["gc", "-q"]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        git(&sub, &["update-index", "--refresh", "--force-write-index"]);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!may_hold_changes(&sub));
+        stage(&sub, &["rm", "-q", "d/g"]);
+        assert!(may_hold_changes(&sub));
+    }
+
+    #[test]
+    fn an_unborn_head_with_entries_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        git(&sub, &["init", "-q"]);
+        std::fs::write(sub.join("f"), "a\n").unwrap();
+        stage(&sub, &["add", "f"]);
+        assert!(may_hold_changes(&sub));
+    }
+
+    /// A clean filter in the submodule's config, for a file whose change is
+    /// only staged: the comparison reads neither, so the filter never runs.
+    #[test]
+    fn a_staged_change_is_found_without_running_a_planted_filter() {
+        let (t, sub) = repo(&[]);
+        std::fs::write(sub.join("f"), "staged\n").unwrap();
+        stage(&sub, &["add", "f"]);
+        let marker = t.path().join("ran");
+        let filter = t.path().join("filter.sh");
+        std::fs::write(
+            &filter,
+            format!("#!/bin/sh\necho ran >> '{}'\ncat\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &filter,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::write(sub.join(".git/info/attributes"), "* filter=x diff=x\n").unwrap();
+        git(
+            &sub,
+            &["config", "filter.x.clean", filter.to_str().unwrap()],
+        );
+        git(&sub, &["config", "diff.x.textconv", filter.to_str().unwrap()]);
+        git(&sub, &["config", "core.fsmonitor", filter.to_str().unwrap()]);
+        assert!(may_hold_changes(&sub));
+        assert!(!marker.exists(), "the planted filter ran");
+    }
+
+    #[test]
+    fn a_same_second_entry_with_no_nanoseconds_is_racy() {
+        let e = Entry {
+            path: b"f".to_vec(),
+            mode: 0o100644,
+            mtime: (1_000, 0),
+            size: 2,
+            stage: 0,
+            skip_worktree: false,
+        };
+        assert!(racy(&e, (1_000, 500_000_000)));
+        assert!(!racy(&e, (1_001, 0)));
+        let ns = Entry {
+            mtime: (1_000, 400_000_000),
+            ..e
+        };
+        assert!(!racy(&ns, (1_000, 500_000_000)));
+        assert!(racy(&ns, (1_000, 400_000_000)));
     }
 
     #[test]
