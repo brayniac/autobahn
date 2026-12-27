@@ -56,6 +56,9 @@ From the moment the person asks to suspend:
 - A background agent or task watching jobs for you ends with the session.
   List the jobs it watched under "Jobs running" so the next lead watches
   them.
+- To stop a process you started, such as a test run, kill it by its process
+  id. Do not use `pkill -f` or `killall`: a pattern or a program name can
+  match other jobs' workers on this machine (AB-2359).
 
 ## 2. Collect the state
 
