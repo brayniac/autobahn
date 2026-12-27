@@ -361,7 +361,7 @@ async fn rules_of_two_repositories_do_not_compete() {
     let w = world().await;
     let repos = ["upstream-org/parser".to_string()];
     w.svc
-        .update_project(&w.alice, "NW", None, None, None, None, Some(&repos))
+        .update_project(&w.alice, "NW", None, None, None, None, Some(&repos), None)
         .await
         .unwrap();
     for repo in ["northwind-corp/billing-api", "upstream-org/parser"] {

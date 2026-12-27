@@ -725,9 +725,17 @@ async fn snapshot(pool: &SqlitePool) -> Vec<String> {
     out
 }
 
-/// The steps for 0030, 0029, 0028, 0027, 0026, 0025, then 0024, as
+/// The steps for 0031, 0030, 0029, 0028, 0027, 0026, 0025, then 0024, as
 /// CHANGELOG.md gives them.
 const ROLLBACK: &[&str] = &[
+    "DROP INDEX lead_alerts_open",
+    "DROP TABLE lead_alerts",
+    "ALTER TABLE projects DROP COLUMN lead_allow_merge",
+    "ALTER TABLE projects DROP COLUMN lead_requires",
+    "ALTER TABLE projects DROP COLUMN lead_enabled",
+    "DROP INDEX clients_last_seen",
+    "DROP TABLE clients",
+    "DELETE FROM _sqlx_migrations WHERE version = 31",
     "DROP INDEX notifications_project",
     "DROP INDEX notifications_due",
     "DROP TABLE notifications",

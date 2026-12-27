@@ -183,6 +183,37 @@ const DATA: ProjectData = {
     oldest: "2026-12-10T08:00:00Z",
     oldest_age: "2 h ago",
   },
+  lead_enabled: true,
+  lead_requires: ["os:macos", "label:gpu"],
+  lead_allow_merge: false,
+  clients: [
+    {
+      id: "c1",
+      display: "mac-studio",
+      owner: "alice/autobahn-client",
+      version: "0.1.36",
+      tags: ["label:gpu", "os:macos"],
+      facts: ["cores: 24", "mem_gb: 128"],
+      capable: true,
+      missing: [],
+      alive: true,
+      last_seen: "2026-12-10T09:59:00Z",
+      last_seen_age: "1 min ago",
+    },
+    {
+      id: "c2",
+      display: "linux-box",
+      owner: "alice/autobahn-client",
+      version: "0.1.36",
+      tags: ["os:linux"],
+      facts: [],
+      capable: false,
+      missing: ["os:macos", "label:gpu"],
+      alive: false,
+      last_seen: "2026-12-09T09:00:00Z",
+      last_seen_age: "1 d ago",
+    },
+  ],
 };
 
 let listeners: ((e?: unknown) => void)[] = [];
@@ -222,6 +253,20 @@ describe("Project page", () => {
     expect(container.querySelector("h1 a.about")!.getAttribute("href")).toBe(
       "/p/WEB/about",
     );
+  });
+
+  it("shows the lead settings and the clients with facts, alive or stale", () => {
+    const { container } = render(Project, { data: DATA });
+    const settings = container.querySelector("section.lead .lead-settings")!;
+    expect(settings.textContent).toContain("requires os:macos, label:gpu");
+    expect(settings.textContent).toContain("unattended merge not allowed");
+    const rows = container.querySelectorAll("table.clients tbody tr");
+    expect(rows).toHaveLength(2);
+    expect(rows[0].textContent).toContain("mac-studio");
+    expect(rows[0].textContent).toContain("cores: 24, mem_gb: 128");
+    expect(rows[0].textContent).toContain("alive");
+    expect(rows[1].textContent).toContain("stale");
+    expect(rows[1].textContent).toContain("missing os:macos, label:gpu");
   });
 
   it("shows the project's lead lease and demand", () => {

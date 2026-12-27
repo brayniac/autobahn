@@ -196,7 +196,16 @@ impl W {
     async fn list_repo(&self, project: &str, repo: &str) {
         let repos = [repo.to_string()];
         self.svc
-            .update_project(&self.alice, project, None, None, None, None, Some(&repos))
+            .update_project(
+                &self.alice,
+                project,
+                None,
+                None,
+                None,
+                None,
+                Some(&repos),
+                None,
+            )
             .await
             .unwrap();
     }
