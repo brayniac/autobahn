@@ -2491,6 +2491,9 @@ impl Dispatcher {
         let _ = wt;
         // The checks that refuse a dispatch run before the worktree exists.
         let stdin_mode = !w.command.iter().any(|a| a.contains("{prompt}"));
+        if !stdin_mode {
+            warnings.push(prompt_in_argv_warning(worker));
+        }
         let (prompt, prompt_sources, delivered_memories, memory_arm, memory_fetch_status) =
             match group {
                 Some(g) => (
@@ -5036,6 +5039,20 @@ pub fn render_prompt_with_memories(
     }
     p.push_str(&fill(TPL_TAIL, &[("handoff_file", HANDOFF_FILE)]));
     p
+}
+
+/// The warning for a worker whose command puts the prompt in its arguments.
+/// Any process on the machine can read a process's arguments, and `pkill -f`
+/// matches them, so an agent's `pkill -f` on a phrase the dispatch prompt
+/// carries kills every worker started that way (AB-2359). Dispatch warns
+/// rather than refuses: an agent that cannot read its prompt from stdin can
+/// still run.
+pub fn prompt_in_argv_warning(worker: &str) -> String {
+    format!(
+        "worker {worker}'s command puts {{prompt}} in its arguments, where `ps` shows it \
+         and a `pkill -f` on any phrase in the prompt kills the worker; leave {{prompt}} \
+         out of the command so the prompt goes on stdin"
+    )
 }
 
 /// The program, its arguments, and whether the prompt goes to stdin.
