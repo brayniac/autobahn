@@ -48,6 +48,7 @@ pub mod sandbox_linux;
 pub mod service;
 pub mod shared_state;
 pub mod sibling_refs;
+pub mod submodule_stat;
 pub mod supervisor;
 pub mod tracker;
 

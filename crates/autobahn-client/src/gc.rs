@@ -444,7 +444,7 @@ pub const CACHEDIR_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc5
 
 /// Whether `path` is a regular file whose first line is
 /// [`CACHEDIR_SIGNATURE`].
-fn is_cachedir_tag(path: &Path) -> bool {
+pub(crate) fn is_cachedir_tag(path: &Path) -> bool {
     use std::io::Read;
     if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
         return false;
@@ -615,24 +615,36 @@ pub async fn ignored_cache_dirs(worktree: &Path) -> Vec<(PathBuf, String)> {
 /// cargo build directories not), or a commit reachable from HEAD and from
 /// no remote-tracking ref.
 ///
-/// Status sees changes inside a submodule: for a job whose spec has a
-/// sandbox, it runs under the job's profile; for one whose spec has none,
-/// as plain `git status` does. A tree with no spec gets the second, unless
-/// it is a sandboxed job's own clone: with no profile to run under, its
-/// status skips them ([`crate::git::JOB_TREE_SUBMODULE_CONFIG`], AB-87).
+/// For a job whose spec has no sandbox, status sees changes inside a
+/// submodule, as plain `git status` does. For one whose spec has a
+/// sandbox, status runs under the job's profile and skips them
+/// ([`crate::git::JOB_TREE_SUBMODULE_CONFIG`]), since looking inside starts
+/// git in the submodule with its config, where the worker can name a clean
+/// filter (AB-2362); each submodule that is checked out and may hold
+/// changes by [`crate::submodule_stat::may_hold_changes`], which runs no
+/// git, counts as one uncommitted change instead. A tree with no spec gets
+/// plain status, unless it is a sandboxed job's own clone: that gets the
+/// sandboxed check, run outside a profile, which it does not need, since
+/// it starts no git in a submodule.
 pub async fn unpushed_work(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Work {
-    let repo = match open_worktree(worktree).await {
+    let (repo, sandboxed) = match open_worktree(worktree).await {
         Ok(r) => match spec.and_then(|s| s.sandbox.as_ref()) {
-            Some(sb) => r.with_sandbox(sb).with_submodule_changes(),
-            None if spec.is_none() && crate::dispatch::is_own_clone(worktree) => r,
-            None => r.with_submodule_changes(),
+            Some(sb) => (r.with_sandbox(sb), true),
+            None if spec.is_none() && crate::dispatch::is_own_clone(worktree) => (r, true),
+            None => (r.with_submodule_changes(), false),
         },
         Err(e) => return Work::Unknown(format!("{e:#}")),
     };
-    let uncommitted = match worktree_status(&repo).await {
+    let mut uncommitted = match worktree_status(&repo).await {
         Ok(s) => s.uncommitted,
         Err(e) => return Work::Unknown(format!("{e:#}")),
     };
+    if sandboxed {
+        match changed_submodules(&repo).await {
+            Ok(n) => uncommitted += n,
+            Err(e) => return Work::Unknown(format!("{e:#}")),
+        }
+    }
     let unpushed = match repo
         .git(&["rev-list", "--count", "HEAD", "--not", "--remotes"])
         .await
@@ -651,6 +663,23 @@ pub async fn unpushed_work(worktree: &Path, spec: Option<&jobfiles::Spec>) -> Wo
             unpushed,
         }
     }
+}
+
+/// The number of submodules in `repo`'s index that are checked out and
+/// may hold changes inside their own files, found without running git in
+/// them ([`crate::submodule_stat`]).
+async fn changed_submodules(repo: &Repo) -> Result<usize> {
+    let mut paths = repo.gitlinks().await?;
+    paths.dedup();
+    let root = repo.root.clone();
+    tokio::task::spawn_blocking(move || {
+        paths
+            .iter()
+            .filter(|p| crate::submodule_stat::may_hold_changes(&root.join(p)))
+            .count()
+    })
+    .await
+    .context("checking submodules")
 }
 
 /// How long the sweep waits for `git ls-remote`.

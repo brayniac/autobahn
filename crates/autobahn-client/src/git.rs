@@ -317,12 +317,23 @@ impl Repo {
         if !self.hides_dirty_submodules() {
             return Ok(Vec::new());
         }
+        Ok(self
+            .gitlinks()
+            .await?
+            .into_iter()
+            .map(|path| format!(":(top,literal,exclude){path}"))
+            .collect())
+    }
+
+    /// The paths of the submodules (gitlinks) in the index. Reads the
+    /// index only; starts no git in a submodule.
+    pub(crate) async fn gitlinks(&self) -> Result<Vec<String>> {
         let out = self.git(&["ls-files", "--stage", "-z"]).await?;
         Ok(out
             .split('\0')
             .filter_map(|e| e.strip_prefix("160000 "))
             .filter_map(|e| e.split_once('\t'))
-            .map(|(_, path)| format!(":(top,literal,exclude){path}"))
+            .map(|(_, path)| path.to_string())
             .collect())
     }
 
