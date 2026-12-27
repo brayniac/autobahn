@@ -1469,14 +1469,24 @@ impl Dispatcher {
             let now = chrono::Utc::now().timestamp_millis();
             match self.budget.standing(sub_name, sub, now).await {
                 crate::budget::Standing::Spent { message } => {
-                    crate::leads::set_budget_notice(&self.state_dir, sub_name, Some(&message), now);
+                    crate::leads::set_budget_notice(
+                        &self.state_dir,
+                        sub_name,
+                        Some((crate::leads::BudgetState::Spent, &message)),
+                        now,
+                    );
                     prepared.warnings.push(format!(
                         "{message}; this job runs anyway and draws on the share \
                                        reserved for interactive use"
                     ));
                 }
                 crate::budget::Standing::Unknown { message } => {
-                    crate::leads::set_budget_notice(&self.state_dir, sub_name, Some(&message), now);
+                    crate::leads::set_budget_notice(
+                        &self.state_dir,
+                        sub_name,
+                        Some((crate::leads::BudgetState::Unknown, &message)),
+                        now,
+                    );
                 }
                 _ => crate::leads::set_budget_notice(&self.state_dir, sub_name, None, now),
             }

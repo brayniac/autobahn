@@ -8129,7 +8129,7 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
     assert!(
         notices()
             .iter()
-            .any(|n| n.kind == "budget-anthropic" && n.message.contains("spent")),
+            .any(|n| n.kind == "budget-anthropic-spent" && n.message.contains("spent")),
         "{:?}",
         notices()
     );

@@ -9034,8 +9034,8 @@ does not exist and the budget is unknown: automatic work is not paused
 there, and the notice says so. A worker that is subscription-billed but
 names no `[subscriptions]` entry is outside every budget; the key is
 explicit by design (other vendors' workers are subscription-billed too),
-and `autobahn-client leads` and `leads check` list such workers so the
-gap is visible.
+and, once any `[subscriptions]` entry exists, `autobahn-client leads`
+and `leads check` list such headless workers so the gap is visible.
 
 At or past the share (used percent at or above `automatic_share` × 100):
 

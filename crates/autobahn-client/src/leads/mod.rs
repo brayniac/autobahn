@@ -165,6 +165,23 @@ pub fn read_notices(state_dir: &Path) -> Vec<LeadNotice> {
 }
 
 fn set_notice(state_dir: &Path, project: &str, kind: &str, message: Option<&str>, now: i64) {
+    set_notice_inner(state_dir, project, kind, message, now, false);
+}
+
+/// `keep_since` is for a notice whose message moves while its condition
+/// holds (a budget notice carries the live usage percentage): a changed
+/// message then updates the text in place and keeps `since_ms`, which
+/// sessions' seen-markers key on, so the change does not tell every
+/// session again. Every other notice keeps the old behaviour: a new
+/// message is a new notice, with a fresh `since_ms` and a log line.
+fn set_notice_inner(
+    state_dir: &Path,
+    project: &str,
+    kind: &str,
+    message: Option<&str>,
+    now: i64,
+    keep_since: bool,
+) {
     let name = if project.is_empty() {
         format!("{kind}.json")
     } else {
@@ -182,12 +199,11 @@ fn set_notice(state_dir: &Path, project: &str, kind: &str, message: Option<&str>
             if old.as_ref().is_some_and(|o| o.message == m) {
                 return;
             }
-            // While a notice of this kind holds, a changed message (a
-            // budget notice carries the live percentage) updates the text
-            // in place and keeps since_ms: sessions' seen-markers key on
-            // it, so a new since_ms would tell every session again.
-            let since_ms = old.as_ref().map(|o| o.since_ms).unwrap_or(now);
-            if old.is_none() {
+            let since_ms = match &old {
+                Some(o) if keep_since => o.since_ms,
+                _ => now,
+            };
+            if old.is_none() || !keep_since {
                 tracing::warn!(
                     "leads{}: {m}",
                     if project.is_empty() {
@@ -210,12 +226,50 @@ fn set_notice(state_dir: &Path, project: &str, kind: &str, message: Option<&str>
     }
 }
 
+/// A budget notice's state: the two are different notices (different
+/// kinds, so different seen-marker keys), because a session told
+/// "unreadable, not paused" must be told again when the share turns out
+/// to be spent.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum BudgetState {
+    Spent,
+    Unknown,
+}
+
 /// The automatic-work budget notice for subscription `name` (AB-2514),
 /// written by the leads loop and by `dispatch`: set while the share is
-/// spent or the usage unreadable, cleared by any evaluation that finds it
-/// under.
-pub(crate) fn set_budget_notice(state_dir: &Path, name: &str, message: Option<&str>, now: i64) {
-    set_notice(state_dir, "", &format!("budget-{name}"), message, now);
+/// spent (`BudgetState::Spent`) or the usage unreadable
+/// (`BudgetState::Unknown`), cleared by any evaluation that finds it
+/// under. Within one state the message may move (the live percentage);
+/// the notice's `since_ms` holds, so sessions are not told again.
+pub(crate) fn set_budget_notice(
+    state_dir: &Path,
+    name: &str,
+    state: Option<(BudgetState, &str)>,
+    now: i64,
+) {
+    let kind = |s: BudgetState| {
+        let suffix = match s {
+            BudgetState::Spent => "spent",
+            BudgetState::Unknown => "unknown",
+        };
+        format!("budget-{name}-{suffix}")
+    };
+    match state {
+        None => {
+            for s in [BudgetState::Spent, BudgetState::Unknown] {
+                set_notice(state_dir, "", &kind(s), None, now);
+            }
+        }
+        Some((s, message)) => {
+            let other = match s {
+                BudgetState::Spent => BudgetState::Unknown,
+                BudgetState::Unknown => BudgetState::Spent,
+            };
+            set_notice(state_dir, "", &kind(other), None, now);
+            set_notice_inner(state_dir, "", &kind(s), Some(message), now, true);
+        }
+    }
 }
 
 /// Remove the scrollback logs older than `retention` (the job-directory
@@ -410,11 +464,21 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             None => None,
             Some((name, sub)) => match self.budget.standing(name, sub, now).await {
                 crate::budget::Standing::Spent { message } => {
-                    set_budget_notice(&self.state_dir, name, Some(&message), now);
+                    set_budget_notice(
+                        &self.state_dir,
+                        name,
+                        Some((BudgetState::Spent, &message)),
+                        now,
+                    );
                     Some(message)
                 }
                 crate::budget::Standing::Unknown { message } => {
-                    set_budget_notice(&self.state_dir, name, Some(&message), now);
+                    set_budget_notice(
+                        &self.state_dir,
+                        name,
+                        Some((BudgetState::Unknown, &message)),
+                        now,
+                    );
                     None
                 }
                 _ => {

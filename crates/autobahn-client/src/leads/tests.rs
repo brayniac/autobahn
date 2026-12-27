@@ -680,7 +680,7 @@ async fn a_spent_budget_stops_launches_with_a_notice_and_under_it_launches() {
     let n = read_notices(w.tmp.path());
     assert!(
         n.iter()
-            .any(|n| n.kind == "budget-anthropic" && n.message.contains("spent")),
+            .any(|n| n.kind == "budget-anthropic-spent" && n.message.contains("spent")),
         "{n:?}"
     );
     // Under the share: the launch proceeds and the notice clears. The
@@ -694,27 +694,39 @@ async fn a_spent_budget_stops_launches_with_a_notice_and_under_it_launches() {
 
 /// The budget notice's message carries the live percentage, which moves
 /// between readings. Sessions' seen-markers key on since_ms, so it must
-/// hold while the notice does; a new since_ms per reading would tell every
-/// session again about every 5 minutes for the rest of the week.
+/// hold while the notice's state does; a new since_ms per reading would
+/// tell every session again about every 5 minutes for the rest of the
+/// week. A change of state (unreadable to spent, or back) is a different
+/// notice: a session told "unreadable, not paused" must be told that
+/// automatic work has now stopped.
 #[tokio::test]
 async fn a_budget_notices_since_holds_while_the_usage_moves() {
     let w = World::new();
     let mut lp = w.lp();
     let reading = serve_usage(&mut lp);
     let c = cfg(AB_BUDGET);
+    // No reading yet: the unknown notice, under its own kind.
+    lp.round(&c).await;
+    let unknown = read_notices(w.tmp.path());
+    assert_eq!(unknown.len(), 1, "{unknown:?}");
+    assert_eq!(unknown[0].kind, "budget-anthropic-unknown", "{unknown:?}");
+    // The usage becomes readable and spent: a different notice (a session
+    // told "unreadable, not paused" must be told that automatic work has
+    // now stopped), so a new kind and a fresh since_ms, and the unknown
+    // notice is gone.
     set_usage(&reading, 50.0, None);
+    w.clock
+        .advance(crate::budget::CACHE_TTL.as_millis() as i64 + MIN);
     lp.round(&c).await;
     let first = read_notices(w.tmp.path());
     assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0].kind, "budget-anthropic-spent", "{first:?}");
     assert!(first[0].message.contains("50.0%"), "{first:?}");
-    // A new reading past the cache TTL changes the message's percentage
-    // (and an unreadable one changes the kindred Unknown text): the file
-    // updates, since_ms does not.
-    for (pct, step) in [(50.3, true), (77.7, false)] {
-        if step {
-            w.clock
-                .advance(crate::budget::CACHE_TTL.as_millis() as i64 + MIN);
-        }
+    assert!(first[0].since_ms > unknown[0].since_ms, "{first:?}");
+    // A new reading past the cache TTL changes the message's percentage:
+    // the file updates, since_ms does not, so sessions' seen-markers (they
+    // key on since_ms) do not tell every session again.
+    for pct in [50.3, 77.7] {
         set_usage(&reading, pct, None);
         w.clock
             .advance(crate::budget::CACHE_TTL.as_millis() as i64 + MIN);
@@ -744,7 +756,7 @@ async fn a_spent_budget_never_winds_a_running_lead_down() {
     assert!(
         read_notices(w.tmp.path())
             .iter()
-            .any(|n| n.kind == "budget-anthropic")
+            .any(|n| n.kind == "budget-anthropic-spent")
     );
 }
 
@@ -799,6 +811,25 @@ async fn share_zero_pauses_without_a_reading_and_share_one_never_pauses() {
     assert!(w.mux.exists("AB"));
 }
 
+/// `leads list`/`leads check` name the headless subscription-billed
+/// workers outside every budget — only once a `[subscriptions]` entry
+/// exists, and not interactive (headless = false) workers.
+#[test]
+fn unbudgeted_workers_are_listed_once_a_subscription_exists() {
+    const W: &str = "[workers.covered]\nagent = \"a\"\nmodel = \"m\"\nbilling = \"subscription\"\n\
+        headless = true\ncommand = [\"x\"]\nsubscription = \"anthropic\"\n\
+        [workers.stray]\nagent = \"a\"\nmodel = \"m\"\nbilling = \"subscription\"\n\
+        headless = true\ncommand = [\"x\"]\n\
+        [workers.attended]\nagent = \"a\"\nmodel = \"m\"\nbilling = \"subscription\"\n\
+        headless = false\ncommand = [\"x\"]\n\
+        [workers.api]\nagent = \"a\"\nmodel = \"m\"\nbilling = \"api\"\n\
+        headless = true\ncommand = [\"x\"]\n";
+    let line = super::cli::unbudgeted_line(&cfg(&format!("{W}{AB_BUDGET}"))).unwrap();
+    assert!(line.contains(": stray\n"), "{line}");
+    let none = super::cli::unbudgeted_line(&cfg(&W.replace("subscription = \"anthropic\"\n", "")));
+    assert_eq!(none, None);
+}
+
 #[tokio::test]
 async fn an_unreadable_budget_is_a_notice_and_no_pause() {
     let w = World::new();
@@ -812,8 +843,9 @@ async fn an_unreadable_budget_is_a_notice_and_no_pause() {
     assert!(w.mux.exists("AB"));
     let n = read_notices(w.tmp.path());
     assert!(
-        n.iter()
-            .any(|n| n.kind == "budget-anthropic" && n.message.contains("could not be read")),
+        n.iter().any(
+            |n| n.kind == "budget-anthropic-unknown" && n.message.contains("could not be read")
+        ),
         "{n:?}"
     );
 }

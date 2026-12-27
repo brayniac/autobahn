@@ -294,16 +294,23 @@ async fn budget_line(cfg: &Config) -> Option<String> {
     })
 }
 
-/// The subscription-billed workers that name no `[subscriptions]` entry and
-/// are therefore outside every budget (AB-2514): the key is explicit by
-/// design (other vendors' workers are subscription-billed too), so the gap
-/// is shown rather than guessed closed.
-fn unbudgeted_line(cfg: &Config) -> Option<String> {
+/// The headless subscription-billed workers that name no `[subscriptions]`
+/// entry and are therefore outside every budget (AB-2514): the key is
+/// explicit by design (other vendors' workers are subscription-billed
+/// too), so the gap is shown rather than guessed closed. Nothing is shown
+/// while no `[subscriptions]` entry exists: the owner has not adopted the
+/// budget, so there is no budget to be outside of.
+pub(crate) fn unbudgeted_line(cfg: &Config) -> Option<String> {
+    if cfg.subscriptions.is_empty() {
+        return None;
+    }
     let mut names: Vec<&str> = cfg
         .workers
         .iter()
         .filter(|(_, w)| {
-            w.billing == crate::config::Billing::Subscription && w.subscription.is_none()
+            w.headless
+                && w.billing == crate::config::Billing::Subscription
+                && w.subscription.is_none()
         })
         .map(|(n, _)| n.as_str())
         .collect();

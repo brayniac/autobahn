@@ -40,7 +40,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 /// Environment variables that switch an agent CLI to per-token API billing
@@ -197,7 +197,9 @@ pub struct SubscriptionConfig {
     /// pauses it.
     pub automatic_share: Option<f64>,
     /// The agent CLI's OAuth credentials file, whose access token reads the
-    /// account's usage. Default `~/.claude/.credentials.json`.
+    /// account's usage. A leading `~/` expands against HOME. Default
+    /// `$CLAUDE_CONFIG_DIR/.credentials.json` when that variable is set,
+    /// else `~/.claude/.credentials.json`.
     pub credentials: Option<PathBuf>,
     /// The usage endpoint. Default [`crate::budget::USAGE_URL`], the OAuth
     /// endpoint behind Claude Code's `/usage` display.
@@ -1209,16 +1211,23 @@ impl Config {
             }
             // The usage request carries the account's OAuth token as a
             // bearer header; a plain-http URL would send it in clear text.
-            // Loopback is allowed so tests can run a local endpoint.
+            // Loopback is allowed so tests can run a local endpoint. Parse
+            // the URL rather than match prefixes: in
+            // "http://localhost:x@evil.example/" the host is evil.example,
+            // the text before the "@" is userinfo.
             if let Some(url) = &s.usage_url {
-                let https = url.starts_with("https://");
-                let loopback = ["http://127.0.0.1", "http://[::1]", "http://localhost"]
-                    .iter()
-                    .any(|p| {
-                        url.strip_prefix(p)
-                            .is_some_and(|r| r.is_empty() || r.starts_with([':', '/']))
-                    });
-                if !https && !loopback {
+                let parsed = url::Url::parse(url)
+                    .map_err(|e| anyhow!("subscriptions.{name}: usage_url: {e}"))?;
+                if !parsed.username().is_empty() || parsed.password().is_some() {
+                    bail!("subscriptions.{name}: usage_url must not carry userinfo");
+                }
+                let loopback = match parsed.host() {
+                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                    Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+                    None => false,
+                };
+                if !(parsed.scheme() == "https" || (parsed.scheme() == "http" && loopback)) {
                     bail!(
                         "subscriptions.{name}: usage_url must use https (the request \
                          carries the account's OAuth token); plain http is allowed only \
@@ -1628,6 +1637,19 @@ mod tests {
         // A non-loopback host that merely starts with a loopback prefix.
         let e = err("[subscriptions.a]\nusage_url = \"http://localhost.evil.example/\"\n");
         assert!(e.contains("https"), "{e}");
+        // Userinfo: in "http://localhost:x@evil.example/" the host is
+        // evil.example ("localhost:x" is userinfo), and the token would go
+        // to it over plain http. Refused in every scheme.
+        for bad in [
+            "http://localhost:x@evil.example/",
+            "http://localhost:x@127.0.0.2:7999/",
+            "https://u:p@api.example/usage",
+        ] {
+            let e = err(&format!("[subscriptions.a]\nusage_url = \"{bad}\"\n"));
+            assert!(e.contains("userinfo"), "{bad}: {e}");
+        }
+        let e = err("[subscriptions.a]\nusage_url = \"not a url\"\n");
+        assert!(e.contains("usage_url"), "{e}");
     }
 
     #[test]

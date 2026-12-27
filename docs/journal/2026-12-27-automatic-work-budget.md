@@ -65,7 +65,8 @@ attribution, multi-machine consistent for free.
   proceeds (owner decision: warn, not refuse).
 
 Docs: docs/design.md "The automatic-work budget (AB-2514)"; the tracker
-doc `design/lead-sessions-in-tmux` sections 8 and 11 updated to version 9
+doc `design/lead-sessions-in-tmux` sections 8 and 11 updated to version 9,
+then version 10 with the review's wording fixes
 (the 2026-12-27 owner decision; Q4's token default marked superseded).
 
 ## Decisions
@@ -148,7 +149,7 @@ applied the fixes on the branch:
 The review's remaining notes (budget notices can outlive a removed
 `[leads]` subscription, failed reads are retried every round, no test
 pins the service sharing the dispatcher's budget cache) are follow-up
-work, filed on the tracker.
+work, filed as AB-3080.
 
 ## Left to do
 
@@ -157,5 +158,5 @@ work, filed on the tracker.
   here is shaped for it.
 - The share may be adjusted up once everything is fully automated (owner
   note on AB-2514).
-- The follow-up task from the review (stale budget notices, failed-read
-  retry pacing, the shared-cache test).
+- AB-3080, the follow-up task from the review (stale budget notices,
+  failed-read retry pacing, the shared-cache test).
