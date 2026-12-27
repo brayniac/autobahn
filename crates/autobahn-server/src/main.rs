@@ -211,6 +211,17 @@ enum Cmd {
             value_parser = parse_notify_payload
         )]
         notify_payload: PayloadMode,
+        /// Minutes a project with lead.enabled may need a lead, with no
+        /// lead lease held and no capable client alive, before the server
+        /// raises its no-capable-client alert (inbox and lead_alert
+        /// notification).
+        #[arg(
+            long = "no-lead-alert-minutes",
+            env = "AUTOBAHN_NO_LEAD_ALERT_MINUTES",
+            default_value_t = autobahn_server::service::clients::DEFAULT_NO_LEAD_ALERT_MINUTES,
+            value_parser = clap::value_parser!(i64).range(1..=10080)
+        )]
+        no_lead_alert_minutes: i64,
     },
     /// Create a user.
     UserAdd {
@@ -688,6 +699,7 @@ async fn main() -> anyhow::Result<()> {
             notify_url,
             public_url,
             notify_payload,
+            no_lead_alert_minutes,
         } => {
             let notify = notify_config(notify_command, notify_url, public_url, notify_payload)?;
             match (&notify.command, &notify.url) {
@@ -719,6 +731,20 @@ async fn main() -> anyhow::Result<()> {
                         Ok(0) => {}
                         Ok(n) => tracing::info!(cleared = n, "expired lead leases"),
                         Err(e) => tracing::error!(error = %e, "lead lease sweep failed"),
+                    }
+                    match sweeper.sweep_stale_clients().await {
+                        Ok(0) => {}
+                        Ok(n) => tracing::info!(deleted = n, "clients unseen for 30 days"),
+                        Err(e) => tracing::error!(error = %e, "client sweep failed"),
+                    }
+                    // Before the drain, so a new alert's notification goes
+                    // out in the same pass.
+                    match sweeper.check_lead_alerts(no_lead_alert_minutes).await {
+                        Ok(r) if r.raised + r.cleared > 0 => {
+                            tracing::info!(raised = r.raised, cleared = r.cleared, "lead alerts")
+                        }
+                        Ok(_) => {}
+                        Err(e) => tracing::error!(error = %e, "lead alert check failed"),
                     }
                     match autobahn_server::notify::drain(&sweeper, &notify).await {
                         Ok(r) if r.unsent > 0 => {

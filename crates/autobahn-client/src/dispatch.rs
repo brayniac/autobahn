@@ -2491,6 +2491,9 @@ impl Dispatcher {
         let _ = wt;
         // The checks that refuse a dispatch run before the worktree exists.
         let stdin_mode = !w.command.iter().any(|a| a.contains("{prompt}"));
+        if !stdin_mode {
+            warnings.push(prompt_in_argv_warning(worker));
+        }
         let (prompt, prompt_sources, delivered_memories, memory_arm, memory_fetch_status) =
             match group {
                 Some(g) => (
@@ -4815,7 +4818,10 @@ const TPL_TAIL: &str = "You are in a git worktree on a branch of your own. Commi
      instructions say to share one; other jobs build there from other commits.\n\n\
      Do not start an inference server on this machine (llama-server, vLLM, ollama, \
      mlx_lm.server or any other). If the task needs a model, use the gateway at \
-     `$AUTOBAHN_GATEWAY_URL` when it is set.\n";
+     `$AUTOBAHN_GATEWAY_URL` when it is set.\n\n\
+     Do not use `pkill -f` or `killall`: other jobs' workers and builds run on this \
+     machine, and a pattern or a program name can match them. Stop only the processes \
+     you started, by their process ids.\n";
 
 // Added after the task's text (and handoff) for a task labelled
 // `experiment`, followed by the experiment skill.
@@ -5038,6 +5044,20 @@ pub fn render_prompt_with_memories(
     p
 }
 
+/// The warning for a worker whose command puts the prompt in its arguments.
+/// Any process on the machine can read a process's arguments, and `pkill -f`
+/// matches them, so an agent's `pkill -f` on a phrase the dispatch prompt
+/// carries kills every worker started that way (AB-2359). Dispatch warns
+/// rather than refuses: an agent that cannot read its prompt from stdin can
+/// still run.
+pub fn prompt_in_argv_warning(worker: &str) -> String {
+    format!(
+        "worker {worker}'s command puts {{prompt}} in its arguments, where `ps` shows it \
+         and a `pkill -f` on any phrase in the prompt kills the worker; leave {{prompt}} \
+         out of the command so the prompt goes on stdin"
+    )
+}
+
 /// The program, its arguments, and whether the prompt goes to stdin.
 /// `{prompt}` is replaced last, so placeholder text inside the prompt is
 /// left alone.
@@ -5248,6 +5268,17 @@ mod tests {
         );
     }
 
+    /// AB-2359: the prompt forbids `pkill -f` and `killall`, which killed
+    /// other jobs' workers whose arguments held their prompts.
+    #[test]
+    fn prompt_forbids_pkill_and_killall() {
+        let p = render_prompt("WEB-1", &serde_json::json!({"title": "t"}), None);
+        assert!(
+            p.contains("Do not use `pkill -f` or `killall`: other jobs' workers and builds run on this machine, and a pattern or a program name can match them. Stop only the processes you started, by their process ids."),
+            "{p}"
+        );
+    }
+
     /// AB-80: the prompt forbids starting an inference server, and the
     /// template version is not the one from before that line.
     #[test]
@@ -5274,7 +5305,7 @@ mod tests {
         );
         assert_eq!(
             v,
-            "cd3008f13d5f660b0b7b27bbfe55bdfbc2ed38842ea21be4acdd4406b16a592f"
+            "fee9054ad5ef848cc04d5dd0818c0b830962ecfe04e67d16b18ec72e013a8698"
         );
     }
 

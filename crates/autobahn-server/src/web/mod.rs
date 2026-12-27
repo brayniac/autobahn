@@ -1097,9 +1097,48 @@ async fn project_data(
         }
     });
     let usage::ProjectUsageData { usage, heatmaps } = usage_data;
-    let lead = lead_row(svc, &v, &p.key, svc.clock().now()).await?;
+    let now = svc.clock().now();
+    let lead = lead_row(svc, &v, &p.key, now).await?;
+    let clients = svc
+        .list_clients(&v, &p.key)
+        .await?
+        .into_iter()
+        .map(|c| {
+            let missing: Vec<String> = p
+                .lead
+                .requires
+                .iter()
+                .filter(|r| !c.tags.contains(r))
+                .cloned()
+                .collect();
+            app::ClientRowView {
+                capable: missing.is_empty(),
+                missing,
+                facts: c
+                    .facts
+                    .iter()
+                    .map(|(k, v)| match v {
+                        serde_json::Value::String(s) => format!("{k}: {s}"),
+                        v => format!("{k}: {v}"),
+                    })
+                    .collect(),
+                last_seen: ts::fmt(c.last_seen),
+                last_seen_age: rel_age(now, c.last_seen),
+                id: c.id,
+                display: c.display,
+                owner: c.owner,
+                version: c.version,
+                tags: c.tags,
+                alive: c.alive,
+            }
+        })
+        .collect();
     Ok(app::ProjectData {
         lead,
+        lead_enabled: p.lead.enabled,
+        lead_requires: p.lead.requires.clone(),
+        lead_allow_merge: p.lead.allow_merge,
+        clients,
         key: p.key,
         name: p.name,
         customer: p.customer,
@@ -1321,7 +1360,21 @@ async fn inbox_data(svc: &Service, ui: &Ui) -> Result<app::InboxData, Error> {
         })
         .collect();
     let leads = lead_rows(svc, &v, &hidden, now).await?;
+    let alerts = svc
+        .lead_alerts(&v, None, false)
+        .await?
+        .into_iter()
+        .filter(|a| !hidden.has(&a.project))
+        .map(|a| app::InboxAlert {
+            href: format!("/p/{}", a.project),
+            project: a.project,
+            text: a.text,
+            raised: ts::fmt(a.raised_at),
+            raised_age: rel_age(now, a.raised_at),
+        })
+        .collect();
     Ok(app::InboxData {
+        alerts,
         leads,
         questions,
         unstructured,

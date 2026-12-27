@@ -319,7 +319,7 @@ async fn samples_and_the_projects_repository() {
     assert!(format!("{e:#}").contains("repo_url"), "{e:#}");
     let url = s.remote.display().to_string();
     s.svc
-        .update_project(&s.admin, "WEB", None, None, None, Some(&url), None)
+        .update_project(&s.admin, "WEB", None, None, None, Some(&url), None, None)
         .await
         .unwrap();
     let v = d.dispatch_group(&lead, "WEB-1", &s.repo, a).await.unwrap();

@@ -66,6 +66,15 @@ To compare several workers (or several samples of one worker) on the same
 task from one base commit and one prompt, follow section 3 (Attempt groups)
 instead of single-worker `dispatch` and `pickup`.
 
+## Stopping a process
+
+Do not use `pkill -f` or `killall`. Other jobs' workers and builds run on
+this machine, and a pattern or a program name can match them: a worker
+whose command puts `{prompt}` in its arguments carries its whole prompt
+there, so `pkill -f "autobahn/pre-handoff"` meant for your own gate run
+kills every such worker (AB-2359). Stop only the processes you started, by
+the process ids you started them with, or with `cancel_job` for a job.
+
 ## 1. Dispatch
 
 A headless worker suits a task that is well specified and checkable: the

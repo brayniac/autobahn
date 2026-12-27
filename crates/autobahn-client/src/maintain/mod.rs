@@ -335,6 +335,8 @@ pub fn triage_worker_problems(w: &WorkerConfig, server: &str) -> Vec<String> {
     // Every other argument must be a value of the flag before it, or
     // `{prompt}` as the last argument. Anything else is a positional
     // argument claude could read as a subcommand (`claude plugin install`).
+    // A command with no `{prompt}` passes: its prompt goes on stdin, which
+    // the README's triage command does (AB-2359).
     const ONE_VALUE: &[&str] = &[
         "--permission-mode",
         "--setting-sources",

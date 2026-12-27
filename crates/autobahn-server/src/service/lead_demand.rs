@@ -33,8 +33,10 @@
 //! `group_decision`), other blocked tasks, open owner questions, and ready
 //! tasks not named in "Next dispatches" (adopted Q3 (a)).
 //!
-//! AB-2531 adds `settings`, `capable` and `missing` to the response, and
-//! makes `client` refresh the client's `last_seen`.
+//! With `client`, the call moves that client's `last_seen` (when a token
+//! of the person who registered it calls) and returns `capable` and
+//! `missing` for it against the project's `lead.requires` (AB-2531). Every
+//! response carries the project's lead `settings`.
 
 use std::collections::BTreeMap;
 
@@ -42,12 +44,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sqlx::SqliteConnection;
 
+use super::clients::{Capability, capability, lead_settings};
 use super::leads::{LeadEnd, LeadLease, LeadRelease, normalize_client};
 use super::projects::ProjectRef;
 use super::questions::OwnerQuestion;
 use super::{OPEN_FLAG, Service};
 use crate::error::{Error, Result};
-use crate::model::{Actor, ts};
+use crate::model::{Actor, LeadSettings, ts};
 use autobahn_types::experiment::{is_experiment_id, parked_experiments};
 use autobahn_types::markdown::section;
 
@@ -74,8 +77,8 @@ const MAX_NAMED_TASKS: usize = 100;
 /// What the caller adds to a `lead_demand` call, after the project.
 #[derive(Debug, Default, Clone, Deserialize, JsonSchema)]
 pub struct LeadDemandQuery {
-    /// The calling autobahn-client's registry id. Checked for form only
-    /// until the client registry exists (AB-2531).
+    /// The calling autobahn-client's registry id (register_client). Moves
+    /// its last_seen, and the response says whether it is capable.
     #[serde(default)]
     pub client: Option<String>,
     /// Count open research flags as demand: the project opts in with
@@ -145,6 +148,18 @@ pub struct LeadDemand {
     /// yet applied, oldest first. The client acts on each answer and marks
     /// it with apply_answer. Empty without client.
     pub client_questions: Vec<OwnerQuestion>,
+    /// The project's lead settings: enabled, requires, allow_merge.
+    pub settings: LeadSettings,
+    /// Only with client: whether that client may lead the project now (the
+    /// project is in its lead_projects, it has every required tag, and it
+    /// is alive). False without client.
+    pub capable: bool,
+    /// Only with client: the required tags it lacks. Empty without client.
+    pub missing: Vec<String>,
+    /// Why the client is not capable, when it is not; absent without
+    /// client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capable_note: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -299,10 +314,18 @@ impl Service {
         let client = normalize_client(q.client.as_deref())?;
         let finished = finished_map(&q.finished_experiments)?;
         let p = self.resolve_project(actor, project).await?;
+        if let Some(c) = &client {
+            self.touch_client(actor, c).await?;
+        }
         let status = self.lead_lease(actor, &p.key, None).await?;
         let now = self.clock.now();
         let mut reasons = Vec::new();
         let mut conn = self.pool.acquire().await?;
+        let settings = lead_settings(&mut conn, &p.id).await?;
+        let cap = match &client {
+            Some(c) => capability(&mut conn, actor, &p, c, now).await?,
+            None => Capability::default(),
+        };
 
         let sql = format!(
             "SELECT {REF} AS task, NULL AS group_id, t.updated_at AS since, NULL AS body \
@@ -454,6 +477,10 @@ impl Service {
             expired_lease: status.expired_lease,
             last_end: status.last_end,
             client_questions,
+            settings,
+            capable: cap.capable,
+            missing: cap.missing,
+            capable_note: cap.note,
         })
     }
 }

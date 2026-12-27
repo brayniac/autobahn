@@ -4005,6 +4005,7 @@ async fn a_queued_job_is_refused_when_its_remote_url_changed_before_spawn() {
             None,
             Some(s.remote.to_str().unwrap()),
             None,
+            None,
         )
         .await
         .unwrap();

@@ -172,6 +172,24 @@ fn the_maintain_skill_states_the_forbidden_actions() {
     assert!(autobahn_client::maintain::SKILL.contains("## Forbidden actions"));
 }
 
+/// The lead skills say not to use `pkill -f` or `killall`, which killed
+/// other jobs' workers whose arguments held their prompts (AB-2359).
+#[test]
+fn the_lead_skills_forbid_pkill_and_killall() {
+    for (name, skill) in [
+        ("delegate", DELEGATE),
+        ("lead-resume", LEAD_RESUME),
+        ("lead-suspend", LEAD_SUSPEND),
+    ] {
+        let text = collapse_ws(skill);
+        assert!(
+            text.contains("Do not use `pkill -f` or `killall`"),
+            "{name} does not forbid pkill -f and killall"
+        );
+        assert!(text.contains("process id"), "{name}: stop by process id");
+    }
+}
+
 const EXPERIMENT: &str =
     include_str!("../../../plugins/autobahn-skills/skills/experiment/SKILL.md");
 const METHOD_REVIEW: &str =

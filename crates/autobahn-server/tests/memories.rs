@@ -708,7 +708,7 @@ async fn customers_sharing_a_repository_can_name_it_and_do_not_share_memories() 
     let shared = ["upstream-org/allocator".to_string()];
     for key in ["NW", "CT"] {
         w.svc
-            .update_project(&w.alice, key, None, None, None, None, Some(&shared))
+            .update_project(&w.alice, key, None, None, None, None, Some(&shared), None)
             .await
             .unwrap();
     }
