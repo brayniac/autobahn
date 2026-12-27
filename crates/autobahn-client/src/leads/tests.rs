@@ -635,6 +635,156 @@ async fn unsandboxed_workers_refuse_launches_unless_opted_in() {
     assert!(read_notices(w.tmp.path()).is_empty());
 }
 
+/// `[leads]` on subscription "anthropic", whose budget the fake serves.
+const AB_BUDGET: &str = "[leads]\nenabled = true\nsubscription = \"anthropic\"\n\
+    [leads.projects.AB]\nrepo = \"/src/ab\"\n[subscriptions.anthropic]\n";
+
+/// A budget whose provider serves whatever `reading` holds (`None` fails
+/// the read), on `lp`.
+fn serve_usage(lp: &mut L<'_>) -> Arc<Mutex<Option<crate::budget::Reading>>> {
+    use anyhow::Context as _;
+    let reading: Arc<Mutex<Option<crate::budget::Reading>>> = Arc::new(Mutex::new(None));
+    let r = reading.clone();
+    lp.budget = crate::budget::Budget::with_fake(Some(crate::budget::FakeUsage(Arc::new(
+        move |_, _| r.lock().unwrap().clone().context("no reading"),
+    ))));
+    reading
+}
+
+fn set_usage(
+    reading: &Arc<Mutex<Option<crate::budget::Reading>>>,
+    used_percent: f64,
+    resets_at_ms: Option<i64>,
+) {
+    *reading.lock().unwrap() = Some(crate::budget::Reading {
+        used_percent,
+        resets_at_ms,
+    });
+}
+
+#[tokio::test]
+async fn a_spent_budget_stops_launches_with_a_notice_and_under_it_launches() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    // At the share (default 0.5): no launch, a notice.
+    set_usage(&reading, 50.0, None);
+    let c = cfg(AB_BUDGET);
+    w.demand("AB", 20 * MIN);
+    for _ in 0..3 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(!w.mux.exists("AB"));
+    let n = read_notices(w.tmp.path());
+    assert!(
+        n.iter()
+            .any(|n| n.kind == "budget-anthropic" && n.message.contains("spent")),
+        "{n:?}"
+    );
+    // Under the share: the launch proceeds and the notice clears. The
+    // cached reading serves for CACHE_TTL, so step past it.
+    set_usage(&reading, 49.9, None);
+    w.clock
+        .advance(crate::budget::CACHE_TTL.as_millis() as i64);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+    assert!(read_notices(w.tmp.path()).is_empty());
+}
+
+#[tokio::test]
+async fn a_spent_budget_never_winds_a_running_lead_down() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    set_usage(&reading, 10.0, None);
+    let c = cfg(AB_BUDGET);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    set_usage(&reading, 99.0, None);
+    w.clock
+        .advance(crate::budget::CACHE_TTL.as_millis() as i64);
+    lp.round(&c).await;
+    let cur = w.pd("AB").current().unwrap();
+    assert!(cur.ended.is_none() && cur.wind_down.is_none());
+    assert!(w.mux.typed("AB").is_empty());
+    assert!(
+        read_notices(w.tmp.path())
+            .iter()
+            .any(|n| n.kind == "budget-anthropic")
+    );
+}
+
+#[tokio::test]
+async fn the_budget_frees_at_the_weekly_reset() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    set_usage(&reading, 80.0, Some(w.clock.now() + 30 * MIN));
+    let c = cfg(AB_BUDGET);
+    w.demand("AB", 20 * MIN);
+    for _ in 0..3 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(!w.mux.exists("AB"));
+    // Past the window's reset, the same stale reading no longer pauses.
+    w.clock.advance(27 * MIN);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+    assert!(read_notices(w.tmp.path()).is_empty());
+}
+
+#[tokio::test]
+async fn share_zero_pauses_without_a_reading_and_share_one_never_pauses() {
+    let w = World::new();
+    let mut lp = w.lp();
+    serve_usage(&mut lp); // The read always fails.
+    let zero = cfg(&AB_BUDGET.replace(
+        "[subscriptions.anthropic]\n",
+        "[subscriptions.anthropic]\nautomatic_share = 0.0\n",
+    ));
+    w.demand("AB", 20 * MIN);
+    for _ in 0..3 {
+        lp.round(&zero).await;
+        w.clock.advance(MIN);
+    }
+    assert!(!w.mux.exists("AB"));
+
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    set_usage(&reading, 100.0, None);
+    let one = cfg(&AB_BUDGET.replace(
+        "[subscriptions.anthropic]\n",
+        "[subscriptions.anthropic]\nautomatic_share = 1.0\n",
+    ));
+    w.demand("AB", 20 * MIN);
+    lp.round(&one).await;
+    w.clock.advance(MIN);
+    lp.round(&one).await;
+    assert!(w.mux.exists("AB"));
+}
+
+#[tokio::test]
+async fn an_unreadable_budget_is_a_notice_and_no_pause() {
+    let w = World::new();
+    let mut lp = w.lp();
+    serve_usage(&mut lp); // No reading: every read fails.
+    let c = cfg(AB_BUDGET);
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.mux.exists("AB"));
+    let n = read_notices(w.tmp.path());
+    assert!(
+        n.iter()
+            .any(|n| n.kind == "budget-anthropic" && n.message.contains("could not be read")),
+        "{n:?}"
+    );
+}
+
 #[tokio::test]
 async fn no_tmux_is_a_notice_and_no_launch() {
     let w = World::with_mux(FakeMux {

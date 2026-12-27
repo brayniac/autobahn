@@ -203,6 +203,14 @@ fn set_notice(state_dir: &Path, project: &str, kind: &str, message: Option<&str>
     }
 }
 
+/// The automatic-work budget notice for subscription `name` (AB-2514),
+/// written by the leads loop and by `dispatch`: set while the share is
+/// spent or the usage unreadable, cleared by any evaluation that finds it
+/// under.
+pub(crate) fn set_budget_notice(state_dir: &Path, name: &str, message: Option<&str>, now: i64) {
+    set_notice(state_dir, "", &format!("budget-{name}"), message, now);
+}
+
 /// Remove the scrollback logs older than `retention` (the job-directory
 /// sweep's retention). Returns how many were removed.
 pub fn sweep_logs(state_dir: &Path, retention: Duration) -> usize {
@@ -282,6 +290,9 @@ pub struct Loop<S, M, C> {
     pub server: S,
     pub mux: M,
     pub clock: C,
+    /// The automatic-work budget (AB-2514); the service passes the
+    /// dispatcher's, so the two share usage readings.
+    pub budget: crate::budget::Budget,
     pub state_dir: PathBuf,
     /// The client's registry id.
     pub client: String,
@@ -331,6 +342,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             server,
             mux,
             clock,
+            budget: crate::budget::Budget::new(),
             state_dir,
             client,
             display,
@@ -383,6 +395,27 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         refusal = refusal.or(sock_msg);
 
         self.register(cfg, now).await;
+
+        // The automatic-work budget (AB-2514): at or past the automatic
+        // share of the subscription's weekly quota, no launch. A running
+        // lead is never wound down for it; the idle rule ends it.
+        let over_budget = match cfg.lead_subscription() {
+            None => None,
+            Some((name, sub)) => match self.budget.standing(name, sub, now).await {
+                crate::budget::Standing::Spent { message } => {
+                    set_budget_notice(&self.state_dir, name, Some(&message), now);
+                    Some(message)
+                }
+                crate::budget::Standing::Unknown { message } => {
+                    set_budget_notice(&self.state_dir, name, Some(&message), now);
+                    None
+                }
+                _ => {
+                    set_budget_notice(&self.state_dir, name, None, now);
+                    None
+                }
+            },
+        };
 
         // Demand: each enabled project, and each project with a session on
         // record (to classify its end), listed or not.
@@ -502,6 +535,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 has_session,
                 disabled: disabled.as_deref(),
                 refusal: refused.as_deref(),
+                over_budget: over_budget.as_deref(),
             });
             match v {
                 Verdict::Launch => {
@@ -1150,6 +1184,8 @@ pub async fn run_every(
         display,
         timing,
     );
+    // The dispatcher's budget, so the loop and dispatch share readings.
+    lp.budget = d.budget();
     loop {
         let cfg = d.current_config();
         let url = d.server_of(&cfg);

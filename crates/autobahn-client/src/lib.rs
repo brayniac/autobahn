@@ -18,6 +18,7 @@
 
 pub mod agy_models;
 pub mod brief;
+pub mod budget;
 pub mod checkpoints;
 pub mod complete;
 pub mod config;

@@ -378,6 +378,9 @@ pub struct DispatchHooks {
     /// Debug builds only: a mutation of the Linux self-test's ruleset
     /// ([`crate::sandbox::mutate_selftest_spec`]).
     pub sandbox_selftest_mutant: Option<String>,
+    /// Debug builds only: stands in for the subscription usage endpoint of
+    /// the automatic-work budget (AB-2514).
+    pub fake_usage: Option<crate::budget::FakeUsage>,
 }
 
 /// The client.toml a [`Dispatcher`] was built from.
@@ -537,6 +540,9 @@ pub struct Dispatcher {
     /// `(group_id, current_server)` pairs already logged as skipped by
     /// `groups::resume_groups` because the group file's server differs.
     skipped_server_groups: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    /// The automatic-work budget's usage readings (AB-2514), shared with
+    /// the service's leads loop through [`Self::budget`].
+    budget: crate::budget::Budget,
 }
 
 #[derive(Deserialize)]
@@ -670,10 +676,21 @@ impl Dispatcher {
             supervisor_program: opts
                 .supervisor_program
                 .unwrap_or_else(supervisor::own_program),
+            budget: crate::budget::Budget::with_fake(if cfg!(debug_assertions) {
+                opts.dispatch_hooks.fake_usage.clone()
+            } else {
+                None
+            }),
             hooks: opts.hooks,
             dispatch_hooks: opts.dispatch_hooks,
             skipped_server_groups: std::sync::Mutex::new(std::collections::HashSet::new()),
         })
+    }
+
+    /// The automatic-work budget (AB-2514). Clones share this dispatcher's
+    /// usage readings; the service's leads loop takes one.
+    pub fn budget(&self) -> crate::budget::Budget {
+        self.budget.clone()
     }
 
     /// Record that `groups::resume_groups` skipped `group` for `server`;
@@ -1446,6 +1463,24 @@ impl Dispatcher {
             }
         };
         prepared.warnings.extend(missing_env_msg);
+        // The automatic-work budget (AB-2514): a subscription job past the
+        // automatic share warns and proceeds; nothing is refused.
+        if let Some((sub_name, sub)) = cfg.subscription_of(&w) {
+            let now = chrono::Utc::now().timestamp_millis();
+            match self.budget.standing(sub_name, sub, now).await {
+                crate::budget::Standing::Spent { message } => {
+                    crate::leads::set_budget_notice(&self.state_dir, sub_name, Some(&message), now);
+                    prepared
+                        .warnings
+                        .push(format!("{message}; this job runs anyway and draws on the share \
+                                       reserved for interactive use"));
+                }
+                crate::budget::Standing::Unknown { message } => {
+                    crate::leads::set_budget_notice(&self.state_dir, sub_name, Some(&message), now);
+                }
+                _ => crate::leads::set_budget_notice(&self.state_dir, sub_name, None, now),
+            }
+        }
         let (prompt_template, prompt_template_version) = match &opts.group {
             Some(g) => (
                 g.file.prompt_template.clone(),

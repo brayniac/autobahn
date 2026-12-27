@@ -257,6 +257,7 @@ fn base_worker(agent: &str, command: Vec<String>, token_env: &str) -> WorkerConf
         agent: agent.into(),
         model: Some("test-model".into()),
         billing: Billing::Local,
+        subscription: None,
         headless: true,
         command,
         token: None,

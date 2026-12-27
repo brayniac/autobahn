@@ -928,6 +928,7 @@ mod tests {
             agent: "pi".into(),
             model: Some("qwen".into()),
             billing: Billing::Local,
+            subscription: None,
             headless: true,
             command: vec!["SECRETCMD".into(), "{prompt}".into()],
             token: Some("SECRETTOKEN".into()),

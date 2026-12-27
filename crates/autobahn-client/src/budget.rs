@@ -1,0 +1,465 @@
+//! The automatic-work budget: automatic work pauses at a share of an
+//! agent subscription's weekly quota (AB-2514; docs/design.md, "The
+//! automatic-work budget").
+//!
+//! The account's weekly usage is read as a percentage from the provider,
+//! the way Claude Code's own `/usage` display reads it: `GET` the OAuth
+//! usage endpoint with the access token from the CLI's credentials file.
+//! No token arithmetic and no attribution: every client of the account
+//! reads the same percentage, and the owner's own interactive use eating
+//! into the first half only pauses automatic work earlier, which is what
+//! "reserved" means.
+//!
+//! The budget applies per subscription (`[subscriptions.<name>]` in
+//! client.toml), not globally, so AB-3041 can route automatic work across
+//! several subscriptions later. A worker names its subscription with
+//! `subscription = "<name>"`; `[leads]` names the one its lead sessions
+//! bill. API-billed, gateway and local-model workers touch no subscription
+//! quota and are never paused by this.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+
+use crate::config::SubscriptionConfig;
+
+/// The OAuth endpoint behind Claude Code's `/usage` display
+/// (`[subscriptions.<name>] usage_url` when unset).
+pub const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+/// The beta header the endpoint requires of OAuth clients.
+const OAUTH_BETA: &str = "oauth-2025-04-20";
+/// How long one reading serves; the window's own reset ends it earlier.
+pub const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+/// The request timeout.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// One reading of a subscription's weekly usage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reading {
+    /// Percent of the weekly quota used, 0 to 100.
+    pub used_percent: f64,
+    /// When the weekly window resets, in ms since the epoch, when the
+    /// provider says.
+    pub resets_at_ms: Option<i64>,
+}
+
+/// What the budget says about automatic work on one subscription now.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Standing {
+    /// `automatic_share` is 1: the budget never pauses automatic work.
+    Unlimited,
+    /// Under the share: automatic work may run.
+    Under {
+        used_percent: f64,
+        share: f64,
+        resets_at_ms: Option<i64>,
+    },
+    /// At or over the share (or the share is 0): the message says so.
+    Spent { message: String },
+    /// The usage could not be read; the message says why. Automatic work
+    /// is not paused on an unreadable budget, but the message is a notice.
+    Unknown { message: String },
+}
+
+/// A test's stand-in for the provider: a function from the subscription's
+/// name and table to a reading.
+#[derive(Clone)]
+pub struct FakeUsage(pub Arc<dyn Fn(&str, &SubscriptionConfig) -> Result<Reading> + Send + Sync>);
+
+impl std::fmt::Debug for FakeUsage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FakeUsage")
+    }
+}
+
+struct Cached {
+    reading: Reading,
+    fetched_ms: i64,
+}
+
+struct Inner {
+    cache: Mutex<HashMap<String, Cached>>,
+    fake: Option<FakeUsage>,
+}
+
+/// Reads and caches each subscription's weekly usage. Clones share one
+/// cache.
+#[derive(Clone)]
+pub struct Budget(Arc<Inner>);
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Budget {
+    pub fn new() -> Self {
+        Self::with_fake(None)
+    }
+
+    pub fn with_fake(fake: Option<FakeUsage>) -> Self {
+        Budget(Arc::new(Inner {
+            cache: Mutex::new(HashMap::new()),
+            fake,
+        }))
+    }
+
+    /// What the budget says about launching automatic work billed to
+    /// subscription `name` at `now_ms`.
+    pub async fn standing(&self, name: &str, sub: &SubscriptionConfig, now_ms: i64) -> Standing {
+        let share = sub.automatic_share();
+        if share >= 1.0 {
+            return Standing::Unlimited;
+        }
+        if share <= 0.0 {
+            return Standing::Spent {
+                message: format!(
+                    "automatic_share on subscription {name} is 0, so automatic work on it is \
+                     paused"
+                ),
+            };
+        }
+        match self.reading(name, sub, now_ms).await {
+            Err(e) => Standing::Unknown {
+                message: format!("subscription {name}'s weekly usage could not be read: {e:#}"),
+            },
+            // The window the reading describes ended and the provider has
+            // not served a fresh one; the new window starts unspent.
+            Ok(r) if r.resets_at_ms.is_some_and(|t| now_ms >= t) => Standing::Under {
+                used_percent: 0.0,
+                share,
+                resets_at_ms: None,
+            },
+            Ok(r) if r.used_percent >= share * 100.0 => Standing::Spent {
+                message: format!(
+                    "the automatic share ({:.0}%) of subscription {name}'s weekly quota is spent \
+                     ({:.1}% of the account's weekly limit used{})",
+                    share * 100.0,
+                    r.used_percent,
+                    r.resets_at_ms
+                        .map(|t| format!("; resets {}", crate::leads::rfc3339(t)))
+                        .unwrap_or_default()
+                ),
+            },
+            Ok(r) => Standing::Under {
+                used_percent: r.used_percent,
+                share,
+                resets_at_ms: r.resets_at_ms,
+            },
+        }
+    }
+
+    /// A reading for `name`: the cache while it is fresh and its window has
+    /// not reset, else a fetch. When a fetch fails, the last reading of the
+    /// current window still serves.
+    async fn reading(
+        &self,
+        name: &str,
+        sub: &SubscriptionConfig,
+        now_ms: i64,
+    ) -> Result<Reading> {
+        let current = |c: &Cached| c.reading.resets_at_ms.is_none_or(|t| now_ms < t);
+        {
+            let cache = self.0.cache.lock().unwrap();
+            if let Some(c) = cache.get(name)
+                && now_ms - c.fetched_ms < CACHE_TTL.as_millis() as i64
+                && current(c)
+            {
+                return Ok(c.reading.clone());
+            }
+        }
+        let fetched = match &self.0.fake {
+            Some(f) => (f.0)(name, sub),
+            None => fetch(sub, now_ms).await,
+        };
+        let mut cache = self.0.cache.lock().unwrap();
+        match fetched {
+            Ok(reading) => {
+                cache.insert(
+                    name.to_string(),
+                    Cached {
+                        reading: reading.clone(),
+                        fetched_ms: now_ms,
+                    },
+                );
+                Ok(reading)
+            }
+            Err(e) => match cache.get(name) {
+                Some(c) if current(c) => {
+                    tracing::warn!(
+                        "budget {name}: reading the usage failed ({e:#}); the reading of {} \
+                         still serves",
+                        crate::leads::rfc3339(c.fetched_ms)
+                    );
+                    Ok(c.reading.clone())
+                }
+                _ => Err(e),
+            },
+        }
+    }
+}
+
+/// One `GET` of the subscription's usage endpoint with the token from its
+/// credentials file.
+async fn fetch(sub: &SubscriptionConfig, now_ms: i64) -> Result<Reading> {
+    let path = credentials_path(sub)?;
+    let token = token_of(&path, now_ms)?;
+    let url = sub.usage_url.as_deref().unwrap_or(USAGE_URL);
+    let resp = reqwest::Client::new()
+        .get(url)
+        .bearer_auth(token)
+        .header("anthropic-beta", OAUTH_BETA)
+        .timeout(FETCH_TIMEOUT)
+        .send()
+        .await
+        .with_context(|| format!("GET {url}"))?;
+    let status = resp.status();
+    let body = resp.text().await.with_context(|| format!("GET {url}"))?;
+    if !status.is_success() {
+        bail!(
+            "GET {url} returned {status}{}",
+            (status.as_u16() == 401)
+                .then(|| format!(
+                    "; the token in {} was refused (an interactive session refreshes it)",
+                    path.display()
+                ))
+                .unwrap_or_default()
+        );
+    }
+    let v: Value =
+        serde_json::from_str(&body).with_context(|| format!("GET {url}: not JSON"))?;
+    parse_usage(&v).with_context(|| format!("GET {url}"))
+}
+
+/// `credentials`, else `~/.claude/.credentials.json`.
+fn credentials_path(sub: &SubscriptionConfig) -> Result<PathBuf> {
+    if let Some(p) = &sub.credentials {
+        return Ok(p.clone());
+    }
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".claude").join(".credentials.json"))
+}
+
+/// The OAuth access token of the CLI's credentials file. The agent CLI
+/// refreshes the file itself; an expired token is an error that says so
+/// rather than a refused request.
+fn token_of(path: &Path, now_ms: i64) -> Result<String> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let v: Value = serde_json::from_str(&text)
+        .with_context(|| format!("parsing {}", path.display()))?;
+    let oauth = &v["claudeAiOauth"];
+    let token = oauth["accessToken"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .with_context(|| format!("{} has no claudeAiOauth.accessToken", path.display()))?;
+    if let Some(exp) = oauth["expiresAt"].as_i64()
+        && exp <= now_ms
+    {
+        bail!(
+            "the token in {} expired at {} (an interactive session refreshes it)",
+            path.display(),
+            crate::leads::rfc3339(exp)
+        );
+    }
+    Ok(token.to_string())
+}
+
+/// The weekly percentage of the usage response: `seven_day`, else the
+/// `limits` entry whose kind is `weekly_all`. Checked against a live
+/// response on 2026-12-27 (docs/journal/2026-12-27-automatic-work-budget.md).
+fn parse_usage(v: &Value) -> Result<Reading> {
+    let weekly_all = v["limits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|l| l["kind"] == "weekly_all");
+    let seven = &v["seven_day"];
+    let used_percent = seven["utilization_precise"]
+        .as_f64()
+        .or_else(|| seven["utilization"].as_f64())
+        .or_else(|| {
+            weekly_all.and_then(|l| {
+                l["percent_precise"]
+                    .as_f64()
+                    .or_else(|| l["percent"].as_f64())
+            })
+        })
+        .context("the usage response has no seven_day utilization and no weekly_all limit")?;
+    let resets_at_ms = seven["resets_at"]
+        .as_str()
+        .or_else(|| weekly_all.and_then(|l| l["resets_at"].as_str()))
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.timestamp_millis());
+    Ok(Reading {
+        used_percent,
+        resets_at_ms,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const MIN: i64 = 60_000;
+    const NOW: i64 = 1_000_000 * MIN;
+
+    fn sub(toml: &str) -> SubscriptionConfig {
+        toml::from_str(toml).unwrap()
+    }
+
+    fn fake(reading: Reading) -> Budget {
+        Budget::with_fake(Some(FakeUsage(Arc::new(move |_, _| Ok(reading.clone())))))
+    }
+
+    /// The shape the endpoint served on 2026-12-27, abridged to the fields
+    /// read; `utilization` 58.0 was the displayed (rounded) value.
+    #[test]
+    fn parses_the_live_responses_shape() {
+        let r = parse_usage(&json!({
+            "five_hour": null,
+            "seven_day": {"utilization": 58.0, "utilization_precise": 57.3,
+                          "resets_at": "2027-01-02T23:00:00+00:00"},
+            "limits": [{"kind": "weekly_all", "group": "weekly", "percent": 58,
+                        "percent_precise": 57.3,
+                        "resets_at": "2027-01-02T23:00:00+00:00"}]
+        }))
+        .unwrap();
+        assert_eq!(r.used_percent, 57.3);
+        assert_eq!(r.resets_at_ms, Some(1_798_930_800_000));
+    }
+
+    #[test]
+    fn falls_back_to_the_weekly_all_limit_and_errors_without_either() {
+        let r = parse_usage(&json!({
+            "limits": [
+                {"kind": "weekly_scoped", "percent_precise": 87.5},
+                {"kind": "weekly_all", "percent": 58,
+                 "resets_at": "2027-01-02T23:00:00Z"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(r.used_percent, 58.0);
+        assert!(r.resets_at_ms.is_some());
+        assert!(parse_usage(&json!({"limits": []})).is_err());
+    }
+
+    #[tokio::test]
+    async fn under_at_and_over_the_share() {
+        let s = sub("");
+        let under = fake(Reading {
+            used_percent: 49.9,
+            resets_at_ms: None,
+        });
+        assert!(matches!(
+            under.standing("a", &s, NOW).await,
+            Standing::Under { .. }
+        ));
+        for used in [50.0, 80.0] {
+            let b = fake(Reading {
+                used_percent: used,
+                resets_at_ms: Some(NOW + 60 * MIN),
+            });
+            match b.standing("a", &s, NOW).await {
+                Standing::Spent { message } => {
+                    assert!(message.contains("50%"), "{message}");
+                }
+                other => panic!("{used}% should be spent, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn share_zero_always_pauses_and_share_one_never_does() {
+        let b = Budget::with_fake(Some(FakeUsage(Arc::new(|_, _| bail!("no reading")))));
+        let zero = sub("automatic_share = 0.0");
+        assert!(matches!(
+            b.standing("a", &zero, NOW).await,
+            Standing::Spent { .. }
+        ));
+        let one = sub("automatic_share = 1.0");
+        assert!(matches!(
+            b.standing("a", &one, NOW).await,
+            Standing::Unlimited
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_window_rolls_over_at_the_providers_reset() {
+        let resets = NOW + 10 * MIN;
+        let b = fake(Reading {
+            used_percent: 80.0,
+            resets_at_ms: Some(resets),
+        });
+        let s = sub("");
+        assert!(matches!(
+            b.standing("a", &s, NOW).await,
+            Standing::Spent { .. }
+        ));
+        // Past the reset, the same stale reading no longer pauses: the new
+        // window starts unspent.
+        assert!(matches!(
+            b.standing("a", &s, resets).await,
+            Standing::Under {
+                used_percent, ..
+            } if used_percent == 0.0
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_is_unknown_and_a_cached_reading_outlives_a_failure() {
+        let fail = Arc::new(Mutex::new(false));
+        let f = fail.clone();
+        let b = Budget::with_fake(Some(FakeUsage(Arc::new(move |_, _| {
+            if *f.lock().unwrap() {
+                bail!("unreachable");
+            }
+            Ok(Reading {
+                used_percent: 80.0,
+                resets_at_ms: Some(NOW + 600 * MIN),
+            })
+        }))));
+        let s = sub("");
+        assert!(matches!(
+            b.standing("a", &s, NOW).await,
+            Standing::Spent { .. }
+        ));
+        // The provider goes away: the cached reading still answers, past
+        // its TTL too, while its window lasts.
+        *fail.lock().unwrap() = true;
+        assert!(matches!(
+            b.standing("a", &s, NOW + 30 * MIN).await,
+            Standing::Spent { .. }
+        ));
+        // Past the window's reset the stale reading is not trusted: unknown.
+        assert!(matches!(
+            b.standing("a", &s, NOW + 601 * MIN).await,
+            Standing::Unknown { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn readings_are_cached_for_the_ttl() {
+        let calls = Arc::new(Mutex::new(0));
+        let c = calls.clone();
+        let b = Budget::with_fake(Some(FakeUsage(Arc::new(move |_, _| {
+            *c.lock().unwrap() += 1;
+            Ok(Reading {
+                used_percent: 10.0,
+                resets_at_ms: None,
+            })
+        }))));
+        let s = sub("");
+        b.standing("a", &s, NOW).await;
+        b.standing("a", &s, NOW + MIN).await;
+        assert_eq!(*calls.lock().unwrap(), 1);
+        b.standing("a", &s, NOW + CACHE_TTL.as_millis() as i64).await;
+        assert_eq!(*calls.lock().unwrap(), 2);
+    }
+}

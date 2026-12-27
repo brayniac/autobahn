@@ -813,6 +813,7 @@ mod tests {
             agent: agent.into(),
             model: None,
             billing: Billing::Subscription,
+            subscription: None,
             headless: true,
             command: command.iter().map(|s| s.to_string()).collect(),
             token: Some(TOKEN.into()),

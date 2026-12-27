@@ -627,6 +627,7 @@ impl Spec {
                 agent: j.agent.clone(),
                 model: j.model.clone(),
                 billing: j.billing,
+                subscription: None,
                 headless: true,
                 command: Vec::new(),
                 token: None,
