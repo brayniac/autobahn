@@ -1389,9 +1389,10 @@ impl Sup {
         &self.spec.worktree
     }
 
-    /// The job's Seatbelt profile text, for a sandboxed job.
-    fn profile(&self) -> Option<&str> {
-        self.spec.sandbox.as_ref().map(|sb| sb.profile.as_str())
+    /// The job's sandbox, for a sandboxed job: its git in the job's tree
+    /// runs under it ([`crate::git::Repo::for_job`]).
+    fn profile(&self) -> Option<&crate::sandbox::SandboxSpec> {
+        self.spec.sandbox.as_ref()
     }
 
     /// Where the job's bundle push reads and writes, when its work is
@@ -4737,7 +4738,7 @@ async fn finish_job(
                 &base_commit,
                 &side_branch_name(&target, &sup.id),
                 !sup.spec.no_push,
-                sup.spec.sandbox.as_ref().map(|s| s.profile.as_str()),
+                sup.spec.sandbox.as_ref(),
                 sup.bundle_push().as_ref(),
                 &fhooks,
             )

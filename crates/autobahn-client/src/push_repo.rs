@@ -37,8 +37,15 @@ use crate::git::{PushTarget, Repo};
 /// The bare repository's name in the job's supervisor directory.
 pub const PUSH_REPO: &str = "push.git";
 
-/// The bundle's name in the job directory, where git under the sandbox
-/// writes it.
+/// The directory in the job directory where the supervisor's git under
+/// the job's sandbox writes: the bundle, and the attempt diff's index copy.
+/// On Linux it is one of the job's write trees (AB-2518): Landlock grants
+/// nothing on the job directory itself, so git there could not create a
+/// file. The worker can write it too; what the supervisor reads from it is
+/// checked as the worker's.
+pub const OUT_DIR: &str = "out";
+
+/// The bundle's name in [`OUT_DIR`], where git under the sandbox writes it.
 pub const BUNDLE_FILE: &str = "out.bundle";
 
 /// The copy of the bundle in the supervisor directory, which the fetch
@@ -60,7 +67,7 @@ const JOB_TIP_REF: &str = "refs/worktree/autobahn-push";
 /// Where a job's bundle push reads and writes.
 #[derive(Debug, Clone)]
 pub struct BundlePush {
-    /// `<job dir>/out.bundle`, written by git under the sandbox.
+    /// `<job dir>/out/out.bundle`, written by git under the sandbox.
     pub bundle: PathBuf,
     /// `supervisors/<id>/push.bundle`.
     pub copy: PathBuf,
@@ -82,7 +89,7 @@ impl BundlePush {
         // repository and `-C` there.
         let abs = |p: PathBuf| std::path::absolute(&p).unwrap_or(p);
         Self {
-            bundle: abs(job_dir.join(BUNDLE_FILE)),
+            bundle: abs(job_dir.join(OUT_DIR).join(BUNDLE_FILE)),
             copy: abs(ctl.join(BUNDLE_COPY)),
             bare: abs(ctl.join(PUSH_REPO)),
             shared: shared.to_path_buf(),
@@ -162,6 +169,12 @@ impl BundlePush {
     async fn fetch_bundle(&self, job: &Repo, bare: &Repo, tip: &str, base: &str) -> Result<()> {
         remove_stale(&self.bundle)?;
         remove_stale(&self.copy)?;
+        // Dispatch makes it for a sandboxed job; a test's job may lack it.
+        if let Some(dir) = self.bundle.parent()
+            && std::fs::symlink_metadata(dir).is_err()
+        {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
         let bundle = self.bundle.to_str().context("bundle path is not UTF-8")?;
         // The bundle's one ref names the tip; the commit is the one made,
         // not whatever the branch is at when git reads it.
@@ -173,11 +186,17 @@ impl BundlePush {
         if !base.is_empty() {
             args.push(&not_base);
         }
-        let made = job.git(&args).await;
+        let mut made = job.git(&args).await;
+        if cfg!(debug_assertions) && made.is_ok() && self.tamper.as_deref() == Some("other-commit")
+        {
+            // A worker that swaps in a valid bundle of another commit, as
+            // it could between git's write and the supervisor's copy.
+            made = swap_in_other_commit(job, tip, &args).await;
+        }
         let _ = job.git(&["update-ref", "-d", JOB_TIP_REF]).await;
         made.context("git bundle create failed in the job's tree")?;
         if cfg!(debug_assertions)
-            && let Some(how) = &self.tamper
+            && let Some(how) = self.tamper.as_deref().filter(|h| *h != "other-commit")
         {
             tamper(&self.bundle, how)?;
         }
@@ -360,6 +379,21 @@ fn copy_bundle_capped(from: &Path, to: &Path, cap: u64) -> Result<()> {
 }
 
 /// Debug builds only: replace the bundle at `path` as a worker could.
+/// Debug builds only (the `other-commit` tamper): rewrite the bundle with
+/// `args` after pointing [`JOB_TIP_REF`] at a new commit on `tip`, so the
+/// bundle verifies and names a commit other than the one made.
+async fn swap_in_other_commit(job: &Repo, tip: &str, args: &[&str]) -> Result<String> {
+    let tree = format!("{tip}^{{tree}}");
+    let other = job
+        .git(&["commit-tree", &tree, "-p", tip, "-m", "swapped in"])
+        .await?;
+    job.git(&["update-ref", JOB_TIP_REF, other.trim()]).await?;
+    if let Some(bundle) = args.get(3) {
+        let _ = std::fs::remove_file(bundle);
+    }
+    job.git(args).await
+}
+
 fn tamper(path: &Path, how: &str) -> Result<()> {
     match how {
         "symlink" => {

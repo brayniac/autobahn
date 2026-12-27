@@ -162,6 +162,34 @@ async fn a_tampered_bundle_is_refused_and_nothing_is_pushed() {
     }
 }
 
+/// A valid bundle of another commit, swapped in for the one git wrote, is
+/// refused by the tip check in `BundlePush::load`: the fetch verifies it,
+/// but `refs/job/tip` is not the commit the supervisor made, so nothing is
+/// pushed (AB-2517 review: a mutation dropping that check survived the
+/// other bundle tests).
+#[tokio::test]
+async fn a_valid_bundle_of_another_commit_is_refused_and_nothing_is_pushed() {
+    let s = setup().await;
+    let before = git(
+        &s.remote,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    let mut b = D::new(quick(&s));
+    bundle_hooks(&mut b);
+    b.hooks.bundle_tamper = Some("other-commit".into());
+    let d = b.build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let j = wait_done(&d, &job.id, 60).await;
+    assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
+    let err = j.error.clone().unwrap_or_default();
+    assert!(err.contains("the commit made; not pushing"), "{err}");
+    let after = git(
+        &s.remote,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    assert_eq!(before, after, "something was pushed");
+}
+
 /// `finish`'s side push (the task branch moved during the job and the
 /// worker's head does not descend from it) goes through the bundle too.
 #[tokio::test]
