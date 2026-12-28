@@ -69,8 +69,8 @@ On a 32-CPU Linux host shared with other jobs, load average 37 to 106.
   (supervisor.rs:4847 in `keep_a_release`: the job's error was an HTTP 401
   from `get_task` where "unreachable for" was expected). Neither test
   dispatches a role job or calls `revoke_finished_jobs`, and the second
-  failed in its setup, before any resume; see Left to do. The injected fault, which
-  bit on the unfixed code, ran in every one of the 20 runs.
+  failed in its setup, before any resume; see Left to do. The injected
+  fault, which bit on the unfixed code, ran in every one of the 20 runs.
 
 ## What shipped
 
