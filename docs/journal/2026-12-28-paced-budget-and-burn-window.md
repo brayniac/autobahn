@@ -118,9 +118,9 @@ beside AB-2514's keys, CHANGELOG.md.
   accrue, launch); each crossing is a real transition and notifies.
   Reopen with a hysteresis margin if that proves noisy.
 - A notice for a subscription only `dispatch` evaluates can be out of
-  date within its window (a paced notice holding after usage fell back
-  under pace): nothing re-evaluates it until the next dispatch, the next
-  leads round, or its expiry at the reset.
+  date within its window (a paced notice holding after the pace caught up
+  with the usage): nothing re-evaluates it until the next dispatch or its
+  expiry at the reset.
 
 ## Ruled out
 

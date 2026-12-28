@@ -8146,7 +8146,7 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
 
     // AB-3628: the warning names which limit applies. A quarter into the
     // week, 20% used is ahead of the paced limit (12.5%), the share not
-    // spent; 100% an hour before the reset is the burn window's share
+    // spent; 100% an hour before the reset is the burn window's allowance
     // spent.
     let week = autobahn_client::budget::WINDOW_MS;
     let hour = 3_600_000;
