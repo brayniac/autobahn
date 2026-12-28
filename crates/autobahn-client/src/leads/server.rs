@@ -131,6 +131,9 @@ pub trait LeadServer {
     /// The open task titled `title` in `project`, else a new one, blocked
     /// and labelled needs-owner. Returns its reference.
     async fn owner_task(&self, project: &str, title: &str, body: &str) -> Result<String>;
+    /// Move an owner task the client opened to done: what it asked for
+    /// holds again.
+    async fn close_owner_task(&self, task: &str) -> Result<()>;
     /// `ask_owner` with `applied_by: "client"`. Returns the question id.
     async fn ask_owner(&self, task: &str, q: &OwnerQuestion, client: &str) -> Result<String>;
     async fn apply_answer(&self, id: &str, note: &str, client: &str) -> Result<()>;
@@ -255,6 +258,14 @@ impl LeadServer for TrackerServer {
             .as_str()
             .map(String::from)
             .context("create_task returned no ref")
+    }
+
+    async fn close_owner_task(&self, task: &str) -> Result<()> {
+        let _: Value = self
+            .t()
+            .call("update_task", json!({"task": task, "state": "done"}))
+            .await?;
+        Ok(())
     }
 
     async fn ask_owner(&self, task: &str, q: &OwnerQuestion, client: &str) -> Result<String> {

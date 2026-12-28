@@ -320,6 +320,10 @@ pub struct LeadsConfig {
     /// (AB-2514). Without it, no budget applies to leads. A client.toml
     /// with this key is refused by clients from before it was added.
     pub subscription: Option<String>,
+    /// Hours before the lead login's expiry at which the launch preflight
+    /// tells the owner (AB-3647); launches go on until it expires. Default
+    /// 48.
+    pub credentials_warn_hours: Option<u64>,
     /// Per project key, matched without regard to case. A project not listed
     /// is never led automatically by this client.
     #[serde(default)]
@@ -362,6 +366,15 @@ fn default_lead_command() -> Vec<String> {
 impl LeadsConfig {
     pub fn max_concurrent(&self) -> u32 {
         self.max_concurrent.unwrap_or(DEFAULT_LEADS_MAX_CONCURRENT)
+    }
+
+    /// The preflight's warning before the lead login expires.
+    pub fn credentials_warn(&self) -> Duration {
+        Duration::from_secs(
+            self.credentials_warn_hours
+                .unwrap_or(crate::leads::preflight::DEFAULT_WARN_HOURS)
+                .saturating_mul(3600),
+        )
     }
 
     /// `project`'s table and its key as written, matching the key without

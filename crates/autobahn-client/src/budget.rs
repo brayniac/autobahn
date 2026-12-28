@@ -579,7 +579,7 @@ fn macos_keychain(service: &str) -> Result<Option<String>> {
 /// `$CLAUDE_CONFIG_DIR/.credentials.json` when that variable is set (the
 /// agent CLI keeps its credentials in the profile it runs with), else
 /// `~/.claude/.credentials.json`.
-fn resolve_credentials_path(
+pub(crate) fn resolve_credentials_path(
     configured: Option<&Path>,
     config_dir: Option<std::ffi::OsString>,
     home: Option<std::ffi::OsString>,

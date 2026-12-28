@@ -80,6 +80,10 @@ impl LeadServer for &FakeServer {
         self.log(format!("owner_task {project} {title}"));
         Ok(format!("{project}-99"))
     }
+    async fn close_owner_task(&self, task: &str) -> Result<()> {
+        self.log(format!("close_owner_task {task}"));
+        Ok(())
+    }
     async fn ask_owner(&self, task: &str, q: &OwnerQuestion, _c: &str) -> Result<String> {
         self.log(format!("ask_owner {task} {}", q.recommendation));
         Ok(format!("{task}#q1"))
@@ -305,6 +309,9 @@ async fn a_launch_reserves_then_starts_the_session_with_its_env_and_prompt() {
     // Launched under no subscription (AB-3126): empty, and none recorded.
     assert_eq!(env["AUTOBAHN_LEAD_SUBSCRIPTION"], "");
     assert_eq!(cur.subscription, None);
+    // No update prompt at launch (AB-3647), preflight or not.
+    assert_eq!(env["DISABLE_AUTOUPDATER"], "1");
+    assert!(!env.contains_key("CLAUDE_CONFIG_DIR"));
     assert_eq!(
         &l.argv[..3],
         ["claude", "--session-id", cur.session.as_str()]
@@ -1412,4 +1419,213 @@ async fn a_launch_records_the_subscription_it_was_launched_under() {
         w.pd("AB").current().unwrap().subscription.as_deref(),
         Some("anthropic")
     );
+}
+
+/// A fake lead login and a real repo for the launch preflight (AB-3647).
+struct Login {
+    _tmp: tempfile::TempDir,
+    env: preflight::LeadEnv,
+    repo: PathBuf,
+}
+
+impl Login {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let profile = tmp.path().join("profile");
+        let repo = tmp.path().join("ab");
+        for d in [&home, &profile, &repo] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        Login {
+            env: preflight::LeadEnv {
+                config_dir: Some(profile),
+                home: Some(home),
+                oauth_token: false,
+                keychain: false,
+            },
+            repo: std::fs::canonicalize(&repo).unwrap(),
+            _tmp: tmp,
+        }
+    }
+    fn profile(&self) -> &Path {
+        self.env.config_dir.as_deref().unwrap()
+    }
+    /// A login whose refresh token expires at `at`.
+    fn login_until(&self, at: i64) {
+        std::fs::write(
+            self.profile().join(".credentials.json"),
+            serde_json::json!({"claudeAiOauth": {
+                "accessToken": "a", "expiresAt": at,
+                "refreshToken": "r", "refreshTokenExpiresAt": at,
+            }})
+            .to_string(),
+        )
+        .unwrap();
+    }
+    fn trusted(&self) -> Option<bool> {
+        let t = std::fs::read_to_string(self.profile().join(".claude.json")).ok()?;
+        let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+        v["projects"][self.repo.to_str().unwrap()]["hasTrustDialogAccepted"].as_bool()
+    }
+    fn cfg(&self) -> Config {
+        cfg(&format!(
+            "[leads]\nenabled = true\n[leads.projects.AB]\nrepo = {:?}\n",
+            self.repo.to_str().unwrap()
+        ))
+    }
+}
+
+const DAY: i64 = 24 * 60 * MIN;
+
+#[tokio::test]
+async fn the_preflight_seeds_repo_trust_before_the_launch() {
+    let w = World::new();
+    let login = Login::new();
+    login.login_until(T0 + 30 * DAY);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    assert_eq!(login.trusted(), None);
+    launched(&w, &mut lp, &c).await;
+    // The record an interactively trusted repo has, written before tmux
+    // started the CLI.
+    assert_eq!(login.trusted(), Some(true));
+    let l = &w.mux.launches()[0];
+    let env: HashMap<_, _> = l.env.iter().cloned().collect();
+    assert_eq!(env["DISABLE_AUTOUPDATER"], "1");
+    assert_eq!(
+        env["CLAUDE_CONFIG_DIR"],
+        login.profile().display().to_string()
+    );
+    assert!(!w.server.called("owner_task"), "{:?}", w.server.calls());
+}
+
+#[tokio::test]
+async fn an_unrecognized_trust_record_blocks_the_launch_with_a_notice() {
+    let w = World::new();
+    let login = Login::new();
+    login.login_until(T0 + 30 * DAY);
+    std::fs::write(login.profile().join(".claude.json"), "[]").unwrap();
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    w.demand("AB", 20 * MIN);
+    for _ in 0..3 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(w.mux.launches().is_empty());
+    assert_eq!(w.pd("AB").deaths(), Deaths::default());
+    let n = read_notices(w.tmp.path());
+    assert!(
+        n.iter()
+            .any(|n| n.kind == "preflight" && n.message.contains("repo trust")),
+        "{n:?}"
+    );
+}
+
+#[tokio::test]
+async fn expired_credentials_block_the_launch_with_one_owner_task_and_no_death() {
+    let w = World::new();
+    let login = Login::new();
+    login.login_until(T0 - MIN);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    w.demand("AB", 20 * MIN);
+    for _ in 0..5 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(
+        w.mux.launches().is_empty(),
+        "an expired login launches nothing"
+    );
+    assert_eq!(w.pd("AB").deaths(), Deaths::default());
+    assert!(w.pd("AB").launches().today(w.clock.now()) == 0);
+    let tasks: Vec<String> = w
+        .server
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("owner_task"))
+        .collect();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert!(tasks[0].contains("needs signing in"), "{tasks:?}");
+    assert!(
+        read_notices(w.tmp.path())
+            .iter()
+            .any(|n| n.kind == "credentials")
+    );
+
+    // Signed in again: the task closes and the lead launches.
+    login.login_until(w.clock.now() + 30 * DAY);
+    lp.round(&c).await;
+    assert!(
+        w.server.called("close_owner_task AB-99"),
+        "{:?}",
+        w.server.calls()
+    );
+    assert!(w.mux.exists("AB"));
+    assert!(state::credentials_task(w.tmp.path()).is_none());
+    assert!(
+        !read_notices(w.tmp.path())
+            .iter()
+            .any(|n| n.kind.starts_with("credentials"))
+    );
+}
+
+#[tokio::test]
+async fn a_login_near_its_expiry_warns_once_and_launches() {
+    let w = World::new();
+    let login = Login::new();
+    // Inside the default 48 hours.
+    login.login_until(T0 + DAY);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    launched(&w, &mut lp, &c).await;
+    for _ in 0..3 {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+    }
+    let tasks: Vec<String> = w
+        .server
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("owner_task"))
+        .collect();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert!(tasks[0].contains("expires soon"), "{tasks:?}");
+    assert_eq!(
+        state::credentials_task(w.tmp.path()).map(|t| t.kind),
+        Some("expiring".into())
+    );
+
+    // The warning is configurable: at 12 hours this login is no warning,
+    // and the task closes.
+    let mut c12 = c.clone();
+    c12.leads.credentials_warn_hours = Some(12);
+    lp.round(&c12).await;
+    assert!(w.server.called("close_owner_task AB-99"));
+}
+
+#[tokio::test]
+async fn a_non_claude_lead_cli_is_not_preflighted() {
+    let w = World::new();
+    let login = Login::new();
+    // No credentials at all; the CLI is not claude.
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let mut c = login.cfg();
+    c.leads.projects.get_mut("AB").unwrap().command = vec!["pi".into()];
+    launched(&w, &mut lp, &c).await;
+    assert_eq!(
+        login.trusted(),
+        None,
+        "nothing written for a CLI it does not know"
+    );
+    let env: HashMap<_, _> = w.mux.launches()[0].env.iter().cloned().collect();
+    assert!(!env.contains_key("DISABLE_AUTOUPDATER"));
+    assert!(!w.server.called("owner_task"));
 }

@@ -17,6 +17,7 @@
 
 pub mod cli;
 pub mod decide;
+pub mod preflight;
 pub mod registry;
 pub mod server;
 pub mod state;
@@ -487,6 +488,11 @@ pub struct Loop<S, M, C> {
     tmux_ok: Option<bool>,
     was_enabled: bool,
     warned_unknown: HashSet<String>,
+    /// Where the lead CLI's login is, for the launch preflight (AB-3647).
+    /// `None` runs no preflight: the service sets it from its environment,
+    /// and a test that is not about the preflight leaves it unset so the
+    /// loop does not touch the machine's own CLI config.
+    pub preflight: Option<preflight::LeadEnv>,
 }
 
 fn hash(s: &str) -> u64 {
@@ -535,6 +541,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             tmux_ok: None,
             was_enabled: false,
             warned_unknown: HashSet::new(),
+            preflight: None,
         }
     }
 
@@ -676,6 +683,9 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             }
         }
         let mut running = (recorded.len() + unknown.len()) as u32;
+        let creds = self
+            .credentials_preflight(cfg, &enabled, now, &mut did)
+            .await;
         for (k, p) in &enabled {
             let pd = self.pd(k);
             if pd.deaths().count >= MAX_DEATHS && pd.asked().is_none() && pd.disabled().is_none() {
@@ -700,6 +710,29 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 now,
             );
             let refused = refusal.clone().or(unsandboxed);
+            // The launch preflight (AB-3647): seeds the repo's trust record
+            // and finds what would stop the lead at a prompt. A failure is
+            // a wait, never a launch, so never a death.
+            let blocked = match (&self.preflight, &creds) {
+                (Some(env), Some(creds)) => {
+                    let o = preflight::evaluate(p, env, creds, true);
+                    if o.trust.state == preflight::State::Seeded {
+                        did.push(format!("{k}: {}", o.trust.detail));
+                    }
+                    o.blocking()
+                }
+                _ => None,
+            };
+            set_notice(
+                &self.state_dir,
+                k,
+                "preflight",
+                blocked
+                    .as_ref()
+                    .map(|b| format!("the launch preflight failed, no launch: {b}"))
+                    .as_deref(),
+                now,
+            );
             let launches = pd.launches();
             let deaths = pd.deaths();
             let disabled = pd.disabled();
@@ -718,6 +751,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 disabled: disabled.as_deref(),
                 refusal: refused.as_deref(),
                 over_budget: over_budget.as_deref(),
+                preflight: blocked.as_deref(),
             });
             match v {
                 Verdict::Launch => {
@@ -734,6 +768,120 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             }
         }
         did
+    }
+
+    /// The lead login's credentials check, one per round for every lead
+    /// (one login per client), when the preflight is on. Keeps the owner
+    /// task in step: one task while the login has expired or is missing,
+    /// another (once) while it nears its expiry, each closed when a check
+    /// passes. A non-claude CLI's check is "not checked", whatever this
+    /// finds.
+    async fn credentials_preflight(
+        &mut self,
+        cfg: &Config,
+        enabled: &[(String, &LeadProject)],
+        now: i64,
+        did: &mut Vec<String>,
+    ) -> Option<preflight::Check> {
+        let env = self.preflight.clone()?;
+        let warn_ms = cfg.leads.credentials_warn().as_millis() as i64;
+        let configured = cfg
+            .lead_subscription()
+            .and_then(|(_, s)| s.credentials.clone());
+        let path = env.credentials(configured.as_deref());
+        let c = preflight::credentials(&env, path.as_deref(), now, warn_ms);
+        // The task goes in the first project led with claude.
+        let Some(project) = enabled
+            .iter()
+            .find(|(_, p)| preflight::Cli::of(&p.command) == preflight::Cli::Claude)
+            .map(|(k, _)| k.clone())
+        else {
+            return Some(c);
+        };
+        let kind = match c.state {
+            preflight::State::Fail => Some("expired"),
+            preflight::State::Warn => Some("expiring"),
+            _ => None,
+        };
+        set_notice(
+            &self.state_dir,
+            "",
+            "credentials",
+            (kind == Some("expired"))
+                .then(|| format!("no lead is launched: {}", c.detail))
+                .as_deref(),
+            now,
+        );
+        set_notice(
+            &self.state_dir,
+            "",
+            "credentials-expiring",
+            (kind == Some("expiring")).then_some(c.detail.as_str()),
+            now,
+        );
+        let held = state::credentials_task(&self.state_dir);
+        if let Some(t) = &held
+            && Some(t.kind.as_str()) != kind
+        {
+            match self.server.close_owner_task(&t.task).await {
+                Ok(()) => {
+                    let _ = state::set_credentials_task(&self.state_dir, None);
+                    did.push(format!("closed the credentials task {}", t.task));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "leads: closing the credentials task {} failed: {e:#}",
+                        t.task
+                    );
+                    return Some(c);
+                }
+            }
+        }
+        let Some(kind) = kind else {
+            return Some(c);
+        };
+        if state::credentials_task(&self.state_dir).is_some() {
+            return Some(c);
+        }
+        let title = if kind == "expired" {
+            format!(
+                "automatic leads on {}: the lead login needs signing in",
+                self.display
+            )
+        } else {
+            format!(
+                "automatic leads on {}: the lead login expires soon",
+                self.display
+            )
+        };
+        let body = format!(
+            "The autobahn-client service on {} (client {}) checked the lead login before a \
+             launch: {}\n\n{}The client moves this task to done when a later check finds the \
+             login valid.",
+            self.display,
+            self.client,
+            c.detail,
+            if kind == "expired" {
+                "No automatic lead is launched until then; this is not counted as a death. "
+            } else {
+                "Automatic leads still launch until the login expires. "
+            }
+        );
+        match self.server.owner_task(&project, &title, &body).await {
+            Ok(task) => {
+                let _ = state::set_credentials_task(
+                    &self.state_dir,
+                    Some(&state::CredentialsTask {
+                        kind: kind.into(),
+                        project: project.clone(),
+                        task: task.clone(),
+                    }),
+                );
+                did.push(format!("{project}: owner task {task}: {title}"));
+            }
+            Err(e) => tracing::warn!("leads: opening the credentials task failed: {e:#}"),
+        }
+        Some(c)
     }
 
     async fn register(&mut self, cfg: &Config, now: i64) {
@@ -1280,7 +1428,19 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     crate::dispatch::scope::LEAD_SUBSCRIPTION_ENV.into(),
                     subscription.unwrap_or_default().into(),
                 ),
-            ],
+            ]
+            .into_iter()
+            // No update prompt at launch (AB-3647).
+            .chain(preflight::launch_env(&preflight::Cli::of(&p.command)))
+            // The login the preflight checked, whatever the tmux server's
+            // own environment says.
+            .chain(
+                self.preflight
+                    .as_ref()
+                    .and_then(|e| e.config_dir.as_ref())
+                    .map(|d| ("CLAUDE_CONFIG_DIR".into(), d.display().to_string())),
+            )
+            .collect(),
             argv,
         };
         self.debounce.insert(key.to_string(), 0);
@@ -1376,6 +1536,7 @@ pub async fn run_every(
     );
     // The dispatcher's budget, so the loop and dispatch share readings.
     lp.budget = d.budget();
+    lp.preflight = Some(preflight::LeadEnv::from_process());
     loop {
         let cfg = d.current_config();
         let url = d.server_of(&cfg);

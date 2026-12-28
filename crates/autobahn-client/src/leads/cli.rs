@@ -443,6 +443,20 @@ async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(
             sd.to_path_buf(),
         )
     });
+    // The launch preflight (AB-3647), as the service's loop would find it
+    // now, but writing nothing: with this command's environment, which is
+    // the service's when run as the same user with the same profile.
+    let env = super::preflight::LeadEnv::from_process();
+    let creds = super::preflight::credentials(
+        &env,
+        env.credentials(
+            cfg.lead_subscription()
+                .and_then(|(_, s)| s.credentials.as_deref()),
+        )
+        .as_deref(),
+        chrono::Utc::now().timestamp_millis(),
+        cfg.leads.credentials_warn().as_millis() as i64,
+    );
     for k in projects {
         let _ = writeln!(s, "\n{k}:");
         let Some(p) = cfg.leads.project(&k) else {
@@ -475,6 +489,21 @@ async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(
         if let Some(why) = ProjectDir::new(sd, &k).disabled() {
             bad = true;
             let _ = writeln!(s, "  disabled: {}", why.trim());
+        }
+        let o = super::preflight::evaluate(p, &env, &creds, false);
+        let _ = writeln!(
+            s,
+            "  preflight: {}",
+            match o.blocking() {
+                Some(_) => "FAILED, no launch",
+                None => "ok",
+            }
+        );
+        if o.blocking().is_some() {
+            bad = true;
+        }
+        for line in o.lines() {
+            let _ = writeln!(s, "    {line}");
         }
         let Some(ts) = &tracker_server else {
             let _ = writeln!(s, "  (no token: the server's demand is not checked)");
