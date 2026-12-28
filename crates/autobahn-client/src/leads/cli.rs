@@ -101,7 +101,7 @@ pub fn run(a: Args) -> Result<(String, i32)> {
     match &a.command {
         None | Some(Cmd::List) => {
             let cfg = load_config(&a)?;
-            let mut s = list(&cfg, &sd);
+            let mut s = list(&cfg, &sd, chrono::Utc::now().timestamp_millis());
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
@@ -157,7 +157,7 @@ pub fn run(a: Args) -> Result<(String, i32)> {
 }
 
 /// `leads list`.
-pub fn list(cfg: &Config, sd: &Path) -> String {
+pub fn list(cfg: &Config, sd: &Path, now_ms: i64) -> String {
     let mut s = String::new();
     let socket = state::socket(sd);
     let tmux_bin = cfg.leads.tmux.clone().unwrap_or_else(|| "tmux".into());
@@ -246,7 +246,7 @@ pub fn list(cfg: &Config, sd: &Path) -> String {
             let _ = writeln!(s, "  waiting on the owner: {} on {}", q.question, q.task);
         }
     }
-    let notices = current_notices(sd, chrono::Utc::now().timestamp_millis());
+    let notices = current_notices(sd, now_ms);
     if !notices.is_empty() {
         let _ = writeln!(s, "\nnotices:");
         for n in notices {
@@ -298,7 +298,7 @@ pub(crate) fn budget_text(name: &str, standing: &crate::budget::Standing) -> Str
                     elapsed * 100.0
                 ),
                 Phase::Burn => format!(
-                    "the burn window's share ({:.0}%); the burn window is open",
+                    "the burn window's allowance ({:.0}%); the burn window is open",
                     a.allowed * 100.0
                 ),
             };

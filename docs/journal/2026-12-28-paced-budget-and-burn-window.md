@@ -92,7 +92,13 @@ beside AB-2514's keys, CHANGELOG.md.
   after it. The notice now carries `expires_ms` (the reading's
   `resets_at`), and `current_notices` drops and removes an expired one
   with no new evaluation
-  (`an_expired_budget_notice_is_dropped_without_a_new_evaluation`). Old
+  (`an_expired_budget_notice_is_dropped_without_a_new_evaluation`), at
+  both consumers (`notices::collect` and `leads list`:
+  `an_expired_budget_notice_is_not_collected`,
+  `the_leads_listing_drops_an_expired_notice`). An expired file also lends
+  nothing to the next window: a new notice of the same kind gets a
+  `since_ms` of its own
+  (`an_expired_notice_does_not_keep_its_key_into_the_next_window`). Old
   notice files have no expiry and behave as before.
 - **The dispatch warning names what the job draws on** (review). Ahead of
   pace the share is not spent, so the old suffix "draws on the share
@@ -111,6 +117,10 @@ beside AB-2514's keys, CHANGELOG.md.
 - Automatic work holding near the pace line crosses it repeatedly (pause,
   accrue, launch); each crossing is a real transition and notifies.
   Reopen with a hysteresis margin if that proves noisy.
+- A notice for a subscription only `dispatch` evaluates can be out of
+  date within its window (a paced notice holding after usage fell back
+  under pace): nothing re-evaluates it until the next dispatch, the next
+  leads round, or its expiry at the reset.
 
 ## Ruled out
 
@@ -126,7 +136,9 @@ beside AB-2514's keys, CHANGELOG.md.
   `the_same_usage_is_over_pace_early_and_under_it_later`,
   `the_burn_window_opens_before_the_reset_and_pacing_returns_after`,
   `burn_window_hours_zero_disables_the_burn_window`,
-  `a_reading_past_its_reset_is_unknown_and_never_a_burn_window`;
+  `a_reading_past_its_reset_is_unknown_and_never_a_burn_window`,
+  `the_burn_window_never_lowers_the_paced_allowance` (review);
+  the notice-expiry tests under Decisions (review);
   `leads/tests.rs` `the_paced_notice_comes_once_per_transition`,
   `the_burn_window_notice_comes_once_and_the_reset_ends_it`,
   `the_budget_line_states_the_taper_and_the_burn_window`; `config.rs`

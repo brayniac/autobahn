@@ -179,7 +179,7 @@ pub const LEAD_WORKER: &str = "(lead)";
 /// the socket path too long, unsandboxed workers, a failed launch, a lead
 /// that keeps dying, and the automatic-work budget (AB-2514, AB-3628,
 /// written by the loop and by `dispatch`): ahead of pace, spent, burn
-/// window open, burn window's share spent, or unreadable. Each is reported
+/// window open, burn window's allowance spent, or unreadable. Each is reported
 /// while it holds, and a budget notice expires at the window reset it is
 /// about (`crate::leads::current_notices`), so it does not outlive its
 /// window when nothing re-evaluates that subscription. A new one (another
@@ -825,6 +825,29 @@ mod tests {
     use super::*;
     use crate::config::Billing;
     use crate::dispatch::{Job, JobState};
+
+    /// The stop-hook path (`collect` via `lead_notices`) drops an expired
+    /// budget notice and removes its file: it reads
+    /// `leads::current_notices`, never the raw files.
+    #[test]
+    fn an_expired_budget_notice_is_not_collected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sd = tmp.path();
+        crate::leads::set_budget_notice(
+            sd,
+            "a",
+            Some((
+                crate::leads::BudgetState::Burn,
+                "the burn window is open",
+                Some(100),
+            )),
+            50,
+        );
+        assert_eq!(lead_notices(sd, 99).len(), 1);
+        assert!(lead_notices(sd, 100).is_empty());
+        // The expired file is removed, so the raw read is empty too.
+        assert!(crate::leads::read_notices(sd).is_empty());
+    }
 
     fn job(id: &str, task: &str) -> Job {
         Job {

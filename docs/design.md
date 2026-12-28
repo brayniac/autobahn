@@ -9072,12 +9072,12 @@ At or past the allowance (used percent at or above it × 100):
 The warning and the notice name which limit applies, each state its own
 notice kind: `budget-<name>-paced` (ahead of pace, the share not spent),
 `budget-<name>-spent` (the share spent), `budget-<name>-burn-spent` (the
-burn window open and its share spent too). `budget-<name>-burn` is raised
-while the burn window is open and automatic work is under it, a pause
-lifted rather than imposed, and `budget-<name>-unknown` while the usage is
-unreadable or stale. Entering a state clears the others; within a state the
-message moves with the percentage and the notice keeps its `since_ms`, so
-each transition notifies once.
+burn window open and its allowance spent too). `budget-<name>-burn` is
+raised while the burn window is open and automatic work is under it, a
+pause lifted rather than imposed, and `budget-<name>-unknown` while the
+usage is unreadable or stale. Entering a state clears the others; within a
+state the message moves with the percentage and the notice keeps its
+`since_ms`, so each transition notifies once.
 
 `autobahn-client leads` and `leads check` print the subscription's usage
 against the allowance: the paced limit and the week's elapsed share, when

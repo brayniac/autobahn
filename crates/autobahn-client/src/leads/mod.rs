@@ -216,7 +216,11 @@ fn set_notice_inner(
         Some(m) => {
             let old: Option<LeadNotice> = std::fs::read_to_string(&path)
                 .ok()
-                .and_then(|t| serde_json::from_str(&t).ok());
+                .and_then(|t| serde_json::from_str(&t).ok())
+                // An expired notice is absent: its window ended, so the next
+                // notice of this kind is a new condition with a key (and log
+                // line) of its own, even with the same text.
+                .filter(|o: &LeadNotice| !o.expires_ms.is_some_and(|t| now >= t));
             if old.as_ref().is_some_and(|o| o.message == m) {
                 return;
             }
@@ -259,7 +263,7 @@ pub(crate) enum BudgetState {
     Paced,
     /// The automatic share is spent.
     Spent,
-    /// The burn window is open and automatic work is under its share: not a
+    /// The burn window is open and automatic work is under its allowance: not a
     /// pause, but it explains a late-week burst (AB-3628).
     Burn,
     /// The burn window is open and its allowance is used too.

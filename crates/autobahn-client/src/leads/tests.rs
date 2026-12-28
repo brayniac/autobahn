@@ -907,7 +907,7 @@ async fn an_expired_budget_notice_is_dropped_without_a_new_evaluation() {
     let reading = serve_usage(&mut lp);
     let c = cfg(AB_BUDGET);
     let resets = w.clock.now() + 6 * 60 * MIN;
-    // Inside the burn window, under its share: the burn notice is raised.
+    // Inside the burn window, under its allowance: the burn notice is raised.
     set_usage(&reading, 60.0, Some(resets));
     w.demand("AB", 20 * MIN);
     lp.round(&c).await;
@@ -918,6 +918,54 @@ async fn an_expired_budget_notice_is_dropped_without_a_new_evaluation() {
     // between, and the file with it.
     assert_eq!(current_notices(w.tmp.path(), resets - MIN).len(), 1);
     assert!(current_notices(w.tmp.path(), resets).is_empty());
+    assert!(read_notices(w.tmp.path()).is_empty());
+}
+
+/// An expired notice does not lend its key to the next window: with no
+/// reader between the reset and the next week's burn window, the old file
+/// is still on disk, but the new notice is a new condition and must get a
+/// `since_ms` of its own, or sessions that saw the old one are not told.
+#[tokio::test]
+async fn an_expired_notice_does_not_keep_its_key_into_the_next_window() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    let c = cfg(AB_BUDGET);
+    let resets = w.clock.now() + 6 * 60 * MIN;
+    set_usage(&reading, 60.0, Some(resets));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    let first = budget_notices(&w);
+    assert_eq!(first[0].0, "budget-anthropic-burn");
+    // The next window's burn dispatch, nothing read in between.
+    let resets2 = resets + WEEK;
+    set_usage(&reading, 60.0, Some(resets2));
+    w.clock.set(resets2 - 6 * 60 * MIN);
+    lp.round(&c).await;
+    let n = read_notices(w.tmp.path());
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert_eq!(n[0].kind, "budget-anthropic-burn");
+    assert_ne!(n[0].since_ms, first[0].1, "{n:?}");
+    assert_eq!(n[0].expires_ms, Some(resets2));
+}
+
+/// `leads list` drops an expired budget notice and removes its file (the
+/// stop-hook path does the same through `notices::collect`): both read
+/// `current_notices`, never the raw files.
+#[tokio::test]
+async fn the_leads_listing_drops_an_expired_notice() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    let c = cfg(AB_BUDGET);
+    let resets = w.clock.now() + 6 * 60 * MIN;
+    set_usage(&reading, 60.0, Some(resets));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    let before = super::cli::list(&c, w.tmp.path(), resets - MIN);
+    assert!(before.contains("burn window is open"), "{before}");
+    let after = super::cli::list(&c, w.tmp.path(), resets);
+    assert!(!after.contains("burn window is open"), "{after}");
     assert!(read_notices(w.tmp.path()).is_empty());
 }
 

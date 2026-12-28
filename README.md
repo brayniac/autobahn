@@ -897,7 +897,8 @@ no lead (a notice says which limit: ahead of pace, share spent, or burn
 window's allowance spent; running leads finish under the idle rule), and a
 `dispatch` of a worker naming the subscription warns on the job and
 proceeds. An open burn window and an unreadable or stale budget raise
-notices of their own, and a budget notice expires at its window's reset.
+notices of their own; a budget notice that names its window's reset
+expires there.
 
 `autobahn-client leads` lists each project's session and state; `leads stop
 AB` winds AB's lead down; `leads reset AB` clears its death count and an

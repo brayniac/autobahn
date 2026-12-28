@@ -681,7 +681,7 @@ mod tests {
             resets_at_ms: Some(resets),
         });
         let s = sub("");
-        // Inside the burn window, under its share (1.0).
+        // Inside the burn window, under its allowance (1.0).
         assert!(b.standing("a", &s, NOW).await.burn_open());
         for at in [resets, resets + 3 * WINDOW_MS] {
             let st = b.standing("a", &s, at).await;
@@ -846,7 +846,7 @@ mod tests {
             other => panic!("the burn window should be open, got {other:?}"),
         }
         assert!(st.burn_open());
-        // Its share used too: over, and named as the burn window's.
+        // Its allowance used too: over, and named as the burn window's.
         match at(100.0, resets).standing("a", &s, NOW).await {
             Standing::Over {
                 case: Over::Burn,

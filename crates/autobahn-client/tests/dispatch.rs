@@ -8120,7 +8120,8 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
     assert!(
         job.warnings
             .iter()
-            .any(|w| w.contains("weekly quota is spent") && w.contains("runs anyway")),
+            .any(|w| w.contains("weekly quota is spent")
+                && w.contains("draws on the share reserved for interactive use")),
         "{:?}",
         job.warnings
     );
@@ -8143,48 +8144,6 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 
-    // Ahead of pace (20% used a day into the week: the paced limit is about
-    // 7%): the warning names the pace, not the interactive reserve, since
-    // the share itself is not spent.
-    s.svc
-        .create_task(
-            &s.admin,
-            NewTask {
-                project: "WEB".into(),
-                title: "Third task".into(),
-                body: "Create feature.txt.".into(),
-                state: Some(TaskState::Ready),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
-    let resets = chrono::Utc::now().timestamp_millis() + 6 * 24 * 3_600_000;
-    let d = dispatcher_cfg(&s, cfg(), with_usage(20.0, Some(resets)));
-    let job = d.dispatch("WEB-3", "claude", &s.repo).await.unwrap();
-    assert!(
-        job.warnings.iter().any(|w| w.contains("ahead of pace")
-            && w.contains("spends the automatic share ahead of its pace")),
-        "{:?}",
-        job.warnings
-    );
-    assert!(
-        job.warnings
-            .iter()
-            .all(|w| !w.contains("reserved for interactive use")),
-        "{:?}",
-        job.warnings
-    );
-    assert!(
-        notices()
-            .iter()
-            .any(|n| n.kind == "budget-anthropic-paced" && n.expires_ms == Some(resets)),
-        "{:?}",
-        notices()
-    );
-    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
-    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
-
     // AB-3628: the warning names which limit applies. A quarter into the
     // week, 20% used is ahead of the paced limit (12.5%), the share not
     // spent; 100% an hour before the reset is the burn window's share
@@ -8201,12 +8160,14 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
         })));
         o
     };
-    for (n, used, remaining, says, kind) in [
+    for (n, used, remaining, says, how, not_how, kind) in [
         (
             3,
             20.0,
             3 * week / 4,
             "paced limit",
+            "spends the automatic share ahead of its pace",
+            "reserved for interactive use",
             "budget-anthropic-paced",
         ),
         (
@@ -8214,6 +8175,8 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
             100.0,
             hour,
             "burn window open",
+            "draws on the share reserved for interactive use",
+            "ahead of its pace",
             "budget-anthropic-burn-spent",
         ),
     ] {
@@ -8238,11 +8201,17 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
         assert!(
             job.warnings
                 .iter()
-                .any(|w| w.contains(says) && w.contains("runs anyway")),
+                .any(|w| w.contains(says) && w.contains(how) && !w.contains(not_how)),
             "{:?}",
             job.warnings
         );
-        assert!(notices().iter().any(|n| n.kind == kind), "{:?}", notices());
+        assert!(
+            notices()
+                .iter()
+                .any(|n| n.kind == kind && n.expires_ms.is_some()),
+            "{:?}",
+            notices()
+        );
         let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     }
