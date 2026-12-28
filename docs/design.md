@@ -9048,15 +9048,18 @@ file itself; the client only reads it.
 Readings are cached for five minutes per subscription (`budget::Budget`),
 shared between `dispatch` and the leads loop. A reading whose `resets_at`
 passed is stale (AB-3628; AB-2514 counted it as a fresh, unspent window):
-the budget is unknown, which fails open with a notice, until the provider
-serves the new window, so the weekly rollover frees the budget without a
-successful fetch and never leaves a burn window open. When a read fails,
+the budget is unknown until the provider serves the new window, so a
+burn window is never left open past its reset. When a read fails,
 the last reading of the current window still serves while the allowance
 keeps accruing, so a standing can relax (and the burn window open) with no
-new data: that is the fail-open policy, and the log names the cached
-reading. Without one the budget is unknown: a notice, and no pause (the
-daily session and concurrency caps still bound spend; reopen if an outage
-ever lets automatic work eat the reserve). A budget notice carries the
+new data, and the log names the cached reading. Without one the budget is
+unknown: a notice, and (AB-3693,
+`docs/journal/2026-12-28-keychain-budget-read.md`) the leads loop
+launches no unattended lead on the subscription until a reading is in,
+while a `dispatch` on it warns and proceeds. AB-2514 failed open there;
+on a client that can never read the usage (a macOS login in the keychain,
+before AB-3693) that left the share unenforced for every unattended
+launch. A budget notice carries the
 window's reset and expires there, so a notice written by `dispatch` for a
 subscription no leads loop re-evaluates does not outlive its window.
 
@@ -9069,6 +9072,7 @@ pacing = "linear"              # the default; "none" allows the share at once
 burn_window_hours = 12         # the default; 0 disables the burn window
 burn_share = 1.0               # the default; 0 to 1
 credentials = "~/.claude/.credentials.json"   # the default
+# keychain_service = "Claude Code-credentials"  # macOS; derived by default
 # usage_url = "https://api.anthropic.com/api/oauth/usage"  # the default
 
 [workers.claude]
@@ -9095,10 +9099,21 @@ A `credentials` value starting `~/` is expanded against HOME, so the
 example above works as written. When the key is unset, the default is
 `$CLAUDE_CONFIG_DIR/.credentials.json` when the service runs with that
 variable (the agent CLI keeps its credentials in the profile it runs
-with), else `~/.claude/.credentials.json`. On a machine whose agent CLI
-holds its credentials elsewhere (macOS can use the keychain), the file
-does not exist and the budget is unknown: automatic work is not paused
-there, and the notice says so. A worker that is subscription-billed but
+with), else `~/.claude/.credentials.json`. On macOS Claude Code keeps its
+login in the login keychain and writes no file (AB-3693); when the file
+does not exist there, the token is read with `/usr/bin/security
+find-generic-password -s <service> -w`, whose output is used only as the
+request's bearer token and never logged. The service is `Claude
+Code-credentials` for the default profile and, for a `CLAUDE_CONFIG_DIR`
+profile, the same with `-` and the first 8 hex digits of the SHA-256 of
+the profile directory appended (the directory of a configured
+`credentials` file, else `CLAUDE_CONFIG_DIR`); `keychain_service`
+overrides it. The rule was not checked against a Mac's keychain when it
+was written; `security dump-keychain` (without `-d`, which prints no
+secrets) lists the names. Off macOS a missing file is an error and the
+budget is unknown. `leads list` and `leads check` print a budget line for
+every `[subscriptions]` entry, the `[leads]` one first, naming the file or
+keychain item its token was read from. A worker that is subscription-billed but
 names no `[subscriptions]` entry is outside every budget; the key is
 explicit by design (other vendors' workers are subscription-billed too),
 and, once any `[subscriptions]` entry exists, `autobahn-client leads`

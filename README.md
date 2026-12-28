@@ -919,6 +919,7 @@ automatic_share = 0.5          # the default; 0 pauses automatic work, 1 never d
 # burn_window_hours = 12       # the default: the last hours may use burn_share
 # burn_share = 1.0             # the default; 0 to 1, the limit in those hours
 # credentials = "~/.claude/.credentials.json"   # the default
+# keychain_service = "..."     # macOS: the keychain item, when no file exists
 
 [workers.claude]
 subscription = "anthropic"     # billing = "subscription" workers only
@@ -935,9 +936,13 @@ limit lifts to `burn_share`, since unused quota is lost at the reset.
 no lead (a notice says which limit: ahead of pace, share spent, or burn
 window's allowance spent; running leads finish under the idle rule), and a
 `dispatch` of a worker naming the subscription warns on the job and
-proceeds. An open burn window and an unreadable or stale budget raise
-notices of their own; a budget notice that names its window's reset
-expires there.
+proceeds. While the usage cannot be read (or the reading is stale) the
+service launches no lead either, and a `dispatch` warns and proceeds. On
+macOS, with no credentials file, the token is read from the keychain item
+Claude Code keeps its login in; `leads check` names the file or item each
+subscription's usage was read with. An open burn window and an unreadable
+or stale budget raise notices of their own; a budget notice that names its
+window's reset expires there.
 
 An unattended lead dispatches only workers naming its `[leads]
 subscription` or `billing = "local"` ones; `dispatch` refuses any other
