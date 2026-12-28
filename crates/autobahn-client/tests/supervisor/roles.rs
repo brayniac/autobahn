@@ -983,6 +983,11 @@ async fn token_files_left_on_a_done_job_are_revoked_by_a_later_pass() {
         r.go(&id);
         wait_done(&d, &id, 60).await;
         r.assert_revoked(&id).await;
+        // `done` is written before the owner exits and drops its
+        // `supervisor.lock`. A pass that finds the lock held skips the job
+        // and a service or client-start pass runs once, so on a slow host
+        // it could run before the owner let go and leave the tokens.
+        wait_lock_free(s, &id, 30).await;
         // What a server that did not answer the revocation leaves.
         let t = roles::mint(&r.minter(), "WEB-1", &id).await.unwrap();
         roles::write_tokens(&ctl(s, &id), &t).unwrap();
