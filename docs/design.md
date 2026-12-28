@@ -2344,7 +2344,11 @@ free, so that neither a waiting client nor the next dispatch of the task waits
 for it. The process that finished the job does it, unless a release or an
 attempt is still pending. It tries for 10 s. If the server does not answer,
 the files stay, and a later pass of any client or the service
-(`Dispatcher::revoke_finished_jobs`) revokes the tokens and removes them.
+(`Dispatcher::revoke_finished_jobs`) revokes the tokens and removes them. The
+pass takes the job's `supervisor.lock`; a done job whose lock is held is tried
+again every 50 ms for up to 1 s (`RESUME_LOCK_WAIT`), since a child forked
+while the pass's earlier steps held the lock keeps a copy until its exec
+(AB-3651). A job that is not done is skipped at once: its owner revokes.
 
 ## Intake gate
 

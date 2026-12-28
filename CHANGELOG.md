@@ -7,6 +7,15 @@ package when that version is new.
 
 ## Unreleased
 
+### Fixed
+
+- A client-start or service pass no longer leaves a done role job's token
+  files and tokens until the next pass when the job's `supervisor.lock` is
+  held for a moment. The pass's own earlier steps take that lock, and a child
+  the client forks meanwhile holds a copy until it starts its program; the
+  revocation now tries again for up to 1 s, as the kept-release resume does
+  (AB-3651).
+
 ## 0.1.36 - 2026-12-28
 
 Worker isolation (AB-87), off by default, a lead lease per project (AB-2510),
