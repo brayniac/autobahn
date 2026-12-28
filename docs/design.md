@@ -1899,7 +1899,8 @@ record.
 autobahn-client's leads loop (AB-2513), which calls it once per pass for each
 project it may lead and launches only when there is demand, no lease is
 held and `settings.enabled` is true. `needed` is true when there is at least
-one reason and `lead.enabled` is true ("Project lead settings" below). It is the server half of section 1 of the project doc
+one reason and `lead.enabled` is true ("Project lead settings" below). It
+is the server half of section 1 of the project doc
 `design/lead-sessions-in-tmux`. Like `attention` it is a read over existing
 tables plus `lead_leases`, scoped to one project the caller can see (another
 project answers not found), and it stores nothing. The code is
