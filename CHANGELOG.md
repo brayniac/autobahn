@@ -7,6 +7,9 @@ package when that version is new.
 
 ## Unreleased
 
+- A lead's dispatch of a group's slot that its scope refuses (AB-3126) no
+  longer clears the group's `stopped` marker (AB-3659); the marker is
+  cleared only once the slot's scope check passes.
 - The client service's leads loop runs a launch preflight before it starts
   a `claude` lead (AB-3647): it seeds the repo's trust record in the CLI's
   config, blocks the launch while the lead login's credentials are missing

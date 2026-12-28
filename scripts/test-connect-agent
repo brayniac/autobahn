@@ -96,4 +96,29 @@ else
     diff <(printf '%s\n' "$expect") "$AGYLOG" || true
     fail=1
 fi
+
+# codex branch, successful run: the script writes the env_vars list into the
+# autobahn-client table. The stub's add appends the table header, as the real
+# one does.
+cat >"$tmp/bin/codex" <<'SH'
+#!/usr/bin/env bash
+case "$2" in
+    remove) : >"$CODEX_HOME/config.toml" ;;
+    add) printf '[mcp_servers.%s]\ncommand = "x"\n\n' "$3" >>"$CODEX_HOME/config.toml" ;;
+esac
+SH
+export CODEX_HOME=$tmp/okhome
+rm -rf "$CODEX_HOME"; mkdir "$CODEX_HOME"; : >"$CODEX_HOME/config.toml"
+if ! PATH=$tmp/bin:$PATH AUTOBAHN_USER=t AUTOBAHN_CLIENT=$tmp/bin/autobahn-client \
+    "$here/connect-agent" codex lbl >/dev/null 2>&1; then
+    echo "FAIL codex env_vars: script failed"; fail=1
+else
+    want='env_vars = ["AUTOBAHN_WORKER", "AUTOBAHN_LEAD_UNATTENDED", "AUTOBAHN_LEAD_SUBSCRIPTION"]'
+    got=$(awk '/^\[/ { t = $0 } t == "[mcp_servers.autobahn-client]" && /^env_vars/' "$CODEX_HOME/config.toml")
+    if [[ $got = "$want" ]]; then
+        echo "ok   codex env_vars list"
+    else
+        echo "FAIL codex env_vars: got [$got] want [$want]"; fail=1
+    fi
+fi
 exit $fail

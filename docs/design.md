@@ -3434,9 +3434,10 @@ and 0.173.0 (`codex exec`) do not pass `AUTOBAHN_WORKER` to a stdio server
 unless its config lists the variable in `env_vars`; on 0.173.0, `checkpoint`
 ran unguarded without `AUTOBAHN_WORKER` in `env_vars` and was refused with it
 (AB-10). `scripts/connect-agent codex` writes
-`env_vars = ["AUTOBAHN_WORKER"]` into the `autobahn-client` table in
-config.toml (AB-70); with it, a `codex exec` (0.173.0) started with
-`AUTOBAHN_WORKER` set was refused `pickup` and `checkpoint`. A Codex profile
+`env_vars = ["AUTOBAHN_WORKER", "AUTOBAHN_LEAD_UNATTENDED",
+"AUTOBAHN_LEAD_SUBSCRIPTION"]` into the `autobahn-client` table in
+config.toml (AB-70, and AB-3126 for the two lead variables); with it, a
+`codex exec` (0.173.0) started with `AUTOBAHN_WORKER` set was refused `pickup` and `checkpoint`. A Codex profile
 whose `autobahn-client` table lacks that key (registered by hand or by an
 older script) needs it, or
 `-c 'mcp_servers.autobahn-client.env_vars=["AUTOBAHN_WORKER"]'` in the
