@@ -8874,8 +8874,8 @@ path under the platform's limit (104 bytes on macOS, 108 on Linux), the
 automatic-work budget not spent (below), the launch preflight passed
 (below), and no headless worker that runs without `[isolation]` for the
 project unless `allow_unsandboxed_workers` is true. After a clean suspend
-only reasons whose `since` is at or after the release count. No launch without a
-successful `lead_demand`.
+only reasons whose `since` is at or after the release count. No launch
+without a successful `lead_demand`.
 
 A launch reserves the lease (`claim_lead {client, session, reserve: true}`),
 writes `current`, then runs one tmux command on the dedicated socket
@@ -9015,7 +9015,9 @@ a death. The service reads where the login is from its own environment:
   binary.
 
 A lead CLI other than `claude` (agy, pi) gets every check as "not
-checked": nothing is written, nothing blocks, no variable is added.
+checked": nothing is written, nothing blocks, and no updater variable is
+added. `CLAUDE_CONFIG_DIR` is still passed through when the service has
+it set, as for any lead CLI.
 
 #### The automatic-work budget (AB-2514)
 

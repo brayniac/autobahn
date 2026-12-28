@@ -119,7 +119,8 @@ README "Automatic lead sessions"; CHANGELOG.
 `cargo test --locked -p autobahn-client`: passes. Each guard was removed
 once and its test failed:
 
-- no `Input.preflight` in `decide`: `expired_credentials_block_the_launch_with_one_owner_task_and_no_death`
+- no `Input.preflight` in `decide`:
+  `expired_credentials_block_the_launch_with_one_owner_task_and_no_death`
   and `an_unrecognized_trust_record_blocks_the_launch_with_a_notice` fail;
 - no trust write: `the_preflight_seeds_repo_trust_before_the_launch`
   fails;
