@@ -1149,7 +1149,7 @@ mod tests {
     fn a_missing_credentials_file_reads_the_profiles_keychain_item() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
-        let profile = tmp.path().join("home/.claude-brian");
+        let profile = tmp.path().join("home/.claude-work");
         let os = |p: &Path| Some(p.as_os_str().to_os_string());
 
         // A CLAUDE_CONFIG_DIR profile.
@@ -1291,7 +1291,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
 
         let tmp = tempfile::tempdir().unwrap();
-        let profile = tmp.path().join(".claude-brian");
+        let profile = tmp.path().join(".claude-work");
         let s = sub(&format!(
             "automatic_share = 0.5\npacing = \"none\"\n\
              credentials = {:?}\nusage_url = \"http://{addr}/usage\"\n",
