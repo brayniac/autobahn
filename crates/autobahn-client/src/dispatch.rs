@@ -1959,26 +1959,47 @@ impl Dispatcher {
 
     /// Revoke the tokens of role jobs that are done with nothing pending and
     /// whose owner did not (the server did not answer, or a kept release or
-    /// attempt was completed since), and remove their files.
+    /// attempt was completed since), and remove their files. A done job
+    /// whose lock is held is tried again for up to [`RESUME_LOCK_WAIT`]: a
+    /// child forked from this process while it held the lock, as the
+    /// resumes before this in a pass do, keeps a copy until its exec
+    /// (AB-3651).
     pub async fn revoke_finished_jobs(&self, policy: RetryPolicy) {
         let layout = self.layout();
-        for id in layout.job_ids() {
-            let ctl = layout.ctl(&id);
-            if !ctl.join(roles::TOKENS_FILE).exists() && !ctl.join(roles::MCP_FILE).exists() {
-                continue;
+        let mut todo = layout.job_ids();
+        let mut retry = LockRetry::default();
+        loop {
+            let mut busy = Vec::new();
+            for id in todo {
+                let ctl = layout.ctl(&id);
+                if !ctl.join(roles::TOKENS_FILE).exists() && !ctl.join(roles::MCP_FILE).exists() {
+                    continue;
+                }
+                let _lock = match lock_ctl(&ctl) {
+                    CtlLock::Held(l) => l,
+                    // A live owner's job is not done; it revokes its own.
+                    CtlLock::Busy
+                        if jobfiles::read_state(&ctl).is_ok_and(|s| s.phase == Phase::Done) =>
+                    {
+                        busy.push(id);
+                        continue;
+                    }
+                    CtlLock::Busy | CtlLock::Absent => continue,
+                };
+                let Ok(st) = jobfiles::read_state(&ctl) else {
+                    continue;
+                };
+                // Minted by the server the job was dispatched with.
+                let server = jobfiles::read_spec(&ctl)
+                    .map(|s| s.server)
+                    .unwrap_or_else(|_| self.server());
+                let auth = self.job_auth(&ctl, &st, None);
+                roles::revoke_finished(&server, &auth, policy, &st, &ctl, None).await;
             }
-            let CtlLock::Held(_lock) = lock_ctl(&ctl) else {
-                continue;
-            };
-            let Ok(st) = jobfiles::read_state(&ctl) else {
-                continue;
-            };
-            // Minted by the server the job was dispatched with.
-            let server = jobfiles::read_spec(&ctl)
-                .map(|s| s.server)
-                .unwrap_or_else(|_| self.server());
-            let auth = self.job_auth(&ctl, &st, None);
-            roles::revoke_finished(&server, &auth, policy, &st, &ctl, None).await;
+            if !retry.again(busy.len()).await {
+                break;
+            }
+            todo = busy;
         }
     }
 
