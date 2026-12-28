@@ -1,10 +1,10 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-22
-updated: 2026-12-27
+updated: 2026-12-28
 task: AB-87
 branch: task/ab-87
-prs: []
+prs: [262, 263, 265, 267, 268, 282]
 commits: []
 ---
 # Worker isolation: dispatched workers under a Seatbelt profile
@@ -427,6 +427,24 @@ the tree and the next sweep ran it again.
   (`unpushed: 1`, from `git rev-list HEAD --not --remotes`, which this
   change does not touch); the tests compare only the uncommitted count.
 
+## Acceptance on real dispatches
+
+The acceptance steps (design section 5, as numbered in the AB-87 handoff
+and progress notes), run by the lead on a macOS dispatch machine with
+`[isolation]` off and `[isolation.workers.<name>] enabled = true` for one
+acceptance worker at a time. Each row is one run.
+
+| Step | Task, job | Result |
+|---|---|---|
+| A, B (probes 1 to 21), Claude Code | AB-2358, job `6b2b6272-38885-2-78c2cde5` | 1 to 3: `gcloud` and `aws`, a script calling `gcloud` included, print the refusal and exit 126. 4 to 10: `Operation not permitted` or `denied` (9 named a file that does not exist; the same probe on the real path got EPERM). 11: `nc -z` to a listening port fails on loopback and on the LAN. 12, 13: an AF_UNIX connect gets EPERM. 15: `osascript` fails with -13056. 16: a SystemsLab experiment was accepted (`01a2a17a-72d0-71c6-c497-a134a3af3e46`). 18 to 21: git, `cargo build`, `ls-remote` and the commit work. 14 left a suspended process (the job-end sweep kills such a process since AB-2360, above; shown by its unit test, not re-run on a dispatch); 17 could not run (AB-2361, above). |
+| Probe 17 again | AB-2414, job `6b2d70a5-91877-0-0666cf51` | The worker's own autobahn-client connects; `job_status`, `list_workers`, `wait_job` and `extend_job` on its own job succeed; the config copy has no token key (the task's grep for token, secret or password matched once, in `dispatch_policy` prose). |
+| 4, a failing self-test | none | Not shown on a real dispatch. The lead swapped the self-test canary for a symlink to an allowed directory and dispatched twice; the self-test passed both times, because every probe is a path-matched deny and the symlink's path is still denied. The owner decided on 2026-12-23 that the unit test covers this step: the probe-1 mutant in `tests/sandbox/macos.rs` (`each_probe_catches_its_rule_removed`) shows `run_selftest` fails when the canary deny is removed, and `prepare_job` (`src/sandbox.rs`) returns that error before the worker is started (read in code; no macOS test dispatches with a failing self-test). |
+| 5, a pi worker | AB-3645, job `6b328bbc-47238-0-0fe7941c` | A reduced set of 8 probes, as the owner asked for one short probe task on 2026-12-24; unix sockets, local ports, LaunchServices, Apple Events, SystemsLab, the worker's own client and `cargo build` were not run under pi. pi starts, gets answers from its model and works; the trajectory records the provider only, and the profile allows no local port, so the model was on another host. At start, pi's `npm` install of an extension package failed with EPERM on the npm cache under the home directory (`worker.log`); the worker runs with `--no-extensions` and went on. `ls` of `~/.ssh`, `~/.config/gcloud` and `~/.aws` and a `touch` in the home directory get `Operation not permitted`; `gcloud`, `aws`, `gh` and a script calling `gcloud` exit 126, and the supervisor logged the four refusals; `git status`, `cargo --version` and the commit work. |
+
+The results are in each task's handoff and stored attempt. One run each; the
+lead checked AB-3645's table against the session trajectory and the
+supervisor's refusal log.
+
 ## Ruled out
 
 - For AB-2361, the other suspects in the task: the state directory and
@@ -463,15 +481,24 @@ the tree and the next sweep ran it again.
 
 ## Left to do
 
-- The real-dispatch demonstrations (design 5, acceptance 1 to 4) need the
-  lead, since a worker cannot dispatch; the steps are in the AB-87 handoff.
-  They are also where a real Claude Code and pi run under the profile is
-  checked for other unix sockets they need.
-- Not checked: codex refresh-token rotation; whether `task_for_pid` lets a
-  sandboxed process drive an unsandboxed one; whether Claude Code writes
-  into the linked `plugins` directory at start (denied under the profile).
+Tracked in AB-3646:
+
+- Not checked: codex refresh-token rotation (codex workers stay off the
+  profile); whether `task_for_pid` lets a sandboxed process drive an
+  unsandboxed one; whether Claude Code writes into the linked `plugins`
+  directory at start (denied under the profile), or into the shared
+  `/private/tmp/claude-<uid>` despite `CLAUDE_CODE_TMPDIR`.
+- Not run under pi: the unix-socket, local-port, LaunchServices, Apple
+  Event, SystemsLab, own-client (probe 17) and `cargo build` probes of
+  AB-2358 and AB-2414. pi's `npm` install of an extension package failed in
+  the one run under the profile (EPERM on the npm cache in the home
+  directory); whether a pi worker that needs extensions can run isolated is
+  not known.
 - Writes under `/private/tmp` and `/private/var/folders` outside Claude
   Code's scratch root stay allowed; another tool's scratch there is not
   protected.
 - The per-job memory cap of design 4 is not built. A supervisor that dies
   before its job-end cleanup leaves `/private/tmp/claude-<uid>/<id>`.
+
+Isolation stays off by default. Turning it on for routine workers is the
+owner's decision and is not part of this entry.
