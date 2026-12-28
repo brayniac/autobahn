@@ -143,6 +143,11 @@ pub struct LeadNotice {
     pub kind: String,
     pub message: String,
     pub since_ms: i64,
+    /// When the notice stops being true on its own (a budget notice is
+    /// about one window, which ends at its reset): `current_notices` drops
+    /// and removes it then. `None` holds until cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_ms: Option<i64>,
 }
 
 fn notices_dir(state_dir: &Path) -> PathBuf {
@@ -164,8 +169,23 @@ pub fn read_notices(state_dir: &Path) -> Vec<LeadNotice> {
     out
 }
 
+/// The notices that still hold at `now_ms`: `read_notices` less any whose
+/// `expires_ms` passed, whose files are removed. A budget notice written by
+/// `dispatch` for a subscription no leads loop re-evaluates would otherwise
+/// outlive its window (a burn notice saying work may use 100% after the
+/// reset it named).
+pub(crate) fn current_notices(state_dir: &Path, now_ms: i64) -> Vec<LeadNotice> {
+    let (expired, current): (Vec<_>, Vec<_>) = read_notices(state_dir)
+        .into_iter()
+        .partition(|n| n.expires_ms.is_some_and(|t| now_ms >= t));
+    for n in expired {
+        set_notice(state_dir, &n.project, &n.kind, None, now_ms);
+    }
+    current
+}
+
 fn set_notice(state_dir: &Path, project: &str, kind: &str, message: Option<&str>, now: i64) {
-    set_notice_inner(state_dir, project, kind, message, now, false);
+    set_notice_inner(state_dir, project, kind, message, now, false, None);
 }
 
 /// `keep_since` is for a notice whose message moves while its condition
@@ -181,6 +201,7 @@ fn set_notice_inner(
     message: Option<&str>,
     now: i64,
     keep_since: bool,
+    expires_ms: Option<i64>,
 ) {
     let name = if project.is_empty() {
         format!("{kind}.json")
@@ -195,7 +216,11 @@ fn set_notice_inner(
         Some(m) => {
             let old: Option<LeadNotice> = std::fs::read_to_string(&path)
                 .ok()
-                .and_then(|t| serde_json::from_str(&t).ok());
+                .and_then(|t| serde_json::from_str(&t).ok())
+                // An expired notice is absent: its window ended, so the next
+                // notice of this kind is a new condition with a key (and log
+                // line) of its own, even with the same text.
+                .filter(|o: &LeadNotice| !o.expires_ms.is_some_and(|t| now >= t));
             if old.as_ref().is_some_and(|o| o.message == m) {
                 return;
             }
@@ -218,6 +243,7 @@ fn set_notice_inner(
                 kind: kind.into(),
                 message: m.into(),
                 since_ms,
+                expires_ms,
             };
             if let Ok(t) = serde_json::to_string(&n) {
                 let _ = state::write_text(&path, &t);
@@ -226,49 +252,133 @@ fn set_notice_inner(
     }
 }
 
-/// A budget notice's state: the two are different notices (different
-/// kinds, so different seen-marker keys), because a session told
-/// "unreadable, not paused" must be told again when the share turns out
-/// to be spent.
-#[derive(Clone, Copy, PartialEq)]
+/// A budget notice's state. Each is a different notice (a different kind,
+/// so a different seen-marker key), because a session told one state must
+/// be told the next: "unreadable, not paused" and then "spent", "ahead of
+/// pace" and then "burn window open". Within a state the message moves
+/// (the live percentage) and the notice does not.
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum BudgetState {
+    /// Ahead of pace: the paced limit is used, the share is not (AB-3628).
+    Paced,
+    /// The automatic share is spent.
     Spent,
+    /// The burn window is open and automatic work is under its allowance: not a
+    /// pause, but it explains a late-week burst (AB-3628).
+    Burn,
+    /// The burn window is open and its allowance is used too.
+    BurnSpent,
+    /// The usage is unreadable or stale.
     Unknown,
 }
 
-/// The automatic-work budget notice for subscription `name` (AB-2514),
-/// written by the leads loop and by `dispatch`: set while the share is
-/// spent (`BudgetState::Spent`) or the usage unreadable
-/// (`BudgetState::Unknown`), cleared by any evaluation that finds it
-/// under. Within one state the message may move (the live percentage);
-/// the notice's `since_ms` holds, so sessions are not told again.
+impl BudgetState {
+    const ALL: [BudgetState; 5] = [
+        BudgetState::Paced,
+        BudgetState::Spent,
+        BudgetState::Burn,
+        BudgetState::BurnSpent,
+        BudgetState::Unknown,
+    ];
+
+    fn suffix(self) -> &'static str {
+        match self {
+            BudgetState::Paced => "paced",
+            BudgetState::Spent => "spent",
+            BudgetState::Burn => "burn",
+            BudgetState::BurnSpent => "burn-spent",
+            BudgetState::Unknown => "unknown",
+        }
+    }
+}
+
+/// The notice a budget standing raises, if any.
+pub(crate) fn budget_notice_of(
+    standing: &crate::budget::Standing,
+) -> Option<(BudgetState, String, Option<i64>)> {
+    use crate::budget::{Over, Phase, Standing};
+    match standing {
+        Standing::Unlimited => None,
+        Standing::Over {
+            case,
+            message,
+            resets_at_ms,
+        } => Some((
+            match case {
+                Over::Paced => BudgetState::Paced,
+                Over::Spent => BudgetState::Spent,
+                Over::Burn => BudgetState::BurnSpent,
+            },
+            message.clone(),
+            *resets_at_ms,
+        )),
+        Standing::Unknown { message } => Some((BudgetState::Unknown, message.clone(), None)),
+        Standing::Under {
+            used_percent,
+            allowance,
+        } if allowance.phase == Phase::Burn => Some((
+            BudgetState::Burn,
+            format!(
+                "the burn window is open{}: automatic work may use up to {:.0}% of the weekly \
+                 quota, since what is unused at the reset is lost ({used_percent:.1}% used)",
+                allowance
+                    .resets_at_ms
+                    .map(|t| format!(" until the reset at {}", rfc3339(t)))
+                    .unwrap_or_default(),
+                allowance.allowed * 100.0
+            ),
+            allowance.resets_at_ms,
+        )),
+        Standing::Under { .. } => None,
+    }
+}
+
+/// Set (or clear) subscription `name`'s budget notice from `standing`.
+pub(crate) fn record_budget(
+    state_dir: &Path,
+    name: &str,
+    standing: &crate::budget::Standing,
+    now: i64,
+) {
+    let n = budget_notice_of(standing);
+    set_budget_notice(
+        state_dir,
+        name,
+        n.as_ref().map(|(s, m, e)| (*s, m.as_str(), *e)),
+        now,
+    );
+}
+
+/// The automatic-work budget notice for subscription `name` (AB-2514,
+/// AB-3628), written by the leads loop and by `dispatch`: set while one of
+/// the [`BudgetState`]s holds, cleared by any evaluation that finds none,
+/// and expired at the reading's window reset by `current_notices`, since
+/// the state it names is about that window only. Within one state the
+/// message may move (the live percentage); the notice's `since_ms` holds,
+/// so sessions are not told again. Entering a state clears every other
+/// state's notice.
 pub(crate) fn set_budget_notice(
     state_dir: &Path,
     name: &str,
-    state: Option<(BudgetState, &str)>,
+    state: Option<(BudgetState, &str, Option<i64>)>,
     now: i64,
 ) {
-    let kind = |s: BudgetState| {
-        let suffix = match s {
-            BudgetState::Spent => "spent",
-            BudgetState::Unknown => "unknown",
-        };
-        format!("budget-{name}-{suffix}")
-    };
-    match state {
-        None => {
-            for s in [BudgetState::Spent, BudgetState::Unknown] {
-                set_notice(state_dir, "", &kind(s), None, now);
-            }
+    let kind = |s: BudgetState| format!("budget-{name}-{}", s.suffix());
+    for s in BudgetState::ALL {
+        if state.is_none_or(|(cur, _, _)| cur != s) {
+            set_notice(state_dir, "", &kind(s), None, now);
         }
-        Some((s, message)) => {
-            let other = match s {
-                BudgetState::Spent => BudgetState::Unknown,
-                BudgetState::Unknown => BudgetState::Spent,
-            };
-            set_notice(state_dir, "", &kind(other), None, now);
-            set_notice_inner(state_dir, "", &kind(s), Some(message), now, true);
-        }
+    }
+    if let Some((s, message, expires_ms)) = state {
+        set_notice_inner(
+            state_dir,
+            "",
+            &kind(s),
+            Some(message),
+            now,
+            true,
+            expires_ms,
+        );
     }
 }
 
@@ -462,30 +572,14 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         // lead is never wound down for it; the idle rule ends it.
         let over_budget = match cfg.lead_subscription() {
             None => None,
-            Some((name, sub)) => match self.budget.standing(name, sub, now).await {
-                crate::budget::Standing::Spent { message } => {
-                    set_budget_notice(
-                        &self.state_dir,
-                        name,
-                        Some((BudgetState::Spent, &message)),
-                        now,
-                    );
-                    Some(message)
+            Some((name, sub)) => {
+                let standing = self.budget.standing(name, sub, now).await;
+                record_budget(&self.state_dir, name, &standing, now);
+                match standing {
+                    crate::budget::Standing::Over { message, .. } => Some(message),
+                    _ => None,
                 }
-                crate::budget::Standing::Unknown { message } => {
-                    set_budget_notice(
-                        &self.state_dir,
-                        name,
-                        Some((BudgetState::Unknown, &message)),
-                        now,
-                    );
-                    None
-                }
-                _ => {
-                    set_budget_notice(&self.state_dir, name, None, now);
-                    None
-                }
-            },
+            }
         };
 
         // Demand: each enabled project, and each project with a session on

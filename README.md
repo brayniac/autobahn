@@ -876,6 +876,9 @@ Automatic work can be held to a share of the account's weekly quota
 ```toml
 [subscriptions.anthropic]
 automatic_share = 0.5          # the default; 0 pauses automatic work, 1 never does
+# pacing = "linear"            # the default: the share accrues over the week
+# burn_window_hours = 12       # the default: the last hours may use burn_share
+# burn_share = 1.0             # the default; 0 to 1, the limit in those hours
 # credentials = "~/.claude/.credentials.json"   # the default
 
 [workers.claude]
@@ -885,9 +888,17 @@ subscription = "anthropic"     # billing = "subscription" workers only
 subscription = "anthropic"     # the account lead sessions bill
 ```
 
-At or past the share, the service launches no lead (a notice says so;
-running leads finish under the idle rule), and a `dispatch` of a worker
-naming the subscription warns on the job and proceeds.
+The share is paced: a day into the week, automatic work may have used a
+seventh of it. In the last `burn_window_hours` before the weekly reset the
+limit lifts to `burn_share`, since unused quota is lost at the reset.
+`pacing = "none"` allows the whole share at once, and `burn_window_hours =
+0` turns the burn window off. At or past the limit, the service launches
+no lead (a notice says which limit: ahead of pace, share spent, or burn
+window's allowance spent; running leads finish under the idle rule), and a
+`dispatch` of a worker naming the subscription warns on the job and
+proceeds. An open burn window and an unreadable or stale budget raise
+notices of their own; a budget notice that names its window's reset
+expires there.
 
 `autobahn-client leads` lists each project's session and state; `leads stop
 AB` winds AB's lead down; `leads reset AB` clears its death count and an

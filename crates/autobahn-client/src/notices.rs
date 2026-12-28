@@ -168,7 +168,7 @@ pub fn collect(layout: &Layout, scope: &Scope, now_ms: u64) -> Vec<Notice> {
             out.push(n);
         }
     }
-    out.extend(lead_notices(&layout.state_dir));
+    out.extend(lead_notices(&layout.state_dir, now_ms));
     out
 }
 
@@ -177,14 +177,17 @@ pub const LEAD_WORKER: &str = "(lead)";
 
 /// The notices of the service's leads loop (`crate::leads`): tmux missing,
 /// the socket path too long, unsandboxed workers, a failed launch, a lead
-/// that keeps dying, and the automatic-work budget spent or unreadable
-/// (AB-2514, written by the loop and by `dispatch`). Each is reported while
-/// it holds; a new one (another message or start) has a new key, except a
-/// budget notice, whose message moves with the live percentage: it keeps
-/// its key while its state (spent, or unreadable) holds, and the two
-/// states are different kinds (`crate::leads::set_budget_notice`).
-fn lead_notices(state_dir: &Path) -> Vec<Notice> {
-    crate::leads::read_notices(state_dir)
+/// that keeps dying, and the automatic-work budget (AB-2514, AB-3628,
+/// written by the loop and by `dispatch`): ahead of pace, spent, burn
+/// window open, burn window's allowance spent, or unreadable. Each is reported
+/// while it holds, and a budget notice expires at the window reset it is
+/// about (`crate::leads::current_notices`), so it does not outlive its
+/// window when nothing re-evaluates that subscription. A new one (another
+/// message or start) has a new key, except a budget notice, whose message
+/// moves with the live percentage: it keeps its key while its state holds,
+/// and each state is a different kind (`crate::leads::set_budget_notice`).
+fn lead_notices(state_dir: &Path, now_ms: u64) -> Vec<Notice> {
+    crate::leads::current_notices(state_dir, now_ms as i64)
         .into_iter()
         .map(|n| Notice {
             key: format!("lead:{}:{}:{}", n.project, n.kind, n.since_ms),
@@ -822,6 +825,29 @@ mod tests {
     use super::*;
     use crate::config::Billing;
     use crate::dispatch::{Job, JobState};
+
+    /// The stop-hook path (`collect` via `lead_notices`) drops an expired
+    /// budget notice and removes its file: it reads
+    /// `leads::current_notices`, never the raw files.
+    #[test]
+    fn an_expired_budget_notice_is_not_collected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sd = tmp.path();
+        crate::leads::set_budget_notice(
+            sd,
+            "a",
+            Some((
+                crate::leads::BudgetState::Burn,
+                "the burn window is open",
+                Some(100),
+            )),
+            50,
+        );
+        assert_eq!(lead_notices(sd, 99).len(), 1);
+        assert!(lead_notices(sd, 100).is_empty());
+        // The expired file is removed, so the raw read is empty too.
+        assert!(crate::leads::read_notices(sd).is_empty());
+    }
 
     fn job(id: &str, task: &str) -> Job {
         Job {

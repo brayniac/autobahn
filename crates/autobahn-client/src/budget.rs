@@ -47,22 +47,142 @@ pub struct Reading {
     pub resets_at_ms: Option<i64>,
 }
 
+/// The weekly window's length: the provider's `seven_day` limit resets
+/// once a week, so the window a reading describes starts a week before its
+/// `resets_at`.
+pub const WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// How the allowance at one moment was set (AB-3628).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Phase {
+    /// The whole share, from the window's start: `pacing = "none"`, or no
+    /// `resets_at` to pace against.
+    Flat,
+    /// `automatic_share` × the window's elapsed fraction.
+    Paced {
+        /// The window's elapsed fraction, 0 to 1.
+        elapsed: f64,
+    },
+    /// The burn window is open: the reset is at most `burn_window_hours`
+    /// away, and what is unused then is lost.
+    Burn,
+}
+
+/// What automatic work may use of a subscription's weekly quota now.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Allowance {
+    /// The allowed share of the weekly quota now, 0 to 1.
+    pub allowed: f64,
+    /// `automatic_share`.
+    pub share: f64,
+    pub phase: Phase,
+    /// The reset of the window the reading describes, when known.
+    pub resets_at_ms: Option<i64>,
+    /// When the burn window opens, while it is ahead.
+    pub burn_opens_ms: Option<i64>,
+}
+
+/// The allowance for `sub` at `now_ms`, given the reset of the window the
+/// reading describes. `Err` when that reset is not in the future: the
+/// reading is stale, and nothing can be said about the new window.
+pub fn allowance(
+    sub: &SubscriptionConfig,
+    resets_at_ms: Option<i64>,
+    now_ms: i64,
+) -> std::result::Result<Allowance, String> {
+    let share = sub.automatic_share();
+    let Some(resets) = resets_at_ms else {
+        // Nothing to pace against and no reset to burn toward: the flat
+        // share.
+        return Ok(Allowance {
+            allowed: share,
+            share,
+            phase: Phase::Flat,
+            resets_at_ms: None,
+            burn_opens_ms: None,
+        });
+    };
+    let remaining = resets - now_ms;
+    if remaining <= 0 {
+        return Err(format!(
+            "the reading's window reset at {} and no reading of the new window is in",
+            crate::leads::rfc3339(resets)
+        ));
+    }
+    let paced = match sub.pacing() {
+        crate::config::Pacing::None => (share, Phase::Flat),
+        crate::config::Pacing::Linear => {
+            // The window's length is a constant, so the division is always
+            // defined; a clock behind the provider's (remaining over a week)
+            // or ahead of it clamps to the window's ends.
+            let elapsed = ((WINDOW_MS - remaining) as f64 / WINDOW_MS as f64).clamp(0.0, 1.0);
+            ((share * elapsed).min(share), Phase::Paced { elapsed })
+        }
+    };
+    let burn_ms = (sub.burn_window_hours() * 3_600_000.0) as i64;
+    if burn_ms > 0 && remaining <= burn_ms {
+        return Ok(Allowance {
+            allowed: sub.burn_share().max(paced.0),
+            share,
+            phase: Phase::Burn,
+            resets_at_ms: Some(resets),
+            burn_opens_ms: None,
+        });
+    }
+    Ok(Allowance {
+        allowed: paced.0,
+        share,
+        phase: paced.1,
+        resets_at_ms: Some(resets),
+        burn_opens_ms: (burn_ms > 0).then(|| resets - burn_ms),
+    })
+}
+
+/// Why automatic work is over budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Over {
+    /// Ahead of pace: the paced allowance is used, the share is not.
+    Paced,
+    /// The automatic share is spent (or is 0).
+    Spent,
+    /// The burn window is open and its allowance is used too.
+    Burn,
+}
+
 /// What the budget says about automatic work on one subscription now.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Standing {
     /// `automatic_share` is 1: the budget never pauses automatic work.
     Unlimited,
-    /// Under the share: automatic work may run.
+    /// Under the allowance: automatic work may run.
     Under {
         used_percent: f64,
-        share: f64,
+        allowance: Allowance,
+    },
+    /// At or over the allowance (or the share is 0); `case` says which
+    /// limit, and the message says so. `resets_at_ms` is the reading's
+    /// window reset, when known: the notice this standing raises expires
+    /// there (`crate::leads::current_notices`).
+    Over {
+        case: Over,
+        message: String,
         resets_at_ms: Option<i64>,
     },
-    /// At or over the share (or the share is 0): the message says so.
-    Spent { message: String },
-    /// The usage could not be read; the message says why. Automatic work
-    /// is not paused on an unreadable budget, but the message is a notice.
+    /// The usage could not be read, or the reading is of a window that has
+    /// reset; the message says why. Automatic work is not paused on an
+    /// unreadable budget, but the message is a notice.
     Unknown { message: String },
+}
+
+impl Standing {
+    /// True while the burn window is open.
+    pub fn burn_open(&self) -> bool {
+        match self {
+            Standing::Under { allowance, .. } => allowance.phase == Phase::Burn,
+            Standing::Over { case, .. } => *case == Over::Burn,
+            _ => false,
+        }
+    }
 }
 
 /// What a [`FakeUsage`] holds: a function from the subscription's name and
@@ -120,40 +240,78 @@ impl Budget {
             return Standing::Unlimited;
         }
         if share <= 0.0 {
-            return Standing::Spent {
+            return Standing::Over {
+                case: Over::Spent,
                 message: format!(
                     "automatic_share on subscription {name} is 0, so automatic work on it is \
                      paused"
                 ),
+                resets_at_ms: None,
             };
         }
-        match self.reading(name, sub, now_ms).await {
-            Err(e) => Standing::Unknown {
-                message: format!("subscription {name}'s weekly usage could not be read: {e:#}"),
-            },
-            // The window the reading describes ended and the provider has
-            // not served a fresh one; the new window starts unspent.
-            Ok(r) if r.resets_at_ms.is_some_and(|t| now_ms >= t) => Standing::Under {
-                used_percent: 0.0,
-                share,
-                resets_at_ms: None,
-            },
-            Ok(r) if r.used_percent >= share * 100.0 => Standing::Spent {
-                message: format!(
-                    "the automatic share ({:.0}%) of subscription {name}'s weekly quota is spent \
-                     ({:.1}% of the account's weekly limit used{})",
-                    share * 100.0,
-                    r.used_percent,
-                    r.resets_at_ms
-                        .map(|t| format!("; resets {}", crate::leads::rfc3339(t)))
-                        .unwrap_or_default()
-                ),
-            },
-            Ok(r) => Standing::Under {
+        let r = match self.reading(name, sub, now_ms).await {
+            Ok(r) => r,
+            Err(e) => {
+                return Standing::Unknown {
+                    message: format!("subscription {name}'s weekly usage could not be read: {e:#}"),
+                };
+            }
+        };
+        // A reading whose window has reset is stale: unknown (fail open),
+        // never a burn window left open past its reset.
+        let a = match allowance(sub, r.resets_at_ms, now_ms) {
+            Ok(a) => a,
+            Err(why) => {
+                return Standing::Unknown {
+                    message: format!("subscription {name}'s weekly usage is stale: {why}"),
+                };
+            }
+        };
+        if r.used_percent < a.allowed * 100.0 {
+            return Standing::Under {
                 used_percent: r.used_percent,
-                share,
-                resets_at_ms: r.resets_at_ms,
-            },
+                allowance: a,
+            };
+        }
+        let resets = a
+            .resets_at_ms
+            .map(|t| format!("; resets {}", crate::leads::rfc3339(t)))
+            .unwrap_or_default();
+        let used = r.used_percent;
+        let share = share * 100.0;
+        let (case, message) = match a.phase {
+            Phase::Burn => (
+                Over::Burn,
+                format!(
+                    "burn window open, and its allowance ({:.0}%) of subscription {name}'s \
+                     weekly quota is spent too ({used:.1}% of the account's weekly limit \
+                     used{resets})",
+                    a.allowed * 100.0
+                ),
+            ),
+            Phase::Paced { elapsed } if used < share => (
+                Over::Paced,
+                format!(
+                    "automatic work on subscription {name} is ahead of pace: the paced limit \
+                     is {:.1}% now ({:.0}% of the week elapsed, of an automatic share of \
+                     {share:.0}%, which is not spent) and {used:.1}% of the account's weekly \
+                     limit is used{resets}",
+                    a.allowed * 100.0,
+                    elapsed * 100.0
+                ),
+            ),
+            _ => (
+                Over::Spent,
+                format!(
+                    "the automatic share ({share:.0}%) of subscription {name}'s weekly quota is \
+                     spent ({used:.1}% of the account's weekly limit used{resets})"
+                ),
+            ),
+        };
+        Standing::Over {
+            case,
+            message,
+            resets_at_ms: a.resets_at_ms,
         }
     }
 
@@ -380,9 +538,12 @@ mod tests {
         assert!(parse_usage(&json!({"limits": []})).is_err());
     }
 
+    /// `pacing = "none"` with the burn window off is AB-2514's flat
+    /// threshold: at or over the share is spent, whatever the time in the
+    /// window.
     #[tokio::test]
     async fn under_at_and_over_the_share() {
-        let s = sub("");
+        let s = sub("pacing = \"none\"\nburn_window_hours = 0");
         let under = fake(Reading {
             used_percent: 49.9,
             resets_at_ms: None,
@@ -397,7 +558,11 @@ mod tests {
                 resets_at_ms: Some(NOW + 60 * MIN),
             });
             match b.standing("a", &s, NOW).await {
-                Standing::Spent { message } => {
+                Standing::Over {
+                    case: Over::Spent,
+                    message,
+                    ..
+                } => {
                     assert!(message.contains("50%"), "{message}");
                 }
                 other => panic!("{used}% should be spent, got {other:?}"),
@@ -411,7 +576,7 @@ mod tests {
         let zero = sub("automatic_share = 0.0");
         assert!(matches!(
             b.standing("a", &zero, NOW).await,
-            Standing::Spent { .. }
+            Standing::Over { .. }
         ));
         let one = sub("automatic_share = 1.0");
         assert!(matches!(
@@ -504,26 +669,29 @@ mod tests {
         assert_eq!(p, Path::new("/home/u/.claude/.credentials.json"));
     }
 
+    /// AB-2514 counted a reading past its reset as a fresh, unspent window.
+    /// Under pacing that guess would pause (the new window's allowance
+    /// starts at 0) or, worse, keep a burn window open; so a stale reading
+    /// is unknown, which fails open with a notice.
     #[tokio::test]
-    async fn the_window_rolls_over_at_the_providers_reset() {
+    async fn a_reading_past_its_reset_is_unknown_and_never_a_burn_window() {
         let resets = NOW + 10 * MIN;
         let b = fake(Reading {
             used_percent: 80.0,
             resets_at_ms: Some(resets),
         });
         let s = sub("");
-        assert!(matches!(
-            b.standing("a", &s, NOW).await,
-            Standing::Spent { .. }
-        ));
-        // Past the reset, the same stale reading no longer pauses: the new
-        // window starts unspent.
-        assert!(matches!(
-            b.standing("a", &s, resets).await,
-            Standing::Under {
-                used_percent, ..
-            } if used_percent == 0.0
-        ));
+        // Inside the burn window, under its allowance (1.0).
+        assert!(b.standing("a", &s, NOW).await.burn_open());
+        for at in [resets, resets + 3 * WINDOW_MS] {
+            let st = b.standing("a", &s, at).await;
+            assert!(
+                matches!(&st, Standing::Unknown { message } if message.contains("stale")),
+                "{st:?}"
+            );
+            assert!(!st.burn_open());
+        }
+        assert!(allowance(&s, Some(resets), resets).is_err());
     }
 
     #[tokio::test]
@@ -539,17 +707,17 @@ mod tests {
                 resets_at_ms: Some(NOW + 600 * MIN),
             })
         }))));
-        let s = sub("");
+        let s = sub("burn_window_hours = 0");
         assert!(matches!(
             b.standing("a", &s, NOW).await,
-            Standing::Spent { .. }
+            Standing::Over { .. }
         ));
         // The provider goes away: the cached reading still answers, past
         // its TTL too, while its window lasts.
         *fail.lock().unwrap() = true;
         assert!(matches!(
             b.standing("a", &s, NOW + 30 * MIN).await,
-            Standing::Spent { .. }
+            Standing::Over { .. }
         ));
         // Past the window's reset the stale reading is not trusted: unknown.
         assert!(matches!(
@@ -576,5 +744,189 @@ mod tests {
         b.standing("a", &s, NOW + CACHE_TTL.as_millis() as i64)
             .await;
         assert_eq!(*calls.lock().unwrap(), 2);
+    }
+    const HOUR: i64 = 60 * MIN;
+
+    fn at(used: f64, resets: i64) -> Budget {
+        fake(Reading {
+            used_percent: used,
+            resets_at_ms: Some(resets),
+        })
+    }
+
+    /// Linear accrual: 0 at the window's start, half the share at its
+    /// middle, the whole share at its end; a clock behind the provider's
+    /// (the reset over a week away) clamps to the start, not below it.
+    #[test]
+    fn the_allowance_accrues_linearly_over_the_window() {
+        let s = sub("burn_window_hours = 0");
+        let allowed = |resets: i64| allowance(&s, Some(resets), NOW).unwrap().allowed;
+        assert_eq!(allowed(NOW + WINDOW_MS), 0.0);
+        assert_eq!(allowed(NOW + WINDOW_MS / 2), 0.25);
+        assert!((allowed(NOW + 1) - 0.5).abs() < 1e-6);
+        assert!(allowed(NOW + 1) <= 0.5);
+        assert_eq!(allowed(NOW + WINDOW_MS + 3 * HOUR), 0.0);
+        let a = allowance(&s, Some(NOW + WINDOW_MS / 4), NOW).unwrap();
+        assert_eq!(a.phase, Phase::Paced { elapsed: 0.75 });
+        assert_eq!(a.allowed, 0.375);
+        // Without a reset to pace against, the flat share.
+        let a = allowance(&s, None, NOW).unwrap();
+        assert_eq!((a.allowed, a.phase), (0.5, Phase::Flat));
+        // `pacing = "none"`: the whole share from the window's start.
+        let flat = sub("pacing = \"none\"\nburn_window_hours = 0");
+        let a = allowance(&flat, Some(NOW + WINDOW_MS), NOW).unwrap();
+        assert_eq!((a.allowed, a.phase), (0.5, Phase::Flat));
+    }
+
+    /// The same utilization is over pace early in the window and under it
+    /// later; over pace is its own case, not "spent".
+    #[tokio::test]
+    async fn the_same_usage_is_over_pace_early_and_under_it_later() {
+        let s = sub("burn_window_hours = 0");
+        // A quarter of the week elapsed: the paced limit is 12.5%.
+        match at(20.0, NOW + 3 * WINDOW_MS / 4)
+            .standing("a", &s, NOW)
+            .await
+        {
+            Standing::Over {
+                case: Over::Paced,
+                message,
+                ..
+            } => {
+                assert!(message.contains("ahead of pace"), "{message}");
+                assert!(message.contains("paced limit is 12.5%"), "{message}");
+            }
+            other => panic!("20% at a quarter of the week should be paced, got {other:?}"),
+        }
+        // Half the week elapsed: the paced limit is 25%.
+        assert!(matches!(
+            at(20.0, NOW + WINDOW_MS / 2).standing("a", &s, NOW).await,
+            Standing::Under { .. }
+        ));
+        // Past the share is spent, wherever the pace is.
+        assert!(matches!(
+            at(50.0, NOW + WINDOW_MS / 2).standing("a", &s, NOW).await,
+            Standing::Over {
+                case: Over::Spent,
+                ..
+            }
+        ));
+        // With `pacing = "none"`, the same 20% early in the week is under.
+        let flat = sub("pacing = \"none\"\nburn_window_hours = 0");
+        assert!(matches!(
+            at(20.0, NOW + 3 * WINDOW_MS / 4)
+                .standing("a", &flat, NOW)
+                .await,
+            Standing::Under { .. }
+        ));
+    }
+
+    /// The burn window opens at exactly `burn_window_hours` before the
+    /// reset, lifts the allowance to `burn_share`, and at the reset the new
+    /// window's paced allowance applies again.
+    #[tokio::test]
+    async fn the_burn_window_opens_before_the_reset_and_pacing_returns_after() {
+        let s = sub("");
+        let resets = NOW + 12 * HOUR;
+        let before = at(60.0, resets + 1);
+        assert!(matches!(
+            before.standing("a", &s, NOW).await,
+            Standing::Over {
+                case: Over::Spent,
+                ..
+            }
+        ));
+        let open = at(60.0, resets);
+        let st = open.standing("a", &s, NOW).await;
+        match &st {
+            Standing::Under { allowance, .. } => {
+                assert_eq!(allowance.phase, Phase::Burn);
+                assert_eq!(allowance.allowed, 1.0);
+            }
+            other => panic!("the burn window should be open, got {other:?}"),
+        }
+        assert!(st.burn_open());
+        // Its allowance used too: over, and named as the burn window's.
+        match at(100.0, resets).standing("a", &s, NOW).await {
+            Standing::Over {
+                case: Over::Burn,
+                message,
+                ..
+            } => assert!(message.contains("burn window open"), "{message}"),
+            other => panic!("100% in the burn window should be over, got {other:?}"),
+        }
+        // A lower burn_share caps the window at it.
+        let capped = sub("burn_share = 0.8");
+        assert!(matches!(
+            at(85.0, resets).standing("a", &capped, NOW).await,
+            Standing::Over {
+                case: Over::Burn,
+                ..
+            }
+        ));
+        // After the reset, the provider serves the new window: 5% used, an
+        // hour into it, is ahead of its pace (0.3%), and no burn window.
+        let after = resets + HOUR;
+        let st = at(5.0, resets + WINDOW_MS).standing("a", &s, after).await;
+        assert!(
+            matches!(
+                st,
+                Standing::Over {
+                    case: Over::Paced,
+                    ..
+                }
+            ),
+            "{st:?}"
+        );
+        assert!(!st.burn_open());
+    }
+
+    /// `burn_window_hours = 0` disables the window: a minute before the
+    /// reset the share still applies.
+    #[tokio::test]
+    async fn burn_window_hours_zero_disables_the_burn_window() {
+        let s = sub("burn_window_hours = 0");
+        let resets = NOW + MIN;
+        let a = allowance(&s, Some(resets), NOW).unwrap();
+        assert!(matches!(a.phase, Phase::Paced { .. }), "{a:?}");
+        assert_eq!(a.burn_opens_ms, None);
+        assert!(matches!(
+            at(60.0, resets).standing("a", &s, NOW).await,
+            Standing::Over {
+                case: Over::Spent,
+                ..
+            }
+        ));
+        // The default does open it, and says when ahead of time.
+        let d = allowance(&sub(""), Some(NOW + WINDOW_MS / 2), NOW).unwrap();
+        assert_eq!(d.burn_opens_ms, Some(NOW + WINDOW_MS / 2 - 12 * HOUR));
+    }
+
+    /// The burn window only lifts the allowance: with `burn_share` below
+    /// the paced limit, the paced limit still applies (the `max` in
+    /// `allowance`).
+    #[tokio::test]
+    async fn the_burn_window_never_lowers_the_paced_allowance() {
+        let s = sub("burn_share = 0.2");
+        // 6 hours left: the burn window is open and the paced limit is
+        // 0.5 * (162/168), about 48%, above burn_share's 20%.
+        let resets = NOW + 6 * HOUR;
+        let a = allowance(&s, Some(resets), NOW).unwrap();
+        assert_eq!(a.phase, Phase::Burn);
+        assert!(a.allowed > 0.45, "{a:?}");
+        let st = at(30.0, resets).standing("a", &s, NOW).await;
+        assert!(matches!(&st, Standing::Under { .. }), "{st:?}");
+        assert!(st.burn_open());
+        match at(49.0, resets).standing("a", &s, NOW).await {
+            Standing::Over {
+                case: Over::Burn,
+                message,
+                resets_at_ms,
+            } => {
+                assert!(message.contains("allowance (48%)"), "{message}");
+                assert_eq!(resets_at_ms, Some(resets));
+            }
+            other => panic!("49% is over the paced burn allowance, got {other:?}"),
+        }
     }
 }

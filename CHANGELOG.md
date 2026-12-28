@@ -16,7 +16,8 @@ gateway's job-end call (AB-2347), automatic lead sessions that the client
 service launches and manages in tmux (AB-2513), an automatic-work budget
 that pauses lead launches and warns on dispatches at a share (default half)
 of the subscription account's weekly quota, read the way Claude Code's
-`/usage` reads it (`[subscriptions.<name>]`, AB-2514), and an option for
+`/usage` reads it (`[subscriptions.<name>]`, AB-2514), paced across the
+week with a burn window before the reset (AB-3628), and an option for
 researcher to judge only the papers in each profile's categories (AB-2348).
 autobahn-skills goes to 0.4.21.
 
@@ -314,6 +315,20 @@ autobahn-skills goes to 0.4.21.
   0.9.8 and older refuse a `config.toml` with this key, so remove it before
   going back. The pages of `serve` ignore the setting: they show skipped pairs
   as not judged and count them in the pairs and time left (AB-2348).
+- autobahn-client: the automatic-work budget is paced across the weekly
+  window (AB-3628). By default (`pacing = "linear"` on
+  `[subscriptions.<name>]`) automatic work may use `automatic_share` × the
+  share of the week elapsed, so it can no longer spend the whole share in
+  the first days. In the last `burn_window_hours` (default 12) before the
+  reset it may use up to `burn_share` (default 1.0), since unused quota is
+  lost at the reset. `pacing = "none"` with `burn_window_hours = 0` keeps
+  the flat threshold of AB-2514. The dispatch warning and the leads notice
+  say which limit applies (paced limit, share spent, burn window open), each
+  a notice of its own kind (`budget-<name>-paced`, `-spent`, `-burn`,
+  `-burn-spent`), expiring at the window's reset; `leads check` shows the
+  paced limit and when the burn window opens. A reading whose reset has
+  passed is now unknown (a notice, no pause) rather than a fresh window.
+  Older clients refuse a client.toml with the new keys.
 
 ### Changed
 

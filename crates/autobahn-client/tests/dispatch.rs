@@ -8102,12 +8102,12 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
             .insert("anthropic".into(), SubscriptionConfig::default());
         cfg
     };
-    let with_usage = |used: f64| {
+    let with_usage = |used: f64, resets_at_ms: Option<i64>| {
         let mut o = opts(None);
         o.dispatch_hooks.fake_usage = Some(FakeUsage(Arc::new(move |_, _| {
             Ok(Reading {
                 used_percent: used,
-                resets_at_ms: None,
+                resets_at_ms,
             })
         })));
         o
@@ -8115,12 +8115,13 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
     let notices = || autobahn_client::leads::read_notices(&s.tmp.path().join("state"));
 
     // Over the default share (0.5): a warning and a notice, and the job runs.
-    let d = dispatcher_cfg(&s, cfg(), with_usage(80.0));
+    let d = dispatcher_cfg(&s, cfg(), with_usage(80.0, None));
     let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
     assert!(
         job.warnings
             .iter()
-            .any(|w| w.contains("weekly quota is spent") && w.contains("runs anyway")),
+            .any(|w| w.contains("weekly quota is spent")
+                && w.contains("draws on the share reserved for interactive use")),
         "{:?}",
         job.warnings
     );
@@ -8136,10 +8137,82 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
 
     // Under the share (a fresh dispatcher, so no cached reading): no budget
     // warning, and the notice clears.
-    let d = dispatcher_cfg(&s, cfg(), with_usage(10.0));
+    let d = dispatcher_cfg(&s, cfg(), with_usage(10.0, None));
     let job = d.dispatch("WEB-2", "claude", &s.repo).await.unwrap();
     assert_eq!(but_argv(&job.warnings), Vec::<&String>::new());
     assert!(notices().is_empty(), "{:?}", notices());
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+    // AB-3628: the warning names which limit applies. A quarter into the
+    // week, 20% used is ahead of the paced limit (12.5%), the share not
+    // spent; 100% an hour before the reset is the burn window's allowance
+    // spent.
+    let week = autobahn_client::budget::WINDOW_MS;
+    let hour = 3_600_000;
+    let at = |used: f64, remaining_ms: i64| {
+        let mut o = opts(None);
+        o.dispatch_hooks.fake_usage = Some(FakeUsage(Arc::new(move |_, _| {
+            Ok(Reading {
+                used_percent: used,
+                resets_at_ms: Some(chrono::Utc::now().timestamp_millis() + remaining_ms),
+            })
+        })));
+        o
+    };
+    for (n, used, remaining, says, how, not_how, kind) in [
+        (
+            3,
+            20.0,
+            3 * week / 4,
+            "paced limit",
+            "spends the automatic share ahead of its pace",
+            "reserved for interactive use",
+            "budget-anthropic-paced",
+        ),
+        (
+            4,
+            100.0,
+            hour,
+            "burn window open",
+            "draws on the share reserved for interactive use",
+            "ahead of its pace",
+            "budget-anthropic-burn-spent",
+        ),
+    ] {
+        s.svc
+            .create_task(
+                &s.admin,
+                NewTask {
+                    project: "WEB".into(),
+                    title: format!("Budget task {n}"),
+                    body: "Create feature.txt.".into(),
+                    state: Some(TaskState::Ready),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let d = dispatcher_cfg(&s, cfg(), at(used, remaining));
+        let job = d
+            .dispatch(&format!("WEB-{n}"), "claude", &s.repo)
+            .await
+            .unwrap();
+        assert!(
+            job.warnings
+                .iter()
+                .any(|w| w.contains(says) && w.contains(how) && !w.contains(not_how)),
+            "{:?}",
+            job.warnings
+        );
+        assert!(
+            notices()
+                .iter()
+                .any(|n| n.kind == kind && n.expires_ms.is_some()),
+            "{:?}",
+            notices()
+        );
+        let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    }
 }

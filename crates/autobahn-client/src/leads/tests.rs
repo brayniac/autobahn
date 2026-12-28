@@ -187,6 +187,9 @@ impl FakeClock {
     fn now(&self) -> i64 {
         self.0.load(Ordering::SeqCst)
     }
+    fn set(&self, ms: i64) {
+        self.0.store(ms, Ordering::SeqCst);
+    }
 }
 
 struct World {
@@ -760,23 +763,209 @@ async fn a_spent_budget_never_winds_a_running_lead_down() {
     );
 }
 
+/// Past the window's reset, the same stale reading no longer pauses: it
+/// is unknown (AB-3628; AB-2514 counted it as a fresh, unspent window),
+/// which fails open with a notice.
 #[tokio::test]
 async fn the_budget_frees_at_the_weekly_reset() {
     let w = World::new();
     let mut lp = w.lp();
     let reading = serve_usage(&mut lp);
     set_usage(&reading, 80.0, Some(w.clock.now() + 30 * MIN));
-    let c = cfg(AB_BUDGET);
+    let c = cfg(&AB_BUDGET.replace(
+        "[subscriptions.anthropic]\n",
+        "[subscriptions.anthropic]\nburn_window_hours = 0\n",
+    ));
     w.demand("AB", 20 * MIN);
     for _ in 0..3 {
         lp.round(&c).await;
         w.clock.advance(MIN);
     }
     assert!(!w.mux.exists("AB"));
-    // Past the window's reset, the same stale reading no longer pauses.
     w.clock.advance(27 * MIN);
     let did = lp.round(&c).await;
     assert!(w.mux.exists("AB"), "{did:?}");
+    let n = read_notices(w.tmp.path());
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert_eq!(n[0].kind, "budget-anthropic-unknown", "{n:?}");
+}
+
+const WEEK: i64 = crate::budget::WINDOW_MS;
+const TTL: i64 = crate::budget::CACHE_TTL.as_millis() as i64;
+
+/// The budget notices of `w`, as (kind, since_ms).
+fn budget_notices(w: &World) -> Vec<(String, i64)> {
+    read_notices(w.tmp.path())
+        .into_iter()
+        .filter(|n| n.kind.starts_with("budget-"))
+        .map(|n| (n.kind, n.since_ms))
+        .collect()
+}
+
+/// Ahead of pace is its own notice, raised once on entering the state and
+/// kept (same since_ms, so sessions are not told again) while the usage
+/// moves within it; back under pace clears it, and going ahead again is a
+/// new notice. The loop launches nothing while ahead of pace.
+#[tokio::test]
+async fn the_paced_notice_comes_once_per_transition() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    let c = cfg(AB_BUDGET);
+    // A quarter of the week elapsed: the paced limit is 12.5%.
+    let resets = w.clock.now() + 3 * WEEK / 4;
+    set_usage(&reading, 20.0, Some(resets));
+    w.demand("AB", 20 * MIN);
+    for _ in 0..3 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(!w.mux.exists("AB"));
+    let first = budget_notices(&w);
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(first[0].0, "budget-anthropic-paced");
+    let n = read_notices(w.tmp.path());
+    assert!(n[0].message.contains("ahead of pace"), "{n:?}");
+    // The usage moves within the state: no new notice.
+    for pct in [21.0, 23.5] {
+        set_usage(&reading, pct, Some(resets));
+        w.clock.advance(TTL + MIN);
+        lp.round(&c).await;
+        assert_eq!(budget_notices(&w), first);
+    }
+    // Back under pace: the notice clears and the lead launches.
+    set_usage(&reading, 5.0, Some(resets));
+    w.clock.advance(TTL + MIN);
+    let did = lp.round(&c).await;
+    assert!(budget_notices(&w).is_empty());
+    assert!(w.mux.exists("AB"), "{did:?}");
+    // Ahead again: a new notice, with a new since_ms.
+    set_usage(&reading, 30.0, Some(resets));
+    w.clock.advance(TTL + MIN);
+    lp.round(&c).await;
+    let again = budget_notices(&w);
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!(again[0].0, "budget-anthropic-paced");
+    assert!(again[0].1 > first[0].1, "{again:?}");
+}
+
+/// The burn window: opening it raises its notice once (and lifts the
+/// pause), the usage climbing within it does not re-notify, and the reset
+/// closes it: into the new window's paced state, a different notice.
+#[tokio::test]
+async fn the_burn_window_notice_comes_once_and_the_reset_ends_it() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    let c = cfg(AB_BUDGET);
+    let resets = w.clock.now() + 13 * 60 * MIN;
+    // 13 hours before the reset, 60% is past the share.
+    set_usage(&reading, 60.0, Some(resets));
+    w.demand("AB", 20 * MIN);
+    for _ in 0..3 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(!w.mux.exists("AB"));
+    assert_eq!(budget_notices(&w)[0].0, "budget-anthropic-spent");
+    // 12 hours before it the burn window opens: the spent notice clears,
+    // the burn notice is raised, and the lead launches.
+    w.clock.set(resets - 12 * 60 * MIN);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+    let open = budget_notices(&w);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].0, "budget-anthropic-burn");
+    let n = read_notices(w.tmp.path());
+    assert!(n[0].message.contains("burn window is open"), "{n:?}");
+    for pct in [70.0, 90.0] {
+        set_usage(&reading, pct, Some(resets));
+        w.clock.advance(TTL + MIN);
+        lp.round(&c).await;
+        assert_eq!(budget_notices(&w), open);
+    }
+    // The reset: the provider serves the new window, an hour in, with 3%
+    // used (ahead of its 0.3% pace). The burn notice goes; the paced one
+    // comes.
+    set_usage(&reading, 3.0, Some(resets + WEEK));
+    w.clock.set(resets + 60 * MIN);
+    lp.round(&c).await;
+    let after = budget_notices(&w);
+    assert_eq!(after.len(), 1, "{after:?}");
+    assert_eq!(after[0].0, "budget-anthropic-paced");
+}
+
+/// A budget notice expires at the window reset it is about: one written by
+/// a dispatch for a subscription no leads loop re-evaluates (or by a loop
+/// that then stopped) is dropped by `current_notices` without a new
+/// evaluation, and its file is removed, so a burn notice never says work
+/// may use 100% after the reset it named.
+#[tokio::test]
+async fn an_expired_budget_notice_is_dropped_without_a_new_evaluation() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    let c = cfg(AB_BUDGET);
+    let resets = w.clock.now() + 6 * 60 * MIN;
+    // Inside the burn window, under its allowance: the burn notice is raised.
+    set_usage(&reading, 60.0, Some(resets));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    assert_eq!(budget_notices(&w)[0].0, "budget-anthropic-burn");
+    let n = read_notices(w.tmp.path());
+    assert_eq!(n[0].expires_ms, Some(resets), "{n:?}");
+    // Before the reset it holds; at the reset it is gone with no round in
+    // between, and the file with it.
+    assert_eq!(current_notices(w.tmp.path(), resets - MIN).len(), 1);
+    assert!(current_notices(w.tmp.path(), resets).is_empty());
+    assert!(read_notices(w.tmp.path()).is_empty());
+}
+
+/// An expired notice does not lend its key to the next window: with no
+/// reader between the reset and the next week's burn window, the old file
+/// is still on disk, but the new notice is a new condition and must get a
+/// `since_ms` of its own, or sessions that saw the old one are not told.
+#[tokio::test]
+async fn an_expired_notice_does_not_keep_its_key_into_the_next_window() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    let c = cfg(AB_BUDGET);
+    let resets = w.clock.now() + 6 * 60 * MIN;
+    set_usage(&reading, 60.0, Some(resets));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    let first = budget_notices(&w);
+    assert_eq!(first[0].0, "budget-anthropic-burn");
+    // The next window's burn dispatch, nothing read in between.
+    let resets2 = resets + WEEK;
+    set_usage(&reading, 60.0, Some(resets2));
+    w.clock.set(resets2 - 6 * 60 * MIN);
+    lp.round(&c).await;
+    let n = read_notices(w.tmp.path());
+    assert_eq!(n.len(), 1, "{n:?}");
+    assert_eq!(n[0].kind, "budget-anthropic-burn");
+    assert_ne!(n[0].since_ms, first[0].1, "{n:?}");
+    assert_eq!(n[0].expires_ms, Some(resets2));
+}
+
+/// `leads list` drops an expired budget notice and removes its file (the
+/// stop-hook path does the same through `notices::collect`): both read
+/// `current_notices`, never the raw files.
+#[tokio::test]
+async fn the_leads_listing_drops_an_expired_notice() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    let c = cfg(AB_BUDGET);
+    let resets = w.clock.now() + 6 * 60 * MIN;
+    set_usage(&reading, 60.0, Some(resets));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    let before = super::cli::list(&c, w.tmp.path(), resets - MIN);
+    assert!(before.contains("burn window is open"), "{before}");
+    let after = super::cli::list(&c, w.tmp.path(), resets);
+    assert!(!after.contains("burn window is open"), "{after}");
     assert!(read_notices(w.tmp.path()).is_empty());
 }
 
@@ -1140,4 +1329,42 @@ fn old_logs_are_swept() {
         .unwrap();
     assert_eq!(sweep_logs(tmp.path(), Duration::from_secs(3600)), 1);
     assert!(!log.exists() && pd.dir.join("deaths").exists());
+}
+
+/// `leads check` and `leads list` state the taper and whether the burn
+/// window is open (AB-3628), so a late-week burst is explicable.
+#[test]
+fn the_budget_line_states_the_taper_and_the_burn_window() {
+    use crate::budget::{Allowance, Phase, Standing};
+    let a = Allowance {
+        allowed: 0.25,
+        share: 0.5,
+        phase: Phase::Paced { elapsed: 0.5 },
+        resets_at_ms: Some(10 * WEEK),
+        burn_opens_ms: Some(10 * WEEK - 12 * 60 * MIN),
+    };
+    let paced = super::cli::budget_text(
+        "anthropic",
+        &Standing::Under {
+            used_percent: 10.0,
+            allowance: a,
+        },
+    );
+    assert!(paced.contains("under the paced limit (25.0%"), "{paced}");
+    assert!(paced.contains("50% of the week elapsed"), "{paced}");
+    assert!(paced.contains("the burn window opens"), "{paced}");
+    let burn = super::cli::budget_text(
+        "anthropic",
+        &Standing::Under {
+            used_percent: 70.0,
+            allowance: Allowance {
+                allowed: 1.0,
+                phase: Phase::Burn,
+                burn_opens_ms: None,
+                ..a
+            },
+        },
+    );
+    assert!(burn.contains("the burn window is open"), "{burn}");
+    assert!(!burn.contains("opens"), "{burn}");
 }
