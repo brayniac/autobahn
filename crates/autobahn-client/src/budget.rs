@@ -45,7 +45,38 @@ pub struct Reading {
     /// When the weekly window resets, in ms since the epoch, when the
     /// provider says.
     pub resets_at_ms: Option<i64>,
+    /// Where the token that read it came from; `None` for a test's fake.
+    pub source: Option<Source>,
 }
+
+/// Where the OAuth token behind a reading came from (AB-3693). Never the
+/// token itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// The agent CLI's credentials file.
+    File(PathBuf),
+    /// The macOS keychain item of this service name, which Claude Code
+    /// keeps its login in on macOS when it writes no credentials file.
+    Keychain { service: String },
+}
+
+impl std::fmt::Display for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Source::File(p) => write!(f, "the credentials file {}", p.display()),
+            Source::Keychain { service } => write!(f, "the macOS keychain item {service:?}"),
+        }
+    }
+}
+
+/// A keychain lookup: the secret of the generic-password item of a service
+/// name, `Ok(None)` when there is no such item. The secret is returned to
+/// the caller only; it is never logged or put in an error.
+pub type KeychainFn = Arc<dyn Fn(&str) -> Result<Option<String>> + Send + Sync>;
+
+/// The service name Claude Code gives its keychain item for the default
+/// profile (`~/.claude`, no `CLAUDE_CONFIG_DIR`).
+pub const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 
 /// The weekly window's length: the provider's `seven_day` limit resets
 /// once a week, so the window a reading describes starts a week before its
@@ -158,6 +189,8 @@ pub enum Standing {
     Under {
         used_percent: f64,
         allowance: Allowance,
+        /// Where the reading's token came from, when known.
+        source: Option<Source>,
     },
     /// At or over the allowance (or the share is 0); `case` says which
     /// limit, and the message says so. `resets_at_ms` is the reading's
@@ -167,10 +200,14 @@ pub enum Standing {
         case: Over,
         message: String,
         resets_at_ms: Option<i64>,
+        /// Where the reading's token came from, when a reading was taken.
+        source: Option<Source>,
     },
     /// The usage could not be read, or the reading is of a window that has
-    /// reset; the message says why. Automatic work is not paused on an
-    /// unreadable budget, but the message is a notice.
+    /// reset; the message says why. The message is a notice. The leads loop
+    /// launches no unattended lead on an unknown budget (AB-3693): failing
+    /// open there would leave the share unenforced on a client that can
+    /// never read it. A dispatch warns and proceeds.
     Unknown { message: String },
 }
 
@@ -207,6 +244,9 @@ struct Cached {
 struct Inner {
     cache: Mutex<HashMap<String, Cached>>,
     fake: Option<FakeUsage>,
+    /// The keychain consulted when the credentials file is absent: the
+    /// macOS keychain on macOS, none elsewhere, or a test's fake.
+    keychain: Option<KeychainFn>,
 }
 
 /// Reads and caches each subscription's weekly usage. Clones share one
@@ -229,6 +269,17 @@ impl Budget {
         Budget(Arc::new(Inner {
             cache: Mutex::new(HashMap::new()),
             fake,
+            keychain: platform_keychain(),
+        }))
+    }
+
+    /// A budget that reads the provider for real but looks tokens up in
+    /// `keychain` instead of the platform's keychain (a test's fake).
+    pub fn with_keychain(keychain: Option<KeychainFn>) -> Self {
+        Budget(Arc::new(Inner {
+            cache: Mutex::new(HashMap::new()),
+            fake: None,
+            keychain,
         }))
     }
 
@@ -247,6 +298,7 @@ impl Budget {
                      paused"
                 ),
                 resets_at_ms: None,
+                source: None,
             };
         }
         let r = match self.reading(name, sub, now_ms).await {
@@ -271,6 +323,7 @@ impl Budget {
             return Standing::Under {
                 used_percent: r.used_percent,
                 allowance: a,
+                source: r.source,
             };
         }
         let resets = a
@@ -312,6 +365,7 @@ impl Budget {
             case,
             message,
             resets_at_ms: a.resets_at_ms,
+            source: r.source,
         }
     }
 
@@ -331,7 +385,7 @@ impl Budget {
         }
         let fetched = match &self.0.fake {
             Some(f) => (f.0)(name, sub),
-            None => fetch(sub, now_ms).await,
+            None => fetch(sub, self.0.keychain.as_ref(), now_ms).await,
         };
         let mut cache = self.0.cache.lock().unwrap();
         match fetched {
@@ -361,10 +415,19 @@ impl Budget {
 }
 
 /// One `GET` of the subscription's usage endpoint with the token from its
-/// credentials file.
-async fn fetch(sub: &SubscriptionConfig, now_ms: i64) -> Result<Reading> {
-    let path = credentials_path(sub)?;
-    let token = token_of(&path, now_ms)?;
+/// credentials file, or from the keychain when the file is absent.
+async fn fetch(
+    sub: &SubscriptionConfig,
+    keychain: Option<&KeychainFn>,
+    now_ms: i64,
+) -> Result<Reading> {
+    let (token, source) = token_for(
+        sub,
+        std::env::var_os("CLAUDE_CONFIG_DIR"),
+        std::env::var_os("HOME"),
+        keychain,
+        now_ms,
+    )?;
     let url = sub.usage_url.as_deref().unwrap_or(USAGE_URL);
     // The parse requires https (or loopback) for a custom usage_url; a
     // non-default host is legal but worth a line in the log, since the
@@ -384,31 +447,138 @@ async fn fetch(sub: &SubscriptionConfig, now_ms: i64) -> Result<Reading> {
     let body = resp.text().await.with_context(|| format!("GET {url}"))?;
     if !status.is_success() {
         let refused = if status.as_u16() == 401 {
-            format!(
-                "; the token in {} was refused (an interactive session refreshes it)",
-                path.display()
-            )
+            format!("; the token in {source} was refused (an interactive session refreshes it)")
         } else {
             String::new()
         };
         bail!("GET {url} returned {status}{refused}");
     }
     let v: Value = serde_json::from_str(&body).with_context(|| format!("GET {url}: not JSON"))?;
-    parse_usage(&v).with_context(|| format!("GET {url}"))
+    let mut r = parse_usage(&v).with_context(|| format!("GET {url}"))?;
+    r.source = Some(source);
+    Ok(r)
+}
+
+/// The OAuth access token for `sub` and where it came from: the
+/// credentials file when it exists, else (on macOS) the keychain item
+/// Claude Code keeps its login in (AB-3693). Any other failure to read the
+/// file is an error, not a fallback: a file that exists but is unreadable
+/// is the owner's to fix.
+fn token_for(
+    sub: &SubscriptionConfig,
+    config_dir: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+    keychain: Option<&KeychainFn>,
+    now_ms: i64,
+) -> Result<(String, Source)> {
+    let path =
+        resolve_credentials_path(sub.credentials.as_deref(), config_dir.clone(), home.clone())?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && keychain.is_some() => {
+            let default_dir = home.map(|h| PathBuf::from(h).join(".claude"));
+            let service = keychain_service(sub, &path, config_dir, default_dir.as_deref());
+            let found = (keychain.unwrap())(&service).with_context(|| {
+                format!(
+                    "reading {}: no such file, and the keychain lookup of {service:?} failed",
+                    path.display()
+                )
+            })?;
+            let Some(text) = found else {
+                bail!(
+                    "reading {}: no such file, and the macOS keychain has no item {service:?} \
+                     (set keychain_service on the subscription if Claude Code named it \
+                     otherwise)",
+                    path.display()
+                );
+            };
+            let source = Source::Keychain { service };
+            return Ok((token_in(&text, &source, now_ms)?, source));
+        }
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let source = Source::File(path);
+    Ok((token_in(&text, &source, now_ms)?, source))
+}
+
+/// The keychain service name Claude Code stores the login of a profile
+/// under: [`KEYCHAIN_SERVICE`] for the default profile, and for a
+/// `CLAUDE_CONFIG_DIR` profile the same with `-` and the first 8 hex
+/// digits of the SHA-256 of the profile directory appended, so profiles
+/// do not share an item. The profile is the configured `credentials`
+/// file's directory when that is set, else `CLAUDE_CONFIG_DIR`. The
+/// subscription's `keychain_service` overrides the rule.
+fn keychain_service(
+    sub: &SubscriptionConfig,
+    path: &Path,
+    config_dir: Option<std::ffi::OsString>,
+    default_dir: Option<&Path>,
+) -> String {
+    if let Some(s) = &sub.keychain_service {
+        return s.clone();
+    }
+    let profile = match &sub.credentials {
+        // A configured file in `~/.claude` is the default profile's.
+        Some(_) => path
+            .parent()
+            .filter(|p| Some(*p) != default_dir)
+            .map(|p| p.as_os_str().to_os_string()),
+        None => config_dir.filter(|d| !d.is_empty()),
+    };
+    match profile {
+        Some(dir) => {
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(dir.as_encoded_bytes());
+            let hex: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+            format!("{KEYCHAIN_SERVICE}-{hex}")
+        }
+        None => KEYCHAIN_SERVICE.to_string(),
+    }
+}
+
+/// The keychain this platform has: macOS's, through `/usr/bin/security`.
+#[cfg(target_os = "macos")]
+fn platform_keychain() -> Option<KeychainFn> {
+    Some(Arc::new(macos_keychain))
+}
+
+/// No keychain off macOS: a missing credentials file is an error.
+#[cfg(not(target_os = "macos"))]
+fn platform_keychain() -> Option<KeychainFn> {
+    None
+}
+
+/// The secret of the generic-password item `service` in the login
+/// keychain, as `security find-generic-password -w` prints it. Its stdout
+/// (the secret) is returned and nothing else is done with it; its stderr,
+/// which carries no secret, goes into the error.
+#[cfg(target_os = "macos")]
+fn macos_keychain(service: &str) -> Result<Option<String>> {
+    // `security` exits 44 when no item matches (errSecItemNotFound).
+    const NOT_FOUND: i32 = 44;
+    let out = std::process::Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", service, "-w"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("running /usr/bin/security")?;
+    if out.status.success() {
+        let s = String::from_utf8(out.stdout).context("the keychain item is not UTF-8")?;
+        return Ok(Some(s.trim_end_matches('\n').to_string()));
+    }
+    if out.status.code() == Some(NOT_FOUND) {
+        return Ok(None);
+    }
+    bail!(
+        "/usr/bin/security find-generic-password -s {service:?} exited with {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    )
 }
 
 /// `credentials` (a leading `~/` expanded against HOME), else
 /// `$CLAUDE_CONFIG_DIR/.credentials.json` when that variable is set (the
 /// agent CLI keeps its credentials in the profile it runs with), else
 /// `~/.claude/.credentials.json`.
-fn credentials_path(sub: &SubscriptionConfig) -> Result<PathBuf> {
-    resolve_credentials_path(
-        sub.credentials.as_deref(),
-        std::env::var_os("CLAUDE_CONFIG_DIR"),
-        std::env::var_os("HOME"),
-    )
-}
-
 fn resolve_credentials_path(
     configured: Option<&Path>,
     config_dir: Option<std::ffi::OsString>,
@@ -433,25 +603,23 @@ fn resolve_credentials_path(
     Ok(home_dir()?.join(".claude").join(".credentials.json"))
 }
 
-/// The OAuth access token of the CLI's credentials file. The agent CLI
-/// refreshes the file itself; an expired token is an error that says so
-/// rather than a refused request.
-fn token_of(path: &Path, now_ms: i64) -> Result<String> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let v: Value =
-        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+/// The OAuth access token in the text of a credentials document (the
+/// file's, or the keychain item's, which has the same shape). The agent
+/// CLI refreshes it itself; an expired token is an error that says so
+/// rather than a refused request. Errors name `source`, never the text.
+fn token_in(text: &str, source: &Source, now_ms: i64) -> Result<String> {
+    // serde_json's error names a line and column, never the text.
+    let v: Value = serde_json::from_str(text).with_context(|| format!("parsing {source}"))?;
     let oauth = &v["claudeAiOauth"];
     let token = oauth["accessToken"]
         .as_str()
         .filter(|t| !t.is_empty())
-        .with_context(|| format!("{} has no claudeAiOauth.accessToken", path.display()))?;
+        .with_context(|| format!("{source} has no claudeAiOauth.accessToken"))?;
     if let Some(exp) = oauth["expiresAt"].as_i64()
         && exp <= now_ms
     {
         bail!(
-            "the token in {} expired at {} (an interactive session refreshes it)",
-            path.display(),
+            "the token in {source} expired at {} (an interactive session refreshes it)",
             crate::leads::rfc3339(exp)
         );
     }
@@ -487,6 +655,7 @@ fn parse_usage(v: &Value) -> Result<Reading> {
     Ok(Reading {
         used_percent,
         resets_at_ms,
+        source: None,
     })
 }
 
@@ -547,6 +716,7 @@ mod tests {
         let under = fake(Reading {
             used_percent: 49.9,
             resets_at_ms: None,
+            source: None,
         });
         assert!(matches!(
             under.standing("a", &s, NOW).await,
@@ -556,6 +726,7 @@ mod tests {
             let b = fake(Reading {
                 used_percent: used,
                 resets_at_ms: Some(NOW + 60 * MIN),
+                source: None,
             });
             match b.standing("a", &s, NOW).await {
                 Standing::Over {
@@ -596,11 +767,17 @@ mod tests {
             Ok(Reading {
                 used_percent: 10.0,
                 resets_at_ms: None,
+                source: None,
             })
         }))));
         b.standing("a", &sub("automatic_share = 0.0"), NOW).await;
         b.standing("a", &sub("automatic_share = 1.0"), NOW).await;
         assert_eq!(*calls.lock().unwrap(), 0);
+    }
+
+    fn token_of(p: &Path, now_ms: i64) -> Result<String> {
+        let text = std::fs::read_to_string(p).unwrap();
+        token_in(&text, &Source::File(p.to_path_buf()), now_ms)
     }
 
     fn creds_file(dir: &std::path::Path, body: &str) -> PathBuf {
@@ -679,6 +856,7 @@ mod tests {
         let b = fake(Reading {
             used_percent: 80.0,
             resets_at_ms: Some(resets),
+            source: None,
         });
         let s = sub("");
         // Inside the burn window, under its allowance (1.0).
@@ -705,6 +883,7 @@ mod tests {
             Ok(Reading {
                 used_percent: 80.0,
                 resets_at_ms: Some(NOW + 600 * MIN),
+                source: None,
             })
         }))));
         let s = sub("burn_window_hours = 0");
@@ -735,6 +914,7 @@ mod tests {
             Ok(Reading {
                 used_percent: 10.0,
                 resets_at_ms: None,
+                source: None,
             })
         }))));
         let s = sub("");
@@ -751,6 +931,7 @@ mod tests {
         fake(Reading {
             used_percent: used,
             resets_at_ms: Some(resets),
+            source: None,
         })
     }
 
@@ -922,11 +1103,231 @@ mod tests {
                 case: Over::Burn,
                 message,
                 resets_at_ms,
+                ..
             } => {
                 assert!(message.contains("allowance (48%)"), "{message}");
                 assert_eq!(resets_at_ms, Some(resets));
             }
             other => panic!("49% is over the paced burn allowance, got {other:?}"),
         }
+    }
+
+    /// AB-3693: a stand-in for the macOS keychain that records the service
+    /// names it is asked for and serves `item` for `service`.
+    fn fake_keychain(
+        service: &'static str,
+        item: Option<String>,
+    ) -> (KeychainFn, Arc<Mutex<Vec<String>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let a = asked.clone();
+        let f: KeychainFn = Arc::new(move |s: &str| {
+            a.lock().unwrap().push(s.to_string());
+            Ok(if s == service { item.clone() } else { None })
+        });
+        (f, asked)
+    }
+
+    fn item(token: &str) -> String {
+        format!(
+            r#"{{"claudeAiOauth": {{"accessToken": "{token}", "expiresAt": {}}}}}"#,
+            NOW + MIN
+        )
+    }
+
+    fn suffixed(dir: &Path) -> String {
+        use sha2::{Digest, Sha256};
+        let d = Sha256::digest(dir.as_os_str().as_encoded_bytes());
+        let hex: String = d[..4].iter().map(|b| format!("{b:02x}")).collect();
+        format!("Claude Code-credentials-{hex}")
+    }
+
+    /// With no credentials file, the token comes from the keychain item of
+    /// the profile: `Claude Code-credentials` for the default profile, the
+    /// same with the profile directory's hash for a `CLAUDE_CONFIG_DIR`
+    /// one, and the subscription's `keychain_service` when set.
+    #[test]
+    fn a_missing_credentials_file_reads_the_profiles_keychain_item() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let profile = tmp.path().join("home/.claude-brian");
+        let os = |p: &Path| Some(p.as_os_str().to_os_string());
+
+        // A CLAUDE_CONFIG_DIR profile.
+        let service: &'static str = Box::leak(suffixed(&profile).into_boxed_str());
+        let (kc, asked) = fake_keychain(service, Some(item("fake-token-1")));
+        let (tok, src) = token_for(&sub(""), os(&profile), os(&home), Some(&kc), NOW).unwrap();
+        assert!(
+            tok == "fake-token-1",
+            "the keychain item's token was not used"
+        );
+        assert_eq!(
+            src,
+            Source::Keychain {
+                service: service.into()
+            }
+        );
+        assert_eq!(*asked.lock().unwrap(), vec![service.to_string()]);
+        assert!(src.to_string().contains("keychain item"), "{src}");
+
+        // The same profile named by a configured credentials path.
+        let configured = sub(&format!(
+            "credentials = {:?}",
+            profile.join(".credentials.json")
+        ));
+        let (_, src) = token_for(&configured, None, os(&home), Some(&kc), NOW).unwrap();
+        assert_eq!(
+            src,
+            Source::Keychain {
+                service: service.into()
+            }
+        );
+
+        // The default profile, unset or configured as ~/.claude.
+        let (kc, _) = fake_keychain(KEYCHAIN_SERVICE, Some(item("fake-token-2")));
+        let (_, src) = token_for(&sub(""), None, os(&home), Some(&kc), NOW).unwrap();
+        assert_eq!(
+            src,
+            Source::Keychain {
+                service: KEYCHAIN_SERVICE.into()
+            }
+        );
+        let tilde = sub(r#"credentials = "~/.claude/.credentials.json""#);
+        let (_, src) = token_for(&tilde, None, os(&home), Some(&kc), NOW).unwrap();
+        assert_eq!(
+            src,
+            Source::Keychain {
+                service: KEYCHAIN_SERVICE.into()
+            }
+        );
+
+        // keychain_service overrides the rule.
+        let (kc, _) = fake_keychain("mine", Some(item("fake-token-3")));
+        let named = sub(r#"keychain_service = "mine""#);
+        let (_, src) = token_for(&named, os(&profile), os(&home), Some(&kc), NOW).unwrap();
+        assert_eq!(
+            src,
+            Source::Keychain {
+                service: "mine".into()
+            }
+        );
+    }
+
+    /// An existing file wins and the keychain is not asked; with no
+    /// keychain (off macOS) a missing file is the file's error; a missing
+    /// item names the service and the override; no error carries the
+    /// item's text.
+    #[test]
+    fn the_file_wins_and_a_missing_item_says_where_it_looked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("p");
+        std::fs::create_dir(&profile).unwrap();
+        let os = |p: &Path| Some(p.as_os_str().to_os_string());
+        let (kc, asked) = fake_keychain("unused", None);
+
+        creds_file(&profile, &item("fake-file-token"));
+        let (tok, src) = token_for(&sub(""), os(&profile), None, Some(&kc), NOW).unwrap();
+        assert!(tok == "fake-file-token", "the file's token was not used");
+        assert_eq!(src, Source::File(profile.join(".credentials.json")));
+        assert!(asked.lock().unwrap().is_empty());
+
+        let empty = tmp.path().join("empty");
+        let e = format!(
+            "{:#}",
+            token_for(&sub(""), os(&empty), None, None, NOW).unwrap_err()
+        );
+        assert!(e.contains("No such file") && !e.contains("keychain"), "{e}");
+
+        let e = format!(
+            "{:#}",
+            token_for(&sub(""), os(&empty), None, Some(&kc), NOW).unwrap_err()
+        );
+        assert!(
+            e.contains(&suffixed(&empty)) && e.contains("keychain_service"),
+            "{e}"
+        );
+
+        // A garbled or expired item errors with the service, never its text.
+        let service: &'static str = Box::leak(suffixed(&empty).into_boxed_str());
+        let (kc, _) = fake_keychain(service, Some("fake-secret-not-json".into()));
+        let e = format!(
+            "{:#}",
+            token_for(&sub(""), os(&empty), None, Some(&kc), NOW).unwrap_err()
+        );
+        assert!(e.contains(service) && !e.contains("fake-secret"), "{e}");
+        let expired = format!(
+            r#"{{"claudeAiOauth": {{"accessToken": "fake-secret", "expiresAt": {}}}}}"#,
+            NOW - MIN
+        );
+        let (kc, _) = fake_keychain(service, Some(expired));
+        let e = format!(
+            "{:#}",
+            token_for(&sub(""), os(&empty), None, Some(&kc), NOW).unwrap_err()
+        );
+        assert!(e.contains("expired") && !e.contains("fake-secret"), "{e}");
+    }
+
+    /// End to end: no credentials file, the login in a (fake) keychain, a
+    /// loopback usage endpoint that accepts only that token. The reading
+    /// is taken and the budget line names the keychain as its source.
+    #[tokio::test]
+    async fn the_budget_reads_usage_with_the_keychains_token() {
+        use axum::http::{HeaderMap, StatusCode};
+        let app = axum::Router::new().route(
+            "/usage",
+            axum::routing::get(|h: HeaderMap| async move {
+                let ok = h.get("authorization").and_then(|v| v.to_str().ok())
+                    == Some("Bearer fake-keychain-token");
+                if !ok {
+                    return (StatusCode::UNAUTHORIZED, String::new());
+                }
+                (
+                    StatusCode::OK,
+                    r#"{"seven_day": {"utilization_precise": 12.5}}"#.to_string(),
+                )
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join(".claude-brian");
+        let s = sub(&format!(
+            "automatic_share = 0.5\npacing = \"none\"\n\
+             credentials = {:?}\nusage_url = \"http://{addr}/usage\"\n",
+            profile.join(".credentials.json")
+        ));
+        let service: &'static str = Box::leak(suffixed(&profile).into_boxed_str());
+        // The real clock is used here, not NOW, so the item has no expiry.
+        let (kc, _) = fake_keychain(
+            service,
+            Some(r#"{"claudeAiOauth": {"accessToken": "fake-keychain-token"}}"#.into()),
+        );
+        let b = Budget::with_keychain(Some(kc));
+        let now = chrono::Utc::now().timestamp_millis();
+        let st = b.standing("anthropic", &s, now).await;
+        match &st {
+            Standing::Under {
+                used_percent,
+                source,
+                ..
+            } => {
+                assert_eq!(*used_percent, 12.5);
+                assert_eq!(
+                    source,
+                    &Some(Source::Keychain {
+                        service: service.into()
+                    })
+                );
+            }
+            other => panic!("expected a reading under the share, got {other:?}"),
+        }
+        let line = crate::leads::cli::budget_text("anthropic", &st);
+        assert!(line.contains("12.5% of the weekly quota used"), "{line}");
+        assert!(
+            line.contains(&format!("the macOS keychain item {service:?}")),
+            "{line}"
+        );
+        assert!(!line.contains("fake-keychain-token"), "{line}");
     }
 }

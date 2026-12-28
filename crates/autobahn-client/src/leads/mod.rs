@@ -292,6 +292,11 @@ impl BudgetState {
     }
 }
 
+/// What an unknown budget does (AB-3693), as the notice and the leads
+/// loop's refusal state it.
+pub(crate) const UNKNOWN_RULE: &str = "no unattended lead is launched on it while its usage \
+    is unknown, and a dispatch on it warns and proceeds (AB-3693)";
+
 /// The notice a budget standing raises, if any.
 pub(crate) fn budget_notice_of(
     standing: &crate::budget::Standing,
@@ -303,6 +308,7 @@ pub(crate) fn budget_notice_of(
             case,
             message,
             resets_at_ms,
+            ..
         } => Some((
             match case {
                 Over::Paced => BudgetState::Paced,
@@ -312,10 +318,15 @@ pub(crate) fn budget_notice_of(
             message.clone(),
             *resets_at_ms,
         )),
-        Standing::Unknown { message } => Some((BudgetState::Unknown, message.clone(), None)),
+        Standing::Unknown { message } => Some((
+            BudgetState::Unknown,
+            format!("{message}; {UNKNOWN_RULE}"),
+            None,
+        )),
         Standing::Under {
             used_percent,
             allowance,
+            ..
         } if allowance.phase == Phase::Burn => Some((
             BudgetState::Burn,
             format!(
@@ -569,7 +580,10 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
 
         // The automatic-work budget (AB-2514): at or past the automatic
         // share of the subscription's weekly quota, no launch. A running
-        // lead is never wound down for it; the idle rule ends it.
+        // lead is never wound down for it; the idle rule ends it. An
+        // unknown budget launches nothing either (AB-3693): a lead
+        // launched here is unattended, and failing open would leave the
+        // share unenforced for as long as the usage cannot be read.
         let over_budget = match cfg.lead_subscription() {
             None => None,
             Some((name, sub)) => {
@@ -577,6 +591,9 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 record_budget(&self.state_dir, name, &standing, now);
                 match standing {
                     crate::budget::Standing::Over { message, .. } => Some(message),
+                    crate::budget::Standing::Unknown { message } => {
+                        Some(format!("{message}; {UNKNOWN_RULE}"))
+                    }
                     _ => None,
                 }
             }
