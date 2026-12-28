@@ -865,6 +865,7 @@ max_concurrent = 2                  # leads at once on this machine
 labels = ["gpu"]                    # optional: matched against the project's lead.requires
 # tmux = "/opt/homebrew/bin/tmux"   # optional: else tmux on PATH
 # allow_unsandboxed_workers = true  # see below
+# credentials_warn_hours = 48       # warn this long before the lead login expires
 
 [leads.projects.AB]
 repo = "/Users/me/src/autobahn"     # the checkout the lead starts in
@@ -882,12 +883,25 @@ The service reads the file again every minute: unlisting a project (or
 turning `[leads]` off) winds its lead down, and other changes apply at the
 next launch. Leads run on the service's own tmux server, so your own tmux
 is never touched; attach with the command `autobahn-client leads` prints
-(`tmux -S <state_dir>/leads/tmux.sock attach -t lead-AB`). The repository
-must have been trusted once by hand in Claude Code, and its update and
-login prompts dealt with: a session that has not claimed the lead lease 3
-minutes after its launch is killed and counted as a death. After 3 deaths
-in a row the client stops, and asks you on a task "automatic lead for AB
-keeps dying" whether to reset or disable.
+(`tmux -S <state_dir>/leads/tmux.sock attach -t lead-AB`).
+
+Before each launch of a `claude` lead the service runs a preflight
+(docs/design.md, "The launch preflight"), in the login of its own
+environment (`CLAUDE_CONFIG_DIR`, else `~/.claude`). It writes the repo's
+trust record into the CLI's config when it is missing, so no trust prompt
+appears. It checks that the login's credentials file is there and has not
+expired: if it has, no lead launches and a task asks you to sign in again
+(`claude auth login`), and it closes once the login is valid; 48 hours
+before the expiry (`[leads] credentials_warn_hours`) a task warns you once.
+It launches the CLI with `DISABLE_AUTOUPDATER=1`, so lead sessions never
+stop at an update prompt: update the lead CLI yourself (`claude update`).
+`leads check` shows each project's preflight. A failed preflight is not a
+death. Other lead CLIs (agy, pi) are not checked.
+
+A session that has not claimed the lead lease 3 minutes after its launch
+is killed and counted as a death. After 3 deaths in a row the client
+stops, and asks you on a task "automatic lead for AB keeps dying" whether
+to reset or disable.
 
 A job's worker that runs without `[isolation]` can reach the leads' tmux
 socket and type into a lead. So the service launches no lead while any

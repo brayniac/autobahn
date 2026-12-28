@@ -8871,10 +8871,10 @@ the last session ended, past the death backoff, under
 `max_sessions_per_day` (UTC) and `max_concurrent`, `capable`, no lead lease
 or reservation held, no tmux session `lead-<KEY>`, tmux found, the socket
 path under the platform's limit (104 bytes on macOS, 108 on Linux), the
-automatic-work budget not spent (below), and no
-headless worker that runs without `[isolation]` for the project unless
-`allow_unsandboxed_workers` is true. After a clean suspend only reasons
-whose `since` is at or after the release count. No launch without a
+automatic-work budget not spent (below), the launch preflight passed
+(below), and no headless worker that runs without `[isolation]` for the
+project unless `allow_unsandboxed_workers` is true. After a clean suspend
+only reasons whose `since` is at or after the release count. No launch without a
 successful `lead_demand`.
 
 A launch reserves the lease (`claim_lead {client, session, reserve: true}`),
@@ -8896,8 +8896,8 @@ died without a handoff at TIME ...".
 Watching a running session, every round:
 
 - the reservation must become the lease within 3 minutes, or the screen is
-  saved, the session killed and counted as died (an update, login or trust
-  prompt);
+  saved, the session killed and counted as died (a prompt the preflight
+  did not foresee);
 - a session that released its lease and sits idle at its prompt gets
   `/exit` typed into it. Claude Code gives an agent no way to run a
   built-in slash command, and an interactive session does not end with the
@@ -8945,17 +8945,19 @@ session with no record counts toward `max_concurrent` and is left alone.
 
 Notices (`<state_dir>/leads/notices/`, reported by `autobahn-client
 notices` while they hold): tmux not found, the socket path too long,
-unsandboxed workers, a failed launch, a lead that keeps dying, and the
-automatic-work budget spent or unreadable (below; also written by
-`dispatch`).
+unsandboxed workers, a failed launch, a lead that keeps dying, a failed
+launch preflight or a lead login that has expired or expires soon
+(below), and the automatic-work budget spent or unreadable (below; also
+written by `dispatch`).
 
 `autobahn-client leads [list | stop KEY | reset KEY | check [KEY]]`:
 `list` prints the socket, each project's session, launches, deaths, last
 end, owner question and the attach command (`tmux -S <socket> attach -t
 lead-<KEY>`); `stop` asks the service to wind a lead down; `check` reports
 tmux, the socket, the client id and tags, each project's repo and
-unsandboxed workers, and with a token the server's demand, capability and
-lease. `check` does not launch a lead.
+unsandboxed workers, the launch preflight (below; reported, nothing
+written), and with a token the server's demand, capability and lease.
+`check` does not launch a lead.
 
 Not done here: `service uninstall`, which the design has wind every lead
 down first, does not exist (remove leads with `leads stop` or by turning
@@ -8963,6 +8965,57 @@ down first, does not exist (remove leads with `leads stop` or by turning
 which needs the finished experiments the loop does not read (the leads loop
 sends none); a quota message seen in the pane stopping launches for the
 day.
+
+#### The launch preflight (AB-3647)
+
+Three things stop an unattended Claude Code lead at an interactive prompt,
+where it sits until the 3-minute convert timeout counts it as a death:
+a repository the CLI has no trust record for, a login that has expired,
+and an update prompt. The loop checks the first two before a launch
+(`leads::preflight`) and the launch environment removes the third. A
+failed preflight is a wait in `decide`, so it is never a launch and never
+a death. The service reads where the login is from its own environment:
+`CLAUDE_CONFIG_DIR` when set, else `HOME`.
+
+- Repo trust. Claude Code 2.1.358 has no `claude config` command; its own
+  refusal text for an untrusted folder says to set
+  `projects[<path>].hasTrustDialogAccepted: true` in the global config,
+  `$CLAUDE_CONFIG_DIR/.claude.json`, else `~/.claude.json`. The record of a
+  repo trusted by hand at the dialog has that field (with others the CLI
+  keeps for itself). The preflight looks for it on the canonical repo path
+  and the folders above it (a folder under a trusted one is trusted), the
+  home folder aside (the CLI never records its trust), and writes it when
+  missing: read, set, a temporary file with the old file's mode, a rename.
+  A file or entry not of that shape fails the preflight with a notice and
+  is not written. A repo that is the home folder fails.
+- Credentials. The file the budget reads (the lead subscription's
+  `credentials`, else `<config dir>/.credentials.json`), of which only
+  `claudeAiOauth`'s `expiresAt`, `refreshTokenExpiresAt` and whether the
+  two tokens are present are parsed; the tokens are never held as strings
+  and a parse error's text is not reported, since it can quote the file.
+  With a refresh token the login lasts until `refreshTokenExpiresAt` (the
+  CLI renews the access token, whose expiry is hours away); without one,
+  until `expiresAt`. Missing or expired: no launch, the client notice
+  `credentials`, and one owner task "automatic leads on HOST: the lead
+  login needs signing in" (`blocked`, `needs-owner`, in the first project
+  led with claude) naming the file, the expiry time and what to run
+  (`claude auth login` under the lead's `CLAUDE_CONFIG_DIR`). Within
+  `[leads] credentials_warn_hours` (default 48) of the expiry: launches go
+  on, the notice `credentials-expiring` and the task "... the lead login
+  expires soon", once. The task is recorded in
+  `<state_dir>/leads/credentials-task.json` and moved to done
+  (`update_task`) by the first check that no longer finds its condition.
+  `CLAUDE_CODE_OAUTH_TOKEN` in the environment, or no file on macOS (where
+  the CLI keeps its login in the keychain, which is not read), is "not
+  checked" and blocks nothing.
+- Updates. A launch of `claude` sets `DISABLE_AUTOUPDATER=1`, and
+  `CLAUDE_CONFIG_DIR` when the service has it, so the session uses the
+  login the preflight checked. The owner updates the lead CLI (`claude
+  update`); the service's binary-change restart covers the client's own
+  binary.
+
+A lead CLI other than `claude` (agy, pi) gets every check as "not
+checked": nothing is written, nothing blocks, no variable is added.
 
 #### The automatic-work budget (AB-2514)
 

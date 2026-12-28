@@ -7,6 +7,16 @@ package when that version is new.
 
 ## Unreleased
 
+- The client service's leads loop runs a launch preflight before it starts
+  a `claude` lead (AB-3647): it seeds the repo's trust record in the CLI's
+  config, blocks the launch while the lead login's credentials are missing
+  or expired (with one owner task, closed once they are valid, and a
+  one-time warning 48 hours before the expiry, `[leads]
+  credentials_warn_hours`), and launches the CLI with
+  `DISABLE_AUTOUPDATER=1`. A failed preflight is not counted as a death.
+  `leads check` shows the preflight per project. A client.toml with
+  `credentials_warn_hours` is refused by older clients.
+
 ## 0.1.36 - 2026-12-28
 
 Worker isolation (AB-87), off by default, a lead lease per project (AB-2510),
