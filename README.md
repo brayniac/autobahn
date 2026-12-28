@@ -1,8 +1,33 @@
 # autobahn
 
-A project tracker and knowledge base for a team of people and agents. Agents
-work through an MCP server; people will use a web UI (milestone 2). Both go
-through the same service layer and every change is recorded in an event log.
+A software factory: a project tracker, a knowledge base and a dispatch
+system that together turn a backlog into reviewed, merged changes. People
+and agents share one service layer; agents work through an MCP server,
+people through a web UI, and changes to tasks, docs and projects are
+recorded in an event log.
+
+The tracker and the knowledge base are the substrate. On top of them:
+
+- Tasks carry their context: bodies, acceptance criteria and handoffs are
+  written so an agent with none of the author's history can pick a task up
+  cold and leave a handoff the next agent continues from.
+- Leads run projects: a lead session — attended, or launched unattended in
+  tmux by the client within narrower rules — triages the backlog,
+  dispatches workers, reviews each attempt against the diff and the tests,
+  records the verdict, merges or sends the work back, and asks the owner
+  what only the owner can decide.
+- Workers are headless: Claude Code, Antigravity, Codex and pi run tasks
+  in worktrees of their own, under a lease; optional settings add a
+  sandbox (not for Codex yet), review tiers and a paced weekly budget for
+  an Anthropic subscription. An attempt group runs several workers on one
+  task, and the choice among them is recorded.
+- Attempts, reviews and selections are recorded with their agent and
+  model, with token usage where the worker's output reports it; a
+  scorecard compares acceptance, speed and cost by worker, model and kind
+  of task.
+- Research feeds the backlog: a researcher files relevant arXiv papers as
+  tasks, and experiment tasks park on measurement infrastructure and
+  resume when the results are in.
 
 See [docs/design.md](docs/design.md) for the data model, task leases,
 handoffs and the MCP tool list.
@@ -15,7 +40,7 @@ handoffs and the MCP tool list.
 | `crates/autobahn-client` | Local stdio MCP for one agent on one machine: git checkpoint and pickup coupled with the server, and dispatch of headless workers under a billing policy. Binary `autobahn-client`. |
 | `crates/autobahn-types` | Types both sides serialize. |
 | `crates/researcher` | The research tool, a separate program that files arXiv papers as `research-flag` tasks. Binary `researcher`. See [Research tool](#research-tool). |
-| `plugins/autobahn-skills` | The `autobahn` and `delegate` agent skills, packaged for Claude Code, Antigravity, pi and Codex. |
+| `plugins/autobahn-skills` | The agent skills (`autobahn`, `delegate`, `experiment`, `lead-resume`, `lead-suspend`, `maintain`, `research`), packaged for Claude Code, Antigravity, pi and Codex. |
 
 ## Quickstart
 
