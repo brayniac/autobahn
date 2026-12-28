@@ -302,6 +302,9 @@ async fn a_launch_reserves_then_starts_the_session_with_its_env_and_prompt() {
     assert_eq!(env["AUTOBAHN_LEAD_UNATTENDED"], "1");
     assert_eq!(env["AUTOBAHN_LEAD_SESSION"], cur.session);
     assert_eq!(env["AUTOBAHN_LEAD_CLIENT"], "client-1");
+    // Launched under no subscription (AB-3126): empty, and none recorded.
+    assert_eq!(env["AUTOBAHN_LEAD_SUBSCRIPTION"], "");
+    assert_eq!(cur.subscription, None);
     assert_eq!(
         &l.argv[..3],
         ["claude", "--session-id", cur.session.as_str()]
@@ -1367,4 +1370,24 @@ fn the_budget_line_states_the_taper_and_the_burn_window() {
     );
     assert!(burn.contains("the burn window is open"), "{burn}");
     assert!(!burn.contains("opens"), "{burn}");
+}
+
+/// AB-3126: the launch records the `[leads]` subscription it launched
+/// under, in the session's environment (which `dispatch` reads) and in its
+/// `current.json`.
+#[tokio::test]
+async fn a_launch_records_the_subscription_it_was_launched_under() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg("[leads]\nenabled = true\nsubscription = \"anthropic\"\n\
+        [leads.projects.AB]\nrepo = \"/src/ab\"\n\
+        [subscriptions.anthropic]\nautomatic_share = 1.0\n");
+    launched(&w, &mut lp, &c).await;
+    let l = &w.mux.launches()[0];
+    let env: HashMap<_, _> = l.env.iter().cloned().collect();
+    assert_eq!(env["AUTOBAHN_LEAD_SUBSCRIPTION"], "anthropic");
+    assert_eq!(
+        w.pd("AB").current().unwrap().subscription.as_deref(),
+        Some("anthropic")
+    );
 }

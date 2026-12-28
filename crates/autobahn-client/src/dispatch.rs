@@ -337,6 +337,8 @@ pub struct WorkerInfo {
     pub notes: Option<String>,
 }
 
+pub mod scope;
+
 /// Set in a dispatched worker's environment to the job id.
 pub const WORKER_ENV: &str = "AUTOBAHN_WORKER";
 /// Set in a `gateway = true` worker's environment to `[gateway].url`
@@ -1066,6 +1068,14 @@ impl Dispatcher {
         // (docs/design.md, "Stage 2", S11).
         crate::procs::check_kernel()?;
         let w = cfg.check_dispatch(worker)?.clone();
+        // An unattended lead is confined to its own subscription's workers
+        // and local ones (AB-3126): refused here, before the claim and a
+        // role's tokens, so the task is left as it was and the error says
+        // why nothing ran. Another caller's warning is added to the job in
+        // `dispatch_job`.
+        if let scope::Scope::Refuse(m) = scope::check(cfg, &self.parent_env, worker, &w) {
+            return Err(Refusal::of(anyhow!(m)));
+        }
         // `set_env` and the files of `set_env_from_file`, read before the
         // claim, so a file that cannot be read leaves the task unchanged.
         let fixed_env = w.fixed_env(worker).map_err(Refusal::of)?;
@@ -1463,6 +1473,9 @@ impl Dispatcher {
             }
         };
         prepared.warnings.extend(missing_env_msg);
+        if let scope::Scope::Warn(m) = scope::check(cfg, &self.parent_env, worker, &w) {
+            prepared.warnings.push(m);
+        }
         // The automatic-work budget (AB-2514, AB-3628): a subscription job
         // past the allowance (the paced limit, the share or the burn
         // window's allowance; the message names which) warns and proceeds;

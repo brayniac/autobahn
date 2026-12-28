@@ -941,6 +941,13 @@ impl Dispatcher {
         worker: &str,
     ) -> Result<()> {
         let w = cfg.check_dispatch(worker)?;
+        // AB-3126: a group an unattended lead could not run every slot of
+        // is refused whole, before it is made.
+        if let crate::dispatch::scope::Scope::Refuse(m) =
+            crate::dispatch::scope::check(cfg, &self.parent_env, worker, w)
+        {
+            bail!(m);
+        }
         self.require_env(worker)?;
         let token = w.resolve_token(worker, &self.parent_env)?;
         if w.gateway {

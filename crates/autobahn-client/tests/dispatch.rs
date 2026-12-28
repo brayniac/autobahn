@@ -239,7 +239,22 @@ fn dispatcher_with(
 }
 
 fn dispatcher_cfg(s: &Setup, cfg: Config, options: Options) -> Arc<Dispatcher> {
-    let mut env: Vec<(String, String)> = std::env::vars().collect();
+    dispatcher_env(s, cfg, options, &[])
+}
+
+/// [`dispatcher_cfg`] with `extra` added to the client's environment. The
+/// test process's own `AUTOBAHN_LEAD_*` are left out, so a test run from an
+/// unattended lead's shell is not confined to its subscription (AB-3126).
+fn dispatcher_env(
+    s: &Setup,
+    cfg: Config,
+    options: Options,
+    extra: &[(&str, &str)],
+) -> Arc<Dispatcher> {
+    let mut env: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| !k.starts_with("AUTOBAHN_LEAD_"))
+        .collect();
+    env.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
     env.push(("WORKER_TOKEN".into(), s.token.clone()));
     // Present in the client's environment; must not reach a non-API worker.
     env.push(("ANTHROPIC_API_KEY".into(), "sk-leak".into()));
@@ -8215,4 +8230,86 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
         let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     }
+}
+
+/// AB-3126: an unattended lead dispatches only workers on the subscription
+/// it was launched under or local ones. A worker on another subscription is
+/// refused, before the claim, with an error naming both; a local worker
+/// runs; the same cross-subscription dispatch from another caller warns on
+/// the job and runs.
+#[tokio::test]
+async fn an_unattended_lead_is_refused_a_worker_on_another_subscription() {
+    use autobahn_client::config::SubscriptionConfig;
+
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let mut other = worker(&good);
+    other.billing = Billing::Subscription;
+    other.subscription = Some("account-b".into());
+    let cfg = || {
+        let mut cfg = Config::default();
+        cfg.workers.insert("claude-b".into(), other.clone());
+        cfg.workers.insert("pi-local".into(), worker(&good));
+        for n in ["account-a", "account-b"] {
+            cfg.subscriptions
+                .insert(n.into(), SubscriptionConfig::default());
+        }
+        cfg.leads.subscription = Some("account-a".into());
+        cfg
+    };
+    let lead = dispatcher_env(
+        &s,
+        cfg(),
+        opts(None),
+        &[
+            ("AUTOBAHN_LEAD_UNATTENDED", "1"),
+            ("AUTOBAHN_LEAD_SESSION", "lead-session-1"),
+            ("AUTOBAHN_LEAD_SUBSCRIPTION", "account-a"),
+        ],
+    );
+
+    let e = lead
+        .dispatch("WEB-1", "claude-b", &s.repo)
+        .await
+        .unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains("unattended lead")
+            && msg.contains("\"account-b\"")
+            && msg.contains("\"account-a\""),
+        "{msg}"
+    );
+    // Refused before the claim: the task is as it was, and no job exists.
+    let t = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(t.task.state, "ready");
+    assert_eq!(t.task.lease_holder, None);
+    assert!(!t.history.iter().any(|e| e.kind == "task_claimed"));
+
+    // A local worker runs, for the same lead.
+    let job = lead.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    assert!(
+        !job.warnings.iter().any(|w| w.contains("AB-3126")),
+        "{:?}",
+        job.warnings
+    );
+    let job = lead.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+    // Another caller: a warning on the job naming both, and it runs.
+    let owner = dispatcher_cfg(&s, cfg(), opts(None));
+    let job = owner.dispatch("WEB-2", "claude-b", &s.repo).await.unwrap();
+    assert!(
+        job.warnings.iter().any(|w| w.contains("\"account-b\"")
+            && w.contains("\"account-a\"")
+            && w.contains("runs anyway")),
+        "{:?}",
+        job.warnings
+    );
+    let job = owner.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    assert!(
+        job.warnings.iter().any(|w| w.contains("AB-3126")),
+        "the warning stays on the job: {:?}",
+        job.warnings
+    );
 }
