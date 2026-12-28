@@ -85,6 +85,32 @@ beside AB-2514's keys, CHANGELOG.md.
   the paced one (`the_burn_window_notice_comes_once_and_the_reset_ends_it`).
 - **Share 0 and 1 unchanged.** 0 still pauses with no read (the burn
   window cannot lift it) and 1 is still unlimited.
+- **A budget notice expires at its window's reset** (review of the first
+  attempt). `dispatch` writes notices for any subscription, but only the
+  `[leads]` subscription is re-evaluated each round, so a burn notice
+  written an hour before the reset said automatic work may use 100% long
+  after it. The notice now carries `expires_ms` (the reading's
+  `resets_at`), and `current_notices` drops and removes an expired one
+  with no new evaluation
+  (`an_expired_budget_notice_is_dropped_without_a_new_evaluation`). Old
+  notice files have no expiry and behave as before.
+- **The dispatch warning names what the job draws on** (review). Ahead of
+  pace the share is not spent, so the old suffix "draws on the share
+  reserved for interactive use" was wrong there; the paced case now says
+  the job "spends the automatic share ahead of its pace". The burn-over
+  message says "allowance", not "share": the limit there is
+  `max(burn_share, paced)`, which may be the paced value.
+
+## Known limits
+
+- A fetch failure reuses the window's last reading while the allowance
+  keeps accruing, so a cached "over" can become "under" (and the burn
+  window can open) with no new data. That is the fail-open policy; the
+  log names the cached reading. Reopen if an outage ever lets automatic
+  work eat the reserve.
+- Automatic work holding near the pace line crosses it repeatedly (pause,
+  accrue, launch); each crossing is a real transition and notifies.
+  Reopen with a hysteresis margin if that proves noisy.
 
 ## Ruled out
 

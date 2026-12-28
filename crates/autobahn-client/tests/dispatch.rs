@@ -8102,12 +8102,12 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
             .insert("anthropic".into(), SubscriptionConfig::default());
         cfg
     };
-    let with_usage = |used: f64| {
+    let with_usage = |used: f64, resets_at_ms: Option<i64>| {
         let mut o = opts(None);
         o.dispatch_hooks.fake_usage = Some(FakeUsage(Arc::new(move |_, _| {
             Ok(Reading {
                 used_percent: used,
-                resets_at_ms: None,
+                resets_at_ms,
             })
         })));
         o
@@ -8115,7 +8115,7 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
     let notices = || autobahn_client::leads::read_notices(&s.tmp.path().join("state"));
 
     // Over the default share (0.5): a warning and a notice, and the job runs.
-    let d = dispatcher_cfg(&s, cfg(), with_usage(80.0));
+    let d = dispatcher_cfg(&s, cfg(), with_usage(80.0, None));
     let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
     assert!(
         job.warnings
@@ -8136,10 +8136,52 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
 
     // Under the share (a fresh dispatcher, so no cached reading): no budget
     // warning, and the notice clears.
-    let d = dispatcher_cfg(&s, cfg(), with_usage(10.0));
+    let d = dispatcher_cfg(&s, cfg(), with_usage(10.0, None));
     let job = d.dispatch("WEB-2", "claude", &s.repo).await.unwrap();
     assert_eq!(but_argv(&job.warnings), Vec::<&String>::new());
     assert!(notices().is_empty(), "{:?}", notices());
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+    // Ahead of pace (20% used a day into the week: the paced limit is about
+    // 7%): the warning names the pace, not the interactive reserve, since
+    // the share itself is not spent.
+    s.svc
+        .create_task(
+            &s.admin,
+            NewTask {
+                project: "WEB".into(),
+                title: "Third task".into(),
+                body: "Create feature.txt.".into(),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let resets = chrono::Utc::now().timestamp_millis() + 6 * 24 * 3_600_000;
+    let d = dispatcher_cfg(&s, cfg(), with_usage(20.0, Some(resets)));
+    let job = d.dispatch("WEB-3", "claude", &s.repo).await.unwrap();
+    assert!(
+        job.warnings.iter().any(|w| w.contains("ahead of pace")
+            && w.contains("spends the automatic share ahead of its pace")),
+        "{:?}",
+        job.warnings
+    );
+    assert!(
+        job.warnings
+            .iter()
+            .all(|w| !w.contains("reserved for interactive use")),
+        "{:?}",
+        job.warnings
+    );
+    assert!(
+        notices()
+            .iter()
+            .any(|n| n.kind == "budget-anthropic-paced" && n.expires_ms == Some(resets)),
+        "{:?}",
+        notices()
+    );
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 

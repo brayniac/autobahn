@@ -325,10 +325,10 @@ autobahn-skills goes to 0.4.21.
   the flat threshold of AB-2514. The dispatch warning and the leads notice
   say which limit applies (paced limit, share spent, burn window open), each
   a notice of its own kind (`budget-<name>-paced`, `-spent`, `-burn`,
-  `-burn-spent`); `leads check` shows the paced limit and when the burn
-  window opens. A reading whose reset has passed is now unknown (a notice,
-  no pause) rather than a fresh window. Older clients refuse a client.toml
-  with the new keys.
+  `-burn-spent`), expiring at the window's reset; `leads check` shows the
+  paced limit and when the burn window opens. A reading whose reset has
+  passed is now unknown (a notice, no pause) rather than a fresh window.
+  Older clients refuse a client.toml with the new keys.
 
 ### Changed
 

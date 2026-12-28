@@ -1465,17 +1465,24 @@ impl Dispatcher {
         prepared.warnings.extend(missing_env_msg);
         // The automatic-work budget (AB-2514, AB-3628): a subscription job
         // past the allowance (the paced limit, the share or the burn
-        // window's share; the message names which) warns and proceeds;
-        // nothing is refused.
+        // window's allowance; the message names which) warns and proceeds;
+        // nothing is refused. Ahead of pace the share itself is not spent,
+        // so the job spends automatic share early; past the share (flat or
+        // in the burn window) it draws on the interactive reserve.
         if let Some((sub_name, sub)) = cfg.subscription_of(&w) {
             let now = chrono::Utc::now().timestamp_millis();
             let standing = self.budget.standing(sub_name, sub, now).await;
             crate::leads::record_budget(&self.state_dir, sub_name, &standing, now);
-            if let crate::budget::Standing::Over { message, .. } = standing {
-                prepared.warnings.push(format!(
-                    "{message}; this job runs anyway and draws on the share reserved for \
-                     interactive use"
-                ));
+            if let crate::budget::Standing::Over { case, message, .. } = standing {
+                let how = match case {
+                    crate::budget::Over::Paced => {
+                        "this job runs anyway and spends the automatic share ahead of its pace"
+                    }
+                    crate::budget::Over::Spent | crate::budget::Over::Burn => {
+                        "this job runs anyway and draws on the share reserved for interactive use"
+                    }
+                };
+                prepared.warnings.push(format!("{message}; {how}"));
             }
         }
         let (prompt_template, prompt_template_version) = match &opts.group {

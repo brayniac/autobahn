@@ -1699,8 +1699,10 @@ mod tests {
         assert!(e.contains("[leads] names subscription \"x\""), "{e}");
         let e = err("[subscriptions.a]\nautomatic_share = 1.5\n");
         assert!(e.contains("between 0 and 1"), "{e}");
-        let e = err("[subscriptions.a]\nburn_share = -0.1\n");
-        assert!(e.contains("burn_share must be between 0 and 1"), "{e}");
+        for v in ["-0.1", "1.5"] {
+            let e = err(&format!("[subscriptions.a]\nburn_share = {v}\n"));
+            assert!(e.contains("burn_share must be between 0 and 1"), "{e}");
+        }
         for h in ["-1.0", "168.0"] {
             let e = err(&format!("[subscriptions.a]\nburn_window_hours = {h}\n"));
             assert!(e.contains("burn_window_hours"), "{e}");

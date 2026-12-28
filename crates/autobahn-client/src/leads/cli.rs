@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use super::server::LeadServer;
 use super::state::{self, ProjectDir};
 use super::tmux::{self, Mux, Tmux};
-use super::{read_notices, registry, rfc3339};
+use super::{current_notices, registry, rfc3339};
 use crate::config::Config;
 
 /// The lead sessions the client service launches in tmux (`[leads]` in
@@ -246,7 +246,7 @@ pub fn list(cfg: &Config, sd: &Path) -> String {
             let _ = writeln!(s, "  waiting on the owner: {} on {}", q.question, q.task);
         }
     }
-    let notices = read_notices(sd);
+    let notices = current_notices(sd, chrono::Utc::now().timestamp_millis());
     if !notices.is_empty() {
         let _ = writeln!(s, "\nnotices:");
         for n in notices {

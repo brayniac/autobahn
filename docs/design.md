@@ -8992,10 +8992,15 @@ shared between `dispatch` and the leads loop. A reading whose `resets_at`
 passed is stale (AB-3628; AB-2514 counted it as a fresh, unspent window):
 the budget is unknown, which fails open with a notice, until the provider
 serves the new window, so the weekly rollover frees the budget without a
-successful fetch and never leaves a burn window open. When a read fails, the last reading of the current window still serves;
-without one the budget is unknown: a notice, and no pause (the daily
-session and concurrency caps still bound spend; reopen if an outage ever
-lets automatic work eat the reserve).
+successful fetch and never leaves a burn window open. When a read fails,
+the last reading of the current window still serves while the allowance
+keeps accruing, so a standing can relax (and the burn window open) with no
+new data: that is the fail-open policy, and the log names the cached
+reading. Without one the budget is unknown: a notice, and no pause (the
+daily session and concurrency caps still bound spend; reopen if an outage
+ever lets automatic work eat the reserve). A budget notice carries the
+window's reset and expires there, so a notice written by `dispatch` for a
+subscription no leads loop re-evaluates does not outlive its window.
 
 Configuration (`SubscriptionConfig`; unknown keys refused):
 

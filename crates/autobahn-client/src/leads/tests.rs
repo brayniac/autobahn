@@ -895,6 +895,32 @@ async fn the_burn_window_notice_comes_once_and_the_reset_ends_it() {
     assert_eq!(after[0].0, "budget-anthropic-paced");
 }
 
+/// A budget notice expires at the window reset it is about: one written by
+/// a dispatch for a subscription no leads loop re-evaluates (or by a loop
+/// that then stopped) is dropped by `current_notices` without a new
+/// evaluation, and its file is removed, so a burn notice never says work
+/// may use 100% after the reset it named.
+#[tokio::test]
+async fn an_expired_budget_notice_is_dropped_without_a_new_evaluation() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let reading = serve_usage(&mut lp);
+    let c = cfg(AB_BUDGET);
+    let resets = w.clock.now() + 6 * 60 * MIN;
+    // Inside the burn window, under its share: the burn notice is raised.
+    set_usage(&reading, 60.0, Some(resets));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    assert_eq!(budget_notices(&w)[0].0, "budget-anthropic-burn");
+    let n = read_notices(w.tmp.path());
+    assert_eq!(n[0].expires_ms, Some(resets), "{n:?}");
+    // Before the reset it holds; at the reset it is gone with no round in
+    // between, and the file with it.
+    assert_eq!(current_notices(w.tmp.path(), resets - MIN).len(), 1);
+    assert!(current_notices(w.tmp.path(), resets).is_empty());
+    assert!(read_notices(w.tmp.path()).is_empty());
+}
+
 #[tokio::test]
 async fn share_zero_pauses_without_a_reading_and_share_one_never_pauses() {
     let w = World::new();

@@ -145,7 +145,7 @@ pub enum Over {
     Paced,
     /// The automatic share is spent (or is 0).
     Spent,
-    /// The burn window is open and its share is used too.
+    /// The burn window is open and its allowance is used too.
     Burn,
 }
 
@@ -160,8 +160,14 @@ pub enum Standing {
         allowance: Allowance,
     },
     /// At or over the allowance (or the share is 0); `case` says which
-    /// limit, and the message says so.
-    Over { case: Over, message: String },
+    /// limit, and the message says so. `resets_at_ms` is the reading's
+    /// window reset, when known: the notice this standing raises expires
+    /// there (`crate::leads::current_notices`).
+    Over {
+        case: Over,
+        message: String,
+        resets_at_ms: Option<i64>,
+    },
     /// The usage could not be read, or the reading is of a window that has
     /// reset; the message says why. Automatic work is not paused on an
     /// unreadable budget, but the message is a notice.
@@ -240,6 +246,7 @@ impl Budget {
                     "automatic_share on subscription {name} is 0, so automatic work on it is \
                      paused"
                 ),
+                resets_at_ms: None,
             };
         }
         let r = match self.reading(name, sub, now_ms).await {
@@ -276,8 +283,9 @@ impl Budget {
             Phase::Burn => (
                 Over::Burn,
                 format!(
-                    "burn window open, and its share ({:.0}%) of subscription {name}'s weekly \
-                     quota is spent too ({used:.1}% of the account's weekly limit used{resets})",
+                    "burn window open, and its allowance ({:.0}%) of subscription {name}'s \
+                     weekly quota is spent too ({used:.1}% of the account's weekly limit \
+                     used{resets})",
                     a.allowed * 100.0
                 ),
             ),
@@ -300,7 +308,11 @@ impl Budget {
                 ),
             ),
         };
-        Standing::Over { case, message }
+        Standing::Over {
+            case,
+            message,
+            resets_at_ms: a.resets_at_ms,
+        }
     }
 
     /// A reading for `name`: the cache while it is fresh and its window has
@@ -549,6 +561,7 @@ mod tests {
                 Standing::Over {
                     case: Over::Spent,
                     message,
+                    ..
                 } => {
                     assert!(message.contains("50%"), "{message}");
                 }
@@ -778,6 +791,7 @@ mod tests {
             Standing::Over {
                 case: Over::Paced,
                 message,
+                ..
             } => {
                 assert!(message.contains("ahead of pace"), "{message}");
                 assert!(message.contains("paced limit is 12.5%"), "{message}");
@@ -837,6 +851,7 @@ mod tests {
             Standing::Over {
                 case: Over::Burn,
                 message,
+                ..
             } => assert!(message.contains("burn window open"), "{message}"),
             other => panic!("100% in the burn window should be over, got {other:?}"),
         }
@@ -885,5 +900,33 @@ mod tests {
         // The default does open it, and says when ahead of time.
         let d = allowance(&sub(""), Some(NOW + WINDOW_MS / 2), NOW).unwrap();
         assert_eq!(d.burn_opens_ms, Some(NOW + WINDOW_MS / 2 - 12 * HOUR));
+    }
+
+    /// The burn window only lifts the allowance: with `burn_share` below
+    /// the paced limit, the paced limit still applies (the `max` in
+    /// `allowance`).
+    #[tokio::test]
+    async fn the_burn_window_never_lowers_the_paced_allowance() {
+        let s = sub("burn_share = 0.2");
+        // 6 hours left: the burn window is open and the paced limit is
+        // 0.5 * (162/168), about 48%, above burn_share's 20%.
+        let resets = NOW + 6 * HOUR;
+        let a = allowance(&s, Some(resets), NOW).unwrap();
+        assert_eq!(a.phase, Phase::Burn);
+        assert!(a.allowed > 0.45, "{a:?}");
+        let st = at(30.0, resets).standing("a", &s, NOW).await;
+        assert!(matches!(&st, Standing::Under { .. }), "{st:?}");
+        assert!(st.burn_open());
+        match at(49.0, resets).standing("a", &s, NOW).await {
+            Standing::Over {
+                case: Over::Burn,
+                message,
+                resets_at_ms,
+            } => {
+                assert!(message.contains("allowance (48%)"), "{message}");
+                assert_eq!(resets_at_ms, Some(resets));
+            }
+            other => panic!("49% is over the paced burn allowance, got {other:?}"),
+        }
     }
 }
