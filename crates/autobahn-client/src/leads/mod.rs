@@ -704,7 +704,8 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             });
             match v {
                 Verdict::Launch => {
-                    if self.launch(k, p, last.as_ref(), now, &mut did).await {
+                    let sub = cfg.lead_subscription().map(|(n, _)| n);
+                    if self.launch(k, p, sub, last.as_ref(), now, &mut did).await {
                         running += 1;
                     }
                 }
@@ -1218,6 +1219,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         &mut self,
         key: &str,
         p: &LeadProject,
+        subscription: Option<&str>,
         last: Option<&LastEnd>,
         now: i64,
         did: &mut Vec<String>,
@@ -1235,6 +1237,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             started_ms: now,
             argv: argv.clone(),
             client: self.client.clone(),
+            subscription: subscription.map(String::from),
             converted: false,
             wind_down: None,
             exit_sent_ms: None,
@@ -1255,6 +1258,11 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 ("AUTOBAHN_LEAD_UNATTENDED".into(), "1".into()),
                 ("AUTOBAHN_LEAD_SESSION".into(), session.clone()),
                 ("AUTOBAHN_LEAD_CLIENT".into(), self.client.clone()),
+                // Empty when launched under no subscription.
+                (
+                    crate::dispatch::scope::LEAD_SUBSCRIPTION_ENV.into(),
+                    subscription.unwrap_or_default().into(),
+                ),
             ],
             argv,
         };

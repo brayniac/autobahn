@@ -941,6 +941,13 @@ impl Dispatcher {
         worker: &str,
     ) -> Result<()> {
         let w = cfg.check_dispatch(worker)?;
+        // AB-3126: a group an unattended lead could not run every slot of
+        // is refused whole, before it is made.
+        if let crate::dispatch::scope::Scope::Refuse(m) =
+            crate::dispatch::scope::check(cfg, &self.parent_env, worker, w)
+        {
+            bail!(m);
+        }
         self.require_env(worker)?;
         let token = w.resolve_token(worker, &self.parent_env)?;
         if w.gateway {
@@ -1200,7 +1207,8 @@ impl Dispatcher {
     /// Dispatch one slot as a job. An error is recorded in the group file,
     /// with the job's id when the dispatch had made one; a [`Refusal`] also
     /// stops the resume pass, unless it names a job of the same group,
-    /// which another client dispatched first.
+    /// which another client dispatched first. A slot this caller's scope
+    /// refuses (AB-3126) is refused with nothing recorded.
     async fn start_slot(
         self: &Arc<Self>,
         group: &str,
@@ -1213,6 +1221,13 @@ impl Dispatcher {
         let server = self.server();
         if !same_server(&file.server, &server) {
             bail!("{}", wrong_server_error(group, &file.server, &server));
+        }
+        // AB-3126: a slot this process's scope refuses is refused here, with
+        // nothing recorded in the group file: the refusal is about the
+        // caller, not the group, so it must not stop the group for the
+        // clients that may run the slot.
+        if let Some(why) = self.scope_refusal(worker) {
+            bail!("slot {slot} ({worker}): {why}");
         }
         let before: Vec<String> = local_jobs(&layout, group)
             .into_iter()
@@ -1753,6 +1768,16 @@ async fn resume_group(
         return Ok(Outcome::NeedsLead(format!(
             "slot {} ({}) failed to start {} time(s)",
             next.slot, next.worker, next.start_failures
+        )));
+    }
+    // AB-3126: an unattended lead's client does not run a slot its scope
+    // refuses. Asked before the dispatch, so the refusal writes no
+    // `stopped` into the shared group file and the slot stays planned for
+    // the service or an attended client.
+    if let Some(why) = d.scope_refusal(&next.worker) {
+        return Ok(Outcome::Waiting(format!(
+            "slot {} ({}) is left for another client: {why}",
+            next.slot, next.worker
         )));
     }
     crate::faults::pause("group_pass_before_dispatch").await?;

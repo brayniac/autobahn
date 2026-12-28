@@ -332,6 +332,21 @@ researcher to 0.9.9.
   paced limit and when the burn window opens. A reading whose reset has
   passed is now unknown (a notice, no pause) rather than a fresh window.
   Older clients refuse a client.toml with the new keys.
+- autobahn-client: an unattended lead session may dispatch only workers on
+  the subscription it was launched under or `billing = "local"` workers
+  (AB-3126). `dispatch` refuses any other worker before claiming the task,
+  with an error naming the worker's subscription and the lead's; an attempt
+  group with such a worker is refused whole. A dispatch from any other
+  caller of a worker off `[leads] subscription` carries a warning and runs.
+  A lead launch records its subscription in the session's
+  `AUTOBAHN_LEAD_SUBSCRIPTION` and its `current.json`. A lead launched by an
+  older client has no such variable and may dispatch only local workers
+  until it is relaunched. An unattended lead's client leaves a group slot
+  or a parked experiment task off its subscription for the service or an
+  attended client: no `stopped` in the group file and no try counted.
+  `scripts/connect-agent codex` now lists `AUTOBAHN_LEAD_UNATTENDED` and
+  `AUTOBAHN_LEAD_SUBSCRIPTION` in `env_vars`; re-run it for an existing
+  Codex profile, whose lead is otherwise treated as attended.
 
 ### Changed
 

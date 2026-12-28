@@ -256,10 +256,11 @@ codex)
     # from later in the file, so they go directly under each table's header.
     # default_tools_approval_mode = "approve": with approval_policy "never"
     # (codex exec), every MCP call is otherwise refused as needing approval.
-    # env_vars: Codex passes a stdio server only the variables listed there,
-    # and the client's headless-worker guard needs AUTOBAHN_WORKER.
+    # env_vars: Codex passes a stdio server only the variables listed there.
+    # The client's headless-worker guard needs AUTOBAHN_WORKER, and the
+    # unattended lead's dispatch scope (AB-3126) the two AUTOBAHN_LEAD_ ones.
     add_keys autobahn 'default_tools_approval_mode = "approve"'
-    add_keys autobahn-client 'default_tools_approval_mode = "approve"\nenv_vars = ["AUTOBAHN_WORKER"]'
+    add_keys autobahn-client 'default_tools_approval_mode = "approve"\nenv_vars = ["AUTOBAHN_WORKER", "AUTOBAHN_LEAD_UNATTENDED", "AUTOBAHN_LEAD_SUBSCRIPTION"]'
     # codex mcp add has no option for a static header, and --env would put the
     # token in argv. Both go into config.toml as subtables, which TOML allows
     # after their parent table. printf is a builtin, so no process sees them.

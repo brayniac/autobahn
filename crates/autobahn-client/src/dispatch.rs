@@ -337,6 +337,8 @@ pub struct WorkerInfo {
     pub notes: Option<String>,
 }
 
+pub mod scope;
+
 /// Set in a dispatched worker's environment to the job id.
 pub const WORKER_ENV: &str = "AUTOBAHN_WORKER";
 /// Set in a `gateway = true` worker's environment to `[gateway].url`
@@ -804,6 +806,21 @@ impl Dispatcher {
         self.current()
     }
 
+    /// The refusal [`scope::check`] gives this process for `worker`, if any:
+    /// set only in an unattended lead's client, for a worker off the
+    /// subscription its launch recorded (AB-3126). A background pass asks
+    /// first and leaves the work for a caller that may dispatch it, so a
+    /// refusal there writes no `stopped` and counts no try. `None` for a
+    /// worker not in the config: the dispatch itself says so.
+    pub fn scope_refusal(&self, worker: &str) -> Option<String> {
+        let cfg = self.current_config();
+        let w = cfg.workers.get(worker)?;
+        match scope::check(&cfg, &self.parent_env, worker, w) {
+            scope::Scope::Refuse(m) => Some(m),
+            _ => None,
+        }
+    }
+
     /// A worker's entry: the current client.toml's, else the start-up one's,
     /// so a worker added after start and a rotated token are both found.
     /// Re-reads the file first; recovery and resumption run without a
@@ -1066,6 +1083,14 @@ impl Dispatcher {
         // (docs/design.md, "Stage 2", S11).
         crate::procs::check_kernel()?;
         let w = cfg.check_dispatch(worker)?.clone();
+        // An unattended lead is confined to its own subscription's workers
+        // and local ones (AB-3126): refused here, before the claim and a
+        // role's tokens, so the task is left as it was and the error says
+        // why nothing ran. Another caller's warning is added to the job in
+        // `dispatch_job`.
+        if let scope::Scope::Refuse(m) = scope::check(cfg, &self.parent_env, worker, &w) {
+            return Err(Refusal::of(anyhow!(m)));
+        }
         // `set_env` and the files of `set_env_from_file`, read before the
         // claim, so a file that cannot be read leaves the task unchanged.
         let fixed_env = w.fixed_env(worker).map_err(Refusal::of)?;
@@ -1463,6 +1488,9 @@ impl Dispatcher {
             }
         };
         prepared.warnings.extend(missing_env_msg);
+        if let scope::Scope::Warn(m) = scope::check(cfg, &self.parent_env, worker, &w) {
+            prepared.warnings.push(m);
+        }
         // The automatic-work budget (AB-2514, AB-3628): a subscription job
         // past the allowance (the paced limit, the share or the burn
         // window's allowance; the message names which) warns and proceeds;

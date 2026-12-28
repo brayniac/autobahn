@@ -47,6 +47,12 @@ pub struct Current {
     pub argv: Vec<String>,
     /// The client id it was launched with.
     pub client: String,
+    /// The `[subscriptions]` entry the session was launched under (`[leads]
+    /// subscription` at launch), also in its environment as
+    /// `AUTOBAHN_LEAD_SUBSCRIPTION`; `dispatch` confines the session to
+    /// workers on it or local ones (AB-3126). `None`: launched under none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<String>,
     /// The lead's own claim converted the launch reservation into the lease.
     #[serde(default)]
     pub converted: bool,
@@ -293,6 +299,7 @@ mod tests {
             started_ms: 5,
             argv: vec!["claude".into()],
             client: "c".into(),
+            subscription: Some("anthropic".into()),
             converted: false,
             wind_down: None,
             exit_sent_ms: None,

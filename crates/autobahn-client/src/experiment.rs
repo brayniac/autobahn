@@ -250,6 +250,12 @@ pub trait Backend {
     async fn dispatch(&self, task: &str) -> Result<String>;
     /// Add a progress note to the task.
     async fn note(&self, task: &str, note: &str) -> Result<()>;
+    /// Why this caller may not dispatch the pass's worker, if it may not:
+    /// an unattended lead's client and a worker off its subscription
+    /// (AB-3126).
+    fn out_of_scope(&self) -> Option<String> {
+        None
+    }
 }
 
 /// What [`resume`] did with one parked task.
@@ -288,6 +294,13 @@ pub enum Outcome {
     /// Dispatched [`MAX_TRIES`] times for this handoff; left for the lead.
     GaveUp {
         task: String,
+    },
+    /// This caller may not dispatch the worker (AB-3126); not dispatched,
+    /// no try counted, so a caller that may (the service, an attended
+    /// client) dispatches it.
+    OutOfScope {
+        task: String,
+        why: String,
     },
 }
 
@@ -477,6 +490,12 @@ pub async fn resume<B: Backend>(
             });
             continue;
         }
+        // Asked before a try is counted: a refusal about this caller must
+        // not use up the tries of the callers that may dispatch it.
+        if let Some(why) = backend.out_of_scope() {
+            out.push(Outcome::OutOfScope { task: p.task, why });
+            continue;
+        }
         // Counted before dispatching, so a run that stops here still counts.
         tr.tries.insert(p.handoff.clone(), tries + 1);
         write_record(&dir, &record)?;
@@ -581,6 +600,10 @@ impl Backend for Live {
             .call("log_progress", json!({ "task": task, "note": note }))
             .await?;
         Ok(())
+    }
+
+    fn out_of_scope(&self) -> Option<String> {
+        self.dispatcher.scope_refusal(&self.worker)
     }
 }
 
@@ -714,6 +737,9 @@ pub fn describe(project: &str, o: &Outcome) -> String {
         }
         Outcome::GaveUp { task } => {
             format!("resume {p}: {task}: dispatch failed {MAX_TRIES} times; left for the lead")
+        }
+        Outcome::OutOfScope { task, why } => {
+            format!("resume {p}: {task}: left for another client: {why}")
         }
     }
 }
@@ -984,6 +1010,7 @@ mod tests {
         fail_notes: std::sync::atomic::AtomicBool,
         dispatched: std::sync::Mutex<Vec<String>>,
         notes: std::sync::Mutex<Vec<String>>,
+        out_of_scope: std::sync::Mutex<Option<String>>,
     }
     impl Backend for FakeBackend {
         async fn parked(&self, _: &str) -> Result<(Vec<Parked>, Vec<(String, String)>)> {
@@ -1002,6 +1029,9 @@ mod tests {
             }
             self.notes.lock().unwrap().push(task.into());
             Ok(())
+        }
+        fn out_of_scope(&self) -> Option<String> {
+            self.out_of_scope.lock().unwrap().clone()
         }
     }
 
@@ -1170,6 +1200,40 @@ mod tests {
         }
         assert_eq!(b.dispatched.lock().unwrap().len(), MAX_TRIES as usize);
         assert_eq!(b.notes.lock().unwrap().len(), 1);
+    }
+
+    /// A pass whose caller may not dispatch the worker (an unattended
+    /// lead's client, AB-3126) neither dispatches nor counts a try, so it
+    /// cannot use up [`MAX_TRIES`] for the caller that may: after more
+    /// refused passes than that, the next caller still dispatches.
+    #[tokio::test]
+    async fn a_pass_out_of_scope_counts_no_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = FakeBackend {
+            parked: vec![parked("h1", &[A])],
+            out_of_scope: Some("refused: off the lead's subscription".to_string()).into(),
+            ..Default::default()
+        };
+        let l = lab(&[(A, "success")]);
+        for _ in 0..MAX_TRIES + 1 {
+            let out = resume(&l, &b, dir.path(), "AB").await.unwrap().unwrap();
+            assert!(
+                matches!(&out[..], [Outcome::OutOfScope { why, .. }] if why.contains("refused")),
+                "{out:?}"
+            );
+        }
+        assert!(b.dispatched.lock().unwrap().is_empty());
+        assert!(b.notes.lock().unwrap().is_empty());
+        assert_eq!(
+            exit_status(&[Outcome::OutOfScope {
+                task: "AB-1".into(),
+                why: "x".into()
+            }]),
+            0
+        );
+        *b.out_of_scope.lock().unwrap() = None;
+        let out = resume(&l, &b, dir.path(), "AB").await.unwrap().unwrap();
+        assert!(matches!(&out[..], [Outcome::Dispatched { .. }]), "{out:?}");
     }
 
     /// A state that cannot be read (SystemsLab unreachable, an unknown or
