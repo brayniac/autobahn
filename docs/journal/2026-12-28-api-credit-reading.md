@@ -211,8 +211,8 @@ docs index lists no CLI billing page [llms].
   `platform_prepaid_credits_purchased` with `amount_minor_units`, `currency`
   and `purchase_path: "api_credits"`, `extra_usage_credit_granted` ("A
   promotional usage credit grant was claimed") with no amount, and
-  auto-recharge events [activities]. A Console Admin API key can read it once
-  the Compliance API is enabled [compliance]. No event is documented for the
+  auto-recharge events [activities]. A Console Admin API key created while
+  the Compliance API is enabled can read it [compliance]. No event is documented for the
   monthly plan grant, and none reports a balance, so it cannot feed the
   guard.
 - Billing exports and invoices for this credit: not documented.
@@ -244,13 +244,19 @@ The recommendation for AB-3041's credit arm. Not built here.
   that. A `null` `data_refreshed_at` (no data covers the range) is treated
   as no analytics reading: the client-records-only arithmetic below applies.
   The freshness note that earlier usage can also be partial is one more
-  reason the whole-cycle client total is kept as the floor. How the client
-  prices a job is AB-3041's to settle.
+  reason the whole-cycle client total is kept as the floor. With `ending_at`
+  now, the analytics total can already include partial usage after
+  `data_refreshed_at`, which the client records then count again; that
+  double-count errs toward stopping early, and the reference suggests
+  `ending_at` at or before `data_refreshed_at` for stable results. How the
+  client prices a job is AB-3041's to settle.
 - Fallback, no admin key or the endpoint fails: the same arithmetic with the
-  client's own records only, reset at the configured cycle day. Unreadable
-  or stale beyond a configured bound fails closed for the credit arm (no new
-  credit-arm dispatch), unlike the weekly-quota guard, which fails open,
-  because this guard is the mandatory one.
+  client's own records only, reset at the configured cycle day. An
+  unreadable state, or a last successful poll older than the configured
+  bound (the poll's age, not `data_refreshed_at`'s, which lawfully lags 4 to
+  24 hours), fails closed for the credit arm (no new credit-arm dispatch),
+  unlike the weekly-quota guard, which fails open, because this guard is the
+  mandatory one.
 - Guard: stop dispatching credit-arm work when remaining falls below a
   configured reserve. Treat the "credit balance is too low" error as
   exhaustion until the next cycle day; a `claude -p` worker can surface it
@@ -258,8 +264,9 @@ The recommendation for AB-3041's credit arm. Not built here.
   both. These errors appear only when the organization holds no purchased
   credit: "If the organization has other credits, requests continue using
   purchased credits" [credits, "When credits run out"], silently and past
-  the grant, so the reserve and the measured spend are the only protection
-  on an organization that holds purchased credit.
+  the grant, so the reserve and the measured spend are the only
+  cycle-aligned protection on an organization that holds purchased credit
+  (the workspace spend limit still caps the calendar month).
 - Backstops for the owner, documented here, not code: give the credit arm
   its own workspace and key; set that workspace's monthly spend limit at or
   below the grant; keep the organization's purchased credit balance at zero
@@ -279,7 +286,9 @@ The recommendation for AB-3041's credit arm. Not built here.
   workspace_id = "wrkspc_..."           # cost filter; alternative to api_key_id
   reserve_usd = 10           # stop when remaining < reserve
   poll_minutes = 30
-  stale_minutes = 120        # reading older than this fails closed
+  stale_minutes = 120        # last successful poll older than this fails closed
+                             # (poll age, not data_refreshed_at age: the data
+                             # itself lawfully lags 4-24 hours)
   ```
 
   The key names are a proposal; `grant_usd` and `cycle_day` are required
