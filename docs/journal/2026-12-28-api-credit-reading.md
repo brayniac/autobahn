@@ -212,9 +212,9 @@ docs index lists no CLI billing page [llms].
   and `purchase_path: "api_credits"`, `extra_usage_credit_granted` ("A
   promotional usage credit grant was claimed") with no amount, and
   auto-recharge events [activities]. A Console Admin API key created while
-  the Compliance API is enabled can read it [compliance]. No event is documented for the
-  monthly plan grant, and none reports a balance, so it cannot feed the
-  guard.
+  the Compliance API is enabled can read it [compliance]. No event is
+  documented for the monthly plan grant, and none reports a balance, so it
+  cannot feed the guard.
 - Billing exports and invoices for this credit: not documented.
 
 ## Decisions
