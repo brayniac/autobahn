@@ -32,7 +32,7 @@ client against an old server, both launch nothing:
 - Client, `leads/server.rs` reads `settings.enabled` (absent counts as
   true); `leads/decide.rs` waits with "lead.enabled = false in the project's
   lead settings on the server", which the loop logs as "demand, no launch".
-  `leads status` shows "off, lead.enabled = false on the server".
+  `leads check` shows "off, lead.enabled = false on the server".
 
 Docs: `docs/design.md` "Project lead settings" says where the flag is
 enforced; "Lead demand" and the client's launch conditions name it; the
