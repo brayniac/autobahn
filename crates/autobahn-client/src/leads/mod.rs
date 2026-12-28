@@ -226,49 +226,110 @@ fn set_notice_inner(
     }
 }
 
-/// A budget notice's state: the two are different notices (different
-/// kinds, so different seen-marker keys), because a session told
-/// "unreadable, not paused" must be told again when the share turns out
-/// to be spent.
-#[derive(Clone, Copy, PartialEq)]
+/// A budget notice's state. Each is a different notice (a different kind,
+/// so a different seen-marker key), because a session told one state must
+/// be told the next: "unreadable, not paused" and then "spent", "ahead of
+/// pace" and then "burn window open". Within a state the message moves
+/// (the live percentage) and the notice does not.
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum BudgetState {
+    /// Ahead of pace: the paced limit is used, the share is not (AB-3628).
+    Paced,
+    /// The automatic share is spent.
     Spent,
+    /// The burn window is open and automatic work is under its share: not a
+    /// pause, but it explains a late-week burst (AB-3628).
+    Burn,
+    /// The burn window is open and its share is used too.
+    BurnSpent,
+    /// The usage is unreadable or stale.
     Unknown,
 }
 
-/// The automatic-work budget notice for subscription `name` (AB-2514),
-/// written by the leads loop and by `dispatch`: set while the share is
-/// spent (`BudgetState::Spent`) or the usage unreadable
-/// (`BudgetState::Unknown`), cleared by any evaluation that finds it
-/// under. Within one state the message may move (the live percentage);
-/// the notice's `since_ms` holds, so sessions are not told again.
+impl BudgetState {
+    const ALL: [BudgetState; 5] = [
+        BudgetState::Paced,
+        BudgetState::Spent,
+        BudgetState::Burn,
+        BudgetState::BurnSpent,
+        BudgetState::Unknown,
+    ];
+
+    fn suffix(self) -> &'static str {
+        match self {
+            BudgetState::Paced => "paced",
+            BudgetState::Spent => "spent",
+            BudgetState::Burn => "burn",
+            BudgetState::BurnSpent => "burn-spent",
+            BudgetState::Unknown => "unknown",
+        }
+    }
+}
+
+/// The notice a budget standing raises, if any.
+pub(crate) fn budget_notice_of(standing: &crate::budget::Standing) -> Option<(BudgetState, String)> {
+    use crate::budget::{Over, Phase, Standing};
+    match standing {
+        Standing::Unlimited => None,
+        Standing::Over { case, message } => Some((
+            match case {
+                Over::Paced => BudgetState::Paced,
+                Over::Spent => BudgetState::Spent,
+                Over::Burn => BudgetState::BurnSpent,
+            },
+            message.clone(),
+        )),
+        Standing::Unknown { message } => Some((BudgetState::Unknown, message.clone())),
+        Standing::Under {
+            used_percent,
+            allowance,
+        } if allowance.phase == Phase::Burn => Some((
+            BudgetState::Burn,
+            format!(
+                "the burn window is open{}: automatic work may use up to {:.0}% of the weekly \
+                 quota, since what is unused at the reset is lost ({used_percent:.1}% used)",
+                allowance
+                    .resets_at_ms
+                    .map(|t| format!(" until the reset at {}", rfc3339(t)))
+                    .unwrap_or_default(),
+                allowance.allowed * 100.0
+            ),
+        )),
+        Standing::Under { .. } => None,
+    }
+}
+
+/// Set (or clear) subscription `name`'s budget notice from `standing`.
+pub(crate) fn record_budget(
+    state_dir: &Path,
+    name: &str,
+    standing: &crate::budget::Standing,
+    now: i64,
+) {
+    let n = budget_notice_of(standing);
+    set_budget_notice(state_dir, name, n.as_ref().map(|(s, m)| (*s, m.as_str())), now);
+}
+
+/// The automatic-work budget notice for subscription `name` (AB-2514,
+/// AB-3628), written by the leads loop and by `dispatch`: set while one of
+/// the [`BudgetState`]s holds, cleared by any evaluation that finds none.
+/// Within one state the message may move (the live percentage); the
+/// notice's `since_ms` holds, so sessions are not told again. Entering a
+/// state clears every other state's notice.
 pub(crate) fn set_budget_notice(
     state_dir: &Path,
     name: &str,
     state: Option<(BudgetState, &str)>,
     now: i64,
 ) {
-    let kind = |s: BudgetState| {
-        let suffix = match s {
-            BudgetState::Spent => "spent",
-            BudgetState::Unknown => "unknown",
-        };
-        format!("budget-{name}-{suffix}")
-    };
-    match state {
-        None => {
-            for s in [BudgetState::Spent, BudgetState::Unknown] {
-                set_notice(state_dir, "", &kind(s), None, now);
-            }
+    let kind = |s: BudgetState| format!("budget-{name}-{}", s.suffix());
+    for s in BudgetState::ALL {
+        if state.is_none_or(|(cur, _)| cur != s) {
+            set_notice(state_dir, "", &kind(s), None, now);
         }
-        Some((s, message)) => {
-            let other = match s {
-                BudgetState::Spent => BudgetState::Unknown,
-                BudgetState::Unknown => BudgetState::Spent,
-            };
-            set_notice(state_dir, "", &kind(other), None, now);
-            set_notice_inner(state_dir, "", &kind(s), Some(message), now, true);
-        }
+    }
+    if let Some((s, message)) = state {
+        set_notice_inner(state_dir, "", &kind(s), Some(message), now, true);
     }
 }
 
@@ -462,30 +523,14 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         // lead is never wound down for it; the idle rule ends it.
         let over_budget = match cfg.lead_subscription() {
             None => None,
-            Some((name, sub)) => match self.budget.standing(name, sub, now).await {
-                crate::budget::Standing::Spent { message } => {
-                    set_budget_notice(
-                        &self.state_dir,
-                        name,
-                        Some((BudgetState::Spent, &message)),
-                        now,
-                    );
-                    Some(message)
+            Some((name, sub)) => {
+                let standing = self.budget.standing(name, sub, now).await;
+                record_budget(&self.state_dir, name, &standing, now);
+                match standing {
+                    crate::budget::Standing::Over { message, .. } => Some(message),
+                    _ => None,
                 }
-                crate::budget::Standing::Unknown { message } => {
-                    set_budget_notice(
-                        &self.state_dir,
-                        name,
-                        Some((BudgetState::Unknown, &message)),
-                        now,
-                    );
-                    None
-                }
-                _ => {
-                    set_budget_notice(&self.state_dir, name, None, now);
-                    None
-                }
-            },
+            }
         };
 
         // Demand: each enabled project, and each project with a session on

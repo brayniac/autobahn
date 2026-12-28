@@ -1463,32 +1463,19 @@ impl Dispatcher {
             }
         };
         prepared.warnings.extend(missing_env_msg);
-        // The automatic-work budget (AB-2514): a subscription job past the
-        // automatic share warns and proceeds; nothing is refused.
+        // The automatic-work budget (AB-2514, AB-3628): a subscription job
+        // past the allowance (the paced limit, the share or the burn
+        // window's share; the message names which) warns and proceeds;
+        // nothing is refused.
         if let Some((sub_name, sub)) = cfg.subscription_of(&w) {
             let now = chrono::Utc::now().timestamp_millis();
-            match self.budget.standing(sub_name, sub, now).await {
-                crate::budget::Standing::Spent { message } => {
-                    crate::leads::set_budget_notice(
-                        &self.state_dir,
-                        sub_name,
-                        Some((crate::leads::BudgetState::Spent, &message)),
-                        now,
-                    );
-                    prepared.warnings.push(format!(
-                        "{message}; this job runs anyway and draws on the share \
-                                       reserved for interactive use"
-                    ));
-                }
-                crate::budget::Standing::Unknown { message } => {
-                    crate::leads::set_budget_notice(
-                        &self.state_dir,
-                        sub_name,
-                        Some((crate::leads::BudgetState::Unknown, &message)),
-                        now,
-                    );
-                }
-                _ => crate::leads::set_budget_notice(&self.state_dir, sub_name, None, now),
+            let standing = self.budget.standing(sub_name, sub, now).await;
+            crate::leads::record_budget(&self.state_dir, sub_name, &standing, now);
+            if let crate::budget::Standing::Over { message, .. } = standing {
+                prepared.warnings.push(format!(
+                    "{message}; this job runs anyway and draws on the share reserved for \
+                     interactive use"
+                ));
             }
         }
         let (prompt_template, prompt_template_version) = match &opts.group {

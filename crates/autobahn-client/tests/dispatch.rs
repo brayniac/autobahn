@@ -8142,4 +8142,58 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
     assert!(notices().is_empty(), "{:?}", notices());
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+    // AB-3628: the warning names which limit applies. A quarter into the
+    // week, 20% used is ahead of the paced limit (12.5%), the share not
+    // spent; 100% an hour before the reset is the burn window's share
+    // spent.
+    let week = autobahn_client::budget::WINDOW_MS;
+    let hour = 3_600_000;
+    let at = |used: f64, remaining_ms: i64| {
+        let mut o = opts(None);
+        o.dispatch_hooks.fake_usage = Some(FakeUsage(Arc::new(move |_, _| {
+            Ok(Reading {
+                used_percent: used,
+                resets_at_ms: Some(chrono::Utc::now().timestamp_millis() + remaining_ms),
+            })
+        })));
+        o
+    };
+    for (n, used, remaining, says, kind) in [
+        (3, 20.0, 3 * week / 4, "paced limit", "budget-anthropic-paced"),
+        (4, 100.0, hour, "burn window open", "budget-anthropic-burn-spent"),
+    ] {
+        s.svc
+            .create_task(
+                &s.admin,
+                NewTask {
+                    project: "WEB".into(),
+                    title: format!("Budget task {n}"),
+                    body: "Create feature.txt.".into(),
+                    state: Some(TaskState::Ready),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let d = dispatcher_cfg(&s, cfg(), at(used, remaining));
+        let job = d
+            .dispatch(&format!("WEB-{n}"), "claude", &s.repo)
+            .await
+            .unwrap();
+        assert!(
+            job.warnings
+                .iter()
+                .any(|w| w.contains(says) && w.contains("runs anyway")),
+            "{:?}",
+            job.warnings
+        );
+        assert!(
+            notices().iter().any(|n| n.kind == kind),
+            "{:?}",
+            notices()
+        );
+        let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+        assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    }
 }

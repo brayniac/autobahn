@@ -176,6 +176,24 @@ pub struct Config {
 
 /// `[subscriptions.<name>] automatic_share` when unset.
 pub const DEFAULT_AUTOMATIC_SHARE: f64 = 0.5;
+/// `[subscriptions.<name>] burn_window_hours` when unset.
+pub const DEFAULT_BURN_WINDOW_HOURS: f64 = 12.0;
+/// `[subscriptions.<name>] burn_share` when unset.
+pub const DEFAULT_BURN_SHARE: f64 = 1.0;
+
+/// `[subscriptions.<name>] pacing`: how the automatic share accrues over
+/// the weekly window (AB-3628).
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Pacing {
+    /// The allowed share grows with the window's elapsed fraction:
+    /// `automatic_share` × elapsed, reaching the full share at the reset.
+    #[default]
+    Linear,
+    /// The full share is allowed from the window's start (AB-2514's flat
+    /// threshold).
+    None,
+}
 
 /// One `[subscriptions.<name>]` table: an agent subscription whose weekly
 /// quota automatic work must share with the owner's interactive use
@@ -188,6 +206,9 @@ pub const DEFAULT_AUTOMATIC_SHARE: f64 = 0.5;
 /// ```toml
 /// [subscriptions.anthropic]
 /// automatic_share = 0.5
+/// pacing = "linear"
+/// burn_window_hours = 12
+/// burn_share = 1.0
 /// ```
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -196,6 +217,19 @@ pub struct SubscriptionConfig {
     /// Default 0.5. 0 pauses automatic work on this subscription; 1 never
     /// pauses it.
     pub automatic_share: Option<f64>,
+    /// How the share accrues over the weekly window (AB-3628). Default
+    /// `"linear"`: at time t the allowed share is `automatic_share` × the
+    /// window's elapsed fraction. `"none"` allows the whole share from the
+    /// window's start.
+    pub pacing: Option<Pacing>,
+    /// Hours before the weekly reset in which the burn window is open and
+    /// automatic work may use up to `burn_share` of the quota, since what is
+    /// unused at the reset is lost. Default 12; 0 disables the window.
+    pub burn_window_hours: Option<f64>,
+    /// The share of the weekly quota automatic work may use while the burn
+    /// window is open, 0 to 1. Default 1. It only lifts the limit: below
+    /// the paced allowance it has no effect.
+    pub burn_share: Option<f64>,
     /// The agent CLI's OAuth credentials file, whose access token reads the
     /// account's usage. A leading `~/` expands against HOME. Default
     /// `$CLAUDE_CONFIG_DIR/.credentials.json` when that variable is set,
@@ -209,6 +243,18 @@ pub struct SubscriptionConfig {
 impl SubscriptionConfig {
     pub fn automatic_share(&self) -> f64 {
         self.automatic_share.unwrap_or(DEFAULT_AUTOMATIC_SHARE)
+    }
+
+    pub fn pacing(&self) -> Pacing {
+        self.pacing.unwrap_or_default()
+    }
+
+    pub fn burn_window_hours(&self) -> f64 {
+        self.burn_window_hours.unwrap_or(DEFAULT_BURN_WINDOW_HOURS)
+    }
+
+    pub fn burn_share(&self) -> f64 {
+        self.burn_share.unwrap_or(DEFAULT_BURN_SHARE)
     }
 }
 
@@ -1209,6 +1255,21 @@ impl Config {
             {
                 bail!("subscriptions.{name}: automatic_share must be between 0 and 1");
             }
+            if let Some(share) = s.burn_share
+                && !(0.0..=1.0).contains(&share)
+            {
+                bail!("subscriptions.{name}: burn_share must be between 0 and 1");
+            }
+            // The window is a week long; a burn window as long would be
+            // open from the window's start.
+            if let Some(h) = s.burn_window_hours
+                && !(0.0..168.0).contains(&h)
+            {
+                bail!(
+                    "subscriptions.{name}: burn_window_hours must be at least 0 and under \
+                     168 (the weekly window)"
+                );
+            }
             // The usage request carries the account's OAuth token as a
             // bearer header; a plain-http URL would send it in clear text.
             // Loopback is allowed so tests can run a local endpoint. Parse
@@ -1580,6 +1641,28 @@ mod tests {
         ))
     }
 
+    /// The pacing keys of AB-3628: defaults when unset, values when set.
+    #[test]
+    fn subscription_pacing_keys_parse_with_defaults() {
+        let parse = |text: &str| Config::parse(Path::new("client.toml"), text).unwrap();
+        let d = &parse("[subscriptions.a]\n").subscriptions["a"];
+        assert_eq!(d.pacing(), Pacing::Linear);
+        assert_eq!(d.burn_window_hours(), 12.0);
+        assert_eq!(d.burn_share(), 1.0);
+        let s = &parse(
+            "[subscriptions.a]\npacing = \"none\"\nburn_window_hours = 0\n\
+             burn_share = 0.8\n",
+        )
+        .subscriptions["a"];
+        assert_eq!(s.pacing(), Pacing::None);
+        assert_eq!(s.burn_window_hours(), 0.0);
+        assert_eq!(s.burn_share(), 0.8);
+        let s = &parse("[subscriptions.a]\npacing = \"linear\"\nburn_window_hours = 6.5\n")
+            .subscriptions["a"];
+        assert_eq!(s.pacing(), Pacing::Linear);
+        assert_eq!(s.burn_window_hours(), 6.5);
+    }
+
     #[test]
     fn subscriptions_resolve_and_bad_references_are_refused() {
         let parse = |text: &str| Config::parse(Path::new("client.toml"), text);
@@ -1616,6 +1699,14 @@ mod tests {
         assert!(e.contains("[leads] names subscription \"x\""), "{e}");
         let e = err("[subscriptions.a]\nautomatic_share = 1.5\n");
         assert!(e.contains("between 0 and 1"), "{e}");
+        let e = err("[subscriptions.a]\nburn_share = -0.1\n");
+        assert!(e.contains("burn_share must be between 0 and 1"), "{e}");
+        for h in ["-1.0", "168.0"] {
+            let e = err(&format!("[subscriptions.a]\nburn_window_hours = {h}\n"));
+            assert!(e.contains("burn_window_hours"), "{e}");
+        }
+        let e = err("[subscriptions.a]\npacing = \"quadratic\"\n");
+        assert!(e.contains("pacing"), "{e}");
 
         // The name becomes part of a notice file name: "org/one" would
         // write outside the notices directory and never be read back.

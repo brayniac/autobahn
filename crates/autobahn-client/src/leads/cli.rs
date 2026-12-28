@@ -265,33 +265,63 @@ pub fn list(cfg: &Config, sd: &Path) -> String {
     s
 }
 
-/// The `[leads]` subscription's weekly usage against the automatic share
-/// (AB-2514), or `None` when `[leads]` names no subscription.
+/// The `[leads]` subscription's weekly usage against the automatic-work
+/// allowance (AB-2514, AB-3628), or `None` when `[leads]` names no
+/// subscription.
 async fn budget_line(cfg: &Config) -> Option<String> {
-    use crate::budget::{Budget, Standing};
     let (name, sub) = cfg.lead_subscription()?;
     let now = chrono::Utc::now().timestamp_millis();
-    Some(match Budget::new().standing(name, sub, now).await {
+    let standing = crate::budget::Budget::new().standing(name, sub, now).await;
+    Some(budget_text(name, &standing))
+}
+
+/// The budget line for a standing: the used percentage, the allowance and
+/// how it was set (the taper, or the burn window), so a late-week burst of
+/// automatic work is explicable.
+pub(crate) fn budget_text(name: &str, standing: &crate::budget::Standing) -> String {
+    use crate::budget::{Phase, Standing};
+    match standing {
         Standing::Unlimited => format!(
             "budget: subscription {name}: automatic_share is 1; automatic work is never paused\n"
         ),
         Standing::Under {
             used_percent,
-            share,
-            resets_at_ms,
-        } => format!(
-            "budget: subscription {name}: {used_percent:.1}% of the weekly quota used, under \
-             the automatic share ({:.0}%){}\n",
-            share * 100.0,
-            resets_at_ms
-                .map(|t| format!("; resets {}", rfc3339(t)))
-                .unwrap_or_default()
-        ),
-        Standing::Spent { message } => format!("budget: {message}; no automatic launches\n"),
+            allowance: a,
+        } => {
+            let share = a.share * 100.0;
+            let how = match a.phase {
+                Phase::Flat => format!("the automatic share ({share:.0}%), not paced"),
+                Phase::Paced { elapsed } => format!(
+                    "the paced limit ({:.1}%: {:.0}% of the week elapsed, of an automatic share \
+                     of {share:.0}%)",
+                    a.allowed * 100.0,
+                    elapsed * 100.0
+                ),
+                Phase::Burn => format!(
+                    "the burn window's share ({:.0}%); the burn window is open",
+                    a.allowed * 100.0
+                ),
+            };
+            let burn = match a.burn_opens_ms {
+                Some(t) => format!("; the burn window opens {}", rfc3339(t)),
+                None if a.phase != Phase::Burn && a.resets_at_ms.is_some() => {
+                    "; no burn window (burn_window_hours = 0)".into()
+                }
+                None => String::new(),
+            };
+            format!(
+                "budget: subscription {name}: {used_percent:.1}% of the weekly quota used, under \
+                 {how}{}{burn}\n",
+                a.resets_at_ms
+                    .map(|t| format!("; resets {}", rfc3339(t)))
+                    .unwrap_or_default()
+            )
+        }
+        Standing::Over { message, .. } => format!("budget: {message}; no automatic launches\n"),
         Standing::Unknown { message } => {
             format!("budget: {message}; automatic work is not paused\n")
         }
-    })
+    }
 }
 
 /// The headless subscription-billed workers that name no `[subscriptions]`
