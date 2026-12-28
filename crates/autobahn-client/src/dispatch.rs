@@ -806,6 +806,21 @@ impl Dispatcher {
         self.current()
     }
 
+    /// The refusal [`scope::check`] gives this process for `worker`, if any:
+    /// set only in an unattended lead's client, for a worker off the
+    /// subscription its launch recorded (AB-3126). A background pass asks
+    /// first and leaves the work for a caller that may dispatch it, so a
+    /// refusal there writes no `stopped` and counts no try. `None` for a
+    /// worker not in the config: the dispatch itself says so.
+    pub fn scope_refusal(&self, worker: &str) -> Option<String> {
+        let cfg = self.current_config();
+        let w = cfg.workers.get(worker)?;
+        match scope::check(&cfg, &self.parent_env, worker, w) {
+            scope::Scope::Refuse(m) => Some(m),
+            _ => None,
+        }
+    }
+
     /// A worker's entry: the current client.toml's, else the start-up one's,
     /// so a worker added after start and a rotated token are both found.
     /// Re-reads the file first; recovery and resumption run without a

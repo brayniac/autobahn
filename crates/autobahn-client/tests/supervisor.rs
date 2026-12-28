@@ -506,7 +506,12 @@ impl D {
             .filter(|(k, _)| {
                 // The session id of whoever runs the tests would become the
                 // jobs' dispatching session, which `notices` tells first.
-                k != "AUTOBAHN_WORKER" && k != "CLAUDE_CONFIG_DIR" && k != "CLAUDE_CODE_SESSION_ID"
+                // An unattended lead's own variables (AB-3126) would put
+                // the tests' dispatchers under its scope.
+                k != "AUTOBAHN_WORKER"
+                    && k != "CLAUDE_CONFIG_DIR"
+                    && k != "CLAUDE_CODE_SESSION_ID"
+                    && !k.starts_with("AUTOBAHN_LEAD_")
             })
             .collect();
         env.push(("WORKER_TOKEN".into(), s.token.clone()));

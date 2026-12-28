@@ -596,6 +596,76 @@ async fn the_pass_stops_on_a_refusal_and_retries_other_errors() {
     assert_eq!(local_job_count(&s), 1);
 }
 
+/// [`two`] with `second` billing subscription `account-b`.
+fn two_with_b(s: &Setup) -> D {
+    let mut d = two(quick(s));
+    d.workers[1].1.billing = Billing::Subscription;
+    d.workers[1].1.subscription = Some("account-b".into());
+    d
+}
+
+/// `d` as an unattended lead launched under `account-a` (AB-3126).
+fn unattended_on_a(mut d: D) -> D {
+    d.extra_env = vec![
+        ("AUTOBAHN_LEAD_UNATTENDED".into(), "1".into()),
+        ("AUTOBAHN_LEAD_SUBSCRIPTION".into(), "account-a".into()),
+    ];
+    d
+}
+
+/// An unattended lead's client runs the resume pass over the profile's
+/// groups too (AB-3126). A slot its scope refuses is left waiting, with no
+/// `stopped` or error in the group file, and the attended client that made
+/// the group still dispatches it.
+#[tokio::test]
+async fn a_leads_pass_leaves_a_slot_off_its_subscription_for_another_client() {
+    let s = setup().await;
+    let attended = two_with_b(&s).build(&s);
+    let v = start(&attended, &s).await;
+    wait_done(&attended, &v.jobs[0].id, 60).await;
+    let lead = unattended_on_a(two_with_b(&s)).build(&s);
+    for _ in 0..2 {
+        let o = pass(&lead, &s).await;
+        assert!(
+            matches!(&o, Outcome::Waiting(w)
+                if w.contains("\"account-b\"") && w.contains("\"account-a\"")),
+            "{o:?}"
+        );
+    }
+    let f = groups::read(&layout(&s), &v.group).unwrap().unwrap();
+    assert_eq!(f.stopped, None);
+    assert!(f.errors.is_empty(), "{:?}", f.errors);
+    assert_eq!(slots(&s, &v.group).await[1], slot("planned", 0));
+    assert_eq!(local_job_count(&s), 1);
+    let (n, _) = dispatched(pass(&attended, &s).await);
+    assert_eq!(n, 1);
+}
+
+/// An unattended lead's group with a slot off its subscription is refused
+/// whole, before the group file, the server's group or any job is made
+/// (AB-3126).
+#[tokio::test]
+async fn an_unattended_leads_group_off_its_subscription_is_refused_before_it_is_made() {
+    let s = setup().await;
+    let d = unattended_on_a(two_with_b(&s)).build(&s);
+    let e = d
+        .dispatch_group(&other_tracker(&s), "WEB-1", &s.repo, args(&s))
+        .await
+        .unwrap_err();
+    let m = format!("{e:#}");
+    assert!(
+        m.contains("refused") && m.contains("\"account-b\"") && m.contains("\"account-a\""),
+        "{m}"
+    );
+    assert!(group_files(&s).is_empty(), "{:?}", group_files(&s));
+    assert_eq!(local_job_count(&s), 0);
+    // The server holds no live group on the task: an attended client's
+    // group dispatch of it is not refused.
+    let attended = two_with_b(&s).build(&s);
+    let v = start(&attended, &s).await;
+    wait_done(&attended, &v.jobs[0].id, 60).await;
+}
+
 /// The pass runs for another session of the profile and not for another
 /// profile.
 #[tokio::test]
