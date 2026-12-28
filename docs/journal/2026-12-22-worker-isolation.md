@@ -489,10 +489,11 @@ Tracked in AB-3646:
   directory at start (denied under the profile), or into the shared
   `/private/tmp/claude-<uid>` despite `CLAUDE_CODE_TMPDIR`.
 - Not run under pi: the unix-socket, local-port, LaunchServices, Apple
-  Event, SystemsLab and `cargo build` probes of AB-2358. pi's `npm` install
-  of an extension package fails under the profile (EPERM on the npm cache
-  in the home directory); whether a pi worker that needs extensions can run
-  isolated is not known.
+  Event, SystemsLab, own-client (probe 17) and `cargo build` probes of
+  AB-2358 and AB-2414. pi's `npm` install of an extension package failed in
+  the one run under the profile (EPERM on the npm cache in the home
+  directory); whether a pi worker that needs extensions can run isolated is
+  not known.
 - Writes under `/private/tmp` and `/private/var/folders` outside Claude
   Code's scratch root stay allowed; another tool's scratch there is not
   protected.
