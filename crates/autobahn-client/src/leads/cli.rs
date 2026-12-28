@@ -514,7 +514,12 @@ async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(
                 let _ = writeln!(
                     s,
                     "  demand: {}; capable: {}{}",
-                    if d.needed {
+                    if !d.settings.enabled {
+                        format!(
+                            "off, lead.enabled = false on the server ({} reason(s) waiting)",
+                            d.reasons.len()
+                        )
+                    } else if d.needed {
                         format!("{} reason(s)", d.reasons.len())
                     } else {
                         "none".into()

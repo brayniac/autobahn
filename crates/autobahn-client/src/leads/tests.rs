@@ -330,6 +330,31 @@ async fn a_launch_reserves_then_starts_the_session_with_its_env_and_prompt() {
 }
 
 #[tokio::test]
+async fn lead_enabled_false_launches_nothing_until_it_is_flipped_back() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    // The server still lists the reasons (an older server says needed too)
+    // but its settings say lead.enabled = false.
+    w.demand("AB", 20 * MIN);
+    w.server.set("AB", |d| d.settings.enabled = false);
+    for _ in 0..4 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(!w.mux.exists("AB"));
+    assert!(!w.server.called("reserve"), "{:?}", w.server.calls());
+    // Flipped back on the server: the next passes launch, with the same
+    // config and the same loop (no restart).
+    w.server.set("AB", |d| d.settings.enabled = true);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.mux.exists("AB"));
+    assert!(w.server.called("reserve AB"));
+}
+
+#[tokio::test]
 async fn a_failed_demand_call_resets_the_debounce_and_launches_nothing() {
     let w = World::new();
     let mut lp = w.lp();
