@@ -1897,8 +1897,9 @@ record.
 
 `lead_demand` (AB-2511) answers "does this project need a lead now?" for
 autobahn-client's leads loop (AB-2513), which calls it once per pass for each
-project it may lead and launches only when `needed` is true and no lease is
-held. It is the server half of section 1 of the project doc
+project it may lead and launches only when there is demand, no lease is
+held and `settings.enabled` is true. `needed` is true when there is at least
+one reason and `lead.enabled` is true ("Project lead settings" below). It is the server half of section 1 of the project doc
 `design/lead-sessions-in-tmux`. Like `attention` it is a read over existing
 tables plus `lead_leases`, scoped to one project the caller can see (another
 project answers not found), and it stores nothing. The code is
@@ -2026,6 +2027,24 @@ field left out keeps its value. `get_project`, `update_project` and
 | `lead.enabled` | true | false: no automatic lead for the project on any client; hand-run leads are unaffected |
 | `lead.requires` | `[]` | tags a client must all have, normalized as client tags (at most 32) |
 | `lead.allow_merge` | true | whether an unattended lead may merge a reviewed PR with green CI (design section 5) |
+
+`lead.enabled = false` is enforced in three places (AB-3708), so an old
+client against a new server and a new client against an old server both
+launch nothing:
+
+- `lead_demand` returns `needed: false` whatever the reasons. The reasons
+  are still listed, for information: the lead status page and a person
+  reading the call see what is waiting.
+- `claim_lead` with `reserve: true` (the launch reservation, an automatic
+  launch's first step) is refused, naming the setting. A claim without
+  `reserve`, a hand-run lead's, is not checked.
+- autobahn-client's leads loop does not launch while the response's
+  `settings.enabled` is false, and logs why ("lead.enabled = false in the
+  project's lead settings on the server"). It reads `lead_demand` every
+  round, so a project turned back on launches again without a restart.
+
+A lead already running when the setting is turned off is not wound down;
+it ends as it would have.
 
 The server does not stop an agent from changing them; that an unattended
 lead does not is the lead skill's rule (design section 5), as for the rest
@@ -8868,7 +8887,8 @@ A round, per enabled project: `lead_demand`; answers to its own questions
 these holds (`leads::decide`): demand on two consecutive rounds, the
 oldest reason at least `start_after_minutes` old, `min_gap_minutes` since
 the last session ended, past the death backoff, under
-`max_sessions_per_day` (UTC) and `max_concurrent`, `capable`, no lead lease
+`max_sessions_per_day` (UTC) and `max_concurrent`, `capable`, the
+response's `settings.enabled` true (AB-3708), no lead lease
 or reservation held, no tmux session `lead-<KEY>`, tmux found, the socket
 path under the platform's limit (104 bytes on macOS, 108 on Linux), the
 automatic-work budget not spent (below), the launch preflight passed

@@ -7,6 +7,15 @@ package when that version is new.
 
 ## Unreleased
 
+- `lead.enabled = false` now stops automatic leads (AB-3708). Before, only
+  the no-capable-client alert read it, and a client that listed the
+  project launched leads for it. `lead_demand` returns `needed: false` for
+  such a project (its reasons are still listed, for information),
+  `claim_lead` refuses a launch reservation for it (a hand-run lead's claim
+  is unaffected), and the client's leads loop does not launch while
+  `settings.enabled` is false, logging why. Turning it back on takes effect
+  at the next round, without a restart. A lead already running is not
+  wound down.
 - The client service's leads loop runs a launch preflight before it starts
   a `claude` lead (AB-3647): it seeds the repo's trust record in the CLI's
   config, blocks the launch while the lead login's credentials are missing
