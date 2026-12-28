@@ -37,6 +37,8 @@ Mark what a block waits on and page only for a person.
   Reopen if an `external` wait with no one to return the task proves common.
 - A separate `blocked_external` attention kind: the request was to stop
   paging; a non-paging kind adds an order and doc surface for no reader.
+  Reopen if someone asks where the external waits went: a kind would list
+  them without paging.
 
 ## How to verify
 

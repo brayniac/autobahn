@@ -1112,6 +1112,44 @@ async fn blocked_on_is_validated() {
 }
 
 #[tokio::test]
+async fn a_held_actor_cannot_change_blocked_on() {
+    let w = world().await;
+    let r = task(&w, "x").await;
+    set_state(&w, &w.alice, &r, TaskState::Blocked).await;
+    let held = w.svc.set_actor_intake("alice", None, "held").await.unwrap();
+    // `external` takes a task out of the owner's feed, so a held actor may
+    // neither set it...
+    let set = w
+        .svc
+        .update_task(
+            &held,
+            &r,
+            TaskPatch {
+                blocked_on: Some("external".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(set, Err(Error::Forbidden(_))), "{set:?}");
+    assert_eq!(of_kind(&attention(&w, &w.alice).await, "blocked").len(), 1);
+    // ...nor clear one a trusted actor set.
+    blocked_on(&w, &r, "external").await.unwrap();
+    let clear = w
+        .svc
+        .update_task(
+            &held,
+            &r,
+            TaskPatch {
+                blocked_on: Some(String::new()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(clear, Err(Error::Forbidden(_))), "{clear:?}");
+    assert!(of_kind(&attention(&w, &w.alice).await, "blocked").is_empty());
+}
+
+#[tokio::test]
 async fn parking_an_experiment_marks_the_wait_external_and_claiming_clears_it() {
     let w = world().await;
     let r = task(&w, "exp").await;
