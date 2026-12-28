@@ -7,6 +7,8 @@ package when that version is new.
 
 ## Unreleased
 
+## 0.1.36 - 2026-12-28
+
 Worker isolation (AB-87), off by default, a lead lease per project (AB-2510),
 `lead_demand` (AB-2511), structured owner questions answered from the web
 inbox (AB-2529) with push notifications by command or URL (AB-2530), lead
@@ -19,7 +21,8 @@ of the subscription account's weekly quota, read the way Claude Code's
 `/usage` reads it (`[subscriptions.<name>]`, AB-2514), paced across the
 week with a burn window before the reset (AB-3628), and an option for
 researcher to judge only the papers in each profile's categories (AB-2348).
-autobahn-skills goes to 0.4.21.
+autobahn-skills goes to 0.4.21 and
+researcher to 0.9.9.
 
 ### Upgrading from 0.1.35
 
