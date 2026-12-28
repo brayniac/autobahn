@@ -37,9 +37,16 @@ Linux machine.
   `dispatch_job` pushes the warning onto the job's warnings beside the
   budget's, so it is in `state.json` too.
 - `src/groups.rs`: `check_group_worker` refuses, so `dispatch_group` and
-  `add_slots` refuse a group before it is made. A group's later slots go
-  through `dispatch_opts`, so they are checked against whichever process
-  starts them.
+  `add_slots` refuse a group before it is made. `start_slot` refuses a slot
+  the caller's scope refuses with nothing written to the group file, and
+  `resume_group` reports such a slot `Waiting`, so an unattended lead's
+  client never stops another session's group.
+- `src/experiment.rs`: `Backend::out_of_scope` (the live one is
+  `Dispatcher::scope_refusal`); `resume` reports a refused task
+  `OutOfScope` before counting a try, so a lead's passes cannot use up
+  `MAX_TRIES` for the service or an attended client.
+- `scripts/connect-agent`: Codex's `env_vars` lists both `AUTOBAHN_LEAD_`
+  variables, since Codex passes a stdio server only those listed.
 - `src/leads/mod.rs`, `src/leads/state.rs`: the launch passes `[leads]
   subscription` into the session's environment as
   `AUTOBAHN_LEAD_SUBSCRIPTION` (empty for none) and records it as
@@ -62,18 +69,36 @@ lead launched under none and `AUTOBAHN_LEAD_UNATTENDED=0`;
 `src/leads/tests.rs` `a_launch_records_the_subscription_it_was_launched_under`
 covers the launch record.
 
+Review round 1 (T2, reject) found that every MCP client runs the group
+and experiment resume passes (`src/main.rs` spawns
+`resume_configured_every`), so an unattended lead's client turned the
+refusal into a `stopped` written into an attended session's group file
+and into tries counted against a parked task; that Codex leads failed
+open; and that nothing tested the group refusal. Fixed in the follow-up
+commit. Tests, each checked to fail with its check removed:
+`tests/supervisor/groups.rs`
+`a_leads_pass_leaves_a_slot_off_its_subscription_for_another_client`
+and
+`an_unattended_leads_group_off_its_subscription_is_refused_before_it_is_made`;
+`src/experiment.rs` `a_pass_out_of_scope_counts_no_try`.
+
 ## Decisions
 
 - **The lead's subscription comes from its launch, through the session's
   environment.** The task asks that the launch record the subscription
   and `dispatch` read that, so a per-launch choice (AB-3041) works. The
-  client's MCP server is started by the lead's agent and inherits the tmux
-  session's environment, the same channel `CLAUDE_CODE_SESSION_ID` already
-  reaches it by (`Dispatcher::dispatcher_id`, `src/dispatch.rs`). The
-  `current.json` copy is the record for people and later tools; `dispatch`
-  does not read it, because the MCP server's state directory need not be
-  the service's. Reopen if a harness is found that does not pass its
-  environment to its MCP servers.
+  client's MCP server is started by the lead's agent and sees the tmux
+  session's environment when the agent passes it to stdio MCP servers, the
+  same channel `CLAUDE_CODE_SESSION_ID` already reaches it by
+  (`Dispatcher::dispatcher_id`, `src/dispatch.rs`). Claude Code and pi pass
+  it (docs/design.md, "Headless-worker guard"); Codex passes only a
+  server's `env_vars`, which `scripts/connect-agent codex` now fills, and a
+  Codex profile connected earlier needs the script re-run; agy is not
+  verified. The check fails open: a client that does not see the variable
+  treats its lead as attended and warns. The `current.json` copy is the
+  record for people and later tools; `dispatch` does not read it, because
+  the MCP server's state directory need not be the service's. Reopen if a
+  harness used for unattended leads is found not to pass the variables.
 - **Launched under no subscription means local only.** An unattended lead
   with an empty `AUTOBAHN_LEAD_SUBSCRIPTION` (no `[leads] subscription`,
   or a launch by an older client) is refused every non-local worker. The
@@ -135,12 +160,17 @@ The rule is deliberate policy, not forced in every cell by the terms:
   same-subscription: two Anthropic accounts are two subscriptions.
 - **Refusing attended callers too.** The owner decided warn, the shape of
   AB-2514's budget warning.
+- **A warning in place of the refusal in the background passes.** The
+  owner decided hard for unattended leads; a pass whose caller cannot run
+  the work does nothing and leaves it for one that can.
 
 ## Left to do
 
 - AB-3041: a per-launch choice of subscription sets
   `AUTOBAHN_LEAD_SUBSCRIPTION` from that choice instead of `[leads]
   subscription`; `dispatch` needs no change.
+- Verify that agy passes its environment to stdio MCP servers before an
+  agy lead runs unattended.
 - The lead skills do not yet tell an unattended lead to pick only workers
   on its subscription from `list_workers`; it learns from the refusal.
   `list_workers` could mark the workers the caller may dispatch.

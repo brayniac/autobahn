@@ -900,6 +900,12 @@ proceeds. An open burn window and an unreadable or stale budget raise
 notices of their own; a budget notice that names its window's reset
 expires there.
 
+An unattended lead dispatches only workers naming its `[leads]
+subscription` or `billing = "local"` ones; `dispatch` refuses any other
+(docs/design.md, "A lead's dispatch is confined to its own subscription").
+With `[leads] subscription` unset, unattended leads may dispatch local
+workers only.
+
 `autobahn-client leads` lists each project's session and state; `leads stop
 AB` winds AB's lead down; `leads reset AB` clears its death count and an
 owner's "disable"; `leads check [AB]` says why a lead does not launch.

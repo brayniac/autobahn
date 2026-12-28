@@ -89,10 +89,16 @@ for, directly under each server's table header in `config.toml`:
   headless worker), and the server's task, project and doc writes. To be
   asked again, set the line to `"prompt"` or delete it; a re-run of the
   script writes it back.
-- `env_vars = ["AUTOBAHN_WORKER"]` for `autobahn-client`. Codex passes a stdio
-  server only the variables listed there, and the client's headless-worker
-  guard needs that one (AB-70; see the guard in docs/design.md). When the
-  variable is unset or empty the client applies no guard.
+- `env_vars = ["AUTOBAHN_WORKER", "AUTOBAHN_LEAD_UNATTENDED",
+  "AUTOBAHN_LEAD_SUBSCRIPTION"]` for `autobahn-client`. Codex passes a stdio
+  server only the variables listed there. The client's headless-worker guard
+  needs the first (AB-70; see the guard in docs/design.md); when it is unset
+  or empty the client applies no guard. The unattended lead's dispatch scope
+  needs the other two (AB-3126; docs/design.md, "A lead's dispatch is
+  confined to its own subscription"); without them a Codex lead the leads
+  loop launched is treated as attended, so its off-subscription dispatches
+  warn instead of being refused. A profile connected before AB-3126 lists
+  only `AUTOBAHN_WORKER`; re-run `scripts/connect-agent codex` for it.
 
 ### Several Claude Code profiles
 
@@ -193,7 +199,7 @@ default_tools_approval_mode = "approve"
 ' "$C/config.toml"
 sed -i '' '/^\[mcp_servers\.autobahn-client\]$/a\
 default_tools_approval_mode = "approve"\
-env_vars = ["AUTOBAHN_WORKER"]
+env_vars = ["AUTOBAHN_WORKER", "AUTOBAHN_LEAD_UNATTENDED", "AUTOBAHN_LEAD_SUBSCRIPTION"]
 ' "$C/config.toml"
 printf '\n[mcp_servers.autobahn.http_headers]\nAuthorization = "Bearer %s"\n' "$T" >> "$C/config.toml"
 printf '\n[mcp_servers.autobahn-client.env]\nAUTOBAHN_TOKEN = "%s"\nAUTOBAHN_URL = "http://autobahn:7400"\n' "$T" >> "$C/config.toml"

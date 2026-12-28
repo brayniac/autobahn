@@ -338,7 +338,12 @@ autobahn-skills goes to 0.4.21.
   A lead launch records its subscription in the session's
   `AUTOBAHN_LEAD_SUBSCRIPTION` and its `current.json`. A lead launched by an
   older client has no such variable and may dispatch only local workers
-  until it is relaunched.
+  until it is relaunched. An unattended lead's client leaves a group slot
+  or a parked experiment task off its subscription for the service or an
+  attended client: no `stopped` in the group file and no try counted.
+  `scripts/connect-agent codex` now lists `AUTOBAHN_LEAD_UNATTENDED` and
+  `AUTOBAHN_LEAD_SUBSCRIPTION` in `env_vars`; re-run it for an existing
+  Codex profile, whose lead is otherwise treated as attended.
 
 ### Changed
 

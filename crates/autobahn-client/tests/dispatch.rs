@@ -8284,6 +8284,8 @@ async fn an_unattended_lead_is_refused_a_worker_on_another_subscription() {
     assert_eq!(t.task.state, "ready");
     assert_eq!(t.task.lease_holder, None);
     assert!(!t.history.iter().any(|e| e.kind == "task_claimed"));
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    assert!(layout.job_ids().is_empty(), "{:?}", layout.job_ids());
 
     // A local worker runs, for the same lead.
     let job = lead.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();

@@ -9121,8 +9121,16 @@ warn for attended**, checked in `dispatch::scope::check`:
 
 - The caller is an unattended lead when the dispatching process's
   environment has `AUTOBAHN_LEAD_UNATTENDED=1`. The client's MCP server is
-  started by the lead's agent, so it inherits the session's environment,
-  which the leads loop set at launch. The lead's subscription is that
+  started by the lead's agent, and it sees the variables the leads loop set
+  at launch only when that agent passes its environment to stdio MCP
+  servers (as for `AUTOBAHN_WORKER`, "Headless-worker guard" above). Claude
+  Code and pi pass it. Codex passes only the variables a server's
+  `env_vars` lists; `scripts/connect-agent codex` lists both
+  `AUTOBAHN_LEAD_` variables (AB-3126), and a profile connected before that
+  needs the script re-run, or its lead's client sees neither and treats it
+  as attended. Whether agy passes them is not verified. The check fails
+  open: a client that sees no `AUTOBAHN_LEAD_UNATTENDED` warns rather than
+  refuses. The lead's subscription is that
   environment's `AUTOBAHN_LEAD_SUBSCRIPTION`, the `[leads] subscription`
   at launch, not at dispatch, so a later edit of client.toml or a
   per-launch choice (AB-3041) does not change what a running lead may
@@ -9134,12 +9142,19 @@ warn for attended**, checked in `dispatch::scope::check`:
   the task is left as it was, and the lead's handoff can say why nothing
   ran. An attempt group is refused whole, before it is made, when any of
   its workers would be.
-- Any other caller (an attended session, the owner by hand, `resume`,
-  `maintain`, a group's later slot started by another process) is
-  compared with `[leads] subscription`. A worker outside the rule gets a
-  warning on the job naming both, and the job runs, the shape of the
-  budget's warning above. With no `[leads] subscription` there is no
-  subscription to call the caller's own, and nothing is warned.
+- Every MCP client runs the group and experiment resume passes, an
+  unattended lead's too. There, a slot or a parked task whose worker the
+  lead's scope refuses is not dispatched and is left as it was: the group
+  pass reports it waiting and writes no `stopped` or error into the shared
+  group file (`groups::start_slot` refuses such a slot with nothing
+  recorded), and the experiment pass counts no try against `MAX_TRIES`.
+  The service, or an attended client, dispatches it on its next pass.
+- Any other caller (an attended session, the owner by hand, the service's
+  passes, `maintain`) is compared with `[leads] subscription`. A worker
+  outside the rule gets a warning on the job naming both, and the job
+  runs, the shape of the budget's warning above. With no `[leads]
+  subscription` there is no subscription to call the caller's own, and
+  nothing is warned.
 
 The worker-side `subscription` key and the per-subscription budget are
 unchanged.
