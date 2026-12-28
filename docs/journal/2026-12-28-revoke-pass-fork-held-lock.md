@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-28
 updated: 2026-12-28
 task: AB-3651
@@ -60,8 +60,17 @@ On a 32-CPU Linux host shared with other jobs, load average 37 to 106.
   the client-start arm run, it failed the same way, so both one-shot arms
   bite.
 - With the fix, the test alone: 3 of 3 passed (about 5.4 s each).
-- With the fix, 20 full runs of the `supervisor` test binary under load:
-  outcome open.
+- With the fix (9a0cd0b), 20 full runs of the `supervisor` test binary,
+  load average 12 to 42: the test passed in 20 of 20. Fourteen runs passed
+  whole. Five (runs 2, 7, 15, 18, 19) failed only
+  `a_process_that_exits_after_the_last_scan_is_not_reported_left_running`
+  ("round N: left reported [pid]", supervisor.rs:2859), and run 14 failed
+  only `release_resumption_uses_a_token_rotated_after_start`
+  (supervisor.rs:4847 in `keep_a_release`: the job's error was an HTTP 401
+  from `get_task` where "unreachable for" was expected). Neither test
+  dispatches a role job or calls `revoke_finished_jobs`, and the second
+  failed in its setup, before any resume; see Left to do. The injected fault, which
+  bit on the unfixed code, ran in every one of the 20 runs.
 
 ## What shipped
 
@@ -105,8 +114,19 @@ On a 32-CPU Linux host shared with other jobs, load average 37 to 106.
 ## Left to do
 
 - `a_process_that_exits_after_the_last_scan_is_not_reported_left_running`
-  and `a_process_that_survives_the_kill_is_reported_left_running` still
-  fail under heavy load (above); a separate task.
+  failed in 5 of the 20 runs above (and 3 of 9 control runs, once with
+  `a_process_that_survives_the_kill_is_reported_left_running`), so the
+  `supervisor` binary does not pass 20 runs in a row on this host. A separate
+  task. It passed 12 of 12 runs alone, and 6 of 6 full runs with a probe that
+  printed the reported pid's `/proc/<pid>/stat` (not kept). A lead, not
+  checked: a sleeper that exits by itself stays a zombie until the test reaps
+  it after the sweep (the test binary is a subreaper,
+  `group_has_live_member` in `crates/autobahn-client/src/procs.rs`). A zombie
+  keeps its start time, so the AB-195 re-read in `sweep_job_processes` still
+  counts it, and `signal_process` sends it nothing because its `cwd` cannot
+  be read. That would not explain why it fails only in the full suite.
+- `release_resumption_uses_a_token_rotated_after_start` failed once (run
+  14) with an HTTP 401 where it expected "unreachable for"; not looked into.
 
 ## How to verify
 
