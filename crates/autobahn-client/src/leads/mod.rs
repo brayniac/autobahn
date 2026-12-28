@@ -267,7 +267,9 @@ impl BudgetState {
 }
 
 /// The notice a budget standing raises, if any.
-pub(crate) fn budget_notice_of(standing: &crate::budget::Standing) -> Option<(BudgetState, String)> {
+pub(crate) fn budget_notice_of(
+    standing: &crate::budget::Standing,
+) -> Option<(BudgetState, String)> {
     use crate::budget::{Over, Phase, Standing};
     match standing {
         Standing::Unlimited => None,
@@ -307,7 +309,12 @@ pub(crate) fn record_budget(
     now: i64,
 ) {
     let n = budget_notice_of(standing);
-    set_budget_notice(state_dir, name, n.as_ref().map(|(s, m)| (*s, m.as_str())), now);
+    set_budget_notice(
+        state_dir,
+        name,
+        n.as_ref().map(|(s, m)| (*s, m.as_str())),
+        now,
+    );
 }
 
 /// The automatic-work budget notice for subscription `name` (AB-2514,

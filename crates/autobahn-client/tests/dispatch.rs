@@ -8160,8 +8160,20 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
         o
     };
     for (n, used, remaining, says, kind) in [
-        (3, 20.0, 3 * week / 4, "paced limit", "budget-anthropic-paced"),
-        (4, 100.0, hour, "burn window open", "budget-anthropic-burn-spent"),
+        (
+            3,
+            20.0,
+            3 * week / 4,
+            "paced limit",
+            "budget-anthropic-paced",
+        ),
+        (
+            4,
+            100.0,
+            hour,
+            "burn window open",
+            "budget-anthropic-burn-spent",
+        ),
     ] {
         s.svc
             .create_task(
@@ -8188,11 +8200,7 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
             "{:?}",
             job.warnings
         );
-        assert!(
-            notices().iter().any(|n| n.kind == kind),
-            "{:?}",
-            notices()
-        );
+        assert!(notices().iter().any(|n| n.kind == kind), "{:?}", notices());
         let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     }

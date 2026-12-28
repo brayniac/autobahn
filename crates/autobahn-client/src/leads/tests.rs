@@ -1256,3 +1256,41 @@ fn old_logs_are_swept() {
     assert_eq!(sweep_logs(tmp.path(), Duration::from_secs(3600)), 1);
     assert!(!log.exists() && pd.dir.join("deaths").exists());
 }
+
+/// `leads check` and `leads list` state the taper and whether the burn
+/// window is open (AB-3628), so a late-week burst is explicable.
+#[test]
+fn the_budget_line_states_the_taper_and_the_burn_window() {
+    use crate::budget::{Allowance, Phase, Standing};
+    let a = Allowance {
+        allowed: 0.25,
+        share: 0.5,
+        phase: Phase::Paced { elapsed: 0.5 },
+        resets_at_ms: Some(10 * WEEK),
+        burn_opens_ms: Some(10 * WEEK - 12 * 60 * MIN),
+    };
+    let paced = super::cli::budget_text(
+        "anthropic",
+        &Standing::Under {
+            used_percent: 10.0,
+            allowance: a,
+        },
+    );
+    assert!(paced.contains("under the paced limit (25.0%"), "{paced}");
+    assert!(paced.contains("50% of the week elapsed"), "{paced}");
+    assert!(paced.contains("the burn window opens"), "{paced}");
+    let burn = super::cli::budget_text(
+        "anthropic",
+        &Standing::Under {
+            used_percent: 70.0,
+            allowance: Allowance {
+                allowed: 1.0,
+                phase: Phase::Burn,
+                burn_opens_ms: None,
+                ..a
+            },
+        },
+    );
+    assert!(burn.contains("the burn window is open"), "{burn}");
+    assert!(!burn.contains("opens"), "{burn}");
+}

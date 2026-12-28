@@ -8989,9 +8989,10 @@ file itself; the client only reads it.
 
 Readings are cached for five minutes per subscription (`budget::Budget`),
 shared between `dispatch` and the leads loop. A reading whose `resets_at`
-passed counts as a fresh, unspent window until the provider serves a new
-one, so the weekly rollover frees the budget without a successful fetch.
-When a read fails, the last reading of the current window still serves;
+passed is stale (AB-3628; AB-2514 counted it as a fresh, unspent window):
+the budget is unknown, which fails open with a notice, until the provider
+serves the new window, so the weekly rollover frees the budget without a
+successful fetch and never leaves a burn window open. When a read fails, the last reading of the current window still serves;
 without one the budget is unknown: a notice, and no pause (the daily
 session and concurrency caps still bound spend; reopen if an outage ever
 lets automatic work eat the reserve).
@@ -9001,6 +9002,9 @@ Configuration (`SubscriptionConfig`; unknown keys refused):
 ```toml
 [subscriptions.anthropic]
 automatic_share = 0.5          # 0 to 1; 0 pauses automatic work, 1 never does
+pacing = "linear"              # the default; "none" allows the share at once
+burn_window_hours = 12         # the default; 0 disables the burn window
+burn_share = 1.0               # the default; 0 to 1
 credentials = "~/.claude/.credentials.json"   # the default
 # usage_url = "https://api.anthropic.com/api/oauth/usage"  # the default
 
@@ -9037,18 +9041,42 @@ explicit by design (other vendors' workers are subscription-billed too),
 and, once any `[subscriptions]` entry exists, `autobahn-client leads`
 and `leads check` list such headless workers so the gap is visible.
 
-At or past the share (used percent at or above `automatic_share` × 100):
+The share is paced across the week (AB-3628,
+`docs/journal/2026-12-28-paced-budget-and-burn-window.md`). The window is
+the week ending at `resets_at`. With `pacing = "linear"` (the default) the
+allowance at time t is `automatic_share` × the window's elapsed fraction,
+clamped to 0..1 so a clock skewed against the provider's lands on the
+window's ends; with `pacing = "none"` it is the whole share from the start
+(AB-2514's flat threshold), and so is it when the reading has no
+`resets_at`. In the last `burn_window_hours` before the reset (exactly that
+far out counts) the burn window is open and the allowance is `burn_share`,
+or the paced allowance if that is higher: the quota does not roll over, so
+what is unused then is lost. At the reset the new window's paced allowance
+applies again. The comparison is with the provider's percentage, which
+attended use also moves: attended use running ahead of pace pauses
+automatic work too, protecting the same reserve.
 
-- the leads loop launches nothing and raises the notice
-  `budget-<name>-spent`; a
-  running lead is never wound down for it (the idle rule ends it
-  naturally);
+At or past the allowance (used percent at or above it × 100):
+
+- the leads loop launches nothing and raises a notice; a running lead is
+  never wound down for it (the idle rule ends it naturally);
 - `dispatch` of a worker naming the subscription attaches a warning to the
   job and raises the same notice, and proceeds; no dispatch is refused
   (owner decision: warn, not refuse).
 
+The warning and the notice name which limit applies, each state its own
+notice kind: `budget-<name>-paced` (ahead of pace, the share not spent),
+`budget-<name>-spent` (the share spent), `budget-<name>-burn-spent` (the
+burn window open and its share spent too). `budget-<name>-burn` is raised
+while the burn window is open and automatic work is under it, a pause
+lifted rather than imposed, and `budget-<name>-unknown` while the usage is
+unreadable or stale. Entering a state clears the others; within a state the
+message moves with the percentage and the notice keeps its `since_ms`, so
+each transition notifies once.
+
 `autobahn-client leads` and `leads check` print the subscription's usage
-against the share.
+against the allowance: the paced limit and the week's elapsed share, when
+the burn window opens, or that it is open.
 
 Not done here: the fallback basis (b) of AB-2514 (tracker-attributed
 tokens against an owner-entered `weekly_quota_tokens`) is not implemented,

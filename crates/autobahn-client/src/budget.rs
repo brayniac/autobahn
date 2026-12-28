@@ -771,7 +771,10 @@ mod tests {
     async fn the_same_usage_is_over_pace_early_and_under_it_later() {
         let s = sub("burn_window_hours = 0");
         // A quarter of the week elapsed: the paced limit is 12.5%.
-        match at(20.0, NOW + 3 * WINDOW_MS / 4).standing("a", &s, NOW).await {
+        match at(20.0, NOW + 3 * WINDOW_MS / 4)
+            .standing("a", &s, NOW)
+            .await
+        {
             Standing::Over {
                 case: Over::Paced,
                 message,
@@ -849,9 +852,7 @@ mod tests {
         // After the reset, the provider serves the new window: 5% used, an
         // hour into it, is ahead of its pace (0.3%), and no burn window.
         let after = resets + HOUR;
-        let st = at(5.0, resets + WINDOW_MS)
-            .standing("a", &s, after)
-            .await;
+        let st = at(5.0, resets + WINDOW_MS).standing("a", &s, after).await;
         assert!(
             matches!(
                 st,
