@@ -409,7 +409,7 @@ fn credentials_path(sub: &SubscriptionConfig) -> Result<PathBuf> {
     )
 }
 
-fn resolve_credentials_path(
+pub(crate) fn resolve_credentials_path(
     configured: Option<&Path>,
     config_dir: Option<std::ffi::OsString>,
     home: Option<std::ffi::OsString>,
