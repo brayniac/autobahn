@@ -8882,11 +8882,14 @@ writes `current`, then runs one tmux command on the dedicated socket
 `<state_dir>/leads/tmux.sock`: `start-server`, `set-option -g
 remain-on-exit on`, `set-option -g history-limit 100000`, `new-session -d
 -s lead-<KEY> -c <repo>` with `AUTOBAHN_LEAD_UNATTENDED=1`,
-`AUTOBAHN_LEAD_SESSION=<uuid>` and `AUTOBAHN_LEAD_CLIENT=<client id>`, and
-the command plus the compiled-in resume prompt (`leads::prompt`) as the
-last argument. For a command whose program is `claude` the client adds
-`--session-id <uuid>` (unless the command already picks a session), so the
-lead's session id is `AUTOBAHN_LEAD_SESSION` and its `record_lead_usage`
+`AUTOBAHN_LEAD_SESSION=<uuid>`, `AUTOBAHN_LEAD_CLIENT=<client id>` and
+`AUTOBAHN_LEAD_SUBSCRIPTION=<[leads] subscription>` (empty for none; the
+same name is recorded in `current` as `subscription`, see "A lead's
+dispatch is confined to its own subscription" below), and the command
+plus the compiled-in resume prompt (`leads::prompt`) as the last argument.
+For a command whose program is `claude` the client adds `--session-id
+<uuid>` (unless the command already picks a session), so the lead's
+session id is `AUTOBAHN_LEAD_SESSION` and its `record_lead_usage`
 renews the lease. After a death the prompt adds "The previous lead session
 died without a handoff at TIME ...".
 
@@ -9089,6 +9092,57 @@ since the provider percentage is readable; reopen if the endpoint goes
 away. The per-model scoped limits the endpoint also reports
 (`weekly_scoped`) are not read: the budget's basis is the account's
 overall weekly limit.
+
+#### A lead's dispatch is confined to its own subscription (AB-3126)
+
+Owner decision 2026-12-27, a follow-on to AB-2514
+(`docs/journal/2026-12-28-lead-dispatch-subscription-scope.md`). The rule
+is **self, or local**: a lead session dispatches only
+
+- workers that name the `[subscriptions]` entry the lead was launched under
+  (the same login, so the lead, its reviewer subagents and its dispatched
+  workers burn exactly one subscription), or
+- workers that bill no subscription: `billing = "local"` (local models
+  through the gateway, pi-code on whatever is up).
+
+So a claude lead dispatches claude workers on its own account and local
+workers, an agy lead agy workers on its own account and local workers, and
+a pi lead local workers only. It is strictly the same entry, not the same
+vendor: with two Anthropic accounts, a lead on one does not dispatch
+workers logged into the other; which account a lead burns is chosen at its
+launch (AB-3041). A subscription-billed worker that names no entry is not
+known to bill the lead's, and an API-billed worker is neither, so both
+fall outside the rule. The rule is deliberate policy, clean per-subscription
+attribution and the conservative reading of both vendors' automation
+terms, not something those terms force in every case.
+
+Enforcement (owner decision, same date) is **hard for unattended leads,
+warn for attended**, checked in `dispatch::scope::check`:
+
+- The caller is an unattended lead when the dispatching process's
+  environment has `AUTOBAHN_LEAD_UNATTENDED=1`. The client's MCP server is
+  started by the lead's agent, so it inherits the session's environment,
+  which the leads loop set at launch. The lead's subscription is that
+  environment's `AUTOBAHN_LEAD_SUBSCRIPTION`, the `[leads] subscription`
+  at launch, not at dispatch, so a later edit of client.toml or a
+  per-launch choice (AB-3041) does not change what a running lead may
+  dispatch. Empty means launched under none, and then only local workers
+  pass.
+- An unattended lead's dispatch of any other worker is refused before the
+  claim and before a role's tokens are minted, with an error naming the
+  worker's subscription and the lead's and ending "nothing was dispatched";
+  the task is left as it was, and the lead's handoff can say why nothing
+  ran. An attempt group is refused whole, before it is made, when any of
+  its workers would be.
+- Any other caller (an attended session, the owner by hand, `resume`,
+  `maintain`, a group's later slot started by another process) is
+  compared with `[leads] subscription`. A worker outside the rule gets a
+  warning on the job naming both, and the job runs, the shape of the
+  budget's warning above. With no `[leads] subscription` there is no
+  subscription to call the caller's own, and nothing is warned.
+
+The worker-side `subscription` key and the per-subscription budget are
+unchanged.
 
 #### Ruled out
 
