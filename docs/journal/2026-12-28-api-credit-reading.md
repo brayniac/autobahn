@@ -89,8 +89,9 @@ No. Only spend is exposed.
   allowlist, usage and cost reports, MCP tunnels, analytics, spend limits,
   RBAC, plugins, connectors, telemetry destinations, webhooks, project data
   controls, project tags, Academy enrollments, Claude Code settings and
-  Claude Tag [admin-ref, section headings]. `GET /v1/organizations/me` returns only
-  `type`, `id` and `name` [admin-ref, "Get Current Organization"].
+  Claude Tag [admin-ref, section headings]. `GET /v1/organizations/me`
+  returns only `type`, `id` and `name` [admin-ref, "Get Current
+  Organization"].
 - `GET /v1/organizations/analytics/cost` reports cost in USD. Each row's
   `cost` holds `amount` ("the cost after discounts and before any credits are
   applied"), `list_amount`, `currency` and `requests`, as decimal strings in
@@ -152,9 +153,9 @@ This is the only programmatic derivation the documentation supports.
   can take up to 24 hours". Each response carries `data_refreshed_at`, after
   which data is missing or partial — and earlier usage might be too; the
   field is `null` when no data covers the range; values can change later
-  [analytics, "Data freshness"]. The legacy report's cost data is daily and appears only after
-  each UTC day ends [legacy, "How fresh is the data?"], so it is worse for a
-  guard.
+  [analytics, "Data freshness"]. The legacy report's cost data is daily and
+  appears only after each UTC day ends [legacy, "How fresh is the data?"],
+  so it is worse for a guard.
 - Polling: the analytics page gives no polling rate in the sections read
   here. The legacy page says the API "supports polling once per minute for
   sustained use" [legacy, "What's the recommended polling frequency?"].
