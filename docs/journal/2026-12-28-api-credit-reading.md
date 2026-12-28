@@ -40,6 +40,9 @@ Sources, cited below by their short name:
 - [errors]: https://platform.claude.com/docs/en/api/errors
 - [cli-auth]: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/authentication
 - [cli-using]: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/using
+- [activities]: https://platform.claude.com/docs/en/api/compliance/activities
+- [compliance]: https://platform.claude.com/docs/en/manage-claude/compliance-api-access
+- [cc-errors]: https://code.claude.com/docs/en/errors
 - [llms]: https://platform.claude.com/llms.txt (the docs index)
 
 ## Result
@@ -81,11 +84,12 @@ cycle date is not readable through any API and has to be configured.
 No. Only spend is exposed.
 
 - The Admin API reference has no billing, credit or balance resource. Its
-  groups are API keys, external keys, federation, invites, service accounts,
-  users, workspaces, rate limits, compliance, IP allowlist, usage and cost
-  reports, MCP tunnels, analytics, spend limits, RBAC, plugins, connectors,
-  telemetry destinations, webhooks, Claude Code settings and Claude Tag
-  [admin-ref, section headings]. `GET /v1/organizations/me` returns only
+  groups include API keys, external keys, external storage, federation,
+  invites, service accounts, users, workspaces, rate limits, compliance, IP
+  allowlist, usage and cost reports, MCP tunnels, analytics, spend limits,
+  RBAC, plugins, connectors, telemetry destinations, webhooks, project data
+  controls, project tags, Academy enrollments, Claude Code settings and
+  Claude Tag [admin-ref, section headings]. `GET /v1/organizations/me` returns only
   `type`, `id` and `name` [admin-ref, "Get Current Organization"].
 - `GET /v1/organizations/analytics/cost` reports cost in USD. Each row's
   `cost` holds `amount` ("the cost after discounts and before any credits are
@@ -114,9 +118,9 @@ No. Only spend is exposed.
   "Supported for Claude Enterprise organizations only, not for Claude Console
   organizations" [admin-ref, "List Effective Spend Limits"], and the guide
   says the whole Spend Limits API is Enterprise-only [spend-api]. The
-  reference's "Set Spend Limit" says setting Console organization and
-  workspace limits "is in an early access preview" [admin-ref]. The two pages
-  disagree on Console access to setting limits; neither reports credit.
+  reference puts both listing and setting Console organization and workspace
+  limits "in an early access preview" [admin-ref]. The two pages disagree on
+  Console access to the Spend Limits API; neither reports credit.
 - The legacy `GET /v1/organizations/cost_report` also reports only cost
   [legacy].
 
@@ -135,11 +139,20 @@ This is the only programmatic derivation the documentation supports.
   days; at most 31 days a request; `ending_at` required with
   `time_bucket_width`; buckets are `1m` (24-hour span at most), `1h` or `1d`
   in UTC; ends round down to a bucket boundary [analytics, "Date ranges and
-  time buckets"]. One billing cycle fits in one request.
+  time buckets"]. One billing cycle fits in one request's range, but not in
+  one page: results are paginated, `limit` is "Number of rows per page
+  (1-1000, default 20)", time buckets count as rows, and the default order
+  is largest `amount` first [admin-ref, "Get Cost By Dimension"]. A month of
+  hourly buckets is ~744 rows, so a reader that takes only the first page at
+  the default limit sums the 20 costliest hours and undercounts. Follow
+  `has_more`/`next_page`; a cursor can expire with HTTP 410, which means
+  restarting from the first page. Omitting `time_bucket_width` returns the
+  range as one total row, which avoids pagination entirely.
 - Lag: "Data typically refreshes within 4 hours of the underlying usage and
   can take up to 24 hours". Each response carries `data_refreshed_at`, after
-  which data is missing or partial; values can change later [analytics, "Data
-  freshness"]. The legacy report's cost data is daily and appears only after
+  which data is missing or partial — and earlier usage might be too; the
+  field is `null` when no data covers the range; values can change later
+  [analytics, "Data freshness"]. The legacy report's cost data is daily and appears only after
   each UTC day ends [legacy, "How fresh is the data?"], so it is worse for a
   guard.
 - Polling: the analytics page gives no polling rate in the sections read
@@ -193,6 +206,14 @@ docs index lists no CLI billing page [llms].
   calendar month [spend-api, "Period"; rate-limits], not on the billing
   cycle. A limit on the default workspace "might not count or stop some
   usage" [workspaces].
+- Compliance API Activity Feed: carries billing-adjacent events —
+  `platform_prepaid_credits_purchased` with `amount_minor_units`, `currency`
+  and `purchase_path: "api_credits"`, `extra_usage_credit_granted` ("A
+  promotional usage credit grant was claimed") with no amount, and
+  auto-recharge events [activities]. A Console Admin API key can read it once
+  the Compliance API is enabled [compliance]. No event is documented for the
+  monthly plan grant, and none reports a balance, so it cannot feed the
+  guard.
 - Billing exports and invoices for this credit: not documented.
 
 ## Decisions
@@ -203,18 +224,27 @@ The recommendation for AB-3041's credit arm. Not built here.
   start. There is no balance to read, so the grant is configuration.
 - Measured spend, primary: `GET /v1/organizations/analytics/cost` with
   `starting_at` at 00:00 UTC on the configured cycle day, `ending_at` now,
-  `time_bucket_width=1h`, filtered to the credit arm's key
-  (`api_key_ids[]`) or its workspace (`workspace_ids[]`). Credential: an
-  Admin API key from an env var, sent with the beta header. Poll every 30
-  minutes at most often; the data lags 4 to 24 hours, so polling faster
-  gains nothing. Starting the window at midnight UTC of the cycle day may
-  count some spend from the end of the previous cycle; the error makes the
-  guard stop early, which is the safe side.
+  no `time_bucket_width` (the range then returns as one total row, so no
+  pagination), filtered to the credit arm's key (`api_key_ids[]`, which
+  takes the key's `apikey_...` id, not its secret) or its workspace
+  (`workspace_ids[]`). A reader that does bucket must set `limit=1000` and
+  follow `has_more`/`next_page`, restarting from the first page on HTTP 410:
+  the default page is 20 rows ordered by largest `amount`, which silently
+  undercounts a month of hourly buckets. Credential: an Admin API key from
+  an env var, sent with the beta header. Poll every 30 minutes at most
+  often; the data lags 4 to 24 hours, so polling faster gains nothing.
+  Starting the window at midnight UTC of the cycle day may count some spend
+  from the end of the previous cycle; the error makes the guard stop early,
+  which is the safe side.
 - Measured spend, covering the lag: the analytics spend up to the
   response's `data_refreshed_at`, plus the cost of the credit arm's own jobs
   after it from the client's own records, so that work of the last hours
   counts. If the client's records for the whole cycle add up to more, use
-  that. How the client prices a job is AB-3041's to settle.
+  that. A `null` `data_refreshed_at` (no data covers the range) is treated
+  as no analytics reading: the client-records-only arithmetic below applies.
+  The freshness note that earlier usage can also be partial is one more
+  reason the whole-cycle client total is kept as the floor. How the client
+  prices a job is AB-3041's to settle.
 - Fallback, no admin key or the endpoint fails: the same arithmetic with the
   client's own records only, reset at the configured cycle day. Unreadable
   or stale beyond a configured bound fails closed for the credit arm (no new
@@ -222,12 +252,20 @@ The recommendation for AB-3041's credit arm. Not built here.
   because this guard is the mandatory one.
 - Guard: stop dispatching credit-arm work when remaining falls below a
   configured reserve. Treat the "credit balance is too low" error as
-  exhaustion until the next cycle day.
+  exhaustion until the next cycle day; a `claude -p` worker can surface it
+  as "Credit balance too low · Add funds: ..." instead [cc-errors], so match
+  both. These errors appear only when the organization holds no purchased
+  credit: "If the organization has other credits, requests continue using
+  purchased credits" [credits, "When credits run out"], silently and past
+  the grant, so the reserve and the measured spend are the only protection
+  on an organization that holds purchased credit.
 - Backstops for the owner, documented here, not code: give the credit arm
   its own workspace and key; set that workspace's monthly spend limit at or
-  below the grant; leave auto-reload off so exhaustion stops requests instead
-  of drawing on purchased credit. The workspace limit resets on the calendar
-  month, so it backs up the guard but cannot replace it.
+  below the grant; keep the organization's purchased credit balance at zero
+  and auto-reload off — only then does exhaustion stop requests with the
+  error above instead of drawing on purchased credit [credits, "When credits
+  run out"]. The workspace limit resets on the calendar month, so it backs
+  up the guard but cannot replace it.
 - client.toml shape, under the subscription the credit belongs to:
 
   ```toml
@@ -236,13 +274,19 @@ The recommendation for AB-3041's credit arm. Not built here.
   cycle_day = 14             # day of month the plan renews; 29-31 clamp to month end
   key_env = "AUTOBAHN_CREDIT_API_KEY"   # inference key of the linked org
   admin_key_env = "AUTOBAHN_CREDIT_ADMIN_KEY"  # optional; enables the cost reading
-  workspace_id = "wrkspc_..."           # optional; cost filter
+  api_key_id = "apikey_..."             # cost filter: the key's id, not its secret
+  workspace_id = "wrkspc_..."           # cost filter; alternative to api_key_id
   reserve_usd = 10           # stop when remaining < reserve
   poll_minutes = 30
+  stale_minutes = 120        # reading older than this fails closed
   ```
 
   The key names are a proposal; `grant_usd` and `cycle_day` are required
-  because no API reports them.
+  because no API reports them, and with `admin_key_env` set, one of
+  `api_key_id` or `workspace_id` is required so the cost query is never
+  unfiltered (an unfiltered reading counts the whole organization, spend the
+  credit does not cover included). `api_key_ids[]` takes the key's id;
+  the secret in `key_env` cannot serve as the filter.
 
 ## Ruled out
 
@@ -256,12 +300,18 @@ The recommendation for AB-3041's credit arm. Not built here.
   ends [legacy]; `/analytics/cost` gives hourly buckets. Reopen only if
   `/analytics/cost` is withdrawn.
 - Scraping the Console Billing page: not an API, needs a browser session.
-  Not reopened.
+  Reopen if the Console ships a billing export or a documented API for that
+  page.
 - Relying on the workspace spend limit alone: it resets on the calendar
-  month, not the billing cycle [spend-api; credits]. Keep it as a backstop.
+  month, not the billing cycle [spend-api; credits]. Keep it as a backstop;
+  reopen if spend limits gain a billing-cycle period.
 - The OAuth usage endpoint in `budget.rs`: it reports the subscription's
   weekly utilization, not credit
-  (`docs/journal/2026-12-27-automatic-work-budget.md`).
+  (`docs/journal/2026-12-27-automatic-work-budget.md`). Reopen if it gains
+  credit fields.
+- The Compliance API Activity Feed: no documented event for the monthly
+  grant and no balance (Q4). Reopen if a grant event with an amount is
+  documented.
 
 ## Verification
 
