@@ -31,6 +31,29 @@ pub struct Demand {
     pub missing: Vec<String>,
     #[serde(default)]
     pub capable_note: Option<String>,
+    /// The project's lead settings, re-read every pass, so a project
+    /// flipped back on launches again without a restart.
+    #[serde(default)]
+    pub settings: Settings,
+}
+
+/// What the loop reads of `lead_demand`'s `settings`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Settings {
+    /// `lead.enabled`: false means no automatic lead on any client
+    /// (AB-3708). A server that sends no settings counts as enabled.
+    #[serde(default = "enabled_default")]
+    pub enabled: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+fn enabled_default() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize)]

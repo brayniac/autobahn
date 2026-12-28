@@ -8123,6 +8123,7 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
             Ok(Reading {
                 used_percent: used,
                 resets_at_ms,
+                source: None,
             })
         })));
         o
@@ -8171,6 +8172,7 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
             Ok(Reading {
                 used_percent: used,
                 resets_at_ms: Some(chrono::Utc::now().timestamp_millis() + remaining_ms),
+                source: None,
             })
         })));
         o
@@ -8230,6 +8232,46 @@ async fn a_subscription_dispatch_over_the_automatic_share_warns_and_proceeds() {
         let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
         assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
     }
+}
+
+/// AB-3693: a dispatch of a subscription-billed worker whose budget cannot
+/// be read warns on the job, naming the cause, and the job runs. (The
+/// leads loop's unattended launches are refused instead; see the leads
+/// tests.)
+#[tokio::test]
+async fn a_dispatch_on_an_unreadable_budget_warns_and_proceeds() {
+    use autobahn_client::budget::FakeUsage;
+    use autobahn_client::config::SubscriptionConfig;
+
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let mut w = worker(&good);
+    w.billing = Billing::Subscription;
+    w.subscription = Some("anthropic".into());
+    let mut cfg = Config::default();
+    cfg.workers.insert("claude".into(), w);
+    cfg.subscriptions.insert(
+        "anthropic".into(),
+        SubscriptionConfig {
+            automatic_share: Some(0.5),
+            ..Default::default()
+        },
+    );
+    let mut o = opts(None);
+    o.dispatch_hooks.fake_usage = Some(FakeUsage(Arc::new(|_, _| {
+        anyhow::bail!("reading /p/.credentials.json: no such file")
+    })));
+    let d = dispatcher_cfg(&s, cfg, o);
+    let job = d.dispatch("WEB-1", "claude", &s.repo).await.unwrap();
+    assert!(
+        job.warnings.iter().any(|w| w.contains("could not be read")
+            && w.contains("no such file")
+            && w.contains("this job runs anyway")),
+        "{:?}",
+        job.warnings
+    );
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 }
 
 /// AB-3126: an unattended lead dispatches only workers on the subscription

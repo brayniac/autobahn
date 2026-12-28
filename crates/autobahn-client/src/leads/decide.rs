@@ -93,6 +93,15 @@ pub fn decide(i: &Input) -> Verdict {
     if let Some(why) = i.disabled {
         return wait(format!("disabled on this client: {}", why.trim()));
     }
+    // The server's off switch (AB-3708). A new server also refuses the
+    // reservation; this check holds against an older one.
+    if !i.demand.settings.enabled {
+        return wait(
+            "lead.enabled = false in the project's lead settings on the server \
+             (update_project); no automatic lead"
+                .into(),
+        );
+    }
     if i.deaths.count >= MAX_DEATHS {
         return wait(format!(
             "stopped after {} deaths in a row; `autobahn-client leads reset` or the owner's \
@@ -255,6 +264,24 @@ mod tests {
     #[test]
     fn launches_with_old_enough_demand_on_two_passes() {
         assert_eq!(Case::new().run(), Verdict::Launch);
+    }
+
+    #[test]
+    fn lead_enabled_false_on_the_server_waits_and_names_the_setting() {
+        let mut c = Case::new();
+        c.demand.settings.enabled = false;
+        c.waits("lead.enabled = false");
+        c.demand.settings.enabled = true;
+        assert_eq!(c.run(), Verdict::Launch);
+    }
+
+    #[test]
+    fn a_demand_without_settings_counts_as_enabled() {
+        let d: Demand = serde_json::from_str(r#"{"needed": true}"#).unwrap();
+        assert!(d.settings.enabled);
+        let d: Demand =
+            serde_json::from_str(r#"{"settings": {"enabled": false, "requires": []}}"#).unwrap();
+        assert!(!d.settings.enabled);
     }
 
     #[test]

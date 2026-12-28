@@ -233,8 +233,18 @@ pub struct SubscriptionConfig {
     /// The agent CLI's OAuth credentials file, whose access token reads the
     /// account's usage. A leading `~/` expands against HOME. Default
     /// `$CLAUDE_CONFIG_DIR/.credentials.json` when that variable is set,
-    /// else `~/.claude/.credentials.json`.
+    /// else `~/.claude/.credentials.json`. On macOS, when the file does not
+    /// exist, the token is read from the keychain item Claude Code keeps
+    /// its login in instead (AB-3693).
     pub credentials: Option<PathBuf>,
+    /// macOS only: the keychain service name to read the login from when
+    /// the credentials file does not exist. Default `Claude
+    /// Code-credentials` for the default profile, and for a
+    /// `CLAUDE_CONFIG_DIR` profile the same with `-` and the first 8 hex
+    /// digits of the SHA-256 of the profile directory appended, which is
+    /// how Claude Code names it. `security dump-keychain` (without `-d`)
+    /// lists the names and no secrets.
+    pub keychain_service: Option<String>,
     /// The usage endpoint. Default [`crate::budget::USAGE_URL`], the OAuth
     /// endpoint behind Claude Code's `/usage` display.
     pub usage_url: Option<String>,

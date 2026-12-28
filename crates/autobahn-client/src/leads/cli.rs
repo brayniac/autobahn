@@ -265,14 +265,29 @@ pub fn list(cfg: &Config, sd: &Path, now_ms: i64) -> String {
     s
 }
 
-/// The `[leads]` subscription's weekly usage against the automatic-work
-/// allowance (AB-2514, AB-3628), or `None` when `[leads]` names no
-/// subscription.
+/// Each `[subscriptions]` entry's weekly usage against the automatic-work
+/// allowance (AB-2514, AB-3628) and where its token was read from
+/// (AB-3693), the `[leads]` subscription first, or `None` when there is no
+/// entry.
 async fn budget_line(cfg: &Config) -> Option<String> {
-    let (name, sub) = cfg.lead_subscription()?;
+    budget_lines(cfg, &crate::budget::Budget::new()).await
+}
+
+pub(crate) async fn budget_lines(cfg: &Config, budget: &crate::budget::Budget) -> Option<String> {
+    let lead = cfg.lead_subscription().map(|(n, _)| n);
+    let mut subs: Vec<(&String, &crate::config::SubscriptionConfig)> =
+        cfg.subscriptions.iter().collect();
+    subs.sort_by_key(|(n, _)| Some(n.as_str()) != lead);
+    if subs.is_empty() {
+        return None;
+    }
     let now = chrono::Utc::now().timestamp_millis();
-    let standing = crate::budget::Budget::new().standing(name, sub, now).await;
-    Some(budget_text(name, &standing))
+    let mut s = String::new();
+    for (name, sub) in subs {
+        let standing = budget.standing(name, sub, now).await;
+        s.push_str(&budget_text(name, &standing));
+    }
+    Some(s)
 }
 
 /// The budget line for a standing: the used percentage, the allowance and
@@ -287,6 +302,7 @@ pub(crate) fn budget_text(name: &str, standing: &crate::budget::Standing) -> Str
         Standing::Under {
             used_percent,
             allowance: a,
+            source,
         } => {
             let share = a.share * 100.0;
             let how = match a.phase {
@@ -311,17 +327,31 @@ pub(crate) fn budget_text(name: &str, standing: &crate::budget::Standing) -> Str
             };
             format!(
                 "budget: subscription {name}: {used_percent:.1}% of the weekly quota used, under \
-                 {how}{}{burn}\n",
+                 {how}{}{burn}{}\n",
                 a.resets_at_ms
                     .map(|t| format!("; resets {}", rfc3339(t)))
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                read_from(source)
             )
         }
-        Standing::Over { message, .. } => format!("budget: {message}; no automatic launches\n"),
+        Standing::Over {
+            message, source, ..
+        } => format!(
+            "budget: {message}; no automatic launches{}\n",
+            read_from(source)
+        ),
         Standing::Unknown { message } => {
-            format!("budget: {message}; automatic work is not paused\n")
+            format!("budget: {message}; {}\n", super::UNKNOWN_RULE)
         }
     }
+}
+
+/// "; read with the token from <source>", or nothing for a fake's reading.
+fn read_from(source: &Option<crate::budget::Source>) -> String {
+    source
+        .as_ref()
+        .map(|s| format!("; read with the token from {s}"))
+        .unwrap_or_default()
 }
 
 /// The headless subscription-billed workers that name no `[subscriptions]`
@@ -484,7 +514,12 @@ async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(
                 let _ = writeln!(
                     s,
                     "  demand: {}; capable: {}{}",
-                    if d.needed {
+                    if !d.settings.enabled {
+                        format!(
+                            "off, lead.enabled = false on the server ({} reason(s) waiting)",
+                            d.reasons.len()
+                        )
+                    } else if d.needed {
                         format!("{} reason(s)", d.reasons.len())
                     } else {
                         "none".into()
