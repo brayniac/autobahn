@@ -698,6 +698,7 @@ fn set_usage(
     *reading.lock().unwrap() = Some(crate::budget::Reading {
         used_percent,
         resets_at_ms,
+        source: None,
     });
 }
 
@@ -798,9 +799,9 @@ async fn a_spent_budget_never_winds_a_running_lead_down() {
     );
 }
 
-/// Past the window's reset, the same stale reading no longer pauses: it
-/// is unknown (AB-3628; AB-2514 counted it as a fresh, unspent window),
-/// which fails open with a notice.
+/// Past the window's reset, the same stale reading is unknown (AB-3628;
+/// AB-2514 counted it as a fresh, unspent window): a notice, and no
+/// unattended launch (AB-3693) until a reading of the new window is in.
 #[tokio::test]
 async fn the_budget_frees_at_the_weekly_reset() {
     let w = World::new();
@@ -817,12 +818,19 @@ async fn the_budget_frees_at_the_weekly_reset() {
         w.clock.advance(MIN);
     }
     assert!(!w.mux.exists("AB"));
+    // Past the reset, the stale reading is unknown: a notice, and still no
+    // unattended launch (AB-3693).
     w.clock.advance(27 * MIN);
-    let did = lp.round(&c).await;
-    assert!(w.mux.exists("AB"), "{did:?}");
+    lp.round(&c).await;
+    assert!(!w.mux.exists("AB"));
     let n = read_notices(w.tmp.path());
     assert_eq!(n.len(), 1, "{n:?}");
     assert_eq!(n[0].kind, "budget-anthropic-unknown", "{n:?}");
+    // A reading of the new window frees it (half the week left, so the
+    // paced limit is 25%).
+    set_usage(&reading, 1.0, Some(w.clock.now() + WEEK / 2));
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
 }
 
 const WEEK: i64 = crate::budget::WINDOW_MS;
@@ -1054,24 +1062,36 @@ fn unbudgeted_workers_are_listed_once_a_subscription_exists() {
     assert_eq!(none, None);
 }
 
+/// AB-3693: an unreadable budget is a notice, and the leads loop launches
+/// no unattended lead while it lasts; failing open would leave the share
+/// unenforced on a client that cannot read it (a macOS login in the
+/// keychain was the case). Once a reading is in, the launch proceeds.
 #[tokio::test]
-async fn an_unreadable_budget_is_a_notice_and_no_pause() {
+async fn an_unreadable_budget_is_a_notice_and_no_unattended_launch() {
     let w = World::new();
     let mut lp = w.lp();
-    serve_usage(&mut lp); // No reading: every read fails.
-    let c = cfg(AB_BUDGET);
+    let reading = serve_usage(&mut lp); // No reading: every read fails.
+    let c = cfg(&AB_BUDGET.replace(
+        "[subscriptions.anthropic]\n",
+        "[subscriptions.anthropic]\nautomatic_share = 0.5\n",
+    ));
     w.demand("AB", 20 * MIN);
-    lp.round(&c).await;
-    w.clock.advance(MIN);
-    lp.round(&c).await;
-    assert!(w.mux.exists("AB"));
+    let mut did = Vec::new();
+    for _ in 0..3 {
+        did.extend(lp.round(&c).await);
+        w.clock.advance(MIN);
+    }
+    assert!(!w.mux.exists("AB"), "{did:?}");
     let n = read_notices(w.tmp.path());
     assert!(
-        n.iter().any(
-            |n| n.kind == "budget-anthropic-unknown" && n.message.contains("could not be read")
-        ),
+        n.iter().any(|n| n.kind == "budget-anthropic-unknown"
+            && n.message.contains("could not be read: no reading")
+            && n.message.contains("no unattended lead is launched")),
         "{n:?}"
     );
+    set_usage(&reading, 10.0, None);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
 }
 
 #[tokio::test]
@@ -1383,6 +1403,7 @@ fn the_budget_line_states_the_taper_and_the_burn_window() {
         &Standing::Under {
             used_percent: 10.0,
             allowance: a,
+            source: None,
         },
     );
     assert!(paced.contains("under the paced limit (25.0%"), "{paced}");
@@ -1398,6 +1419,7 @@ fn the_budget_line_states_the_taper_and_the_burn_window() {
                 burn_opens_ms: None,
                 ..a
             },
+            source: None,
         },
     );
     assert!(burn.contains("the burn window is open"), "{burn}");

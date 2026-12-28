@@ -16,6 +16,20 @@ package when that version is new.
   `settings.enabled` is false, logging why. Turning it back on takes effect
   at the next round, without a restart. A lead already running is not
   wound down.
+- autobahn-client: on macOS, when a subscription's credentials file does
+  not exist, the automatic-work budget reads the OAuth token from the
+  keychain item Claude Code keeps its login in (`Claude Code-credentials`,
+  with a hash of the profile directory appended for a `CLAUDE_CONFIG_DIR`
+  profile, or `[subscriptions.<name>] keychain_service`), so the budget
+  is enforced there; before, the usage could not be read and the share
+  was not enforced. The token is never printed or logged (AB-3693).
+- autobahn-client: while a subscription's usage cannot be read, the
+  service launches no unattended lead on it (before, it launched as if
+  under budget); a `dispatch` on it warns on the job and proceeds
+  (AB-3693).
+- autobahn-client: `leads list` and `leads check` print a budget line for
+  every `[subscriptions]` entry, naming the credentials file or keychain
+  item its usage was read with (AB-3693).
 - The client service's leads loop runs a launch preflight before it starts
   a `claude` lead (AB-3647): it seeds the repo's trust record in the CLI's
   config, blocks the launch while the lead login's credentials are missing
