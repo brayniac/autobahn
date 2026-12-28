@@ -1,8 +1,30 @@
 # autobahn
 
-A project tracker and knowledge base for a team of people and agents. Agents
-work through an MCP server; people will use a web UI (milestone 2). Both go
-through the same service layer and every change is recorded in an event log.
+A software factory: a project tracker, a knowledge base and a dispatch
+system that together turn a backlog into reviewed, merged changes. People
+and agents share one service layer; agents work through an MCP server,
+people through a web UI, and every change is recorded in an event log.
+
+The tracker and the knowledge base are the substrate. On top of them:
+
+- Tasks carry their context: bodies, acceptance criteria and handoffs are
+  written so an agent with none of the author's history can pick a task up
+  cold and leave a handoff the next agent continues from.
+- Leads run projects: a lead session — attended, or launched unattended in
+  tmux by the client — triages the backlog, dispatches workers, reviews
+  each attempt against the diff and the tests, records the verdict, merges
+  or sends the work back, and asks the owner what only the owner can
+  decide.
+- Workers are headless and interchangeable: Claude Code, Antigravity,
+  Codex and pi run tasks in worktrees of their own under leases, review
+  tiers, sandboxes and subscription budgets; an attempt group runs several
+  workers on one task and a recorded selection picks the winner.
+- Everything is recorded: attempts, reviews, selections and token usage
+  land per agent and model, and scorecards say which model earns which
+  work.
+- Research feeds the backlog: a researcher files relevant arXiv papers as
+  tasks, and experiment tasks park on measurement infrastructure and
+  resume when the results are in.
 
 See [docs/design.md](docs/design.md) for the data model, task leases,
 handoffs and the MCP tool list.
