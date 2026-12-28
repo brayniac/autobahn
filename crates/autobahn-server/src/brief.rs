@@ -47,6 +47,8 @@ pub struct TaskAck {
     pub lease_expires_at: Option<i64>,
     /// The session id of the claim that holds the lease.
     pub lease_session_id: Option<String>,
+    /// For a blocked task: `person`, `external` or unset.
+    pub blocked_on: Option<String>,
     #[serde(serialize_with = "ts::ser")]
     #[schemars(with = "String")]
     pub updated_at: i64,
@@ -71,6 +73,7 @@ impl From<Task> for TaskAck {
             lease_holder: t.lease_holder,
             lease_expires_at: t.lease_expires_at,
             lease_session_id: t.lease_session_id,
+            blocked_on: t.blocked_on,
             updated_at: t.updated_at,
             proposed: t.proposed,
             changed: Vec::new(),
@@ -91,6 +94,8 @@ pub struct TaskBrief {
     pub workstream: Option<String>,
     pub labels: Vec<String>,
     pub lease_holder: Option<String>,
+    /// For a blocked task: `person`, `external` or unset.
+    pub blocked_on: Option<String>,
     /// True while the task waits for a trusted actor's accept_task.
     pub proposed: bool,
     /// The first 200 characters of the body.
@@ -110,6 +115,7 @@ impl From<Task> for TaskBrief {
             workstream: t.workstream,
             labels: t.labels,
             lease_holder: t.lease_holder,
+            blocked_on: t.blocked_on,
             proposed: t.proposed,
         }
     }

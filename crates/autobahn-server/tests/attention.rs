@@ -1042,3 +1042,125 @@ async fn an_expired_lease_on_a_blocked_task_is_not_an_in_progress_expiry() {
 
 #[path = "../../../test-support/hygiene.rs"]
 mod hygiene;
+
+async fn blocked_on(w: &W, r: &str, v: &str) -> Result<(), Error> {
+    w.svc
+        .update_task(
+            &w.alice,
+            r,
+            TaskPatch {
+                blocked_on: Some(v.into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .map(|_| ())
+}
+
+#[tokio::test]
+async fn blocked_on_external_is_left_out_of_attention() {
+    let w = world().await;
+    let unset = task(&w, "unset").await;
+    let person = task(&w, "person").await;
+    let ext = task(&w, "ext").await;
+    for r in [&unset, &person, &ext] {
+        set_state(&w, &w.alice, r, TaskState::Blocked).await;
+    }
+    blocked_on(&w, &person, "person").await.unwrap();
+    blocked_on(&w, &ext, "external").await.unwrap();
+    let items = attention(&w, &w.alice).await;
+    let listed: Vec<_> = of_kind(&items, "blocked")
+        .iter()
+        .map(|i| i.task.clone())
+        .collect();
+    assert_eq!(listed.len(), 2, "{items:?}");
+    assert!(listed.contains(&unset) && listed.contains(&person));
+    // Still visible to get_task.
+    let t = w.svc.get_task(&w.alice, &ext).await.unwrap();
+    assert_eq!(t.task.blocked_on.as_deref(), Some("external"));
+    // Leaving blocked clears the mark; blocking again lists it.
+    set_state(&w, &w.alice, &ext, TaskState::Ready).await;
+    assert_eq!(
+        w.svc
+            .get_task(&w.alice, &ext)
+            .await
+            .unwrap()
+            .task
+            .blocked_on,
+        None
+    );
+    set_state(&w, &w.alice, &ext, TaskState::Blocked).await;
+    assert_eq!(of_kind(&attention(&w, &w.alice).await, "blocked").len(), 3);
+}
+
+#[tokio::test]
+async fn blocked_on_is_validated() {
+    let w = world().await;
+    let r = task(&w, "x").await;
+    assert!(matches!(
+        blocked_on(&w, &r, "external").await,
+        Err(Error::Invalid(_))
+    ));
+    set_state(&w, &w.alice, &r, TaskState::Blocked).await;
+    assert!(matches!(
+        blocked_on(&w, &r, "robot").await,
+        Err(Error::Invalid(_))
+    ));
+    blocked_on(&w, &r, "external").await.unwrap();
+    blocked_on(&w, &r, "").await.unwrap();
+    assert_eq!(of_kind(&attention(&w, &w.alice).await, "blocked").len(), 1);
+}
+
+#[tokio::test]
+async fn parking_an_experiment_marks_the_wait_external_and_claiming_clears_it() {
+    let w = world().await;
+    let r = task(&w, "exp").await;
+    w.svc
+        .update_task(
+            &w.alice,
+            &r,
+            TaskPatch {
+                labels: Some(vec!["experiment".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    w.svc
+        .claim_task(&w.alice, &r, Default::default(), None)
+        .await
+        .unwrap();
+    let h = NewHandoff {
+        body: "## Done\n\nautobahn-park: systemslab 0198a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b\n".into(),
+        code: None,
+        agent: None,
+    };
+    w.svc
+        .release_task(
+            &w.alice,
+            &r,
+            Some(TaskState::Blocked),
+            None,
+            Some(&h),
+            false,
+        )
+        .await
+        .unwrap();
+    let t = w.svc.get_task(&w.alice, &r).await.unwrap();
+    assert_eq!(t.task.blocked_on.as_deref(), Some("external"));
+    assert!(of_kind(&attention(&w, &w.alice).await, "blocked").is_empty());
+    // The resumed dispatch claims the task (it stays blocked, still marked)
+    // and its release to review clears the mark.
+    w.svc
+        .claim_task(&w.alice, &r, Default::default(), None)
+        .await
+        .unwrap();
+    w.svc
+        .release_task(&w.alice, &r, Some(TaskState::Review), None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        w.svc.get_task(&w.alice, &r).await.unwrap().task.blocked_on,
+        None
+    );
+}

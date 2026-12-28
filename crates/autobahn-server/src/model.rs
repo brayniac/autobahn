@@ -313,6 +313,10 @@ pub struct Task {
     /// The session id of the claim that holds the lease: a dispatched job's
     /// id, or the agent session's.
     pub lease_session_id: Option<String>,
+    /// For a blocked task, what it waits on: `person` or `external` (a
+    /// machine or the clock). Unset is listed by `attention` like `person`.
+    /// Always unset when the task is not blocked.
+    pub blocked_on: Option<String>,
     pub created_by: String,
     /// True while the task, created by a held actor, waits for a trusted
     /// actor to accept it (accept_task) or decline it (update_task with

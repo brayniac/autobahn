@@ -7,6 +7,25 @@ package when that version is new.
 
 ## Unreleased
 
+- A blocked task can say what it waits on (AB-3697): `update_task` takes
+  `blocked_on`, `person` or `external` (a machine or the clock), and
+  `get_task`, `search_tasks` and `project_brief` show it. `attention`'s
+  `blocked` kind, and so the web UI's "Needs you", leaves out a task marked
+  `external`; unset or `person` is listed as before. A task of the
+  `experiment` label released to `blocked` with `autobahn-park:` lines is
+  marked `external` by the server, and leaving `blocked` clears the mark.
+  Migration 0032 adds a nullable column and a trigger, with no backfill.
+  To go back, stop the service, then run on the database as root with
+  sqlite3 and install the previous version:
+
+  ```sql
+  BEGIN;
+  DROP TRIGGER tasks_blocked_on_cleared;
+  ALTER TABLE tasks DROP COLUMN blocked_on;
+  DELETE FROM _sqlx_migrations WHERE version = 32;
+  COMMIT;
+  ```
+
 - The client service's leads loop runs a launch preflight before it starts
   a `claude` lead (AB-3647): it seeds the repo's trust record in the CLI's
   config, blocks the launch while the lead login's credentials are missing
