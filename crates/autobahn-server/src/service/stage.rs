@@ -96,11 +96,11 @@ pub struct ReviewSignal {
 pub struct GroupSignal {
     /// `open` or `abandoning`: a job may still run or start.
     pub live: bool,
-    pub finished: bool,
+    /// `abandoned`: ended without a selection being required.
+    pub abandoned: bool,
+    /// Slots that are not `replaced` or `canceled`.
     pub slots: i64,
     pub ended_slots: i64,
-    /// Whether the newest selection chose an attempt; None without one.
-    pub selection_chose: Option<bool>,
     /// The slot whose attempt the newest selection chose.
     pub chosen_slot: Option<i64>,
 }
@@ -114,12 +114,13 @@ pub struct QuestionSignal {
 }
 
 /// The task's newest claim by a dispatched job, from the `task_claimed`
-/// events. The merge gate is shut while it has no attempt yet: a job's
-/// attempt is uploaded after the task enters review, so an earlier accepted
-/// attempt would otherwise read as `merge` while rework is in flight. A
-/// claim released without a handoff never ran a worker (every such release
-/// in autobahn-client leaves the handoff out), will record no attempt, and
-/// does not shut the gate.
+/// and `lease_renewed` events (an actor that holds a plain lease and claims
+/// again with a job id records a renewal). The merge gate is shut while it
+/// has no attempt yet: a job's attempt is uploaded after the task enters
+/// review, so an earlier accepted attempt would otherwise read as `merge`
+/// while rework is in flight. A claim its holder released without a handoff
+/// never ran a worker (every such release in autobahn-client leaves the
+/// handoff out), will record no attempt, and does not shut the gate.
 #[derive(Debug, Clone, Default)]
 pub struct JobClaimSignal {
     /// Whether an attempt of this claim's job is recorded: one carrying the
@@ -127,7 +128,8 @@ pub struct JobClaimSignal {
     /// not record the job id).
     pub has_attempt: bool,
     /// Whether the first lease-ending event after the claim was a release
-    /// without a handoff.
+    /// by the lease holder without a handoff (not a forced release by
+    /// someone else, which says nothing about whether the job ran).
     pub released_without_handoff: bool,
 }
 
@@ -247,6 +249,12 @@ fn span(ms: i64) -> String {
     format!("{n} {unit}")
 }
 
+/// `text` with each run of whitespace (newlines included) collapsed to one
+/// space, as `stage_detail` is one line.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn ago(now: i64, at: i64) -> String {
     format!("{} ago", span(now - at))
 }
@@ -282,7 +290,10 @@ fn review_detail(s: &StageSignals, now: i64) -> String {
         return "in review, no attempt recorded".into();
     };
     if a.in_group && a.group_selection_chose != Some(true) {
-        return "group finished, no attempt chosen".into();
+        return match s.group.as_ref() {
+            Some(g) if g.abandoned => "group abandoned, no attempt chosen".into(),
+            _ => "group finished, no attempt chosen".into(),
+        };
     }
     if s.job_attempt_pending()
         && let Some(r) = a.review
@@ -329,7 +340,7 @@ fn needs_you_detail(s: &StageSignals, now: i64) -> String {
             "question #q{} open {}: {}",
             q.number,
             span(now - q.created_at),
-            excerpt(&q.question, QUESTION_CHARS)
+            one_line(&excerpt(&q.question, QUESTION_CHARS))
         );
     }
     if s.label(super::questions::NEEDS_OWNER_LABEL) {
@@ -473,7 +484,6 @@ struct GroupRow {
     state: String,
     slots: i64,
     ended_slots: i64,
-    chose: Option<bool>,
     chosen_slot: Option<i64>,
 }
 
@@ -491,7 +501,8 @@ struct EventRow {
     kind: String,
     session: Option<String>,
     has_handoff: bool,
-    ends_lease: bool,
+    forced: bool,
+    state_change: bool,
     has_attempt: bool,
 }
 
@@ -552,10 +563,10 @@ async fn newest_groups(
 ) -> Result<HashMap<String, GroupSignal>> {
     let rows: Vec<GroupRow> = sqlx::query_as(
         "SELECT g.task_id, g.state, \
-                (SELECT COUNT(*) FROM group_jobs j WHERE j.group_id = g.id) AS slots, \
+                (SELECT COUNT(*) FROM group_jobs j WHERE j.group_id = g.id \
+                 AND j.state NOT IN ('replaced', 'canceled')) AS slots, \
                 (SELECT COUNT(*) FROM group_jobs j WHERE j.group_id = g.id \
                  AND j.state = 'ended') AS ended_slots, \
-                s.chosen_attempt_id IS NOT NULL AS chose, \
                 (SELECT j2.slot FROM group_jobs j2 JOIN attempts a2 \
                  ON a2.id = s.chosen_attempt_id AND a2.job_id = j2.job_id \
                  WHERE j2.group_id = g.id) AS chosen_slot \
@@ -575,10 +586,9 @@ async fn newest_groups(
                 r.task_id,
                 GroupSignal {
                     live: matches!(r.state.as_str(), "open" | "abandoning"),
-                    finished: r.state == "finished",
+                    abandoned: r.state == "abandoned",
                     slots: r.slots,
                     ended_slots: r.ended_slots,
-                    selection_chose: r.chose,
                     chosen_slot: r.chosen_slot,
                 },
             )
@@ -616,11 +626,22 @@ async fn open_questions(
         .collect())
 }
 
+/// Where the fold of [`newest_job_claims`] is for one task.
+struct ClaimFold {
+    /// The job whose stretch is open, None once a lease-ending event or
+    /// another session's claim ended it.
+    open_job: Option<String>,
+    claim: JobClaimSignal,
+}
+
 /// The newest job claim per task, from the lease lifecycle events
-/// (`events_task` index): the newest `task_claimed` whose session id is a
-/// job id, whether an attempt of it is recorded, and whether the first
-/// lease-ending event after it was a release without a handoff (the job
-/// never ran).
+/// (`events_task` index): the newest `task_claimed` or `lease_renewed`
+/// whose session id is a job id (other than a renewal of the job already
+/// holding the lease), whether an attempt of it is recorded, and whether
+/// the first lease-ending event after it was the holder's release without
+/// a handoff (the job never ran). A `lease_broken` is not read: the claim
+/// that broke the lease is recorded after it in the same transaction and
+/// ends the stretch itself.
 async fn newest_job_claims(
     conn: &mut SqliteConnection,
     ids: &str,
@@ -629,60 +650,71 @@ async fn newest_job_claims(
         "SELECT e.task_id, e.kind, \
                 json_extract(e.data, '$.agent.session_id') AS session, \
                 json_extract(e.data, '$.handoff_id') IS NOT NULL AS has_handoff, \
-                (json_extract(e.data, '$.state') IS NOT NULL \
-                 OR json_extract(e.data, '$.reproposed') IS NOT NULL) AS ends_lease, \
-                (e.kind = 'task_claimed' AND EXISTS (SELECT 1 FROM attempts a \
+                json_extract(e.data, '$.forced_over') IS NOT NULL AS forced, \
+                (e.kind = 'task_updated' \
+                 AND (json_extract(e.data, '$.state') IS NOT NULL \
+                      OR json_extract(e.data, '$.reproposed') IS NOT NULL)) AS state_change, \
+                (e.kind IN ('task_claimed', 'lease_renewed') AND EXISTS (SELECT 1 FROM attempts a \
                  WHERE a.task_id = e.task_id AND (a.job_id = \
                      json_extract(e.data, '$.agent.session_id') \
                      OR a.created_at >= e.at))) AS has_attempt \
          FROM json_each(?1) AS ids \
          JOIN events e ON e.task_id = ids.value \
-         WHERE e.kind IN ('task_claimed', 'task_released', 'task_completed', \
-                          'lease_expired', 'lease_broken', 'task_updated') \
+         WHERE e.kind IN ('task_claimed', 'lease_renewed', 'task_released', \
+                          'task_completed', 'lease_expired', 'task_updated') \
          ORDER BY e.task_id, e.id",
     )
     .bind(ids)
     .fetch_all(conn)
     .await?;
-    let mut out: HashMap<String, JobClaimSignal> = HashMap::new();
-    // Per task: the newest job claim, then how the first lease-ending event
-    // after it ended it. `ended` guards against a later lease's bare release
-    // being read as this claim's. Events come ordered, so each task_claimed
-    // with a job id restarts the fold.
-    let mut ended: HashMap<String, bool> = HashMap::new();
+    let mut folds: HashMap<String, ClaimFold> = HashMap::new();
     for e in rows {
-        if e.kind == "task_claimed" {
-            if e.session.as_deref().is_some_and(autobahn_types::is_job_id) {
-                out.insert(
-                    e.task_id.clone(),
-                    JobClaimSignal {
-                        has_attempt: e.has_attempt,
-                        released_without_handoff: false,
-                    },
-                );
-                ended.insert(e.task_id, false);
-                continue;
+        let job = e
+            .session
+            .as_deref()
+            .filter(|s| autobahn_types::is_job_id(s));
+        let fold = folds.get_mut(&e.task_id);
+        let open = fold.as_ref().and_then(|f| f.open_job.as_deref());
+        match e.kind.as_str() {
+            // A renewal of the open job's own lease, or of a plain lease,
+            // changes nothing.
+            "lease_renewed" if job.is_none() || job == open => {}
+            "task_claimed" | "lease_renewed" => match job {
+                Some(j) => {
+                    folds.insert(
+                        e.task_id,
+                        ClaimFold {
+                            open_job: Some(j.to_string()),
+                            claim: JobClaimSignal {
+                                has_attempt: e.has_attempt,
+                                released_without_handoff: false,
+                            },
+                        },
+                    );
+                }
+                // A person's or a lead session's claim ends the job's
+                // stretch.
+                None => {
+                    if let Some(f) = fold {
+                        f.open_job = None;
+                    }
+                }
+            },
+            "task_updated" if !e.state_change => {}
+            kind => {
+                // The first lease-ending event after the claim decides.
+                if let Some(f) = fold
+                    && f.open_job.is_some()
+                {
+                    if kind == "task_released" && !e.has_handoff && !e.forced {
+                        f.claim.released_without_handoff = true;
+                    }
+                    f.open_job = None;
+                }
             }
-            // A person's or a lead session's claim ends the job's stretch.
-            ended.insert(e.task_id, true);
-            continue;
         }
-        let ends = match e.kind.as_str() {
-            "task_released" | "task_completed" | "lease_expired" | "lease_broken" => true,
-            _ => e.ends_lease,
-        };
-        if !ends || ended.get(&e.task_id).copied().unwrap_or(true) {
-            continue;
-        }
-        if e.kind == "task_released"
-            && !e.has_handoff
-            && let Some(c) = out.get_mut(&e.task_id)
-        {
-            c.released_without_handoff = true;
-        }
-        ended.insert(e.task_id, true);
     }
-    Ok(out)
+    Ok(folds.into_iter().map(|(id, f)| (id, f.claim)).collect())
 }
 
 /// The park lines of the newest (non-group) handoff per task.

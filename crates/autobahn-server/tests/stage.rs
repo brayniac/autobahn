@@ -302,7 +302,7 @@ async fn expect(w: &World, t: &str, stage: &str, detail_has: &str, needs_owner: 
     assert_eq!(n, needs_owner, "needs_owner of {t}");
 }
 
-// ---- rows 1-3: terminal states and the inbox -------------------------------
+// ---- rows 1-3: terminal states and the inbox --------------------------------
 
 #[tokio::test]
 async fn row_1_canceled() {
@@ -333,6 +333,11 @@ async fn row_2_done() {
         .await
         .unwrap();
     expect(&w, &t, "done", "", false).await;
+
+    // The needs-owner label on a closed task does not set needs_owner.
+    let l = task_with(&w, "closed, labelled", TaskState::Ready, &["needs-owner"]).await;
+    set_state(&w, &l, TaskState::Done).await;
+    expect(&w, &l, "done", "", false).await;
 }
 
 #[tokio::test]
@@ -431,7 +436,7 @@ async fn a_resumed_experiment_is_development_not_measuring() {
     expect(&w, &t, "development", "holds the lease", false).await;
 }
 
-// ---- row 7: needs-you --------------------------------------------------------
+// ---- row 7: needs-you -------------------------------------------------------
 
 #[tokio::test]
 async fn row_7_blocked_on_a_person() {
@@ -466,7 +471,7 @@ async fn row_7_needs_owner_label() {
     expect(&w, &t, "needs-you", "labelled needs-owner", true).await;
 }
 
-// ---- rows 8-9: the rest of blocked -------------------------------------------
+// ---- rows 8-9: the rest of blocked ------------------------------------------
 
 #[tokio::test]
 async fn row_8_measuring() {
@@ -583,7 +588,7 @@ async fn row_9_blocked_on_external() {
     expect(&w, &t, "blocked", "blocked on external for 3 min", false).await;
 }
 
-// ---- rows 10-11: review, split by the merge gate -----------------------------
+// ---- rows 10-11: review, split by the merge gate ----------------------------
 
 #[tokio::test]
 async fn row_10_merge() {
@@ -622,7 +627,7 @@ async fn row_11_review() {
     .await;
 }
 
-// ---- rows 12-14: research, ready, backlog ------------------------------------
+// ---- rows 12-14: research, ready, backlog -----------------------------------
 
 #[tokio::test]
 async fn row_12_research_labels() {
@@ -651,7 +656,7 @@ async fn row_14_backlog() {
     assert_eq!((s.as_str(), d.as_str(), n), ("backlog", "", false));
 }
 
-// ---- 2.2: leases that lapse ---------------------------------------------------
+// ---- 2.2: leases that lapse -------------------------------------------------
 
 #[tokio::test]
 async fn an_expired_lease_reads_development_until_swept() {
@@ -682,7 +687,7 @@ async fn a_swept_lease_from_review_reads_review() {
     expect(&w, &t, "review", "attempt by pi awaits review", false).await;
 }
 
-// ---- 2.2: rejection and failure ------------------------------------------------
+// ---- 2.2: rejection and failure ---------------------------------------------
 
 #[tokio::test]
 async fn a_rejected_attempt_reads_review_then_ready() {
@@ -722,7 +727,7 @@ async fn a_failed_newest_attempt_in_ready() {
     expect(&w, &t, "ready", "newest attempt failed 5 min ago", false).await;
 }
 
-// ---- 2.2 and section 5: groups -------------------------------------------------
+// ---- 2.2 and section 5: groups ----------------------------------------------
 
 async fn create_group(w: &World, t: &str, n: u32, workers: &[&str]) {
     w.svc
@@ -793,6 +798,62 @@ async fn a_group_between_slots_is_development() {
 }
 
 #[tokio::test]
+async fn a_canceled_slot_is_not_in_the_slot_total() {
+    let w = world().await;
+    let t = task(&w, "group with a canceled slot").await;
+    create_group(&w, &t, 1, &["pi", "pi", "pi"]).await;
+    run_slot(&w, &t, 1, 0).await;
+    let j = job(11);
+    w.svc
+        .claim_task_in(
+            &w.pi,
+            &t,
+            None,
+            Some(&agent(&j)),
+            Some(&GroupClaim {
+                group: gid(1),
+                slot: 1,
+            }),
+        )
+        .await
+        .unwrap();
+    w.svc
+        .release_task_job(
+            &w.pi,
+            &t,
+            Some(TaskState::Review),
+            None,
+            None,
+            false,
+            Some(&j),
+            Some(JobOutcome::Canceled),
+        )
+        .await
+        .unwrap();
+    expect(&w, &t, "development", "1 of 2 done", false).await;
+}
+
+#[tokio::test]
+async fn an_abandoned_group_without_a_selection_is_review() {
+    let w = world().await;
+    let t = task(&w, "group abandoned").await;
+    create_group(&w, &t, 1, &["pi", "pi"]).await;
+    run_slot(&w, &t, 1, 0).await;
+    w.svc
+        .abandon_group(&w.lead, &gid(1), "enough")
+        .await
+        .unwrap();
+    expect(
+        &w,
+        &t,
+        "review",
+        "group abandoned, no attempt chosen",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn a_finished_group_without_a_selection_is_review() {
     let w = world().await;
     let t = task(&w, "group undecided").await;
@@ -840,7 +901,7 @@ async fn a_selection_opens_the_gate() {
     .await;
 }
 
-// ---- 2.2 and section 5: open questions ------------------------------------------
+// ---- 2.2 and section 5: open questions --------------------------------------
 
 #[tokio::test]
 async fn a_question_on_a_running_task_keeps_its_stage() {
@@ -877,6 +938,17 @@ async fn a_question_on_an_accepted_task_in_review_wins_over_merge() {
 }
 
 #[tokio::test]
+async fn a_question_detail_is_one_line() {
+    let w = world().await;
+    let t = task(&w, "multi-line question").await;
+    w.svc
+        .ask_owner(&w.lead, &t, &question("first line\n\nsecond  line"))
+        .await
+        .unwrap();
+    expect(&w, &t, "needs-you", "first line second line", true).await;
+}
+
+#[tokio::test]
 async fn a_question_on_a_blocked_task() {
     let w = world().await;
     let t = task(&w, "blocked with a question").await;
@@ -897,7 +969,7 @@ async fn a_question_on_a_blocked_task() {
     expect(&w, &t, "needs-you", "question #q1", true).await;
 }
 
-// ---- section 5: the state machine outranks stale park lines ---------------------
+// ---- section 5: the state machine outranks stale park lines -----------------
 
 #[tokio::test]
 async fn park_lines_in_review_do_not_read_measuring() {
@@ -923,7 +995,7 @@ async fn park_lines_in_review_do_not_read_measuring() {
     expect(&w, &t, "review", "", false).await;
 }
 
-// ---- section 5: the gate reads the newest attempt -------------------------------
+// ---- section 5: the gate reads the newest attempt ---------------------------
 
 #[tokio::test]
 async fn a_newer_unreviewed_attempt_shuts_the_gate() {
@@ -947,7 +1019,7 @@ async fn a_failed_newest_attempt_shuts_the_gate() {
     assert_eq!(s, "review");
 }
 
-// ---- the gate and the newest job claim -------------------------------------------
+// ---- the gate and the newest job claim --------------------------------------
 
 #[tokio::test]
 async fn a_job_claim_without_its_attempt_yet_shuts_the_gate() {
@@ -956,6 +1028,9 @@ async fn a_job_claim_without_its_attempt_yet_shuts_the_gate() {
     // A rework job claims and ends (release with a handoff), but its attempt
     // is not uploaded yet: the gate must not show the old accept as merge.
     claim_job(&w, &t, 2).await;
+    // While it runs, a job's lease on a task claimed from review is rework
+    // (row 6), not a reviewer's session (rows 4-5).
+    expect(&w, &t, "development", "holds the lease", false).await;
     release_job(&w, &t, 2, TaskState::Review, "## Done\nrework").await;
     expect(
         &w,
@@ -998,7 +1073,113 @@ async fn a_canceled_queued_job_does_not_shut_the_gate() {
     expect(&w, &t, "merge", "accepted", false).await;
 }
 
-// ---- the three reads --------------------------------------------------------------
+#[tokio::test]
+async fn a_forced_release_of_a_running_job_keeps_the_gate_shut() {
+    let w = world().await;
+    let t = accepted_task(&w, "rework force-released", 1).await;
+    claim_job(&w, &t, 2).await;
+    // A person takes the lease away from a running rework job without a
+    // handoff: the job may still upload its attempt, so this is not a job
+    // that never ran.
+    w.svc
+        .release_task(&w.alice, &t, Some(TaskState::Review), None, None, true)
+        .await
+        .unwrap();
+    expect(
+        &w,
+        &t,
+        "review",
+        "a newer job's attempt is not yet recorded",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_job_claim_recorded_as_a_renewal_shuts_the_gate() {
+    let w = world().await;
+    let t = accepted_task(&w, "rework over a plain lease", 1).await;
+    // The worker actor holds a plain lease, then claims again with a job
+    // id: claim_task records lease_renewed, which is still the job's claim.
+    w.svc.claim_task(&w.pi, &t, None, None).await.unwrap();
+    claim_job(&w, &t, 2).await;
+    // An ordinary renewal of the job's own lease changes nothing.
+    claim_job(&w, &t, 2).await;
+    release_job(&w, &t, 2, TaskState::Review, "## Done\nrework").await;
+    expect(
+        &w,
+        &t,
+        "review",
+        "a newer job's attempt is not yet recorded",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn another_session_claim_ends_the_job_stretch() {
+    let w = world().await;
+    let t = accepted_task(&w, "rework lapsed, lead took over", 1).await;
+    claim_job(&w, &t, 2).await;
+    // The job's lease lapses unswept and a lead claims over it; the lead's
+    // own release without a handoff says nothing about the job.
+    w.clock.advance(31 * MIN);
+    w.svc.claim_task(&w.lead, &t, None, None).await.unwrap();
+    w.svc
+        .release_task(&w.lead, &t, Some(TaskState::Review), None, None, false)
+        .await
+        .unwrap();
+    expect(
+        &w,
+        &t,
+        "review",
+        "a newer job's attempt is not yet recorded",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn only_the_first_lease_ending_event_counts() {
+    let w = world().await;
+    // Ended by a release with a handoff.
+    let t = accepted_task(&w, "rework released, then forced", 1).await;
+    claim_job(&w, &t, 2).await;
+    release_job(&w, &t, 2, TaskState::Review, "## Done\nrework").await;
+    // A later release with no lease and no handoff is not the job's.
+    w.svc
+        .release_task(&w.alice, &t, Some(TaskState::Review), None, None, true)
+        .await
+        .unwrap();
+    expect(&w, &t, "review", "not yet recorded", false).await;
+
+    // Ended by the sweeper: the job died without recording an attempt, and
+    // the task stays in review until another attempt arrives.
+    let e = accepted_task(&w, "rework expired", 3).await;
+    claim_job(&w, &e, 4).await;
+    w.clock.advance(31 * MIN);
+    w.svc.sweep_expired_leases().await.unwrap();
+    w.svc
+        .release_task(&w.alice, &e, Some(TaskState::Review), None, None, true)
+        .await
+        .unwrap();
+    expect(&w, &e, "review", "not yet recorded", false).await;
+}
+
+#[tokio::test]
+async fn an_accepted_failed_attempt_does_not_open_the_gate() {
+    let w = world().await;
+    let t = task(&w, "failed but accepted").await;
+    let a = run_job(&w, &t, 1, AttemptOutcome::Failed).await;
+    w.svc
+        .review_attempt(&w.lead, &t, &a, &review(Verdict::Accept))
+        .await
+        .unwrap();
+    let (s, _, _) = stage_of(&w, &t).await;
+    assert_eq!(s, "review");
+}
+
+// ---- the three reads --------------------------------------------------------
 
 #[tokio::test]
 async fn search_tasks_and_project_brief_carry_the_fields() {
