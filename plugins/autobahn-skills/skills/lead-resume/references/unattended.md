@@ -78,8 +78,8 @@ Promoting is not dispatching: a promoted task is not dispatched in this
 session unless the handoff or one of this session's reviews names it (see
 "May and may not"). Each promotion gets its `log_progress` note saying
 why the task is workable now, and goes into the suspend handoff's "Next
-dispatches" with a worker suggestion; a gated task is listed under
-"Backlog, gated" with its gate named.
+dispatches" with a worker suggestion; every other task checked is listed
+under "Backlog, gated" with its gate named, or as undecided.
 
 ## May and may not
 

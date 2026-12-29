@@ -234,8 +234,9 @@ reviews recorded (task and attempt id), attempt-group selections recorded
 
 ## Backlog, gated
 From the grooming pass (lead-resume, "Groom the backlog"): each `backlog`
-task checked and left parked, with its gate named. Carry the previous
-doc's rows forward while the task is still gated.
+task checked and left parked, with its gate named, or "undecided" with its
+question id or "not asked". Carry the previous doc's rows forward while the
+task is still gated or undecided.
 | Task | Gate | Checked |
 
 ## Next dispatches, in order

@@ -31,13 +31,16 @@ parks the rest with their gate named.
   still stands; per task, a gate checklist (an unmerged dependency
   named in the body or project summary, an owner gate such as spend,
   hardware or the `needs-owner` label (a question or an action), phase
-  ordering, an explicit decision to defer), citing what was checked. An ungated task is promoted
-  with a `log_progress` note saying why it is workable now, then
-  `update_task` with `state: "ready"`, and carried into the suspend
-  handoff's "Next dispatches" with a worker suggestion. A gated task stays
-  parked, listed under "Backlog, gated". At most five promotions or 20
-  tasks checked and three gate questions per session; never a `proposed`
-  task; an undecidable gate goes to the owner instead. The tool table gains `log_progress`.
+  ordering, an explicit decision to defer), citing what was checked. An
+  ungated task is promoted with a `log_progress` note saying why it is
+  workable now, then `update_task` with `state: "ready"`, and carried into
+  the suspend handoff's "Next dispatches" with a worker suggestion. Every
+  other task checked stays parked, listed under "Backlog, gated" with its
+  gate, or as undecided, so the next session continues where this one
+  stopped. At most five promotions or 20 tasks checked (a recorded gate
+  checked again does not count) and three gate questions per session; never
+  a `proposed` task; an undecidable gate goes to the owner instead. The tool
+  table gains `log_progress`.
 - `plugins/autobahn-skills/skills/lead-resume/references/unattended.md`:
   a "Grooming the backlog" section — same checklist, cap and proposed
   exclusion; an ambiguous gate gets an `ask_owner` question instead of a
@@ -98,5 +101,5 @@ parks the rest with their gate named.
 
 `cargo test -p autobahn-client --test skill` compiles the skills in and
 passes (tool table, body under 24,000 bytes — lead-resume's body is
-23,682 — frontmatter, lease/unattended strings). `.autobahn/pre-handoff`
+23,850 — frontmatter, lease/unattended strings). `.autobahn/pre-handoff`
 is clean.

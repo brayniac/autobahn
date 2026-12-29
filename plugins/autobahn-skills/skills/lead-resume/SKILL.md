@@ -333,8 +333,9 @@ job is left to review, groom the backlog before the research inbox (running
 jobs do not hold it up). List it with `search_tasks`: `project`,
 `states: ["backlog"]`, `proposed: false`, `limit: 500` (the default is
 50). Skip a task in the handoff's "Backlog, gated" whose gate still stands:
-check the gate, not the body. Take the rest by priority and check what
-gates each, citing what you checked:
+check the gate, not the body; that does not count toward the 20 below.
+Take the rest by priority and check what gates each, citing what you
+checked:
 
 - a dependency named in the body or the project summary that has not
   merged;
@@ -347,8 +348,10 @@ Promote a task nothing gates: a `log_progress` note saying why it is
 workable now and what was checked, then `update_task` with
 `state: "ready"`. List it in the suspend handoff's "Next dispatches" with
 a worker suggestion. The listing alone does not start the next lead: after
-a clean suspend the client ignores reasons older than the suspend. List a
-gated task in "Backlog, gated" with its gate.
+a clean suspend the client ignores reasons older than the suspend. List
+every other task you checked in "Backlog, gated" with its gate, or as
+"undecided" with its question id or "not asked"; the next session asks
+about the "not asked" ones first.
 
 Stop after five promotions or 20 tasks checked; the next session goes on
 from there. Never promote a `proposed` task: accepting one is
