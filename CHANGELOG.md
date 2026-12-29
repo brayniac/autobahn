@@ -13,6 +13,34 @@ package when that version is new.
   "Off: lead.enabled = false" beside the counts, and sorts after expired
   leases and before quiet projects. `/inbox.json`'s lead rows gain the
   `off` status. A disabled project with no demand still reads "quiet".
+- A client-start or service pass no longer leaves a done role job's token
+  files and tokens until the next pass when the job's `supervisor.lock` is
+  held for a moment. The pass's own earlier steps take that lock, and a child
+  the client forks meanwhile holds a copy until it starts its program; the
+  revocation now tries again for up to 1 s, as the kept-release resume does
+  (AB-3651).
+- autobahn-client: the leads loop's launch preflight also answers Claude
+  Code's first-run prompts in the lead's profile (AB-3709): it seeds
+  `hasCompletedOnboarding: true`, so a new profile shows no theme picker,
+  and `claudeInChromeDefaultEnabled: false`, so a machine with the Claude
+  in Chrome extension shows no "Claude in Chrome extension detected"
+  prompt; an owner's own `true` is kept. `leads check` shows the check. A
+  lead the launch timeout kills while its screen shows a Claude Code
+  selection dialog counts as 3 deaths at once, and the owner is asked on
+  the task "automatic lead for KEY stopped at a prompt the preflight does
+  not know" instead of after three deaths. The prompts and their keys are
+  listed in docs/design.md, "First-run prompts".
+- autobahn-client: `pickup` refuses a task whose live lease the caller's
+  own actor holds in another session (`lease_session_id` is not the
+  caller's session id, and not a dispatched job's), naming that session and
+  its latest progress note. Before, two sessions under one actor token, such
+  as an attended and an unattended lead, each took the other's lease as
+  their own. `take_over: true` claims it anyway and records a progress note
+  saying so; the result's `taken_over_from` names the session. A job's
+  lease is still refused by the server as before (AB-3660).
+- Skills (au 0.4.22): lead-resume, delegate and autobahn read a task lease
+  as held by a session, not an actor, and say when `take_over` is allowed
+  (AB-3660).
 - A lead's dispatch of a group's slot that its scope refuses (AB-3126) no
   longer clears the group's `stopped` marker (AB-3659); the marker is
   cleared only once the slot's scope check passes.

@@ -161,7 +161,8 @@ impl Mux for &FakeMux {
         Ok(self.panes.lock().unwrap()[session].screen.clone())
     }
     fn scrollback(&self, session: &str) -> Result<String> {
-        Ok(format!("scrollback of {session}\n"))
+        let screen = self.panes.lock().unwrap()[session].screen.clone();
+        Ok(format!("scrollback of {session}\n{screen}\n"))
     }
     fn type_line(&self, session: &str, text: &str) -> Result<()> {
         if let Some(p) = self.panes.lock().unwrap().get_mut(session) {
@@ -449,6 +450,7 @@ async fn three_deaths_stop_launches_and_ask_the_owner_whose_answer_is_applied() 
         .set_deaths(&Deaths {
             count: 2,
             next_ms: None,
+            ..Default::default()
         })
         .unwrap();
     launched(&w, &mut lp, &c).await;
@@ -509,6 +511,7 @@ async fn a_disable_answer_disables_the_project_on_this_client() {
     pd.set_deaths(&Deaths {
         count: 3,
         next_ms: None,
+        ..Default::default()
     })
     .unwrap();
     pd.set_asked(Some(&state::Asked {
@@ -562,6 +565,59 @@ async fn a_session_that_never_claims_the_lease_is_killed_as_died_after_3_minutes
             .any(|l| l.contains("did not claim the lead lease"))
     );
     assert_eq!(w.pd("AB").deaths().count, 1);
+}
+
+/// The bottom of the screen of a Claude Code 2.1.358 session at the Chrome
+/// dialog, as `tmux capture-pane` showed it in a fresh profile.
+const CHROME_DIALOG: &str = "\
+  Claude in Chrome extension detected
+  Claude will use your Chrome browser by default — navigating sites, filling forms, and capturing
+  ❯ No, keep browser tools off
+    Yes, use my browser
+  enter to confirm · esc to keep browser tools off
+";
+
+#[tokio::test]
+async fn a_lead_stopped_at_an_unknown_prompt_asks_the_owner_after_one_death() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.mux.with("AB", |p| p.screen = CHROME_DIALOG.into());
+    w.clock.advance(3 * MIN);
+    let did = lp.round(&c).await;
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    assert!(
+        did.iter().any(|l| l.contains("interactive prompt")),
+        "{did:?}"
+    );
+    let d = w.pd("AB").deaths();
+    assert!(d.at_prompt, "{d:?}");
+    assert_eq!(d.count, MAX_DEATHS, "a relaunch would meet the same prompt");
+
+    // The owner is asked at once, with the screen, under its own title.
+    lp.round(&c).await;
+    assert!(
+        w.server.called(
+            "owner_task AB automatic lead for AB stopped at a prompt the preflight does not know"
+        ),
+        "{:?}",
+        w.server.calls()
+    );
+    assert!(w.server.called("ask_owner AB-99 reset"));
+    assert!(
+        !w.server
+            .called("owner_task AB automatic lead for AB keeps dying")
+    );
+    let n = read_notices(w.tmp.path());
+    assert!(
+        n.iter()
+            .any(|n| n.kind == "keeps-dying" && n.message.contains("prompt")),
+        "{n:?}"
+    );
+    w.clock.advance(600 * MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.launches().len(), 1, "no relaunch before the answer");
 }
 
 #[tokio::test]
@@ -1516,6 +1572,14 @@ async fn the_preflight_seeds_repo_trust_before_the_launch() {
     // The record an interactively trusted repo has, written before tmux
     // started the CLI.
     assert_eq!(login.trusted(), Some(true));
+    // And the first-run answers (AB-3709): no theme picker, no Chrome
+    // dialog.
+    let v: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(login.profile().join(".claude.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v["hasCompletedOnboarding"], true);
+    assert_eq!(v["claudeInChromeDefaultEnabled"], false);
     let l = &w.mux.launches()[0];
     let env: HashMap<_, _> = l.env.iter().cloned().collect();
     assert_eq!(env["DISABLE_AUTOUPDATER"], "1");

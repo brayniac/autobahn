@@ -1384,3 +1384,127 @@ mod hygiene;
 
 #[path = "../../../test-support/write_exe.rs"]
 mod write_exe;
+
+fn pickup_as(session: &str, take_over: bool) -> PickupArgs {
+    PickupArgs {
+        task: "WEB-1".into(),
+        session_id: Some(session.into()),
+        take_over,
+        ..Default::default()
+    }
+}
+
+async fn task_detail(s: &Setup) -> Value {
+    s.alice
+        .tracker
+        .call("get_task", json!({ "task": "WEB-1", "detail": "full" }))
+        .await
+        .unwrap()
+}
+
+// AB-3660: two sessions under one actor token (an attended lead and an
+// unattended one) look the same to the server's lease check.
+#[tokio::test]
+async fn pickup_refuses_a_lease_held_by_another_session_of_the_same_actor() {
+    let s = setup().await;
+    s.alice.pickup(pickup_as("sess-a", false)).await.unwrap();
+    s.alice
+        .tracker
+        .call::<Value>(
+            "log_progress",
+            json!({ "task": "WEB-1", "note": "round-2 verification in progress" }),
+        )
+        .await
+        .unwrap();
+    let err = format!(
+        "{:#}",
+        s.alice
+            .pickup(pickup_as("sess-b", false))
+            .await
+            .unwrap_err()
+    );
+    assert!(err.contains("another session, sess-a"), "{err}");
+    assert!(err.contains("round-2 verification in progress"), "{err}");
+    assert!(err.contains("take_over"), "{err}");
+    let t = task_detail(&s).await;
+    assert_eq!(t["task"]["lease_session_id"], "sess-a");
+
+    // The same session picking it up again renews its own lease.
+    s.alice.pickup(pickup_as("sess-a", false)).await.unwrap();
+    // Another actor's lease is still the server's refusal.
+    let err = format!(
+        "{:#}",
+        s.bob.pickup(pickup_as("sess-a", true)).await.unwrap_err()
+    );
+    assert!(err.contains("alice/claude-code"), "{err}");
+    assert!(!err.contains("another session"), "{err}");
+}
+
+#[tokio::test]
+async fn pickup_with_take_over_claims_another_sessions_lease_and_says_so() {
+    let s = setup().await;
+    s.alice.pickup(pickup_as("sess-a", false)).await.unwrap();
+    let p = s.alice.pickup(pickup_as("sess-b", true)).await.unwrap();
+    assert_eq!(p.taken_over_from.as_deref(), Some("sess-a"));
+    assert_eq!(p.task["lease_session_id"], "sess-b");
+    let t = task_detail(&s).await;
+    let notes: Vec<&str> = t["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "progress")
+        .filter_map(|e| e["data"]["note"].as_str())
+        .collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("take_over"), "{}", notes[0]);
+    assert!(notes[0].contains("session sess-a"), "{}", notes[0]);
+    // A take_over with nothing to take records nothing.
+    let p = s.alice.pickup(pickup_as("sess-b", true)).await.unwrap();
+    assert_eq!(p.taken_over_from, None);
+}
+
+// The flows where a lead and a job's supervisor share an actor: the lead
+// picks the task up, dispatch claims it for the job (session = job id), the
+// supervisor renews and releases it, and the lead picks it up to review.
+#[tokio::test]
+async fn a_jobs_supervisor_lease_keeps_working_beside_the_leads_session() {
+    let s = setup().await;
+    let job = "19a2b3c4-100-1-0a1b2c3d";
+    s.alice.pickup(pickup_as("sess-lead", false)).await.unwrap();
+    let claim = json!({ "task": "WEB-1", "agent": { "agent": "claude-code", "session_id": job } });
+    // Dispatch's claim, then the supervisor's renewal.
+    for _ in 0..2 {
+        let c: Value = s
+            .alice
+            .tracker
+            .call("claim_task", claim.clone())
+            .await
+            .unwrap();
+        assert_eq!(c["task"]["lease_session_id"], job);
+    }
+    // While the job holds it, the lead's pickup is the server's job refusal,
+    // take_over or not.
+    for take_over in [false, true] {
+        let err = format!(
+            "{:#}",
+            s.alice
+                .pickup(pickup_as("sess-lead", take_over))
+                .await
+                .unwrap_err()
+        );
+        assert!(err.contains(&format!("held for job {job}")), "{err}");
+        assert!(!err.contains("another session"), "{err}");
+    }
+    s.alice
+        .tracker
+        .call::<Value>(
+            "release_task",
+            json!({ "task": "WEB-1", "state": "review", "note": format!("autobahn job {job}"),
+                    "job": job }),
+        )
+        .await
+        .unwrap();
+    let p = s.alice.pickup(pickup_as("sess-lead", false)).await.unwrap();
+    assert_eq!(p.task["lease_session_id"], "sess-lead");
+    assert_eq!(p.taken_over_from, None);
+}

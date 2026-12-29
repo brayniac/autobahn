@@ -297,6 +297,11 @@ pub struct PickupParams {
     /// `brief` (default): the full latest handoff and the task without its
     /// creator and timestamps. `full`: the claim's task unchanged.
     pub detail: Option<Detail>,
+    /// Claim the task even though another session of your actor holds its
+    /// live lease; pickup refuses that otherwise, naming the session and its
+    /// latest progress note. Pass it only once that session has stopped, or
+    /// is this one before /clear. Records a progress note saying so.
+    pub take_over: Option<bool>,
 }
 
 /// The session id Codex sends with each tool call, in the request's
@@ -799,6 +804,7 @@ impl Mcp {
                 lease_minutes: p.lease_minutes,
                 repo_path: p.repo_path,
                 memory_enabled,
+                take_over: p.take_over.unwrap_or(false),
             })
             .await
             .map(|mut r| {

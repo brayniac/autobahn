@@ -91,6 +91,10 @@ pub struct Ended {
     /// The saved scrollback.
     #[serde(default)]
     pub log: Option<PathBuf>,
+    /// It was killed at an interactive prompt the launch preflight does not
+    /// know (AB-3709).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +126,12 @@ pub struct Deaths {
     /// No launch before this.
     #[serde(default)]
     pub next_ms: Option<i64>,
+    /// The last death was at an interactive prompt the launch preflight
+    /// does not know (AB-3709), which counts as all [`MAX_DEATHS`] at once.
+    ///
+    /// [`MAX_DEATHS`]: super::decide::MAX_DEATHS
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_prompt: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -336,6 +346,7 @@ mod tests {
         p.set_deaths(&Deaths {
             count: 2,
             next_ms: Some(9),
+            ..Default::default()
         })
         .unwrap();
         p.set_disabled(Some("owner")).unwrap();
