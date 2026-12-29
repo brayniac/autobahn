@@ -87,21 +87,23 @@ impl Who {
     }
 
     /// Whether `e` leaves the job's ownership intact. Only an event that
-    /// takes or ends the lease counts against the job: a claim or renewal
-    /// that is not the job's, a release, a completion, a state move by
-    /// `update_task` (the server clears the lease on it), or a
+    /// takes the lease or the task counts against the job: a claim or
+    /// renewal that is not the job's, a release, a completion, a
     /// `handoff_written` (part of a release, or the job's own; [`classify`]
-    /// sorts those out). Any other event on a claimed task — a `progress`
-    /// note or `owner_answer_applied` by another actor, a label or body
-    /// edit, an attempt record — changes neither the lease nor the task's
-    /// state, so it is not read as a loss: whether the lease still names
-    /// the job is decided from the lease events and, before any push, from
-    /// the renewal response's holder and session ([`holds`]; AB-3841).
+    /// sorts those out), or a `task_updated` — with a `state` it clears the
+    /// lease on the server, and without one it is a text or label edit,
+    /// which the server refuses while a live lease stands, so its presence
+    /// means the task was re-scoped after the lease expired or by force.
+    /// Any other event on a claimed task — a `progress` note or
+    /// `owner_answer_applied` by another actor, an attempt record —
+    /// changes neither the lease nor the task, so it is not read as a
+    /// loss: whether the lease still names the job is decided from these
+    /// lease events and, before any push, from the renewal response's
+    /// holder and session ([`holds`]; AB-3841).
     fn allowed(&self, e: &Value) -> bool {
         match e["kind"].as_str() {
             Some("task_claimed" | "lease_renewed") => self.is_claim(e),
-            Some("task_released" | "task_completed" | "handoff_written") => false,
-            Some("task_updated") => e["data"]["state"].is_null(),
+            Some("task_released" | "task_completed" | "handoff_written" | "task_updated") => false,
             Some("lease_expired") => e["actor"].is_null(),
             _ => true,
         }
@@ -670,17 +672,19 @@ mod tests {
     }
 
     #[test]
-    fn state_moves_and_other_sessions_touch() {
+    fn edits_state_moves_and_other_sessions_touch() {
         let w = who(false);
-        // `update_task` with a state clears the lease on the server.
-        let t = task(vec![
-            claim(1, "j"),
-            ev(2, "task_updated", Some("x"), json!({ "state": "blocked" })),
-        ]);
-        assert!(matches!(
-            classify(&t, &w),
-            Class::Touched { event_id: 2, .. }
-        ));
+        // `update_task` with a state clears the lease on the server; one
+        // without a state is a text or label edit, which the server
+        // refuses while a live lease stands, so it means the task was
+        // re-scoped after the lease expired or by force.
+        for data in [json!({ "state": "blocked" }), json!({ "title": "t" })] {
+            let t = task(vec![claim(1, "j"), ev(2, "task_updated", Some("x"), data)]);
+            assert!(matches!(
+                classify(&t, &w),
+                Class::Touched { event_id: 2, .. }
+            ));
+        }
         let t = task(vec![claim(1, "j"), claim(2, "other")]);
         assert!(matches!(
             classify(&t, &w),
@@ -698,9 +702,9 @@ mod tests {
 
     /// AB-3841: another actor's writes on a claimed task that take nothing
     /// from the lease are not a loss: a progress note, an applied owner
-    /// answer, a label, title or body edit.
+    /// answer.
     #[test]
-    fn anothers_progress_answers_and_edits_are_not_a_loss() {
+    fn anothers_progress_and_answers_are_not_a_loss() {
         let w = who(false);
         let t = task(vec![
             claim(1, "j"),
@@ -711,8 +715,6 @@ mod tests {
                 Some("x"),
                 json!({ "question": "WEB-1#q1" }),
             ),
-            ev(4, "task_updated", Some("x"), json!({ "labels": ["l"] })),
-            ev(5, "task_updated", Some("x"), json!({ "title": "t" })),
         ]);
         assert_eq!(classify(&t, &w), Class::Own { swept: false });
     }

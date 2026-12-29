@@ -2043,9 +2043,9 @@ exit 3
         .apply_answer(&s.admin, &q.question.id, "told the worker", None)
         .await
         .unwrap();
-    // A label edit while leased is refused without force
-    // (`update_task`), so the label shape is covered by `lease.rs`'s
-    // unit tests, not here.
+    // A label or body edit while leased is refused by the server without
+    // force, so an edit after the claim still reads as a taking
+    // (`lease.rs`'s unit tests cover it).
     std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
     // Watch the record, not the dispatcher, so the notice below is still
     // reported to this profile (AB-99).

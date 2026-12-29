@@ -7263,17 +7263,18 @@ Definitions, over `get_task`'s `history` (ordered by event `id`,
   id. `dispatch` claims with that session id (stage 1, "The worker's actor
   and the lease check"), and every claim a stage-2 owner makes (S2) uses it
   too. `C0` is the first of them; `Cn` the newest.
-- Allowed events: every event that takes nothing from the lease. Not
-  allowed: a `task_claimed` or `lease_renewed` that is not the job's, a
-  `task_released`, a `task_completed`, a `handoff_written` (part of a
+- Allowed events: every event that takes neither the lease nor the task.
+  Not allowed: a `task_claimed` or `lease_renewed` that is not the job's,
+  a `task_released`, a `task_completed`, a `handoff_written` (part of a
   release, or the job's own; the rules below sort those out), a
-  `task_updated` with a `state` (`update_task` with an explicit state
-  clears the lease, `tasks.rs:409-417`), and a `lease_expired` with an
-  actor. Everything else is allowed: the job's claim events;
-  `lease_expired` with no actor (the sweeper, `tasks.rs:908-914`); and any
-  event that changes neither the lease nor the task's state — a `progress`
-  note or an `owner_answer_applied` by any actor, a `task_updated` without
-  a `state` (title, body, assignee or label edits), `attempt_recorded` and
+  `lease_expired` with an actor, and any `task_updated` — with a `state`
+  it clears the lease (`tasks.rs:409-417`), and without one it is a text
+  or label edit, which the server refuses while a live lease stands, so
+  its presence after the claim means the task was re-scoped after the
+  lease expired or by force. Everything else is allowed: the job's claim
+  events; `lease_expired` with no actor (the sweeper, `tasks.rs:908-914`);
+  and any event that changes neither the lease nor the task — a `progress`
+  note or an `owner_answer_applied` by any actor, `attempt_recorded` and
   `attempt_reviewed`. Until AB-3841 this was a narrow allowlist instead,
   and a lead's normal `log_progress` or `owner_answer_applied` on a
   dispatched task read as a lease loss; whether the lease still names the
@@ -7342,18 +7343,16 @@ claimed from `blocked` stays `blocked` because `claim_task` does not move it
 got there through an event that is not allowed. So no state condition is
 needed; this answers finding 12.
 
-`Touched` covers what takes the lease or the task from the job: a state
-change by `update_task` (the server clears the lease on it), a release,
+`Touched` covers what takes the lease or the task from the job — every
+case the review's finding 2 listed: a state change by `update_task` (the
+server clears the lease on it), an edit of the body, title, assignee or
+labels (possible only once the lease expired, or by force), a release,
 completion or claim by anyone else, and the worker's own actor in another
-session (its claim has another session id). An edit of the body, title,
-assignee or labels, and a `progress` note or applied owner answer by
-another actor, leave the lease in place and are allowed (AB-3841): on the
-first unattended fleet night, a lead's `log_progress` and
-`owner_answer_applied` on dispatched tasks read as lease losses and
-misattributed three workers' unrelated failures. The review's finding 2
-is still answered: its re-claim races are the claim, release and
-state-change events above, and S2 step 3 re-reads the history after the
-claim.
+session (its claim has another session id). A `progress` note or an
+applied owner answer by another actor leaves the lease in place and is
+allowed (AB-3841): on the first unattended fleet night, a lead's
+`log_progress` and `owner_answer_applied` on dispatched tasks read as
+lease losses and misattributed three workers' unrelated failures.
 
 `OwnHandoff` is a `write_handoff` the job made with nothing else after its
 claim: the swept-lease handoff of a stage-1 supervisor whose result it did
@@ -8044,7 +8043,7 @@ that stage 1 answered on main cite the code at 5e4385a.
 | # | Finding | Answer |
 |---|---|---|
 | 1 | Lease ownership: `lease_holder` shows the job's actor until the sweep, so "nobody holds the lease" sent the job's own lease to the side branch | S1: ownership from the history; `Own { swept: false }` covers an expired, unswept lease; rule 2 of the draft is replaced |
-| 2 | Other people's changes: `update_task` with a state, and body or assignee edits, did not stop a re-claim; a same-actor dispatch could race it | S1: any event that takes or ends the lease is `Touched` (AB-3841 narrowed this from every event outside an allowlist, which read a lead's `log_progress` or `owner_answer_applied` as a loss); S2 step 3 re-reads the history after the claim |
+| 2 | Other people's changes: `update_task` with a state, and body or assignee edits, did not stop a re-claim; a same-actor dispatch could race it | S1: any event that takes the lease or the task is `Touched` (AB-3841 narrowed this from every event outside an allowlist, which read a lead's `log_progress` or `owner_answer_applied` as a loss); S2 step 3 re-reads the history after the claim |
 | 3 | `dispatch`'s wait returned only on `queued`, `running` with `exec_ok`, or `done`, so a fast worker that passed through `finishing` or `uploading` timed out the wait and was canceled | Fixed in stage 1: the wait returns the job for every phase except `dispatching`, `starting`, `running` or `stopping` without `exec_ok`, and `recovering` (`dispatch.rs:1346-1359`) |
 | 4 | The slot check matched slot `n` across all workers, so one worker's job starved another worker's queue | Fixed in stage 1: `try_slots` (`supervisor.rs:1990`) skips a state whose `job.worker` differs (`supervisor.rs:2005`, and again under the lock) |
 | 5 | Recovery did not advance its own phase | S8 |
