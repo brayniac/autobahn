@@ -670,7 +670,7 @@ impl Dispatcher {
                 format!("repeating create_group for {} (its file is kept)", f.id)
             })?;
             update(&layout, &f.id, |g| g.stopped = None).await?;
-            return self.dispatch_next(lead, &f.id, warnings).await;
+            return self.dispatch_next(lead, &f.id, warnings, false).await;
         }
         // 1. What refuses a single dispatch, for every worker, before
         // anything is written.
@@ -910,7 +910,7 @@ impl Dispatcher {
         }
         crate::faults::pause("group_after_create").await?;
         // 5.
-        self.dispatch_next(lead, &id, warnings).await
+        self.dispatch_next(lead, &id, warnings, false).await
     }
 
     async fn create_on_server(&self, lead: &Tracker, f: &GroupFile) -> Result<()> {
@@ -995,8 +995,9 @@ impl Dispatcher {
                 format!("repeating create_group for {group} (its file is kept)")
             })?;
         }
-        update(&layout, group, |g| g.stopped = None).await?;
-        self.dispatch_next(lead, group, warnings).await
+        // The stop is cleared by `start_slot`, once the slot's scope check
+        // passes (AB-3659): a refused dispatch leaves it in place.
+        self.dispatch_next(lead, group, warnings, true).await
     }
 
     /// `dispatch(task, group, workers, replaces?)`: add one planned slot
@@ -1148,7 +1149,7 @@ impl Dispatcher {
         })
         .await?;
         crate::faults::pause("group_after_add_slots").await?;
-        self.dispatch_next(lead, group, warnings).await
+        self.dispatch_next(lead, group, warnings, false).await
     }
 
     /// Dispatch the lowest planned slot of `group` and return its view. An
@@ -1161,6 +1162,7 @@ impl Dispatcher {
         lead: &Tracker,
         group: &str,
         warnings: Vec<String>,
+        clear_stop: bool,
     ) -> Result<GroupView> {
         // A dispatch of a slot that was interrupted: its recovery returns
         // the slot to `planned`.
@@ -1180,13 +1182,19 @@ impl Dispatcher {
             .iter()
             .any(|(_, st)| st.phase != Phase::Done);
         if has_claimed && running_here {
+            if clear_stop {
+                update(&self.layout(), group, |g| g.stopped = None).await?;
+            }
             return self.group_view(lead, group, warnings).await;
         }
         let Some(next) = g.next() else {
             bail!("group {group} has no planned slot");
         };
         crate::faults::pause("group_before_start_slot").await?;
-        if let Err(e) = self.start_slot(group, next.slot, &next.worker, false).await {
+        if let Err(e) = self
+            .start_slot(group, next.slot, &next.worker, false, clear_stop)
+            .await
+        {
             if let Some(j) = e.downcast_ref::<Refusal>().and_then(|r| r.job.as_ref())
                 && jobfiles::read_state(&self.layout().ctl(j))
                     .ok()
@@ -1215,6 +1223,7 @@ impl Dispatcher {
         slot: i64,
         worker: &str,
         from_pass: bool,
+        clear_stop: bool,
     ) -> Result<Job> {
         let layout = self.layout();
         let file = read(&layout, group)?.with_context(|| format!("no group file for {group}"))?;
@@ -1228,6 +1237,12 @@ impl Dispatcher {
         // clients that may run the slot.
         if let Some(why) = self.scope_refusal(worker) {
             bail!("slot {slot} ({worker}): {why}");
+        }
+        // The lead's `dispatch(task, group)` clears the resume pass's stop
+        // here, after the scope check and not before it (AB-3659): a
+        // refused slot dispatch leaves a genuine stop marker in place.
+        if clear_stop {
+            update(&layout, group, |g| g.stopped = None).await?;
         }
         let before: Vec<String> = local_jobs(&layout, group)
             .into_iter()
@@ -1781,7 +1796,10 @@ async fn resume_group(
         )));
     }
     crate::faults::pause("group_pass_before_dispatch").await?;
-    match d.start_slot(&f.id, next.slot, &next.worker, true).await {
+    match d
+        .start_slot(&f.id, next.slot, &next.worker, true, false)
+        .await
+    {
         Ok(job) => Ok(Outcome::Dispatched {
             slot: next.slot,
             job: job.id,

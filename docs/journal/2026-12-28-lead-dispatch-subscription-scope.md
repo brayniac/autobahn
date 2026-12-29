@@ -121,6 +121,28 @@ and
   in a shell it starts; the check keeps a well-behaved lead inside the
   rule, as the budget's pause does.
 
+## Review follow-up (AB-3659)
+
+The round-2 review of PR #291 accepted the change with five non-blocking
+gaps, closed in `task/ab-3659`:
+
+- Three tests, each failing with its guard removed:
+  `a_leads_explicit_dispatch_of_a_slot_off_its_subscription_is_refused`
+  (the scope check in `start_slot` removed),
+  `a_refused_explicit_slot_dispatch_keeps_the_stopped_marker` (the clear
+  moved back before the check), and
+  `the_experiment_live_backend_asks_the_dispatchers_scope` (`Live::out_of_scope`
+  returning `None`), all in `crates/autobahn-client/tests/supervisor/groups.rs`.
+- `dispatch_slot` cleared `stopped` before `start_slot` could refuse, so a
+  lead's refused dispatch erased a genuine stop (found by reading, not
+  reproduced). The clear now happens in `start_slot` after the scope check
+  (`clear_stop`), and in `dispatch_next`'s already-running return. A
+  pre-check in `dispatch_slot` was rejected: it would leave the check in
+  `start_slot` reachable only by a config change mid-call, so no test could
+  kill its mutation.
+- `docs/design.md` names the three `env_vars`; `scripts/test-connect-agent`
+  asserts the list from a successful codex run.
+
 ## Vendor terms (checked 2026-12-28)
 
 The rule is deliberate policy, not forced in every cell by the terms:

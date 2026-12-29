@@ -666,6 +666,84 @@ async fn an_unattended_leads_group_off_its_subscription_is_refused_before_it_is_
     wait_done(&attended, &v.jobs[0].id, 60).await;
 }
 
+/// A lead's explicit `dispatch(task, group)` of an existing group's slot
+/// off its subscription is refused by `start_slot`'s own scope check, with
+/// no job made and nothing recorded in the group file (AB-3659). Removing
+/// that check dispatches the slot.
+#[tokio::test]
+async fn a_leads_explicit_dispatch_of_a_slot_off_its_subscription_is_refused() {
+    let s = setup().await;
+    let attended = two_with_b(&s).build(&s);
+    let v = start(&attended, &s).await;
+    wait_done(&attended, &v.jobs[0].id, 60).await;
+    let lead = unattended_on_a(two_with_b(&s)).build(&s);
+    let e = lead
+        .dispatch_slot(&other_tracker(&s), "WEB-1", &v.group)
+        .await
+        .unwrap_err();
+    let m = format!("{e:#}");
+    assert!(
+        m.contains("refused") && m.contains("\"account-b\"") && m.contains("\"account-a\""),
+        "{m}"
+    );
+    let f = groups::read(&layout(&s), &v.group).unwrap().unwrap();
+    assert_eq!(f.stopped, None);
+    assert!(f.errors.is_empty(), "{:?}", f.errors);
+    assert_eq!(slots(&s, &v.group).await[1], slot("planned", 0));
+    assert_eq!(local_job_count(&s), 1);
+}
+
+/// A refused explicit slot dispatch leaves an existing `stopped` marker in
+/// place (AB-3659): the lead's refusal is about the lead, not the group's
+/// stop, so an attended client's pass must still see the stop and the cause
+/// still to be fixed. Clearing `stopped` before the scope check erases it.
+#[tokio::test]
+async fn a_refused_explicit_slot_dispatch_keeps_the_stopped_marker() {
+    let s = setup().await;
+    let attended = two_with_b(&s).build(&s);
+    let v = start(&attended, &s).await;
+    wait_done(&attended, &v.jobs[0].id, 60).await;
+    edit_body(&s).await;
+    let o = pass(&attended, &s).await;
+    assert!(matches!(o, Outcome::Error(_)), "{o:?}");
+    let before = groups::read(&layout(&s), &v.group).unwrap().unwrap();
+    assert!(before.stopped.is_some());
+    let lead = unattended_on_a(two_with_b(&s)).build(&s);
+    lead.dispatch_slot(&other_tracker(&s), "WEB-1", &v.group)
+        .await
+        .unwrap_err();
+    let after = groups::read(&layout(&s), &v.group).unwrap().unwrap();
+    assert_eq!(after.stopped, before.stopped);
+    assert!(matches!(
+        pass(&attended, &s).await,
+        Outcome::NeedsLead(w) if w.contains("stopped")
+    ));
+    assert_eq!(local_job_count(&s), 1);
+}
+
+/// The experiment resume's `Live` backend asks the dispatcher's scope, so
+/// an unattended lead's pass over a parked task whose worker is off its
+/// subscription is out of scope, and an attended one is not (AB-3659).
+/// Making `Live::out_of_scope` return `None` fails the first assertion.
+#[tokio::test]
+async fn the_experiment_live_backend_asks_the_dispatchers_scope() {
+    use autobahn_client::experiment::{Backend, Live};
+    let s = setup().await;
+    let live = |d: Arc<Dispatcher>| Live {
+        tracker: other_tracker(&s),
+        dispatcher: d,
+        worker: "second".into(),
+        repo_dir: s.repo.clone(),
+    };
+    let lead = live(unattended_on_a(two_with_b(&s)).build(&s));
+    let why = lead.out_of_scope().expect("off the lead's subscription");
+    assert!(
+        why.contains("\"account-b\"") && why.contains("\"account-a\""),
+        "{why}"
+    );
+    assert_eq!(live(two_with_b(&s).build(&s)).out_of_scope(), None);
+}
+
 /// The pass runs for another session of the profile and not for another
 /// profile.
 #[tokio::test]
