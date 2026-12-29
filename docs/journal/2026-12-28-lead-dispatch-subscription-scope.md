@@ -1,7 +1,7 @@
 ---
 status: shipped
 opened: 2026-12-28
-updated: 2026-12-28
+updated: 2026-12-29
 task: AB-3126
 branch: task/ab-3126
 prs: []
@@ -142,6 +142,33 @@ gaps, closed in `task/ab-3659`:
   kill its mutation.
 - `docs/design.md` names the three `env_vars`; `scripts/test-connect-agent`
   asserts the list from a successful codex run.
+
+## Review follow-up (AB-3772)
+
+The AB-3659 review (attempt 01a2bee4-30e7) found the same clear-before-check
+bug on a path AB-3659 did not touch: `dispatch_group`'s interrupted-repeat
+path — a repeated `dispatch(task, workers, ...)` with identical arguments
+over an existing group file — cleared `g.stopped` unconditionally and
+returned through `dispatch_next(..., false)`, so a scope-refused repeat
+erased a genuine stop and the next attended pass retried instead of
+stopping. Fixed in `task/ab-3772` the AB-3659 way: the unconditional clear
+is removed and the repeat calls `dispatch_next(..., clear_stop: true)`, so
+`start_slot` clears the stop after its scope check. A pre-check in
+`dispatch_group` was rejected for the same reason as in `dispatch_slot`
+(above); re-recording the stop on refusal was rejected as racy duplicate
+state. Test:
+`a_refused_interrupted_repeat_group_dispatch_keeps_the_stopped_marker`
+(`crates/autobahn-client/tests/supervisor/groups.rs`), checked to fail with
+the guard removed (the clear moved back before `dispatch_next`, which then
+gets `clear_stop: false`).
+
+The same review noted that `dispatch_next`'s already-running early return
+clears `stopped` with no scope check. Judged in the code and left as is: it
+needs a cross-client race (a slot claimed on the server and a job of the
+group still running locally), `dispatch_slot` has had the same exposure
+since AB-3659, and no slot is being started there, so there is no one
+worker to scope-check — sharing the fix needs its own design. Reopen if a
+lead's repeat is seen erasing a stop through that return in practice.
 
 ## Vendor terms (checked 2026-12-28)
 

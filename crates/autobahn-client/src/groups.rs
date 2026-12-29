@@ -669,8 +669,11 @@ impl Dispatcher {
             self.create_on_server(lead, &f).await.with_context(|| {
                 format!("repeating create_group for {} (its file is kept)", f.id)
             })?;
-            update(&layout, &f.id, |g| g.stopped = None).await?;
-            return self.dispatch_next(lead, &f.id, warnings, false).await;
+            // The repeat clears the resume pass's stop in `start_slot`,
+            // after its scope check and not here (AB-3772, the shape of
+            // AB-3659): a scope-refused repeat leaves a genuine stop
+            // marker in place.
+            return self.dispatch_next(lead, &f.id, warnings, true).await;
         }
         // 1. What refuses a single dispatch, for every worker, before
         // anything is written.

@@ -7,6 +7,14 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: a scope-refused interrupted-repeat group dispatch no
+  longer erases the group's `stopped` marker (AB-3772). A repeated
+  `dispatch(task, workers, ...)` with identical arguments cleared the stop
+  before any scope check ran, so when an unattended lead on another
+  subscription repeated an attended client's interrupted dispatch, the
+  refusal left the genuine stop gone and the next attended pass retried
+  instead of stopping. The repeat now clears the stop in `start_slot`,
+  after its scope check, as `dispatch(task, group)` has since AB-3659.
 - autobahn-client: a job's supervisor no longer reads another actor's
   unrelated event on the claimed task — a lead's `log_progress` or an
   `owner_answer_applied` — as a lease loss (AB-3841). On the first
