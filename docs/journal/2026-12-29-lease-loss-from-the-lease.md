@@ -32,13 +32,16 @@ actor's event after the claim read as a loss, whatever the lease said.
 `Who::allowed` inverted: only an event that takes the lease or the task
 counts against the job — a claim or renewal that is not the job's, a
 `task_released`, a `task_completed`, a `handoff_written` (sorted out by
-the release/own-handoff rules), a `lease_expired` with an actor, and any
-`task_updated` (with a `state` the server clears the lease on it,
-`tasks.rs`; without one it is a text or label edit, which the server
-refuses while a live lease stands, so its presence means the task was
-re-scoped after the lease expired or by force). Everything else — a
-`progress` note or `owner_answer_applied` by any actor, attempt events —
-is allowed. The push is still guarded by S2 step 3: the renewal
+the release/own-handoff rules), a `group_abandoned` (the sweep records it
+after `lease_expired`, `sweep_expired_leases` in
+`crates/autobahn-server/src/service/tasks.rs`), a `lease_expired` with an
+actor, and a `task_updated` whose data has a `state`, `reproposed`,
+`title`, `body` or `acceptance` (`RESCOPE` in `lease.rs`). A state or a
+re-proposal clears the lease (`update_task`, `LEASE_CLEARED`); a title,
+body or acceptance edit changes the text the job works from. Everything
+else — a `progress` note or `owner_answer_applied` by any actor, a label,
+priority, assignee, workstream or `blocked_on` edit, attempt events — is
+allowed. The push is still guarded by S2 step 3: the renewal
 response's `lease_holder` and `lease_session_id` (`holds`, AB-3660's
 session-scoped semantics) and the skew margin, so an unknown future
 lease-taking event kind cannot slip a push through on the classification
@@ -48,10 +51,19 @@ findings-table row 2) updated in the same change.
 Tests:
 
 - `lease.rs` unit tests: `anothers_progress_and_answers_are_not_a_loss`
-  (progress and `owner_answer_applied` classify `Own`), and
-  `edits_state_moves_and_other_sessions_touch` (a `task_updated` with or
-  without a state, another session's claim, a `task_completed` still
-  classify `Touched`).
+  (progress and `owner_answer_applied` classify `Own`),
+  `label_and_other_metadata_edits_are_not_a_loss` (labels, priority,
+  assignee, workstream, `blocked_on`, and a forced labels edit, by either
+  actor, classify `Own`), `edits_state_moves_and_other_sessions_touch` (a
+  `task_updated` with a state, `reproposed`, title, body or acceptance,
+  another session's claim, a `task_completed` classify `Touched`),
+  `a_group_abandon_is_a_loss` and `a_lease_expired_with_an_actor_is_a_loss`.
+  Each fails when its key or arm is removed from `Who::allowed`.
+- `tests/supervisor.rs` `a_label_edit_on_the_claimed_task_is_not_a_lease_loss`:
+  a labels-only `update_task` mid-run by the worker's own actor without
+  `force`, then (fresh setup) by another actor with `force`; the job ends
+  `succeeded` with no `lease_lost` and no side branch. Fails when every
+  `task_updated` is a loss, and when a forced edit is.
 - `tests/supervisor.rs`
   `anothers_progress_and_answers_on_the_claimed_task_are_not_a_lease_loss`:
   the fleet-night shapes end to end — another actor's `log_progress` and
@@ -83,21 +95,27 @@ Verification: `cargo test --locked -p autobahn-client`.
   with the new kinds added) would recreate this failure on the next new
   server event kind (`owner_answer_applied` postdates S1's allowlist).
   The backstop is `holds` + the second classify in S2 step 3: a genuine
-  taking always records a claim, release, completion or update, which
-  stay not allowed.
-- `task_updated` without a `state` (body, title, assignee, labels) still
-  reads as a loss. A first draft of this change allowed it, and the S11
-  acceptance tests failed
+  taking always records a claim, release, completion, group abandon or
+  state-moving update, which stay not allowed.
+- A `task_updated` counts as a taking only when its data has a `state`,
+  `reproposed`, `title`, `body` or `acceptance`. A state or re-proposal
+  clears the lease. A title, body or acceptance edit may leave the lease
+  naming the job (`foreign_lease` in `update_task` refuses only a
+  different actor, so any session of the worker's actor edits without
+  `force`), but the job is working from text that has changed, and a late
+  recovery must not push stale work to the task branch: the S11 tests
   (`a_late_recovery_after_a_body_edit_uses_the_side_branch` and the two
-  side-handoff recovery tests): a body edit after the sweep means the
-  task was re-scoped while nobody held it, and a late recovery must not
-  push stale work to the task branch (the review's finding 2). The
-  server refuses text and label edits while a live lease stands
-  (`update_task`'s lease check), so this cannot misfire on a healthy
-  claimed task — the task's "label edit must not trip it" shape can only
-  arise with `force`, which is a deliberate taking. Reopen if a
-  harmless `task_updated` kind appears that the server allows on a
-  leased task.
+  side-handoff recovery tests) failed when a first draft allowed every
+  edit without a state. A label, priority, assignee, workstream or
+  `blocked_on` edit changes neither lease nor scope, and the task asks
+  that a label edit not trip the check. `update_task` also writes
+  `forced_over_lease` (with any of the above) and `declined` (always with
+  a `state`); neither is a key of its own. Reopen if `update_task` gains
+  a field that re-scopes the task.
+- `group_abandoned` is not allowed: the sweep records it after
+  `lease_expired` so that a job that wakes reads the abandon as a lost
+  lease. Allowing it (as a first version of this change did) made such a
+  job retry its claim and report "the lease could not be secured".
 - `handoff_written` stays not allowed: the `Released`/`OwnHandoff` rules
   need to see it, and a foreign handoff after the claim still means
   another owner acted.
@@ -113,9 +131,13 @@ Verification: `cargo test --locked -p autobahn-client`.
   stale holder, and after another session's claim-and-release they show
   nobody; the history is what makes those cases decidable
   (docs/design.md S1's two server facts).
-- Allowing `task_updated` without a `state`: see Decisions (it broke the
-  S11 body-edit acceptance tests, and the server's own lease check
-  already keeps it off claimed tasks).
+- Allowing every `task_updated` without a `state`: see Decisions (it
+  broke the S11 body-edit acceptance tests).
+- Keeping every `task_updated` as a loss because the server refuses such
+  edits while a live lease stands: false. `foreign_lease` refuses only a
+  different actor, and a forced edit without a state leaves holder and
+  session unchanged, so a label edit on a healthy claimed task read as a
+  loss.
 
 ## Left to do
 

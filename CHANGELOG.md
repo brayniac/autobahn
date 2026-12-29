@@ -14,7 +14,9 @@ package when that version is new.
   "the job's lease was lost (event N … follows the job's claim)" line
   while `get_task` still showed the job's own lease. Only an event that
   takes the lease or the task (another session's claim or renewal, a
-  release, a completion, a handoff, any `update_task` edit) counts now;
+  release, a completion, a handoff, a group abandon, an `update_task` that
+  changes the state or the title, body or acceptance) counts now; a label,
+  priority, assignee or workstream edit does not;
   whether the lease still names the job is checked on the renewal
   response's holder and session before any push, as before. A genuine
   loss — the lease expires and another session claims (AB-3660's

@@ -7249,8 +7249,8 @@ draft's re-claim condition, give wrong answers:
   worker's actor as holder. The draft's re-claim required "no
   `lease_holder`" and so sent that case to the side branch although the
   lease was the job's own.
-- `update_task` with an explicit state clears the lease
-  (`tasks.rs:409-417`) and records `task_updated`; edits of the body,
+- `update_task` with an explicit state clears the lease (`update_task`
+  appends `LEASE_CLEARED`) and records `task_updated`; edits of the body,
   title, assignee or labels record `task_updated` without a `state` key
   (`tasks.rs:465-471`). The stage-1 check counts only the first kind; a
   re-claim decided by it would follow a person who rewrote the task body.
@@ -7267,19 +7267,25 @@ Definitions, over `get_task`'s `history` (ordered by event `id`,
   Not allowed: a `task_claimed` or `lease_renewed` that is not the job's,
   a `task_released`, a `task_completed`, a `handoff_written` (part of a
   release, or the job's own; the rules below sort those out), a
-  `lease_expired` with an actor, and any `task_updated` — with a `state`
-  it clears the lease (`tasks.rs:409-417`), and without one it is a text
-  or label edit, which the server refuses while a live lease stands, so
-  its presence after the claim means the task was re-scoped after the
-  lease expired or by force. Everything else is allowed: the job's claim
-  events; `lease_expired` with no actor (the sweeper, `tasks.rs:908-914`);
-  and any event that changes neither the lease nor the task — a `progress`
-  note or an `owner_answer_applied` by any actor, `attempt_recorded` and
-  `attempt_reviewed`. Until AB-3841 this was a narrow allowlist instead,
-  and a lead's normal `log_progress` or `owner_answer_applied` on a
-  dispatched task read as a lease loss; whether the lease still names the
-  job is decided from the lease events here and from the renewal
-  response's holder and session before any push (S2 step 3).
+  `group_abandoned` (the sweeper records it after `lease_expired`, so a
+  job that wakes reads the abandon as a lost lease), a `lease_expired`
+  with an actor, and a `task_updated` that re-scopes the task: one whose
+  `data` has a `state` or `reproposed` (`update_task` clears the lease
+  with `LEASE_CLEARED`), or a `title`, `body` or `acceptance`. A text
+  edit may leave the lease naming the job — `update_task`'s
+  `foreign_lease` refuses only a different actor, so any session of the
+  worker's actor edits without `force` — but the job is working from text
+  that has changed. Everything else is allowed: the job's claim events;
+  `lease_expired` with no actor (the sweeper, `tasks.rs:908-914`); and any
+  event that changes neither the lease nor the task's scope — a
+  `progress` note or an `owner_answer_applied` by any actor, a
+  `task_updated` of labels, priority, assignee, workstream or
+  `blocked_on` only, `attempt_recorded` and `attempt_reviewed`. Until
+  AB-3841 this was a narrow allowlist instead, and a lead's normal
+  `log_progress` or `owner_answer_applied` on a dispatched task read as a
+  lease loss; whether the lease still names the job is decided from the
+  lease events here and from the renewal response's holder and session
+  before any push (S2 step 3).
 - The job's own release: a `task_released` by `worker_actor` whose
   `data.note` starts with `autobahn job <id>`. Stage 2 passes that note on
   every `release_task` a job makes (`finish`, the fallback release, the
@@ -7345,12 +7351,13 @@ needed; this answers finding 12.
 
 `Touched` covers what takes the lease or the task from the job — every
 case the review's finding 2 listed: a state change by `update_task` (the
-server clears the lease on it), an edit of the body, title, assignee or
-labels (possible only once the lease expired, or by force), a release,
+server clears the lease on it) or a re-proposal, an edit of the body,
+title or acceptance (the job's text changed), a group abandon, a release,
 completion or claim by anyone else, and the worker's own actor in another
 session (its claim has another session id). A `progress` note or an
 applied owner answer by another actor leaves the lease in place and is
-allowed (AB-3841): on the first unattended fleet night, a lead's
+allowed, as is a label, priority, assignee, workstream or `blocked_on`
+edit (AB-3841): on the first unattended fleet night, a lead's
 `log_progress` and `owner_answer_applied` on dispatched tasks read as
 lease losses and misattributed three workers' unrelated failures.
 
