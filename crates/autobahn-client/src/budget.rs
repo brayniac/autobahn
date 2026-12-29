@@ -301,6 +301,18 @@ impl Budget {
                 source: None,
             };
         }
+        // Only claude has a usage reader (AB-3041); the parse refuses a
+        // share between 0 and 1 for another vendor, and this guards a built
+        // `Config`. Its login is never read as a Claude one.
+        if sub.vendor() != crate::config::DEFAULT_VENDOR {
+            return Standing::Unknown {
+                message: format!(
+                    "subscription {name} is of vendor {:?}, which has no usage reader; set \
+                     its automatic_share to 1 or 0",
+                    sub.vendor()
+                ),
+            };
+        }
         let r = match self.reading(name, sub, now_ms).await {
             Ok(r) => r,
             Err(e) => {
@@ -421,6 +433,10 @@ async fn fetch(
     keychain: Option<&KeychainFn>,
     now_ms: i64,
 ) -> Result<Reading> {
+    // A Claude login is never read for another vendor (AB-3041).
+    if sub.vendor() != crate::config::DEFAULT_VENDOR {
+        bail!("vendor {:?} has no usage reader", sub.vendor());
+    }
     let (token, source) = token_for(
         sub,
         std::env::var_os("CLAUDE_CONFIG_DIR"),
@@ -1242,6 +1258,36 @@ mod tests {
                 service: service.into()
             }
         );
+    }
+
+    /// AB-3041: a subscription of another vendor has no usage reader. Its
+    /// stated share decides (1 never gates, 0 pauses); any other share is
+    /// unknown, and nothing reads a Claude login for it — the real budget,
+    /// no fake reading, with a credentials file that would serve a token.
+    #[tokio::test]
+    async fn another_vendor_is_never_metered_with_a_claude_login() {
+        let tmp = tempfile::tempdir().unwrap();
+        creds_file(tmp.path(), &item("fake-claude-token"));
+        let agy = |share: f64| SubscriptionConfig {
+            vendor: Some("agy".into()),
+            automatic_share: Some(share),
+            credentials: Some(tmp.path().join(".credentials.json")),
+            usage_url: Some("http://127.0.0.1:9/usage".into()),
+            ..Default::default()
+        };
+        let b = Budget::with_keychain(None);
+        assert_eq!(b.standing("g", &agy(1.0), NOW).await, Standing::Unlimited);
+        assert!(matches!(
+            b.standing("g", &agy(0.0), NOW).await,
+            Standing::Over { case: Over::Spent, .. }
+        ));
+        let st = b.standing("g", &agy(0.5), NOW).await;
+        assert!(
+            matches!(&st, Standing::Unknown { message } if message.contains("no usage reader")),
+            "{st:?}"
+        );
+        let e = fetch(&agy(0.5), None, NOW).await.unwrap_err().to_string();
+        assert!(e.contains("no usage reader"), "{e}");
     }
 
     /// An existing file wins and the keychain is not asked; with no

@@ -213,11 +213,17 @@ pub enum Pacing {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SubscriptionConfig {
-    /// The vendor whose CLI this subscription signs in: `"claude"`
-    /// (default), `"agy"`, or another CLI's program name, as the first word
-    /// of a `[leads.projects]` command names it. Lead-launch routing
-    /// (AB-3041) picks only among subscriptions of the lead command's own
-    /// vendor, so one vendor's spent quota never pauses another's leads.
+    /// The vendor whose CLI this subscription signs in: `"claude"`,
+    /// `"agy"`, or another CLI's program name, as the first word of a
+    /// `[leads.projects]` command names it. Lead-launch routing (AB-3041)
+    /// picks a subscription with an explicit `vendor` only for a lead
+    /// command of that vendor, so one vendor's spent quota never pauses
+    /// another's leads; an entry without it applies to every lead command,
+    /// as the singular `[leads] subscription` always does. Unset reads as
+    /// `"claude"` for the profile variable and the usage reading. Only
+    /// claude has a usage reader: a subscription of another vendor must set
+    /// `automatic_share` to 1 (never gated) or 0 (paused), and never reads
+    /// a Claude login.
     pub vendor: Option<String>,
     /// The CLI profile directory of this subscription's login, which a lead
     /// launched under it runs with (`CLAUDE_CONFIG_DIR` for a claude lead;
@@ -293,8 +299,12 @@ impl SubscriptionConfig {
 
     /// The OAuth credentials file the usage reading's token comes from:
     /// `credentials`, else `<profile>/.credentials.json` when `profile` is
-    /// set, else `None` (the process environment decides).
+    /// set, else `None` (the process environment decides). Always `None`
+    /// for a vendor other than claude, whose login is not a Claude one.
     pub fn credentials_file(&self) -> Option<PathBuf> {
+        if self.vendor() != DEFAULT_VENDOR {
+            return None;
+        }
         self.credentials
             .clone()
             .or_else(|| self.profile.as_ref().map(|p| p.join(".credentials.json")))
@@ -1467,6 +1477,31 @@ impl Config {
             if let Some(url) = &s.usage_url {
                 check_token_url(url, &format!("subscriptions.{name}: usage_url"))?;
             }
+            // Only claude has a usage reader (AB-3041): another vendor's
+            // subscription states its standing outright, and never names a
+            // Claude login to read.
+            if s.vendor() != DEFAULT_VENDOR {
+                let v = s.vendor();
+                if !matches!(s.automatic_share, Some(x) if x == 0.0 || x == 1.0) {
+                    bail!(
+                        "subscriptions.{name}: vendor {v:?} has no usage reader, so its \
+                         budget cannot be gated; set automatic_share = 1 (never paused) or \
+                         0 (paused)"
+                    );
+                }
+                for (key, set) in [
+                    ("credentials", s.credentials.is_some()),
+                    ("keychain_service", s.keychain_service.is_some()),
+                    ("usage_url", s.usage_url.is_some()),
+                ] {
+                    if set {
+                        bail!(
+                            "subscriptions.{name}: {key} reads a Claude login, which vendor \
+                             {v:?} does not have"
+                        );
+                    }
+                }
+            }
             if s.profile_env.is_some() && s.profile.is_none() {
                 bail!("subscriptions.{name}: profile_env without profile has nothing to point at");
             }
@@ -2113,15 +2148,36 @@ mod tests {
              [leads]\nsubscriptions = [\"a\", \"b\"]\n");
         assert!(e.contains("\"b\", which has no profile"), "{e}");
         // Another vendor has no known profile variable.
-        let e = err("[subscriptions.g]\nvendor = \"agy\"\nprofile = \"/p\"\n");
+        let e = err(
+            "[subscriptions.g]\nvendor = \"agy\"\nautomatic_share = 1\nprofile = \"/p\"\n",
+        );
         assert!(e.contains("profile_env"), "{e}");
         let g = &parse(
-            "[subscriptions.g]\nvendor = \"agy\"\nprofile = \"/p\"\n\
+            "[subscriptions.g]\nvendor = \"agy\"\nautomatic_share = 1\nprofile = \"/p\"\n\
              profile_env = \"AGY_HOME\"\n",
         )
         .unwrap()
         .subscriptions["g"];
         assert_eq!(g.profile_env(), Some("AGY_HOME"));
+        // It never names a Claude login.
+        assert_eq!(g.credentials_file(), None);
+        // Another vendor has no usage reader: its standing is stated
+        // outright, and no key that reads a Claude login is accepted.
+        let e = err("[subscriptions.g]\nvendor = \"agy\"\n");
+        assert!(e.contains("no usage reader"), "{e}");
+        let e = err("[subscriptions.g]\nvendor = \"agy\"\nautomatic_share = 0.5\n");
+        assert!(e.contains("no usage reader"), "{e}");
+        parse("[subscriptions.g]\nvendor = \"agy\"\nautomatic_share = 0\n").unwrap();
+        for key in [
+            "credentials = \"/c.json\"",
+            "keychain_service = \"k\"",
+            "usage_url = \"https://u.example/\"",
+        ] {
+            let e = err(&format!(
+                "[subscriptions.g]\nvendor = \"agy\"\nautomatic_share = 1\n{key}\n"
+            ));
+            assert!(e.contains("reads a Claude login"), "{e}");
+        }
         let e = err("[subscriptions.a]\nprofile_env = \"X\"\n");
         assert!(e.contains("profile_env without profile"), "{e}");
     }

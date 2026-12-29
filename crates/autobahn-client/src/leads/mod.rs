@@ -430,33 +430,39 @@ fn vendor_of(command: &[String]) -> String {
     }
 }
 
-/// Which of the `[leads]` subscriptions of `vendor` a launch runs under
-/// now (AB-3041): [`crate::pools::choose`] over their standings — an open
-/// burn window first, then the soonest reset; a spent or unknown one falls
-/// through. Vendors are independent: another vendor's standings never
-/// enter.
-fn route_for(
-    standings: &[(
-        String,
-        &crate::config::SubscriptionConfig,
-        crate::budget::Standing,
-    )],
-    vendor: &str,
-) -> Route {
-    let candidates: Vec<_> = standings
+/// One `[leads]` subscription's standing this round, for [`route_for`].
+struct LeadPool<'a> {
+    name: String,
+    sub: &'a crate::config::SubscriptionConfig,
+    standing: crate::budget::Standing,
+    /// It applies to every lead command, whatever its vendor: the singular
+    /// `[leads] subscription` (as before AB-3041), or an entry of the list
+    /// with no explicit `vendor`.
+    any_vendor: bool,
+}
+
+/// Which of the `[leads]` subscriptions a launch of a `vendor` command runs
+/// under now (AB-3041): [`crate::pools::choose`] over the standings of
+/// those whose explicit `vendor` is the command's, and those that apply to
+/// every command ([`LeadPool::any_vendor`]) — an open burn window first,
+/// then the soonest reset; a spent or unknown one falls through. A
+/// subscription of another explicit vendor never enters, so its spent
+/// quota never pauses this lead.
+fn route_for(standings: &[LeadPool<'_>], vendor: &str) -> Route {
+    let candidates: Vec<&LeadPool<'_>> = standings
         .iter()
-        .filter(|(_, sub, _)| sub.vendor() == vendor)
+        .filter(|p| p.any_vendor || p.sub.vendor.as_deref() == Some(vendor))
         .collect();
     if candidates.is_empty() {
         return Route::None;
     }
     let pools: Vec<crate::pools::Pool> = candidates
         .iter()
-        .map(|(name, _, standing)| crate::pools::Pool::of_standing(name, standing))
+        .map(|p| crate::pools::Pool::of_standing(&p.name, &p.standing))
         .collect();
     match crate::pools::choose(&pools) {
         Ok(c) => {
-            let (name, sub, _) = candidates[c.index];
+            let LeadPool { name, sub, .. } = candidates[c.index];
             Route::Chosen(Chosen {
                 name: name.clone(),
                 profile: sub.profile.clone(),
@@ -677,15 +683,17 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         // With several subscriptions, the launch runs under the one whose
         // window resets soonest, preferring an open burn window; a spent
         // one falls through (AB-3041, [`route_for`]).
-        let mut standings: Vec<(
-            String,
-            &crate::config::SubscriptionConfig,
-            crate::budget::Standing,
-        )> = Vec::new();
+        let mut standings: Vec<LeadPool<'_>> = Vec::new();
+        let singular = cfg.leads.subscriptions.is_empty();
         for (name, sub) in cfg.lead_subscriptions() {
             let standing = self.budget.standing(name, sub, now).await;
             record_budget(&self.state_dir, name, &standing, now);
-            standings.push((name.to_string(), sub, standing));
+            standings.push(LeadPool {
+                name: name.to_string(),
+                sub,
+                standing,
+                any_vendor: singular || sub.vendor.is_none(),
+            });
         }
         let mut routes: HashMap<String, Route> = HashMap::new();
 

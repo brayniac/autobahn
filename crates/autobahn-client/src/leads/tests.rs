@@ -1229,11 +1229,10 @@ async fn vendors_route_independently() {
     let c = cfg("[leads]\nenabled = true\nsubscriptions = [\"a\", \"g\"]\n\
          [leads.projects.AB]\nrepo = \"/src/ab\"\n\
          [leads.projects.AG]\nrepo = \"/src/ag\"\ncommand = [\"agy\"]\n\
-         [subscriptions.a]\nprofile = \"/profiles/a\"\n\
-         [subscriptions.g]\nvendor = \"agy\"\nprofile = \"/profiles/g\"\n\
-         profile_env = \"AGY_HOME\"\n");
+         [subscriptions.a]\nvendor = \"claude\"\nprofile = \"/profiles/a\"\n\
+         [subscriptions.g]\nvendor = \"agy\"\nautomatic_share = 1\n\
+         profile = \"/profiles/g\"\nprofile_env = \"AGY_HOME\"\n");
     set_sub_usage(&usages, "a", 60.0, Some(w.clock.now() + WEEK / 2));
-    set_sub_usage(&usages, "g", 10.0, Some(w.clock.now() + WEEK / 2));
     w.demand("AB", 20 * MIN);
     w.demand("AG", 20 * MIN);
     lp.round(&c).await;
@@ -1245,6 +1244,39 @@ async fn vendors_route_independently() {
     assert_eq!(env["AUTOBAHN_LEAD_SUBSCRIPTION"], "g");
     assert_eq!(env["AGY_HOME"], "/profiles/g");
     assert!(!env.contains_key("CLAUDE_CONFIG_DIR"), "{env:?}");
+}
+
+/// AB-3041: the singular `[leads] subscription` gates every lead command,
+/// as before routing, not only one named `claude`: a wrapper script's
+/// lead at 100% of the weekly limit does not launch. An entry of the list
+/// with no explicit vendor does the same.
+#[tokio::test]
+async fn a_subscription_without_a_vendor_gates_every_lead_command() {
+    let wrapped = |c: &str| {
+        c.replace(
+            "[leads.projects.AB]\nrepo = \"/src/ab\"\n",
+            "[leads.projects.AB]\nrepo = \"/src/ab\"\ncommand = [\"/opt/claude-lead\"]\n",
+        )
+    };
+    for text in [
+        wrapped(AB_BUDGET),
+        wrapped(&AB_BUDGET.replace(
+            "subscription = \"anthropic\"",
+            "subscriptions = [\"anthropic\"]",
+        )),
+    ] {
+        let w = World::new();
+        let mut lp = w.lp();
+        let reading = serve_usage(&mut lp);
+        set_usage(&reading, 100.0, Some(w.clock.now() + WEEK / 2));
+        let c = cfg(&text);
+        w.demand("AB", 20 * MIN);
+        for _ in 0..3 {
+            lp.round(&c).await;
+            w.clock.advance(MIN);
+        }
+        assert!(!w.mux.exists("AB"), "{text}");
+    }
 }
 
 #[tokio::test]
