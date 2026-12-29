@@ -23,6 +23,9 @@ pub struct Launch {
     pub session: String,
     pub dir: PathBuf,
     pub env: Vec<(String, String)>,
+    /// Variables removed from the command's environment, whatever the
+    /// tmux server's own environment holds (AB-4113).
+    pub unset: Vec<String>,
     pub argv: Vec<String>,
 }
 
@@ -160,6 +163,16 @@ impl Mux for Tmux {
             c.arg("-e").arg(format!("{k}={v}"));
         }
         c.arg("--");
+        // `-e` can only set a variable: an empty value is still set, and
+        // left out, the server's own value is inherited. `env -u` removes
+        // it for the command.
+        if !l.unset.is_empty() {
+            c.arg("env");
+            for v in &l.unset {
+                c.arg("-u").arg(v);
+            }
+            c.arg("--");
+        }
         c.args(&l.argv);
         let out = c
             .output()
