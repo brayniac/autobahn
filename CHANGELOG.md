@@ -20,11 +20,12 @@ package when that version is new.
   its answers, context folded, through the same answer path — never
   "answer by editing the task"; a task with both shows each once. A
   labelled task with no open question shows only as a "needs conversion"
-  count: lead hygiene debt, not something the owner reads. `/inbox.json`'s
-  `waiting` rows are now open actions (`id`, `anchor`, `reference`,
-  `project`, `title`, `action`, `context_html`, `options`,
-  `recommendation`, `allow_other`, `asked_by`, `asked`, `asked_age`,
-  `client_applied`). The overview badge counts open questions per kind ("1
+  count: lead hygiene debt, not something the owner reads. `/inbox.json`
+  drops `unstructured` and adds `waiting`, the open actions (`id`,
+  `anchor`, `reference`, `project`, `title`, `action`, `context_html`,
+  `options`, `recommendation`, `allow_other`, `asked_by`, `asked`,
+  `asked_age`, `client_applied`), and `needs_conversion`, the count of
+  open labelled tasks with no open question. The overview badge counts open questions per kind ("1
   owner decision, 1 owner action" under "Needs you", whatever state the
   task is in) and labelled tasks without one as the lead's ("1 to convert"
   under "With lead"), matching the inbox instead of the bare label.
@@ -32,7 +33,10 @@ package when that version is new.
   action (`applied_by: "client"`, explicit done/wont options so an older
   server without `kind` files a decision with the same answers), applies
   an answer with a note saying it keeps checking, and withdraws an open
-  one when a later check passes and it closes the task. The lead skills
+  one when a later check passes and it closes the task. A failed ask, a
+  `done` while the login still fails, and a task held by an older client's
+  state file are asked again on the same task the next round; a `wont` is
+  not asked again. The lead skills
   (delegate, lead-resume, lead-suspend, research) state the contract in a
   sentence and point at "Owner questions" in lead-resume's
   `references/unattended.md`: a decision is `ask_owner`, an owner action

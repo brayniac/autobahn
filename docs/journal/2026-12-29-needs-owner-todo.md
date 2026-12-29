@@ -65,7 +65,12 @@ label contract explicit in the lead skills.
   saying it keeps checking, and withdraws an open question when a later
   check passes and it closes the task
   (`state::CredentialsTask.question`, serde-defaulted for old state
-  files).
+  files). A held task with no question (the ask failed after the task
+  was opened, the owner answered `done` while the login still fails, or
+  the state file is from a client before actions) is asked on again the
+  next round, on the same task; a `wont` keeps its question and is not
+  asked again (the second T2 review found the first two cases left only
+  the needs-conversion count while no lead launched).
 - The skills contract lives once, in "Owner questions" of
   `plugins/autobahn-skills/skills/lead-resume/references/unattended.md`;
   delegate, lead-resume, lead-suspend and research state the rule in a
@@ -94,7 +99,21 @@ label contract explicit in the lead skills.
 
 ## Left to do
 
-Nothing.
+Known gaps, left on purpose:
+
+- If `withdraw_question` fails while the credentials task closes, the
+  action stays open on a done task: `open_questions` does not filter by
+  task state, so it stays under "Waiting on you" until the owner ticks it
+  off. The withdrawal also refuses for an applied question, so the client
+  cannot tell a real failure from that and keep the task open. Reopen if
+  such leftovers are seen.
+- `ActionRow` (`web/src/lib/ActionRow.svelte`) shows no option `detail`:
+  the default done/wont options and the client's credentials action have
+  none. Reopen when an asker gives actions options with details.
+- A lead session that is attended clears an open question the owner
+  answered in the session with `withdraw_question` or has the owner tick
+  it off (lead-resume step 2 and "Owner questions"); nothing does that by
+  itself.
 
 ## How to verify
 
@@ -102,8 +121,12 @@ Nothing.
 rule: `inbox_shows_owner_questions` and `inbox_waiting_lists_open_actions`
 in `crates/autobahn-server/tests/web.rs`; the badge:
 `overview_badges_name_the_rule_behind_them`; the kind and defaults:
+`an_action_is_one_line_with_the_default_answers` in
 `crates/autobahn-server/tests/owner_questions.rs`; the client:
-`crates/autobahn-client/src/leads/tests.rs`, credentials tests; the
+`crates/autobahn-client/src/leads/tests.rs`, credentials tests
+(`a_failed_credentials_ask_is_retried_on_the_same_task`,
+`a_credentials_task_from_an_older_client_is_asked_on`), and
+`ask_owner_sends_the_kind` in `leads/server.rs`; the
 contract: `the_skills_state_the_needs_owner_contract` in
 `crates/autobahn-client/tests/skill.rs`); `bash scripts/ci-web.sh`
 (`web/test/inbox.test.ts` "Inbox owner to-dos", `web/test/questions.test.ts`
