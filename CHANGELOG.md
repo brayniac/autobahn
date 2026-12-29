@@ -7,6 +7,20 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: a job's supervisor no longer reads another actor's
+  unrelated event on the claimed task — a lead's `log_progress` or an
+  `owner_answer_applied` — as a lease loss (AB-3841). On the first
+  unattended fleet night, three workers' failure reports led with a bogus
+  "the job's lease was lost (event N … follows the job's claim)" line
+  while `get_task` still showed the job's own lease. Only an event that
+  takes the lease or the task (another session's claim or renewal, a
+  release, a completion, a handoff, a group abandon, an `update_task` that
+  changes the state or the title, body or acceptance) counts now; a label,
+  priority, assignee, workstream or `blocked_on` edit does not. Whether the
+  lease still names the job is checked on the renewal response's holder and
+  session before any push, as before. A genuine loss — the lease expires and
+  another session claims (AB-3660's session-scoped semantics), or the task
+  is re-scoped meanwhile — is still reported.
 - The web lead status page says when `lead.enabled = false` suppresses
   demand (AB-3756). Such a project showed "quiet" beside nonzero demand
   counts, with nothing naming the setting; its row now reads
