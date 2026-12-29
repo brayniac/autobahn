@@ -21,8 +21,9 @@ AB-3818 asks the client to refuse the exit until the doc exists, and the
 skills to say so.
 
 The task was reported from an incident that the session transcripts and
-the service journal did not bear out: the leads involved had suspended
-and named their doc, and no lead is known to have released without one.
+the service journal did not bear out: every lead that released its lease
+had suspended and named its doc, and one other session died without
+releasing. No lead is known to have released without a doc.
 This change is hardening, not the fix of an observed failure.
 
 ## What shipped
@@ -108,7 +109,8 @@ review-fix commit after them on this branch.
 
 ## Verification
 
-- `cargo test --locked -p autobahn-client --lib leads`, among them
+- `cargo test --locked -p autobahn-client --lib leads::`: 86 passed, among
+  them
   `a_release_with_no_suspend_handoff_is_nudged_not_exited_and_exits_once_the_doc_exists`,
   `a_nudged_lead_that_never_writes_the_doc_is_killed_after_the_grace`
   (the kill line names `handoffs/lead-*`),
@@ -120,7 +122,12 @@ review-fix commit after them on this branch.
   `a_nudged_leads_own_dispatches_do_not_launch_another_lead` and
   `the_leads_listing_shows_a_nudged_session`. Each of the review-fix
   tests was seen to fail with its fix reverted.
-- `cargo test --locked -p autobahn-client`: full suite.
+- `cargo test --locked --no-fail-fast -p autobahn-client` on a heavily
+  loaded machine: two tests outside this change failed.
+  `a_dispatched_worker_gets_no_notices_and_consumes_none` passed when run
+  alone; `a_process_that_exits_after_the_last_scan_is_not_reported_left_running`
+  also failed alone, and can count processes of other checkouts' test runs
+  (AB-3757).
 
 ## Left to do
 
