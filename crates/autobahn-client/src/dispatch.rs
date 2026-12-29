@@ -576,7 +576,9 @@ async fn dead_lease(tracker: &Tracker, task: &str, t: &Value) -> Result<Option<D
     else {
         return Ok(None);
     };
-    let attempts: Value = tracker.call("list_attempts", json!({ "task": task })).await?;
+    let attempts: Value = tracker
+        .call("list_attempts", json!({ "task": task }))
+        .await?;
     // Newest first; the job's newest attempt decides.
     let newest = attempts["items"]
         .as_array()

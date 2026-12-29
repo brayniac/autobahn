@@ -8414,8 +8414,9 @@ async fn stage_dead_lease(s: &Setup, job: &str) -> String {
             &s.admin,
             "WEB-1",
             &autobahn_server::model::NewHandoff {
-                body: "## Goal\nCreate feature.txt.\n## Left to do\nfinish the failure handoff work\n"
-                    .into(),
+                body:
+                    "## Goal\nCreate feature.txt.\n## Left to do\nfinish the failure handoff work\n"
+                        .into(),
                 code: None,
                 agent: Some(dead_job_agent(job)),
             },
@@ -8454,8 +8455,7 @@ async fn a_dispatch_breaks_the_lease_of_a_job_with_a_failed_attempt() {
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 
     // The new job ran from the failure handoff.
-    let prompt =
-        std::fs::read_to_string(job.log.parent().unwrap().join("prompt.txt")).unwrap();
+    let prompt = std::fs::read_to_string(job.log.parent().unwrap().join("prompt.txt")).unwrap();
     assert!(
         prompt.contains("finish the failure handoff work"),
         "{prompt}"
@@ -8536,10 +8536,7 @@ async fn concurrent_dispatches_break_a_dead_lease_exactly_once() {
         (_, Err(e)) => e,
         _ => unreachable!(),
     };
-    assert!(
-        format!("{err:#}").contains("already has a"),
-        "{err:#}"
-    );
+    assert!(format!("{err:#}").contains("already has a"), "{err:#}");
     let detail = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
     assert_eq!(
         detail
