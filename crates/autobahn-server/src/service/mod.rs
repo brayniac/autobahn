@@ -28,6 +28,7 @@ pub mod questions;
 pub mod roles;
 pub mod scorecard;
 mod selections;
+pub mod stage;
 mod tasks;
 mod training;
 mod workstreams;

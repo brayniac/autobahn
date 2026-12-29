@@ -98,6 +98,14 @@ pub struct TaskBrief {
     pub blocked_on: Option<String>,
     /// True while the task waits for a trusted actor's accept_task.
     pub proposed: bool,
+    /// The derived SDLC stage (docs/pipeline.md), when the read derives it;
+    /// see the same field on the full task. Without the detail, for size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// Whether the owner must act: an open owner question, or an open task
+    /// labelled needs-owner. Set with `stage`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_owner: Option<bool>,
     /// The first 200 characters of the body.
     pub excerpt: String,
 }
@@ -117,6 +125,8 @@ impl From<Task> for TaskBrief {
             lease_holder: t.lease_holder,
             blocked_on: t.blocked_on,
             proposed: t.proposed,
+            stage: t.stage,
+            needs_owner: t.needs_owner,
         }
     }
 }
