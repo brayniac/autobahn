@@ -203,7 +203,7 @@ pub fn list(cfg: &Config, sd: &Path, now_ms: i64) -> String {
                         .unwrap_or_default(),
                     c.suspend_nudge_ms
                         .map(|t| format!(
-                            ", released its lease with no suspend handoff, nudged at {}",
+                            ", released its lease with no handoffs/lead-* doc written, nudged to suspend at {}",
                             rfc3339(t)
                         ))
                         .unwrap_or_default(),

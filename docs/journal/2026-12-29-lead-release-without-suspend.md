@@ -10,23 +10,25 @@ prs: []
 
 ## Goal
 
-On the first unattended fleet night (2026-12-29), seven first-wave leads
-called `release_lead` and were exited by the client ("typed /exit after
-the lead released its lease" in the service journal, 01:43-01:55) without
-running lead-suspend: no `handoffs/lead-2026-12-29` doc was written. The
-design (`plugins/autobahn-skills/skills/lead-resume/references/unattended.md`)
-assumed release happens only after lead-suspend; nothing enforced it. The
-state only the doc carries — jobs in flight and what to check in their
-reviews, held task leases, answers not yet applied — died with each CLI.
-Finished jobs re-create review demand, so nothing is lost permanently,
-but the next lead re-derives everything and `min_gap` adds dead time.
+Close a gap in the design of unattended lead sessions. The design
+(`plugins/autobahn-skills/skills/lead-resume/references/unattended.md`)
+assumes `release_lead` happens only after lead-suspend, and nothing
+enforced it: a lead that released its lease without writing the suspend
+doc would have been `/exit`ed by the client, and the state only the doc
+carries (jobs in flight and what to check in their reviews, held task
+leases, answers not yet applied) would have been lost with the CLI.
 AB-3818 asks the client to refuse the exit until the doc exists, and the
 skills to say so.
 
+The task was reported from an incident that the session transcripts and
+the service journal did not bear out: the leads involved had suspended
+and named their doc, and no lead is known to have released without one.
+This change is hardening, not the fix of an observed failure.
+
 ## What shipped
 
-Commits d1543f9 (client enforcement) and the docs/skills commit of this
-branch.
+Commits d1543f9 (client enforcement), 8459c8b (docs and skills) and the
+review-fix commit after them on this branch.
 
 - `crates/autobahn-client/src/leads/mod.rs`: before typing `/exit` into a
   released session, `watch` requires the suspend handoff: the release
@@ -36,9 +38,16 @@ branch.
   idle-wind-down text) once, and kills the session
   `suspend_grace_minutes` after the nudge if the doc never appears, the
   kill reason naming the missing doc (it reaches the service journal via
-  the round's `did` lines and the "died (...)" classification line). The
-  clean classification in `finish` falls back to the same doc check, so a
-  lead that suspends only when nudged still ends clean.
+  the round's `did` lines and the "died (...)" classification line). After
+  the nudge, the twice-the-grace deadline for a session that is never idle
+  counts from the nudge rather than the release, so a lead nudged late is
+  not killed while it writes the doc. The clean classification in `finish`
+  falls back to the same doc check, so a lead that suspends only when
+  nudged still ends clean; its clean end is dated the second after the
+  doc (or the release, if later), because the server dates the doc's
+  `ready_dispatch` reasons from the doc version and a reason of the end's
+  own second counts (`effective_reasons` in
+  `crates/autobahn-client/src/leads/decide.rs`).
 - `crates/autobahn-client/src/leads/server.rs`:
   `LeadServer::lead_handoffs` over `list_docs`, filtered by a client copy
   of the server's `is_lead_handoff_path`
@@ -46,7 +55,8 @@ branch.
 - `crates/autobahn-client/src/leads/state.rs`: `Current.suspend_nudge_ms`
   (serde-default, so a running service's state files load across the
   upgrade); `crates/autobahn-client/src/leads/cli.rs`: `leads list` marks
-  the session "released its lease with no suspend handoff, nudged at ...".
+  the session "released its lease with no handoffs/lead-* doc written,
+  nudged to suspend at ...".
 - Skills (au 0.4.23): unattended.md ("When to stop") and lead-suspend
   (step 5) state that releasing before the doc is an error the client
   enforces, and that in-flight dispatched jobs belong in the doc's "Jobs
@@ -72,7 +82,10 @@ branch.
   bounds that state (`watch` in `crates/autobahn-client/src/leads/mod.rs`).
 - **A `list_docs` failure skips the pass** (logged), like the loop's
   other server errors; the grace countdown starts only at the nudge, so a
-  flaky server cannot shorten it.
+  flaky server cannot shorten it. But a failure that lasts twice the grace
+  past the release (or the nudge) ends the session with a reason saying
+  the check failed, so a released session cannot hold the project
+  forever.
 - **A nudged-then-suspended end is clean, not a death**: the suspend did
   happen (doc written, usage recorded), and counting it a death would
   march a recovering lead toward the keeps-dying owner question.
@@ -95,14 +108,19 @@ branch.
 
 ## Verification
 
-- `cargo test --locked -p autobahn-client --lib leads`: 82 tests pass,
-  among them the new
+- `cargo test --locked -p autobahn-client --lib leads`, among them
   `a_release_with_no_suspend_handoff_is_nudged_not_exited_and_exits_once_the_doc_exists`,
   `a_nudged_lead_that_never_writes_the_doc_is_killed_after_the_grace`
-  (the kill line names `handoffs/lead-*`) and
-  `a_release_that_names_no_doc_but_wrote_one_is_exited_and_clean`.
-- `cargo test --locked -p autobahn-client`: full suite, passing (see the
-  pre-handoff run on this branch).
+  (the kill line names `handoffs/lead-*`),
+  `a_release_that_names_no_doc_but_wrote_one_is_exited_and_clean`,
+  `a_lead_handoff_from_before_the_session_does_not_count_as_its_suspend_doc`,
+  `a_lead_nudged_late_is_not_killed_while_it_writes_the_doc`,
+  `a_busy_nudged_lead_that_never_writes_the_doc_is_killed_after_the_grace`,
+  `a_released_lead_whose_doc_check_keeps_failing_is_killed_after_twice_the_grace`,
+  `a_nudged_leads_own_dispatches_do_not_launch_another_lead` and
+  `the_leads_listing_shows_a_nudged_session`. Each of the review-fix
+  tests was seen to fail with its fix reverted.
+- `cargo test --locked -p autobahn-client`: full suite.
 
 ## Left to do
 

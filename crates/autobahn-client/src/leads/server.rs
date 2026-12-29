@@ -177,9 +177,10 @@ pub trait LeadServer {
     async fn record_usage(&self, project: &str, session: &str) -> Result<()>;
     /// The project's lead handoff docs (`handoffs/lead-YYYY-MM-DD`), each
     /// with when its current version was written, from `list_docs`. The
-    /// check before `/exit` reads the docs, not `release_lead`'s
-    /// self-reported `handoff_path` (AB-3818), so a lead that released
-    /// first and suspended only when nudged still gets its doc seen.
+    /// check before `/exit` (AB-3818) accepts a release that named its
+    /// `handoff_path`; otherwise it calls this and looks for a lead doc
+    /// version written during the session, so a lead that released first
+    /// and suspended only when nudged still gets its doc seen.
     async fn lead_handoffs(&self, project: &str) -> Result<Vec<HandoffDoc>>;
     async fn register(&self, r: &Registration) -> Result<()>;
     /// The open task titled `title` in `project`, else a new one, blocked

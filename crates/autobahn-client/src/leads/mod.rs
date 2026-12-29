@@ -1219,6 +1219,10 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         // so it cannot hold the project forever.
         if released {
             let rel_at = demand.and_then(|d| released_at(d, &cur)).unwrap_or(now);
+            // After a suspend nudge, the deadlines count from the nudge: a
+            // lead nudged late and now writing its doc is not killed a
+            // minute later.
+            let rel_at = cur.suspend_nudge_ms.map_or(rel_at, |n| rel_at.max(n));
             // A release that named no suspend handoff doc is not exited
             // (AB-3818): the state only the doc carries (jobs in flight,
             // held task leases, review guidance) would die with the CLI.
@@ -1264,6 +1268,21 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     }
                     Err(e) => {
                         tracing::warn!("leads {key}: checking the suspend handoff: {e:#}");
+                        // A lasting failure must not let a released
+                        // session hold the project forever.
+                        if now - rel_at >= 2 * grace {
+                            self.kill_and_end(
+                                key,
+                                cur,
+                                &format!(
+                                    "released its lease, and the check for a suspend handoff \
+                                     (list_docs) failed for twice the grace: {e:#}"
+                                ),
+                                demand,
+                                did,
+                            )
+                            .await;
+                        }
                         return;
                     }
                 }
@@ -1414,20 +1433,24 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         self.finish(key, cur, demand, did).await;
     }
 
-    /// A lead handoff doc (`handoffs/lead-*`) whose current version was
-    /// written during the session, at or after its start: the suspend doc
-    /// the session's release should have named (AB-3818). Read from
-    /// `list_docs`, so it works against a server whose `release_lead`
-    /// stores only what the lead passed.
-    async fn handoff_written(&self, key: &str, cur: &Current) -> anyhow::Result<Option<String>> {
+    /// The newest lead handoff doc (`handoffs/lead-*`) whose current
+    /// version was written during the session, at or after its start: the
+    /// suspend doc the session's release should have named (AB-3818).
+    /// Read from `list_docs`, so it works against a server whose
+    /// `release_lead` stores only what the lead passed.
+    async fn handoff_written(
+        &self,
+        key: &str,
+        cur: &Current,
+    ) -> anyhow::Result<Option<server::HandoffDoc>> {
         let after = floor_s(cur.started_ms);
         Ok(self
             .server
             .lead_handoffs(key)
             .await?
             .into_iter()
-            .find(|h| h.written_ms >= after)
-            .map(|h| h.path))
+            .filter(|h| h.written_ms >= after)
+            .max_by_key(|h| h.written_ms))
     }
 
     /// Classify an ended session (design section 4) and apply the respawn
@@ -1453,12 +1476,18 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         });
         let exit_ok = ended.status.unwrap_or(0) == 0;
         let mut handed_off = handed_off(d, &cur);
+        // When the doc was written, if it was found by `list_docs` rather
+        // than named by the release.
+        let mut doc_ms = None;
         if exit_ok && !handed_off && released_by(d, &cur) {
             // The release named no doc, but a lead nudged after releasing
             // (AB-3818), or one that forgot only the `handoff_path`
             // argument, did write it: the doc is the ground truth.
             match self.handoff_written(key, &cur).await {
-                Ok(found) => handed_off = found.is_some(),
+                Ok(found) => {
+                    doc_ms = found.as_ref().map(|h| h.written_ms);
+                    handed_off = found.is_some();
+                }
                 Err(e) => {
                     tracing::warn!("leads {key}: checking the suspend handoff: {e:#}");
                     return;
@@ -1479,7 +1508,15 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         if clean {
             let _ = pd.set_deaths(&Deaths::default());
             // The release's own time: reasons newer than it count again.
-            let at = d.last_release.as_ref().map_or(ended.at_ms, |r| r.at);
+            let mut at = d.last_release.as_ref().map_or(ended.at_ms, |r| r.at);
+            // A doc written after the release (a lead that suspended when
+            // nudged) ends the session later. The server dates a
+            // `ready_dispatch` reason from the doc version, and a reason of
+            // the end's own second counts, so the end is the second after
+            // the doc: its own dispatches do not launch another lead.
+            if let Some(w) = doc_ms {
+                at = at.max(floor_s(w) + 1000);
+            }
             let _ = pd.set_last_end(&LastEnd {
                 at_ms: at,
                 clean: true,

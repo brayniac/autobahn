@@ -8,22 +8,24 @@ package when that version is new.
 ## Unreleased
 
 - autobahn-client: the leads loop no longer exits an unattended lead that
-  released its lead lease without a suspend handoff (AB-3818). On the
-  first unattended fleet night, seven leads called `release_lead` without
-  running lead-suspend and were `/exit`ed with work in flight; the state
-  only the handoff doc carries (jobs running and what to check in their
-  reviews, held task leases, answers not yet applied) died with the CLI.
-  Before typing `/exit` into a released session, the client now checks
-  that the release named a `handoff_path`, or that a
-  `handoffs/lead-YYYY-MM-DD` doc version was written during the session
-  (`list_docs`, so the check works against a deployed 0.1.36 server). If
-  neither, it types "Suspend now with the lead-suspend skill." instead,
-  and kills the session `suspend_grace_minutes` after the nudge if the
-  doc never appears, the journal line and `leads list` naming the missing
-  doc. The end classification reads the doc as ground truth too (a
+  released its lead lease without a suspend handoff (AB-3818). Until now
+  such a lead was `/exit`ed, and the state only the handoff doc carries
+  (jobs running and what to check in their reviews, held task leases,
+  answers not yet applied) was lost with the CLI. Before typing `/exit`
+  into a released session, the client now checks that the release named a
+  `handoff_path`, or that a `handoffs/lead-YYYY-MM-DD` doc version was
+  written during the session (`list_docs`, so the check works against a
+  0.1.36 server). If neither, it types "Suspend now with the lead-suspend
+  skill." instead, and kills the session `suspend_grace_minutes` after the
+  nudge if the doc never appears, the kill reason naming the missing
+  `handoffs/lead-*` doc; `leads list` shows the nudged session. After the
+  nudge the twice-the-grace deadline for a busy session counts from the
+  nudge, and a `list_docs` that keeps failing ends the session at that
+  deadline. The end classification reads the doc as ground truth too (a
   repeated `release_lead` keeps the stored release), so a lead that
   suspends only when nudged, or that forgot only the `handoff_path`
-  argument, still ends clean.
+  argument, still ends clean, dated after its doc so the doc's own "Next
+  dispatches" do not launch another lead.
 - Skills (au 0.4.23): unattended.md and lead-suspend state that releasing
   the lead lease before the suspend doc is written is an error the client
   enforces (AB-3818), and that in-flight dispatched jobs belong in the

@@ -115,9 +115,11 @@ counts as a death.
 
 After `lead-suspend`, end your turn. Claude Code gives an agent no way to
 run a built-in command such as `/exit`, and an interactive session does not
-end with the turn. The client sees the released lease, checks a
-`handoffs/lead-*` doc version was written during the session, waits until
-the session sits idle at its prompt, and exits the CLI (`/exit`) for you;
+end with the turn. The client sees the released lease and checks for the
+suspend doc: it accepts a release that named its `handoff_path`;
+otherwise it looks for a `handoffs/lead-*` doc version written during the
+session. It waits until the session sits idle at its prompt, and exits
+the CLI (`/exit`) for you;
 it kills a session still running `suspend_grace_minutes` later. A session
 that never suspends is wound down when it sits idle at its prompt for
 `idle_minutes`: the client types "Suspend now with the lead-suspend skill."

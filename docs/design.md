@@ -8936,7 +8936,10 @@ Watching a running session, every round:
   works against a deployed server), types the suspend instruction instead
   of `/exit` when there is none, and kills the session
   `suspend_grace_minutes` after that nudge if the doc never appears, the
-  reason naming the missing doc;
+  reason naming the missing doc. After a nudge, the twice-the-grace kill
+  of a session never idle counts from the nudge; a `list_docs` that keeps
+  failing ends the session at that deadline, the reason saying the check
+  failed;
 - a wind-down (config, `max_concurrent`, `leads stop`, the owner's
   "disable", or the pane at its prompt and unchanged for `idle_minutes`)
   waits for the pane to be idle (the screen unchanged across two reads 30 s
@@ -8957,7 +8960,9 @@ ground truth for a lead that suspended only when nudged) — `last_end` is
 that release, and `lead_usage_mark` has
 a mark for the session; else **died**. Without the server's answer the
 record is kept and classified at a later round. Clean: the death count is
-cleared. Died: the client records the session's usage from its transcript
+cleared, and the end is dated at the release, or the second after the doc
+when the doc was found by `list_docs` and written later, so the doc's own
+`ready_dispatch` reasons do not launch another lead. Died: the client records the session's usage from its transcript
 (`record_lead_usage`, best effort), releases the lease if the session still
 holds it, and backs off 30 minutes, doubling to 4 hours. The server's
 times are whole seconds, so comparisons with the session's start are made
