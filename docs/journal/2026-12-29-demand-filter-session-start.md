@@ -91,8 +91,13 @@ at zero.
 
 ## Verification
 
-`cargo test --locked -p autobahn-client`: passes (lib 541 tests; the
-leads tests include
+`cargo test --locked -p autobahn-client`: lib 540 passed; one unrelated
+process-counting test
+(`tests/supervisor.rs::a_process_that_survives_the_kill_is_reported_left_running`)
+failed on the loaded machine and passed when run alone, like the AB-3757
+flakes noted in
+[2026-12-29-lead-release-without-suspend](2026-12-29-lead-release-without-suspend.md).
+The leads tests include
 `a_reason_arising_while_the_lead_ran_relaunches_after_its_clean_end`,
 `fully_filtered_demand_is_said_once_in_sixty_passes_not_on_each`,
 `a_clean_suspend_respawns_only_for_newer_reasons` — a reason older than
