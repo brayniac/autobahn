@@ -710,14 +710,17 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 now,
             );
             let refused = refusal.clone().or(unsandboxed);
-            // The launch preflight (AB-3647): seeds the repo's trust record
-            // and finds what would stop the lead at a prompt. A failure is
+            // The launch preflight (AB-3647, AB-3709): seeds the repo's trust
+            // record and the first-run answers, and finds what would stop
+            // the lead at a prompt. A failure is
             // a wait, never a launch, so never a death.
             let blocked = match (&self.preflight, &creds) {
                 (Some(env), Some(creds)) => {
                     let o = preflight::evaluate(p, env, creds, true);
-                    if o.trust.state == preflight::State::Seeded {
-                        did.push(format!("{k}: {}", o.trust.detail));
+                    for c in [&o.trust, &o.first_run] {
+                        if c.state == preflight::State::Seeded {
+                            did.push(format!("{k}: {}", c.detail));
+                        }
                     }
                     o.blocking()
                 }
@@ -974,38 +977,77 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
 
     async fn ask_keeps_dying(&mut self, key: &str, now: i64, did: &mut Vec<String>) {
         let pd = self.pd(key);
-        let title = format!("automatic lead for {key} keeps dying");
-        let body = format!(
-            "The autobahn-client service on {} (client {}) stopped launching automatic leads \
-             for {key} after {MAX_DEATHS} sessions in a row ended without a clean suspend. The \
-             scrollback logs are in {} on that machine. The owner question on this task says \
-             what the client does next.",
-            self.display,
-            self.client,
-            pd.dir.display()
-        );
         let log = newest_log(&pd.dir)
             .and_then(|p| std::fs::read_to_string(p).ok())
             .map(|t| excerpt(&t, EXCERPT_LINES))
             .unwrap_or_default();
         let transient = looks_transient(&log);
-        let q = OwnerQuestion {
-            question: format!(
-                "The automatic lead for {key} on {} died {MAX_DEATHS} times in a row, so the \
-                 client stopped launching it. Reset and retry, or disable automatic leads for \
-                 {key} on this client?",
-                self.display
-            ),
-            context: format!(
-                "The last session's screen, its last {EXCERPT_LINES} lines:\n\n```\n{log}\n```"
-            ),
-            options: vec![
-                serde_json::json!({"id": "reset", "label": "Reset and retry",
-                    "detail": "The client clears the death count and launches again when there is demand."}),
-                serde_json::json!({"id": "disable", "label": format!("Disable automatic leads for {key} on this client"),
-                    "detail": format!("`autobahn-client leads reset {key}` on the machine undoes it.")}),
-            ],
-            recommendation: if transient { "reset" } else { "disable" }.into(),
+        let context = format!(
+            "The last session's screen, its last {EXCERPT_LINES} lines:\n\n```\n{log}\n```"
+        );
+        let reset = serde_json::json!({"id": "reset", "label": "Reset and retry",
+            "detail": "The client clears the death count and launches again when there is demand."});
+        let disable = serde_json::json!({"id": "disable",
+            "label": format!("Disable automatic leads for {key} on this client"),
+            "detail": format!("`autobahn-client leads reset {key}` on the machine undoes it.")});
+        // AB-3709: a lead stopped at a dialog the preflight does not know is
+        // asked about at once, not after three deaths.
+        let (title, body, q) = if pd.deaths().at_prompt {
+            let title =
+                format!("automatic lead for {key} stopped at a prompt the preflight does not know");
+            let body = format!(
+                "The autobahn-client service on {} (client {}) launched an automatic lead for \
+                 {key} that sat at an interactive prompt of its CLI until the launch timeout \
+                 killed it. A relaunch would stop at it again, so the client stopped launching. \
+                 Answer the prompt once by hand, in the lead's login (the service's \
+                 CLAUDE_CONFIG_DIR, else ~/.claude), and add its config key to the launch \
+                 preflight (docs/design.md, \"First-run prompts\"). The scrollback logs are in {} \
+                 on that machine.",
+                self.display,
+                self.client,
+                pd.dir.display()
+            );
+            let q = OwnerQuestion {
+                question: format!(
+                    "The automatic lead for {key} on {} stopped at an interactive prompt the \
+                     launch preflight does not know (the screen is below), so the client stopped \
+                     launching it. Once the prompt is answered by hand in the lead's login, reset \
+                     and retry, or disable automatic leads for {key} on this client?",
+                    self.display
+                ),
+                context,
+                options: vec![reset, disable],
+                recommendation: "reset".into(),
+            };
+            (title, body, q)
+        } else {
+            let title = format!("automatic lead for {key} keeps dying");
+            let body = format!(
+                "The autobahn-client service on {} (client {}) stopped launching automatic leads \
+                 for {key} after {MAX_DEATHS} sessions in a row ended without a clean suspend. The \
+                 scrollback logs are in {} on that machine. The owner question on this task says \
+                 what the client does next.",
+                self.display,
+                self.client,
+                pd.dir.display()
+            );
+            let q = OwnerQuestion {
+                question: format!(
+                    "The automatic lead for {key} on {} died {MAX_DEATHS} times in a row, so the \
+                     client stopped launching it. Reset and retry, or disable automatic leads for \
+                     {key} on this client?",
+                    self.display
+                ),
+                context,
+                options: vec![reset, disable],
+                recommendation: if transient { "reset" } else { "disable" }.into(),
+            };
+            (title, body, q)
+        };
+        let what = if pd.deaths().at_prompt {
+            "stopped at a prompt the launch preflight does not know".to_string()
+        } else {
+            format!("died {MAX_DEATHS} times in a row")
         };
         let asked = async {
             let task = self.server.owner_task(key, &title, &body).await?;
@@ -1023,9 +1065,8 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     key,
                     "keeps-dying",
                     Some(&format!(
-                        "the automatic lead for {key} died {MAX_DEATHS} times in a row; no more \
-                         launches until the owner answers {question} on {task} or `leads reset \
-                         {key}`"
+                        "the automatic lead for {key} {what}; no more launches until the owner \
+                         answers {question} on {task} or `leads reset {key}`"
                     )),
                     now,
                 );
@@ -1096,6 +1137,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     status: None,
                     killed: None,
                     log: None,
+                    prompt: false,
                 });
                 let _ = pd.set_current(Some(&cur));
                 self.screens.remove(key);
@@ -1110,6 +1152,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     status,
                     killed: None,
                     log,
+                    prompt: false,
                 });
                 let _ = pd.set_current(Some(&cur));
                 self.screens.remove(key);
@@ -1133,14 +1176,23 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 let _ = pd.set_current(Some(&cur));
             } else if now - cur.started_ms >= self.timing.convert_ms {
                 let mins = self.timing.convert_ms / self.timing.minute_ms.max(1);
-                self.kill_and_end(
-                    key,
-                    cur,
-                    &format!("the session did not claim the lead lease within {mins} minutes of its launch"),
-                    demand,
-                    did,
-                )
-                .await;
+                // A dialog the preflight did not settle (AB-3709) would stop
+                // every relaunch the same way, so it is not retried.
+                let screen = self.mux.screen(&name).unwrap_or_default();
+                let prompt = preflight::stopped_at_prompt(&preflight::Cli::of(&cur.argv), &screen);
+                let why = if prompt {
+                    format!(
+                        "the session stopped at an interactive prompt the launch preflight does \
+                         not know and did not claim the lead lease within {mins} minutes of its \
+                         launch"
+                    )
+                } else {
+                    format!(
+                        "the session did not claim the lead lease within {mins} minutes of its launch"
+                    )
+                };
+                self.kill_and_end_at(key, cur, &why, prompt, demand, did)
+                    .await;
                 return;
             }
         }
@@ -1276,8 +1328,23 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
     async fn kill_and_end(
         &mut self,
         key: &str,
+        cur: Current,
+        why: &str,
+        demand: Option<&Demand>,
+        did: &mut Vec<String>,
+    ) {
+        self.kill_and_end_at(key, cur, why, false, demand, did)
+            .await;
+    }
+
+    /// Kill a session and classify its end; `prompt`: it was at a prompt
+    /// the preflight does not know.
+    async fn kill_and_end_at(
+        &mut self,
+        key: &str,
         mut cur: Current,
         why: &str,
+        prompt: bool,
         demand: Option<&Demand>,
         did: &mut Vec<String>,
     ) {
@@ -1292,6 +1359,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             status: None,
             killed: Some(why.into()),
             log,
+            prompt,
         });
         let _ = pd.set_current(Some(&cur));
         self.finish(key, cur, demand, did).await;
@@ -1316,6 +1384,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             status: None,
             killed: None,
             log: None,
+            prompt: false,
         });
         let exit_ok = ended.status.unwrap_or(0) == 0;
         let handed_off = d.last_release.as_ref().is_some_and(|r| {
@@ -1356,6 +1425,12 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             }
             let mut deaths = pd.deaths();
             deaths.count += 1;
+            // A prompt the preflight does not know goes to the owner now:
+            // a relaunch would stop at it again.
+            deaths.at_prompt = ended.prompt;
+            if ended.prompt {
+                deaths.count = deaths.count.max(MAX_DEATHS);
+            }
             deaths.next_ms =
                 Some(ended.at_ms + scaled(backoff(deaths.count), self.timing.minute_ms));
             let _ = pd.set_deaths(&deaths);

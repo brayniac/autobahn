@@ -2035,7 +2035,9 @@ launch nothing:
 
 - `lead_demand` returns `needed: false` whatever the reasons. The reasons
   are still listed, for information: the lead status page and a person
-  reading the call see what is waiting.
+  reading the call see what is waiting. The lead status page shows such a
+  project as `off`, naming the setting beside the suppressed demand
+  (AB-3756), rather than `quiet` beside nonzero counts.
 - `claim_lead` with `reserve: true` (the launch reservation, an automatic
   launch's first step) is refused, naming the setting. A claim without
   `reserve`, a hand-run lead's, is not checked.
@@ -2364,7 +2366,11 @@ free, so that neither a waiting client nor the next dispatch of the task waits
 for it. The process that finished the job does it, unless a release or an
 attempt is still pending. It tries for 10 s. If the server does not answer,
 the files stay, and a later pass of any client or the service
-(`Dispatcher::revoke_finished_jobs`) revokes the tokens and removes them.
+(`Dispatcher::revoke_finished_jobs`) revokes the tokens and removes them. The
+pass takes the job's `supervisor.lock`; a done job whose lock is held is tried
+again every 50 ms for up to 1 s (`RESUME_LOCK_WAIT`), since a child forked
+while the pass's earlier steps held the lock keeps a copy until its exec
+(AB-3651). A job that is not done is skipped at once: its owner revokes.
 
 ## Intake gate
 
@@ -8989,16 +8995,17 @@ which needs the finished experiments the loop does not read (the leads loop
 sends none); a quota message seen in the pane stopping launches for the
 day.
 
-#### The launch preflight (AB-3647)
+#### The launch preflight (AB-3647, AB-3709)
 
-Three things stop an unattended Claude Code lead at an interactive prompt,
+These things stop an unattended Claude Code lead at an interactive prompt,
 where it sits until the 3-minute convert timeout counts it as a death:
-a repository the CLI has no trust record for, a login that has expired,
-and an update prompt. The loop checks the first two before a launch
-(`leads::preflight`) and the launch environment removes the third. A
-failed preflight is a wait in `decide`, so it is never a launch and never
-a death. The service reads where the login is from its own environment:
-`CLAUDE_CONFIG_DIR` when set, else `HOME`.
+a repository the CLI has no trust record for, a profile's first-run
+prompts (below), a login that has expired, and an update prompt. The loop
+checks the first three before a launch (`leads::preflight`) and the launch
+environment removes the fourth. A failed preflight is a wait in `decide`,
+so it is never a launch and never a death. The service reads where the
+login is from its own environment: `CLAUDE_CONFIG_DIR` when set, else
+`HOME`.
 
 - Repo trust. Claude Code 2.1.358 has no `claude config` command; its own
   refusal text for an untrusted folder says to set
@@ -9011,6 +9018,11 @@ a death. The service reads where the login is from its own environment:
   missing: read, set, a temporary file with the old file's mode, a rename.
   A file or entry not of that shape fails the preflight with a notice and
   is not written. A repo that is the home folder fails.
+- First-run prompts. The preflight writes each key of
+  `preflight::FIRST_RUN_KEYS` that is missing from the same global config,
+  with the same read, set and rename, and keeps an owner's own answer
+  (below). A key that is not a boolean fails the preflight and nothing is
+  written.
 - Credentials. The file the budget reads (the lead subscription's
   `credentials`, else `<config dir>/.credentials.json`), of which only
   `claudeAiOauth`'s `expiresAt`, `refreshTokenExpiresAt` and whether the
@@ -9038,9 +9050,58 @@ a death. The service reads where the login is from its own environment:
   binary.
 
 A lead CLI other than `claude` (agy, pi) gets every check as "not
-checked": nothing is written, nothing blocks, and no updater variable is
-added. `CLAUDE_CONFIG_DIR` is still passed through when the service has
-it set, as for any lead CLI.
+checked": nothing is written, nothing blocks, no updater variable is
+added, and its screen is not read for a prompt (below). `CLAUDE_CONFIG_DIR`
+is still passed through when the service has it set, as for any lead CLI.
+
+##### First-run prompts
+
+A profile no one has started Claude Code in interactively raises prompts
+that the first session answers once; an unattended lead cannot. The list
+below is of Claude Code 2.1.358 (`preflight::CHECKED_CLI_VERSION`). Each
+seeded key was found by starting the CLI in a throwaway profile
+(`CLAUDE_CONFIG_DIR` under `/tmp`, in tmux), answering the prompt and
+diffing the profile's `.claude.json` (key names and booleans only), then
+checked by seeding the key in another fresh profile and seeing no prompt;
+the method, to repeat for the next prompt, is in
+`docs/journal/2026-12-29-lead-first-run-prompts.md`.
+
+| Prompt | When | Settled by |
+| --- | --- | --- |
+| Theme picker, "Choose the text style that looks best with your terminal" | `hasCompletedOnboarding` absent or false | seeded `hasCompletedOnboarding: true` |
+| "Trust this folder?" | no trust record on the repo or a folder above it | seeded `projects[<repo>].hasTrustDialogAccepted: true` |
+| "Claude in Chrome extension detected" | the CLI found the extension in a browser profile (cached as `cachedChromeExtensionInstalled`), the login is a claude.ai subscription, and the server's feature flag `tengu_chrome_auto_enable` (cached in the config) is on | seeded `claudeInChromeDefaultEnabled: false` ("No, keep browser tools off"); an owner's `true` is kept |
+| "Select login method" | no login | the credentials check: no launch, owner task |
+| Update prompt | a newer CLI | `DISABLE_AUTOUPDATER=1` in the launch env |
+
+Seen and not a prompt: the "Auto mode is now Claude Code's default
+permission mode" notice at the top of the first session, which waits for
+nothing. `theme` is not needed: without it the CLI uses its default.
+
+Not seeded. Each is named in the 2.1.358 binary but was not raised in the
+throwaway profile, and each is a decision the owner makes, not a default:
+
+- `--dangerously-skip-permissions` in the lead's command raises a bypass
+  mode warning (`skipDangerousModePermissionPrompt` in settings). The
+  default lead command is `claude`.
+- `ANTHROPIC_API_KEY` in the lead's environment raises an approval of that
+  key (`customApiKeyResponses`).
+- A repository's `.mcp.json` raises an approval of its servers
+  (`enabledMcpjsonServers`, `enableAllProjectMcpServers`).
+- Account notices the server sends, such as the consumer terms choice
+  (`groveChoiceSeenAt` in a profile where it was answered).
+
+The backstop for a prompt not on the list: when a session has not claimed
+its lease at the convert timeout, the loop reads its screen before killing
+it. If the last lines show a Claude Code selection dialog
+(`preflight::stopped_at_prompt`: "enter to confirm", "enter to continue",
+"enter to select", "↑/↓ to navigate" or "Select login method"), the death
+counts as all 3 at once (`Deaths.at_prompt`), since a relaunch would meet
+the same dialog, and the next round asks the owner on the task "automatic
+lead for KEY stopped at a prompt the preflight does not know", with the
+screen, to answer it once by hand in the lead's login and reset
+(recommended) or disable. A prompt drawn any other way is a death like any
+other, and 3 in a row raise "automatic lead for KEY keeps dying".
 
 #### The automatic-work budget (AB-2514)
 
@@ -15890,7 +15951,7 @@ The app:
 | `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked), after an Inbox column of the open proposed tasks (left out of backlog), with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. The Inbox column shows only with neither `?ws=` nor `?state=`; its "+N more" links to `?proposed=true`, which shows the Inbox column alone with up to 500 cards; `?proposed=false` leaves it out. The links that clear `?ws=` or `?state=`, and a column's "+N more", keep a known `?proposed=`. Recent activity leaves out events of proposed tasks. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. Below the board and the legend, a usage section for the period (`?days=`, default 30; the period links keep a known `?ws=`, `?state=` and `?proposed=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the board's columns and cards with each workstream's palette index, the legend, the usage `Report`, the heatmaps, the period links, the recent events and the docs, and `lead`, the project's lead row as on `/inbox`, shown above the board under "Lead"). `workstream_colors` stays in Rust. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." Served by the Svelte app (`web/src/pages/About.svelte`); the server renders the markdown and the page inserts it with `{@html}`. |
 | `/inbox/token` | Keeps an answer token in this browser's `localStorage` (key `autobahn-answer-token`) after checking it with `GET /api/me`, or forgets it. Sends nothing else. Served by the Svelte app (`web/src/pages/InboxToken.svelte`). |
-| `/inbox` | First a "Questions" section: one card per open owner question, newest first, with the task reference (linked) and title, who asked and when, the question, the context folded, each option as a radio button with its label and detail, the recommendation marked, an "Other" choice and note box when the question allows it, and an Answer button. The button posts to `POST /api/questions/{id}/answer` with the answer token from `/inbox/token` as `Authorization: Bearer`, through the bearer layer; the page shows the server's refusal if any. Below, "Unstructured": open tasks labelled `needs-owner` with no open question, linked. Then a "Leads" section (AB-2543), one row per active project, and per inactive project with a lease or demand: the unscoped lead lease (holder, session, client, claimed, renewed (the expiry less the lease length), expires in), or a lease past its expiry not yet swept, shown as expired and not held; otherwise how the last session ended (released cleanly, or died: its lease expired); and the project's `lead_demand` reasons counted by kind ("2 reviews, 1 answered question") with the oldest's age. Rows are ordered: demand and no live lease first, highlighted, oldest demand first; then held leases; then expired leases without demand; then the rest, dim; by key within a group. The rows come from `Service::lead_demand`, called as the UI's viewer with no `client`, `research_inbox` or `finished_experiments`, so `research_flag` and `experiment_returned` never show. Then proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
+| `/inbox` | First a "Questions" section: one card per open owner question, newest first, with the task reference (linked) and title, who asked and when, the question, the context folded, each option as a radio button with its label and detail, the recommendation marked, an "Other" choice and note box when the question allows it, and an Answer button. The button posts to `POST /api/questions/{id}/answer` with the answer token from `/inbox/token` as `Authorization: Bearer`, through the bearer layer; the page shows the server's refusal if any. Below, "Unstructured": open tasks labelled `needs-owner` with no open question, linked. Then a "Leads" section (AB-2543), one row per active project, and per inactive project with a lease or demand: the unscoped lead lease (holder, session, client, claimed, renewed (the expiry less the lease length), expires in), or a lease past its expiry not yet swept, shown as expired and not held; otherwise how the last session ended (released cleanly, or died: its lease expired); and the project's `lead_demand` reasons counted by kind ("2 reviews, 1 answered question") with the oldest's age. Rows are ordered: projects that need a lead (demand, no live lease, and `lead.enabled` true) first, highlighted, oldest demand first; then held leases; then expired leases without demand; then projects with no live lease whose demand `lead.enabled = false` suppresses, shown as "Off: lead.enabled = false"; then the rest, dim; by key within a group. The rows come from `Service::lead_demand`, called as the UI's viewer with no `client`, `research_inbox` or `finished_experiments`, so `research_flag` and `experiment_returned` never show. Then proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
 | `/t/{KEY-N}` | Body, acceptance, the task's owner questions (each with its state, options, recommendation, answer, application or withdrawal, and a link to the inbox card while open), handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with an attempt group has an "Attempt group" section: the group's base and state, each slot with its worker, model, attempt, verdict and branch, and the selection with its tiers once made. A task without a group is unchanged. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
 | `/d/{KEY}/{path}` | One project doc, rendered. Served by the Svelte app (`web/src/pages/Doc.svelte`) like the about page. |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most, leaving out events of proposed tasks (open or declined) before that limit. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
@@ -15906,7 +15967,7 @@ JSON endpoints, beside the pages and under the same Host check, no token:
 
 | Route | Data |
 |---|---|
-| `/inbox.json` | The inbox's data, as embedded in `/inbox`: `questions`, each with `id`, `anchor` (the card's element id, `KEY-N-qM`), `task`, `project`, `title`, `question_html` and `context_html` (through `markdown::render`), `options` (`id`, `label`, `detail_html`, `recommended`), `recommendation`, `allow_other`, `asked_by`, `asked`, `asked_age` and `client_applied`; `unstructured`, each with `reference`, `project` and `title`; `items`, each with `reference`, `project`, `title`, `creator`, `created` and `excerpt`, and `flags`, each with `project`, `count`, `oldest`, `oldest_age` and `href`; `leads`, each with `project`, `href`, `status` (`needed`, `held`, `expired` or `quiet`), `lease` and `expired_lease` (`holder`, `session`, `client`, `reserved`, `claimed`, `claimed_age`, `renewed`, `renewed_age`, `expires`, `expires_in`), `last_end` (`kind` `released` or `expired`, `by`, `session`, `at`, `at_age`), `demand` (`kind`, `count`, `label`), `demand_text`, `oldest` and `oldest_age`. |
+| `/inbox.json` | The inbox's data, as embedded in `/inbox`: `questions`, each with `id`, `anchor` (the card's element id, `KEY-N-qM`), `task`, `project`, `title`, `question_html` and `context_html` (through `markdown::render`), `options` (`id`, `label`, `detail_html`, `recommended`), `recommendation`, `allow_other`, `asked_by`, `asked`, `asked_age` and `client_applied`; `unstructured`, each with `reference`, `project` and `title`; `items`, each with `reference`, `project`, `title`, `creator`, `created` and `excerpt`, and `flags`, each with `project`, `count`, `oldest`, `oldest_age` and `href`; `leads`, each with `project`, `href`, `status` (`needed`, `held`, `off` — demand that `lead.enabled = false` suppresses — `expired` or `quiet`), `lease` and `expired_lease` (`holder`, `session`, `client`, `reserved`, `claimed`, `claimed_age`, `renewed`, `renewed_age`, `expires`, `expires_in`), `last_end` (`kind` `released` or `expired`, `by`, `session`, `at`, `at_age`), `demand` (`kind`, `count`, `label`), `demand_text`, `oldest` and `oldest_age`. |
 | `/activity.json?hours=N` | The activity page's data, as embedded in `/activity`: `hours` (after clamping), `dropped_older`, `stopped_at` (the time of the newest event shown when the read stopped early, else null), `events_read_max`, `limit`, and `items`, each with `at`, `actor`, `kind`, `project`, `task`, `task_title`, `data`, `handoff_title` and `left_to_do`. Hidden projects' events are left out. |
 | `/p/{KEY}/about.json` | The about page's data: `key`, `name` and `summary_html` (the summary through `markdown::render`, or null when the summary is empty). A hidden or missing key answers 404. |
 | `/d.json/{KEY}/{path}` | The doc page's data: `title`, `project`, `path`, `version`, `updated_by`, `updated_at` and `html` (the body through `markdown::render`). The prefix is `/d.json/` because a doc path may itself end in `.json`. A hidden project or a missing doc answers 404. |

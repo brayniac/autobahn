@@ -48,6 +48,7 @@ pub mod roles;
 pub mod sandbox;
 pub mod sandbox_linux;
 pub mod service;
+pub mod session_lease;
 pub mod shared_state;
 pub mod sibling_refs;
 pub mod submodule_stat;
@@ -132,6 +133,9 @@ pub struct PickupArgs {
     /// Fetch shared memories via `GET /api/memories/context` (`[memory]
     /// enabled` in `client.toml`). Off by default: makes no request.
     pub memory_enabled: bool,
+    /// Claim the task even though another session of the caller's actor
+    /// holds its live lease (AB-3660). Without it, such a pickup is refused.
+    pub take_over: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -156,6 +160,10 @@ pub struct PickupResult {
     /// server, 5-second timeout or error, or omitted Tier 1 owner rules).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub memory_warnings: Vec<String>,
+    /// The session of the caller's actor whose live lease a `take_over`
+    /// pickup took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_over_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -774,6 +782,10 @@ impl Client {
     /// Claim a task and check out the commit its latest handoff points at.
     /// The claim stands even if the checkout is skipped; the result says why.
     pub async fn pickup(&self, a: PickupArgs) -> Result<PickupResult> {
+        let other = self.other_session(&a).await?;
+        if let (Some(o), false) = (&other, a.take_over) {
+            anyhow::bail!("pickup refused: {}", o.refusal(&a.task));
+        }
         let claim: Claim = self
             .tracker
             .call(
@@ -785,6 +797,17 @@ impl Client {
                 }),
             )
             .await?;
+        if let Some(o) = &other {
+            self.tracker
+                .call::<Value>(
+                    "log_progress",
+                    json!({ "task": a.task, "note": o.takeover_note() }),
+                )
+                .await
+                .context(
+                    "the task was claimed, but recording the takeover's progress note failed",
+                )?;
+        }
         // A retry of an interrupted pickup claims again (the same actor's
         // claim renews its lease) and does the checkout this one did not.
         faults::pause("pickup_after_claim").await?;
@@ -796,7 +819,9 @@ impl Client {
             task_branch: None,
             memories: None,
             memory_warnings: Vec::new(),
+            taken_over_from: None,
         };
+        result.taken_over_from = other.map(|o| o.session_id);
         if let Some(code) = result.latest_handoff.as_ref().and_then(|h| h.code.clone()) {
             match self.checkout(&a.repo_path, &code).await {
                 Ok(()) => result.checked_out = Some(code),
@@ -867,6 +892,30 @@ impl Client {
             }
         }
         Ok(result)
+    }
+
+    /// Another session of the caller's actor holding the task's live lease
+    /// ([`session_lease::other_session`]). Reads the task, and asks the
+    /// server who the caller is only when the lease is held in a session
+    /// other than the caller's.
+    async fn other_session(&self, a: &PickupArgs) -> Result<Option<session_lease::OtherSession>> {
+        let detail: Value = self
+            .tracker
+            .call("get_task", json!({ "task": a.task, "detail": "full" }))
+            .await?;
+        let t = &detail["task"];
+        let session = t["lease_session_id"].as_str();
+        if t["lease_holder"].is_null() || session.is_none() || session == a.session_id.as_deref() {
+            return Ok(None);
+        }
+        let me: Value = self.tracker.call("whoami", json!({})).await?;
+        let me = me["actor"]["display"].as_str().unwrap_or_default();
+        Ok(session_lease::other_session(
+            &detail,
+            me,
+            a.session_id.as_deref(),
+            chrono::Utc::now().timestamp_millis(),
+        ))
     }
 
     async fn checkout(&self, repo_path: &Option<PathBuf>, code: &CodeRef) -> Result<()> {
