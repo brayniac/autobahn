@@ -572,8 +572,9 @@ pub(crate) struct DeadLease {
 /// the lease's actor, has outcome `failed` — a canceled worker's attempt
 /// is `failed` too. None for any other lease: a holder without a recorded
 /// terminal outcome may be alive and mid-upload (a release retries for up
-/// to 15 minutes), so only the server's 60-minute expiry ends its lease. The claim re-verifies on the
-/// server, atomically, so a stale read here breaks nothing.
+/// to 15 minutes), so only the server's 60-minute expiry ends its lease.
+/// The claim re-verifies on the server, atomically, so a stale read here
+/// breaks nothing.
 pub(crate) async fn dead_lease(
     tracker: &Tracker,
     task: &str,
