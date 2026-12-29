@@ -49,8 +49,9 @@ component. Verification: `cargo test --locked --workspace` and
 
 - **A fifth status rather than a flag on `quiet`.** The page's row already
   switches its heading and CSS class on `status`, and the sort ranks by it;
-  a `quiet`-with-flag row would need both anyway. The JSON stays additive:
-  `off` appears only for rows old readers never saw as `needed`.
+  a `quiet`-with-flag row would need both anyway. In the JSON, `off` is a
+  new value of an existing field. Since AB-3708 these rows read `quiet`, or
+  `expired` with an unswept lease; through 0.1.36 they read `needed`.
 - **Precedence: `held`, then `needed`, then `off`, then `expired`.** A
   hand-run lead on a disabled project still reads `held` (claims without
   `reserve` are allowed, AB-3708). `off` outranks `expired` the way

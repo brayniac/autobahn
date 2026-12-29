@@ -5406,6 +5406,10 @@ async fn lead_enabled_false_with_demand_reads_as_off_not_quiet() {
     let docs = lead_of(&data, "DOCS");
     assert_eq!(docs["status"], "off", "{docs}");
     assert_eq!(docs["expired_lease"]["session"], "docs-lead");
+    // A live lease outranks the setting: a hand-run lead still reads held.
+    disable("OPS").await;
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    assert_eq!(lead_of(&data, "OPS")["status"], "held");
 }
 
 #[tokio::test]
