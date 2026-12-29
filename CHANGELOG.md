@@ -7,8 +7,6 @@ package when that version is new.
 
 ## Unreleased
 
-### Fixed
-
 - A client-start or service pass no longer leaves a done role job's token
   files and tokens until the next pass when the job's `supervisor.lock` is
   held for a moment. The pass's own earlier steps take that lock, and a child
