@@ -5388,6 +5388,24 @@ async fn lead_enabled_false_with_demand_reads_as_off_not_quiet() {
     disable("IDLE").await;
     let data = page_data("/inbox", &page(&w, "/inbox").await);
     assert_eq!(lead_of(&data, "IDLE")["status"], "quiet");
+    // Disabled with demand outranks an expired lease: the setting still
+    // names itself, and the expired lease's details stay in the row body.
+    task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "DOCS".into(),
+            title: "review me".into(),
+            state: Some(TaskState::Review),
+            ..Default::default()
+        },
+    )
+    .await;
+    disable("DOCS").await;
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    let docs = lead_of(&data, "DOCS");
+    assert_eq!(docs["status"], "off", "{docs}");
+    assert_eq!(docs["expired_lease"]["session"], "docs-lead");
 }
 
 #[tokio::test]
