@@ -1,10 +1,11 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-29
 updated: 2026-12-29
 task: AB-3773
 branch: task/ab-3773
 prs: []
+commits: [b820697]
 ---
 # `release_resumption_uses_a_token_rotated_after_start`: a stopped test proxy frees its port, and a foreign server answers 401
 
@@ -125,12 +126,39 @@ release, and no "unreachable for" — on every run
 
 ## Verification
 
+At commit `b820697` on the 32-CPU Linux 7.2.12 machine, while other jobs ran:
+
 - Positive control before the fix: the 401 failure signature on every run
   (above).
 - `cargo test --locked -q -p autobahn-client --test supervisor
   a_stopped_proxy_refuses_connections_and_holds_its_port`: pass.
-- Full suite and a 20x sweep under load: recorded below when finished.
+- `cargo test --locked -q -p autobahn-client --test supervisor` alone:
+  282 passed, 0 failed, 1 ignored, 107 s.
+- 20 suite runs as two concurrent loops of 10, load average 35-90:
+  `release_resumption_uses_a_token_rotated_after_start` and the whole
+  `behind_proxy` family passed 20/20. The only failures were the
+  leftover-scan family (AB-3757): the two suites share this job's
+  `CARGO_TARGET_DIR`, so each scan matched the sibling suite's supervisor
+  processes by their identical exe path, in every run.
+- 20 sequential suite runs (the original AB-3651 sweep's shape), load
+  average 70-214 against the original 12-42: the target test and the proxy
+  family again passed 20/20; 6 of 20 runs fully green. The failures were
+  the leftover-scan family again — in run 5 the reported `left` pids ran
+  another workspace's supervisor binary
+  (`/tmp/claude-1000/s/.../ab3772/target/.../supervisor-...`), AB-3757's
+  foreign-process counting exactly — plus five singleton timing flakes at
+  that load (`a_live_supervisor_reclaims_at_its_next_renewal` twice, missed
+  its reclaim window by 1.5 s;
+  `a_recovery_dead_after_its_release_is_found_released`;
+  `a_supervisor_stuck_in_finishing_is_killed_at_its_limit` at load 214;
+  `gateway::a_failed_gateway_job_end_does_not_change_the_outcome`), none in
+  the proxy family and none touching the changed code.
+- `cargo fmt --all -- --check`, `cargo clippy --locked --workspace
+  --all-targets -- -D warnings`, `.autobahn/pre-handoff`: pass.
 
 ## Left to do
 
-- Finish the 20x supervisor-suite sweep under load and record the result.
+- None for AB-3773. The leftover-scan family's foreign-process counting
+  under concurrent suites is AB-3757 (related, not the same). Reopen if the
+  test fails with a 401 again: that would mean a listener acquired a held
+  port, so record the listener's pid and exe from the sweep report.
