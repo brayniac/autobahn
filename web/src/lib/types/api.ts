@@ -7,10 +7,17 @@ export type InboxData = {
  */
 questions: Array<InboxQuestion>, 
 /**
- * Open tasks labelled `needs-owner` with no open question: a question
- * written in the task body, answered by editing the task.
+ * Tasks whose remaining work is the owner's own action (AB-3986):
+ * labelled `needs-owner`, no open question, but an answered or
+ * applied one whose note states the action.
  */
-unstructured: Array<InboxUnstructured>, items: Array<InboxItem>, 
+waiting: Array<InboxWaiting>, 
+/**
+ * Open tasks labelled `needs-owner` with no open, answered or applied
+ * question: lead hygiene debt (AB-3986), counted, not listed. A lead
+ * converts each into an `ask_owner` question or removes the label.
+ */
+needs_conversion: number, items: Array<InboxItem>, 
 /**
  * Projects with open research flags, by key.
  */
@@ -98,7 +105,7 @@ detail_html: string | null,
  */
 recommended: boolean, };
 
-export type InboxUnstructured = { 
+export type InboxWaiting = { 
 /**
  * The task's reference, `KEY-N`.
  */
@@ -106,7 +113,12 @@ reference: string,
 /**
  * The project key.
  */
-project: string, title: string, };
+project: string, title: string, 
+/**
+ * The one-line action, from the latest answered or applied question's
+ * applied note (else its answer note, else the answer itself).
+ */
+action: string, };
 
 export type InboxNotification = { 
 /**

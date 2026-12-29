@@ -825,27 +825,98 @@ impl Service {
         row.public()
     }
 
-    /// Open tasks labelled `needs-owner` with no open question, as
-    /// (reference, title, project key), newest first: the inbox's
-    /// "unstructured" questions, written in the task body.
-    pub async fn unstructured_owner_tasks(
-        &self,
-        actor: &Actor,
-    ) -> Result<Vec<(String, String, String)>> {
+    /// Open tasks labelled `needs-owner` whose questions are all answered
+    /// or applied, newest first: the remaining work is the owner's own
+    /// action (AB-3986), stated by the latest such question. The inbox
+    /// shows them as a "Waiting on you" to-do list.
+    pub async fn owner_action_tasks(&self, actor: &Actor) -> Result<Vec<OwnerAction>> {
         let mut qb = sqlx::QueryBuilder::new(
-            "SELECT p.key || '-' || t.number, t.title, p.key FROM tasks t \
+            "SELECT p.key || '-' || t.number, t.title, p.key, \
+                 q.applied_note, q.answer_note, q.answer FROM tasks t \
+             JOIN projects p ON p.id = t.project_id \
+             JOIN task_labels l ON l.task_id = t.id AND l.label = ",
+        );
+        qb.push_bind(NEEDS_OWNER_LABEL).push(
+            " JOIN owner_questions q ON q.id = \
+                 (SELECT q2.id FROM owner_questions q2 WHERE q2.task_id = t.id \
+                     AND q2.state IN ('answered', 'applied') \
+                     ORDER BY q2.number DESC LIMIT 1) \
+             WHERE t.state NOT IN ('done', 'canceled') AND p.merged_into IS NULL \
+                 AND NOT EXISTS (SELECT 1 FROM owner_questions oq \
+                     WHERE oq.task_id = t.id AND oq.state = 'open')",
+        );
+        super::push_visible(&mut qb, actor, "p.customer_id");
+        qb.push(" ORDER BY t.updated_at DESC, t.id DESC");
+        type ActionRow = (
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let rows: Vec<ActionRow> = qb.build_query_as().fetch_all(&self.pool).await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(reference, title, project, applied, answered, answer)| OwnerAction {
+                    action: first_line(applied.as_deref())
+                        .or_else(|| first_line(answered.as_deref()))
+                        .unwrap_or_else(|| {
+                            format!("answered: {}", answer.as_deref().unwrap_or("?"))
+                        }),
+                    reference,
+                    title,
+                    project,
+                },
+            )
+            .collect())
+    }
+
+    /// Open tasks labelled `needs-owner` with no open, answered or applied
+    /// question, as (reference, project key): the label without a question
+    /// is lead hygiene debt (AB-3986) — a lead converts such a task to an
+    /// `ask_owner` question or removes the label. The inbox counts them;
+    /// the owner is not asked to read them.
+    pub async fn unconverted_owner_tasks(&self, actor: &Actor) -> Result<Vec<(String, String)>> {
+        let mut qb = sqlx::QueryBuilder::new(
+            "SELECT p.key || '-' || t.number, p.key FROM tasks t \
              JOIN projects p ON p.id = t.project_id \
              JOIN task_labels l ON l.task_id = t.id AND l.label = ",
         );
         qb.push_bind(NEEDS_OWNER_LABEL).push(
             " WHERE t.state NOT IN ('done', 'canceled') AND p.merged_into IS NULL \
                  AND NOT EXISTS (SELECT 1 FROM owner_questions q \
-                     WHERE q.task_id = t.id AND q.state = 'open')",
+                     WHERE q.task_id = t.id \
+                     AND q.state IN ('open', 'answered', 'applied'))",
         );
         super::push_visible(&mut qb, actor, "p.customer_id");
         qb.push(" ORDER BY t.updated_at DESC, t.id DESC");
         Ok(qb.build_query_as().fetch_all(&self.pool).await?)
     }
+}
+
+/// A task whose remaining work is the owner's own action: `needs-owner`
+/// with no open question, but an answered or applied one.
+#[derive(Debug, Clone)]
+pub struct OwnerAction {
+    /// The task's reference, `KEY-N`.
+    pub reference: String,
+    pub title: String,
+    /// The project key.
+    pub project: String,
+    /// The one-line action: the latest answered or applied question's
+    /// applied note's first line, else its answer note's, else
+    /// "answered: <option>".
+    pub action: String,
+}
+
+/// The first non-empty line of a note, trimmed.
+fn first_line(s: Option<&str>) -> Option<String> {
+    s?.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(Into::into)
 }
 
 #[cfg(test)]

@@ -201,23 +201,40 @@ T2). Whatever the tier, the pull request still needs its recorded
    - You, the lead, can answer it: answer it in the task body
      (`update_task`) or in the next dispatch's handoff.
    - Only the owner can answer it (a product decision, money, hardware,
-     anything outside the repository): add the label `needs-owner` to the
-     task, then ask the owner in the session now. In Claude Code use
-     AskUserQuestion, with the question, the options and your
-     recommendation; elsewhere ask in the same form in chat. When they
-     answer, record the answer in the task body and remove the label. If
-     they defer it, leave the label on.
+     anything outside the repository): ask the owner. Attended, add the
+     label `needs-owner` to the task, then ask in the session now — in
+     Claude Code use AskUserQuestion, with the question, the options and
+     your recommendation; elsewhere ask in the same form in chat. When
+     they answer, record the answer in the task body and remove the label.
+     If they defer it, file the question with `ask_owner`, so the label is
+     backed by a question they can answer in the web inbox later. When
+     nobody watches the session, do not AskUserQuestion and do not add the
+     label yourself: file the question with `ask_owner` (the `lead-resume`
+     skill's `references/unattended.md`).
 
    `update_task` with `labels` replaces the whole list, so pass the task's
    existing labels with `needs-owner` added or removed. The label is what
    makes the web overview show the project as "Needs you"; any other open
    question shows as "With lead" only when the project's `lead.enabled` is
    false; with it true, the overview does not show it. A blocked task shows
-   as neither, labelled or not, because the owner cannot act on it yet; keep
-   the label on and ask when it is unblocked. A task that waits only on the
-   owner is not blocked: leave it ready or in backlog with the label. Do not
-   leave an owner question only in a handoff: nobody asks the owner about it
-   until someone does.
+   as neither, labelled or not, because the owner cannot act on it yet; its
+   question stays open in the inbox and is pressed when the task is
+   unblocked. A task that waits only on the owner is not blocked: leave it
+   ready or in backlog with the label. Do not leave an owner question only
+   in a handoff: nobody asks the owner about it until someone does.
+
+   A lead never leaves `needs-owner` on a task without a question record.
+   When nobody watches the session, an owner decision is asked with
+   `ask_owner`, which adds the label itself; adding the label for a
+   question that was never asked is forbidden. A needs-owner task with no
+   question record is converted on sight: a decision becomes an
+   `ask_owner` question with options and a recommendation; a task waiting
+   only on the owner's own action, or a dated reminder, loses the label
+   (the task body keeps the action). The one labelled state without an
+   open question: an answered question was applied and the remaining step
+   is the owner's own — then `apply_answer` with a note whose first line
+   states that step, and re-add the label (`update_task`); the web inbox
+   shows the line as a "Waiting on you" to-do.
 5. Record the review with autobahn-client's `review_attempt`, before
    step 6. It takes the server's `review_attempt` arguments and records
    the reviewer's usage with them. It is the label that decides whether

@@ -1331,17 +1331,24 @@ async fn inbox_data(svc: &Service, ui: &Ui) -> Result<app::InboxData, Error> {
             title,
         });
     }
-    let unstructured = svc
-        .unstructured_owner_tasks(&v)
+    let waiting = svc
+        .owner_action_tasks(&v)
         .await?
         .into_iter()
-        .filter(|(_, _, project)| !hidden.has(project))
-        .map(|(reference, title, project)| app::InboxUnstructured {
-            reference,
-            project,
-            title,
+        .filter(|a| !hidden.has(&a.project))
+        .map(|a| app::InboxWaiting {
+            reference: a.reference,
+            project: a.project,
+            title: a.title,
+            action: a.action,
         })
         .collect();
+    let needs_conversion = svc
+        .unconverted_owner_tasks(&v)
+        .await?
+        .into_iter()
+        .filter(|(_, project)| !hidden.has(project))
+        .count() as i64;
     let since = now - FAILED_NOTIFICATION_DAYS * 24 * 3_600_000;
     let notifications = svc
         .failed_notifications(&v, since, FAILED_NOTIFICATION_LIMIT)
@@ -1391,7 +1398,8 @@ async fn inbox_data(svc: &Service, ui: &Ui) -> Result<app::InboxData, Error> {
         alerts,
         leads,
         questions,
-        unstructured,
+        waiting,
+        needs_conversion,
         items,
         flags,
         notifications,

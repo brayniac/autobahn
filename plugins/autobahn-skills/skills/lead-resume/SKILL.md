@@ -155,9 +155,23 @@ If there is none, say so and orient from `project_brief` alone.
 Unattended (`AUTOBAHN_LEAD_UNATTENDED=1`), follow "Owner questions" in
 `references/unattended.md` instead. Otherwise, before dispatching anything:
 
+A lead never leaves `needs-owner` on a task without a question record.
+When nobody watches the session, an owner decision is asked with
+`ask_owner`, which adds the label itself; adding the label for a question
+that was never asked is forbidden. A needs-owner task with no question
+record is converted on sight: a decision becomes an `ask_owner` question
+with options and a recommendation; a task waiting only on the owner's own
+action, or a dated reminder, loses the label (the task body keeps the
+action). The one labelled state without an open question: an answered
+question was applied and the remaining step is the owner's own — then
+`apply_answer` with a note whose first line states that step, and re-add
+the label (`update_task`); the web inbox shows the line as a "Waiting on
+you" to-do.
+
 1. `search_tasks` for the project with `label: "needs-owner"` and no
-   `states` (it then returns only open tasks). The lead labels a task this
-   way when its question only the owner can answer. Leave out blocked tasks:
+   `states` (it then returns only open tasks), and `get_task` each one.
+   One with no question record is converted on sight as above; attended, a
+   decision is asked in step 3 rather than filed. Leave out blocked tasks:
    the owner cannot act on one until it is unblocked, and the overview does
    not count it. It comes back in this search at the first resume after it
    is unblocked, and is asked about then.
@@ -172,8 +186,11 @@ Unattended (`AUTOBAHN_LEAD_UNATTENDED=1`), follow "Owner questions" in
    label list, so pass the others). A question with no task gets its answer
    written where the work that depends on it will read it: the task it
    concerns, or a new task.
-5. A question the owner defers keeps its label. Do not dispatch work that
-   depends on a deferred answer.
+5. A question the owner defers is filed with `ask_owner` (question,
+   context, options, recommendation) when it has no question record yet,
+   so the label stays backed by an open question they can answer in the
+   web inbox later. Do not dispatch work that depends on a deferred
+   answer.
 
 ## 3. Build the list to check
 
@@ -275,8 +292,10 @@ if not, handle it below, even if its attempt already has a review:
   The review includes the worker's Open questions, sorted as the
   `delegate` skill, section 2, step 4 says: leave a question the next
   worker or an experiment answers; answer one you can in the task body or
-  the next dispatch; label one only the owner can answer `needs-owner`
-  and ask the owner now, then record the answer and remove the label.
+  the next dispatch; ask the owner now about one only they can answer,
+  labelling the task `needs-owner` (unattended, `ask_owner` files the
+  question and adds the label itself), then record the answer and remove
+  the label.
 - **In `review`, attempt already reviewed.** The verdict was recorded
   and not acted on. Do not record another review. Carry it out: for
   accept, merge per "How the lead works here" and `complete`; for
@@ -332,8 +351,9 @@ with the `research` skill.
 Step 2 asked the person every owner question whose task is not blocked.
 Ask any other question in "Questions for the person" when it next matters,
 stated in full with its options. Do not refer them back to the doc. An owner question that comes
-up during the session is handled as the review in step 4 says: label the
-task `needs-owner` and ask now.
+up during the session is handled as the review in step 4 says: ask now,
+labelling the task `needs-owner` (unattended, `ask_owner` files the
+question and adds the label itself).
 
 ## 6. Tell the person
 
@@ -354,10 +374,12 @@ directory at step 0 and follow it for the whole session; it overrides the
 steps above where they differ. In short:
 
 - no AskUserQuestion: file each owner question with `ask_owner` (question,
-  context, 2 to 8 options with ids, a recommendation); step 2 lists open
-  questions in the handoff instead of asking, carries out answered ones and
-  marks each with `apply_answer`; work that depends on an open question is
-  not dispatched;
+  context, 2 to 8 options with ids, a recommendation), which adds the
+  `needs-owner` label itself — never add the label without asking; step 2
+  lists open questions in the handoff instead of asking, carries out
+  answered ones and marks each with `apply_answer`, and converts a
+  needs-owner task with no question record on sight; work that depends on
+  an open question is not dispatched;
 - merge only when `lead_demand`'s `settings.allow_merge` is true and the
   PR has a recorded accepting review and green CI; otherwise list it under
   "Ready to merge" in the handoff;

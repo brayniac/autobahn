@@ -7,6 +7,23 @@ package when that version is new.
 
 ## Unreleased
 
+- The web inbox's "Unstructured" owner-question section is gone (AB-3986).
+  A task labelled `needs-owner` whose questions are all answered or
+  applied shows under "Waiting on you" as one line: the task, its title
+  and the owner's own next step, taken from the latest such question's
+  applied note's first line (else the answer note's, else the answer) —
+  never "answer by editing the task". A labelled task with no question
+  record at all shows only as a "needs conversion" count: lead hygiene
+  debt, not something the owner reads. A task with an open question
+  appears once, in the questions list. `/inbox.json` replaces
+  `unstructured` with `waiting` (`reference`, `project`, `title`,
+  `action`) and `needs_conversion`. The lead skills (delegate,
+  lead-resume, lead-suspend, research) state the matching contract:
+  unattended, an owner decision is asked with `ask_owner`, which adds the
+  label itself; the label never stands without a question record; a
+  labelled task without one is converted on sight — a decision becomes an
+  `ask_owner` question, a pure owner action or dated reminder loses the
+  label.
 - autobahn-client: a job's supervisor no longer reads another actor's
   unrelated event on the claimed task — a lead's `log_progress` or an
   `owner_answer_applied` — as a lease loss (AB-3841). On the first

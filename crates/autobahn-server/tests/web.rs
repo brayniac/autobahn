@@ -5167,8 +5167,12 @@ async fn overview_json_reflects_task_claim_and_move_to_review_with_connect_src_c
 
 /// An owner question (AB-2529) on the inbox and in `/inbox.json`: its
 /// options, the recommendation, the other box, markdown rendered without raw
-/// HTML; a question in a hidden project left out; a needs-owner task with no
-/// question listed as unstructured; and the task page's question list.
+/// HTML; a question in a hidden project left out; and the task page's
+/// question list. The needs-owner renderings (AB-3986): a task with an open
+/// question appears once, in questions; one whose answer was applied with
+/// the owner's remaining action re-labelled shows as a "Waiting on you"
+/// to-do with the applied note's first line; one labelled with no question
+/// at all is only counted, as conversion debt, hidden projects left out.
 #[tokio::test]
 async fn inbox_shows_owner_questions() {
     use autobahn_server::service::questions::{NewQuestion, QuestionOption};
@@ -5222,13 +5226,26 @@ async fn inbox_shows_owner_questions() {
         )
         .await
         .unwrap();
-    let unstructured = task(
+    // Conversion debt: labelled, no question record at all.
+    task(
         &w.svc,
         &pi,
         NewTask {
             project: "WEB".into(),
             title: "Old style question".into(),
             state: Some(TaskState::Blocked),
+            labels: vec!["needs-owner".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    // The same state in a hidden project counts nowhere.
+    task(
+        &w.svc,
+        &pi,
+        NewTask {
+            project: "SECRET".into(),
+            title: "hidden-task-title 3".into(),
             labels: vec!["needs-owner".into()],
             ..Default::default()
         },
@@ -5263,10 +5280,12 @@ async fn inbox_shows_owner_questions() {
     assert_eq!(opts[0]["detail_html"], "<p>behind a <em>flag</em></p>\n");
     assert_eq!(opts[1]["recommended"], false);
     assert!(opts[1]["detail_html"].is_null());
-    let un = data["unstructured"].as_array().unwrap();
-    assert_eq!(un.len(), 1, "{data}");
-    assert_eq!(un[0]["reference"], unstructured.as_str());
-    assert_eq!(un[0]["title"], "Old style question");
+    // WEB-1 carries needs-owner with its open question: it appears once,
+    // in questions — not as a to-do and not in the conversion count. The
+    // labelled task with no question is only counted; the hidden one not
+    // even there.
+    assert_eq!(data["waiting"].as_array().unwrap().len(), 0, "{data}");
+    assert_eq!(data["needs_conversion"], 1, "{data}");
 
     let resp = reqwest::get(format!("{}/inbox.json", w.base))
         .await
@@ -5305,6 +5324,39 @@ async fn inbox_shows_owner_questions() {
     assert!(t.contains("WEB-1#q1 · answered"), "{t}");
     assert!(t.contains("Answered by alice"), "{t}");
     assert!(t.contains("after the release"), "{t}");
+
+    // Applied with the owner's remaining action as the note's first line,
+    // and the label re-added (the lead's convert-on-sight contract,
+    // AB-3986): the task is a one-line "Waiting on you" to-do.
+    w.svc
+        .apply_answer(
+            &pi,
+            "WEB-1#q1",
+            "Rotate the production key.\nStaging was rotated by the lead.",
+            None,
+        )
+        .await
+        .unwrap();
+    w.svc
+        .update_task(
+            &pi,
+            "WEB-1",
+            autobahn_server::service::TaskPatch {
+                labels: Some(vec!["needs-owner".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    assert_eq!(data["questions"].as_array().unwrap().len(), 0, "{data}");
+    let waiting = data["waiting"].as_array().unwrap();
+    assert_eq!(waiting.len(), 1, "{data}");
+    assert_eq!(waiting[0]["reference"], "WEB-1");
+    assert_eq!(waiting[0]["project"], "WEB");
+    assert_eq!(waiting[0]["title"], format!("Fix the login form {T_TASK}"));
+    assert_eq!(waiting[0]["action"], "Rotate the production key.");
+    assert_eq!(data["needs_conversion"], 1, "{data}");
 }
 
 /// A push notification that failed its last retry (AB-2530) is listed on

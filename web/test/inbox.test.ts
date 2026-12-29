@@ -5,7 +5,8 @@ import type { InboxData, LeadRow } from "../src/lib/types/api";
 
 const EMPTY = {
   questions: [],
-  unstructured: [],
+  waiting: [],
+  needs_conversion: 0,
   notifications: [],
   leads: [],
   alerts: [],
@@ -154,6 +155,53 @@ describe("Inbox", () => {
       "2026-12-25T00:38:00Z",
     );
     expect(container).toBeTruthy();
+  });
+});
+
+describe("Inbox owner to-dos", () => {
+  it("lists a waiting-on-you task as one line with its action", () => {
+    const { container } = render(Inbox, {
+      data: {
+        ...DATA,
+        waiting: [
+          {
+            reference: "WEB-7",
+            project: "WEB",
+            title: "Rotate the deploy key",
+            action: "Rotate the production key and close the task.",
+          },
+        ],
+      },
+    });
+    expect(screen.getByText("Waiting on you")).toBeTruthy();
+    const items = container.querySelectorAll("ul.waiting li");
+    expect(items).toHaveLength(1);
+    expect(items[0].querySelector("a")!.getAttribute("href")).toBe("/t/WEB-7");
+    expect(items[0].textContent).toContain(
+      "Rotate the production key and close the task.",
+    );
+    expect(container.textContent).not.toContain("Unstructured");
+    expect(container.textContent).not.toContain("editing the task");
+  });
+
+  it("shows unconverted needs-owner tasks only as a count", () => {
+    const { container } = render(Inbox, {
+      data: { ...DATA, needs_conversion: 2 },
+    });
+    const note = container.querySelector("p.needs-conversion")!;
+    const text = note.textContent!.replace(/\s+/g, " ");
+    expect(text).toContain("2 needs-owner tasks carry no question");
+    expect(text).toContain("Nothing for you to read");
+    // A count, not a list: no task links and no list items.
+    expect(note.querySelector("a")).toBeNull();
+    expect(container.querySelector("ul.waiting")).toBeNull();
+  });
+
+  it("renders neither section when there is nothing for the owner", () => {
+    const { container } = render(Inbox, { data: DATA });
+    expect(container.textContent).not.toContain("Waiting on you");
+    expect(container.querySelector("p.needs-conversion")).toBeNull();
+    expect(container.textContent).not.toContain("Unstructured");
   });
 });
 

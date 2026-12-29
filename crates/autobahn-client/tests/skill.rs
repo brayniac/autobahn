@@ -501,6 +501,50 @@ fn attempt_group_skills_state_their_tools_and_rules() {
     );
 }
 
+/// Every decision is a structured question and every remaining owner
+/// action a to-do (AB-3986): the lead skills state the needs-owner
+/// contract — unattended, the ask is `ask_owner`, which adds the label
+/// itself; no needs-owner without a question record; convert on sight —
+/// uniformly, and the unattended reference carries the procedure.
+#[test]
+fn the_skills_state_the_needs_owner_contract() {
+    for (name, skill) in [
+        ("delegate", DELEGATE),
+        ("lead-resume", LEAD_RESUME),
+        ("lead-suspend", LEAD_SUSPEND),
+        ("research", RESEARCH),
+    ] {
+        let s = collapse_ws(skill);
+        for must in [
+            "A lead never leaves `needs-owner` on a task without a question record.",
+            "asked with `ask_owner`, which adds the label itself",
+            "adding the label for a question that was never asked is forbidden",
+            "converted on sight: a decision becomes an `ask_owner` question \
+             with options and a recommendation",
+            "loses the label (the task body keeps the action)",
+            "\"Waiting on you\" to-do",
+        ] {
+            let must = collapse_ws(must);
+            assert!(s.contains(&must), "{name} lacks {must:?}");
+        }
+    }
+    let unattended = collapse_ws(LEAD_UNATTENDED);
+    for must in [
+        "`ask_owner` adds the `needs-owner` label itself; adding the label \
+         for a question that was never asked is forbidden",
+        "A needs-owner task with no question record at all is converted on sight",
+        "loses the label (`update_task` with the label list minus `needs-owner`",
+        "re-add `needs-owner` (`update_task`): the web inbox shows the line \
+         as a \"Waiting on you\" to-do",
+    ] {
+        let must = collapse_ws(must);
+        assert!(
+            unattended.contains(&must),
+            "lead-resume references/unattended.md lacks {must:?}"
+        );
+    }
+}
+
 /// A task lease belongs to a session, not an actor: an attended lead and an
 /// unattended one share an actor token, and `pickup` refuses a lease another
 /// session of the caller's actor holds unless `take_over` is passed

@@ -22,8 +22,10 @@ question with `ask_owner` on the task it concerns:
 `question` stated in full, `context` (what you saw and why you ask), 2 to 8
 `options` each with a short `id` (`a`-`z`, `0`-`9`, `-`) and a `label`, and
 a `recommendation` naming one of them. The owner answers in the web inbox.
-Do not dispatch work that depends on an open question. Never answer your
-own question, and never `apply_answer` one that has no answer.
+`ask_owner` adds the `needs-owner` label itself; adding the label for a
+question that was never asked is forbidden. Do not dispatch work that
+depends on an open question. Never answer your own question, and never
+`apply_answer` one that has no answer.
 
 `lead-resume` step 2 becomes:
 
@@ -32,7 +34,10 @@ own question, and never `apply_answer` one that has no answer.
    their state.
 2. **Answered** (not yet applied): carry the answer out (record it in the
    task body, dispatch or merge what it allows), then `apply_answer` with
-   a `note` saying what you did. An answer you cannot act on yet stays
+   a `note` saying what you did. When the remaining step is the owner's
+   own action, make the note's first line that step and re-add
+   `needs-owner` (`update_task`): the web inbox shows the line as a
+   "Waiting on you" to-do. An answer you cannot act on yet stays
    unapplied; say why in the handoff.
 3. **Open**: do not ask. List it in the handoff's "Tasks labelled
    needs-owner" with its question id.
@@ -40,6 +45,11 @@ own question, and never `apply_answer` one that has no answer.
    person", with no question record: file it with `ask_owner` on the task
    it concerns or the task whose work waits on it. One with neither stays
    listed in the handoff.
+5. A needs-owner task with no question record at all is converted on
+   sight: a decision becomes an `ask_owner` question with options and a
+   recommendation (step 4); a task waiting only on the owner's own action,
+   or a dated reminder, loses the label (`update_task` with the label list
+   minus `needs-owner`; the task body keeps the action).
 
 An owner question that comes up during the session (in a review's Open
 questions, `lead-resume` step 4) is filed the same way, not asked.

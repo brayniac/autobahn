@@ -292,7 +292,8 @@ describe("Layout Research nav tab", () => {
     const first = render(Inbox, {
       data: {
         questions: [],
-        unstructured: [],
+        waiting: [],
+        needs_conversion: 0,
         items: [],
         flags: [],
         notifications: [],
@@ -314,7 +315,8 @@ describe("Layout Research nav tab", () => {
     const second = render(Inbox, {
       data: {
         questions: [],
-        unstructured: [],
+        waiting: [],
+        needs_conversion: 0,
         items: [],
         flags: [],
         notifications: [],

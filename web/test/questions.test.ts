@@ -54,7 +54,8 @@ describe("Questions on the inbox", () => {
   it("renders a card with radio options, the recommendation and other", () => {
     const data: InboxData = {
       questions: [Q],
-      unstructured: [{ reference: "WEB-9", project: "WEB", title: "Old ask" }],
+      waiting: [],
+      needs_conversion: 0,
       items: [],
       flags: [],
       notifications: [],
@@ -73,8 +74,6 @@ describe("Questions on the inbox", () => {
     expect(rec).toHaveLength(1);
     expect(rec[0].closest("label")!.textContent).toContain("LRU");
     expect(card.querySelector("details")!.textContent).toContain("profile");
-    const old = screen.getByRole("link", { name: "WEB-9" });
-    expect(old.getAttribute("href")).toBe("/t/WEB-9");
     expect(screen.getByRole("link", { name: "token page" })).toBeTruthy();
   });
 
@@ -91,7 +90,8 @@ describe("Questions on the inbox", () => {
     render(Inbox, {
       data: {
         questions: [],
-        unstructured: [],
+        waiting: [],
+        needs_conversion: 0,
         items: [],
         flags: [],
         notifications: [],

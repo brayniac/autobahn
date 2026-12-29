@@ -37,6 +37,7 @@ separate reading task. The lead reviews the reading and answers the flag.
 | `pickup` | autobahn-client | check out a reading task's attempt to review it |
 | `checkpoint` | autobahn-client | send a reading task back with the review's findings |
 | `review_attempt` | autobahn-client | record the review of a reading task's attempt |
+| `ask_owner` | autobahn | file an owner question found in the review, unattended |
 | `complete` | autobahn-client | complete a reading task dispatched in a repository |
 
 ## Rules from the server
@@ -231,6 +232,18 @@ questions), then the steps below. Step 2 is `delegate` step 5's
 `review_attempt`, with `tier` T2 and the reviewer's `reviewer_agent_id`;
 skip the diff, `review_tier` and the acceptance commands. There is no diff,
 so the review is of the doc.
+
+An owner question found here follows the same contract as the lead
+skills. A lead never leaves `needs-owner` on a task without a question
+record. When nobody watches the session, an owner decision is asked with
+`ask_owner`, which adds the label itself; adding the label for a question
+that was never asked is forbidden. A needs-owner task with no question
+record is converted on sight: a decision becomes an `ask_owner` question
+with options and a recommendation; a task waiting only on the owner's own
+action, or a dated reminder, loses the label (the task body keeps the
+action). An applied answer whose remaining step is the owner's own keeps
+the label, and the web inbox shows the applied note's first line as a
+"Waiting on you" to-do.
 
 A worker without the autobahn MCP tools (pi runs with `--no-mcp`) cannot
 call `write_doc` or `create_task`. Its handoff then holds the doc's full text

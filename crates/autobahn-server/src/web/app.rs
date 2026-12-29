@@ -111,18 +111,24 @@ pub(super) fn shell<T: Serialize>(
 // ---- Page data ------------------------------------------------------------
 
 /// `/inbox` and `/inbox.json`: the open owner questions, newest first; the
-/// tasks labelled `needs-owner` with no open question; the proposed tasks of
-/// every project the UI shows, newest first, research flags left out; the
-/// open research flags as one row per project; and the push notifications
-/// that failed in the last week.
+/// tasks waiting on the owner's own action; the count of `needs-owner`
+/// tasks a lead left without a question; the proposed tasks of every
+/// project the UI shows, newest first, research flags left out; the open
+/// research flags as one row per project; and the push notifications that
+/// failed in the last week.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct InboxData {
     /// Open owner questions (ask_owner), newest first.
     pub questions: Vec<InboxQuestion>,
-    /// Open tasks labelled `needs-owner` with no open question: a question
-    /// written in the task body, answered by editing the task.
-    pub unstructured: Vec<InboxUnstructured>,
+    /// Tasks whose remaining work is the owner's own action (AB-3986):
+    /// labelled `needs-owner`, no open question, but an answered or
+    /// applied one whose note states the action.
+    pub waiting: Vec<InboxWaiting>,
+    /// Open tasks labelled `needs-owner` with no open, answered or applied
+    /// question: lead hygiene debt (AB-3986), counted, not listed. A lead
+    /// converts each into an `ask_owner` question or removes the label.
+    pub needs_conversion: i64,
     pub items: Vec<InboxItem>,
     /// Projects with open research flags, by key.
     pub flags: Vec<InboxFlags>,
@@ -340,15 +346,19 @@ pub(super) struct InboxOption {
     pub recommended: bool,
 }
 
-/// A task labelled `needs-owner` with no open structured question.
+/// A task on the inbox's "Waiting on you" list: its questions are answered
+/// or applied and the remaining work is the owner's own action.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
-pub(super) struct InboxUnstructured {
+pub(super) struct InboxWaiting {
     /// The task's reference, `KEY-N`.
     pub reference: String,
     /// The project key.
     pub project: String,
     pub title: String,
+    /// The one-line action, from the latest answered or applied question's
+    /// applied note (else its answer note, else the answer itself).
+    pub action: String,
 }
 
 /// `/inbox/token`: the page that keeps an answer token in the browser's
@@ -1276,7 +1286,7 @@ mod tests {
             InboxData::decl(&cfg),
             InboxQuestion::decl(&cfg),
             InboxOption::decl(&cfg),
-            InboxUnstructured::decl(&cfg),
+            InboxWaiting::decl(&cfg),
             InboxNotification::decl(&cfg),
             InboxTokenData::decl(&cfg),
             InboxItem::decl(&cfg),
@@ -1404,7 +1414,8 @@ mod tests {
     fn the_shell_escapes_the_data_and_fills_the_marker() {
         let data = InboxData {
             questions: vec![],
-            unstructured: vec![],
+            waiting: vec![],
+            needs_conversion: 0,
             items: vec![InboxItem {
                 reference: "WEB-1".into(),
                 project: "WEB".into(),
