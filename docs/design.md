@@ -14628,13 +14628,19 @@ nothing, so a removed group file is never recreated. The group lock is
 never held while taking the task lock or while waiting on the server.
 
 For `add_group_jobs`, the client writes a new `request` id with the call's
-arguments into the group file before the call, reuses it when a retried
-`dispatch(task, group, workers)` has equal arguments, and removes it when
-a response arrives. A later deliberate call with the same arguments
-therefore gets a new id and adds slots. A `dispatch(task, group, workers)`
-whose arguments differ from a pending `request` is refused, naming the
-pending request and its arguments, because that request may have added
-slots on the server; the lead repeats the pending call first.
+arguments into the group file before the call, and reuses it when a retried
+`dispatch(task, group, workers)` has equal arguments. It removes it when
+the server refuses the call, and otherwise only once the next slot's
+dispatch has an outcome (AB-4059; see the `dispatch(task, group, workers,
+replaces?)` note). The client cannot tell a repeat from a deliberate call
+with the same arguments: a call that reuses a pending id says in its
+warnings that it added no new slots if the request had added them, and an
+error for a group with no slot to dispatch says the request is cleared, so
+the next call with the same arguments gets a new id and adds slots. A
+`dispatch(task, group, workers)` whose arguments differ from a pending
+`request` is refused, naming the pending request and its arguments,
+because that request may have added slots on the server; the lead repeats
+the pending call first.
 
 The pass records every error its dispatch returns in the group file, with
 the job id when there is one, and `job_status` on the group shows the

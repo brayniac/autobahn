@@ -2299,14 +2299,17 @@ async fn a_group_to_add_to(s: &Setup) -> (PathBuf, String, String) {
 /// adds one `pi-local` slot to `g`; returns it, the call's id and the pause
 /// file, once the server has added the slot.
 async fn paused_after_add(s: &Setup, cfg: &Path, g: &str) -> (McpProc, u64, PathBuf) {
+    paused_at(s, cfg, g, "group_after_add_slots").await
+}
+
+/// [`paused_after_add`] with the client paused at the fault point `point`,
+/// which comes after the add.
+async fn paused_at(s: &Setup, cfg: &Path, g: &str, point: &str) -> (McpProc, u64, PathBuf) {
     let p = s.tmp.path().join("pause");
     let mut c = McpProc::start_env_vars(
         s,
         cfg,
-        &[(
-            "AUTOBAHN_TEST_PAUSE",
-            &format!("group_after_add_slots={}", p.display()),
-        )],
+        &[("AUTOBAHN_TEST_PAUSE", &format!("{point}={}", p.display()))],
     )
     .await;
     let id = c.next;
@@ -2333,6 +2336,10 @@ async fn repeat_the_add(s: &Setup, cfg: &Path, g: &str) {
         .await;
     let all = slots(s, g).await;
     assert_eq!(all.len(), 3, "each slot once: {all:?} {v}");
+    assert!(
+        v["warnings"].to_string().contains("repeated the pending"),
+        "the repeat says it added no new slots: {v}"
+    );
     assert!(
         groups::read(&layout(s), g)
             .unwrap()
@@ -2394,6 +2401,136 @@ async fn a_failed_fetch_after_the_add_names_the_next_step() {
     let _ = c.child.wait().await;
     proxy.restart().await;
     repeat_the_add(&s, &cfg, &g).await;
+}
+
+/// A kill after the next slot's `fetch`, just before its dispatch, keeps
+/// `pending_add` too, so the repeat adds no slot twice (AB-4059). Clearing
+/// it right after the `fetch` made the repeat add a fourth slot.
+#[tokio::test]
+async fn a_repeat_after_a_kill_before_start_slot_adds_each_slot_once() {
+    let s = setup().await;
+    let (cfg, g, _) = a_group_to_add_to(&s).await;
+    let (mut c, _, _) = paused_at(&s, &cfg, &g, "group_before_start_slot").await;
+    c.child.kill().await.unwrap();
+    assert!(
+        groups::read(&layout(&s), &g)
+            .unwrap()
+            .unwrap()
+            .pending_add
+            .is_some(),
+        "the add's request is kept until the slot is dispatched"
+    );
+    repeat_the_add(&s, &cfg, &g).await;
+}
+
+/// Dispatches the lowest planned slot of `g` with `dispatch(task, group)`
+/// and lets its job finish.
+async fn run_next_slot(c: &mut McpProc, s: &Setup, g: &str) {
+    let v = c
+        .call("dispatch", json!({ "task": "WEB-1", "group": g }))
+        .await;
+    let job = v["jobs"].as_array().unwrap().last().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_file(&job_dir(s, &job).join("started"), 30).await;
+    go(s, &job);
+    c.call("wait_job", json!({ "job": job, "timeout_seconds": 60 }))
+        .await;
+}
+
+/// After a kill past the add, `dispatch(task, group)` runs the added slot
+/// and leaves `pending_add`. A later call with the same arguments reuses
+/// the request, so it adds nothing, and its view says so (AB-4059).
+#[tokio::test]
+async fn an_add_that_reuses_a_pending_request_says_it_added_no_slot() {
+    let s = setup().await;
+    let (cfg, g, _) = a_group_to_add_to(&s).await;
+    let (mut c, _, _) = paused_after_add(&s, &cfg, &g).await;
+    c.child.kill().await.unwrap();
+    let mut c = McpProc::start(&s, &cfg).await;
+    run_next_slot(&mut c, &s, &g).await;
+    let v = c
+        .call(
+            "dispatch",
+            json!({ "task": "WEB-1", "group": g, "workers": ["pi-local"] }),
+        )
+        .await;
+    assert_eq!(slots(&s, &g).await.len(), 3, "{v}");
+    let w = v["warnings"].to_string();
+    assert!(
+        w.contains("repeated the pending") && w.contains("no new slots were added"),
+        "{v}"
+    );
+    assert!(
+        groups::read(&layout(&s), &g)
+            .unwrap()
+            .unwrap()
+            .pending_add
+            .is_none()
+    );
+    let job = v["jobs"][2]["id"].as_str().unwrap().to_string();
+    wait_file(&job_dir(&s, &job).join("started"), 30).await;
+    go(&s, &job);
+    c.call("wait_job", json!({ "job": job, "timeout_seconds": 60 }))
+        .await;
+    c.stdin = None;
+    let _ = c.child.wait().await;
+}
+
+/// When every added slot ran between the kill and the repeat, the repeat
+/// finds no slot to dispatch: its error says the slots were already added
+/// and that another identical call adds new ones, `pending_add` is gone,
+/// and an add with other arguments is no longer refused (AB-4059).
+/// Keeping `pending_add` on that answer left the group refusing every
+/// other add.
+#[tokio::test]
+async fn a_repeat_on_a_finished_group_clears_the_request() {
+    let s = setup().await;
+    let (cfg, g, _) = a_group_to_add_to(&s).await;
+    let (mut c, _, _) = paused_after_add(&s, &cfg, &g).await;
+    c.child.kill().await.unwrap();
+    let mut c = McpProc::start(&s, &cfg).await;
+    run_next_slot(&mut c, &s, &g).await;
+    run_next_slot(&mut c, &s, &g).await;
+    let r = c
+        .call_raw(
+            "dispatch",
+            json!({ "task": "WEB-1", "group": g, "workers": ["pi-local"] }),
+        )
+        .await;
+    assert_eq!(r["isError"], true, "{r}");
+    let m = r["content"][0]["text"].as_str().unwrap_or("").to_string();
+    assert!(
+        m.contains("were already added")
+            && m.contains("another dispatch with the same arguments adds new slots"),
+        "{m}"
+    );
+    assert_eq!(slots(&s, &g).await.len(), 3);
+    assert!(
+        groups::read(&layout(&s), &g)
+            .unwrap()
+            .unwrap()
+            .pending_add
+            .is_none()
+    );
+    let v = c
+        .call(
+            "dispatch",
+            json!({ "task": "WEB-1", "group": g, "workers": ["pi-local", "pi-local"] }),
+        )
+        .await;
+    assert_eq!(slots(&s, &g).await.len(), 5, "{v}");
+    let job = v["jobs"].as_array().unwrap().last().unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_file(&job_dir(&s, &job).join("started"), 30).await;
+    go(&s, &job);
+    c.call("wait_job", json!({ "job": job, "timeout_seconds": 60 }))
+        .await;
+    c.stdin = None;
+    let _ = c.child.wait().await;
 }
 
 /// `dispatch` refuses argument combinations that match no form.

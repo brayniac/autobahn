@@ -102,7 +102,8 @@ impl GroupArgs {
 
 /// An `add_group_jobs` call that may have reached the server, kept in the
 /// group file so that a repeat sends the same `request` and adds no slot
-/// twice. Cleared once the server answers.
+/// twice. Cleared on a refusal, and once the next slot's dispatch has an
+/// outcome (AB-4059).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingAdd {
     pub request: String,
@@ -171,7 +172,8 @@ pub struct GroupFile {
     pub stopped: Option<GroupError>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<GroupError>,
-    /// An `add_group_jobs` call that got no response.
+    /// An `add_group_jobs` call whose slots may have been added but whose
+    /// next slot has no dispatch outcome yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_add: Option<PendingAdd>,
     /// Fields a newer client wrote, kept across an update by this one.
@@ -1009,10 +1011,12 @@ impl Dispatcher {
     /// server refuses it while the task has a lease, once the group has a
     /// selection, and for a replaced job that is still running.
     ///
-    /// The call's `request` id is written to the group file first, so a
-    /// repeat after a call that got no response sends the same id and adds
-    /// no slot twice. A repeat with other arguments is refused until the
-    /// first one is answered by repeating it.
+    /// The call's `request` id is written to the group file first and kept
+    /// until the next slot's dispatch has an outcome, so a repeat after an
+    /// interruption sends the same id and adds no slot twice. A call with
+    /// other arguments is refused until the pending one is repeated. A call
+    /// that reuses a pending id says so in its warnings, as the client
+    /// cannot tell a repeat from a deliberate identical add.
     pub async fn add_slots(
         self: &Arc<Self>,
         lead: &Tracker,
@@ -1035,7 +1039,7 @@ impl Dispatcher {
         {
             bail!("replaces {r:?} is not a job id");
         }
-        let warnings = self.refresh();
+        let mut warnings = self.refresh();
         let layout = self.layout();
         let Some(f) = read(&layout, group)? else {
             bail!(
@@ -1095,9 +1099,10 @@ impl Dispatcher {
         let want = (workers.clone(), replaces.clone());
         let request = format!("r{}", crate::dispatch::new_job_id());
         let mut clash: Option<PendingAdd> = None;
+        let mut reused = false;
         let held = update(&layout, group, |g| match &g.pending_add {
             Some(p) if (p.workers.clone(), p.replaces.clone()) != want => clash = Some(p.clone()),
-            Some(_) => {}
+            Some(_) => reused = true,
             None => {
                 g.pending_add = Some(PendingAdd {
                     request: request.clone(),
@@ -1110,8 +1115,9 @@ impl Dispatcher {
         .with_context(|| format!("the group file of {group} is gone"))?;
         if let Some(p) = clash {
             bail!(
-                "an earlier add_group_jobs of group {group} got no response (workers {:?}, \
-                 replaces {:?}, request {}); repeat it with those arguments first",
+                "an earlier add_group_jobs of group {group} is pending (workers {:?}, \
+                 replaces {:?}, request {}): it may have added its slots, and its next slot \
+                 has no dispatch outcome yet; repeat it with those arguments first",
                 p.workers,
                 p.replaces,
                 p.request
@@ -1120,6 +1126,15 @@ impl Dispatcher {
         let pending = held
             .pending_add
             .context("pending add_group_jobs not recorded")?;
+        if reused {
+            warnings.push(format!(
+                "this call repeated the pending add_group_jobs request {} of group {group} \
+                 (an earlier call with these arguments was interrupted); if it had already \
+                 added its slots, no new slots were added; another call with the same \
+                 arguments adds new ones",
+                pending.request
+            ));
+        }
         crate::faults::pause("group_before_add_slots").await?;
         let r: Result<Value> = lead
             .call(
@@ -1204,9 +1219,19 @@ impl Dispatcher {
         let Some(g) = fetch(lead, group).await.map_err(before)? else {
             return Err(before(anyhow!("the server does not know group {group}")));
         };
+        // An error for a group with no slot to dispatch: with `pending`, the
+        // request's slots were added and it is cleared, which the lead needs
+        // to know before repeating the call.
+        let added = |m: String| match pending {
+            Some(request) => anyhow!(
+                "{m}; the slots of request {request} were already added, and the request is \
+                 cleared, so another dispatch with the same arguments adds new slots"
+            ),
+            None => anyhow!("{m}"),
+        };
         if g.state != "open" {
             self.clear_pending_add(group, pending).await;
-            bail!("group {group} is {}", g.state);
+            return Err(added(format!("group {group} is {}", g.state)));
         }
         let has_claimed = g.slots.iter().any(|s| s.state == "claimed");
         let running_here = local_jobs(&self.layout(), group)
@@ -1221,7 +1246,7 @@ impl Dispatcher {
         }
         let Some(next) = g.next() else {
             self.clear_pending_add(group, pending).await;
-            bail!("group {group} has no planned slot");
+            return Err(added(format!("group {group} has no planned slot")));
         };
         crate::faults::pause("group_before_start_slot").await?;
         let started = self
