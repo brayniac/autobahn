@@ -7,6 +7,12 @@ package when that version is new.
 
 ## Unreleased
 
+- A client-start or service pass no longer leaves a done role job's token
+  files and tokens until the next pass when the job's `supervisor.lock` is
+  held for a moment. The pass's own earlier steps take that lock, and a child
+  the client forks meanwhile holds a copy until it starts its program; the
+  revocation now tries again for up to 1 s, as the kept-release resume does
+  (AB-3651).
 - autobahn-client: the leads loop's launch preflight also answers Claude
   Code's first-run prompts in the lead's profile (AB-3709): it seeds
   `hasCompletedOnboarding: true`, so a new profile shows no theme picker,
