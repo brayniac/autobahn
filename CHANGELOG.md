@@ -16,12 +16,17 @@ package when that version is new.
   takes the lease or the task (another session's claim or renewal, a
   release, a completion, a handoff, a group abandon, an `update_task` that
   changes the state or the title, body or acceptance) counts now; a label,
-  priority, assignee or workstream edit does not;
-  whether the lease still names the job is checked on the renewal
-  response's holder and session before any push, as before. A genuine
-  loss — the lease expires and another session claims (AB-3660's
-  session-scoped semantics), or the task is re-scoped meanwhile — is
-  still reported.
+  priority, assignee or workstream edit does not. Whether the lease still
+  names the job is checked on the renewal response's holder and session
+  before any push, as before. A genuine loss — the lease expires and
+  another session claims (AB-3660's session-scoped semantics), or the task
+  is re-scoped meanwhile — is still reported.
+- The web lead status page says when `lead.enabled = false` suppresses
+  demand (AB-3756). Such a project showed "quiet" beside nonzero demand
+  counts, with nothing naming the setting; its row now reads
+  "Off: lead.enabled = false" beside the counts, and sorts after expired
+  leases and before quiet projects. `/inbox.json`'s lead rows gain the
+  `off` status. A disabled project with no demand still reads "quiet".
 - A client-start or service pass no longer leaves a done role job's token
   files and tokens until the next pass when the job's `supervisor.lock` is
   held for a moment. The pass's own earlier steps take that lock, and a child

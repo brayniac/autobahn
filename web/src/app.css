@@ -53,6 +53,9 @@ article.question textarea {
 .lead-row.lead-expired {
   border-color: var(--badge-waiting-border);
 }
+.lead-row.lead-off {
+  border-color: var(--badge-waiting-border);
+}
 .lead-row.lead-quiet {
   opacity: 0.7;
 }

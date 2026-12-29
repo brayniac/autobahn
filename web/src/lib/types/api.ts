@@ -23,7 +23,8 @@ notifications: Array<InboxNotification>,
 /**
  * One row per project the UI shows: who holds its lead lease and what
  * demand waits. Projects that need a lead and have none first, then
- * held leases, then expired ones, then quiet projects.
+ * held leases, then expired ones, then projects whose demand
+ * `lead.enabled = false` suppresses, then quiet projects.
  */
 leads: Array<LeadRow>, 
 /**
@@ -202,8 +203,10 @@ project: string,
 href: string, 
 /**
  * `needed`: demand and no live lease (highlighted). `held`: a live
- * lease or launch reservation. `expired`: a lease past its expiry that
- * the sweep has not cleared, and no demand. `quiet`: neither.
+ * lease or launch reservation. `off`: demand that `lead.enabled =
+ * false` suppresses (AB-3708), so no client launches for it. `expired`:
+ * a lease past its expiry that the sweep has not cleared, and no
+ * demand. `quiet`: none of these.
  */
 status: string, 
 /**
