@@ -5053,6 +5053,34 @@ async fn keep_a_release(
     job.id
 }
 
+/// AB-3773: a stopped proxy refuses connections, as a server that has
+/// exited does, and holds its port, so a concurrent test's server cannot
+/// bind it and answer a retried call with a 401 for the unknown token.
+#[tokio::test]
+async fn a_stopped_proxy_refuses_connections_and_holds_its_port() {
+    let p = proxy::Proxy::start("http://127.0.0.1:1").await;
+    let addr: std::net::SocketAddr = p.url().trim_start_matches("http://").parse().unwrap();
+    p.stop().await;
+    let e = tokio::net::TcpStream::connect(addr).await.unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused, "{e}");
+    // The port stays owned: a bind without SO_REUSEADDR is refused. (A
+    // test's bind of "127.0.0.1:0" cannot be steered here; Linux's
+    // ephemeral allocation skips an owned port, measured at 0 collisions
+    // in 50,000 such binds with 2,000 ports held. An explicit bind with
+    // SO_REUSEADDR could share the port, but no test binds another's
+    // address on purpose.)
+    let held = tokio::net::TcpSocket::new_v4().unwrap();
+    let e = held.bind(addr).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
+    p.restart().await;
+    // Listening again: a connection is accepted.
+    tokio::net::TcpStream::connect(addr).await.unwrap();
+    p.stop().await;
+    let held = tokio::net::TcpSocket::new_v4().unwrap();
+    let e = held.bind(addr).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
+}
+
 #[tokio::test]
 async fn a_release_that_fails_past_its_budget_is_completed_at_the_next_client_start() {
     let mut s = setup().await;

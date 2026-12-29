@@ -1,0 +1,136 @@
+---
+status: open
+opened: 2026-12-29
+updated: 2026-12-29
+task: AB-3773
+branch: task/ab-3773
+prs: []
+---
+# `release_resumption_uses_a_token_rotated_after_start`: a stopped test proxy frees its port, and a foreign server answers 401
+
+## Goal
+
+`release_resumption_uses_a_token_rotated_after_start`
+(`crates/autobahn-client/tests/supervisor.rs`, line 4847 at `2364fd1`) failed
+once on 2026-12-28, in run 14 of an AB-3651 20x sweep of
+`cargo test --locked -q -p autobahn-client --test supervisor` under load
+average 12-42. Its setup helper `keep_a_release` asserted
+`err.contains("unreachable for")` on the job's error and instead got an HTTP
+401 from `get_task`. Name the mechanism with evidence and deflake.
+
+Outcome: reproduced by a positive control. The test's `proxy::Proxy`
+(`crates/autobahn-client/tests/support/proxy.rs`) released its ephemeral port
+while stopped; a concurrent test's server can bind that port and answer the
+supervisor's retried call with a 401 for the unknown token. The proxy now
+holds its port with a bound, non-listening socket while stopped, so
+connections are still refused and the port cannot be taken.
+
+## Mechanism
+
+1. `keep_a_release` dispatches a gated job through a `proxy::Proxy` bound to
+   `127.0.0.1:0`, then calls `proxy.stop()`, which closed the listener and
+   freed the ephemeral port for the whole stopped window (seconds).
+2. Every supervisor-suite test binds listeners to `127.0.0.1:0`
+   (`ServerThread::start` at `crates/autobahn-client/tests/supervisor.rs:76`,
+   `Proxy::start`). The 20x sweep runs 20 test processes, each running tests
+   in parallel, so ephemeral binds are frequent, and one can receive the
+   freed port.
+3. The supervisor's release path secures the lease (`lease::Secured::run`,
+   `crates/autobahn-client/src/lease.rs:471`), whose `get_task` reconnects
+   the MCP client. The initialize request reaches the foreign server and is
+   answered `HTTP 401 Unauthorized` (its database knows no token of ours).
+4. The tracker's per-try classification (`classify`,
+   `crates/autobahn-client/src/tracker.rs:316`) resolves the 401 to
+   `Failure::Refused`, so the call is not retried and never becomes the
+   `Unreachable` error whose Display says "unreachable for"
+   (`crates/autobahn-client/src/tracker.rs:206`).
+5. `is_refusal` (`crates/autobahn-client/src/tracker.rs:80`) is narrower than
+   `classify`: it matches only a `ToolError` (the server's answer to a sent
+   tool call), not a refused initialize. So `lease.rs`'s `get()` maps the
+   error to `Secured::NoResponse`, and the stage-1 keep path
+   (`keep_release_as_stage1`, `crates/autobahn-client/src/supervisor.rs`)
+   writes `release.pending.json` with the job error set to the 401 text:
+
+   ```
+   autobahn get_task call failed: could not connect to autobahn at
+   http://127.0.0.1:37511/mcp: ... unexpected server response: HTTP 401
+   Unauthorized: {"error":"unauthorized"}, when send initialize request; the
+   release into review and its handoff are kept in .../release.pending.json,
+   and sent by a running client, or when a client next starts
+   ```
+
+   The release is kept (the second assert on `release.pending.json` would
+   pass), but the first assert, on "unreachable for", fails. This matches
+   the reported failure exactly.
+
+The test's own token rotation was ruled out: `rotated_after_start` builds its
+stale-token dispatcher only after `job_with_a_kept_release` returns, and the
+failure was inside that helper.
+
+## Reproduction (positive control)
+
+A temporary test (not committed; run at the fix's parent commit) copied
+`keep_a_release` and, right after `proxy.stop()`, bound a second
+`autobahn_server::api::router` over its own database on the proxy's exact
+freed port (a `tokio::net::TcpSocket` with `SO_REUSEADDR`). The job then
+ended with the error quoted above — the 401 from `get_task`, the kept
+release, and no "unreachable for" — on every run
+(`cargo test -q -p autobahn-client --test supervisor ab3773_positive_control`).
+
+## What shipped
+
+- `crates/autobahn-client/tests/support/proxy.rs`: `stop()` now binds a
+  `TcpSocket` to the proxy's address with `SO_REUSEADDR` and without
+  `listen()`, and holds it until `restart()` drops it. A connection to a
+  bound, non-listening port is refused (RST), as before, and the port stays
+  owned, so no concurrent test can take it.
+- `crates/autobahn-client/tests/supervisor.rs`: regression test
+  `a_stopped_proxy_refuses_connections_and_holds_its_port` (connect refused
+  while stopped; a bind without `SO_REUSEADDR` gets `AddrInUse`; restart
+  listens again).
+
+## Decisions
+
+- Hold the port with `SO_REUSEADDR` on the holder. Without it, the holder's
+  own bind can fail for up to 60 s against TIME_WAIT pairs the proxy's
+  closed connections leave on its address. With it, Linux still keeps the
+  port out of ephemeral (`bind("127.0.0.1:0")`) allocation — the only way a
+  foreign test acquires a port — measured directly: with 2,000 ports held by
+  bound, non-listening `SO_REUSEADDR` sockets, 50,000 ephemeral
+  `SO_REUSEADDR` binds hit a held port 0 times (expected ~3,500 if the
+  allocator could share; Linux 7.2.12). An *explicit* bind with
+  `SO_REUSEADDR` can still share a bound, non-listening port on Linux, but
+  no test binds another test's address on purpose.
+- Fix the proxy, not the one test: every test using `behind_proxy` (the
+  kept-release and renewal families) had the same window; this one was just
+  the one the sweep caught.
+
+## Ruled out
+
+- A race between the test's token rotation and its setup reads: the rotation
+  happens only after the failing helper returns (see Mechanism). Reopen if
+  the test ever fails after `rotated_after_start` with a 401 whose token is
+  `not-a-token`.
+- Treating the 401 differently in `lease.rs` (for example `Secured::Lost` on
+  a refused initialize): a genuine 401 means the job's token was rotated,
+  and keeping the release for `resume_pending_releases`, which re-reads the
+  token from client.toml, is exactly what this test verifies. Product
+  behavior unchanged. Reopen if a kept release loops forever on a 401 in
+  production.
+- Holding the port without `SO_REUSEADDR` (airtight even against explicit
+  reuseaddr binds): fails to bind against TIME_WAIT for up to 60 s, which
+  would make `stop()` unreliable. Reopen only with a way to avoid TIME_WAIT
+  on the proxy's side (for example `SO_LINGER(0)` on accepted sockets) if
+  explicit-bind sharing is ever observed in practice.
+
+## Verification
+
+- Positive control before the fix: the 401 failure signature on every run
+  (above).
+- `cargo test --locked -q -p autobahn-client --test supervisor
+  a_stopped_proxy_refuses_connections_and_holds_its_port`: pass.
+- Full suite and a 20x sweep under load: recorded below when finished.
+
+## Left to do
+
+- Finish the 20x supervisor-suite sweep under load and record the result.
