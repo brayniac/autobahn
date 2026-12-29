@@ -612,7 +612,8 @@ mod tests {
         );
         assert_eq!(&v[7..], ["claude", "go on"]);
         assert_eq!(
-            v[2].matches("--property=OOMPolicy=continue $m \"$x\"").count(),
+            v[2].matches("--property=OOMPolicy=continue $m \"$x\"")
+                .count(),
             2,
             "{}",
             v[2]

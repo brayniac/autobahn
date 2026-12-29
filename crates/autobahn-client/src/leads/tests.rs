@@ -2134,18 +2134,17 @@ async fn leads_check_prints_the_route() {
         login.repo.to_str().unwrap()
     );
     let none = cfg(&project.replace("{subs}", ""));
-    let (text, _) =
-        super::cli::check_with(
-            &args,
-            &none,
-            sd.path(),
-            Some("AB"),
-            &budget,
-            &login.env,
-            Path::new("/nonexistent/meminfo"),
-        )
-            .await
-            .unwrap();
+    let (text, _) = super::cli::check_with(
+        &args,
+        &none,
+        sd.path(),
+        Some("AB"),
+        &budget,
+        &login.env,
+        Path::new("/nonexistent/meminfo"),
+    )
+    .await
+    .unwrap();
     assert!(
         text.contains("route: under no subscription (no [leads] subscription is configured"),
         "{text}"
@@ -2154,18 +2153,17 @@ async fn leads_check_prints_the_route() {
         "{}[subscriptions.a]\nvendor = \"claude\"\n",
         project.replace("{subs}", "subscriptions = [\"a\"]\n")
     ));
-    let (text, code) =
-        super::cli::check_with(
-            &args,
-            &unserved,
-            sd.path(),
-            Some("AB"),
-            &budget,
-            &login.env,
-            Path::new("/nonexistent/meminfo"),
-        )
-            .await
-            .unwrap();
+    let (text, code) = super::cli::check_with(
+        &args,
+        &unserved,
+        sd.path(),
+        Some("AB"),
+        &budget,
+        &login.env,
+        Path::new("/nonexistent/meminfo"),
+    )
+    .await
+    .unwrap();
     assert!(
         text.contains("route: no launch: no [leads] subscription applies")
             && text.contains("vendor \"claude-lead\""),

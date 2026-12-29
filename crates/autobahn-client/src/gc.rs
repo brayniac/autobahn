@@ -2002,6 +2002,7 @@ mod tests {
                 gateway: None,
                 api_credit: None,
                 sandbox: None,
+                host: Default::default(),
             };
             std::fs::write(
                 ctl.join(jobfiles::SPEC_FILE),
@@ -2164,6 +2165,7 @@ mod tests {
             gateway: None,
             api_credit: None,
             sandbox: None,
+            host: Default::default(),
         };
 
         // Only the first `show-ref` fails; if `remove_worktree` treats that as

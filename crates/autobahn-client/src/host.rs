@@ -114,9 +114,7 @@ pub fn check_line(host: &HostConfig, available_mib: Option<u64>, agents: u32) ->
     if let Some(floor) = host.min_available_mib {
         parts.push(match available_mib {
             Some(a) => format!("{a} MiB available (floor {floor} MiB)"),
-            None => format!(
-                "no MemAvailable reading on this OS (floor {floor} MiB does not gate)"
-            ),
+            None => format!("no MemAvailable reading on this OS (floor {floor} MiB does not gate)"),
         });
     }
     if let Some(cap) = host.max_agent_jobs {
@@ -160,9 +158,15 @@ mod tests {
     fn the_gate_names_the_limit_it_holds_on() {
         let h = host("min_available_mib = 8192\nmax_agent_jobs = 2");
         let why = blocked(&h, Some(4096), 0).unwrap();
-        assert!(why.contains("min_available_mib") && why.contains("4096"), "{why}");
+        assert!(
+            why.contains("min_available_mib") && why.contains("4096"),
+            "{why}"
+        );
         let why = blocked(&h, Some(16384), 2).unwrap();
-        assert!(why.contains("max_agent_jobs") && why.contains("cap of 2"), "{why}");
+        assert!(
+            why.contains("max_agent_jobs") && why.contains("cap of 2"),
+            "{why}"
+        );
         assert_eq!(blocked(&h, Some(16384), 1), None);
         // The exact floor passes; one under does not.
         assert_eq!(blocked(&h, Some(8192), 0), None);
@@ -177,9 +181,18 @@ mod tests {
     fn the_check_line_shows_the_reading_and_the_hold() {
         let h = host("min_available_mib = 8192\nmax_agent_jobs = 2");
         let line = check_line(&h, Some(4096), 1);
-        assert!(line.contains("4096 MiB available (floor 8192 MiB)"), "{line}");
-        assert!(line.contains("1 agent session(s) and job(s) running (cap 2)"), "{line}");
-        assert!(line.contains("launches wait and dispatches queue"), "{line}");
+        assert!(
+            line.contains("4096 MiB available (floor 8192 MiB)"),
+            "{line}"
+        );
+        assert!(
+            line.contains("1 agent session(s) and job(s) running (cap 2)"),
+            "{line}"
+        );
+        assert!(
+            line.contains("launches wait and dispatches queue"),
+            "{line}"
+        );
         let line = check_line(&h, Some(16384), 1);
         assert!(!line.contains("wait"), "{line}");
         let line = check_line(&h, None, 1);
