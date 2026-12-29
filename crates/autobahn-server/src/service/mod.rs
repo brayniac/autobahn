@@ -236,7 +236,8 @@ impl Service {
     /// Recent events visible to `actor`, newest first. With
     /// `hide_proposed`, events of a task that is proposed when read (open or
     /// declined) are left out before `limit` applies; events with no task
-    /// are kept.
+    /// are kept. With no project named, events left on a merged-away
+    /// project's row are left out too.
     pub async fn recent_activity(
         &self,
         actor: &Actor,

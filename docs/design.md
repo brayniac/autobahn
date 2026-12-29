@@ -255,9 +255,9 @@ Hiding the row hides its own events. The merge moved the source's tasks,
 docs, workstreams, lead usage and most events to NEW, but the events about
 the row itself (`project_created`, `project_updated`, `project_renamed`,
 `project_merged` and `training_changed` recorded against it) stay on it, and
-no longer show on the activity page or in an unscoped `catch_up`. NEW's own
-`project_merged` event records the merge. `catch_up` naming `OLD_MERGED`
-still returns them.
+no longer show on the activity page, in an unscoped `catch_up` or in
+`GET /api/activity` with no project named. NEW's own `project_merged` event
+records the merge. Both reads still return them when given `OLD_MERGED`.
 
 The status is `done`, and `Merged into NEW on <date>: OLD-1..OLD-26 are
 NEW-588..NEW-613.` is put before the summary. `merged_into` holds NEW's id.
