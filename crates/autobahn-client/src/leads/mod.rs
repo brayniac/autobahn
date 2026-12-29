@@ -1296,7 +1296,11 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         // older than the kind ignores the field and files a decision with
         // the same answers.
         let action_line = if kind == "expired" {
-            format!("Sign in {} on {}.", named(preflight::State::Fail), self.display)
+            format!(
+                "Sign in {} on {}.",
+                named(preflight::State::Fail),
+                self.display
+            )
         } else {
             format!(
                 "Sign in {} on {} before it expires.",

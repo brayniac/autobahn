@@ -2796,7 +2796,10 @@ async fn expired_credentials_block_the_launch_with_one_owner_task_and_no_death()
         "{:?}",
         w.server.calls()
     );
-    assert!(w.server.called("question_text AB-99 Sign in the lead login on box."));
+    assert!(
+        w.server
+            .called("question_text AB-99 Sign in the lead login on box.")
+    );
     assert_eq!(
         state::credentials_task(w.tmp.path()).and_then(|t| t.question),
         Some("AB-99#q1".into())
