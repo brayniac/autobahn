@@ -62,10 +62,27 @@ read-time function, never stored, and nothing may branch on it.
   ("attempts recorded outside dispatch", `autobahn_types::NewAttempt`)
   would otherwise shut the gate forever. Documented in section 2.
 - Whether a claim's release was handoff-less is judged by the first
-  lease-ending event after the claim (release, completion, expiry, break,
-  state change or a later claim), not by any later bare release, so a
+  lease-ending event after the claim (release, completion, expiry, state
+  change or another session's claim), not by any later bare release, so a
   person's later release without a handoff is not read as "the job never
-  ran".
+  ran". A forced release by someone else (`forced_over` set in
+  `task_released`, `service/tasks.rs`) ends the stretch but does not count
+  as "never ran": the job may still upload its attempt. `lease_broken` is
+  not read: the dispatch's claim that broke the lease is recorded after it
+  in the same transaction and ends the stretch itself, so a test cannot
+  tell the two apart. Reopen if a lease can be broken without a claim.
+- The fold reads `lease_renewed` as well as `task_claimed`: an actor that
+  holds a plain lease and claims again with a job id records a renewal
+  (`claim_task`, `service/tasks.rs`), as `selections.rs` and `training.rs`
+  already read both. A renewal of the open job's own lease, or one with no
+  job id, neither ends nor restarts the stretch.
+- An accepted task whose rework job dies without recording an attempt
+  stays in `review` until another attempt arrives: the shut gate cannot
+  tell a dead job from a slow one. Said in `docs/pipeline.md` section 2.
+  Reopen if it shows up on the board as a stuck task.
+- An accept review can be recorded on a failed attempt, so the gate's
+  `succeeded` check is live; a test in `tests/stage.rs`
+  (`an_accepted_failed_attempt_does_not_open_the_gate`) pins it.
 - The job-claim query runs only for tasks in `review` or `in_progress`:
   rows 4 and 10 are the only readers of the merge gate, and the events
   fetch is the widest of the batched reads.
@@ -80,8 +97,10 @@ read-time function, never stored, and nothing may branch on it.
   service as the one shared place (`docs/pipeline.md` section 8).
 - Reading the park lines for every blocked task: only `blocked` +
   `experiment` can reach row 8 (`docs/pipeline.md` section 3.1).
-- A `lease_renewed`-aware fold for the job claim: a renewal does not end
-  the claim's stretch, so the fold does not fetch it.
+- Ignoring `lease_renewed` in the job-claim fold (the first version did,
+  on the reason that a renewal does not end a stretch): a job's claim over
+  its own actor's plain lease is recorded as a renewal and was missed
+  (review of 2026-12-29).
 
 ## Left to do
 

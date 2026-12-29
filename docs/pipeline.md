@@ -38,7 +38,7 @@ section 3.1 says why there is no park-line column.
 | newest attempt, its outcome and its newest review | `attempts` (`outcome` `succeeded` \| `failed`, `attempts_task` index), `reviews` (`reviews_attempt` index; verdict `accept` \| `reject`, migration 0003) | job end (`record_attempt`), lead (`review_attempt`) |
 | newest attempt group and its selection | `attempt_groups`, `group_selections` (migration 0018) | group dispatch, `select_attempt` |
 | slots of the newest group | `group_jobs.state` (migration 0018) | group dispatch |
-| newest job claim | the newest `task_claimed` event whose session id is a job id, with whether its attempt is recorded and how its lease ended (`events`, `events_task` index) | `claim_task` from a dispatch |
+| newest job claim | the newest `task_claimed` or `lease_renewed` event whose session id is a job id (other than a renewal of the job already holding the lease), with whether its attempt is recorded and how its lease ended (`events`, `events_task` index) | `claim_task` from a dispatch |
 | open owner question | `owner_questions.state = 'open'` (migration 0029) | `ask_owner` |
 | `needs-owner` label | `task_labels` | lead skills |
 
@@ -64,11 +64,24 @@ attempt yet: a job's attempt is uploaded after the task enters review, so
 the accept of an earlier attempt would otherwise show as `merge`. Two
 refinements:
 
-- A job claim released without a handoff never ran a worker — every
-  autobahn-client release before a worker ran leaves the handoff out and
-  passes `job_outcome` instead (`dispatch.rs`, `supervisor.rs`) — so it will
-  record no attempt and does not shut the gate; otherwise an accepted task
-  would read `review` until another attempt arrived.
+- A job claim released by its holder without a handoff never ran a
+  worker — every autobahn-client release before a worker ran leaves the
+  handoff out and passes `job_outcome` instead (`dispatch.rs`,
+  `supervisor.rs`) — so it will record no attempt and does not shut the
+  gate; otherwise an accepted task would read `review` until another
+  attempt arrived. Only the first lease-ending event after the claim
+  counts (a release, a completion, an expiry, a state change by
+  `update_task`, or another session's claim). A forced release by someone
+  else (`task_released` with `forced_over` set) does not count: the job
+  may still be running and upload its attempt.
+- A claim with a job id by an actor that already holds a plain lease is
+  recorded as `lease_renewed`, and is still the job's claim; an ordinary
+  renewal of the job's own lease is not a new claim. A `lease_broken` is
+  not read: the dispatch's claim that broke the lease follows it.
+- An accepted task whose rework job dies without recording an attempt
+  (its lease expires, or is force-released) stays in `review` until
+  another attempt arrives; the shut gate cannot tell a dead job from a
+  slow one.
 - An attempt counts as the newest job claim's when it carries the claim's
   job id, or was recorded at or after the claim, for a client that did not
   record the job id.
@@ -179,11 +192,11 @@ when there is nothing beyond the stage name. Per stage:
 | `backlog` | empty |
 | `research` | "queued" when `ready` (empty in `backlog`) / "reading under `<lease holder>`" / the `development` details for a group-run task |
 | `ready` | "ready for `<age>`" / "newest attempt failed `<age>` ago" / "rework after rejection" |
-| `development` | "`<lease holder>` holds the lease, expires in `<t>`" / "lease of `<holder>` expired `<age>` ago" / "1 of 3 done" for a group between slots |
+| `development` | "`<lease holder>` holds the lease, expires in `<t>`" / "lease of `<holder>` expired `<age>` ago" / "1 of 3 done" for a group between slots (the total leaves out `replaced` and `canceled` slots) |
 | `measuring` | "waiting on experiment `<id>`" (first id, "+N more" when several) |
-| `review` | "attempt by `<agent>` awaits review (`<age>`)" / "rejected `<age>` ago, awaiting rework" / "in review, no attempt recorded" / "group finished, no attempt chosen" / "accepted `<age>` ago; a newer job's attempt is not yet recorded" (gate shut by the newest job claim) / "held by `<holder>`" (rows 4-5) |
+| `review` | "attempt by `<agent>` awaits review (`<age>`)" / "rejected `<age>` ago, awaiting rework" / "in review, no attempt recorded" / "group finished, no attempt chosen" / "group abandoned, no attempt chosen" / "accepted `<age>` ago; a newer job's attempt is not yet recorded" (gate shut by the newest job claim) / "held by `<holder>`" (rows 4-5) |
 | `merge` | "accepted `<age>` ago; branch `<attempts.branch>` unmerged" or "attempt of slot `<n>` chosen from group" |
-| `needs-you` | "question `#qN` open `<age>`: `<question, first 100 chars>`" / "labelled needs-owner" / "blocked on a person for `<age>`" |
+| `needs-you` | "question `#qN` open `<age>`: `<question, first 100 chars, whitespace runs and newlines collapsed to one space>`" / "labelled needs-owner" / "blocked on a person for `<age>`" |
 | `blocked` | "blocked on external for `<age>`" |
 | `done`, `canceled` | empty |
 
@@ -221,8 +234,10 @@ Per page of tasks (the board reads at most 20 per column, `?state=` at most
   `in_progress` — the states whose rows read the merge gate;
 - the park lines, next.
 
-Four extra indexed queries per read, each `IN`-bounded by the page size (two
-of them by the matching subset), is in line with what the board and
+Up to five extra indexed queries per read (attempts, groups, questions, and
+the job claims and park lines when the page has a task that needs them),
+each `IN`-bounded by the page size (the last two by the matching subset),
+is in line with what the board and
 `attention` already do.
 
 ### 3.1 Reading park lines

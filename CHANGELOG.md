@@ -21,7 +21,8 @@ package when that version is new.
   and never stored; no behaviour reads them, no tool takes them, and
   other reads omit them. The merge stage ("accepted, unmerged") stays
   shut while the newest dispatched job's attempt is not yet uploaded,
-  except for a job released without a handoff, which never ran.
+  except for a job its holder released without a handoff, which never
+  ran.
 - autobahn-server: the web UI signs people in with OpenID Connect instead
   of a pasted answer token, when configured (AB-3948). A new `serve
   --config FILE` (env `AUTOBAHN_SERVER_CONFIG`, not the client's
