@@ -2403,7 +2403,11 @@ mod stamp_tests {
         for (offset, want) in cases {
             let s = stamp_until(NOW, NOW + offset);
             assert_eq!(s.age, want, "offset {offset} ms");
-            assert_eq!(s.at, crate::model::ts::fmt(NOW + offset), "offset {offset} ms");
+            assert_eq!(
+                s.at,
+                crate::model::ts::fmt(NOW + offset),
+                "offset {offset} ms"
+            );
         }
     }
 
@@ -2411,7 +2415,11 @@ mod stamp_tests {
     fn a_lease_past_its_expiry_is_past() {
         let cases: [(i64, bool); 4] = [(-HOUR, true), (0, true), (1, false), (HOUR, false)];
         for (offset, past) in cases {
-            assert_eq!(lease_expiry(NOW, NOW + offset).past, past, "offset {offset}");
+            assert_eq!(
+                lease_expiry(NOW, NOW + offset).past,
+                past,
+                "offset {offset}"
+            );
         }
     }
 
@@ -2420,13 +2428,21 @@ mod stamp_tests {
         let cases: [(&str, &str, &str); 4] = [
             ("2023-11-14T21:13:20Z", "1 h ago", "2023-11-14T21:13:20Z"),
             // An offset is read as the instant it names.
-            ("2023-11-14T23:13:20+02:00", "1 h ago", "2023-11-14T21:13:20Z"),
+            (
+                "2023-11-14T23:13:20+02:00",
+                "1 h ago",
+                "2023-11-14T21:13:20Z",
+            ),
             ("2023-11-11T22:13:20Z", "3 d ago", "2023-11-11T22:13:20Z"),
             ("not a time", "not a time", "not a time"),
         ];
         for (input, age, at) in cases {
             let s = stamp_rfc(NOW, input);
-            assert_eq!((s.age.as_str(), s.at.as_str()), (age, at), "input {input:?}");
+            assert_eq!(
+                (s.age.as_str(), s.at.as_str()),
+                (age, at),
+                "input {input:?}"
+            );
         }
     }
 
