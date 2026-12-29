@@ -61,6 +61,26 @@ async fn world(ui_exclude: &[&str]) -> World {
     svc.create_project(&bob, "globex", "OPS", "Operations", "", None)
         .await
         .unwrap();
+    // `lead.enabled` defaults to true, which leaves the lead-handled
+    // attention kinds (the inbox's proposed tasks among them) out of the
+    // feed (AB-3790). These fixtures model projects a person runs.
+    for (who, key) in [(&alice, "WEB"), (&alice, "SECRET"), (&bob, "OPS")] {
+        svc.update_project(
+            who,
+            key,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&autobahn_server::service::clients::LeadSettingsUpdate {
+                enabled: Some(false),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    }
     let (finder, _) = svc
         .create_token_with(
             "alice",
@@ -1505,6 +1525,9 @@ fn failed_attempt(task: &str) -> NewAttempt {
 ///   an open question, beside one ready task;
 /// - OWNERBLK: two blocked tasks with an open question each, one of them
 ///   labelled needs-owner;
+/// - LEADSON: the one project whose `lead.enabled` stays true (every other
+///   project turns it off): a task in review, an open question on a ready
+///   task and a proposal, all the lead's (AB-3790);
 /// - HUSH: excluded from the UI when the caller asks for that.
 async fn badge_world(ui_exclude: &[&str]) -> World {
     let clock = Clock::manual(BADGE_START);
@@ -1541,11 +1564,36 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         "OWNERNOQ",
         "OWNERSHUT",
         "OWNERBLK",
+        "LEADSON",
     ];
     for key in keys {
         svc.create_project(&alice, "acme", key, key, "", None)
             .await
             .unwrap();
+    }
+    // `lead.enabled` defaults to true, which leaves the lead-handled
+    // attention kinds out of the feed (AB-3790). The fixtures model projects
+    // a person runs, so leads are turned off everywhere but LEADSON, which
+    // covers the lead-enabled badge.
+    for key in keys {
+        if key == "LEADSON" {
+            continue;
+        }
+        svc.update_project(
+            &alice,
+            key,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&autobahn_server::service::clients::LeadSettingsUpdate {
+                enabled: Some(false),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
     }
     let (finder, _) = svc
         .create_token_with(
@@ -1626,6 +1674,13 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
             Some(TaskState::Ready),
         ),
         ("OWNERBLK", "waits on an experiment", Some(TaskState::Ready)),
+        // LEADSON keeps lead.enabled true: its review is the lead's queue.
+        ("LEADSON", "a rejected task", Some(TaskState::Review)),
+        (
+            "LEADSON",
+            "a question for the lead",
+            Some(TaskState::Ready),
+        ),
     ] {
         task(&svc, &alice, new(key, title, state)).await;
     }
@@ -1706,6 +1761,26 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
     // A proposal, so the project's proposed item is the held actor's.
     task(&svc, &finder, new("NEEDY", "a suggestion", None)).await;
     task(&svc, &finder, new("PROPONLY", "a suggestion", None)).await;
+    // With leads on, a proposal and an open question are the lead's, not
+    // "Needs you" (AB-3790).
+    task(&svc, &finder, new("LEADSON", "a suggestion", None)).await;
+    svc.claim_task(&worker, "LEADSON-2", None, None)
+        .await
+        .unwrap();
+    svc.write_handoff(
+        &worker,
+        "LEADSON-2",
+        &NewHandoff {
+            body: "# Goal\n\nFix it.\n\n## Open questions\n\n- which?\n".into(),
+            code: None,
+            agent: None,
+        },
+    )
+    .await
+    .unwrap();
+    svc.release_task(&worker, "LEADSON-2", None, None, None, false)
+        .await
+        .unwrap();
 
     svc.claim_task(&worker, "QREV-2", None, None).await.unwrap();
     svc.write_handoff(
@@ -1932,6 +2007,10 @@ async fn overview_badges_name_the_rule_behind_them() {
             "1 in review, 1 failed attempt",
         ),
         ("PROPONLY", "Needs you", "needs-you", "1 proposed"),
+        // With lead.enabled true the feed leaves the lead's kinds out: the
+        // proposal and the open question page nobody, and the review reads
+        // With lead from the task counts (AB-3790).
+        ("LEADSON", "With lead", "with-lead", "1 in review"),
         // An open question on a task with no needs-owner label is the lead's,
         // whatever state the task is in.
         ("QONLY", "With lead", "with-lead", "1 open question"),
@@ -1994,6 +2073,7 @@ async fn overview_badges_name_the_rule_behind_them() {
         "BOTH",
         "EMPTY",
         "FAILONLY",
+        "LEADSON",
         "LEADTWO",
         "LEASEONLY",
         "MIXED",
@@ -2035,6 +2115,9 @@ async fn overview_badges_name_the_rule_behind_them() {
         ("OWNERSHUT", 0),
         ("OWNERBLK", 2),
         ("NEEDY", 5),
+        // The lead-enabled project's review, question and proposal are the
+        // lead's: nothing pages (AB-3790).
+        ("LEADSON", 0),
     ] {
         assert_eq!(overview_row(&body, key)["attention"], n, "{key} attention");
     }

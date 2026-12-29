@@ -15035,6 +15035,25 @@ counts, and renders recent activations in its own section (reading `user`-scoped
 activations through a separate query that never selects `description` or
 `body`).
 
+In a project whose `lead.enabled` is true (the flag that allows automatic
+lead launches, AB-3708), `attention` leaves out the kinds an unattended lead
+handles without the owner (AB-3790, `LEAD_HANDLED_KINDS` in
+`service/attention.rs`): `review`, `failed_attempt`, `open_questions`,
+`lease_expired` and `proposed`. The lead reviews tasks in review
+(`lead_demand`'s `review` reason summons one), re-dispatches failed attempts
+and expired leases, triages handoff open questions, and accepts or declines
+proposed tasks; what is really the owner's it escalates with `ask_owner` or
+the `needs-owner` label, both of which keep paging. The owner-actionable
+kinds page in every project: `blocked` with `blocked_on` `person` or unset
+(AB-3697), and the four memory kinds, which the project lead flag does not
+scope (their items can belong to a customer, a repository or a person). The
+left-out items are not hidden, only not paged: `project_brief`,
+`search_tasks`, `list_handoffs` and `lead_demand` still show them. With
+`lead.enabled` false — the person is the only reviewer and triager — every
+kind pages, as before. The web overview badge keeps reading "With lead" for
+a queued review by counting tasks in state `review` from the project brief's
+counts rather than the feed (`status_badge` in `web/mod.rs`).
+
 Limits of what the server knows:
 
 - Attempts are stored as `succeeded` or `failed` only. The server has no job

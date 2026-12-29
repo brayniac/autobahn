@@ -478,12 +478,13 @@ const NEEDS_YOU_KINDS: [&str; 2] = [OWNER_DECISION, "proposed"];
 /// `open_questions` item counts here unless its task carries
 /// [`NEEDS_OWNER_LABEL`] or is blocked: most open questions are for the next
 /// worker or the lead, and the lead labels the ones that are the owner's.
-const WITH_LEAD_KINDS: [&str; 4] = [
-    "review",
-    "failed_attempt",
-    "open_questions",
-    "lease_expired",
-];
+/// Tasks in review count too, from the task counts rather than the feed:
+/// with `lead.enabled` true `attention` leaves these kinds out (AB-3790),
+/// but a queued review is still the lead's work, so the badge keeps saying
+/// so. The sources differ only for an open proposed task in state `review`,
+/// which the counts leave out — and a proposed task reads "Needs you"
+/// first, so the badge is the same.
+const WITH_LEAD_KINDS: [&str; 3] = ["failed_attempt", "open_questions", "lease_expired"];
 
 /// The overview's own kind for a task carrying [`NEEDS_OWNER_LABEL`] that is
 /// not done, canceled or blocked.
@@ -494,9 +495,8 @@ const OWNER_DECISION: &str = "owner_decision";
 
 /// What the reason of a badge calls each kind: the phrase for a count of 1,
 /// then the phrase for any other count.
-const KIND_PHRASES: [(&str, &str, &str); 7] = [
+const KIND_PHRASES: [(&str, &str, &str); 6] = [
     (OWNER_DECISION, "owner decision", "owner decisions"),
-    ("review", "in review", "in review"),
     ("failed_attempt", "failed attempt", "failed attempts"),
     ("open_questions", "open question", "open questions"),
     ("lease_expired", "expired lease", "expired leases"),
@@ -510,8 +510,10 @@ const KIND_PHRASES: [(&str, &str, &str); 7] = [
 /// 2. "Needs you", when it has a proposed task or a task labelled
 ///    [`NEEDS_OWNER_LABEL`] that is not done, canceled or blocked (see
 ///    [`NEEDS_YOU_KINDS`]);
-/// 3. "With lead", when it has attention items of a kind the lead session
-///    handles (see [`WITH_LEAD_KINDS`]);
+/// 3. "With lead", when a task is in review (counted from `counts`, since
+///    `attention` leaves review out under `lead.enabled`) or it has
+///    attention items of a kind the lead session handles (see
+///    [`WITH_LEAD_KINDS`]);
 /// 4. "Moving", when a task is in progress;
 /// 5. "Waiting", when a task is blocked;
 /// 6. "Ready", when a task is ready and nobody is on it;
@@ -558,7 +560,12 @@ fn status_badge(
             reason: needs.join(", "),
         };
     }
-    let lead = kinds(&WITH_LEAD_KINDS);
+    let review = n("review");
+    let mut lead = Vec::new();
+    if review > 0 {
+        lead.push(format!("{review} in review"));
+    }
+    lead.extend(kinds(&WITH_LEAD_KINDS));
     if !lead.is_empty() {
         return app::OverviewBadge {
             label: "With lead".into(),

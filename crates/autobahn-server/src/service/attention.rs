@@ -25,6 +25,23 @@ pub const ATTENTION_KINDS: [&str; 10] = [
     "memory_activated",
 ];
 
+/// The kinds `attention` leaves out for a project whose `lead.enabled` is
+/// true (AB-3790): work an unattended lead handles without the owner.
+/// Reviewing a task in review is lead demand (`lead_demand`'s `review`
+/// reason); failed attempts and expired leases are re-dispatched by the
+/// lead; handoff open questions are triaged by the lead, which escalates to
+/// the owner with `ask_owner` or the `needs-owner` label; and a proposed
+/// task waits for a trusted actor, which the lead is. The owner-actionable
+/// kinds — `blocked` on a person and the four memory kinds — page in every
+/// project.
+pub const LEAD_HANDLED_KINDS: [&str; 5] = [
+    "review",
+    "failed_attempt",
+    "open_questions",
+    "lease_expired",
+    "proposed",
+];
+
 /// How far back a catch-up with no start time and no earlier catch-up looks.
 pub const DEFAULT_CATCH_UP_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -284,6 +301,11 @@ fn handoff_title(body: &str) -> String {
 }
 
 const TASK_FROM: &str = " FROM tasks t JOIN projects p ON p.id = t.project_id";
+
+/// SQL over a task's project `p`: lead placement is off, so the kinds in
+/// [`LEAD_HANDLED_KINDS`] page the person, who is the only reviewer and
+/// triager there.
+const LEADS_OFF: &str = "NOT p.lead_enabled";
 const TASK_COLS: &str =
     "SELECT p.key AS project, p.key || '-' || t.number AS task, t.title AS title";
 
@@ -352,6 +374,13 @@ impl Service {
     /// see (or just `project`). Ordered by kind in the order of
     /// [`ATTENTION_KINDS`], then oldest `since` first, then task reference.
     ///
+    /// For a project whose `lead.enabled` is true the kinds in
+    /// [`LEAD_HANDLED_KINDS`] are left out: the leads service handles them
+    /// without the owner, and the lead escalates what is really the owner's
+    /// through `ask_owner` or the `needs-owner` label. The items stay
+    /// reachable through `project_brief`, `search_tasks`, `list_handoffs`
+    /// and `lead_demand`. With `lead.enabled` false every kind pages.
+    ///
     /// - `review`: tasks in state `review`; since is the task's last update.
     /// - `failed_attempt`: the task is open, no claim followed the
     ///   `attempt_recorded` event of its newest failed attempt, and no lease
@@ -387,10 +416,8 @@ impl Service {
         let open = "t.state NOT IN ('done', 'canceled')";
 
         let sel = format!("{TASK_COLS}, t.updated_at AS since, NULL AS extra{TASK_FROM}");
-        for r in self
-            .rows(actor, &projects, &sel, "t.state = 'review'")
-            .await?
-        {
+        let cond = format!("t.state = 'review' AND {LEADS_OFF}");
+        for r in self.rows(actor, &projects, &sel, &cond).await? {
             items.push(item(
                 "review",
                 r,
@@ -408,7 +435,7 @@ impl Service {
         // upload. The live-lease condition keeps a task that someone holds
         // off the list.
         let cond = format!(
-            "{open} AND a.outcome = 'failed' \
+            "{open} AND {LEADS_OFF} AND a.outcome = 'failed' \
              AND a.id = (SELECT a2.id FROM attempts a2 WHERE a2.task_id = t.id \
                          AND a2.outcome = 'failed' \
                          ORDER BY a2.rowid DESC LIMIT 1) \
@@ -434,7 +461,8 @@ impl Service {
              JOIN handoffs h ON h.task_id = t.id"
         );
         let cond = format!(
-            "{open} AND h.id = (SELECT h2.id FROM handoffs h2 WHERE h2.task_id = t.id \
+            "{open} AND {LEADS_OFF} \
+             AND h.id = (SELECT h2.id FROM handoffs h2 WHERE h2.task_id = t.id \
              AND h2.group_id IS NULL ORDER BY h2.created_at DESC, h2.id DESC LIMIT 1)"
         );
         for mut r in self.rows(actor, &projects, &sel, &cond).await? {
@@ -458,8 +486,10 @@ impl Service {
              JOIN actor_names ln ON ln.id = t.lease_actor_id"
         );
         let mut qb = QueryBuilder::<Sqlite>::new(&sel);
-        qb.push(" WHERE t.state = 'in_progress' AND t.lease_expires_at <= ")
-            .push_bind(now);
+        qb.push(format!(
+            " WHERE t.state = 'in_progress' AND {LEADS_OFF} AND t.lease_expires_at <= "
+        ))
+        .push_bind(now);
         push_visible(&mut qb, actor, "p.customer_id");
         push_projects(&mut qb, &projects, "t.project_id");
         let unswept: Vec<Row> = qb.build_query_as().fetch_all(&self.pool).await?;
@@ -467,13 +497,15 @@ impl Service {
             "{TASK_COLS}, e.at AS since, json_extract(e.data, '$.holder') AS extra{TASK_FROM} \
              JOIN events e ON e.task_id = t.id"
         );
-        let cond = "t.state = 'ready' AND e.kind = 'lease_expired' \
+        let cond = format!(
+            "t.state = 'ready' AND {LEADS_OFF} AND e.kind = 'lease_expired' \
              AND json_extract(e.data, '$.state') = 'in_progress' \
              AND COALESCE(json_extract(e.data, '$.to'), 'ready') = 'ready' \
              AND e.id = (SELECT MAX(x.id) FROM events x WHERE x.task_id = t.id AND x.kind = 'lease_expired') \
              AND NOT EXISTS (SELECT 1 FROM events c WHERE c.task_id = t.id \
-                 AND c.kind = 'task_claimed' AND c.id > e.id)";
-        let swept = self.rows(actor, &projects, &sel, cond).await?;
+                 AND c.kind = 'task_claimed' AND c.id > e.id)"
+        );
+        let swept = self.rows(actor, &projects, &sel, &cond).await?;
         for r in unswept.into_iter().chain(swept) {
             let who = r.extra.clone().unwrap_or_else(|| "its holder".into());
             items.push(item(
@@ -503,7 +535,7 @@ impl Service {
         );
         // Research flags are counted in the brief's inbox and on the Inbox
         // page, not listed one by one: a research run files hundreds.
-        let cond = format!("t.proposed = 1 AND {open} AND NOT {OPEN_FLAG}");
+        let cond = format!("t.proposed = 1 AND {open} AND {LEADS_OFF} AND NOT {OPEN_FLAG}");
         for r in self.rows(actor, &projects, &sel, &cond).await? {
             let who = r.extra.clone().unwrap_or_else(|| "a held actor".into());
             items.push(item(

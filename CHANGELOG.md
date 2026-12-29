@@ -7,6 +7,18 @@ package when that version is new.
 
 ## Unreleased
 
+- With a project's `lead.enabled` true, `attention` pages only for
+  owner-actionable items (AB-3790): `review`, `failed_attempt`,
+  `open_questions`, `lease_expired` and `proposed` are left out, since the
+  leads service reviews, re-dispatches and triages those and escalates the
+  owner's with `ask_owner` or the `needs-owner` label. Open owner
+  questions, a `blocked` task waiting on a person (AB-3697) and the memory
+  kinds page as before, and the left-out items still show in
+  `project_brief`, `search_tasks` and `lead_demand`. With `lead.enabled`
+  false, every kind pages, as before. The web overview's "Needs you" badge
+  and Attention column count the filtered feed; the "With lead" badge now
+  counts tasks in state `review` from the task counts, so it still shows a
+  queued review under leads.
 - A lead's dispatch of a group's slot that its scope refuses (AB-3126) no
   longer clears the group's `stopped` marker (AB-3659); the marker is
   cleared only once the slot's scope check passes.
