@@ -599,6 +599,171 @@ async fn ready_dispatch_reads_the_newest_lead_handoff() {
     assert_eq!(of(&d, "ready_dispatch"), [(unnamed.clone(), T0 + 5 * MIN)]);
 }
 
+// ---- ready_aged -----------------------------------------------------------
+
+fn aged(m: u32) -> LeadDemandQuery {
+    LeadDemandQuery {
+        ready_aged_minutes: Some(m),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn ready_aged_counts_a_ready_task_past_the_threshold() {
+    let w = world().await;
+    let t = task(&w, "filed outside a lead").await;
+    // Younger than the threshold: not yet demand.
+    w.clock.advance(44 * MIN);
+    assert!(of(&demand_with(&w, &aged(45)).await, "ready_aged").is_empty());
+    // At the threshold: demand, since the update plus the threshold.
+    w.clock.advance(MIN);
+    let d = demand_with(&w, &aged(45)).await;
+    assert_eq!(of(&d, "ready_aged"), [(t.clone(), T0 + 45 * MIN)]);
+    assert!(d.needed);
+    assert_eq!(d.oldest_since, Some(T0 + 45 * MIN));
+    // The threshold is the caller's.
+    assert_eq!(
+        of(&demand_with(&w, &aged(30)).await, "ready_aged"),
+        [(t.clone(), T0 + 30 * MIN)]
+    );
+    assert!(of(&demand_with(&w, &aged(60)).await, "ready_aged").is_empty());
+    // An update restarts the clock.
+    w.svc
+        .update_task(
+            &w.alice,
+            &t,
+            TaskPatch {
+                priority: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(of(&demand_with(&w, &aged(45)).await, "ready_aged").is_empty());
+}
+
+#[tokio::test]
+async fn ready_aged_is_opt_in() {
+    let w = world().await;
+    task(&w, "old ready task").await;
+    w.clock.advance(24 * 60 * MIN);
+    // Without ready_aged_minutes a plain ready task is no demand.
+    let d = demand(&w).await;
+    assert!(!d.needed, "{:?}", d.reasons);
+    assert!(d.reasons.is_empty());
+    assert_eq!(of(&demand_with(&w, &aged(45)).await, "ready_aged").len(), 1);
+    // Out of range is refused.
+    for m in [0, 30 * 24 * 60 + 1] {
+        let e = w
+            .svc
+            .lead_demand(&w.lead, "WEB", &aged(m))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::Invalid(_)), "{e:?}");
+    }
+}
+
+#[tokio::test]
+async fn ready_aged_skips_proposed_leased_grouped_and_other_states() {
+    let w = world().await;
+    // Proposed: a research flag, and a plain task from a held actor.
+    let f = flag(&w).await;
+    let proposed = w
+        .svc
+        .create_task(
+            &w.papers,
+            NewTask {
+                project: "WEB".into(),
+                title: "proposed".into(),
+                state: Some(TaskState::Ready),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(proposed.proposed);
+    // A proposed task is created in backlog, and update_task refuses to
+    // move it out; set both to ready directly so the proposed check, not
+    // the state, is what leaves them out.
+    sqlx::query(
+        "UPDATE tasks SET state = 'ready' WHERE proposed = 1 \
+         AND project_id = (SELECT id FROM projects WHERE key = 'WEB')",
+    )
+    .execute(w.svc.pool())
+    .await
+    .unwrap();
+    for r in [&f, &proposed.reference] {
+        let t = w.svc.get_task(&w.alice, r).await.unwrap().task;
+        assert!(t.proposed && t.state == "ready", "{r}");
+    }
+    // Held by a lease.
+    let leased = task(&w, "leased").await;
+    // In a running attempt group.
+    let grouped = task(&w, "grouped").await;
+    create_group(&w, &grouped, 1).await;
+    // Not ready.
+    let blocked = task(&w, "blocked").await;
+    set_state(&w, &blocked, TaskState::Blocked).await;
+    let backlog = task(&w, "backlog").await;
+    set_state(&w, &backlog, TaskState::Backlog).await;
+    // The one that counts.
+    let plain = task(&w, "plain").await;
+    w.clock.advance(60 * MIN);
+    // A claim moves a task to in_progress, so set a live lease on the
+    // ready task directly to check the condition.
+    sqlx::query(
+        "UPDATE tasks SET lease_actor_id = ?, lease_expires_at = ? \
+         WHERE number = ? AND project_id = (SELECT id FROM projects WHERE key = 'WEB')",
+    )
+    .bind(&w.pi.id)
+    .bind(w.clock.now() + MIN)
+    .bind(leased.trim_start_matches("WEB-").parse::<i64>().unwrap())
+    .execute(w.svc.pool())
+    .await
+    .unwrap();
+    let d = demand_with(&w, &aged(45)).await;
+    assert_eq!(
+        of(&d, "ready_aged")
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect::<Vec<_>>(),
+        [plain.clone()]
+    );
+    // The flag counts only through research_inbox.
+    let both = LeadDemandQuery {
+        research_inbox: true,
+        ready_aged_minutes: Some(45),
+        ..Default::default()
+    };
+    let d = demand_with(&w, &both).await;
+    assert_eq!(of(&d, "research_flag").len(), 1);
+    assert_eq!(of(&d, "research_flag")[0].0, f);
+    assert_eq!(of(&d, "ready_aged").len(), 1);
+    // The lease lapses: the leased task counts again.
+    w.clock.advance(2 * MIN);
+    assert_eq!(of(&demand_with(&w, &aged(45)).await, "ready_aged").len(), 2);
+}
+
+#[tokio::test]
+async fn ready_aged_does_not_repeat_a_ready_dispatch() {
+    let w = world().await;
+    let named = task(&w, "named").await;
+    let other = task(&w, "other").await;
+    write_doc(
+        &w,
+        "handoffs/lead-2026-12-25",
+        &format!("## Next dispatches\n1. {named}\n"),
+    )
+    .await;
+    w.clock.advance(60 * MIN);
+    let d = demand_with(&w, &aged(45)).await;
+    assert_eq!(of(&d, "ready_dispatch"), [(named.clone(), T0)]);
+    assert_eq!(of(&d, "ready_aged"), [(other.clone(), T0 + 45 * MIN)]);
+    // Kind order: ready_dispatch, then ready_aged.
+    let kinds: Vec<&str> = d.reasons.iter().map(|r| r.kind.as_str()).collect();
+    assert_eq!(kinds, ["ready_dispatch", "ready_aged"]);
+}
+
 // ---- research_flag --------------------------------------------------------
 
 async fn flag(w: &World) -> String {
@@ -972,6 +1137,20 @@ mod http {
         assert_eq!(body["reasons"][0]["task"], t.as_str());
         let (status, body) =
             get(&base, "/api/lead_demand?project=WEB&finished=x", &alice_tok).await;
+        assert_eq!(status, 400, "{body}");
+        let (status, body) = get(
+            &base,
+            "/api/lead_demand?project=WEB&ready_aged_minutes=45",
+            &alice_tok,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = get(
+            &base,
+            "/api/lead_demand?project=WEB&ready_aged_minutes=0",
+            &alice_tok,
+        )
+        .await;
         assert_eq!(status, 400, "{body}");
         let (status, body) = get(&base, "/api/lead_demand?project=WEB", &bob_tok).await;
         assert_eq!(status, 404, "{body}");

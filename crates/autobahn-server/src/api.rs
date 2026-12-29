@@ -691,6 +691,7 @@ struct LeadDemandQ {
     client: Option<String>,
     #[serde(default)]
     research_inbox: bool,
+    ready_aged_minutes: Option<u32>,
     /// Comma-separated `<experiment id>@<RFC 3339 time>`.
     finished: Option<String>,
 }
@@ -703,6 +704,7 @@ async fn lead_demand(
     let query = crate::service::lead_demand::LeadDemandQuery {
         client: q.client,
         research_inbox: q.research_inbox,
+        ready_aged_minutes: q.ready_aged_minutes,
         finished_experiments: match q.finished.as_deref() {
             Some(f) => crate::service::lead_demand::parse_finished(f)?,
             None => Vec::new(),

@@ -1907,8 +1907,9 @@ project answers not found), and it stores nothing. The code is
 `service/lead_demand.rs`.
 
 Calls: MCP tool `lead_demand {project, client?, research_inbox?,
-finished_experiments?}` and `GET /api/lead_demand?project=KEY[&client=ID]
-[&research_inbox=true][&finished=ID@TIME,...]`. `client` is the caller's
+ready_aged_minutes?, finished_experiments?}` and `GET
+/api/lead_demand?project=KEY[&client=ID][&research_inbox=true]
+[&ready_aged_minutes=N][&finished=ID@TIME,...]`. `client` is the caller's
 autobahn-client id (`register_client`); with it the call moves that
 client's `last_seen` and reports whether it is capable ("Client registry
 and lead placement" below).
@@ -1933,6 +1934,7 @@ absent without `client`); see the next section.
 | `review` | a task is in `review` and no live lease is held on it | the task's last update |
 | `group_decision` | a task that is not done or canceled has a newest attempt group (by insertion) that is `finished`, no live lease is held, and the group has no selection, or its newest selection chose an attempt | the group's finish (no selection), or the selection |
 | `ready_dispatch` | the newest `handoffs/lead-YYYY-MM-DD` doc's "Next dispatches, in order" (or "Next dispatches") section names a task of this project that is `ready`, not proposed, held by no one and in no `open` or `abandoning` group | the later of that doc version and the task's last update |
+| `ready_aged` | `ready_aged_minutes` is given (1 to 43200) and a task of this project is `ready`, not proposed, held by no one, in no `open` or `abandoning` group, not already a `ready_dispatch` reason, and was last updated at least that many minutes ago | the task's last update plus the threshold |
 | `research_flag` | `research_inbox` is true and an open research flag exists (proposed, open, labelled `research-flag` by an actor that files flags, unchanged by others) | the flag's creation |
 | `owner_answered` | an owner question is `answered`, not `applied`, and was not asked with `applied_by: "client"`; one reason per question, with `question` its id | the answer |
 | `experiment_returned` | a `blocked` task labelled `experiment`, held by no one, whose latest handoff parks on experiments that are all in `finished_experiments` | the latest of those finishes, or the park handoff if it is later |
@@ -1951,6 +1953,28 @@ Notes on the reasons:
   not this project's, or names no task, is skipped. "Held by no one" stands
   for "with no job": a dispatched job holds the task's lease, and a group's
   slots run under the group.
+- `ready_aged` (AB-3694): the rule for work filed outside a lead session.
+  `ready_dispatch` reads only the newest lead handoff, and a lead that has
+  suspended cannot name work filed after it; on the first day of full-auto
+  four ready tasks filed by an attended session made no demand, and the
+  leads service idled for about 2.5 hours until the handoff was edited by
+  hand. The owner chose this reason on 2026-12-28 (question AB-3694#q1,
+  option 1). It is opt-in per project: autobahn-client passes
+  `ready_aged_minutes` only for a project with `ready_aged = true` in
+  `[leads.projects]` (threshold `ready_aged_minutes`, default 45), as
+  `research_inbox` gates `research_flag`. Demand says only that there is
+  work: the launched lead triages it and may leave it. A proposed task (a
+  research flag included) is never one, so flags still wake a lead only
+  through `research_inbox`; a task under a live lease (a dispatched job)
+  or in a running group is covered by that job. `since` is the moment the
+  task crossed the threshold, so the client's `start_after_minutes` counts
+  from there. Ruled out with it: a rule for what the suspending lead puts
+  in "Next dispatches" (it cannot see work filed after the suspend, the
+  case that stalled) and a convention that the attended session edits the
+  handoff (manual; the failure was forgetting it). Reopen if `ready_aged`
+  causes launch churn on a project with a deliberately parked backlog
+  despite the opt-in; parking such work in `backlog` rather than `ready`
+  keeps it out.
 - `experiment_returned`: the server has no connection to SystemsLab, so the
   caller passes the experiments it has seen finish as `{id, finished_at}`
   (over HTTP, `finished=<id>@<RFC 3339 time>` comma-separated), at most
@@ -1966,7 +1990,8 @@ case, an open owner question (an `open` structured question, a
 `needs-owner` task or a handoff's open questions: an unattended lead cannot
 answer it), a question the asking client applies itself (it is in
 `client_questions` instead), and a ready task not named
-in "Next dispatches" (adopted Q3 (a) of the design doc).
+in "Next dispatches" (adopted Q3 (a) of the design doc) unless the caller
+asks for `ready_aged`.
 
 ## Client registry and lead placement
 
@@ -8854,6 +8879,8 @@ repo = "/Users/me/src/autobahn"
 command = ["claude"]               # interactive CLI, argv, no shell
 enabled = true
 research_inbox = false
+ready_aged = false                 # count ready tasks untouched this long
+ready_aged_minutes = 45            # as demand (AB-3694)
 start_after_minutes = 10
 min_gap_minutes = 30
 max_sessions_per_day = 6

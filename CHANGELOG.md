@@ -7,6 +7,17 @@ package when that version is new.
 
 ## Unreleased
 
+- Ready work filed outside a lead session can wake a lead (AB-3694).
+  `lead_demand` takes `ready_aged_minutes` (1 to 43200) and then returns a
+  `ready_aged` reason for each task that is ready, not proposed, held by no
+  one, in no running attempt group and not already a `ready_dispatch`,
+  untouched for that long; `since` is when it crossed. A project opts in
+  with `ready_aged = true` in client.toml's `[leads.projects.<KEY>]`, with
+  `ready_aged_minutes` defaulting to 45. A client.toml with either key is
+  refused by older clients; an older server ignores the parameter and
+  returns no such reason. autobahn-skills goes to 0.4.22: the unattended
+  lead's rules say a `ready_aged` task is work to triage, not a dispatch
+  order.
 - A lead's dispatch of a group's slot that its scope refuses (AB-3126) no
   longer clears the group's `stopped` marker (AB-3659); the marker is
   cleared only once the slot's scope check passes.

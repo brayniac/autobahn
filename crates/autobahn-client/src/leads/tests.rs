@@ -19,6 +19,8 @@ struct FakeServer {
     down: Mutex<bool>,
     usage: Mutex<bool>,
     calls: Mutex<Vec<String>>,
+    /// Each lead_demand call's project and ask, in order.
+    asks: Mutex<Vec<(String, DemandAsk)>>,
 }
 
 impl FakeServer {
@@ -42,7 +44,8 @@ impl FakeServer {
 }
 
 impl LeadServer for &FakeServer {
-    async fn demand(&self, project: &str, _client: &str, _r: bool) -> Result<Demand> {
+    async fn demand(&self, project: &str, _client: &str, ask: DemandAsk) -> Result<Demand> {
+        self.asks.lock().unwrap().push((project.to_string(), ask));
         if *self.down.lock().unwrap() {
             bail!("unreachable");
         }
@@ -1653,4 +1656,31 @@ async fn a_non_claude_lead_cli_is_not_preflighted() {
     let env: HashMap<_, _> = w.mux.launches()[0].env.iter().cloned().collect();
     assert!(!env.contains_key("DISABLE_AUTOUPDATER"));
     assert!(!w.server.called("owner_task"));
+}
+
+#[tokio::test]
+async fn demand_asks_carry_each_projects_opt_ins() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg("[leads]\nenabled = true\n\
+        [leads.projects.AB]\nrepo = \"/a\"\nready_aged = true\n\
+        [leads.projects.WEB]\nrepo = \"/w\"\nresearch_inbox = true\n\
+        ready_aged_minutes = 90\n\
+        [leads.projects.OPS]\nrepo = \"/o\"\nready_aged = true\nready_aged_minutes = 20\n");
+    lp.round(&c).await;
+    let mut asks = w.server.asks.lock().unwrap().clone();
+    asks.sort_by(|a, b| a.0.cmp(&b.0));
+    let ask = |research_inbox, ready_aged_minutes| DemandAsk {
+        research_inbox,
+        ready_aged_minutes,
+    };
+    assert_eq!(
+        asks,
+        [
+            ("AB".to_string(), ask(false, Some(45))),
+            ("OPS".to_string(), ask(false, Some(20))),
+            // ready_aged_minutes alone does not opt in.
+            ("WEB".to_string(), ask(true, None)),
+        ]
+    );
 }

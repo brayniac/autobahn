@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
-use super::server::LeadServer;
+use super::server::{DemandAsk, LeadServer};
 use super::state::{self, ProjectDir};
 use super::tmux::{self, Mux, Tmux};
 use super::{current_notices, registry, rfc3339};
@@ -509,7 +509,7 @@ async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(
             let _ = writeln!(s, "  (no token: the server's demand is not checked)");
             continue;
         };
-        match ts.demand(&k, &client, p.research_inbox).await {
+        match ts.demand(&k, &client, DemandAsk::of(p)).await {
             Ok(d) => {
                 let _ = writeln!(
                     s,

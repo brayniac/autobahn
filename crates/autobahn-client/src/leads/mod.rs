@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, LeadProject};
 use decide::{Input, MAX_DEATHS, Verdict, backoff, next_count, scaled};
-use server::{Demand, LeadServer, OwnerQuestion, Registration};
+use server::{Demand, DemandAsk, LeadServer, OwnerQuestion, Registration};
 use state::{Current, Deaths, Ended, LastEnd, ProjectDir, WindDown};
 use tmux::{Mux, Pane};
 
@@ -508,6 +508,8 @@ fn defaults() -> LeadProject {
         command: vec!["claude".into()],
         enabled: None,
         research_inbox: false,
+        ready_aged: false,
+        ready_aged_minutes: None,
         start_after_minutes: None,
         min_gap_minutes: None,
         max_sessions_per_day: None,
@@ -609,20 +611,20 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         // Demand: each enabled project, and each project with a session on
         // record (to classify its end), listed or not.
         let enabled = leads.enabled_projects();
-        let mut want: Vec<(String, bool)> = enabled
+        let mut want: Vec<(String, DemandAsk)> = enabled
             .iter()
             .filter(|(k, _)| self.pd(k).disabled().is_none())
-            .map(|(k, p)| (k.clone(), p.research_inbox))
+            .map(|(k, p)| (k.clone(), DemandAsk::of(p)))
             .collect();
         let keys = state::project_keys(&self.state_dir);
         for k in &keys {
             if self.pd(k).current().is_some() && !want.iter().any(|(w, _)| w == k) {
-                want.push((k.clone(), false));
+                want.push((k.clone(), DemandAsk::default()));
             }
         }
         let mut demands: HashMap<String, Demand> = HashMap::new();
-        for (k, research) in &want {
-            match self.server.demand(k, &self.client, *research).await {
+        for (k, ask) in &want {
+            match self.server.demand(k, &self.client, *ask).await {
                 Ok(d) => {
                     demands.insert(k.clone(), d);
                 }

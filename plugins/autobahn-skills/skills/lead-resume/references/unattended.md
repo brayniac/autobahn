@@ -72,6 +72,13 @@ names), triage research flags when client.toml's `[leads.projects]`
 reason only to such a call), file tasks, ask owner questions, and write
 docs and the lead handoff.
 
+A lead may be launched for `ready_aged` (AB-3694): a project with
+`ready_aged = true` in `[leads.projects]` counts a ready task no one holds,
+untouched for `ready_aged_minutes` (default 45), as demand, so work filed
+outside a lead session is not left waiting. Such a task is not a dispatch
+order: triage it as any ready task, and leave it if it is not yours to
+take.
+
 It may not:
 
 - merge with `allow_merge` false (except as the owner's answer says), or

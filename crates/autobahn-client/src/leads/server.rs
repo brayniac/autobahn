@@ -137,10 +137,29 @@ pub struct OwnerQuestion {
     pub recommendation: String,
 }
 
+/// What a `lead_demand` call asks for beyond the project: the per-project
+/// opt-ins of `[leads.projects]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DemandAsk {
+    /// Count open research flags (`research_inbox`).
+    pub research_inbox: bool,
+    /// Count ready tasks untouched this many minutes (`ready_aged`).
+    pub ready_aged_minutes: Option<u32>,
+}
+
+impl DemandAsk {
+    pub fn of(p: &crate::config::LeadProject) -> Self {
+        Self {
+            research_inbox: p.research_inbox,
+            ready_aged_minutes: p.ready_aged_threshold(),
+        }
+    }
+}
+
 /// The server calls of the leads loop.
 #[allow(async_fn_in_trait)]
 pub trait LeadServer {
-    async fn demand(&self, project: &str, client: &str, research_inbox: bool) -> Result<Demand>;
+    async fn demand(&self, project: &str, client: &str, ask: DemandAsk) -> Result<Demand>;
     /// `claim_lead {client, session, reserve: true}`.
     async fn reserve(&self, project: &str, session: &str, client: &str) -> Result<()>;
     /// `release_lead {session}`.
@@ -189,15 +208,19 @@ impl TrackerServer {
 }
 
 impl LeadServer for TrackerServer {
-    async fn demand(&self, project: &str, client: &str, research_inbox: bool) -> Result<Demand> {
+    async fn demand(&self, project: &str, client: &str, ask: DemandAsk) -> Result<Demand> {
         // Over MCP: the `finished=` timestamps of the HTTP form are not
-        // sent, so nothing needs percent-encoding.
-        self.t()
-            .call(
-                "lead_demand",
-                json!({"project": project, "client": client, "research_inbox": research_inbox}),
-            )
-            .await
+        // sent, so nothing needs percent-encoding. A server from before
+        // AB-3694 ignores ready_aged_minutes.
+        let mut args = json!({
+            "project": project,
+            "client": client,
+            "research_inbox": ask.research_inbox,
+        });
+        if let Some(m) = ask.ready_aged_minutes {
+            args["ready_aged_minutes"] = json!(m);
+        }
+        self.t().call("lead_demand", args).await
     }
 
     async fn reserve(&self, project: &str, session: &str, client: &str) -> Result<()> {

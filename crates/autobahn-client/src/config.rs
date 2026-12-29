@@ -272,6 +272,10 @@ impl SubscriptionConfig {
 pub const DEFAULT_LEADS_MAX_CONCURRENT: u32 = 2;
 /// `[leads.projects.<KEY>] start_after_minutes` when unset.
 pub const DEFAULT_LEAD_START_AFTER_MINUTES: u64 = 10;
+/// `[leads.projects.<KEY>] ready_aged_minutes` (AB-3694): how long a ready
+/// task goes untouched before it counts as lead demand, when the project
+/// sets `ready_aged = true`.
+pub const DEFAULT_LEAD_READY_AGED_MINUTES: u32 = 45;
 /// `min_gap_minutes` when unset.
 pub const DEFAULT_LEAD_MIN_GAP_MINUTES: u64 = 30;
 /// `max_sessions_per_day` when unset.
@@ -345,6 +349,16 @@ pub struct LeadProject {
     /// Count open research flags as demand. Default false.
     #[serde(default)]
     pub research_inbox: bool,
+    /// Count a ready task that no one holds, in no running attempt group
+    /// and not proposed, untouched for `ready_aged_minutes`, as demand
+    /// (AB-3694): work filed outside a lead session then wakes a lead.
+    /// Default false. A client.toml with this key is refused by clients
+    /// from before it was added; a server from before it ignores it.
+    #[serde(default)]
+    pub ready_aged: bool,
+    /// The age for `ready_aged`, from the task's last update. Default 45;
+    /// 1 to 43200. Read only with `ready_aged = true`.
+    pub ready_aged_minutes: Option<u32>,
     /// The oldest reason must be this old before a launch. Default 10.
     pub start_after_minutes: Option<u64>,
     /// No launch within this long of the last session's end. Default 30.
@@ -407,6 +421,14 @@ impl LeadsConfig {
 impl LeadProject {
     pub fn enabled(&self) -> bool {
         self.enabled.unwrap_or(true)
+    }
+    /// The `ready_aged` threshold in minutes to pass to `lead_demand`, or
+    /// none when the project has not opted in.
+    pub fn ready_aged_threshold(&self) -> Option<u32> {
+        self.ready_aged.then(|| {
+            self.ready_aged_minutes
+                .unwrap_or(DEFAULT_LEAD_READY_AGED_MINUTES)
+        })
     }
     pub fn start_after(&self) -> Duration {
         minutes(
@@ -2061,6 +2083,8 @@ mod tests {
             command = ["claude", "--model", "opus"]
             enabled = false
             research_inbox = true
+            ready_aged = true
+            ready_aged_minutes = 90
             start_after_minutes = 1
             min_gap_minutes = 2
             max_sessions_per_day = 3
@@ -2076,6 +2100,7 @@ mod tests {
         let ab = l.project("AB").unwrap();
         assert_eq!(ab.command, ["claude"]);
         assert!(ab.enabled() && !ab.research_inbox);
+        assert_eq!(ab.ready_aged_threshold(), None);
         assert_eq!(ab.start_after(), Duration::from_secs(600));
         assert_eq!(ab.min_gap(), Duration::from_secs(1800));
         assert_eq!(ab.max_sessions_per_day(), 6);
@@ -2083,6 +2108,13 @@ mod tests {
         assert_eq!(ab.idle(), Duration::from_secs(1800));
         let web = l.project("web").unwrap();
         assert!(!web.enabled() && web.research_inbox);
+        assert_eq!(web.ready_aged_threshold(), Some(90));
+        let on: Config =
+            toml::from_str("[leads.projects.AB]\nrepo = \"/x\"\nready_aged = true\n").unwrap();
+        assert_eq!(
+            on.leads.project("AB").unwrap().ready_aged_threshold(),
+            Some(45)
+        );
         assert_eq!(web.idle(), Duration::from_secs(300));
         let on: Vec<String> = l.enabled_projects().into_iter().map(|(k, _)| k).collect();
         assert_eq!(on, ["AB"]);
