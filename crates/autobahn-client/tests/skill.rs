@@ -501,11 +501,11 @@ fn attempt_group_skills_state_their_tools_and_rules() {
     );
 }
 
-/// Every decision is a structured question and every remaining owner
-/// action a to-do (AB-3986): the lead skills state the needs-owner
-/// contract — unattended, the ask is `ask_owner`, which adds the label
-/// itself; no needs-owner without a question record; convert on sight —
-/// uniformly, and the unattended reference carries the procedure.
+/// Every decision is a structured question and every owner action an
+/// `ask_owner` question of kind `action` (AB-3986): the full contract
+/// lives once, in the unattended reference's "Owner questions", and each
+/// lead skill states the rule in a sentence and points there, instead of
+/// carrying the same paragraph four times.
 #[test]
 fn the_skills_state_the_needs_owner_contract() {
     for (name, skill) in [
@@ -516,13 +516,10 @@ fn the_skills_state_the_needs_owner_contract() {
     ] {
         let s = collapse_ws(skill);
         for must in [
-            "A lead never leaves `needs-owner` on a task without a question record.",
-            "asked with `ask_owner`, which adds the label itself",
-            "adding the label for a question that was never asked is forbidden",
-            "converted on sight: a decision becomes an `ask_owner` question \
-             with options and a recommendation",
-            "loses the label (the task body keeps the action)",
-            "\"Waiting on you\" to-do",
+            "never leaves `needs-owner` on a task without an open question",
+            "converts a labelled task without one on sight",
+            "\"Owner questions\"",
+            "`references/unattended.md`",
         ] {
             let must = collapse_ws(must);
             assert!(s.contains(&must), "{name} lacks {must:?}");
@@ -530,12 +527,22 @@ fn the_skills_state_the_needs_owner_contract() {
     }
     let unattended = collapse_ws(LEAD_UNATTENDED);
     for must in [
-        "`ask_owner` adds the `needs-owner` label itself; adding the label \
-         for a question that was never asked is forbidden",
-        "A needs-owner task with no question record at all is converted on sight",
-        "loses the label (`update_task` with the label list minus `needs-owner`",
-        "re-add `needs-owner` (`update_task`): the web inbox shows the line \
-         as a \"Waiting on you\" to-do",
+        // The ask: a decision with options, an action as one line with
+        // defaulted answers, never the bare label, reminders unlabelled.
+        "`ask_owner` with `kind: \"action\"`",
+        "one plain line of at most 200 characters saying what the owner does",
+        "default to done (\"Done\") and wont (\"Not doing this\")",
+        "adding the label without an open question is forbidden",
+        "takes no label: set the task `blocked` with `blocked_on: \"external\"`",
+        // Applying an answer that leaves the owner work asks first; an
+        // answered action is checked or recorded; conversion on sight.
+        "ask that action with `ask_owner` (`kind: \"action\"`) first, then `apply_answer`",
+        "`done` — check the result as far as you can",
+        "`wont` — record the answer in the task body and close or change the task",
+        "A labelled task with **no open question** is converted on sight",
+        "an owner action becomes an `ask_owner` action",
+        "Attended, ask the owner at once instead",
+        "\"Waiting on you\" to-do",
     ] {
         let must = collapse_ws(must);
         assert!(

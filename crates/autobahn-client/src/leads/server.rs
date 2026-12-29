@@ -156,6 +156,11 @@ pub struct Registration {
 /// The owner question the client asks when a project's lead keeps dying.
 #[derive(Debug, Clone, Serialize)]
 pub struct OwnerQuestion {
+    /// "decision" (None reads as decision on the server) or "action"
+    /// (AB-3986). Sent either way; a server older than the kind ignores
+    /// the field, so an action's options are passed explicitly and such a
+    /// server files it as a decision with the same answers.
+    pub kind: Option<String>,
     pub question: String,
     pub context: String,
     pub options: Vec<Value>,
@@ -218,6 +223,9 @@ pub trait LeadServer {
     /// `ask_owner` with `applied_by: "client"`. Returns the question id.
     async fn ask_owner(&self, task: &str, q: &OwnerQuestion, client: &str) -> Result<String>;
     async fn apply_answer(&self, id: &str, note: &str, client: &str) -> Result<()>;
+    /// Withdraw an open or answered question this client asked, when it no
+    /// longer matters (for example the login it asked about is valid now).
+    async fn withdraw_question(&self, id: &str, reason: &str) -> Result<()>;
 }
 
 /// [`LeadServer`] over the client's [`Tracker`].
@@ -387,7 +395,8 @@ impl LeadServer for TrackerServer {
             .t()
             .call(
                 "ask_owner",
-                json!({"task": task, "question": q.question, "context": q.context,
+                json!({"task": task, "kind": q.kind, "question": q.question,
+                       "context": q.context,
                        "options": q.options, "recommendation": q.recommendation,
                        "allow_other": true, "applied_by": "client", "client": client}),
             )
@@ -405,6 +414,14 @@ impl LeadServer for TrackerServer {
                 "apply_answer",
                 json!({"id": id, "note": note, "client": client}),
             )
+            .await?;
+        Ok(())
+    }
+
+    async fn withdraw_question(&self, id: &str, reason: &str) -> Result<()> {
+        let _: Value = self
+            .t()
+            .call("withdraw_question", json!({"id": id, "reason": reason}))
             .await?;
         Ok(())
     }

@@ -160,27 +160,48 @@ describe("Inbox", () => {
 });
 
 describe("Inbox owner to-dos", () => {
-  it("lists a waiting-on-you task as one line with its action", () => {
-    const { container } = render(Inbox, {
-      data: {
-        ...DATA,
-        waiting: [
-          {
-            reference: "WEB-7",
-            project: "WEB",
-            title: "Rotate the deploy key",
-            action: "Rotate the production key and close the task.",
-          },
-        ],
+  const ACTION = {
+    id: "WEB-7#q2",
+    anchor: "WEB-7-q2",
+    reference: "WEB-7",
+    project: "WEB",
+    title: "Rotate the deploy key",
+    action: "Rotate the production key.",
+    context_html: "<p>Step <strong>one</strong>.</p>",
+    options: [
+      { id: "done", label: "Done", detail_html: null, recommended: true },
+      {
+        id: "wont",
+        label: "Not doing this",
+        detail_html: null,
+        recommended: false,
       },
+    ],
+    recommendation: "done",
+    allow_other: true,
+    asked_by: "alice/claude-code",
+    asked: "2026-12-26 10:00",
+    asked_age: "1 hour ago",
+    client_applied: false,
+  };
+
+  it("lists an open action as one line with its two answers", () => {
+    const { container } = render(Inbox, {
+      data: { ...DATA, waiting: [ACTION] },
     });
     expect(screen.getByText("Waiting on you")).toBeTruthy();
     const items = container.querySelectorAll("ul.waiting li");
     expect(items).toHaveLength(1);
-    expect(items[0].querySelector("a")!.getAttribute("href")).toBe("/t/WEB-7");
-    expect(items[0].textContent).toContain(
-      "Rotate the production key and close the task.",
+    const row = items[0];
+    expect(row.id).toBe("WEB-7-q2");
+    expect(row.querySelector("a")!.getAttribute("href")).toBe("/t/WEB-7");
+    expect(row.textContent).toContain("Rotate the production key.");
+    // The context is folded; the answers are the question's options.
+    expect(row.querySelector("details")!.textContent).toContain("Step one.");
+    const buttons = [...row.querySelectorAll("button")].map(
+      (b) => b.textContent,
     );
+    expect(buttons).toEqual(["Done", "Not doing this"]);
     expect(container.textContent).not.toContain("Unstructured");
     expect(container.textContent).not.toContain("editing the task");
   });
@@ -191,7 +212,7 @@ describe("Inbox owner to-dos", () => {
     });
     const note = container.querySelector("p.needs-conversion")!;
     const text = note.textContent!.replace(/\s+/g, " ");
-    expect(text).toContain("2 needs-owner tasks carry no question");
+    expect(text).toContain("2 needs-owner tasks carry no open question");
     expect(text).toContain("Nothing for you to read");
     // A count, not a list: no task links and no list items.
     expect(note.querySelector("a")).toBeNull();

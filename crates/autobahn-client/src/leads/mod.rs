@@ -901,6 +901,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
 
         for (k, d) in &demands {
             self.apply_answers(k, d, &mut did).await;
+            self.apply_credentials_answer(k, d, &mut did).await;
         }
 
         // Watch every session on record.
@@ -1224,6 +1225,17 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         if let Some(t) = &held
             && Some(t.kind.as_str()) != kind
         {
+            // The action asked on the task (AB-3986) no longer applies:
+            // withdraw it so it leaves the inbox with the task. One already
+            // answered and applied refuses; the task closes either way.
+            if let Some(q) = &t.question
+                && let Err(e) = self
+                    .server
+                    .withdraw_question(q, "the login check no longer reports this")
+                    .await
+            {
+                tracing::debug!("leads: withdrawing {q} failed: {e:#}");
+            }
             match self.server.close_owner_task(&t.task).await {
                 Ok(()) => {
                     let _ = state::set_credentials_task(&self.state_dir, None);
@@ -1277,14 +1289,49 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 "Automatic leads still launch until the login expires. "
             }
         );
+        // The owner's own step is asked as an `ask_owner` action (AB-3986):
+        // one line, the default done/wont answers, applied by this client,
+        // so the task is a "Waiting on you" to-do in the web inbox instead
+        // of a bare label. The options are passed explicitly: a server
+        // older than the kind ignores the field and files a decision with
+        // the same answers.
+        let action_line = if kind == "expired" {
+            format!("Sign in {} on {}.", named(preflight::State::Fail), self.display)
+        } else {
+            format!(
+                "Sign in {} on {} before it expires.",
+                named(preflight::State::Warn),
+                self.display
+            )
+        };
+        let action = OwnerQuestion {
+            kind: Some("action".into()),
+            question: action_line,
+            context: body.clone(),
+            options: vec![
+                serde_json::json!({"id": "done", "label": "Done"}),
+                serde_json::json!({"id": "wont", "label": "Not doing this"}),
+            ],
+            recommendation: "done".into(),
+        };
         match self.server.owner_task(&project, &title, &body).await {
             Ok(task) => {
+                let question = match self.server.ask_owner(&task, &action, &self.client).await {
+                    Ok(id) => Some(id),
+                    Err(e) => {
+                        tracing::warn!(
+                            "leads: asking the credentials action on {task} failed: {e:#}"
+                        );
+                        None
+                    }
+                };
                 let _ = state::set_credentials_task(
                     &self.state_dir,
                     Some(&state::CredentialsTask {
                         kind: kind.into(),
                         project: project.clone(),
                         task: task.clone(),
+                        question,
                     }),
                 );
                 did.push(format!("{project}: owner task {task}: {title}"));
@@ -1382,6 +1429,54 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         }
     }
 
+    /// The answer to the credentials task's action (AB-3986): the owner
+    /// ticked it off (`done`) or declined it (`wont`). Either way the
+    /// client keeps checking the login before each launch and closes the
+    /// task when a check passes; the apply note says so, and the task's
+    /// state file keeps the question so the close withdraws an unanswered
+    /// one.
+    async fn apply_credentials_answer(&mut self, key: &str, d: &Demand, did: &mut Vec<String>) {
+        let Some(t) = state::credentials_task(&self.state_dir) else {
+            return;
+        };
+        if t.project != key {
+            return;
+        }
+        let Some(id) = &t.question else {
+            return;
+        };
+        let Some(q) = d.client_questions.iter().find(|q| &q.id == id) else {
+            return;
+        };
+        if q.state != "answered" {
+            return;
+        }
+        let note = match q.answer.as_deref() {
+            Some("done") => format!(
+                "the client checks the login before each launch and closes {} when a \
+                 check passes",
+                t.task
+            ),
+            Some("wont") => format!(
+                "recorded; no automatic lead launches under an expired login, and {} \
+                 stays open until a check passes",
+                t.task
+            ),
+            other => format!(
+                "the client took no action on the answer {}{}",
+                other.unwrap_or("?"),
+                q.answer_note
+                    .as_deref()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default(),
+            ),
+        };
+        match self.server.apply_answer(&q.id, &note, &self.client).await {
+            Ok(()) => did.push(format!("{key}: applied the answer to {}: {note}", q.id)),
+            Err(e) => tracing::warn!("leads {key}: apply_answer {} failed: {e:#}", q.id),
+        }
+    }
+
     async fn ask_keeps_dying(&mut self, key: &str, now: i64, did: &mut Vec<String>) {
         let pd = self.pd(key);
         let log = newest_log(&pd.dir)
@@ -1422,6 +1517,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 pd.dir.display()
             );
             let q = OwnerQuestion {
+                kind: None,
                 question: format!(
                     "The automatic lead for {key} on {} stopped at an interactive prompt the \
                      launch preflight does not know (the screen is below), so the client stopped \
@@ -1448,6 +1544,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 pd.dir.display()
             );
             let q = OwnerQuestion {
+                kind: None,
                 question: format!(
                     "The automatic lead for {key} on {} died {MAX_DEATHS} times in a row, so the \
                      client stopped launching it. Reset and retry, or disable automatic leads for \

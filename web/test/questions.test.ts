@@ -1,11 +1,16 @@
 // The inbox's Questions section and answer form (AB-2529).
 import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { describe, expect, it, vi } from "vitest";
+import ActionRow from "../src/lib/ActionRow.svelte";
 import Inbox from "../src/pages/Inbox.svelte";
 import InboxToken from "../src/pages/InboxToken.svelte";
 import QuestionCard from "../src/lib/QuestionCard.svelte";
 import { TOKEN_KEY, answerPath, getToken } from "../src/lib/answer";
-import type { InboxData, InboxQuestion } from "../src/lib/types/api";
+import type {
+  InboxData,
+  InboxQuestion,
+  InboxWaiting,
+} from "../src/lib/types/api";
 
 const Q: InboxQuestion = {
   id: "WEB-3#q1",
@@ -163,6 +168,104 @@ describe("Questions on the inbox", () => {
     await waitFor(() =>
       expect(screen.getByRole("alert").textContent).toContain(
         "(409): question WEB-3#q1 is answered",
+      ),
+    );
+  });
+});
+
+describe("Waiting-on-you actions (AB-3986)", () => {
+  const W: InboxWaiting = {
+    id: "WEB-7#q2",
+    anchor: "WEB-7-q2",
+    reference: "WEB-7",
+    project: "WEB",
+    title: "Rotate the deploy key",
+    action: "Rotate the production key.",
+    context_html: null,
+    options: [
+      { id: "done", label: "Done", detail_html: null, recommended: true },
+      {
+        id: "wont",
+        label: "Not doing this",
+        detail_html: null,
+        recommended: false,
+      },
+    ],
+    recommendation: "done",
+    allow_other: true,
+    asked_by: "alice/claude-code",
+    asked: "2026-12-26 10:00",
+    asked_age: "1 hour ago",
+    client_applied: false,
+  };
+
+  it("ticks an action off through the question answer path", async () => {
+    const fetchImpl = vi.fn(async () =>
+      ok({ id: W.id, state: "answered", answer: "done" }),
+    );
+    const { container } = render(ActionRow, {
+      w: W,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      store: memStore({ [TOKEN_KEY]: "ab_secret" }),
+    });
+    await fireEvent.input(container.querySelector("input[type=text]")!, {
+      target: { value: "Rotated this morning." },
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() =>
+      expect(screen.getByText("Answered: done.")).toBeTruthy(),
+    );
+    const [url, init] = fetchImpl.mock.calls[0] as unknown as [
+      string,
+      RequestInit,
+    ];
+    expect(url).toBe(answerPath(W.id));
+    expect(init.method).toBe("POST");
+    expect((init.headers as Record<string, string>).Authorization).toBe(
+      "Bearer ab_secret",
+    );
+    expect(JSON.parse(init.body as string)).toEqual({
+      answer: "done",
+      note: "Rotated this morning.",
+    });
+  });
+
+  it("declines one, and shows the server's refusal when it comes", async () => {
+    const fetchImpl = vi.fn(async () =>
+      ok({ id: W.id, state: "answered", answer: "wont" }),
+    );
+    render(ActionRow, {
+      w: W,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      store: memStore({ [TOKEN_KEY]: "ab_secret" }),
+    });
+    await fireEvent.click(
+      screen.getByRole("button", { name: "Not doing this" }),
+    );
+    await waitFor(() =>
+      expect(screen.getByText("Answered: wont.")).toBeTruthy(),
+    );
+    const [, init] = fetchImpl.mock.calls[0] as unknown as [
+      string,
+      RequestInit,
+    ];
+    expect(JSON.parse(init.body as string)).toEqual({ answer: "wont" });
+
+    const refused = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ error: "no answer token" }), {
+          status: 401,
+        }),
+    );
+    render(ActionRow, {
+      w: W,
+      fetchImpl: refused as unknown as typeof fetch,
+      store: memStore({ [TOKEN_KEY]: "stale" }),
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toContain(
+        "(401): no answer token",
       ),
     );
   });

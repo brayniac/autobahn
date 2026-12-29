@@ -21,67 +21,89 @@ label contract explicit in the lead skills.
 
 ## Decisions
 
-- The `needs-owner` contract, stated verbatim in the delegate,
-  lead-resume, lead-suspend and research skills and checked by
-  `crates/autobahn-client/tests/skill.rs`
-  (`the_skills_state_the_needs_owner_contract`): the label never stands
-  without a question record; unattended, an owner decision is asked with
-  `ask_owner`, which adds the label itself, and adding the label for a
-  question that was never asked is forbidden; a labelled task with no
-  question record is converted on sight — a decision becomes an
-  `ask_owner` question, a pure owner action or dated reminder loses the
-  label (the task body keeps the action).
-- The one labelled state without an open question is deliberate: an
-  answered question applied with the owner's remaining step as the
-  applied note's first line, label re-added. The inbox renders it as a
-  "Waiting on you" to-do (`Service::owner_action_tasks`,
-  `crates/autobahn-server/src/service/questions.rs`): the latest answered
-  or applied question's applied note's first line, else the answer
-  note's, else the answer id. The procedure is in
-  `plugins/autobahn-skills/skills/lead-resume/references/unattended.md`,
-  "Owner questions" step 2.
-- A labelled task with no open, answered or applied question is lead
-  hygiene debt: `Service::unconverted_owner_tasks` counts it and
-  `/inbox` shows only the count ("needs conversion"), no list — after
-  the skills half it marks a lead that broke the rule, not something the
-  owner reads. A task whose only questions are withdrawn counts here too,
-  so nothing silently disappears from the partition of the old set.
-- `/inbox.json` replaces `unstructured` with `waiting` (`reference`,
-  `project`, `title`, `action`) and `needs_conversion`
-  (`crates/autobahn-server/src/web/app.rs`, `web/mod.rs`,
-  `web/src/pages/Inbox.svelte`). A task with an open question renders
-  once, in the questions list, as before (the queries exclude it from
-  both new shapes).
-- AB-3697's `tasks.blocked_on` (migration 0032,
-  `docs/journal/2026-12-28-blocked-on.md`) already gives the state-level
-  person/machine distinction; this change is only about the label's
-  rendering and the skills contract, so no schema change.
+- An owner action is an `ask_owner` question of kind `action` (migration
+  0033, `crates/autobahn-server/migrations/0033_question_kind.sql`): one
+  plain line of at most 200 characters saying what the owner does, steps
+  in `context`, options defaulting to `done`/`wont` with `done`
+  recommended (`check_question` in
+  `crates/autobahn-server/src/service/questions.rs`). The first attempt
+  on this branch derived the to-do from the applied note's first line
+  with the label re-added by hand; the T2 review showed that to-do
+  vanishes when any later question on the task is answered or withdrawn,
+  vanishes when the lead forgets the label, never leaves the list by
+  itself, and renders arbitrary note text as an action. As a question it
+  uses the existing storage, label handling, visibility and answer path;
+  the owner ticks it off where questions are answered; and the answer
+  wakes a lead (`owner_answered`) or the asking client
+  (`client_questions`).
+- With that, the label rule is absolute: `needs-owner` never stands
+  without an *open* question. `Service::unconverted_owner_tasks`
+  (`questions.rs`) counts labelled open tasks with no open question;
+  `/inbox` shows only the count ("needs conversion"), no list — it marks
+  a lead that broke the rule, not something the owner reads. A task whose
+  only questions are withdrawn counts here too.
+- The inbox (`inbox_data` in `crates/autobahn-server/src/web/mod.rs`)
+  splits `open_questions` by kind: decisions stay question cards,
+  actions are "Waiting on you" rows (`InboxWaiting` in `web/app.rs`: the
+  line, the task link, the context folded, the answers as buttons through
+  the existing answer path — `web/src/lib/ActionRow.svelte`, sharing
+  `submitAnswer` in `web/src/lib/answer.ts` with the question card). One
+  question renders once; a task with a decision and an action shows each
+  once.
+- The overview badge (`status_badge`, `overview_data` in `web/mod.rs`)
+  counts what the inbox shows: open decisions and actions per question
+  under "Needs you" (whatever state the task is in — a blocked task with
+  an open action waits on the owner), and labelled tasks with no open
+  question as "to convert" under "With lead". Before, a bare label read
+  "1 owner decision" while the inbox had nothing to read.
+- autobahn-client's credentials task
+  (`crates/autobahn-client/src/leads/mod.rs`, `credentials_preflight`)
+  now carries an action asked with `applied_by: "client"` and explicit
+  done/wont options, so a server older than `kind` (which ignores the
+  unknown field) files a decision with the same answers instead of
+  refusing an option-less call. The client applies an answer with a note
+  saying it keeps checking, and withdraws an open question when a later
+  check passes and it closes the task
+  (`state::CredentialsTask.question`, serde-defaulted for old state
+  files).
+- The skills contract lives once, in "Owner questions" of
+  `plugins/autobahn-skills/skills/lead-resume/references/unattended.md`;
+  delegate, lead-resume, lead-suspend and research state the rule in a
+  sentence and point there
+  (`the_skills_state_the_needs_owner_contract` in
+  `crates/autobahn-client/tests/skill.rs` checks the pointers and the
+  reference's text). A dated reminder takes no label: `blocked` with
+  `blocked_on: "external"` (AB-3697, migration 0032) and the date in the
+  body. Delegate step 4's contradiction ("leave it ready or in backlog
+  with the label" beside "loses the label") is gone with the paragraph.
+- AB-3697's `tasks.blocked_on` already gives the state-level
+  person/machine distinction; this change adds only the question kind.
 
 ## Ruled out
 
+- The applied note's first line as the action, with the label re-added by
+  hand; and an `owner_action` field on `apply_answer`. Both leave the
+  to-do without its own answer path, and the first also loses it to any
+  later answer or withdrawal (the T2 review of the first attempt; see
+  "Decisions"). Reopen only with a mechanism that survives both.
 - Keeping a list (not a count) for unconverted tasks: the owner feedback
   that opened AB-3986 was exactly against reading such tasks. Reopen if
   leads leave debt standing long enough that someone needs the refs on
   the page rather than from `search_tasks` with `label: "needs-owner"`.
-- A dedicated "owner action" column or field on tasks: the applied note
-  already carries the action, and AB-3697 ruled similarly against a
-  second mechanism for one feed rule. Reopen if first-line-of-note proves
-  too lossy for real to-dos.
-- Forbidding the label without an *open* question flatly: it would erase
-  the answered-and-applied owner-action state the "Waiting on you" list
-  is built from (AB-3967's rotation was the motivating case).
 
 ## Left to do
 
-- The overview badge still counts any open needs-owner task as "Needs
-  you" (`NEEDS_OWNER_LABEL` in `crates/autobahn-server/src/web/mod.rs`);
-  whether an unconverted task should instead count as lead debt there is
-  its own question.
+Nothing.
 
 ## How to verify
 
-`cargo test --locked --workspace` (the renderings:
-`inbox_shows_owner_questions` in `crates/autobahn-server/tests/web.rs`;
-the contract: `the_skills_state_the_needs_owner_contract` in
-`crates/autobahn-client/tests/skill.rs`); `npm test` and `npm run build`
-in `web/` (`web/test/inbox.test.ts`, "Inbox owner to-dos").
+`cargo test --locked --workspace` (the renderings and the question-once
+rule: `inbox_shows_owner_questions` and `inbox_waiting_lists_open_actions`
+in `crates/autobahn-server/tests/web.rs`; the badge:
+`overview_badges_name_the_rule_behind_them`; the kind and defaults:
+`crates/autobahn-server/tests/owner_questions.rs`; the client:
+`crates/autobahn-client/src/leads/tests.rs`, credentials tests; the
+contract: `the_skills_state_the_needs_owner_contract` in
+`crates/autobahn-client/tests/skill.rs`); `bash scripts/ci-web.sh`
+(`web/test/inbox.test.ts` "Inbox owner to-dos", `web/test/questions.test.ts`
+"Waiting-on-you actions").

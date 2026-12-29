@@ -107,12 +107,20 @@ impl LeadServer for &FakeServer {
         Ok(())
     }
     async fn ask_owner(&self, task: &str, q: &OwnerQuestion, _c: &str) -> Result<String> {
-        self.log(format!("ask_owner {task} {}", q.recommendation));
+        self.log(format!(
+            "ask_owner {task} {} {}",
+            q.kind.as_deref().unwrap_or("decision"),
+            q.recommendation
+        ));
         self.log(format!("question_text {task} {}", q.question));
         Ok(format!("{task}#q1"))
     }
     async fn apply_answer(&self, id: &str, note: &str, _c: &str) -> Result<()> {
         self.log(format!("apply_answer {id} {note}"));
+        Ok(())
+    }
+    async fn withdraw_question(&self, id: &str, reason: &str) -> Result<()> {
+        self.log(format!("withdraw_question {id} {reason}"));
         Ok(())
     }
 }
@@ -989,7 +997,7 @@ async fn three_deaths_stop_launches_and_ask_the_owner_whose_answer_is_applied() 
         w.server
             .called("owner_task AB automatic lead for AB keeps dying")
     );
-    assert!(w.server.called("ask_owner AB-99 disable"));
+    assert!(w.server.called("ask_owner AB-99 decision disable"));
     assert_eq!(w.pd("AB").asked().unwrap().question, "AB-99#q1");
     assert!(
         read_notices(w.tmp.path())
@@ -1132,7 +1140,7 @@ async fn a_lead_stopped_at_an_unknown_prompt_asks_the_owner_after_one_death() {
         "{:?}",
         w.server.calls()
     );
-    assert!(w.server.called("ask_owner AB-99 reset"));
+    assert!(w.server.called("ask_owner AB-99 decision reset"));
     assert!(
         !w.server
             .called("owner_task AB automatic lead for AB keeps dying")
@@ -2781,15 +2789,33 @@ async fn expired_credentials_block_the_launch_with_one_owner_task_and_no_death()
         .collect();
     assert_eq!(tasks.len(), 1, "{tasks:?}");
     assert!(tasks[0].contains("needs signing in"), "{tasks:?}");
+    // The owner's step is asked as an action (AB-3986), once, with the
+    // default answers recommended done, and remembered with the task.
+    assert!(
+        w.server.called("ask_owner AB-99 action done"),
+        "{:?}",
+        w.server.calls()
+    );
+    assert!(w.server.called("question_text AB-99 Sign in the lead login on box."));
+    assert_eq!(
+        state::credentials_task(w.tmp.path()).and_then(|t| t.question),
+        Some("AB-99#q1".into())
+    );
     assert!(
         read_notices(w.tmp.path())
             .iter()
             .any(|n| n.kind == "credentials")
     );
 
-    // Signed in again: the task closes and the lead launches.
+    // Signed in again: the unanswered action is withdrawn, the task closes
+    // and the lead launches.
     login.login_until(w.clock.now() + 30 * DAY);
     lp.round(&c).await;
+    assert!(
+        w.server.called("withdraw_question AB-99#q1"),
+        "{:?}",
+        w.server.calls()
+    );
     assert!(
         w.server.called("close_owner_task AB-99"),
         "{:?}",
@@ -2802,6 +2828,41 @@ async fn expired_credentials_block_the_launch_with_one_owner_task_and_no_death()
             .iter()
             .any(|n| n.kind.starts_with("credentials"))
     );
+}
+
+/// The owner ticks the credentials action off (AB-3986): the client
+/// applies the answer with a note saying it keeps checking, and the task
+/// stays until a check passes. A `wont` is applied too, recorded as such.
+#[tokio::test]
+async fn an_answered_credentials_action_is_applied_by_the_client() {
+    let w = World::new();
+    let login = Login::new();
+    login.login_until(T0 - MIN);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    assert!(w.server.called("ask_owner AB-99 action done"));
+    w.server.set("AB", |d| {
+        d.client_questions = vec![Question {
+            id: "AB-99#q1".into(),
+            state: "answered".into(),
+            answer: Some("done".into()),
+            answer_note: None,
+        }]
+    });
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(
+        w.server
+            .called("apply_answer AB-99#q1 the client checks the login"),
+        "{:?}",
+        w.server.calls()
+    );
+    // Still expired, so the task stays and nothing launches.
+    assert!(!w.server.called("close_owner_task"));
+    assert!(w.mux.launches().is_empty());
 }
 
 /// Two claude subscriptions whose profiles are `a` and `b` under the

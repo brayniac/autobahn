@@ -1413,8 +1413,8 @@ A flag someone has claimed, or sent to review or done, is no longer waiting
 for an answer in a queue, so it shows wherever its state shows. A call with
 a `label` (`needs-owner`, `experiment`, `research-<profile>`) sees flags
 carrying that label, so the lead skills' `needs-owner` search and the
-overview's "Needs you" rule, which reads `open_tasks_labelled` in
-`service/attention.rs`, agree. `mine: true` lists a caller's own tasks, so a
+overview's "Needs you" rule, which counts open owner questions
+(`open_questions` in `service/questions.rs`, AB-3986), agree. `mine: true` lists a caller's own tasks, so a
 flag assigned to the caller shows there.
 
 What that does to each existing reader, with no change to the reader:
@@ -2239,7 +2239,7 @@ States: `open` to `answered` (answer_question), `answered` to `applied`
 
 | Tool | HTTP | Who | What |
 |---|---|---|---|
-| `ask_owner {task, question, context?, options, recommendation, allow_other?, applied_by?, client?, session?}` | `POST /api/tasks/{ref}/questions` | any actor that can see the task, a job token only on its own task; not on a done or canceled task | Creates the question, adds `needs-owner` to the task if missing, records `owner_question_asked`, and queues a push notification ("Push notifications" below). The same question text while one is open on the task returns that one, with `created: false`. |
+| `ask_owner {task, kind?, question, context?, options, recommendation, allow_other?, applied_by?, client?, session?}` | `POST /api/tasks/{ref}/questions` | any actor that can see the task, a job token only on its own task; not on a done or canceled task | Creates the question, adds `needs-owner` to the task if missing, records `owner_question_asked`, and queues a push notification ("Push notifications" below). `kind` is `decision` (default) or `action` (AB-3986, migration 0033): something only the owner can do — `question` is one plain line of at most 200 characters, the steps go in `context`, and `options` and `recommendation` are left out, defaulting to `done` ("Done") and `wont` ("Not doing this") with `done` recommended. The same question text while one of the same kind is open on the task returns that one, with `created: false`. |
 | `get_question {id}` | `GET /api/questions/{id}` | any actor that can see the task, answer tokens included | One question. `get_task` returns every question of the task, oldest first, in `questions`. |
 | `answer_question {id, answer, note?}` | `POST /api/questions/{id}/answer` | a human actor (not a job token) with access to the project | Sets `answered`, records `owner_answered`, removes `needs-owner` when no open question is left on the task. `other` needs `allow_other` and a note. The same answer by the same person again returns the question; another answer to an answered question is refused. |
 | `apply_answer {id, note, client?}` | `POST /api/questions/{id}/apply` | any actor that can see the task; for a client-applied question, only with `client` equal to the asking client's id | Sets `applied`, records `owner_answer_applied`. Refused for an open question. |
@@ -2247,12 +2247,14 @@ States: `open` to `answered` (answer_question), `answered` to `applied`
 
 `needs-owner` is added by `ask_owner` and removed only by an answer or a
 withdrawal that leaves no open question. A hand-added label is bound by the
-lead skills' contract (AB-3986): the label never stands without a question
-record. The inbox shows a labelled task with no open question either as a
-"Waiting on you" to-do (an answered or applied question remains, and the
-applied or answer note's first line is the owner's own action) or, with no
-question record at all, only in a "needs conversion" count that the next
-lead works off by asking with `ask_owner` or removing the label. The label
+lead skills' contract (AB-3986): the label never stands without an open
+question. The inbox lists an open `decision` as a question card and an open
+`action` as a "Waiting on you" to-do (the line, the task, the context
+folded, and the answers through the same answer path), each once; a
+labelled task with no open question shows only in a "needs conversion"
+count that the next lead works off by converting per the contract (a
+decision or action with `ask_owner`, a dated reminder unlabelled and
+`blocked` on `external`). The label
 change is recorded in the question's event
 (`label_added`, `label_removed`), not as a `task_updated` event, and does
 not move the task's `updated_at`, which `review` and `ready_dispatch` read
@@ -9392,14 +9394,20 @@ login is from its own environment: `CLAUDE_CONFIG_DIR` when set, else
   CLI renews the access token, whose expiry is hours away); without one,
   until `expiresAt`. Missing or expired: no launch, the client notice
   `credentials`, and one owner task "automatic leads on HOST: the lead
-  login needs signing in" (`blocked`, `needs-owner`, in the first project
-  led with claude) naming the file, the expiry time and what to run
-  (`claude auth login` under the lead's `CLAUDE_CONFIG_DIR`). Within
+  login needs signing in" (`blocked`, in the first project led with
+  claude) naming the file, the expiry time and what to run (`claude auth
+  login` under the lead's `CLAUDE_CONFIG_DIR`). The client asks the
+  owner's step on it as an `ask_owner` action (AB-3986, `kind: "action"`,
+  `applied_by: "client"`, explicit done/wont options so an older server
+  files a decision with the same answers), which adds the `needs-owner`
+  label and puts one line in the inbox's "Waiting on you"; an answered
+  action is applied with a note saying the client keeps checking. Within
   `[leads] credentials_warn_hours` (default 48) of the expiry: launches go
   on, the notice `credentials-expiring` and the task "... the lead login
-  expires soon", once. The task is recorded in
-  `<state_dir>/leads/credentials-task.json` and moved to done
-  (`update_task`) by the first check that no longer finds its condition.
+  expires soon", once. The task and its question are recorded in
+  `<state_dir>/leads/credentials-task.json`; the first check that no
+  longer finds the condition withdraws an open question and moves the task
+  to done (`update_task`).
   `CLAUDE_CODE_OAUTH_TOKEN` in the environment, or no file on macOS (where
   the CLI keeps its login in the keychain, which is not read), is "not
   checked" and blocks nothing.
@@ -16574,18 +16582,20 @@ in this order:
 1. The project's own status is not active (`paused` or `done`): grey, the
    status as the word ("paused").
 2. Needs you (red): at least one `proposed` attention item (a task waiting
-   for `accept_task`), or at least one task labelled `needs-owner` that is
-   not done, canceled or blocked. The lead puts that label on a task whose
-   question only the owner can answer, and removes it once the owner answers
-   (the `delegate`, `lead-resume` and `lead-suspend` skills). A blocked task
-   waits on something else, so the owner cannot act on it yet: it counts
-   once it is unblocked. The reason counts them as "N owner decision(s)" and
-   "N proposed", in that order. `blocked` is not one of them; it is a later
-   rule. A research flag is not a `proposed` item (AB-545), so open flags do
-   not set this badge.
+   for `accept_task`), or at least one open owner question — counted per
+   question as "N owner decision(s)" and "N owner action(s)" (AB-3986),
+   then "N proposed", in that order. The counts mirror the inbox: a
+   decision is one of its question cards, an action one of its "Waiting on
+   you" to-dos. An open question counts whatever state its task is in — a
+   blocked task with one waits on the owner (a client's credentials task,
+   for example). A research flag is not a `proposed` item (AB-545), so
+   open flags do not set this badge.
 3. With lead (indigo): no kind above, and at least one task in state
    `review` or one attention item of kind `failed_attempt`,
-   `open_questions` or `lease_expired`, in that order in the reason. Tasks
+   `open_questions` or `lease_expired`, or an open task labelled
+   `needs-owner` with no open question ("N to convert", AB-3986: the
+   inbox's "needs conversion" count — lead hygiene debt the next lead
+   converts per the skills' contract), in that order in the reason. Tasks
    in review come from the project brief's task counts, not the feed:
    `attention` leaves `review` out in a project with `lead.enabled` true
    (AB-3790), and a queued review is still the lead's work. The counts leave
@@ -16593,11 +16603,11 @@ in this order:
    same tasks the `review` kind lists. In such a project `attention` lists
    no `open_questions` items either, so an open handoff question there does
    not count toward With lead. An `open_questions` item is a handoff's Open
-   questions section on a task that is neither labelled nor blocked: most
-   are for the next worker or the lead, and the lead labels the ones that
-   are the owner's. An `open_questions` item on a labelled task is not
-   counted here; the task is counted once, as its owner decision. One on a
-   blocked task counts for neither badge until the task is unblocked. The
+   questions section on a task: most are for the next worker or the lead,
+   and the lead converts the owner's into owner questions. An
+   `open_questions` item on a task counted for the owner or for conversion
+   is not counted again; one on a blocked task counts for neither badge
+   until the task is unblocked. The
    reason names the item "open question". AB-175 and AB-176 had a separate
    kind, "open question in review", for a question on a task in review or
    claimed from review; it is folded into "open question", since, with
@@ -16614,12 +16624,12 @@ in this order:
    reads "no open tasks, N research flags".
 
 Needs you and With lead count the attention list the page already reads,
-plus the tasks labelled `needs-owner` that are not done, canceled or
-blocked, from `Service::open_tasks_labelled` (one query for the page, not one
-per project). With lead also counts tasks in review from `project_brief`'s
-task counts, which the other rules read alone. The row's attention column
-and `/overview.json`'s `attention` count the same feed items and owner
-decisions as the badge, so a labelled task with an open question counts
+plus the open owner questions (`Service::open_questions`) and the labelled
+tasks without one (`Service::unconverted_owner_tasks`) — two queries for
+the page, not two per project. With lead also counts tasks in review from
+`project_brief`'s task counts, which the other rules read alone. The row's
+attention column and `/overview.json`'s `attention` count the same feed
+items, owner questions and to-convert tasks as the badge, so a task counts
 once; they do not count the tasks in review, which in a project with
 `lead.enabled` true are in the Review column only. The overview's last
 activity is relative ("just now" under a minute, then "N min ago",

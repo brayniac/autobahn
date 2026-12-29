@@ -24,7 +24,7 @@ before acting on it.
 | `project_brief` | autobahn | open tasks, recent activity |
 | `search_tasks` | autobahn | tasks in `review` or `in_progress`; open tasks labelled `needs-owner` |
 | `get_task` | autobahn | a task's state, latest handoff and history |
-| `update_task` | autobahn | add or remove the `needs-owner` label; record an owner's answer in a task body; promote a groomed `backlog` task to `ready` |
+| `update_task` | autobahn | unlabel a converted reminder; record an owner's answer in a task body; promote a groomed `backlog` task to `ready` |
 | `log_progress` | autobahn | the note saying why a promoted task is workable now |
 | `job_status` | autobahn-client | a job's or attempt group's state, or every job in this client's state directory |
 | `wait_job` | autobahn-client | wait for a job or attempt group; keep each call under 120 s in Claude Code |
@@ -125,21 +125,9 @@ In Claude Code the session id defaults to the session making the call; pass
 `session_id` only if the call says it is missing or the note below applies. If the call fails, say
 so and carry on; lead-suspend records it again. At the start of a session
 0 windows is normal when the session has not made a model call yet.
-A call with no `session_id` records the session whose transcript holds
-the call, found by the tool-use id Claude Code sends with it, so it follows
-`/clear`; the result's `session_id` names the session recorded, and
-`switched_from` names the one the client started with when they differ.
-When the note says the call carried no tool-use id, or that no transcript
-or several hold it, the client recorded the session it started with; if
-the note also says nothing new and its `latest message at` time is before
-this session's recent turns, that id is stale. Call it again with `session_id` set to the current
-session's id. The id is the file name
-(without `.jsonl`) of the transcript under
-`<profile>/projects/<this directory's entry>/` that contains this call's
-result note (grep the directory for the note's text), where `<profile>` is
-`CLAUDE_CONFIG_DIR`, else `~/.claude`. Do not take the newest file: another
-session open in the same directory may have written it. If no file or more
-than one matches, ask the person for the session id.
+If a result note says the recorded session looks wrong (stale, no
+tool-use id, no or several transcripts), find the right id with
+`references/session-id.md` and call again with `session_id` set.
 
 If the person named a doc, read that one. Otherwise `list_docs` for the
 project and take the doc under `handoffs/lead-` with the latest date in
@@ -156,26 +144,17 @@ If there is none, say so and orient from `project_brief` alone.
 Unattended (`AUTOBAHN_LEAD_UNATTENDED=1`), follow "Owner questions" in
 `references/unattended.md` instead. Otherwise, before dispatching anything:
 
-A lead never leaves `needs-owner` on a task without a question record.
-When nobody watches the session, an owner decision is asked with
-`ask_owner`, which adds the label itself; adding the label for a question
-that was never asked is forbidden. A needs-owner task with no question
-record is converted on sight: a decision becomes an `ask_owner` question
-with options and a recommendation; a task waiting only on the owner's own
-action, or a dated reminder, loses the label (the task body keeps the
-action). The one labelled state without an open question: an answered
-question was applied and the remaining step is the owner's own — then
-`apply_answer` with a note whose first line states that step, and re-add
-the label (`update_task`); the web inbox shows the line as a "Waiting on
-you" to-do.
+A lead never leaves `needs-owner` on a task without an open question, and
+converts a labelled task without one on sight; the owner-question contract
+(decisions, actions with `kind: "action"`, dated reminders, conversion) is
+"Owner questions" in `references/unattended.md`.
 
 1. `search_tasks` for the project with `label: "needs-owner"` and no
    `states` (it then returns only open tasks), and `get_task` each one.
-   One with no question record is converted on sight as above; attended, a
-   decision is asked in step 3 rather than filed. Leave out blocked tasks:
-   the owner cannot act on one until it is unblocked, and the overview does
-   not count it. It comes back in this search at the first resume after it
-   is unblocked, and is asked about then.
+   One with no open question is converted per the contract; attended, a
+   decision is asked in step 3 rather than filed. Leave out blocked tasks
+   whose open question a blocked-on gate waits behind: ask about one at
+   the first resume after it is unblocked.
 2. Add each owner question in the doc's "Questions for the person" and
    "Tasks labelled needs-owner" sections that is not on one of those tasks
    and whose task is not blocked.
@@ -293,10 +272,9 @@ if not, handle it below, even if its attempt already has a review:
   The review includes the worker's Open questions, sorted as the
   `delegate` skill, section 2, step 4 says: leave a question the next
   worker or an experiment answers; answer one you can in the task body or
-  the next dispatch; ask the owner now about one only they can answer,
-  labelling the task `needs-owner` (unattended, `ask_owner` files the
-  question and adds the label itself), then record the answer and remove
-  the label.
+  the next dispatch; ask the owner about one only they can answer, per the
+  owner-question contract ("Owner questions" in
+  `references/unattended.md`).
 - **In `review`, attempt already reviewed.** The verdict was recorded
   and not acted on. Do not record another review. Carry it out: for
   accept, merge per "How the lead works here" and `complete`; for
@@ -358,8 +336,8 @@ checked:
 
 - a dependency named in the body or the project summary that has not
   merged;
-- an owner gate: spend, hardware, or the `needs-owner` label (a question
-  or an action);
+- an owner gate: spend, hardware, or the `needs-owner` label (an open
+  question: a decision or an action);
 - phase ordering: the task belongs to a later phase than the open work;
 - an explicit decision to defer it, in the body, a note or a doc.
 
@@ -391,8 +369,7 @@ Step 2 asked the person every owner question whose task is not blocked.
 Ask any other question in "Questions for the person" when it next matters,
 stated in full with its options. Do not refer them back to the doc. An owner question that comes
 up during the session is handled as the review in step 4 says: ask now,
-labelling the task `needs-owner` (unattended, `ask_owner` files the
-question and adds the label itself).
+per the owner-question contract.
 
 ## 6. Tell the person
 
@@ -412,13 +389,12 @@ nobody watches it. Read `references/unattended.md` in this skill's
 directory at step 0 and follow it for the whole session; it overrides the
 steps above where they differ. In short:
 
-- no AskUserQuestion: file each owner question with `ask_owner` (question,
-  context, 2 to 8 options with ids, a recommendation), which adds the
-  `needs-owner` label itself — never add the label without asking; step 2
-  lists open questions in the handoff instead of asking, carries out
-  answered ones and marks each with `apply_answer`, and converts a
-  needs-owner task with no question record on sight; work that depends on
-  an open question is not dispatched;
+- no AskUserQuestion: every owner question goes through `ask_owner` per
+  the reference's "Owner questions" (a decision with options; an action
+  with `kind: "action"`; never the label alone; convert on sight); step 2
+  lists open questions in the handoff instead of asking and carries out
+  answered ones with `apply_answer`; work that depends on an open question
+  is not dispatched;
 - merge only when `lead_demand`'s `settings.allow_merge` is true and the
   PR has a recorded accepting review and green CI; otherwise list it under
   "Ready to merge" in the handoff;

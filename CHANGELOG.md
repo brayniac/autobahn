@@ -7,23 +7,50 @@ package when that version is new.
 
 ## Unreleased
 
-- The web inbox's "Unstructured" owner-question section is gone (AB-3986).
-  A task labelled `needs-owner` whose questions are all answered or
-  applied shows under "Waiting on you" as one line: the task, its title
-  and the owner's own next step, taken from the latest such question's
-  applied note's first line (else the answer note's, else the answer) —
-  never "answer by editing the task". A labelled task with no question
-  record at all shows only as a "needs conversion" count: lead hygiene
-  debt, not something the owner reads. A task with an open question
-  appears once, in the questions list. `/inbox.json` replaces
-  `unstructured` with `waiting` (`reference`, `project`, `title`,
-  `action`) and `needs_conversion`. The lead skills (delegate,
-  lead-resume, lead-suspend, research) state the matching contract:
-  unattended, an owner decision is asked with `ask_owner`, which adds the
-  label itself; the label never stands without a question record; a
-  labelled task without one is converted on sight — a decision becomes an
-  `ask_owner` question, a pure owner action or dated reminder loses the
-  label.
+- The web inbox's "Unstructured" owner-question section is gone, and an
+  owner's own to-do is a question the owner ticks off (AB-3986).
+  `ask_owner` takes `kind`: `decision` (the default; everything as before)
+  or `action` — something only the owner can do, stated as one plain line
+  of at most 200 characters (the steps go in `context`), with `options`
+  and `recommendation` left out, defaulting to `done` ("Done") and `wont`
+  ("Not doing this"), recommending `done`. The kind shows in
+  `get_question`, `get_task`, `lead_demand`'s `client_questions` and the
+  push notification's payload. The inbox lists an open decision as a
+  question card and an open action under "Waiting on you" as one line with
+  its answers, context folded, through the same answer path — never
+  "answer by editing the task"; a task with both shows each once. A
+  labelled task with no open question shows only as a "needs conversion"
+  count: lead hygiene debt, not something the owner reads. `/inbox.json`'s
+  `waiting` rows are now open actions (`id`, `anchor`, `reference`,
+  `project`, `title`, `action`, `context_html`, `options`,
+  `recommendation`, `allow_other`, `asked_by`, `asked`, `asked_age`,
+  `client_applied`). The overview badge counts open questions per kind ("1
+  owner decision, 1 owner action" under "Needs you", whatever state the
+  task is in) and labelled tasks without one as the lead's ("1 to convert"
+  under "With lead"), matching the inbox instead of the bare label.
+  autobahn-client asks the owner's step on its credentials task as an
+  action (`applied_by: "client"`, explicit done/wont options so an older
+  server without `kind` files a decision with the same answers), applies
+  an answer with a note saying it keeps checking, and withdraws an open
+  one when a later check passes and it closes the task. The lead skills
+  (delegate, lead-resume, lead-suspend, research) state the contract in a
+  sentence and point at "Owner questions" in lead-resume's
+  `references/unattended.md`: a decision is `ask_owner`, an owner action
+  is `ask_owner` with `kind: "action"`, never the label alone; applying an
+  answer that leaves the owner work asks the action first; a dated
+  reminder takes no label and goes `blocked` on `external`; a labelled
+  task with no open question is converted on sight.
+  Migration 0033 adds `owner_questions.kind` with a `decision` default.
+  To go back, stop the service, then run on the database as root with
+  sqlite3 and install the previous version:
+
+  ```sql
+  BEGIN;
+  ALTER TABLE owner_questions DROP COLUMN kind;
+  DELETE FROM _sqlx_migrations WHERE version = 33;
+  COMMIT;
+  ```
+
 - autobahn-server: the web UI signs people in with OpenID Connect instead
   of a pasted answer token, when configured (AB-3948). A new `serve
   --config FILE` (env `AUTOBAHN_SERVER_CONFIG`, not the client's

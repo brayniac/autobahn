@@ -296,6 +296,10 @@ pub struct CredentialsTask {
     pub kind: String,
     pub project: String,
     pub task: String,
+    /// The `ask_owner` action asked on the task (AB-3986), if the ask
+    /// succeeded; `None` also for a task from before actions existed.
+    #[serde(default)]
+    pub question: Option<String>,
 }
 
 fn credentials_task_path(state_dir: &Path) -> PathBuf {

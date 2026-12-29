@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ActionRow from "../lib/ActionRow.svelte";
   import Layout from "../lib/Layout.svelte";
   import LeadStatus from "../lib/LeadStatus.svelte";
   import QuestionCard from "../lib/QuestionCard.svelte";
@@ -69,24 +70,21 @@
     {#if data.waiting.length > 0}
       <h3>Waiting on you</h3>
       <p class="muted">
-        Answered questions whose remaining step is yours. Each line is the
-        action the lead recorded.
+        Things only you can do, each one line. Tick one off with Done, or
+        decline it.
       </p>
       <ul class="waiting">
-        {#each data.waiting as w (w.reference)}
-          <li>
-            <a href={taskHref(w.reference)}>{w.reference}</a>
-            {w.title} — {w.action}
-          </li>
+        {#each data.waiting as w (w.id)}
+          <ActionRow {w} auth={data.auth} {fetchImpl} {store} />
         {/each}
       </ul>
     {/if}
     {#if data.needs_conversion > 0}
       <p class="muted needs-conversion">
         {data.needs_conversion} needs-owner
-        {data.needs_conversion === 1 ? "task carries" : "tasks carry"} no question:
-        the next lead converts each into a question or removes the label. Nothing
-        for you to read.
+        {data.needs_conversion === 1 ? "task carries" : "tasks carry"} no open
+        question, for the next lead to convert into a question or unlabel.
+        Nothing for you to read.
       </p>
     {/if}
   </section>
