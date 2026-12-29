@@ -69,7 +69,9 @@
     <h2>Leads</h2>
     <p class="muted">
       Each project's lead lease and the demand for a lead. Projects that need a
-      lead and have none come first, then held leases, then quiet projects.
+      lead and have none come first, then held leases, then expired ones, then
+      projects whose demand lead.enabled = false suppresses, then quiet
+      projects.
     </p>
     {#each data.leads as row (row.project)}
       <LeadStatus {row} />

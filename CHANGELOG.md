@@ -7,6 +7,18 @@ package when that version is new.
 
 ## Unreleased
 
+- The web lead status page says when `lead.enabled = false` suppresses
+  demand (AB-3756). Such a project showed "quiet" beside nonzero demand
+  counts, with nothing naming the setting; its row now reads
+  "Off: lead.enabled = false" beside the counts, and sorts after expired
+  leases and before quiet projects. `/inbox.json`'s lead rows gain the
+  `off` status. A disabled project with no demand still reads "quiet".
+- A client-start or service pass no longer leaves a done role job's token
+  files and tokens until the next pass when the job's `supervisor.lock` is
+  held for a moment. The pass's own earlier steps take that lock, and a child
+  the client forks meanwhile holds a copy until it starts its program; the
+  revocation now tries again for up to 1 s, as the kept-release resume does
+  (AB-3651).
 - autobahn-client: the leads loop no longer exits an unattended lead that
   released its lead lease without a suspend handoff (AB-3818). Until now
   such a lead was `/exit`ed, and the state only the handoff doc carries
@@ -30,12 +42,6 @@ package when that version is new.
   the lead lease before the suspend doc is written is an error the client
   enforces (AB-3818), and that in-flight dispatched jobs belong in the
   doc's "Jobs running" section, never excuse skipping the doc.
-- A client-start or service pass no longer leaves a done role job's token
-  files and tokens until the next pass when the job's `supervisor.lock` is
-  held for a moment. The pass's own earlier steps take that lock, and a child
-  the client forks meanwhile holds a copy until it starts its program; the
-  revocation now tries again for up to 1 s, as the kept-release resume does
-  (AB-3651).
 - autobahn-client: the leads loop's launch preflight also answers Claude
   Code's first-run prompts in the lead's profile (AB-3709): it seeds
   `hasCompletedOnboarding: true`, so a new profile shows no theme picker,
