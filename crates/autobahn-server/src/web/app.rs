@@ -119,15 +119,15 @@ pub(super) fn shell<T: Serialize>(
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct InboxData {
-    /// Open owner questions (ask_owner), newest first.
+    /// Open owner questions (ask_owner) of kind `decision`, newest first.
     pub questions: Vec<InboxQuestion>,
-    /// Tasks whose remaining work is the owner's own action (AB-3986):
-    /// labelled `needs-owner`, no open question, but an answered or
-    /// applied one whose note states the action.
+    /// Open owner questions of kind `action` (AB-3986), newest first: the
+    /// owner's own to-dos, answered (done / not doing this) through the
+    /// same path as a question.
     pub waiting: Vec<InboxWaiting>,
-    /// Open tasks labelled `needs-owner` with no open, answered or applied
-    /// question: lead hygiene debt (AB-3986), counted, not listed. A lead
-    /// converts each into an `ask_owner` question or removes the label.
+    /// Open tasks labelled `needs-owner` with no open question: lead
+    /// hygiene debt (AB-3986), counted, not listed. A lead converts each
+    /// into an `ask_owner` question or removes the label.
     pub needs_conversion: i64,
     pub items: Vec<InboxItem>,
     /// Projects with open research flags, by key.
@@ -359,19 +359,39 @@ pub(super) struct InboxOption {
     pub recommended: bool,
 }
 
-/// A task on the inbox's "Waiting on you" list: its questions are answered
-/// or applied and the remaining work is the owner's own action.
+/// One open `action` question on the inbox's "Waiting on you" list: the
+/// owner's own to-do, one line, ticked off through the same answer path as
+/// a question (`POST /api/questions/<id>/answer`).
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct InboxWaiting {
+    /// The question's id, `KEY-N#qM`.
+    pub id: String,
+    /// The row's element id and URL fragment, `KEY-N-qM`.
+    pub anchor: String,
     /// The task's reference, `KEY-N`.
     pub reference: String,
     /// The project key.
     pub project: String,
     pub title: String,
-    /// The one-line action, from the latest answered or applied question's
-    /// applied note (else its answer note, else the answer itself).
+    /// The one-line action, plain text (the question of the `action`).
     pub action: String,
+    /// The context (the steps), rendered like `question_html`, if any.
+    pub context_html: Option<String>,
+    /// The answers, usually done ("Done") and wont ("Not doing this").
+    pub options: Vec<InboxOption>,
+    /// The recommended option's id.
+    pub recommendation: String,
+    /// Whether "other" with a note is accepted.
+    pub allow_other: bool,
+    /// The asking actor, `user/agent`.
+    pub asked_by: String,
+    /// When it was asked, formatted by `ts::fmt` (UTC).
+    pub asked: String,
+    /// `rel_age` of `asked`.
+    pub asked_age: String,
+    /// True when the asking client, not a lead, applies the answer.
+    pub client_applied: bool,
 }
 
 /// `/inbox/token`: the page that keeps an answer token in the browser's
