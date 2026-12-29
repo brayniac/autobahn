@@ -116,6 +116,10 @@ impl LeadServer for &FakeServer {
 
 struct FakePane {
     dead: Option<Option<i32>>,
+    /// What [`Mux::pane_unit`] reads: the launch's own scope at first.
+    unit: tmux::PaneUnit,
+    /// The signal of a dead pane.
+    signal: Option<i32>,
     screen: String,
     typed: Vec<String>,
 }
@@ -125,6 +129,10 @@ struct FakeMux {
     panes: Mutex<HashMap<String, FakePane>>,
     launched: Mutex<Vec<Launch>>,
     no_tmux: bool,
+    /// Units whose journal records an OOM kill.
+    oom: Mutex<Vec<(String, tmux::Oom)>>,
+    /// The units each journal read asked for.
+    journal_reads: Mutex<Vec<Vec<String>>>,
 }
 
 impl FakeMux {
@@ -157,7 +165,10 @@ impl Mux for &FakeMux {
         match self.panes.lock().unwrap().get(session) {
             None => Pane::Missing,
             Some(p) => match p.dead {
-                Some(s) => Pane::Dead(s),
+                Some(status) => Pane::Dead {
+                    status,
+                    signal: p.signal,
+                },
                 None => Pane::Alive,
             },
         }
@@ -171,11 +182,33 @@ impl Mux for &FakeMux {
             l.session.clone(),
             FakePane {
                 dead: None,
+                unit: tmux::PaneUnit::Settled(Some(l.unit.clone())),
+                signal: None,
                 screen: "starting".into(),
                 typed: vec![],
             },
         );
         Ok(())
+    }
+    fn pane_unit(&self, session: &str) -> tmux::PaneUnit {
+        match self.panes.lock().unwrap().get(session) {
+            Some(p) if p.dead.is_none() => p.unit.clone(),
+            _ => tmux::PaneUnit::Unknown,
+        }
+    }
+    fn oom(
+        &self,
+        units: &[String],
+        _since_ms: i64,
+    ) -> impl std::future::Future<Output = Option<tmux::Oom>> + Send {
+        self.journal_reads.lock().unwrap().push(units.to_vec());
+        let oom = self.oom.lock().unwrap();
+        let found = oom
+            .iter()
+            .filter(|(u, _)| units.contains(u))
+            .map(|(_, o)| *o)
+            .max_by_key(|o| matches!(o, tmux::Oom::Stopped));
+        std::future::ready(found)
     }
     fn screen(&self, session: &str) -> Result<String> {
         Ok(self.panes.lock().unwrap()[session].screen.clone())
@@ -452,6 +485,218 @@ async fn a_clean_suspend_respawns_only_for_newer_reasons() {
     assert!(!w.mux.launches()[1].argv.last().unwrap().contains("died"));
 }
 
+/// How a lead's pane ends, in [`oom_end`].
+enum PaneEnd {
+    Dead(Option<i32>, Option<i32>),
+    Vanished,
+}
+
+/// A converted session that ends as `end`, with `oom` in its unit's
+/// journal: the round's log lines and the recorded death reason.
+async fn oom_end(oom: Option<tmux::Oom>, end: PaneEnd) -> (Vec<String>, Option<String>) {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    lp.round(&c).await;
+    let cur = w.pd("AB").current().unwrap();
+    let unit = tmux::scope_unit("AB", &cur.session);
+    assert_eq!(w.mux.launches()[0].unit, unit);
+    assert_eq!(cur.unit.as_deref(), Some(unit.as_str()));
+    if let Some(o) = oom {
+        w.mux.oom.lock().unwrap().push((unit, o));
+    }
+    match end {
+        PaneEnd::Dead(status, signal) => w.mux.with("AB", |p| {
+            p.dead = Some(status);
+            p.signal = signal;
+        }),
+        PaneEnd::Vanished => {
+            w.mux
+                .panes
+                .lock()
+                .unwrap()
+                .remove(&state::session_name("AB"));
+        }
+    }
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert_eq!(w.pd("AB").deaths().count, 1, "{did:?}");
+    let end = w.pd("AB").last_end().unwrap();
+    assert!(!end.clean);
+    (did, end.reason)
+}
+
+#[tokio::test]
+async fn a_tmux_scope_stopped_for_an_oom_kill_is_an_oom_death() {
+    use tmux::Oom;
+    // systemd's stop of tmux's scope (OOMPolicy=stop): SIGTERM.
+    let (did, why) = oom_end(Some(Oom::Stopped), PaneEnd::Dead(None, Some(15))).await;
+    let want = "systemd stopped its scope after an OOM kill in it, signal 15";
+    assert_eq!(why.as_deref(), Some(want));
+    assert!(
+        did.iter().any(|l| l.contains(&format!("died ({want})"))),
+        "{did:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_lead_that_is_the_oom_killers_victim_is_an_oom_death() {
+    use tmux::Oom;
+    let (_, why) = oom_end(Some(Oom::Killed), PaneEnd::Dead(None, Some(9))).await;
+    assert_eq!(why.as_deref(), Some("killed by the OOM killer, signal 9"));
+}
+
+#[tokio::test]
+async fn an_oom_kill_the_lead_survived_is_not_the_reason_it_died() {
+    use tmux::Oom;
+    let (_, why) = oom_end(Some(Oom::Killed), PaneEnd::Dead(Some(1), None)).await;
+    assert_eq!(
+        why.as_deref(),
+        Some("exit status 1 (an earlier OOM kill in its scope)")
+    );
+    let (_, why) = oom_end(Some(Oom::Killed), PaneEnd::Dead(Some(0), None)).await;
+    assert_eq!(
+        why.as_deref(),
+        Some("no lead handoff released by this session (an earlier OOM kill in its scope)")
+    );
+    // SIGTERM in the client's scope is not systemd's OOM stop.
+    let (_, why) = oom_end(Some(Oom::Killed), PaneEnd::Dead(None, Some(15))).await;
+    assert_eq!(
+        why.as_deref(),
+        Some(
+            "signal 15, with no lead handoff released by this session (an earlier OOM kill \
+             in its scope)"
+        )
+    );
+    let (_, why) = oom_end(Some(Oom::Killed), PaneEnd::Vanished).await;
+    assert_eq!(
+        why.as_deref(),
+        Some("no lead handoff released by this session (an earlier OOM kill in its scope)")
+    );
+    let (_, why) = oom_end(None, PaneEnd::Dead(None, Some(15))).await;
+    assert_eq!(
+        why.as_deref(),
+        Some("signal 15, with no lead handoff released by this session")
+    );
+}
+
+/// A pane that settles in tmux's own scope, not the client's (no
+/// `systemd-run` from the tmux server's environment): one log line, and
+/// the unit is kept for the journal read at the end (AB-3891).
+#[tokio::test]
+async fn a_lead_in_tmuxs_own_scope_is_logged_once_and_its_oom_stop_found() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    let s = w.pd("AB").current().unwrap().session;
+    let own = tmux::scope_unit("AB", &s);
+    // The wrapper still runs: no line, no unit.
+    w.mux.with("AB", |p| p.unit = tmux::PaneUnit::Starting);
+    let did = lp.round(&c).await;
+    assert!(!did.iter().any(|l| l.contains("lead session")), "{did:?}");
+    assert_eq!(w.pd("AB").current().unwrap().unit, None);
+    let spawn = "tmux-spawn-6e.scope".to_string();
+    w.mux.with("AB", |p| {
+        p.unit = tmux::PaneUnit::Settled(Some(spawn.clone()))
+    });
+    let mut lines = vec![];
+    for _ in 0..3 {
+        w.clock.advance(MIN);
+        lines.extend(lp.round(&c).await);
+    }
+    let fell: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("lead session"))
+        .collect();
+    assert_eq!(fell.len(), 1, "{lines:?}");
+    assert!(
+        fell[0].contains(&format!(
+            "AB: lead session {s} runs in {spawn}, not in a scope of its own with \
+             OOMPolicy=continue"
+        )),
+        "{fell:?}"
+    );
+    assert_eq!(w.pd("AB").current().unwrap().unit.as_ref(), Some(&spawn));
+    w.mux
+        .oom
+        .lock()
+        .unwrap()
+        .push((spawn.clone(), tmux::Oom::Stopped));
+    w.mux.with("AB", |p| {
+        p.dead = Some(None);
+        p.signal = Some(15);
+    });
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(
+        w.mux.journal_reads.lock().unwrap().last(),
+        Some(&vec![own, spawn])
+    );
+    assert_eq!(
+        w.pd("AB").last_end().unwrap().reason.as_deref(),
+        Some("systemd stopped its scope after an OOM kill in it, signal 15")
+    );
+}
+
+/// A lead that dies before any round read its unit, as after a slow launch
+/// or a client restart during one, is still looked for in its own scope's
+/// journal, whose name is always known.
+#[tokio::test]
+async fn a_lead_that_dies_before_its_unit_is_read_has_its_own_scope_read() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    let s = w.pd("AB").current().unwrap().session;
+    let own = tmux::scope_unit("AB", &s);
+    assert_eq!(w.pd("AB").current().unwrap().unit, None);
+    w.mux
+        .oom
+        .lock()
+        .unwrap()
+        .push((own.clone(), tmux::Oom::Killed));
+    w.mux.with("AB", |p| {
+        p.dead = Some(None);
+        p.signal = Some(9);
+    });
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(!did.iter().any(|l| l.contains("lead session")), "{did:?}");
+    assert_eq!(w.mux.journal_reads.lock().unwrap().last(), Some(&vec![own]));
+    assert_eq!(
+        w.pd("AB").last_end().unwrap().reason.as_deref(),
+        Some("killed by the OOM killer, signal 9")
+    );
+}
+
+/// A pane ended by a signal is classified by its status alone, as before
+/// the signal was read (AB-3891): a lead that suspended properly and was
+/// then killed ended clean.
+#[tokio::test]
+async fn a_lead_killed_by_a_signal_after_a_clean_suspend_ended_clean() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| {
+        p.dead = Some(None);
+        p.signal = Some(15);
+    });
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(did.iter().any(|l| l.contains("ended clean")), "{did:?}");
+    assert_eq!(w.pd("AB").deaths().count, 0);
+    assert!(w.pd("AB").last_end().unwrap().clean);
+}
+
 #[tokio::test]
 async fn a_reason_arising_while_the_lead_ran_relaunches_after_its_clean_end() {
     let w = World::new();
@@ -598,6 +843,11 @@ async fn a_death_backs_off_records_usage_releases_and_says_so_in_the_next_prompt
     w.clock.advance(MIN);
     let did = lp.round(&c).await;
     assert!(did.iter().any(|l| l.contains("exit status 1")), "{did:?}");
+    assert!(!did.iter().any(|l| l.contains("OOM")), "{did:?}");
+    assert_eq!(
+        w.pd("AB").last_end().unwrap().reason.as_deref(),
+        Some("exit status 1")
+    );
     assert!(w.server.called(&format!("record_usage AB {s}")));
     assert!(w.server.called(&format!("release AB {s}")));
     let d = w.pd("AB").deaths();
@@ -2082,6 +2332,7 @@ async fn a_changed_command_leaves_the_running_session_and_applies_at_the_next_la
     assert_eq!(w.pd("AB").current().unwrap(), {
         let mut b = before.clone();
         b.converted = true;
+        b.unit = Some(tmux::scope_unit("AB", &b.session));
         b
     });
     assert!(w.mux.typed("AB").is_empty() && w.mux.exists("AB"));

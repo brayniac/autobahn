@@ -752,6 +752,8 @@ pub struct Loop<S, M, C> {
     tmux_ok: Option<bool>,
     was_enabled: bool,
     warned_unknown: HashSet<String>,
+    /// Sessions whose fallback line was logged.
+    fell_back: HashSet<String>,
     /// Where the lead CLI's login is, for the launch preflight (AB-3647).
     /// `None` runs no preflight: the service sets it from its environment,
     /// and a test that is not about the preflight leaves it unset so the
@@ -806,6 +808,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             tmux_ok: None,
             was_enabled: false,
             warned_unknown: HashSet::new(),
+            fell_back: HashSet::new(),
             preflight: None,
         }
     }
@@ -1549,13 +1552,15 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     killed: None,
                     log: None,
                     prompt: false,
+                    signal: None,
+                    oom: self.oom(key, &cur).await,
                 });
                 let _ = pd.set_current(Some(&cur));
                 self.screens.remove(key);
                 self.finish(key, cur, demand, did).await;
                 return;
             }
-            Pane::Dead(status) => {
+            Pane::Dead { status, signal } => {
                 let log = self.save_log(&pd, &cur, &name);
                 let _ = self.mux.kill(&name);
                 cur.ended = Some(Ended {
@@ -1564,13 +1569,15 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     killed: None,
                     log,
                     prompt: false,
+                    signal,
+                    oom: self.oom(key, &cur).await,
                 });
                 let _ = pd.set_current(Some(&cur));
                 self.screens.remove(key);
                 self.finish(key, cur, demand, did).await;
                 return;
             }
-            Pane::Alive => {}
+            Pane::Alive => self.read_unit(key, &mut cur, did),
         }
 
         let released = demand.is_some_and(|d| released_by(d, &cur));
@@ -1792,6 +1799,39 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         }
     }
 
+    /// While a live session is not known to run in its own scope, the
+    /// pane's unit, read once a round and stored (AB-3891). The launch
+    /// does not wait for the wrapper, which can take 20 s under load. A
+    /// pane first seen settled in another unit gets the fallback line.
+    fn read_unit(&mut self, key: &str, cur: &mut Current, did: &mut Vec<String>) {
+        let own = tmux::scope_unit(key, &cur.session);
+        if cur.unit.as_deref() == Some(own.as_str()) {
+            return;
+        }
+        let tmux::PaneUnit::Settled(unit) = self.mux.pane_unit(&state::session_name(key)) else {
+            return;
+        };
+        if unit.as_deref() != Some(own.as_str()) && self.fell_back.insert(cur.session.clone()) {
+            did.push(format!(
+                "{key}: {}",
+                tmux::fallback_line(&cur.session, unit.as_deref())
+            ));
+        }
+        if unit != cur.unit {
+            cur.unit = unit;
+            let _ = self.pd(key).set_current(Some(cur));
+        }
+    }
+
+    /// What systemd logged of an OOM kill since the session's start in its
+    /// own scope, whose name is always known, and in the unit last read
+    /// for it, if that is another.
+    async fn oom(&self, key: &str, cur: &Current) -> Option<tmux::Oom> {
+        let mut units = vec![tmux::scope_unit(key, &cur.session)];
+        units.extend(cur.unit.clone().filter(|u| *u != units[0]));
+        self.mux.oom(&units, cur.started_ms).await
+    }
+
     fn save_log(&self, pd: &ProjectDir, cur: &Current, name: &str) -> Option<PathBuf> {
         let text = self.mux.scrollback(name).ok()?;
         let path = pd.log_path(cur.started_ms, &cur.session);
@@ -1843,6 +1883,8 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             killed: Some(why.into()),
             log,
             prompt,
+            signal: None,
+            oom: None,
         });
         let _ = pd.set_current(Some(&cur));
         self.finish(key, cur, demand, did).await;
@@ -1888,6 +1930,8 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             killed: None,
             log: None,
             prompt: false,
+            signal: None,
+            oom: None,
         });
         let exit_ok = ended.status.unwrap_or(0) == 0;
         let mut handed_off = handed_off(d, &cur);
@@ -1938,6 +1982,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 at_ms: at,
                 clean: true,
                 session: cur.session.clone(),
+                reason: None,
                 started_ms: Some(cur.started_ms),
             });
             did.push(format!("{key}: session {} ended clean", cur.session));
@@ -1979,18 +2024,14 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             deaths.next_ms =
                 Some(ended.at_ms + scaled(backoff(deaths.count), self.timing.minute_ms));
             let _ = pd.set_deaths(&deaths);
+            let why = death_reason(&ended, handed_off);
             let _ = pd.set_last_end(&LastEnd {
                 at_ms: ended.at_ms,
                 clean: false,
                 session: cur.session.clone(),
+                reason: Some(why.clone()),
                 started_ms: Some(cur.started_ms),
             });
-            let why = match (&ended.killed, ended.status) {
-                (Some(k), _) => k.clone(),
-                (None, Some(s)) if s != 0 => format!("exit status {s}"),
-                _ if !handed_off => "no lead handoff released by this session".into(),
-                _ => "its usage was not recorded".into(),
-            };
             did.push(format!(
                 "{key}: session {} died ({why}); death {} in a row",
                 cur.session, deaths.count
@@ -2041,6 +2082,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             wind_down: None,
             exit_sent_ms: None,
             suspend_nudge_ms: None,
+            unit: None,
             ended: None,
         };
         if let Err(e) = pd.set_current(Some(&cur)) {
@@ -2071,6 +2113,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             .collect(),
             unset,
             argv,
+            unit: tmux::scope_unit(key, &session),
         };
         self.debounce.insert(key.to_string(), 0);
         match self.mux.launch(&l) {
@@ -2098,6 +2141,50 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 false
             }
         }
+    }
+}
+
+/// Why a session that is not clean died, for the death's log line and
+/// `leads list` (AB-3891). An OOM kill is named only where it ended the
+/// lead: the kernel's victim was the lead itself (SIGKILL, in its own scope
+/// with `OOMPolicy=continue`), or systemd stopped the whole scope for it
+/// (`OOMPolicy=stop`, tmux's own scope), which a pane reads as SIGTERM. An
+/// OOM kill of a child the lead survived is mentioned after the real
+/// reason.
+fn death_reason(ended: &Ended, handed_off: bool) -> String {
+    if let Some(k) = &ended.killed {
+        return k.clone();
+    }
+    let how = match (ended.status, ended.signal) {
+        (Some(s), _) => Some(format!("exit status {s}")),
+        (None, Some(n)) => Some(format!("signal {n}")),
+        (None, None) => None,
+    };
+    let lead_killed = ended.signal == Some(9) || ended.status == Some(137);
+    match ended.oom {
+        Some(tmux::Oom::Stopped) => {
+            return match how {
+                Some(h) => format!("systemd stopped its scope after an OOM kill in it, {h}"),
+                None => "systemd stopped its scope after an OOM kill in it".into(),
+            };
+        }
+        Some(tmux::Oom::Killed) if lead_killed => {
+            return format!("killed by the OOM killer, {}", how.unwrap_or_default());
+        }
+        _ => {}
+    }
+    let why = match (ended.status, ended.signal) {
+        (Some(s), _) if s != 0 => format!("exit status {s}"),
+        (_, Some(n)) if !handed_off => {
+            format!("signal {n}, with no lead handoff released by this session")
+        }
+        (_, Some(n)) => format!("signal {n}, and its usage was not recorded"),
+        _ if !handed_off => "no lead handoff released by this session".into(),
+        _ => "its usage was not recorded".into(),
+    };
+    match ended.oom {
+        Some(_) => format!("{why} (an earlier OOM kill in its scope)"),
+        None => why,
     }
 }
 
@@ -2167,10 +2254,10 @@ pub async fn run_every(
         )
     };
     let cfg = d.current_config();
-    let mux = tmux::Tmux {
-        bin: cfg.leads.tmux.clone().unwrap_or_else(|| "tmux".into()),
-        socket: state::socket(&state_dir),
-    };
+    let mux = tmux::Tmux::new(
+        cfg.leads.tmux.clone().unwrap_or_else(|| "tmux".into()),
+        state::socket(&state_dir),
+    );
     let mut lp = Loop::new(
         make(&server_url),
         mux,

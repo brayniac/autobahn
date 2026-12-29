@@ -330,6 +330,7 @@ mod tests {
             at_ms: NOW - 29 * MIN,
             clean: false,
             session: "s".into(),
+            reason: None,
             started_ms: None,
         });
         c.waits("min_gap");
@@ -344,6 +345,7 @@ mod tests {
             at_ms: NOW - 40 * MIN,
             clean: true,
             session: "s".into(),
+            reason: None,
             started_ms: Some(NOW - 50 * MIN),
         });
         // The reason the last lead was launched for.
