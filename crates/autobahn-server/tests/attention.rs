@@ -1239,10 +1239,10 @@ async fn parking_an_experiment_marks_the_wait_external_and_claiming_clears_it() 
     );
 }
 
-/// One task per lead-handled kind in WEB: review, failed_attempt,
-/// open_questions, lease_expired and proposed, in the order the kinds are
-/// returned. The expired lease is left unswept so no state changes.
-async fn lead_handled_fixtures(w: &W) {
+/// Fixtures in WEB, one task per task kind: review, failed_attempt,
+/// open_questions, two lease_expired (one swept back to ready, one not yet
+/// swept), proposed, and two blocked (`blocked_on` person and unset).
+async fn every_task_kind_fixtures(w: &W) {
     let review = task(w, "review me").await;
     set_state(w, &w.alice, &review, TaskState::Review).await;
 
@@ -1281,9 +1281,20 @@ async fn lead_handled_fixtures(w: &W) {
         .await
         .unwrap();
 
-    let expired = task(w, "expired").await;
+    // Swept: the sweep sends it back to ready.
+    let swept = task(w, "expired, swept").await;
     w.svc
-        .claim_task(&w.alice, &expired, Some(10), None)
+        .claim_task(&w.alice, &swept, Some(10), None)
+        .await
+        .unwrap();
+    w.clock.advance(11 * MINUTE);
+    w.svc.sweep_expired_leases().await.unwrap();
+    let t = w.svc.get_task(&w.alice, &swept).await.unwrap();
+    assert_eq!(t.task.state, "ready");
+    // Not yet swept: still in progress with a lease past its expiry.
+    let unswept = task(w, "expired, unswept").await;
+    w.svc
+        .claim_task(&w.alice, &unswept, Some(10), None)
         .await
         .unwrap();
     w.clock.advance(11 * MINUTE);
@@ -1300,48 +1311,74 @@ async fn lead_handled_fixtures(w: &W) {
         )
         .await
         .unwrap();
+
+    // Owner-actionable: blocked on a person, and blocked with it unset.
+    let person = task(w, "blocked on person").await;
+    let unset = task(w, "blocked unset").await;
+    for r in [&person, &unset] {
+        set_state(w, &w.alice, r, TaskState::Blocked).await;
+    }
+    blocked_on(w, &person, "person").await.unwrap();
+}
+
+/// How many items of each task kind `items` has, in `ATTENTION_KINDS` order
+/// up to `proposed`.
+fn task_kind_counts(items: &[AttentionItem]) -> Vec<(&'static str, usize)> {
+    [
+        "review",
+        "failed_attempt",
+        "open_questions",
+        "lease_expired",
+        "blocked",
+        "proposed",
+    ]
+    .into_iter()
+    .map(|k| (k, of_kind(items, k).len()))
+    .collect()
 }
 
 #[tokio::test]
-async fn lead_enabled_leaves_the_lead_handled_kinds_out() {
+async fn lead_enabled_leaves_out_review_and_open_questions_only() {
     let w = world().await;
     set_leads(&w.svc, &w.alice, "web", true).await;
-    lead_handled_fixtures(&w).await;
-    // Owner-actionable in the same project: blocked on a person or unset.
-    let person = task(&w, "blocked on person").await;
-    let unset = task(&w, "blocked unset").await;
-    for r in [&person, &unset] {
-        set_state(&w, &w.alice, r, TaskState::Blocked).await;
-    }
-    blocked_on(&w, &person, "person").await.unwrap();
+    every_task_kind_fixtures(&w).await;
+    assert_eq!(LEAD_HANDLED_KINDS, ["review", "open_questions"]);
 
-    // With leads enabled, only the blocked tasks page.
+    // With leads enabled, review and open_questions are the lead's; the
+    // failed attempt, both expired leases, both blocked tasks and the
+    // proposal still page.
+    let on = [
+        ("review", 0),
+        ("failed_attempt", 1),
+        ("open_questions", 0),
+        ("lease_expired", 2),
+        ("blocked", 2),
+        ("proposed", 1),
+    ];
     let items = attention(&w, &w.alice).await;
-    for kind in LEAD_HANDLED_KINDS {
-        assert!(of_kind(&items, kind).is_empty(), "{kind}: {items:?}");
-    }
-    let blocked: Vec<_> = of_kind(&items, "blocked")
-        .iter()
-        .map(|i| i.task.clone())
-        .collect();
-    assert_eq!(blocked.len(), 2, "{items:?}");
-    assert!(blocked.contains(&person) && blocked.contains(&unset));
+    assert_eq!(task_kind_counts(&items), on, "{items:?}");
 
-    // With leads disabled, the same items page: the person is the only
+    // With leads disabled, every kind pages: the person is the only
     // reviewer and triager there.
     set_leads(&w.svc, &w.alice, "web", false).await;
     let items = attention(&w, &w.alice).await;
-    for kind in LEAD_HANDLED_KINDS {
-        assert_eq!(of_kind(&items, kind).len(), 1, "{kind}: {items:?}");
-    }
-    assert_eq!(of_kind(&items, "blocked").len(), 2);
+    assert_eq!(
+        task_kind_counts(&items),
+        [
+            ("review", 1),
+            ("failed_attempt", 1),
+            ("open_questions", 1),
+            ("lease_expired", 2),
+            ("blocked", 2),
+            ("proposed", 1),
+        ],
+        "{items:?}"
+    );
 
     // And back on: left out again.
     set_leads(&w.svc, &w.alice, "web", true).await;
     let items = attention(&w, &w.alice).await;
-    for kind in LEAD_HANDLED_KINDS {
-        assert!(of_kind(&items, kind).is_empty(), "{kind}: {items:?}");
-    }
+    assert_eq!(task_kind_counts(&items), on, "{items:?}");
 }
 
 #[tokio::test]
@@ -1360,7 +1397,7 @@ async fn lead_enabled_filters_per_project() {
         .map(|i| i.task.clone())
         .collect();
     assert_eq!(review, std::slice::from_ref(&api), "{items:?}");
-    // Scoped to the lead-enabled project, nothing pages.
+    // Scoped to the lead-enabled project, its review does not page.
     assert!(
         w.svc
             .attention(&w.alice, Some("WEB"))
@@ -1374,7 +1411,7 @@ async fn lead_enabled_filters_per_project() {
 }
 
 #[tokio::test]
-async fn an_open_owner_question_pages_with_leads_enabled() {
+async fn open_questions_lists_an_owner_question_with_leads_enabled() {
     use autobahn_server::service::questions::{NewQuestion, QuestionOption};
 
     let w = world().await;
@@ -1405,8 +1442,10 @@ async fn an_open_owner_question_pages_with_leads_enabled() {
         )
         .await
         .unwrap();
-    // The owner-question flow (the web inbox) is not filtered by
-    // lead.enabled: the lead asked, so the owner must answer.
+    // An owner question is not an attention kind; it reaches the owner
+    // through `open_questions` (the web Inbox), which lead.enabled does not
+    // filter: the lead asked, so the owner must answer. tests/web.rs checks
+    // the Inbox itself.
     let qs = w.svc.open_questions(&w.alice).await.unwrap();
     assert_eq!(qs.len(), 1);
     assert_eq!(qs[0].task, r);
