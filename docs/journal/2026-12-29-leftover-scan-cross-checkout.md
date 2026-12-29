@@ -21,12 +21,13 @@ with `left` not empty. The extra pids were the other checkout's re-exec'd
 test binary (`sleeper_argv`) under the other run's `/tmp/autobahn-test-*`
 temp dir. Make concurrent suites not fail each other.
 
-Outcome: two causes, both fixed. The tests' job ids were fixed strings, so
+Outcome: three causes, all fixed. The tests' job ids were fixed strings, so
 two runs' sleepers carried the same `AUTOBAHN_WORKER` marker and each run's
 scans took the other's; the ids are now unique per run. Fixing that exposed
 a second, rarer race: a scoped sweep reported a process mid-exit as left
 running; the `left` filter now confirms with a second read after a round's
-gap.
+gap. The third was in the survivor test itself: its sleepers expired
+before the sweep ended on a loaded machine (cause 3).
 
 ## The mechanism
 
@@ -44,7 +45,7 @@ the sweep reported them in `left`, failing the exact assertions. So the
 production sweep's breadth stands; the test configuration was wrong.
 `scan_test_id` in the test file now builds each id from the test
 process's pid and `procs::random_hex()`, and the six scan/sweep tests
-(186-0 to 186-3, 195-0, 195-1) use it. The group-kill tests keep fixed
+(186-0 to 186-3, 195-0, 195-1; the id takes a number per test) use it. The group-kill tests keep fixed
 ids: `kill_worker_group` and `kill_owner_group` look only inside one
 process group, which another run's processes cannot join.
 
@@ -69,10 +70,25 @@ more after `KILL_ROUND_GAP` (100 ms) and keep only those still found. A
 genuine leftover still reads `Found`; a mid-exit process is a zombie or
 gone by then.
 
+Cause 3, the sleepers expire.
+`a_process_that_survives_the_kill_is_reported_left_running`
+uses `skip_kill_for_test`, so the survivor is never killed and the sweep
+runs all 50 `KILL_ROUNDS`. Each round is a 100 ms gap plus a scan of the
+whole process table. The sleepers lived 60 s, so once a round averaged over
+about 1.2 s they exited by themselves, `left` came back empty and the
+assertion failed. That is another race from the one in
+2026-12-14-job-end-sweep-left-race.md, which rules out more rounds or
+longer gaps: here the wait happens only when `left` is not empty, and the
+fix is in the test. Its sleepers now use `AUTOBAHN_TEST_EXIT_AFTER_MS`
+of 300000, outliving any sweep, and the test kills and reaps all three
+children before it asserts, so a failure leaves no sleeper behind.
+Proof: with `KILL_ROUND_GAP` set to 1300 ms temporarily, the old test failed
+after about 60 s with `left: []` and the new one passed after about 107 s.
+
 ## Reproduction
 
 `cargo test --locked -p autobahn-client --test supervisor --no-run`, then
-two copies of the built binary run the family concurrently, three
+two copies of the built binary run the three sweep tests concurrently, three
 iterations each (the script is in the entry because it is not worth a
 file in the tree):
 
@@ -109,8 +125,10 @@ run a & run b & wait
 - Treating `kill` success on a zombie as the fix for cause 2: the scoped
   path returns before `kill`, at the cwd read, so no signal outcome is
   available there.
-- A retry loop instead of one confirming read: an exit_group teardown is
-  microseconds; one `KILL_ROUND_GAP` was enough for 30 loaded iterations.
+- A retry loop instead of one confirming read: the window is usually
+  under 1 ms but reached tens of ms on a loaded host (32,000 killed
+  processes polled: p50 about 0.3 ms, p99 7 to 17 ms, max 38 ms; an
+  earlier, looser probe saw 64 ms); one 100 ms gap was enough in every run.
   Reopen (lengthen or loop) if "left reported" recurs with a pid whose
   process was exiting.
 
@@ -126,7 +144,7 @@ run a & run b & wait
 
 ## Left to do
 
-- Nothing. If the family flakes again under concurrent suites, the pid in
-  the message tells which half recurred: a foreign temp dir in the cwd
-  means the marker matched (cause 1), an own sleeper means the exit race
-  (cause 2).
+- Nothing. If a sweep test flakes again, the message tells which cause
+  recurred: a foreign temp dir in the cwd means the marker matched (cause
+  1); an own sleeper in `left` means the exit race (cause 2); an empty
+  `left` in the survivor test means its sleepers expired (cause 3).

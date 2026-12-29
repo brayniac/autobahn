@@ -2830,9 +2830,9 @@ fn the_worker_group_kill_takes_only_the_jobs_processes() {
 /// `scope` keeps them from being signalled, so they land in
 /// `SweepReport::left` and fail the exact assertions. The pid and a
 /// random tail make the marker this run's own, as a real id's are.
-fn scan_test_id(tag: &str) -> String {
+fn scan_test_id(n: u32) -> String {
     format!(
-        "6b0dd479-{tag}-{}-{}",
+        "6b0dd479-{}-{n}-{}",
         std::process::id(),
         autobahn_client::procs::random_hex()
     )
@@ -2858,7 +2858,7 @@ fn scan_test_id(tag: &str) -> String {
 #[test]
 fn the_job_end_sweep_takes_only_the_jobs_processes() {
     use autobahn_client::procs::{ProcRead, scan_job_processes, start_time, sweep_job_processes};
-    let id = scan_test_id("186-0");
+    let id = scan_test_id(0);
     let id = id.as_str();
     let sibling = format!("{id}x");
     let tmp = tempfile::tempdir().unwrap();
@@ -3038,7 +3038,7 @@ fn the_job_end_sweep_takes_only_the_jobs_processes() {
 #[test]
 fn a_process_that_exits_after_the_last_scan_is_not_reported_left_running() {
     use autobahn_client::procs::sweep_job_processes;
-    let id = scan_test_id("195-0");
+    let id = scan_test_id(1);
     let id = id.as_str();
     let tmp = tempfile::tempdir().unwrap();
     let mine = tmp.path().join("worktree");
@@ -3086,7 +3086,7 @@ fn a_process_that_exits_after_the_last_scan_is_not_reported_left_running() {
 #[test]
 fn a_process_that_survives_the_kill_is_reported_left_running() {
     use autobahn_client::procs::{skip_kill_for_test, sweep_job_processes};
-    let id = scan_test_id("195-1");
+    let id = scan_test_id(2);
     let id = id.as_str();
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();
@@ -3098,7 +3098,10 @@ fn a_process_that_survives_the_kill_is_reported_left_running() {
         c.args(&argv[1..])
             .current_dir(cwd)
             .env("AUTOBAHN_WORKER", id)
-            .env("AUTOBAHN_TEST_SLEEP", "1")
+            // Outlives the sweep: the survivor keeps it going for all 50
+            // rounds, each a scan of the whole process table, which passes
+            // the usual 60 s on a loaded machine (AB-3757).
+            .env("AUTOBAHN_TEST_EXIT_AFTER_MS", "300000")
             .env("HYGIENE_SKIP", "1");
         c.spawn().unwrap()
     };
@@ -3114,16 +3117,21 @@ fn a_process_that_survives_the_kill_is_reported_left_running() {
     };
     let killed = sorted(r.killed.iter().map(|l| l.pid).collect());
     let left = sorted(r.left.iter().map(|l| l.pid).collect());
-    assert_eq!(killed, sorted(vec![pid(&dies), pid(&survives)]), "{r:?}");
-    assert_eq!(left, sorted(vec![pid(&survives), pid(&outside)]), "{r:?}");
-    // The ones left running really are.
-    for c in [&survives, &outside] {
-        assert!(alive(pid(c)), "pid {} is not running", c.id());
-    }
-    // End them all, and reap them, so the test leaves nothing behind.
+    let (d, sv, o) = (pid(&dies), pid(&survives), pid(&outside));
+    // End them all, and reap them, so a failure leaves nothing behind.
+    let running: Vec<(u32, bool)> = [&survives, &outside]
+        .iter()
+        .map(|c| (c.id(), alive(pid(c))))
+        .collect();
     for c in [&mut dies, &mut survives, &mut outside] {
         let _ = c.kill();
         let _ = c.wait();
+    }
+    assert_eq!(killed, sorted(vec![d, sv]), "{r:?}");
+    assert_eq!(left, sorted(vec![sv, o]), "{r:?}");
+    // The ones left running really are.
+    for (p, up) in running {
+        assert!(up, "pid {p} is not running");
     }
 }
 
@@ -3158,7 +3166,7 @@ fn scan_skips_a_shell_under_an_unmarked_process(outer_bash: bool) {
     use autobahn_client::procs::{ProcRead, scan_job_processes, start_time};
     // Each case its own id, so the other's marked processes are not this
     // one's.
-    let id = scan_test_id(if outer_bash { "186-2" } else { "186-1" });
+    let id = scan_test_id(if outer_bash { 4 } else { 3 });
     let id = id.as_str();
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();
@@ -3315,7 +3323,7 @@ fn the_job_end_scan_skips_a_shell_under_an_unmarked_process_under_a_shell() {
 #[test]
 fn the_job_end_scan_skips_a_process_with_a_terminal() {
     use autobahn_client::procs::{ProcRead, scan_job_processes, start_time};
-    let id = scan_test_id("186-3");
+    let id = scan_test_id(5);
     let id = id.as_str();
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();

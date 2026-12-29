@@ -774,9 +774,9 @@ pub fn sweep_job_processes(
     // mid-exit can pass that read: on Linux, during an `exit_group` the
     // cwd link is already unreadable (so a scoped signal skips it, ending
     // the rounds) while the stat state is not yet Z, so it reads as
-    // running. A second read after a round's gap settles it either way: by
-    // then it is a zombie or gone, and a process that is genuinely left
-    // still reads as found (AB-3757).
+    // running. A second read after a round's gap drops it unless its exit
+    // takes longer than that; a process that is genuinely left still reads
+    // as found (AB-3757).
     let mut left: Vec<(i32, StartTime)> = scan
         .jobs
         .iter()

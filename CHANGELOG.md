@@ -15,7 +15,7 @@ package when that version is new.
   `left` is now confirmed by a second read after one kill-round gap
   (100 ms). An unscoped sweep self-corrected with an extra round, so
   production job ends only gain the more truthful report. The leftover-scan
-  tests also stop counting a concurrent suite's processes from another
+  tests also stop counting a concurrent run's processes from another
   checkout: their fixed job ids made both runs' sleepers carry the same
   `AUTOBAHN_WORKER` marker, which the scan matches machine-wide by design
   (real job ids are unique per dispatch); each test id is now unique per
