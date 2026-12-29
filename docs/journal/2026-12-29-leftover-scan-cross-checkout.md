@@ -45,7 +45,8 @@ the sweep reported them in `left`, failing the exact assertions. So the
 production sweep's breadth stands; the test configuration was wrong.
 `scan_test_id` in the test file now builds each id from the test
 process's pid and `procs::random_hex()`, and the six scan/sweep tests
-(186-0 to 186-3, 195-0, 195-1; the id takes a number per test) use it. The group-kill tests keep fixed
+(186-0 to 186-3, 195-0, 195-1; the id takes a number per
+test) use it. The group-kill tests keep fixed
 ids: `kill_worker_group` and `kill_owner_group` look only inside one
 process group, which another run's processes cannot join.
 
@@ -83,7 +84,7 @@ fix is in the test. Its sleepers now use `AUTOBAHN_TEST_EXIT_AFTER_MS`
 of 300000, outliving any sweep, and the test kills and reaps all three
 children before it asserts, so a failure leaves no sleeper behind.
 Proof: with `KILL_ROUND_GAP` set to 1300 ms temporarily, the old test failed
-after about 60 s with `left: []` and the new one passed after about 107 s.
+after about 60 s with `left: []` and the new one passed after about 90 s.
 
 ## Reproduction
 
