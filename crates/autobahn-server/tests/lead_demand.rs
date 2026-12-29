@@ -727,7 +727,7 @@ async fn ready_aged_skips_proposed_leased_grouped_and_other_states() {
             .into_iter()
             .map(|(t, _)| t)
             .collect::<Vec<_>>(),
-        [plain.clone()]
+        [plain]
     );
     // The flag counts only through research_inbox.
     let both = LeadDemandQuery {
