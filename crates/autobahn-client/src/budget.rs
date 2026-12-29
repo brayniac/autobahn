@@ -536,10 +536,14 @@ fn keychain_service(
         return s.clone();
     }
     let profile = match sub.credentials_file() {
-        // A configured file in `~/.claude` is the default profile's.
+        // A configured file in `~/.claude` is the default profile's, whose
+        // item has no hash (AB-4113: compared as the launch compares it,
+        // so `profile = "~/.claude"` reads the item the CLI wrote).
         Some(_) => path
             .parent()
-            .filter(|p| Some(*p) != default_dir)
+            .filter(|p| {
+                !crate::leads::preflight::is_default_profile(p, default_dir.and_then(Path::parent))
+            })
             .map(|p| p.as_os_str().to_os_string()),
         None => config_dir.filter(|d| !d.is_empty()),
     };
@@ -1217,6 +1221,19 @@ mod tests {
                 service: KEYCHAIN_SERVICE.into()
             }
         );
+        // AB-4113: a subscription whose profile is the default directory,
+        // however written, reads the default profile's item.
+        for p in ["~/.claude", "~/.claude/", "~/.claude/."] {
+            let s = sub(&format!("profile = {p:?}"));
+            let (_, src) = token_for(&s, None, os(&home), Some(&kc), NOW).unwrap();
+            assert_eq!(
+                src,
+                Source::Keychain {
+                    service: KEYCHAIN_SERVICE.into()
+                },
+                "{p}"
+            );
+        }
 
         // keychain_service overrides the rule.
         let (kc, _) = fake_keychain("mine", Some(item("fake-token-3")));
