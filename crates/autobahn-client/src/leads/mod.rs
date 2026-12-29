@@ -1138,26 +1138,27 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     killed: None,
                     log: None,
                     prompt: false,
-                    oom: self.oom_killed(&cur),
+                    signal: None,
+                    vanished: true,
+                    oom: self.oom(&cur),
                 });
                 let _ = pd.set_current(Some(&cur));
                 self.screens.remove(key);
                 self.finish(key, cur, demand, did).await;
                 return;
             }
-            Pane::Dead(status) => {
+            Pane::Dead { status, signal } => {
                 let log = self.save_log(&pd, &cur, &name);
                 let _ = self.mux.kill(&name);
-                // An OOM kill of a child the lead survived is not the
-                // reason a lead that then exited 0 ended.
-                let oom = status.unwrap_or(0) != 0 && self.oom_killed(&cur);
                 cur.ended = Some(Ended {
                     at_ms: now,
                     status,
                     killed: None,
                     log,
                     prompt: false,
-                    oom,
+                    signal,
+                    vanished: false,
+                    oom: self.oom(&cur),
                 });
                 let _ = pd.set_current(Some(&cur));
                 self.screens.remove(key);
@@ -1382,9 +1383,9 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         }
     }
 
-    /// Whether systemd logged an OOM kill in the session's unit.
-    fn oom_killed(&self, cur: &Current) -> bool {
-        cur.unit.as_deref().is_some_and(|u| self.mux.oom_killed(u))
+    /// What systemd logged of an OOM kill in the session's unit.
+    fn oom(&self, cur: &Current) -> Option<tmux::Oom> {
+        cur.unit.as_deref().and_then(|u| self.mux.oom(u))
     }
 
     fn save_log(&self, pd: &ProjectDir, cur: &Current, name: &str) -> Option<PathBuf> {
@@ -1438,7 +1439,9 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             killed: Some(why.into()),
             log,
             prompt,
-            oom: false,
+            signal: None,
+            vanished: false,
+            oom: None,
         });
         let _ = pd.set_current(Some(&cur));
         self.finish(key, cur, demand, did).await;
@@ -1484,7 +1487,9 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             killed: None,
             log: None,
             prompt: false,
-            oom: false,
+            signal: None,
+            vanished: false,
+            oom: None,
         });
         let exit_ok = ended.status.unwrap_or(0) == 0;
         let mut handed_off = handed_off(d, &cur);
@@ -1670,19 +1675,49 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
 }
 
 /// Why a session that is not clean died, for the death's log line and
-/// `leads list`. An OOM kill is named, not only its exit status: systemd
-/// stops a scope whose process the kernel killed with SIGTERM, which reads
-/// as a plain "exit status 143" (AB-3891).
+/// `leads list` (AB-3891). An OOM kill is named only where it ended the
+/// lead: the kernel's victim was the lead itself (SIGKILL, in its own scope
+/// with `OOMPolicy=continue`), or systemd stopped the whole scope for it
+/// (`OOMPolicy=stop`, tmux's own scope), which a pane reads as SIGTERM. An
+/// OOM kill of a child the lead survived is mentioned after the real
+/// reason.
 fn death_reason(ended: &Ended, handed_off: bool) -> String {
-    match (&ended.killed, ended.status) {
-        (Some(k), _) => k.clone(),
-        (None, s) if ended.oom => match s {
-            Some(s) => format!("killed by the OOM killer, exit status {s}"),
-            None => "killed by the OOM killer".into(),
-        },
-        (None, Some(s)) if s != 0 => format!("exit status {s}"),
+    if let Some(k) = &ended.killed {
+        return k.clone();
+    }
+    let how = match (ended.status, ended.signal) {
+        (Some(s), _) => Some(format!("exit status {s}")),
+        (None, Some(n)) => Some(format!("signal {n}")),
+        (None, None) => None,
+    };
+    let lead_killed = ended.signal == Some(9) || ended.status == Some(137);
+    match ended.oom {
+        Some(tmux::Oom::Stopped) => {
+            return match how {
+                Some(h) => format!("systemd stopped its scope after an OOM kill in it, {h}"),
+                None => "systemd stopped its scope after an OOM kill in it".into(),
+            };
+        }
+        Some(tmux::Oom::Killed) if lead_killed => {
+            return format!("killed by the OOM killer, {}", how.unwrap_or_default());
+        }
+        _ => {}
+    }
+    let why = match (ended.status, ended.signal) {
+        (Some(s), _) if s != 0 => format!("exit status {s}"),
+        (_, Some(n)) if !handed_off => {
+            format!("signal {n}, with no lead handoff released by this session")
+        }
+        (_, Some(n)) => format!("signal {n}, and its usage was not recorded"),
         _ if !handed_off => "no lead handoff released by this session".into(),
         _ => "its usage was not recorded".into(),
+    };
+    match ended.oom {
+        Some(_) if ended.vanished => {
+            format!("{why}; the tmux session vanished after an OOM kill in its scope")
+        }
+        Some(_) => format!("{why} (an earlier OOM kill in its scope)"),
+        None => why,
     }
 }
 

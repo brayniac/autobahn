@@ -156,7 +156,7 @@ impl Lab for SystemslabCli {
 /// its output. If it has not exited and closed its output within `timeout`,
 /// SIGKILL the group (the command and any children it left in the group),
 /// reap it, and fail.
-fn run_with_timeout(
+pub(crate) fn run_with_timeout(
     mut cmd: std::process::Command,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output> {

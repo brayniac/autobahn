@@ -105,9 +105,17 @@ pub struct Ended {
     /// know (AB-3709).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prompt: bool,
-    /// systemd logged an OOM kill in the session's unit (AB-3891).
+    /// `#{pane_dead_signal}`: the signal that ended the pane's command. It
+    /// names a death; whether the end was clean is read from `status` alone
+    /// (AB-3891).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    /// The tmux session was gone, not a dead pane.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub oom: bool,
+    pub vanished: bool,
+    /// What systemd logged of an OOM kill in the session's unit (AB-3891).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oom: Option<super::tmux::Oom>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

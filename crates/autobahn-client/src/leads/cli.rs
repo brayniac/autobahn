@@ -424,13 +424,21 @@ async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(
         }
     }
     if cfg!(target_os = "linux") {
-        // Not a failure: the launch falls back to the bare command.
+        // Not a failure: the launch falls back to the bare command. The
+        // launch decides in the pane, in the tmux server's environment;
+        // this probe runs in this process's.
+        let _ = writeln!(
+            s,
+            "oom: a launch runs the lead in a systemd scope of its own with OOMPolicy=continue \
+             when systemd-run works from the tmux server's environment, else the bare command \
+             with a log line"
+        );
         match tmux::probe_scope(&mux.systemd_run) {
             Ok(()) => {
-                let _ = writeln!(s, "oom: each lead runs in a scope with OOMPolicy=continue");
+                let _ = writeln!(s, "oom: systemd-run works from this environment");
             }
             Err(why) => {
-                let _ = writeln!(s, "oom: {}", tmux::fallback_line(&why));
+                let _ = writeln!(s, "oom: systemd-run fails from this environment: {why}");
             }
         }
     }

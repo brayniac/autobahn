@@ -107,6 +107,8 @@ impl LeadServer for &FakeServer {
 
 struct FakePane {
     dead: Option<Option<i32>>,
+    /// The signal of a dead pane.
+    signal: Option<i32>,
     screen: String,
     typed: Vec<String>,
 }
@@ -117,7 +119,7 @@ struct FakeMux {
     launched: Mutex<Vec<Launch>>,
     no_tmux: bool,
     /// Units whose journal records an OOM kill.
-    oom: Mutex<Vec<String>>,
+    oom: Mutex<Vec<(String, tmux::Oom)>>,
 }
 
 impl FakeMux {
@@ -150,7 +152,10 @@ impl Mux for &FakeMux {
         match self.panes.lock().unwrap().get(session) {
             None => Pane::Missing,
             Some(p) => match p.dead {
-                Some(s) => Pane::Dead(s),
+                Some(status) => Pane::Dead {
+                    status,
+                    signal: p.signal,
+                },
                 None => Pane::Alive,
             },
         }
@@ -164,14 +169,16 @@ impl Mux for &FakeMux {
             l.session.clone(),
             FakePane {
                 dead: None,
+                signal: None,
                 screen: "starting".into(),
                 typed: vec![],
             },
         );
         Ok(Some(l.unit.clone()))
     }
-    fn oom_killed(&self, unit: &str) -> bool {
-        self.oom.lock().unwrap().iter().any(|u| u == unit)
+    fn oom(&self, unit: &str) -> Option<tmux::Oom> {
+        let oom = self.oom.lock().unwrap();
+        oom.iter().find(|(u, _)| u == unit).map(|(_, o)| *o)
     }
     fn screen(&self, session: &str) -> Result<String> {
         Ok(self.panes.lock().unwrap()[session].screen.clone())
@@ -448,8 +455,15 @@ async fn a_clean_suspend_respawns_only_for_newer_reasons() {
     assert!(!w.mux.launches()[1].argv.last().unwrap().contains("died"));
 }
 
-#[tokio::test]
-async fn a_session_stopped_after_an_oom_kill_dies_of_the_oom_kill() {
+/// How a lead's pane ends, in [`oom_end`].
+enum PaneEnd {
+    Dead(Option<i32>, Option<i32>),
+    Vanished,
+}
+
+/// A converted session that ends as `end`, with `oom` in its unit's
+/// journal: the round's log lines and the recorded death reason.
+async fn oom_end(oom: Option<tmux::Oom>, end: PaneEnd) -> (Vec<String>, Option<String>) {
     let w = World::new();
     let mut lp = w.lp();
     let c = cfg(AB);
@@ -460,42 +474,109 @@ async fn a_session_stopped_after_an_oom_kill_dies_of_the_oom_kill() {
     let unit = tmux::scope_unit("AB", &cur.session);
     assert_eq!(w.mux.launches()[0].unit, unit);
     assert_eq!(cur.unit.as_deref(), Some(unit.as_str()));
-    w.mux.oom.lock().unwrap().push(unit);
-    // systemd's stop of the scope: SIGTERM.
-    w.mux.with("AB", |p| p.dead = Some(Some(143)));
+    if let Some(o) = oom {
+        w.mux.oom.lock().unwrap().push((unit, o));
+    }
+    match end {
+        PaneEnd::Dead(status, signal) => w.mux.with("AB", |p| {
+            p.dead = Some(status);
+            p.signal = signal;
+        }),
+        PaneEnd::Vanished => {
+            w.mux
+                .panes
+                .lock()
+                .unwrap()
+                .remove(&state::session_name("AB"));
+        }
+    }
     w.clock.advance(MIN);
     let did = lp.round(&c).await;
-    assert!(
-        did.iter()
-            .any(|l| l.contains("died (killed by the OOM killer, exit status 143)")),
-        "{did:?}"
-    );
-    assert_eq!(w.pd("AB").deaths().count, 1);
+    assert_eq!(w.pd("AB").deaths().count, 1, "{did:?}");
     let end = w.pd("AB").last_end().unwrap();
-    assert_eq!(
-        end.reason.as_deref(),
-        Some("killed by the OOM killer, exit status 143")
+    assert!(!end.clean);
+    (did, end.reason)
+}
+
+#[tokio::test]
+async fn a_tmux_scope_stopped_for_an_oom_kill_is_an_oom_death() {
+    use tmux::Oom;
+    // systemd's stop of tmux's scope (OOMPolicy=stop): SIGTERM.
+    let (did, why) = oom_end(Some(Oom::Stopped), PaneEnd::Dead(None, Some(15))).await;
+    let want = "systemd stopped its scope after an OOM kill in it, signal 15";
+    assert_eq!(why.as_deref(), Some(want));
+    assert!(
+        did.iter().any(|l| l.contains(&format!("died ({want})"))),
+        "{did:?}"
     );
 }
 
 #[tokio::test]
-async fn a_session_that_exits_0_after_an_oom_kill_of_a_child_is_not_an_oom_death() {
+async fn a_lead_that_is_the_oom_killers_victim_is_an_oom_death() {
+    use tmux::Oom;
+    let (_, why) = oom_end(Some(Oom::Killed), PaneEnd::Dead(None, Some(9))).await;
+    assert_eq!(why.as_deref(), Some("killed by the OOM killer, signal 9"));
+}
+
+#[tokio::test]
+async fn an_oom_kill_the_lead_survived_is_not_the_reason_it_died() {
+    use tmux::Oom;
+    let (_, why) = oom_end(Some(Oom::Killed), PaneEnd::Dead(Some(1), None)).await;
+    assert_eq!(
+        why.as_deref(),
+        Some("exit status 1 (an earlier OOM kill in its scope)")
+    );
+    let (_, why) = oom_end(Some(Oom::Killed), PaneEnd::Dead(Some(0), None)).await;
+    assert_eq!(
+        why.as_deref(),
+        Some("no lead handoff released by this session (an earlier OOM kill in its scope)")
+    );
+    // SIGTERM in the client's scope is not systemd's OOM stop.
+    let (_, why) = oom_end(Some(Oom::Killed), PaneEnd::Dead(None, Some(15))).await;
+    assert_eq!(
+        why.as_deref(),
+        Some(
+            "signal 15, with no lead handoff released by this session (an earlier OOM kill \
+             in its scope)"
+        )
+    );
+    let (_, why) = oom_end(Some(Oom::Killed), PaneEnd::Vanished).await;
+    assert_eq!(
+        why.as_deref(),
+        Some(
+            "no lead handoff released by this session; the tmux session vanished after an \
+             OOM kill in its scope"
+        )
+    );
+    let (_, why) = oom_end(None, PaneEnd::Dead(None, Some(15))).await;
+    assert_eq!(
+        why.as_deref(),
+        Some("signal 15, with no lead handoff released by this session")
+    );
+}
+
+/// A pane ended by a signal is classified by its status alone, as before
+/// the signal was read (AB-3891): a lead that suspended properly and was
+/// then killed ended clean.
+#[tokio::test]
+async fn a_lead_killed_by_a_signal_after_a_clean_suspend_ended_clean() {
     let w = World::new();
     let mut lp = w.lp();
     let c = cfg(AB);
     launched(&w, &mut lp, &c).await;
     w.lead_claims("AB");
+    w.clock.advance(MIN);
     lp.round(&c).await;
-    let cur = w.pd("AB").current().unwrap();
-    w.mux
-        .oom
-        .lock()
-        .unwrap()
-        .push(tmux::scope_unit("AB", &cur.session));
-    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| {
+        p.dead = Some(None);
+        p.signal = Some(15);
+    });
     w.clock.advance(MIN);
     let did = lp.round(&c).await;
-    assert!(!did.iter().any(|l| l.contains("OOM")), "{did:?}");
+    assert!(did.iter().any(|l| l.contains("ended clean")), "{did:?}");
+    assert_eq!(w.pd("AB").deaths().count, 0);
+    assert!(w.pd("AB").last_end().unwrap().clean);
 }
 
 #[tokio::test]
