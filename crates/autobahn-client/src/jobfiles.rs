@@ -628,6 +628,7 @@ impl Spec {
                 model: j.model.clone(),
                 billing: j.billing,
                 subscription: None,
+                api_credit: None,
                 headless: true,
                 command: Vec::new(),
                 token: None,
