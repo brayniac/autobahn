@@ -9078,8 +9078,16 @@ path under the platform's limit (104 bytes on macOS, 108 on Linux), the
 automatic-work budget not spent (below), the launch preflight passed
 (below), and no headless worker that runs without `[isolation]` for the
 project unless `allow_unsandboxed_workers` is true. After a clean suspend
-only reasons whose `since` is at or after the release count. No launch
-without a successful `lead_demand`.
+only reasons whose `since` is at or after that session's launch count
+(AB-3981): the lead is presumed to have handled what it was launched for,
+not a reason that arose while it ran, which can arrive between its last
+demand check and its suspend and go unseen. `ready_dispatch` is the
+exception: it counts only if its `since` is at or after the session's
+end, because the server dates it from the newest handoff doc version and
+every lead's doc lists a still-waiting task again. When the server reports
+demand but every reason is filtered this way, the round logs one line about
+it per 60 passes (about hourly), so the wait is visible in the journal. No
+launch without a successful `lead_demand`.
 
 A launch reserves the lease (`claim_lead {client, session, reserve: true}`),
 writes `current`, then runs one tmux command on the dedicated socket
@@ -9096,6 +9104,72 @@ For a command whose program is `claude` the client adds `--session-id
 session id is `AUTOBAHN_LEAD_SESSION` and its `record_lead_usage`
 renews the lease. After a death the prompt adds "The previous lead session
 died without a handoff at TIME ...".
+
+On Linux the pane runs the command through a small `sh` wrapper (AB-3891,
+`WRAPPER` in `leads/tmux.rs`) that puts it in a transient user scope of its
+own, `autobahn-lead-<KEY>-<uuid>.scope`, with `OOMPolicy=continue`. tmux
+puts each pane in a `tmux-spawn-*.scope`, and the user manager's
+`DefaultOOMPolicy` is `stop`: in such a scope an OOM kill of any process (a
+build, a test, a link step) makes systemd stop the whole scope with SIGTERM,
+which takes the lead, its MCP client, and the job supervisors and workers
+that client started, since they run in the same scope. In the client's
+scope only the kernel's victim dies, and the lead sees a failed command.
+
+The wrapper first waits until its cgroup is no longer the tmux server's:
+tmux asks systemd for its scope after the fork and does not wait, so a
+scope started at once could lose the pid back to tmux's. It waits, by the
+clock, at most 10 s where the tmux server has libsystemd mapped
+(`/proc/<server pid>/maps`) and a user bus in its environment, so it asks
+for a scope; else at most 2 s, so a Linux without systemd starts the lead
+after 2 s, with one extra line in the pane. It then runs `systemd-run
+--user --scope ... -- true` with the property; this probe runs in the
+pane, so in the tmux server's environment, which is the one the lead gets.
+It tries `--expand-environment=no` first (a later systemd switches that
+default on for `--scope`, which would expand `${...}` in the lead's
+prompt), then `--quiet` in its place, for a systemd before 254 that does
+not know the option. On success it execs `systemd-run --user --scope
+--quiet --collect --unit=<unit> --property=OOMPolicy=continue <the same
+option> -- <command>`, which execs the command: the pane's pid and exit
+status are the command's. Otherwise (no `systemd-run`, no user bus in the
+tmux server's environment, a systemd that refuses the property for a
+scope, or a probe that takes more than 10 s) it prints "autobahn-client:
+no scope of its own with OOMPolicy=continue for this lead: <error>" to the
+pane, where the saved scrollback keeps it, and execs the bare command. The
+property cannot be set on a running scope (`systemctl --user set-property`
+refuses `OOMPolicy`), which is why the command starts in a new one.
+
+The launch returns as soon as tmux has started the pane; it does not wait
+for the wrapper. Each round, while a live session is not known to run in
+its own scope, the client reads the pane pid's `/proc/<pid>/cgroup` once
+and records its unit as `current`'s `unit` (none when the pane shares the
+tmux server's cgroup). A pid that still shows the tmux server's command
+line (forked, not yet exec'd), the wrapper or `systemd-run` is still
+starting and is read again the next round. The first time a pane is seen
+settled in another unit, the round logs "lead session <uuid> runs in
+<unit>, not in a scope of its own with OOMPolicy=continue ...". On macOS
+the pane runs the bare command, nothing is read or logged, and no unit is
+recorded. `leads check` says what a launch does and whether `systemd-run`
+works from its own environment. The owner's systemd configuration and tmux
+server are not touched.
+
+A pane's end is read as its exit status and, apart, the signal that ended
+it (`#{pane_dead_signal}`). Whether a session ended clean depends on the
+status alone (a pane ended by a signal has none), so a lead that suspended
+properly and was then killed ended clean. When a session ends, unless the
+client killed it, the client reads the journal (`journalctl --user
+--since=<the session's start> -u <unit>`, at most 10 s, without blocking
+the service) of the session's own scope, whose name is always known, and
+of the unit last read for it if that is another. So a lead that dies
+before any round read its unit, after a slow launch or a client restart,
+is still found in its own scope's journal. The death's reason names an OOM
+kill only where it ended the lead: "systemd stopped its scope after an OOM
+kill in it, signal 15" when the journal has "Failed with result
+'oom-kill'" (a scope with `stop`, such as tmux's), or "killed by the OOM
+killer, signal 9" when the journal has "killed by the OOM killer" and the
+lead itself was killed with SIGKILL (status 137 or signal 9). Otherwise an
+OOM kill in the unit is added after the real reason: "exit status 1 (an
+earlier OOM kill in its scope)". The reason is in the death's log line and
+in `last_end` (`reason`), and `leads list` shows it after "died".
 
 Watching a running session, every round:
 
@@ -9138,8 +9212,11 @@ that release, and `lead_usage_mark` has
 a mark for the session; else **died**. Without the server's answer the
 record is kept and classified at a later round. Clean: the death count is
 cleared, and the end is dated at the release, or the second after the doc
-when the doc was found by `list_docs` and written later, so the doc's own
-`ready_dispatch` reasons do not launch another lead. Died: the client
+when the doc was found by `list_docs` and written later
+(`min_gap_minutes` counts from the session's last act); the end records
+the session's launch, which the demand filter compares against (AB-3981),
+except for `ready_dispatch`, which it compares with the end: the doc's own
+listing does not launch the next lead. Died: the client
 records the session's usage from its transcript
 (`record_lead_usage`, best effort), releases the lease if the session still
 holds it, and backs off 30 minutes, doubling to 4 hours. The server's

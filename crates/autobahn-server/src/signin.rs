@@ -117,7 +117,7 @@ pub struct WebUser {
     /// without regard to ASCII case; unique across entries.
     pub email: String,
     /// The handle of the user whose human actor answers for this person,
-    /// e.g. `brian`. Two emails may name the same actor. The user must
+    /// e.g. `alice`. Two emails may name the same actor. The user must
     /// exist on the server; sign-in checks that at the callback.
     pub actor: String,
 }
@@ -1239,6 +1239,8 @@ actor = "alice"
             ("autobahn.example.test", "not a URL"),
             ("http://autobahn.example.test", "must be https"),
             ("http://10.0.0.1:7400", "must be https"),
+            ("http://localhost.evil.example.test", "must be https"),
+            ("http://127.0.0.1.evil.example.test", "must be https"),
         ] {
             let e = origin_config(bad, issuer, "").unwrap_err().to_string();
             assert!(e.contains(want), "{bad}: {e}");
@@ -1253,6 +1255,8 @@ actor = "alice"
         }
         for (bad, want) in [
             ("http://idp.example.test", "must be https"),
+            ("http://localhost.evil.example.test", "must be https"),
+            ("http://127.0.0.1.evil.example.test", "must be https"),
             ("ftp://idp.example.test", "http(s) URL"),
             ("idp.example.test", "http(s) URL"),
         ] {

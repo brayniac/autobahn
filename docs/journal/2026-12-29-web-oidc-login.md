@@ -157,7 +157,7 @@ Run on 2026-12-29 at the branch head, on a shared host under heavy load.
   (`signing_in_answers_a_question_as_the_person`) and `Secure` on the state
   cookie (`a_good_token_signs_in`).
 - `cargo test --locked --workspace --no-fail-fast`: 2721 passed and 4
-  failed, all in autobahn-client's `leads.rs` and `supervisor.rs`, whose
-  code this change does not touch, on a host at load average about 230;
-  the four passed when rerun alone.
+  failed, all in autobahn-client's `leads.rs` and `supervisor.rs`, where
+  this change adds only `web_auth: None` to the test server's options, on
+  a host at load average about 230; the four passed when rerun alone.
 - `.autobahn/pre-handoff`: ok.

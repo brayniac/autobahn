@@ -33,6 +33,26 @@ package when that version is new.
   `"auth": null` and startup logs that sign-in is off. `Secure` cookies
   need HTTPS at `public_origin`; the front end terminates TLS, not this
   server (README, "Web sign-in").
+- autobahn-client: an OOM kill of one process in an unattended lead's tmux
+  pane no longer ends the whole lead session (AB-3891). tmux puts each pane
+  in its own systemd scope, and the user manager's default `OOMPolicy=stop`
+  stopped all of it with SIGTERM when the kernel killed a build or test: the
+  lead, its MCP client and the job supervisors and workers it had started,
+  logged only as "died (exit status 143)". On Linux the pane now runs a
+  wrapper that waits for tmux's own scope (at most 10 s, or 2 s where tmux
+  asks for none), checks that `systemd-run --user --scope` works in the
+  tmux server's environment, and runs the lead's command in a scope of its
+  own with `OOMPolicy=continue`, so only the killed process fails. Where it
+  does not work the lead runs as before, with a line in the pane. The
+  launch does not wait for the wrapper: each round reads which unit the
+  pane runs in until it is the lead's own scope, and logs once when it is
+  another. On macOS the launch is unchanged. A pane ended by a signal is
+  still classified by its exit status alone. A session that dies of an OOM
+  kill says so ("systemd stopped its scope after an OOM kill in it",
+  "killed by the OOM killer"), read from the journal of its own scope and
+  of the unit last read for it, and an earlier OOM kill the lead survived
+  is noted after the real reason, in the log and in `leads list`, which now
+  shows the reason for every death. `leads check` says what a launch does.
 - autobahn-client: adding slots to a group no longer erases its `stopped`
   marker before the scope check (AB-3982). `add_slots` cleared the stop once
   the server had the slots, then started the group's lowest planned slot,
@@ -148,6 +168,25 @@ package when that version is new.
   queued review still reads "With lead"; under leads an open handoff
   question no longer counts toward it, nor toward the Attention column. The
   delegate skill says so (autobahn-skills 0.4.24).
+- autobahn-client: a demand reason that arose while the previous lead ran
+  no longer stalls the project after that lead's clean end (AB-3981). The
+  leads loop filtered any reason whose `since` predated the last clean
+  end, presuming the lead handled everything pending when it suspended;
+  but a suspend takes minutes, and a reason arriving between the lead's
+  last demand check and its end — an owner's answer, 48 seconds before a
+  clean end, in the reported instance — was filtered on every later pass,
+  silently, while the server kept saying `needed: true`. The filter now
+  compares against the ended session's launch (recorded on `last_end`;
+  records from before this release fall back to the end time), so only
+  demand the lead was launched for is presumed handled. When the server
+  reports demand but every reason is filtered, the loop now logs one line
+  per 60 passes (about hourly) naming the count and the boundary, instead
+  of nothing. `ready_dispatch` reasons stay filtered against the end,
+  because the server dates them from the newest handoff doc version, so a
+  lead's own listing of a still-waiting task does not launch another lead.
+- Skills (au 0.4.26): lead-resume's backlog-grooming note says that after
+  a clean suspend the client ignores dispatches listed before it, not all
+  older reasons (AB-3981).
 - autobahn-client: the leads loop no longer exits an unattended lead that
   released its lead lease without a suspend handoff (AB-3818). Until now
   such a lead was `/exit`ed, and the state only the handoff doc carries
@@ -176,7 +215,8 @@ package when that version is new.
   note saying why it is workable now, and carry it into the suspend
   handoff's "Next dispatches" with a worker suggestion, for the next
   lead to dispatch. The listing alone does not start that lead: after a
-  clean suspend the client ignores reasons older than the suspend. The
+  clean suspend the client ignores dispatches listed before it (other
+  reasons are filtered by the session's launch, AB-3981). The
   backlog is listed with `limit: 500`; a session stops after five
   promotions or 20 tasks checked, and a gated task whose gate still stands
   is skipped next time. At most three owner questions about gates per

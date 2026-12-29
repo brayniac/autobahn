@@ -1115,11 +1115,13 @@ in this order:
 sudo install -o autobahn -g autobahn -m 0600 secret /etc/autobahn/oidc-client-secret
 # 2. The config file above, readable by the service user, writable by root.
 sudo install -o root -g autobahn -m 0640 server.toml /etc/autobahn/server.toml
-# 3. Point serve at it.
+# 3. Point serve at it. In the same file, list the host of public_origin in
+#    AUTOBAHN_ALLOWED_HOSTS, or every page answers 403 through the proxy.
 echo 'AUTOBAHN_SERVER_CONFIG=/etc/autobahn/server.toml' | sudo tee -a /etc/autobahn/server.env
 # 4. Restart, and check that it started with sign-in on.
 sudo systemctl restart autobahn-server
-sudo journalctl -u autobahn-server -n 50 | grep 'web sign-in enabled'
+sleep 3
+sudo journalctl -u autobahn-server --since '-10s' | grep 'web sign-in enabled'
 systemctl is-active autobahn-server
 ```
 
