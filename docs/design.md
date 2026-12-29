@@ -8962,7 +8962,8 @@ a mark for the session; else **died**. Without the server's answer the
 record is kept and classified at a later round. Clean: the death count is
 cleared, and the end is dated at the release, or the second after the doc
 when the doc was found by `list_docs` and written later, so the doc's own
-`ready_dispatch` reasons do not launch another lead. Died: the client records the session's usage from its transcript
+`ready_dispatch` reasons do not launch another lead. Died: the client
+records the session's usage from its transcript
 (`record_lead_usage`, best effort), releases the lease if the session still
 holds it, and backs off 30 minutes, doubling to 4 hours. The server's
 times are whole seconds, so comparisons with the session's start are made
