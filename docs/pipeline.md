@@ -52,7 +52,9 @@ precedence (section 5).
 "Working" means `state = in_progress`, or a live lease, or an open attempt
 group. The merge gate is open when the newest attempt is outside a group,
 succeeded, and its newest review is `accept`; or is in a group whose newest
-selection chose an attempt.
+selection chose an attempt. It is shut while the newest job claim has no
+attempt yet: a job's attempt is uploaded after the task enters review, so
+the accept of an earlier attempt would otherwise show as `merge`.
 
 | # | Stage | Condition |
 |---|---|---|
@@ -71,9 +73,11 @@ selection chose an attempt.
 | 13 | `queued` | `ready` |
 | 14 | `idea` | `backlog` |
 
-Reads also return `needs_owner`, true when row 7's question or label holds
-whatever the stage, so the Waiting band lists a task that is being worked
-on. A job waiting behind `max_jobs` holds the lease and reads as
+Reads also return `needs_owner`, true when the task has an open owner question,
+or is open and labelled `needs-owner`. The Waiting band lists these tasks beside
+their own stage, so it shows a question on a task that is being worked on. It
+also reads open questions on closed tasks, with the query the inbox uses
+(`open_questions`). A job waiting behind `max_jobs` holds the lease and reads as
 `development`; phase 2 can have the client report the queue.
 
 Notes on the rows:
@@ -129,7 +133,7 @@ it is a one-line change.
 
 | Case | Signals | Row | Stage |
 |---|---|---|---|
-| Lease expired, sweep not yet run | `in_progress`, lease past expiry | 6 | `development`, "lease expired `<age>` ago" |
+| Lease expired, sweep not yet run | `in_progress`, not claimed from `review`, lease past expiry | 6 | `development`, "lease expired `<age>` ago" |
 | Lease expired, swept | the sweep moves `in_progress` to `ready`, or to `review` when claimed from review | 13 or 11 | `queued` or `review` |
 | Single attempt rejected, task left in review | `review`, newest attempt's newest review `reject` | 11 | `review`, "rejected `<age>` ago, awaiting rework" |
 | Single attempt rejected, task sent back | `ready` | 13 | `queued`, "rework after rejection" |
@@ -159,7 +163,7 @@ when there is nothing beyond the stage name. Per stage:
 | `queued` | "ready for `<age>`" / "newest attempt failed `<age>` ago" / "rework after rejection" |
 | `development` | "`<lease holder>` holds the lease, expires in `<t>`" / "lease expired `<age>` ago" / "1 of 3 done" for a group |
 | `measuring` | "waiting on experiment `<id>`" (first id, "+N more" when several) |
-| `review` | "attempt by `<agent>` awaits review (`<age>`)" / "rejected `<age>` ago, awaiting rework" / "in review, no attempt recorded" / "group finished, no attempt chosen" / "`<lead>` reviewing" (rows 4-5) |
+| `review` | "attempt by `<agent>` awaits review (`<age>`)" / "rejected `<age>` ago, awaiting rework" / "in review, no attempt recorded" / "group finished, no attempt chosen" / "held by `<holder>`" (rows 4-5) |
 | `merge` | "accepted `<age>` ago; branch `<attempts.branch>` unmerged" or "attempt `<n>` chosen from group" |
 | `needs-you` | "question `#qN` open `<age>`: `<question, first 100 chars>`" / "labelled needs-owner" / "blocked on a person `<age>`" |
 | `waiting-external` | "blocked on external `<age>`" |
@@ -186,7 +190,8 @@ Per page of tasks (the board reads at most 20 per column, `?state=` at most
 500; journal 2026-12-14-board-column-caps.md), the signals need:
 
 - columns already loaded: `state`, `proposed`, `blocked_on`,
-  `in_progress_from`, `lease_expires_at`, `lease_session_id`, labels;
+  `lease_expires_at`, `lease_session_id`, labels; plus
+  `in_progress_from`, which the select must add;
 - one batched query over the page's task ids for the newest attempt, its
   outcome and its newest review verdict (`attempts_task` and
   `reviews_attempt` indexes);
@@ -222,18 +227,29 @@ question is open at `t` when `created_at <= t` and neither `answered_at`
 nor `withdrawn_at` is at or before `t`; a group's state comes from
 `group_created`, `group_abandoned` and its slots' times, not from
 `attempt_groups.state`; labels from the `task_created` and `task_updated`
-events, which record them.
+events, and `needs-owner` also from `label_added` in
+`owner_question_asked` and `label_removed` in `owner_answered` and
+`owner_question_withdrawn`.
 
-Three values are not recorded today. Task 1 adds them:
+A lease's expiry at `t` is computed from events up to `t`: `at` plus
+`lease_minutes` for a `task_claimed` or `lease_renewed`, then at least 30
+minutes after each later `progress` or `handoff_written` event by the same
+actor. A release, a completion, a state change or `lease_expired` ends it.
+
+Two values are not recorded today. Task 1 adds them:
 
 - `blocked_on` in the `task_released` event;
-- `expired_at`, the lease's own expiry, in the `lease_expired` event;
 - `group_jobs.ended_at`, because a group's finish writes no event.
+
+Migration 0033 fills `ended_at` for slots already `ended`, `canceled` or
+`replaced`: the attempt's `created_at`, else the group's `updated_at`. New
+writes set it when a slot first leaves `planned` or `claimed` for one of
+those states. A slot exists from its `group_created` or `group_jobs_added`
+event.
 
 Older history uses these defaults: no labels before migration 0011;
 `blocked_on` replayed from the release rule, and unset before 0032;
-`lease_expired` without `to` means `ready`; without `expired_at`, the
-event's time; a slot without `ended_at` ends at its attempt's `created_at`.
+`lease_expired` without `to` means `ready`.
 
 ## 4. The web pipeline view
 
@@ -315,9 +331,9 @@ stays in MCP and the state machine.
 
 ## 6. Phase split
 
-**Phase 1 (no new writers):** rows 1-14 of section 2, `stage`,
+**Phase 1 (no new client or lead writers):** rows 1-14 of section 2, `stage`,
 `stage_detail` and `needs_owner` on reads, the stage timeline once task 1
-records its three values, usage by stage (section 6.1) and the pipeline
+records its two values, usage by stage (section 6.1) and the pipeline
 views. The `merge` stage is coarse: "accepted, task not done" with the
 unmerged branch named, and no CI visibility; `done` is terminal with no
 deploy stage. Every signal is already written by the server, the client or
@@ -354,7 +370,8 @@ Each row goes whole into one bucket of each view, so the totals are equal.
 
 - By stage: an attempt counts in the stage at its job's `task_claimed`
   event (`attempts.job_id`), not at `created_at`, which is after the task
-  reached review. Without a job id, use `created_at` minus `duration_ms`.
+  reached review. Use the job's first `task_claimed`; without one, or
+  without a job id, `created_at` minus `duration_ms`, taken as 0 when unset.
   A review counts in the stage at `usage_started_at`, else at
   `created_at`. Lead windows go in "no stage": one can span a day and many
   tasks.
@@ -422,36 +439,39 @@ from "no stage" to their task's stage. Phase 2 needs nothing more here.
 ## 9. Implementation tasks
 
 To be filed in the AB backlog by the lead once this design is accepted,
-each self-contained (worker instructions in the task body). Order: 1, 2,
-then 3, 4 and 6; 5 when the Integrator ships. Deploy (question Q3) is
-deliberately not filed until the owner answers.
+each self-contained (worker instructions in the task body). Order: 1 and 2,
+then 3 (after Q2 is answered) and 6, then 4; 5 when the Integrator ships.
+Deploy (question Q3) is deliberately not filed until the owner answers.
 
 1. **server: record what a past stage needs.** `blocked_on` in
-   `task_released`, `expired_at` in `lease_expired`, `group_jobs.ended_at`
-   (migration 0033), per `docs/pipeline.md` section 3.2. Acceptance: a
-   test per writer reads the value back; a reopened group keeps its
-   earlier slots' end times.
+   `task_released` and `group_jobs.ended_at` (migration 0033, with the
+   backfill of `docs/pipeline.md` section 3.2). Acceptance: a test per
+   writer reads the value back; the backfill is tested on slots with and
+   without an attempt; a reopened group keeps its earlier slots' end times;
+   the CHANGELOG has the rollback statements.
 2. **server: derived `stage`, `stage_detail` and `needs_owner` on task
-   reads.** `service/stage.rs` implementing `stage(history, t)` and the
-   table of `docs/pipeline.md` section 2 (rows 1-14, details per 2.3,
-   research set per 2.1); `Option` fields on `Task` and `TaskBrief` per
+   reads.** `service/stage.rs` with the table of `docs/pipeline.md` section
+   2 (rows 1-14, details per 2.3, research set per 2.1) as a function of a
+   signals struct and a time, and the live read that fills the struct from
+   current columns; `Option` fields on `Task` and `TaskBrief` per
    section 3; batched signal reads and the park-line read per sections 3
    and 3.1; returned by `get_task`, `search_tasks` and `project_brief`.
    Acceptance: the table-driven test of section 5 with one case per row,
    per case of section 2.2 and per conflict case; tool descriptions
-   updated; no behaviour reads the stage; tests mutation-checked.
+   updated; no behaviour reads the stage; tests mutation-checked. The replay
+   test of section 5 belongs to task 6.
 3. **web: the project pipeline view.** `/p/{KEY}` gains the pipeline
    section per `docs/pipeline.md` section 4 (strip order, Waiting band
    including `needs_owner` tasks, per-stage caps and `?stage=`, `?view=`
    switch; default per the owner's answer to Q2); ts-rs bindings and
    `web-dist/` rebuilt; router tests pin the parameters and unknown values.
-   Acceptance: a parked experiment task shows under Measuring with its
-   experiment id; an accepted-unmerged task under Merge with its branch;
-   board unchanged under `?view=board`.
+   Needs task 2 and the answer to Q2. Acceptance: a parked experiment task shows
+   under Measuring with its experiment id; an accepted-unmerged task under Merge
+   with its branch; board unchanged under `?view=board`.
 4. **web: the fleet-wide `/pipeline` page.** One row per visible project
    with stage counts and the attention-worthy stages' tasks per section 4;
    `/pipeline.json`; linked from the nav; same exclusion rules as `/`
-   (`--ui-exclude-project`). Acceptance: counts match per-project
+   (`--ui-exclude-project`). Needs task 3. Acceptance: counts match per-project
    pipelines; hidden projects absent; router tests.
 5. **server: `merge` from `ci` park lines (phase 2, after the Integrator
    writes them).** Row 8b of `docs/pipeline.md` section 2: `blocked` with
@@ -459,52 +479,47 @@ deliberately not filed until the owner answers.
    park-line parser that keeps the sha; derivation and replay tests
    extended. Blocked on the Integrator rollout stage that makes the
    supervisor read `ci` lines ("Parking on CI", docs/design.md).
-6. **server: stage timeline and usage by stage.** Sections 3.2 and 6.1.
-   Acceptance: the replay test passes; both usage views equal the sum of
-   all usage rows on a fixture with a failed attempt, a windowed review, a
-   review without usage and an unattributed lead window.
+6. **server: stage timeline and usage by stage.** Builds the signals struct of
+   task 2 from history (`docs/pipeline.md` section 3.2) and applies it at each
+   change, for `stage(history, t)`; adds the usage views of section 6.1. The
+   data of the task page `/t/{REF}` gains `stage_timeline`;
+   `/p/{KEY}/usage.json` gains `by_stage` and `by_actor`; both are shown on
+   their pages. Needs tasks 1 and 2. Acceptance: the replay test of section 5;
+   both usage views equal the sum of all usage rows on a fixture with a failed
+   attempt, a windowed review, a review without usage and an unattributed lead
+   window.
 
 ## 10. Questions for the owner
 
 For the lead to ask as structured `ask_owner` questions on AB-3996 once
-this design is accepted, one per topic, in this form (recommendation
-marked). `ask_owner` always lets the owner give another answer, so no
-option says "other".
+this design is accepted, one per topic, with these words. `ask_owner` lets
+the owner give another answer by default, so no option says "other".
 
-**Q1 — stage names.** "The pipeline stages need names you will read every
-day (docs/pipeline.md section 2). Which set?" Options: (a) *as proposed* —
-inbox, idea, research, queued, development, measuring, review, merge,
-needs-you, waiting-external, done, canceled; (b) *reuse state names where
-they coincide* — backlog for idea, ready for queued, blocked for
-waiting-external. Recommendation: (a) — distinct names keep "stage" and
-"state" from being confused in conversation and in bug reports, which
-matters because only one of them is load-bearing. Context for the owner:
-there is no `test` stage, because a worker's own test runs are part of
-development, experiments are measuring, and CI is merge once phase 2
-reports it.
+**Q1: stage names.** "Each task will show one stage. Which names do you
+want? inbox (proposed, not accepted), idea (accepted, not ready), research,
+queued (ready for a worker), development, measuring (waiting for an
+experiment), review, merge (accepted, not merged), needs-you,
+waiting-external (a machine or a date), done, canceled. There is no test
+stage: a worker's own tests are development, and CI will show under merge
+later." Options: (a) these names; (b) the same, but backlog, ready and
+blocked instead of idea, queued and waiting-external. Recommendation: (a),
+so a stage is never mistaken for a task state.
 
-**Q2 — the default project page.** "Which view is the default on
-`/p/KEY`?" Options: (a) pipeline default, board at `?view=board`; (b)
-board stays default, pipeline at `?view=pipeline`. Recommendation: (a) —
-the direction that opened AB-3996 says the kanban reading is the wrong
-default; operators keep the board one click away. Whether the overview's
-per-project rows on `/` should show stage counts too is left to task 4's
-review, not asked now.
+**Q2: the default project page.** "A project's page shows a kanban board
+today. A new view will show its tasks by stage of work. Which one should
+open first? The other stays one click away." Options: (a) the stage view;
+(b) the board. Recommendation: (a), because you said that the board does not
+show what stage work is in.
 
-**Q3 — the deploy stage and per-project deploy config.** "Should done
-tasks in projects with a deploy step show a `deploy` stage until the
-artifact ships (docs/pipeline.md section 6), at the cost of a small
-per-project setting and a deploy record the release procedure must set?"
-Options: (a) yes, phase 2 as sketched (a `deploy` flag on the project plus
-a release-task/label marker); (b) no deploy stage, done is final; (c)
-later — ask again when phase 1 has been in use for a few weeks.
-Recommendation: (c) — the sketch needs a real release procedure to bind
-to, and phase 1's value does not depend on it.
+**Q3: a deploy stage.** "Should a finished task show 'deploy' until its
+change is released? The tracker has no record of releases today, so this
+needs a setting per project and a step in the release procedure that records
+each release." Options: (a) yes, build it next; (b) no, done is the last
+stage; (c) decide after a few weeks of using the pipeline page.
+Recommendation: (c), nothing else depends on it.
 
-**Q4 — the research/design label set.** "Which labels put a task in the
-research stage (docs/pipeline.md section 2.1)?" Options: (a)
-research-read only (what exists today); (b) also adopt design and
-investigation as labels the lead applies when filing such tasks, and
-research as a catch-all. Recommendation: (b) — the stage is only as
-complete as the labelling, and design tasks (like AB-3996 itself)
-otherwise read as development.
+**Q4: research labels.** "Which labels should make a task show as research?
+Without a label, a design task shows as development once someone starts
+it." Options: (a) only research-read, which paper-reading tasks have today;
+(b) also research, design and investigation, which the lead adds when
+filing. Recommendation: (b).

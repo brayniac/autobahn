@@ -23,28 +23,30 @@ that replaces kanban-style reading.
 Design written: `docs/pipeline.md`, linked from the task bullet of
 `docs/design.md`'s "Data model". It covers the signals (all existing: state,
 proposed, labels, `blocked_on` from migration 0032, leases and
-`in_progress_from`, park lines via `autobahn_types::experiment`, attempts
-and reviews, groups, slots and selections, owner questions), the stage
-taxonomy and its derivation table (14 rows, first match wins; working names
-inbox, idea, research, queued, development, measuring, review, merge,
-needs-you, waiting-external, done, canceled; no `test` stage), a walk of the
-conflict cases through it, where derivation runs (server-side at read time
-in `service/stage.rs`; `Option` fields `stage`, `stage_detail` and
-`needs_owner` on `get_task`, `search_tasks` and `project_brief`; never
-stored), the stage as a pure function `stage(history, t)` with the three
-values the history lacks today, the web pipeline view (per-project section
-of `/p/KEY` and a fleet-wide `/pipeline`, read-only), consistency rules and
-the tests that pin them, usage by stage in two views that reconcile
-(section 6.1), and the phase split (phase 1 needs no new writer; phase 2
-gets CI from the Integrator's `autobahn-park: ci` lines and an optional
-deploy stage behind a per-project setting).
+`in_progress_from`, park lines via `autobahn_types::experiment`, attempts and
+reviews, groups, slots and selections, owner questions), the stage taxonomy and
+its derivation table (14 rows, first match wins; working names inbox, idea,
+research, queued, development, measuring, review, merge, needs-you,
+waiting-external, done, canceled; no `test` stage), a walk of the conflict cases
+through it, where derivation runs (server-side at read time in
+`service/stage.rs`; `Option` fields `stage`, `stage_detail` and `needs_owner` on
+`get_task`, `search_tasks` and `project_brief`; never stored), the stage as a
+pure function `stage(history, t)` with the two values the history lacks today,
+the web pipeline view (per-project section of `/p/KEY` and a fleet-wide
+`/pipeline`, read-only), consistency rules and the tests that pin them, usage by
+stage in two views that reconcile (section 6.1), and the phase split (phase 1
+needs no new client or lead writer; phase 2 gets CI from the Integrator's
+`autobahn-park: ci` lines and an optional deploy stage behind a per-project
+setting).
 
 The first attempt (749e39b) was sent back by review: its table read a
 resumed experiment as measuring (`claim_task` leaves a `blocked` task
 `blocked`), a lead's review as development (a claim from review becomes
 `in_progress`), hid a question on a task in review, and had no answer for
-requirement 6 (the stage at a past time, usage by stage). This revision
-fixes those.
+requirement 6 (the stage at a past time, usage by stage). The second
+(b712475) fixed those, but its replay disagreed with the live read on an
+expired lease, on the `needs-owner` label and on old group slots; the lead
+corrected that text.
 
 ## Decisions
 
@@ -56,7 +58,7 @@ fixes those.
   review and merge; the state machine outranks stale park lines.
 - The stage is `stage(history, t)`, reading no clock and no value
   overwritten in place, so a timeline can be rebuilt and recomputed under a
-  later taxonomy (section 3.2). Task 1 records the three missing values.
+  later taxonomy (section 3.2). Task 1 records the two missing values.
 - Usage by stage reads the existing usage rows now and the planned
   `usage_ledger` of docs/design.md ("Accounting schema") later, not a
   scheme of its own (section 6.1).
@@ -87,8 +89,9 @@ fixes those.
 Read `docs/pipeline.md` against the signals it cites: `tasks`,
 `in_progress_from` and `blocked_on` (migrations 0001, 0009, 0032), the
 claim and lease-sweep `UPDATE`s in
-`crates/autobahn-server/src/service/tasks.rs`, park lines (`crates/autobahn-types/src/experiment.rs`), reviews (migrations
-0003, 0016), groups (migration 0018), owner questions (migration 0029),
+`crates/autobahn-server/src/service/tasks.rs`, park lines
+(`crates/autobahn-types/src/experiment.rs`), reviews (migrations 0003,
+0016), groups (migration 0018), owner questions (migration 0029),
 `lead_usage` (migration 0015), and the "Experiments", "Parking on CI",
 "Lead demand" and "Accounting schema" sections of `docs/design.md`.
 Docs-only change: no code to run.
