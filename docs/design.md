@@ -15175,8 +15175,8 @@ owner:
   it.
 - `failed_attempt` and `lease_expired`: no. `lead_demand` has no reason for
   them, so no lead starts, and the `lead-resume` skill's
-  `references/unattended.md` forbids an unattended lead to dispatch a task
-  that no handoff names or that its own review filed.
+  `references/unattended.md` lets an unattended lead dispatch only a task
+  that a handoff names or its own review filed.
 - `blocked`: already filtered by `blocked_on` (AB-3697); a task blocked on
   a person or with `blocked_on` unset is the owner's.
 - `proposed`: no. `references/unattended.md` forbids an unattended lead to

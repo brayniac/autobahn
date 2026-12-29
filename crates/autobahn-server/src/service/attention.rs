@@ -33,9 +33,9 @@ pub const ATTENTION_KINDS: [&str; 10] = [
 /// for a task in any other state no lead starts because of the question, and
 /// it stays in the latest handoff until someone picks the task up. Every
 /// other kind pages in every project: no lead starts for a failed attempt or
-/// an expired lease, and an unattended lead does not dispatch a task that no
-/// handoff names or that its own review filed, or accept a proposed task that
-/// needs an owner.
+/// an expired lease, and an unattended lead dispatches only a task that a
+/// handoff names or its own review filed, and does not accept a proposed task
+/// that needs an owner.
 pub const LEAD_HANDLED_KINDS: [&str; 2] = ["review", "open_questions"];
 
 /// How far back a catch-up with no start time and no earlier catch-up looks.

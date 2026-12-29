@@ -80,9 +80,8 @@ Removing either filter, or adding it to `failed_attempt`, either
   should set it to false, which also stops surprise launches.
 - `failed_attempt` and `lease_expired` keep paging. `lead_demand` has no
   reason for them (`LEAD_DEMAND_KINDS`), so no lead starts, and the
-  `lead-resume` skill's `references/unattended.md` forbids an unattended
-  lead to dispatch a task that no handoff names or that its own review
-  filed.
+  `lead-resume` skill's `references/unattended.md` lets an unattended lead
+  dispatch only a task that a handoff names or its own review filed.
 - `proposed` keeps paging, though the task said it likely moves. The same
   file forbids an unattended lead to accept what needs an owner, and no
   lead step lists proposals. The web Inbox (`inbox_data`) and the
