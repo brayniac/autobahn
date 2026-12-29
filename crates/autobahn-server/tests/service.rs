@@ -519,24 +519,18 @@ async fn two_claims_over_one_dead_lease_break_it_once() {
         .unwrap();
 
     let (alice_agent, bob_agent) = (job_agent(JOB_2), job_agent(JOB_3));
-    let alice_claim = w.svc.claim_task_with(
-        &w.alice,
-        &r,
-        &ClaimOptions {
-            agent: Some(&alice_agent),
-            over_failed_job: Some(JOB_1),
-            ..Default::default()
-        },
-    );
-    let bob_claim = w.svc.claim_task_with(
-        &w.bob,
-        &r,
-        &ClaimOptions {
-            agent: Some(&bob_agent),
-            over_failed_job: Some(JOB_1),
-            ..Default::default()
-        },
-    );
+    let alice_options = ClaimOptions {
+        agent: Some(&alice_agent),
+        over_failed_job: Some(JOB_1),
+        ..Default::default()
+    };
+    let bob_options = ClaimOptions {
+        agent: Some(&bob_agent),
+        over_failed_job: Some(JOB_1),
+        ..Default::default()
+    };
+    let alice_claim = w.svc.claim_task_with(&w.alice, &r, &alice_options);
+    let bob_claim = w.svc.claim_task_with(&w.bob, &r, &bob_options);
     let (a, b) = tokio::join!(alice_claim, bob_claim);
     assert_eq!(
         a.is_ok() as u8 + b.is_ok() as u8,
