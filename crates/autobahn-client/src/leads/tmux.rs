@@ -92,15 +92,17 @@ impl Tmux {
     /// Whether a launch wraps its command in [`scope_argv`]. Off the first
     /// time it fails, with a log line; never on a system without systemd.
     fn scoped(&self) -> bool {
-        *self.scope_ok.get_or_init(|| match probe_scope(&self.systemd_run) {
-            Ok(()) => true,
-            Err(why) => {
-                if cfg!(target_os = "linux") {
-                    tracing::info!("leads: {}", fallback_line(&why));
+        *self
+            .scope_ok
+            .get_or_init(|| match probe_scope(&self.systemd_run) {
+                Ok(()) => true,
+                Err(why) => {
+                    if cfg!(target_os = "linux") {
+                        tracing::info!("leads: {}", fallback_line(&why));
+                    }
+                    false
                 }
-                false
-            }
-        })
+            })
     }
 
     /// The systemd unit of the session's pane process, from its cgroup.
@@ -317,7 +319,11 @@ pub fn probe_scope(systemd_run: &Path) -> std::result::Result<(), String> {
     }
     let argv = scope_argv(
         systemd_run,
-        &format!("autobahn-lead-probe-{}-{}.scope", std::process::id(), unique()),
+        &format!(
+            "autobahn-lead-probe-{}-{}.scope",
+            std::process::id(),
+            unique()
+        ),
         &["true".into()],
     );
     let out = Command::new(&argv[0])

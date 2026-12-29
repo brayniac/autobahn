@@ -301,10 +301,7 @@ async fn a_real_tmux_lead_is_launched_and_its_clean_and_died_exits_classified() 
     let sd = w.state_dir();
     let cfg: Config = toml::from_str(&w.config_text()).unwrap();
     let server = TrackerServer::new(Tracker::new(&w.base, &w.token), None, sd.clone());
-    let mux = Tmux::new(
-        "tmux".into(),
-        autobahn_client::leads::state::socket(&sd),
-    );
+    let mux = Tmux::new("tmux".into(), autobahn_client::leads::state::socket(&sd));
     let client = registry::client_id(&sd).unwrap();
     let mut lp = Loop::new(
         server,
