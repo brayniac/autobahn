@@ -55,6 +55,22 @@ package when that version is new.
   the client forks meanwhile holds a copy until it starts its program; the
   revocation now tries again for up to 1 s, as the kept-release resume does
   (AB-3651).
+- With a project's `lead.enabled` true, `attention` leaves out `review`
+  and `open_questions` (AB-3790): a task in review is lead demand, and the
+  reviewing lead triages the open questions of its handoff. For a task in
+  any other state no lead starts because of a question: it stays in the
+  latest handoff until someone picks the task up, and neither `attention`
+  nor the overview badge shows it. The left-out items stay reachable in
+  `lead_demand`, `project_brief`, `search_tasks` and the task's latest
+  handoff. Every other kind is listed as before, since no unattended lead
+  handles it: `failed_attempt`, `lease_expired`, `blocked` on a person or
+  unset (AB-3697), `proposed` and the memory kinds. With `lead.enabled`
+  false every kind is listed. `lead.enabled` is true unless set, so a
+  project that no lead runs should set it to false. The web overview's
+  "With lead" badge now counts tasks in review from the task counts, so a
+  queued review still reads "With lead"; under leads an open handoff
+  question no longer counts toward it, nor toward the Attention column. The
+  delegate skill says so (autobahn-skills 0.4.24).
 - autobahn-client: the leads loop no longer exits an unattended lead that
   released its lead lease without a suspend handoff (AB-3818). Until now
   such a lead was `/exit`ed, and the state only the handoff doc carries
