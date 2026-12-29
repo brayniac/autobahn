@@ -784,8 +784,8 @@ mod tests {
         let ttl = Duration::from_secs(3600);
         let load = |u: WebUser| Sessions::new(&[u], ttl, Some(path.clone()));
 
-        let id = load(user("alice", "alice@example.test"))
-            .create_session("alice", "Alice@Example.test");
+        let id =
+            load(user("alice", "alice@example.test")).create_session("alice", "Alice@Example.test");
         // The same email under another actor is checked on a copy of the
         // file.
         let copy = dir.path().join("copy");

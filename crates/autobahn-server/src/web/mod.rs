@@ -251,29 +251,29 @@ pub fn router(
         research,
         auth: web_auth,
     })))
-        .layer(middleware::from_fn(move |req: Request, next: Next| {
-            let hosts = hosts.clone();
-            async move {
-                if !crate::api::host_allowed(req.headers(), &hosts) {
-                    return StatusCode::FORBIDDEN.into_response();
-                }
-                let mut resp = next.run(req).await;
-                let h = resp.headers_mut();
-                h.insert(
-                    header::CONTENT_SECURITY_POLICY,
-                    HeaderValue::from_static(CSP),
-                );
-                h.insert(
-                    header::X_CONTENT_TYPE_OPTIONS,
-                    HeaderValue::from_static("nosniff"),
-                );
-                h.insert(
-                    header::REFERRER_POLICY,
-                    HeaderValue::from_static("no-referrer"),
-                );
-                resp
+    .layer(middleware::from_fn(move |req: Request, next: Next| {
+        let hosts = hosts.clone();
+        async move {
+            if !crate::api::host_allowed(req.headers(), &hosts) {
+                return StatusCode::FORBIDDEN.into_response();
             }
-        }))
+            let mut resp = next.run(req).await;
+            let h = resp.headers_mut();
+            h.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(CSP),
+            );
+            h.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            h.insert(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            );
+            resp
+        }
+    }))
 }
 
 /// A page handler's error: a service error or a template failure, carrying

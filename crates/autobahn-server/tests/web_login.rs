@@ -299,7 +299,10 @@ impl World {
     }
 
     fn answer_path(&self) -> String {
-        format!("/api/questions/{}/answer", self.question.replace('#', "%23"))
+        format!(
+            "/api/questions/{}/answer",
+            self.question.replace('#', "%23")
+        )
     }
 }
 
@@ -416,16 +419,14 @@ async fn a_write_needs_the_pages_own_origin() {
             .post(&w.answer_path(), &session, origin, Some(body.clone()))
             .await;
         assert_eq!(s, 403, "{origin:?}: {b}");
-        assert!(
-            b["error"].as_str().unwrap().contains("cross-origin"),
-            "{b}"
-        );
+        assert!(b["error"].as_str().unwrap().contains("cross-origin"), "{b}");
     }
-    let (s, q) = w.get(
-        &format!("/api/questions/{}", w.question.replace('#', "%23")),
-        Some(&session),
-    )
-    .await;
+    let (s, q) = w
+        .get(
+            &format!("/api/questions/{}", w.question.replace('#', "%23")),
+            Some(&session),
+        )
+        .await;
     assert_eq!(s, 200);
     assert_eq!(q["state"], "open", "the refused writes must not answer");
 }
@@ -502,10 +503,7 @@ async fn the_inbox_pages_carry_the_signed_in_state() {
     let (s, page) = w.get("/inbox/token", Some(&session)).await;
     assert_eq!(s, 200);
     let page = page.as_str().unwrap();
-    assert!(
-        page.contains("\"auth\":{\"actor\":\"alice\"}"),
-        "{page}"
-    );
+    assert!(page.contains("\"auth\":{\"actor\":\"alice\"}"), "{page}");
 }
 
 #[tokio::test]
@@ -550,7 +548,11 @@ async fn without_the_config_nothing_changes() {
     assert_eq!(r.status(), 200);
     let page = r.text().await.unwrap();
     assert!(page.contains("\"auth\":null"), "{page}");
-    let r = client.get(format!("{base}/inbox.json")).send().await.unwrap();
+    let r = client
+        .get(format!("{base}/inbox.json"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 200);
     let b: Value = r.json().await.unwrap();
     assert_eq!(b["auth"], Value::Null);

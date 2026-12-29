@@ -429,8 +429,8 @@ fn random_b64() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::fake_idp;
+    use super::*;
     use serde_json::json;
 
     /// A provider for `issuer` that holds k1 and needs no network: the

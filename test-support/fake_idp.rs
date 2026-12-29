@@ -213,7 +213,9 @@ async fn token(State(s): State<Arc<IdpState>>, Form(f): Form<HashMap<String, Str
     if URL_SAFE_NO_PAD.encode(digest) != challenge {
         return refuse("code_verifier");
     }
-    Json(json!({"access_token":"at","token_type":"Bearer","expires_in":3599,
-                "scope":"openid email","id_token":id_token}))
+    Json(
+        json!({"access_token":"at","token_type":"Bearer","expires_in":3599,
+                "scope":"openid email","id_token":id_token}),
+    )
     .into_response()
 }
