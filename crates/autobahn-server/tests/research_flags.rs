@@ -44,6 +44,24 @@ async fn world() -> World {
         svc.create_project(&alice, "acme", key, name, "", None)
             .await
             .unwrap();
+        // `lead.enabled` defaults to true, which leaves `proposed` items out
+        // of `attention` (AB-3790). These tests cover the person triaging
+        // the inbox, so leads are off.
+        svc.update_project(
+            &alice,
+            key,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&autobahn_server::service::clients::LeadSettingsUpdate {
+                enabled: Some(false),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
     }
     let (lead, lead_token) = svc.create_token("alice", None, "").await.unwrap();
     let held = |can_claim| ActorSettings {

@@ -1243,11 +1243,14 @@ async fn parking_an_experiment_marks_the_wait_external_and_claiming_clears_it() 
 /// open_questions, lease_expired and proposed, in the order the kinds are
 /// returned. The expired lease is left unswept so no state changes.
 async fn lead_handled_fixtures(w: &W) {
-    let review = task(&w, "review me").await;
+    let review = task(w, "review me").await;
     set_state(w, &w.alice, &review, TaskState::Review).await;
 
-    let failed = task(&w, "failed").await;
-    w.svc.claim_task(&w.alice, &failed, None, None).await.unwrap();
+    let failed = task(w, "failed").await;
+    w.svc
+        .claim_task(&w.alice, &failed, None, None)
+        .await
+        .unwrap();
     w.svc
         .release_task(&w.alice, &failed, None, None, None, false)
         .await
@@ -1260,7 +1263,7 @@ async fn lead_handled_fixtures(w: &W) {
         .await
         .unwrap();
 
-    let questions = task(&w, "questions").await;
+    let questions = task(w, "questions").await;
     w.svc
         .claim_task(&w.alice, &questions, None, None)
         .await
@@ -1278,7 +1281,7 @@ async fn lead_handled_fixtures(w: &W) {
         .await
         .unwrap();
 
-    let expired = task(&w, "expired").await;
+    let expired = task(w, "expired").await;
     w.svc
         .claim_task(&w.alice, &expired, Some(10), None)
         .await
@@ -1356,9 +1359,15 @@ async fn lead_enabled_filters_per_project() {
         .iter()
         .map(|i| i.task.clone())
         .collect();
-    assert_eq!(review, [api.clone()], "{items:?}");
+    assert_eq!(review, std::slice::from_ref(&api), "{items:?}");
     // Scoped to the lead-enabled project, nothing pages.
-    assert!(w.svc.attention(&w.alice, Some("WEB")).await.unwrap().is_empty());
+    assert!(
+        w.svc
+            .attention(&w.alice, Some("WEB"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let only = w.svc.attention(&w.alice, Some("API")).await.unwrap();
     assert_eq!(only.len(), 1);
     assert_eq!(only[0].task, api);

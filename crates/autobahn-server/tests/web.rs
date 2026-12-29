@@ -1676,11 +1676,7 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         ("OWNERBLK", "waits on an experiment", Some(TaskState::Ready)),
         // LEADSON keeps lead.enabled true: its review is the lead's queue.
         ("LEADSON", "a rejected task", Some(TaskState::Review)),
-        (
-            "LEADSON",
-            "a question for the lead",
-            Some(TaskState::Ready),
-        ),
+        ("LEADSON", "a question for the lead", Some(TaskState::Ready)),
     ] {
         task(&svc, &alice, new(key, title, state)).await;
     }
@@ -5040,7 +5036,10 @@ async fn overview_json_reflects_task_claim_and_move_to_review_with_connect_src_c
     assert_eq!(row["badge"]["class"], "with-lead");
     assert_eq!(row["in_progress"], 0);
     assert_eq!(row["review"], 1);
-    assert_eq!(row["attention"], 1);
+    // The project keeps the default lead.enabled = true, so the review is
+    // the lead's: the badge reads With lead from the task counts while the
+    // attention feed carries no item (AB-3790).
+    assert_eq!(row["attention"], 0);
 }
 
 /// An owner question (AB-2529) on the inbox and in `/inbox.json`: its
