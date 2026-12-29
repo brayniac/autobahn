@@ -1215,8 +1215,17 @@ impl Dispatcher {
                     .map(|(n, _)| n.as_str())
                     .collect();
                 let (cycle_start, _) = crate::credit::cycle(credit.cycle_day, now);
-                let jobs = credit_jobs(&self.state_dir, &backed, cycle_start);
-                match self.credit.standing(sub_name, credit, &jobs, now).await {
+                let standing = match credit_jobs(&self.state_dir, sub_name, &backed, cycle_start)
+                {
+                    Ok(jobs) => self.credit.standing(sub_name, credit, &jobs, now).await,
+                    Err(e) => crate::credit::CreditStanding::Unknown {
+                        message: format!(
+                            "the API credit of subscription {sub_name} could not be read: the \
+                             client's records of its jobs could not be read: {e:#}"
+                        ),
+                    },
+                };
+                match standing {
                     crate::credit::CreditStanding::Under { .. } => None,
                     crate::credit::CreditStanding::Exhausted { message, .. }
                     | crate::credit::CreditStanding::Unknown { message } => {
@@ -4175,54 +4184,120 @@ fn usage_of_files(dir: &Path, only: Option<&str>, format: Option<&str>) -> Optio
     feed_trajectory_files(dir, only, &mut |l| ex.feed(l)).and_then(|_| ex.finish())
 }
 
-/// The client's own records of the jobs of `workers` on this machine that
-/// ended at or after `since_ms` or are still running, for the API-credit
-/// guard (AB-3041; AB-3275, "Measured spend, covering the lag"): each job's
-/// time, the cost its agent reported in the trajectory, and whether its
-/// trajectory, log or error carries the API's "credit balance is too low"
-/// error. A job whose state or spec cannot be read is left out.
-pub(crate) fn credit_jobs(
-    state_dir: &Path,
-    workers: &std::collections::HashSet<&str>,
-    since_ms: i64,
-) -> Vec<crate::credit::JobCost> {
-    let layout = Layout::new(state_dir);
-    let mut out = Vec::new();
-    for id in layout.job_ids() {
-        let ctl = layout.ctl(&id);
-        let Ok(st) = jobfiles::read_state(&ctl) else {
-            continue;
-        };
-        if !workers.contains(st.job.worker.as_str()) {
-            continue;
-        }
-        let at_ms = st.ended_at_ms.unwrap_or(st.updated_at_ms) as i64;
-        if at_ms < since_ms {
-            continue;
-        }
-        let Ok(spec) = jobfiles::read_spec(&ctl) else {
-            continue;
-        };
-        let dir = spec.job_dir.join(TRAJECTORY_DIR);
-        let format = spec.worker_config.trajectory_format.as_deref();
-        let cost_usd = usage_of_files(&dir, None, format).and_then(|u| u.cost_usd);
-        let mut too_low = st
+/// The ledger entry of an ended job of a credit-backed worker, from its job
+/// directory, with the name of the subscription whose credit it spent;
+/// `None` for a job that has not ended or whose worker names no credit.
+/// The cost is what its agent reported in the trajectory. The credit error
+/// is the agent's own terminal error in the trajectory
+/// ([`crate::credit::is_terminal_too_low`]) or the error of a failed job,
+/// never a line the job only read or quoted.
+pub(crate) fn credit_entry_of(
+    id: &str,
+    st: &jobfiles::State,
+    spec: &jobfiles::Spec,
+) -> Option<(String, crate::credit::LedgerEntry)> {
+    if st.phase != Phase::Done {
+        return None;
+    }
+    let name = spec.worker_config.api_credit.clone()?;
+    let dir = spec.job_dir.join(TRAJECTORY_DIR);
+    let format = spec.worker_config.trajectory_format.as_deref();
+    let cost_usd = usage_of_files(&dir, None, format).and_then(|u| u.cost_usd);
+    let mut too_low = st.job.state == JobState::Failed
+        && st
             .job
             .error
             .as_deref()
             .is_some_and(crate::credit::says_too_low);
-        let mut scan = |l: &str| too_low |= crate::credit::says_too_low(l);
-        feed_trajectory_files(&dir, None, &mut scan);
-        if let Ok(f) = std::fs::File::open(&st.job.log) {
-            feed_lines(std::io::BufReader::new(f), MAX_USAGE_LINE, &mut scan);
-        }
-        out.push(crate::credit::JobCost {
-            at_ms,
+    feed_trajectory_files(&dir, None, &mut |l| {
+        too_low |= crate::credit::is_terminal_too_low(l)
+    });
+    Some((
+        name,
+        crate::credit::LedgerEntry {
+            job: id.to_string(),
+            ended_at_ms: st.ended_at_ms.unwrap_or(st.updated_at_ms) as i64,
             cost_usd,
             too_low,
-        });
+        },
+    ))
+}
+
+/// Write job `id`'s entry to its credit's ledger if it is an ended job of a
+/// credit-backed worker and the ledger has no entry for it yet. The job's
+/// supervisor calls this when it ends, and gc before it removes anything
+/// of the job, so the entry outlives the job directory.
+pub(crate) fn record_credit_job(
+    state_dir: &Path,
+    id: &str,
+    st: &jobfiles::State,
+    spec: &jobfiles::Spec,
+    now_ms: i64,
+) -> Result<()> {
+    let Some((name, entry)) = credit_entry_of(id, st, spec) else {
+        return Ok(());
+    };
+    if crate::credit::read_ledger(state_dir, &name)?
+        .iter()
+        .any(|e| e.job == id)
+    {
+        return Ok(());
     }
-    out
+    crate::credit::record_ledger(state_dir, &name, entry, now_ms)
+}
+
+/// The client's own records of the ended jobs that spent the credit of
+/// subscription `name` on this machine at or after `since_ms`, for the
+/// API-credit guard (AB-3041; AB-3275, "Measured spend, covering the lag"):
+/// the credit's ledger, which outlives the job directories gc removes, and
+/// any ended job directory of a worker in `workers` (or whose spec names
+/// the credit) that the ledger lacks. A running job has reported no cost
+/// yet and is not counted. An unreadable ledger, or the unreadable spec of
+/// an ended job of a worker in `workers`, is an error, which refuses the
+/// dispatch. A job whose state cannot be read is left out: its worker is
+/// not known (docs/journal/2026-12-29-route-across-subscriptions.md, Known
+/// limits).
+pub(crate) fn credit_jobs(
+    state_dir: &Path,
+    name: &str,
+    workers: &std::collections::HashSet<&str>,
+    since_ms: i64,
+) -> Result<Vec<crate::credit::JobCost>> {
+    let ledger = crate::credit::read_ledger(state_dir, name)?;
+    let recorded: std::collections::HashSet<&str> =
+        ledger.iter().map(|e| e.job.as_str()).collect();
+    let mut out: Vec<_> = ledger.iter().map(|e| e.cost()).collect();
+    let layout = Layout::new(state_dir);
+    for id in layout.job_ids() {
+        if recorded.contains(id.as_str()) {
+            continue;
+        }
+        let ctl = layout.ctl(&id);
+        let Ok(st) = jobfiles::read_state(&ctl) else {
+            continue;
+        };
+        if st.phase != Phase::Done {
+            continue;
+        }
+        let backed = workers.contains(st.job.worker.as_str());
+        let spec = match jobfiles::read_spec(&ctl) {
+            Ok(s) => s,
+            Err(e) if backed => {
+                return Err(e.context(format!(
+                    "reading the record of job {id} of credit-backed worker {}",
+                    st.job.worker
+                )));
+            }
+            Err(_) => continue,
+        };
+        if let Some((n, entry)) = credit_entry_of(&id, &st, &spec)
+            && (backed || n == name)
+        {
+            out.push(entry.cost());
+        }
+    }
+    out.retain(|j| j.at_ms >= since_ms);
+    Ok(out)
 }
 
 /// The first valid `conversation_id` of an Antigravity stream's `init` events

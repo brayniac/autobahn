@@ -412,6 +412,128 @@ fn parse_cost(v: &Value) -> Result<CostReading> {
     })
 }
 
+/// How long a ledger entry is kept: two of the longest cycles, so every
+/// entry of the current cycle is kept whatever the cycle day.
+const LEDGER_RETENTION_MS: i64 = 62 * 24 * 3_600_000;
+
+/// One ended credit-backed job in the credit's ledger: what the guard needs
+/// of it once gc has removed its job directory (AB-3041).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LedgerEntry {
+    pub job: String,
+    pub ended_at_ms: i64,
+    pub cost_usd: Option<f64>,
+    pub too_low: bool,
+}
+
+impl LedgerEntry {
+    pub fn cost(&self) -> JobCost {
+        JobCost {
+            at_ms: self.ended_at_ms,
+            cost_usd: self.cost_usd,
+            too_low: self.too_low,
+        }
+    }
+}
+
+/// The ledger of the credit of subscription `name` in `state_dir`.
+pub fn ledger_path(state_dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    state_dir
+        .join("credit")
+        .join(format!("{}.json", crate::jobfiles::hex(name)))
+}
+
+/// The entries of the ledger of `name`'s credit; none when it does not
+/// exist yet. A ledger that exists but cannot be read or parsed is an
+/// error, which the guard turns into a refusal.
+pub fn read_ledger(state_dir: &std::path::Path, name: &str) -> Result<Vec<LedgerEntry>> {
+    let p = ledger_path(state_dir, name);
+    match std::fs::read(&p) {
+        Ok(b) => serde_json::from_slice(&b)
+            .with_context(|| format!("parsing the credit ledger {}", p.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e).with_context(|| format!("reading the credit ledger {}", p.display())),
+    }
+}
+
+/// Add `entry` to the ledger of `name`'s credit, replacing an entry of the
+/// same job, so a repeated write leaves one entry. Several supervisors and
+/// gc passes write at once: each write holds the ledger's `flock` from the
+/// read to the rename, and the rename replaces the file whole, so a reader
+/// without the lock sees the old ledger or the new one. Entries older than
+/// two cycles are dropped, and such an entry is not written. A ledger that cannot be parsed is an error and
+/// is left as it is, not overwritten.
+pub fn record_ledger(
+    state_dir: &std::path::Path,
+    name: &str,
+    entry: LedgerEntry,
+    now_ms: i64,
+) -> Result<()> {
+    if entry.ended_at_ms < now_ms - LEDGER_RETENTION_MS {
+        return Ok(());
+    }
+    let p = ledger_path(state_dir, name);
+    let dir = p.parent().expect("the ledger has a directory");
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let lock_path = p.with_extension("lock");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("opening {}", lock_path.display()))?;
+    crate::procs::lock_blocking(&lock)
+        .with_context(|| format!("locking {}", lock_path.display()))?;
+    let mut entries = read_ledger(state_dir, name)?;
+    entries.retain(|e| e.job != entry.job && e.ended_at_ms >= now_ms - LEDGER_RETENTION_MS);
+    entries.push(entry);
+    entries.sort_by(|a, b| (a.ended_at_ms, &a.job).cmp(&(b.ended_at_ms, &b.job)));
+    let tmp = p.with_extension("tmp");
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        f.write_all(&serde_json::to_vec_pretty(&entries).expect("entries serialize"))
+            .and_then(|()| f.sync_all())
+            .with_context(|| format!("writing {}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, &p).with_context(|| format!("renaming to {}", p.display()))?;
+    Ok(())
+}
+
+/// Whether one line of a claude stream-json trajectory is the agent's own
+/// terminal credit error: a `result` event with `is_error` whose `result`
+/// carries the API's "credit balance is too low" error, or an assistant
+/// message Claude Code wrote itself for an API error (model
+/// `<synthetic>`, or `isApiErrorMessage`, or an `error` field) whose text
+/// carries it. A user message, a tool_result, or an assistant message the
+/// model wrote never matches, so a job that only quotes the error (reading
+/// a file or a changelog that names it) does not exhaust the credit.
+pub fn is_terminal_too_low(line: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    match v["type"].as_str() {
+        Some("result") => {
+            v["is_error"].as_bool() == Some(true) && v["result"].as_str().is_some_and(says_too_low)
+        }
+        Some("assistant") => {
+            let synthetic = v["message"]["model"].as_str() == Some("<synthetic>")
+                || v["isApiErrorMessage"].as_bool() == Some(true)
+                || v.get("error").is_some_and(|e| !e.is_null());
+            synthetic
+                && v["message"]["content"].as_array().is_some_and(|c| {
+                    c.iter().any(|b| {
+                        b["type"].as_str() == Some("text")
+                            && b["text"].as_str().is_some_and(says_too_low)
+                    })
+                })
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

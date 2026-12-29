@@ -1358,6 +1358,21 @@ async fn sweep_job(layout: &Layout, id: &str, opts: &Options) -> Vec<Item> {
     } else {
         None
     };
+    // The credit guard's record of an ended credit-backed job (AB-3041),
+    // written before anything of the job is removed; a job whose entry
+    // cannot be written is kept, so its cost and its credit error stay seen.
+    if !opts.dry_run
+        && let (Some(st), Some(sp)) = (&state, &spec)
+        && let Err(e) =
+            crate::dispatch::record_credit_job(&layout.state_dir, id, st, sp, opts.now_ms as i64)
+    {
+        return vec![kept(
+            id,
+            &job_dir,
+            format!("its API-credit ledger entry could not be written: {e:#}"),
+            opts,
+        )];
+    }
     let worktree_present = std::fs::symlink_metadata(&worktree).is_ok();
     // Git blocks on a FIFO at `info/attributes` or `info/exclude` until its
     // 300 s timeout, once per command, and this sweep holds the job's lock
