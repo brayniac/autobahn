@@ -91,9 +91,8 @@ paragraph, the claim timeout, the subscriptions paragraph), CHANGELOG.md.
 
 - **Remove the variable with `env -u`, not `-e CLAUDE_CONFIG_DIR=`.**
   Claude Code reads an empty value as unset (capture above), but the
-  empty variable would still reach every process the lead starts, and
-  other readers of it (`jobfiles::profile_dir` filters empty, others may
-  not). `env -u` is in coreutils and BSD `env`. The removal applies only
+  empty variable would still reach every process the lead starts, each
+  of which would have to read empty as unset. `env -u` is in coreutils and BSD `env`. The removal applies only
   when the preflight is on (the service always sets it), so tests without
   a preflight launch as before.
 - **The plugin is checked, not only documented.** `settings.json` can be
