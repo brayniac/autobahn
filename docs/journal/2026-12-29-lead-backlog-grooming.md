@@ -49,8 +49,8 @@ parks the rest with their gate named.
   line of work.
 - `plugins/autobahn-skills/skills/lead-suspend/SKILL.md`: the handoff doc
   template gains "## Backlog, gated" (task, gate, what was checked;
-  carried forward while gated), and "Next dispatches, in order" says to
-  include the promoted tasks with a worker suggestion.
+  carried forward while gated or undecided), and "Next dispatches, in
+  order" says to include the promoted tasks with a worker suggestion.
 - `CHANGELOG.md`; autobahn-skills 0.4.25 in both plugin manifests.
 
 ## Decisions

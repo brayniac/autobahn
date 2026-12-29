@@ -3961,6 +3961,78 @@ the tables the copy leaves out: `gc` uses the default `[gc]` retention,
 `resume` finds no `[resume.projects]` worker, and the memory commands and
 `journal-sync` use the copy's server unless given `--server`.
 
+#### Putting an existing Claude Code worker under isolation
+
+AB-3802. A Claude Code worker whose `command` is a wrapper script that
+takes its login from the Claude Code profile in `CLAUDE_CONFIG_DIR` is
+converted in these steps, in order:
+
+1. The owner creates the login token with `claude setup-token` in their own
+   terminal and writes it to a file of mode 0600. An agent session does not
+   run this step and does not read the file: the token would be in its
+   transcript. One file serves every worker that shares the login.
+2. Each worker's `command` runs `claude` itself, not a wrapper. The Seatbelt
+   profile denies `~/.claude*/autobahn-worker-token`, so a wrapper that
+   reads it gets no token; a sandboxed dispatch is refused unless the
+   worker's environment has `CLAUDE_CODE_OAUTH_TOKEN`, which step 3 sets.
+   Anything else the wrapper exported moves to `set_env`. client.toml must be mode 0600 once a worker
+   has `set_env`.
+3. Each worker gets `set_env_from_file` with `CLAUDE_CODE_OAUTH_TOKEN`
+   naming the owner's file. Dispatch reads the file outside the sandbox, so
+   it may be under `~/.config/autobahn`, which the worker cannot read.
+4. Each worker's `command` passes `--strict-mcp-config --mcp-config <file>`.
+   A job with no role reads that file under the Seatbelt profile, so it
+   must be outside `~/.config/autobahn` and the other denied paths; a role
+   job reads dispatch's copy in `supervisors/<id>/`. Workers that use the
+   same autobahn token may name the same file. A server that the Claude
+   Code profile's `.claude.json` configures and the file leaves out does
+   not load for these workers, in their unsandboxed jobs too.
+5. `env = ["CLAUDE_CONFIG_DIR"]` stays if the worker had it: the job's
+   settings, skills and hooks are linked from that Claude Code profile.
+   Every job logs in with the token in the owner's file, whichever profile
+   dispatched it.
+6. `[isolation.workers.<name>] enabled = true` for each worker. The client
+   registers `isolated:<name>` only for a worker that the table's or the
+   worker's own setting isolates; a worker that is sandboxed only through
+   `[isolation.projects.<KEY>]` gets no tag.
+7. A project whose jobs need what the sandbox refuses (`aws`, `gh`, ssh
+   keys) gets `[isolation.projects.<KEY>] enabled = false`, which wins over
+   the worker's setting, or `read` and `ports` grants if those are enough.
+   `set_env_from_file` and `--mcp-config` apply to its unsandboxed jobs as
+   well.
+
+```toml
+[workers.claude-opus]
+agent = "claude-code"
+model = "claude-opus-5-5"
+billing = "subscription"
+headless = true
+command = ["claude", "--strict-mcp-config", "--mcp-config", "/Users/me/.local/etc/autobahn-worker/claude-mcp.json", "-p", "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose", "--model", "{model}"]
+trajectory_format = "claude-stream-json"
+trajectory_stdout = true
+token_env = "AUTOBAHN_TOKEN_CLAUDE_WORKER"
+env = ["CLAUDE_CONFIG_DIR"]
+set_env = { CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS = "10800000" }
+set_env_from_file = { CLAUDE_CODE_OAUTH_TOKEN = "/Users/me/.config/autobahn/claude-oauth-token" }
+
+[isolation.workers.claude-opus]
+enabled = true
+
+[isolation.projects.EC2WORK]
+enabled = false
+```
+
+To check it: `list_workers` returns no `warnings` (with one, client.toml
+did not load and the last good config is in use) and shows each worker
+with `dispatchable: true`; a client whose service runs with `[leads] enabled`
+registers the `isolated:<name>` tags at the next round of its leads loop,
+and `list_clients` shows them; in a sandboxed job, `gh auth status` exits
+126 and the job's warnings include `the sandbox refused 1 command(s) from
+the worker:` when it is the only refused command. Without `[leads]
+allow_unsandboxed_workers`, no lead launches for a project in which any
+headless worker runs unsandboxed: a led project opted out in step 7, or
+any led project while a pi or agy worker runs unsandboxed for it.
+
 #### What a sandboxed worker cannot do
 
 - Read the credentials above, use `gcloud`, `aws` or `gh` (refused and

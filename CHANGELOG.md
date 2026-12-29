@@ -7,24 +7,14 @@ package when that version is new.
 
 ## Unreleased
 
-- Skills (au 0.4.25): a lead that runs out of non-blocked work grooms the
-  backlog before the research inbox (AB-3729). lead-resume step 5 gains a
-  "Groom the backlog" step: for each open, unproposed `backlog` task,
-  check what actually gates it (an unmerged dependency named in the body
-  or project summary, an owner gate, phase ordering, an explicit decision
-  to defer), promote an ungated task to `ready` with a `log_progress`
-  note saying why it is workable now, and carry it into the suspend
-  handoff's "Next dispatches" with a worker suggestion, for the next
-  lead to dispatch. The listing alone does not start that lead: after a
-  clean suspend the client ignores reasons older than the suspend. The
-  backlog is listed with `limit: 500`; a session stops after five
-  promotions or 20 tasks checked, and a gated task whose gate still stands
-  is skipped next time. At most three owner questions about gates per
-  session; never a `proposed` task (accepting is `accept_task`, which
-  needs `can_accept`). A gated task stays parked and is listed in the
-  handoff's new "Backlog, gated" section with its gate named, or as
-  undecided. An unattended lead applies the same judgment, and files an
-  `ask_owner` question instead of promoting when a gate is ambiguous.
+- autobahn-client: a scope-refused interrupted-repeat group dispatch no
+  longer erases the group's `stopped` marker (AB-3772). A repeated
+  `dispatch(task, workers, ...)` with identical arguments cleared the stop
+  before any scope check ran, so when an unattended lead on another
+  subscription repeated an attended client's interrupted dispatch, the
+  refusal left the genuine stop gone and the next attended pass retried
+  instead of stopping. The repeat now clears the stop in `start_slot`,
+  after its scope check, as `dispatch(task, group)` has since AB-3659.
 - autobahn-client: a job's supervisor no longer reads another actor's
   unrelated event on the claimed task — a lead's `log_progress` or an
   `owner_answer_applied` — as a lease loss (AB-3841). On the first
@@ -95,6 +85,24 @@ package when that version is new.
   suspends only when nudged, or that forgot only the `handoff_path`
   argument, still ends clean, dated after its doc so the doc's own "Next
   dispatches" do not launch another lead.
+- Skills (au 0.4.25): a lead that runs out of non-blocked work grooms the
+  backlog before the research inbox (AB-3729). lead-resume step 5 gains a
+  "Groom the backlog" step: for each open, unproposed `backlog` task,
+  check what actually gates it (an unmerged dependency named in the body
+  or project summary, an owner gate, phase ordering, an explicit decision
+  to defer), promote an ungated task to `ready` with a `log_progress`
+  note saying why it is workable now, and carry it into the suspend
+  handoff's "Next dispatches" with a worker suggestion, for the next
+  lead to dispatch. The listing alone does not start that lead: after a
+  clean suspend the client ignores reasons older than the suspend. The
+  backlog is listed with `limit: 500`; a session stops after five
+  promotions or 20 tasks checked, and a gated task whose gate still stands
+  is skipped next time. At most three owner questions about gates per
+  session; never a `proposed` task (accepting is `accept_task`, which
+  needs `can_accept`). A gated task stays parked and is listed in the
+  handoff's new "Backlog, gated" section with its gate named, or as
+  undecided. An unattended lead applies the same judgment, and files an
+  `ask_owner` question instead of promoting when a gate is ambiguous.
 - Skills (au 0.4.23): unattended.md and lead-suspend state that releasing
   the lead lease before the suspend doc is written is an error the client
   enforces (AB-3818), and that in-flight dispatched jobs belong in the
