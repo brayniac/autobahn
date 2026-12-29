@@ -480,19 +480,19 @@ pair still failed, when there are at most 5, then a summary line with the
 pairs attempted, judged and failed, which is the last line on success; on
 failure the error follows it. It exits 0 when the failed pairs are at most
 5 and at most 0.1% of the pairs attempted, and exits 1 above that, or when
-every pair failed. A failed pair has no verdict, so a later run whose
-window includes the paper tries it again; the run's `runs` row is `ok`,
-with `done` equal to `total`, and does not show it. Because of the share,
-a run of fewer than 1,000 pairs exits 1 on any failed pair: after a green
-daily run, a second run that judges only a pair that always fails exits
-1. `--jobs` (default 1)
-sets how many requests are in flight. If `RESEARCHER_LLM_TOKEN` is set and
-not blank, each request carries
-its trimmed value as `Authorization: Bearer <token>`, which the inference
-gateway requires; otherwise an instance's `[judge] token_file` supplies
-it. At the start the run logs how many pairs it has to judge,
-and every 100 pairs it logs the pairs attempted (judged or failed), that
-total, pairs per second, and the time left at that rate.
+every pair failed. A failed pair has no verdict, so a later run whose window
+includes the paper tries it again; when the residue is tolerated, the run's
+`runs` row is `ok`, with `done` equal to `total`, and does not show it.
+Because of the share, a run of fewer than 1,000 pairs fails on any failed
+pair. So after a green daily run, a second run that judges only a pair that
+always fails is red; the packaged `researcher-daily-retry.timer` (20:00,
+installed disabled) starts such a second run. `--jobs` (default 1) sets how
+many requests are in flight. If `RESEARCHER_LLM_TOKEN` is set and not blank,
+each request carries its trimmed value as `Authorization: Bearer <token>`,
+which the inference gateway requires; otherwise an instance's
+`[judge] token_file` supplies it. At the start the run logs how many pairs
+it has to judge, and every 100 pairs it logs the pairs attempted (judged or
+failed), that total, pairs per second, and the time left at that rate.
 
 `match eval --labels FILE --model M` compares stored verdicts with labels,
 one `<paper id> <profile> <yes|no>` per line (`#` starts a comment; a pair
