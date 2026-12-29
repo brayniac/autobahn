@@ -7,6 +7,17 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: `pickup` refuses a task whose live lease the caller's
+  own actor holds in another session (`lease_session_id` is not the
+  caller's session id, and not a dispatched job's), naming that session and
+  its latest progress note. Before, two sessions under one actor token, such
+  as an attended and an unattended lead, each took the other's lease as
+  their own. `take_over: true` claims it anyway and records a progress note
+  saying so; the result's `taken_over_from` names the session. A job's
+  lease is still refused by the server as before (AB-3660).
+- Skills (au 0.4.22): lead-resume, delegate and autobahn read a task lease
+  as held by a session, not an actor, and say when `take_over` is allowed
+  (AB-3660).
 - `lead.enabled = false` now stops automatic leads (AB-3708). Before, only
   the no-capable-client alert read it, and a client that listed the
   project launched leads for it. `lead_demand` returns `needed: false` for

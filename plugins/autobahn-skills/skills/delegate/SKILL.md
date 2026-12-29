@@ -183,7 +183,10 @@ Record the review with `tier` set to the tier the review ran at (T1 or
 T2). Whatever the tier, the pull request still needs its recorded
 `/cs:review` before it merges; a T1 review does not replace it.
 
-1. `pickup` the task to check out the worker's commit.
+1. `pickup` the task to check out the worker's commit. If `pickup` refuses
+   because another session of your actor holds the lease, that session is
+   reviewing it: leave the review to it. Pass `take_over: true` only when
+   that session has stopped, never in an unattended lead.
 2. Read the diff from the commit the worker started from: the job's `base`
    (from `wait_job` or `job_status`), or the previous handoff's commit.
    Check every Done item in the worker's handoff against the diff; small

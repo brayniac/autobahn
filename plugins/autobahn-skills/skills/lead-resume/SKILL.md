@@ -203,8 +203,14 @@ Collect, without duplicates:
 ## 4. Handle each item
 
 First, for each finished job and each task in `review`: `get_task` and
-`list_attempts`. Skip it if the task is `done` or `canceled`, or if someone
-other than you holds its lease. If the task has an `open`, `abandoning`,
+`list_attempts`. Skip it if the task is `done` or `canceled`, or if another
+session holds its lease: `lease_session_id` is set and is not your session
+id. Your own actor in another session counts (an attended lead and an
+unattended one share an actor token), and so does a job id, which is a
+dispatched job's supervisor holding it. `pickup` refuses a lease another
+session of your actor holds, naming that session and its latest progress
+note; pass `take_over: true` only when that session has stopped, never
+unattended. If the task has an `open`, `abandoning`,
 unselected, or unmerged attempt group, handle it under the **Attempt group**
 bullets below rather than calling `pickup` (do not skip an earlier slot just
 because a later slot's job or attempt exists on the task). Otherwise, for a
@@ -304,7 +310,7 @@ if not, handle it below, even if its attempt already has a review:
   The method review of the parked attempt is due either way (the
   `experiment` skill, "Reviewing a parked attempt").
 - **In `in_progress` and not listed under "Tasks this session holds".**
-  Someone else holds it. Leave it.
+  Another session holds it, perhaps of your own actor. Leave it.
 
 ## 5. Continue the dispatches
 
