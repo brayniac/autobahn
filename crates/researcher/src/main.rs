@@ -410,8 +410,15 @@ enum MatchCommand {
     /// [judge] table, a date range skips a paper for a profile when the paper
     /// is in none of the profile's categories. A pair already judged by this
     /// model with the current profile is skipped; editing a profile changes
-    /// its prompt, so its pairs are judged again. Stops after 10 consecutive
-    /// failed requests. If the environment variable RESEARCHER_LLM_TOKEN is set
+    /// its prompt, so its pairs are judged again. A failed request is sent
+    /// once more within the run — after a reply cut off at max_tokens with
+    /// a larger reply budget, after a transport failure or persistent
+    /// 5xx/429 unchanged — at most 20 retries per run. Stops after 10
+    /// consecutive failed requests. At the end it prints each pair still
+    /// failed and a summary line with the pairs attempted, judged and
+    /// failed, and exits 0 when the failed pairs are at most 5 and at most
+    /// 0.1% of the pairs attempted (the next day's window retries them).
+    /// If the environment variable RESEARCHER_LLM_TOKEN is set
     /// and not blank, its trimmed value is sent as a bearer token, as the
     /// inference gateway requires; otherwise the contents of the instance's
     /// [judge] token_file, if set. Against the default URL, the gateway, a
@@ -1390,15 +1397,16 @@ fn main() -> Result<()> {
                 waits: judge::ClaimWaits::default(),
             };
             let r = judge::run_judge(&mut db, &server, &prompts, &plan)?;
-            println!(
-                "judged {}: {} strong, {} weak, {} none; {} failed; {} not in the database",
-                r.strong + r.weak + r.none,
-                r.strong,
-                r.weak,
-                r.none,
-                r.failed,
-                r.missing
-            );
+            // A tolerated residue is small, so list it in full at the end:
+            // the log's tail then names each unjudged pair. A larger
+            // failure was already logged pair by pair as it happened, and
+            // the summary and the error carry its size.
+            if r.failed_pairs.len() <= judge::FAILED_PAIRS_MAX {
+                for f in &r.failed_pairs {
+                    println!("failed: {} {}: {}", f.paper_id, f.profile, f.error);
+                }
+            }
+            println!("{}", r.summary());
             println!(
                 "verdicts written: {} through serve, {} directly; {} retries",
                 r.via_serve, r.direct, r.retries

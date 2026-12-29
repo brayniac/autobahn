@@ -34,6 +34,35 @@ use tracing::{debug, info, warn};
 /// after retries, or replies that do not parse).
 const MAX_CONSECUTIVE_FAILURES: usize = 10;
 
+/// The reply budget of a first request. Part of the request template, so
+/// part of the prompt hash.
+const MAX_TOKENS: u32 = 512;
+
+/// The reply budget of the one in-run retry after a reply cut off at
+/// [`MAX_TOKENS`]. Not part of the prompt hash: the budget bounds the
+/// reply's length, not its content (temperature 0, schema-constrained), so
+/// the retry's verdict is stored under the unchanged template hash.
+const RETRY_MAX_TOKENS: u32 = 2048;
+
+/// A run retries at most this many failed pairs (one retry each), so a
+/// systemic failure — the gateway down, every reply truncated — does not
+/// double every request before the consecutive-failure stop ends the run.
+/// Policy, sized to dwarf the residue a run tolerates
+/// ([`FAILED_PAIRS_MAX`]) while staying far under a run's thousands of
+/// pairs.
+pub const RUN_RETRY_CAP: usize = 20;
+
+/// A run exits 0 despite failed pairs when they number at most this many
+/// and at most [`FAILED_SHARE_MAX`] of the pairs attempted. Policy, from
+/// the 2026-12-28 incident: one failed pair of 18,405 failed the daily
+/// unit, though the next day's window would have retried it anyway.
+pub const FAILED_PAIRS_MAX: usize = 5;
+
+/// See [`FAILED_PAIRS_MAX`]: the tolerated residue's largest share of the
+/// pairs attempted, so a small run does not shrug off a failure rate a
+/// large run would fail on.
+pub const FAILED_SHARE_MAX: f64 = 0.001;
+
 const INSTRUCTIONS: &str = "\
 You screen arXiv papers for one engineering project, described below. Decide \
 whether the paper could help with one of its open problems, or improves on, \
@@ -176,11 +205,23 @@ impl Prompt {
 
     /// The chat completions request body for one paper.
     pub fn request(&self, model: &str, title: &str, abstract_: &str) -> serde_json::Value {
+        self.request_with(model, title, abstract_, MAX_TOKENS)
+    }
+
+    /// [`Prompt::request`] with a reply budget other than [`MAX_TOKENS`]:
+    /// the one in-run retry after a cutoff sends [`RETRY_MAX_TOKENS`].
+    fn request_with(
+        &self,
+        model: &str,
+        title: &str,
+        abstract_: &str,
+        max_tokens: u32,
+    ) -> serde_json::Value {
         let line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         json!({
             "model": model,
             "temperature": 0,
-            "max_tokens": 512,
+            "max_tokens": max_tokens,
             "messages": [
                 {"role": "system", "content": self.system},
                 {"role": "user", "content": format!("Title: {}\n\nAbstract: {}", line(title), line(abstract_))}
@@ -196,6 +237,21 @@ impl Prompt {
         })
     }
 }
+
+/// The error [`parse_reply`] returns for a reply cut off at the
+/// `max_tokens` budget. A type of its own so the in-run retry can tell a
+/// cutoff (retried with [`RETRY_MAX_TOKENS`]) from a reply that is wrong
+/// at any length.
+#[derive(Debug)]
+struct Truncated;
+
+impl std::fmt::Display for Truncated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the reply was cut off at max_tokens")
+    }
+}
+
+impl std::error::Error for Truncated {}
 
 /// Parse a chat completions response body into a judgement, checking that
 /// every match is one of `names`.
@@ -218,7 +274,7 @@ pub fn parse_reply(body: &str, names: &[String]) -> Result<Judgement> {
         bail!("the response has no choices");
     };
     if choice.finish_reason.as_deref() == Some("length") {
-        bail!("the reply was cut off at max_tokens");
+        return Err(Truncated.into());
     }
     let content = choice.message.content.unwrap_or_default();
     let j: Judgement = serde_json::from_str(content.trim())
@@ -281,7 +337,66 @@ impl Server {
     /// Judge one paper. Retries network errors, 5xx and 429; a 4xx or a
     /// reply that does not parse is an error at once.
     pub fn judge(&self, prompt: &Prompt, title: &str, abstract_: &str) -> Result<Judgement> {
-        let body = serde_json::to_vec(&prompt.request(&self.model, title, abstract_))?;
+        self.send(prompt, title, abstract_, MAX_TOKENS)
+            .map_err(|f| f.error)
+    }
+
+    /// Judge one paper with at most one more try within the run: a reply
+    /// cut off at [`MAX_TOKENS`] is sent again with [`RETRY_MAX_TOKENS`],
+    /// and a request that failed in transit, or kept answering 5xx or 429
+    /// past [`Server::judge`]'s retries, is sent again unchanged. The retry
+    /// draws on `budget`, shared by the run's workers (see
+    /// [`RUN_RETRY_CAP`]).
+    pub fn judge_pair(
+        &self,
+        prompt: &Prompt,
+        title: &str,
+        abstract_: &str,
+        budget: &RetryBudget,
+    ) -> Result<Judgement> {
+        let first = match self.send(prompt, title, abstract_, MAX_TOKENS) {
+            Ok(j) => return Ok(j),
+            Err(f) => f,
+        };
+        let Some(retry) = first.retry else {
+            return Err(first.error);
+        };
+        if !budget.take() {
+            return Err(first.error.context(format!(
+                "not retried: the run's {RUN_RETRY_CAP} retries are used up"
+            )));
+        }
+        let max_tokens = match retry {
+            Retry::LargerBudget => RETRY_MAX_TOKENS,
+            Retry::Resend => MAX_TOKENS,
+        };
+        warn!(
+            error = format!("{:#}", first.error),
+            max_tokens, "retrying the request once"
+        );
+        match self.send(prompt, title, abstract_, max_tokens) {
+            Ok(j) => Ok(j),
+            Err(second) => Err(second.error.context("failed again on the retry")),
+        }
+    }
+
+    /// One request series: network errors, 5xx and 429 are retried
+    /// [`Server::max_retries`] times; a 4xx or a reply that does not parse
+    /// is an error at once. A failure says how [`Server::judge_pair`] may
+    /// retry it.
+    fn send(
+        &self,
+        prompt: &Prompt,
+        title: &str,
+        abstract_: &str,
+        max_tokens: u32,
+    ) -> std::result::Result<Judgement, RequestFailure> {
+        let fail = |error: anyhow::Error, retry| RequestFailure { error, retry };
+        let body = prompt.request_with(&self.model, title, abstract_, max_tokens);
+        let body = match serde_json::to_vec(&body) {
+            Ok(b) => b,
+            Err(e) => return Err(fail(e.into(), None)),
+        };
         let mut last = String::new();
         for attempt in 1..=self.max_retries {
             let mut req = self
@@ -294,8 +409,17 @@ impl Server {
             }
             match req.send() {
                 Ok(resp) if resp.status().is_success() => {
-                    let text = resp.text()?;
-                    return parse_reply(&text, &prompt.names);
+                    let text = match resp.text() {
+                        Ok(t) => t,
+                        // The body was lost in transit: as retryable as a
+                        // reset before the status line.
+                        Err(e) => return Err(fail(e.into(), Some(Retry::Resend))),
+                    };
+                    return parse_reply(&text, &prompt.names).map_err(|e| {
+                        let retry = (e.is::<Truncated>() && max_tokens < RETRY_MAX_TOKENS)
+                            .then_some(Retry::LargerBudget);
+                        fail(e, retry)
+                    });
                 }
                 Ok(resp)
                     if resp.status().is_server_error()
@@ -307,7 +431,10 @@ impl Server {
                     let status = resp.status();
                     let mut text = resp.text().unwrap_or_default();
                     text.truncate(text.floor_char_boundary(300));
-                    bail!("HTTP {status} from {}: {text}", self.url);
+                    return Err(fail(
+                        anyhow::anyhow!("HTTP {status} from {}: {text}", self.url),
+                        None,
+                    ));
                 }
                 Err(e) => last = e.to_string(),
             }
@@ -317,10 +444,48 @@ impl Server {
                 sleep(wait);
             }
         }
-        bail!(
-            "giving up after {} attempts; last error: {last}",
-            self.max_retries
-        )
+        Err(fail(
+            anyhow::anyhow!(
+                "giving up after {} attempts; last error: {last}",
+                self.max_retries
+            ),
+            Some(Retry::Resend),
+        ))
+    }
+}
+
+/// How [`Server::judge_pair`] may retry a failed request, if at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retry {
+    /// The reply was cut off at [`MAX_TOKENS`]: send again with
+    /// [`RETRY_MAX_TOKENS`].
+    LargerBudget,
+    /// The request failed in transit, or the server kept answering 5xx or
+    /// 429: send again unchanged.
+    Resend,
+}
+
+/// A failed request series and how it may be retried within the run.
+struct RequestFailure {
+    error: anyhow::Error,
+    retry: Option<Retry>,
+}
+
+/// The failed pairs a run may still retry; shared by its workers. See
+/// [`RUN_RETRY_CAP`].
+#[derive(Debug)]
+pub struct RetryBudget(std::sync::atomic::AtomicUsize);
+
+impl RetryBudget {
+    pub fn new(retries: usize) -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(retries))
+    }
+
+    /// Take one retry; false once the budget is used up.
+    fn take(&self) -> bool {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
     }
 }
 
@@ -484,12 +649,23 @@ const FLUSH_AFTER: Duration = Duration::from_secs(5);
 /// another judge holds are kept as well, until they are judged.
 const CHUNK_PAPERS: usize = 500;
 
+/// A pair whose request failed after its in-run retry, kept so the end of
+/// the run can name every unjudged pair without scrolling the log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedPair {
+    pub paper_id: String,
+    pub profile: String,
+    pub error: String,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct JudgeReport {
     pub strong: usize,
     pub weak: usize,
     pub none: usize,
     pub failed: usize,
+    /// One entry per failed pair, in the order the failures arrived.
+    pub failed_pairs: Vec<FailedPair>,
     /// Pairs whose paper is not in the database or has no abstract.
     pub missing: usize,
     pub stopped: bool,
@@ -519,8 +695,45 @@ pub struct JudgeReport {
 }
 
 impl JudgeReport {
+    /// Pairs the run sent at least one request for.
+    pub fn attempted(&self) -> usize {
+        self.strong + self.weak + self.none + self.failed
+    }
+
+    /// Pairs with a stored verdict.
+    pub fn judged(&self) -> usize {
+        self.strong + self.weak + self.none
+    }
+
+    /// Whether the failed pairs are a residue the run tolerates: at most
+    /// [`FAILED_PAIRS_MAX`] of them and at most [`FAILED_SHARE_MAX`] of
+    /// the pairs attempted. A run where every pair failed is never
+    /// tolerated: its failures are all of `attempted`, far over the share.
+    pub fn failures_tolerated(&self) -> bool {
+        self.failed <= FAILED_PAIRS_MAX
+            && self.failed as f64 <= FAILED_SHARE_MAX * self.attempted() as f64
+    }
+
+    /// The one-line summary `match judge` prints last, so the daily log's
+    /// tail says what happened: attempted, judged and failed counts
+    /// (AB-4027).
+    pub fn summary(&self) -> String {
+        format!(
+            "judge summary: {} attempted, {} judged ({} strong, {} weak, {} none), \
+             {} failed, {} not in the database",
+            self.attempted(),
+            self.judged(),
+            self.strong,
+            self.weak,
+            self.none,
+            self.failed,
+            self.missing
+        )
+    }
+
     /// The error `match judge` exits with, if any: a run stopped by failed
-    /// requests, requests that failed, or pairs another judge held.
+    /// requests, more failed requests than the run tolerates, or pairs
+    /// another judge held.
     pub fn error(&self, url: &str) -> Option<String> {
         let mut errors = Vec::new();
         if self.stopped {
@@ -529,8 +742,14 @@ impl JudgeReport {
                  last error: {}",
                 self.last_error.as_deref().unwrap_or_default()
             ));
-        } else if self.failed > 0 {
-            errors.push(format!("{} requests failed", self.failed));
+        } else if !self.failures_tolerated() {
+            errors.push(format!(
+                "{} of {} requests failed, more than the tolerated residue \
+                 ({FAILED_PAIRS_MAX} pairs and {}% of pairs attempted)",
+                self.failed,
+                self.attempted(),
+                FAILED_SHARE_MAX * 100.0
+            ));
         }
         if self.held > 0 {
             errors.push(format!(
@@ -698,6 +917,7 @@ pub fn run_judge(
             })
             .collect(),
         deferred: Vec::new(),
+        retry_budget: Arc::new(RetryBudget::new(RUN_RETRY_CAP)),
     };
     let mut left = plan.limit.unwrap_or(usize::MAX);
     let result = judge_scope(db, server, prompts, plan, &mut report, &mut run, &mut left);
@@ -859,7 +1079,7 @@ fn judge_scope(
 fn judge_run_status(report: &JudgeReport) -> &'static str {
     if report.stopped {
         "stopped"
-    } else if report.failed > 0 || report.held > 0 {
+    } else if !report.failures_tolerated() || report.held > 0 {
         "failed"
     } else {
         "ok"
@@ -1073,6 +1293,10 @@ struct Run {
     claim_prompts: Vec<ClaimPrompt>,
     /// Pairs another judge held when this run reached them.
     deferred: Vec<Job>,
+    /// The failed pairs the run may still retry (see [`RUN_RETRY_CAP`]).
+    /// In an `Arc` so the workers can hold it while the receive loop
+    /// borrows the rest of the run mutably.
+    retry_budget: Arc<RetryBudget>,
 }
 
 fn run_jobs(
@@ -1117,20 +1341,22 @@ fn receive(
     let mut oldest: Option<Instant> = None;
     let queue = Mutex::new(jobs.into_iter());
     let stop = AtomicBool::new(false);
+    let budget = run.retry_budget.clone();
     // Bounded, so after a stop at most `workers` finished results wait here
     // beyond the one each worker holds.
     let (tx, rx) = mpsc::sync_channel::<(Job, f64, Result<Judgement>)>(workers.max(1));
     std::thread::scope(|scope| -> Result<()> {
         for _ in 0..workers.max(1) {
             let tx = tx.clone();
-            let (queue, stop) = (&queue, &stop);
+            let (queue, stop, budget) = (&queue, &stop, &budget);
             scope.spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     let Some(job) = queue.lock().unwrap().next() else {
                         break;
                     };
                     let t = Instant::now();
-                    let result = server.judge(&prompts[job.prompt], &job.title, &job.abstract_);
+                    let result =
+                        server.judge_pair(&prompts[job.prompt], &job.title, &job.abstract_, budget);
                     if tx.send((job, t.elapsed().as_secs_f64(), result)).is_err() {
                         break;
                     }
@@ -1195,6 +1421,11 @@ fn receive(
                     run.consecutive += 1;
                     warn!(paper = %job.paper_id, profile = %p.profile, error = %error,
                           "judging failed");
+                    report.failed_pairs.push(FailedPair {
+                        paper_id: job.paper_id.to_string(),
+                        profile: p.profile.clone(),
+                        error: error.clone(),
+                    });
                     report.last_error = Some(error);
                     if run.consecutive >= MAX_CONSECUTIVE_FAILURES && !report.stopped {
                         warn!(
@@ -1895,6 +2126,199 @@ keywords = ["k"]
             .query_row("SELECT count(*) FROM judgements", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rows, 0, "failures are not recorded");
+    }
+
+    #[test]
+    fn a_max_tokens_cutoff_is_retried_once_with_a_larger_budget() {
+        // The first request is cut off at max_tokens; the retry, sent with
+        // the larger budget, succeeds, and the run exits 0.
+        let budgets = Arc::new(Mutex::new(Vec::new()));
+        let b2 = budgets.clone();
+        let (base, count) = serve(move |req| {
+            let mut b = b2.lock().unwrap();
+            b.push(req["max_tokens"].as_u64().unwrap());
+            if b.len() == 1 {
+                (200, completion(r#"{"mechanism":"m","verdi"#, "length"))
+            } else {
+                verdict("none")
+            }
+        });
+        let mut db = db_with_papers(&[("2612.35917", "Cut off once")]);
+        let prompts = [Prompt::new(&fixed_profile())];
+        let r = run_judge(&mut db, &server(&base), &prompts, &window()).unwrap();
+        assert_eq!((r.none, r.failed), (1, 0), "{r:?}");
+        assert_eq!(r.error(&base), None, "exits 0");
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *budgets.lock().unwrap(),
+            [u64::from(MAX_TOKENS), u64::from(RETRY_MAX_TOKENS)]
+        );
+    }
+
+    #[test]
+    fn a_transient_failure_is_resent_once() {
+        // Five 503s in a row: the request's own four attempts give up, the
+        // in-run resend eats the fifth and succeeds on its second attempt.
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = n.clone();
+        let (base, count) = serve(move |_| {
+            if n2.fetch_add(1, Ordering::SeqCst) < 5 {
+                (503, "busy".into())
+            } else {
+                verdict("none")
+            }
+        });
+        let mut db = db_with_papers(&[("2611.00001", "Flaky")]);
+        let prompts = [Prompt::new(&fixed_profile())];
+        let r = run_judge(&mut db, &server(&base), &prompts, &window()).unwrap();
+        assert_eq!((r.none, r.failed), (1, 0), "{r:?}");
+        assert_eq!(r.error(&base), None, "exits 0");
+        assert_eq!(count.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn a_tolerated_residue_lists_the_failed_pairs_and_exits_zero() {
+        // One pair of 1000 is cut off at max_tokens on the request and on
+        // its retry: within the residue (<= 5 pairs, <= 0.1%), so the run
+        // exits 0, names the pair, and its runs row is ok.
+        let (base, count) = serve(move |req| {
+            if title_of(req) == "Paper 0" {
+                (200, completion("cut", "length"))
+            } else {
+                verdict("none")
+            }
+        });
+        let titles: Vec<(String, String)> = (0..1000)
+            .map(|i| (format!("2611.{i:05}"), format!("Paper {i}")))
+            .collect();
+        let refs: Vec<(&str, &str)> = titles
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let mut db = db_with_papers(&refs);
+        let prompts = [Prompt::new(&fixed_profile())];
+        let r = run_judge(&mut db, &server(&base), &prompts, &window()).unwrap();
+        assert_eq!((r.none, r.failed, r.stopped), (999, 1, false), "{r:?}");
+        assert_eq!(r.error(&base), None, "exits 0");
+        assert_eq!(count.load(Ordering::SeqCst), 1001, "one retry");
+        assert_eq!(r.failed_pairs.len(), 1);
+        let f = &r.failed_pairs[0];
+        assert_eq!(
+            (f.paper_id.as_str(), f.profile.as_str()),
+            ("2611.00000", "fixed")
+        );
+        assert!(
+            f.error.contains("the reply was cut off at max_tokens"),
+            "{}",
+            f.error
+        );
+        assert!(f.error.contains("failed again on the retry"), "{}", f.error);
+        let status: String = db
+            .conn
+            .query_row("SELECT status FROM runs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(status, "ok");
+    }
+
+    #[test]
+    fn failures_above_the_residue_threshold_exit_one() {
+        // 6 of 18 pairs get a 400 (never retried), spread out so the run
+        // is not stopped; 6 is above FAILED_PAIRS_MAX, so the run exits 1.
+        let (base, _) = serve(|req| {
+            let i: usize = title_of(req).trim_start_matches("Paper ").parse().unwrap();
+            if i.is_multiple_of(3) {
+                (400, "bad request".into())
+            } else {
+                verdict("none")
+            }
+        });
+        let titles: Vec<(String, String)> = (0..18)
+            .map(|i| (format!("2611.{i:05}"), format!("Paper {i}")))
+            .collect();
+        let refs: Vec<(&str, &str)> = titles
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let mut db = db_with_papers(&refs);
+        let mut plan = window();
+        plan.jobs = 1;
+        let prompts = [Prompt::new(&fixed_profile())];
+        let r = run_judge(&mut db, &server(&base), &prompts, &plan).unwrap();
+        assert_eq!((r.none, r.failed, r.stopped), (12, 6, false), "{r:?}");
+        let e = r.error(&base).expect("exits 1");
+        assert!(e.contains("6 of 18 requests failed"), "{e}");
+        let status: String = db
+            .conn
+            .query_row("SELECT status FROM runs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(status, "failed");
+    }
+
+    #[test]
+    fn the_tolerated_residue_is_both_few_pairs_and_a_small_share() {
+        let mk = |failed: usize, none: usize| JudgeReport {
+            failed,
+            none,
+            ..Default::default()
+        };
+        assert_eq!(mk(0, 10).error("u"), None);
+        let e = mk(1, 10).error("u").expect("1 of 11 is above 0.1%");
+        assert!(e.contains("1 of 11 requests failed"), "{e}");
+        assert_eq!(mk(5, 9995).error("u"), None, "5 of 10,000 is tolerated");
+        assert!(mk(6, 9994).error("u").is_some(), "6 pairs is above the cap");
+        assert!(mk(2, 0).error("u").is_some(), "every pair failed");
+    }
+
+    #[test]
+    fn the_retry_budget_caps_in_run_retries() {
+        // Every second pair is always cut off: the first RUN_RETRY_CAP of
+        // them are retried (two requests each), the rest fail at once.
+        let (base, count) = serve(|req| {
+            let i: usize = title_of(req).trim_start_matches("Paper ").parse().unwrap();
+            if i.is_multiple_of(2) {
+                (200, completion("cut", "length"))
+            } else {
+                verdict("none")
+            }
+        });
+        let n = 2 * (RUN_RETRY_CAP + 5);
+        let titles: Vec<(String, String)> = (0..n)
+            .map(|i| (format!("2611.{i:05}"), format!("Paper {i}")))
+            .collect();
+        let refs: Vec<(&str, &str)> = titles
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let mut db = db_with_papers(&refs);
+        let mut plan = window();
+        plan.jobs = 1;
+        let prompts = [Prompt::new(&fixed_profile())];
+        let r = run_judge(&mut db, &server(&base), &prompts, &plan).unwrap();
+        assert_eq!((r.failed, r.stopped), (n / 2, false), "{r:?}");
+        assert_eq!(count.load(Ordering::SeqCst), n + RUN_RETRY_CAP);
+        let unretried = r
+            .failed_pairs
+            .iter()
+            .filter(|f| f.error.contains("retries are used up"))
+            .count();
+        assert_eq!(unretried, n / 2 - RUN_RETRY_CAP);
+    }
+
+    #[test]
+    fn the_summary_line_counts_attempted_judged_and_failed() {
+        let r = JudgeReport {
+            strong: 1,
+            weak: 2,
+            none: 3,
+            failed: 1,
+            missing: 4,
+            ..Default::default()
+        };
+        assert_eq!(
+            r.summary(),
+            "judge summary: 7 attempted, 6 judged (1 strong, 2 weak, 3 none), \
+             1 failed, 4 not in the database"
+        );
     }
 
     #[test]

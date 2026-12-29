@@ -469,9 +469,18 @@ model, or an edited profile (summary, problem, implementation, exclusion or
 criteria text; keywords are not in the prompt), gets its own rows and leaves the
 earlier ones in place. A request is retried on a network error, 5xx or 429; a
 reply that does not parse, or that names something not in the profile,
-counts as failed and is not stored. A run stops after 10 consecutive failures
-and prints the last error. `--jobs` (default 1) sets how many requests are in
-flight. If `RESEARCHER_LLM_TOKEN` is set and not blank, each request carries
+counts as failed and is not stored. A failed pair is sent once more within
+the run: after a reply cut off at `max_tokens` with a larger reply budget,
+and after a request that failed in transit (or kept answering 5xx or 429
+past its retries) unchanged — at most 20 such retries per run, so a
+systemic failure (the gateway down) still fails fast. A run stops after 10
+consecutive failures and prints the last error. At the end it prints each
+pair still failed and a summary line with the pairs attempted, judged and
+failed; it exits 0 when the failed pairs are at most 5 and at most 0.1% of
+the pairs attempted — such a residue is retried by the next day's window —
+and exits 1 above that, or when every pair failed. `--jobs` (default 1)
+sets how many requests are in flight. If `RESEARCHER_LLM_TOKEN` is set and
+not blank, each request carries
 its trimmed value as `Authorization: Bearer <token>`, which the inference
 gateway requires; otherwise an instance's `[judge] token_file` supplies
 it. At the start the run logs how many pairs it has to judge,

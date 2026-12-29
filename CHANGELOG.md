@@ -7,6 +7,19 @@ package when that version is new.
 
 ## Unreleased
 
+- researcher: one failed judge request out of thousands no longer fails
+  the daily run (AB-4027). On 2026-12-28 the run judged 18,404 of 18,405
+  pairs over 6h53m, one reply was cut off at max_tokens, `match judge`
+  exited 1, and the unit showed failed. A failed request is now sent once
+  more within the run — after a max_tokens cutoff with a larger reply
+  budget, after a transport failure or persistent 5xx/429 unchanged — at
+  most 20 retries per run, so a gateway outage still fails fast. The run
+  exits 0 when the pairs still failed are at most 5 and at most 0.1% of
+  the pairs attempted (the next day's window retries them), listing each
+  failed pair id and reason at the end; it exits 1 above that, or when
+  every pair failed. The run's last line is now a summary with attempted,
+  judged and failed counts, so the next incident is diagnosable from the
+  daily log's tail.
 - autobahn-client: a scope-refused interrupted-repeat group dispatch no
   longer erases the group's `stopped` marker (AB-3772). A repeated
   `dispatch(task, workers, ...)` with identical arguments cleared the stop
