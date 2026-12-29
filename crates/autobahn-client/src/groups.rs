@@ -166,7 +166,7 @@ pub struct GroupFile {
     #[serde(default)]
     pub created_at_ms: u64,
     /// Why the resume pass no longer dispatches this group; cleared by the
-    /// lead's `dispatch(task, group)`.
+    /// lead's next dispatch of the group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped: Option<GroupError>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1241,9 +1241,11 @@ impl Dispatcher {
         if let Some(why) = self.scope_refusal(worker) {
             bail!("slot {slot} ({worker}): {why}");
         }
-        // The lead's `dispatch(task, group)` clears the resume pass's stop
-        // here, after the scope check and not before it (AB-3659): a
-        // refused slot dispatch leaves a genuine stop marker in place.
+        // The lead's `dispatch(task, group)`, or a repeated
+        // `dispatch(task, workers, ...)`, clears the resume pass's stop
+        // here, after the scope check and not before it (AB-3659,
+        // AB-3772): a refused slot dispatch leaves a genuine stop marker in
+        // place.
         if clear_stop {
             update(&layout, group, |g| g.stopped = None).await?;
         }

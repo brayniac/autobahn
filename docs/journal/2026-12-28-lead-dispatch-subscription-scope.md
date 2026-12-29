@@ -164,11 +164,16 @@ gets `clear_stop: false`).
 
 The same review noted that `dispatch_next`'s already-running early return
 clears `stopped` with no scope check. Judged in the code and left as is: it
-needs a cross-client race (a slot claimed on the server and a job of the
-group still running locally), `dispatch_slot` has had the same exposure
-since AB-3659, and no slot is being started there, so there is no one
-worker to scope-check — sharing the fix needs its own design. Reopen if a
-lead's repeat is seen erasing a stop through that return in practice.
+needs a cross-client race (a stop recorded while a job of the group is
+running), `dispatch_slot` had the same exposure before AB-3659 and keeps
+it, and no slot is being started there, so there is no one worker to
+scope-check — sharing the fix needs its own design. Reopen if a lead's
+repeat is seen erasing a stop through that return in practice.
+
+The review of AB-3772 found the same clear before the check in `add_slots`,
+which checks only the workers being added while `dispatch_next` can start an
+older slot. AB-3982 has that fix, and the missing test that an allowed repeat
+clears the stop.
 
 ## Vendor terms (checked 2026-12-28)
 
