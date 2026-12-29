@@ -17,13 +17,13 @@
 //! - `ready_dispatch`: the newest lead handoff doc's "Next dispatches"
 //!   section names a task that is `ready`, not proposed, held by no one and
 //!   in no running attempt group.
-//! - `ready_aged`: a task that is `ready`, not proposed, held by no one and
-//!   in no running attempt group, not labelled `needs-owner`, last updated
-//!   at least the caller's `ready_aged_minutes` ago; a task also named in
-//!   "Next dispatches" is reported under both kinds; only when the caller
-//!   passes that threshold (AB-3694). Work filed outside a lead session is otherwise never
-//!   demand, and an unattended lead's "Next dispatches" cannot name work
-//!   filed after it suspended.
+//! - `ready_aged`: a task that is `ready`, not proposed, held by no one and in
+//!   no running attempt group, not labelled `needs-owner`, last updated at
+//!   least the caller's `ready_aged_minutes` ago; a task also named in "Next
+//!   dispatches" is reported under both kinds; only when the caller passes that
+//!   threshold (AB-3694). Work filed outside a lead session is otherwise never
+//!   demand, and an unattended lead's "Next dispatches" cannot name work filed
+//!   after it suspended.
 //! - `research_flag`: an open research flag, only when the caller asks with
 //!   `research_inbox`.
 //! - `owner_answered`: an owner question (`ask_owner`) that is answered and

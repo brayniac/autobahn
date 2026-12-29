@@ -48,13 +48,13 @@ stays on the may-not list.
   threshold. The MCP args (`LeadDemandArgs` flattens
   `LeadDemandQuery`) and `GET /api/lead_demand?ready_aged_minutes=N`
   (`api.rs`) take it; the MCP description in `mcp.rs` lists it.
-- Client: `[leads.projects.<KEY>] ready_aged = false` and
-  `ready_aged_minutes` (default 45, `DEFAULT_LEAD_READY_AGED_MINUTES`) in
-  `config.rs`, where `Config::check_leads` refuses a `ready_aged_minutes`
-  outside 1 to 43200 when the file is loaded (the server would refuse every
-  `lead_demand` call for the project, so no lead would start); `leads::server::DemandAsk` carries both opt-ins, built by
-  `DemandAsk::of`, and `LeadServer::demand` takes it in place of the
-  `research_inbox` bool. The loop (`leads/mod.rs`) and `leads check`
+- Client: `[leads.projects.<KEY>] ready_aged = false` and `ready_aged_minutes`
+  (default 45, `DEFAULT_LEAD_READY_AGED_MINUTES`) in `config.rs`, where
+  `Config::check_leads` refuses a `ready_aged_minutes` outside 1 to 43200 when
+  the file is loaded (the server would refuse every `lead_demand` call for the
+  project, so no lead would start); `leads::server::DemandAsk` carries both
+  opt-ins, built by `DemandAsk::of`, and `LeadServer::demand` takes it in place
+  of the `research_inbox` bool. The loop (`leads/mod.rs`) and `leads check`
   (`leads/cli.rs`) pass it. `ready_aged_minutes` is sent only when set.
 - Docs: `docs/design.md` "Lead demand" (call forms, table row, a note with
   the incident, decision, ruled-out options and reopen condition) and the
@@ -83,8 +83,11 @@ and against AB-3981's filter
 `leads::tests::a_task_aging_past_the_threshold_while_a_lead_runs_starts_one_more_lead`
 (one more lead after the clean end, and only one, though the task stays
 ready and is listed again) and
-`leads::tests::a_task_aged_before_the_launch_starts_no_lead_after_its_clean_end`. The proposed and lease conditions were each removed from the
-SQL once and a test failed each time. Verification:
+`leads::tests::a_task_aged_before_the_launch_starts_no_lead_after_its_clean_end`.
+The proposed and lease conditions were each removed from the SQL once and
+a test failed each time. In `effective_reasons`, filtering `ready_aged`
+against the end (as `ready_dispatch`) failed the first client test, and
+exempting it from the filter failed both. Verification:
 `cargo test --locked --workspace`.
 
 ## Decisions

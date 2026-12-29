@@ -1980,44 +1980,41 @@ Notes on the reasons:
   slots run under the group.
 - `ready_aged` (AB-3694): the rule for work filed outside a lead session.
   `ready_dispatch` reads only the newest lead handoff. On the first day of
-  full-auto an attended session filed four ready tasks in the 20 minutes
-  before an unattended lead suspended, which its handoff did not name, and
-  a fifth after the suspend, which no handoff could name; none made
-  demand, and the leads service idled for about 2.5 hours until the
-  handoff was edited by hand. The owner chose this reason on 2026-12-28
-  (question AB-3694#q1, option 1). It is opt-in per project: autobahn-client passes
-  `ready_aged_minutes` only for a project with `ready_aged = true` in
-  `[leads.projects]` (threshold `ready_aged_minutes`, default 45), as
-  `research_inbox` gates `research_flag`. Demand says only that there is
-  work: the launched lead triages it. The owner decided on 2026-12-29
-  (AB-3694#q2) that in such a project an unattended lead may dispatch an
-  aged ready task its triage finds fit although no handoff names it, and
-  otherwise asks the owner or moves the task to `backlog`, saying in its
-  handoff what it did with each (lead-resume's
-  `references/unattended.md`, "Ready-aged tasks"); without the opt-in a
-  lead still may not start a new line of work. A task labelled
-  `needs-owner` waits on the owner, not a lead, and is not one. A task
-  named in "Next dispatches" is reported under both kinds, because the
-  client filters them against different times after a clean end (see
-  "Lead sessions in tmux"): reported only as `ready_dispatch`, dated from a
-  doc written before the release, it would never start a lead. A
-  proposed task (a research flag included) is never one, so flags still
-  wake a lead only through `research_inbox`; a task under a live lease (a
-  dispatched job) or in a running group is covered by that job. `since` is the moment the
-  task crossed the threshold, so the client's `start_after_minutes` counts
-  from there. A lead does not move it, so a task that a lead was started
-  for and left `ready` is not demand again until it is updated, and one
-  that crosses the threshold while a lead runs starts one more lead after
-  that lead's clean end, and only one. A backlog task a lead promotes to
-  `ready` becomes demand one threshold after the promotion, so grooming
-  can start a later lead; the five promotions per session,
-  `min_gap_minutes` and `max_sessions_per_day` bound it. Ruled out with
-  it: a rule for what the suspending lead puts in "Next dispatches" (it
-  cannot see work filed after the suspend, as the fifth task was) and a convention that the attended session edits the
-  handoff (manual; the failure was forgetting it). Reopen if `ready_aged`
-  causes launch churn on a project with a deliberately parked backlog
-  despite the opt-in; parking such work in `backlog` rather than `ready`
-  keeps it out.
+  full-auto an attended session filed four ready tasks in the 20 minutes before
+  an unattended lead suspended, which its handoff did not name, and a fifth
+  after the suspend, which no handoff could name; none made demand, and the
+  leads service idled for about 2.5 hours until the handoff was edited by hand.
+  The owner chose this reason on 2026-12-28 (question AB-3694#q1, option 1). It
+  is opt-in per project: autobahn-client passes `ready_aged_minutes` only for a
+  project with `ready_aged = true` in `[leads.projects]` (threshold
+  `ready_aged_minutes`, default 45), as `research_inbox` gates `research_flag`.
+  Demand says only that there is work: the launched lead triages it. The owner
+  decided on 2026-12-29 (AB-3694#q2) that in such a project an unattended lead
+  may dispatch an aged ready task its triage finds fit although no handoff names
+  it, and otherwise asks the owner or moves the task to `backlog`, saying in its
+  handoff what it did with each (lead-resume's `references/unattended.md`,
+  "Ready-aged tasks"); without the opt-in a lead still may not start a new line
+  of work. A task labelled `needs-owner` waits on the owner, not a lead, and is
+  not one. A task named in "Next dispatches" is reported under both kinds,
+  because the client filters them against different times after a clean end (see
+  "Lead sessions in tmux"): reported only as `ready_dispatch`, dated from a doc
+  written before the release, it would never start a lead. A proposed task (a
+  research flag included) is never one, so flags still wake a lead only through
+  `research_inbox`; a task under a live lease (a dispatched job) or in a running
+  group is covered by that job. `since` is the moment the task crossed the
+  threshold, so the client's `start_after_minutes` counts from there. A lead
+  does not move it, so a task that a lead was started for and left `ready` is
+  not demand again until it is updated, and one that crosses the threshold while
+  a lead runs starts one more lead after that lead's clean end, and only one. A
+  backlog task a lead promotes to `ready` becomes demand one threshold after the
+  promotion, so grooming can start a later lead; the five promotions per
+  session, `min_gap_minutes` and `max_sessions_per_day` bound it. Ruled out with
+  it: a rule for what the suspending lead puts in "Next dispatches" (it cannot
+  see work filed after the suspend, as the fifth task was) and a convention that
+  the attended session edits the handoff (manual; the failure was forgetting
+  it). Reopen if `ready_aged` causes launch churn on a project with a
+  deliberately parked backlog despite the opt-in; parking such work in `backlog`
+  rather than `ready` keeps it out.
 - `experiment_returned`: the server has no connection to SystemsLab, so the
   caller passes the experiments it has seen finish as `{id, finished_at}`
   (over HTTP, `finished=<id>@<RFC 3339 time>` comma-separated), at most
@@ -2144,15 +2141,15 @@ one person cannot launch under another's client. Checked twice:
 Each pass of the background loop runs `check_lead_alerts` with
 `--no-lead-alert-minutes` (`AUTOBAHN_NO_LEAD_ALERT_MINUTES`, default 30,
 1-10080). For each active, unmerged project with `lead.enabled` whose
-`lead_demand` is `needed`, with no lead lease or reservation held and no
-capable client alive, it raises an alert once that has lasted the
-threshold. `lead_demand` is read as an in-memory admin, without
-`research_inbox`, `ready_aged_minutes` or `finished_experiments`, so
-research flags, aged ready tasks and returned experiments do not count. The threshold counts from the latest of: the
-oldest reason's `since`, the last moment a capable client was alive (its
-`last_seen` plus 5 minutes), and the last lead session's end (`last_end`).
-The server keeps no timer of its own, so a restart does not reset the
-count.
+`lead_demand` is `needed`, with no lead lease or reservation held and no capable
+client alive, it raises an alert once that has lasted the threshold.
+`lead_demand` is read as an in-memory admin, without `research_inbox`,
+`ready_aged_minutes` or `finished_experiments`, so research flags, aged ready
+tasks and returned experiments do not count. The threshold counts from the
+latest of: the oldest reason's `since`, the last moment a capable client was
+alive (its `last_seen` plus 5 minutes), and the last lead session's end
+(`last_end`). The server keeps no timer of its own, so a restart does not reset
+the count.
 
 An alert is a row in `lead_alerts`, at most one open per project, with a
 text such as "no client can lead AB: needs os:macos; capable clients: none

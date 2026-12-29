@@ -41,13 +41,13 @@ parks the rest with their gate named.
   checked again does not count) and three gate questions per session; never
   a `proposed` task; an undecidable gate goes to the owner instead. The tool
   table gains `log_progress`.
-- `plugins/autobahn-skills/skills/lead-resume/references/unattended.md`:
-  a "Grooming the backlog" section — same checklist, cap and proposed
-  exclusion; an ambiguous gate gets an `ask_owner` question instead of a
-  promotion; promoting is not dispatching, so a promoted task still rides
-  the handoff (in a project with `ready_aged = true` it also becomes demand
-  one threshold after the promotion since AB-3694; see Decisions). The may list names grooming so it does not read as a new
-  line of work.
+- `plugins/autobahn-skills/skills/lead-resume/references/unattended.md`: a
+  "Grooming the backlog" section — same checklist, cap and proposed exclusion;
+  an ambiguous gate gets an `ask_owner` question instead of a promotion;
+  promoting is not dispatching, so a promoted task still rides the handoff (in a
+  project with `ready_aged = true` it also becomes demand one threshold after
+  the promotion since AB-3694; see Decisions). The may list names grooming so it
+  does not read as a new line of work.
 - `plugins/autobahn-skills/skills/lead-suspend/SKILL.md`: the handoff doc
   template gains "## Backlog, gated" (task, gate, what was checked;
   carried forward while gated or undecided), and "Next dispatches, in
