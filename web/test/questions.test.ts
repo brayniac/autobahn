@@ -428,7 +428,8 @@ describe("Web sign-in (AB-3948)", () => {
   it("the inbox deletes a stored token when sign-in is on", () => {
     const data = (auth: InboxData["auth"]): InboxData => ({
       questions: [],
-      unstructured: [],
+      waiting: [],
+      needs_conversion: 0,
       items: [],
       flags: [],
       notifications: [],
@@ -465,7 +466,8 @@ describe("Web sign-in (AB-3948)", () => {
     const reload = vi.fn();
     const data: InboxData = {
       questions: [Q],
-      unstructured: [],
+      waiting: [],
+      needs_conversion: 0,
       items: [],
       flags: [],
       notifications: [],
@@ -503,7 +505,8 @@ describe("Web sign-in (AB-3948)", () => {
     const { container } = render(Inbox, {
       data: {
         questions: [],
-        unstructured: [],
+        waiting: [],
+        needs_conversion: 0,
         items: [],
         flags: [],
         notifications: [],
