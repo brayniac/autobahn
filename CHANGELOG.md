@@ -7,6 +7,12 @@ package when that version is new.
 
 ## Unreleased
 
+- The web lead status page says when `lead.enabled = false` suppresses
+  demand (AB-3756). Such a project showed "quiet" beside nonzero demand
+  counts, with nothing naming the setting; its row now reads
+  "Off: lead.enabled = false" beside the counts, and sorts after expired
+  leases and before quiet projects. `/inbox.json`'s lead rows gain the
+  `off` status. A disabled project with no demand still reads "quiet".
 - A client-start or service pass no longer leaves a done role job's token
   files and tokens until the next pass when the job's `supervisor.lock` is
   held for a moment. The pass's own earlier steps take that lock, and a child
