@@ -10,14 +10,21 @@ package when that version is new.
 - Ready work filed outside a lead session can wake a lead (AB-3694).
   `lead_demand` takes `ready_aged_minutes` (1 to 43200) and then returns a
   `ready_aged` reason for each task that is ready, not proposed, held by no
-  one, in no running attempt group and not already a `ready_dispatch`,
-  untouched for that long; `since` is when it crossed. A project opts in
-  with `ready_aged = true` in client.toml's `[leads.projects.<KEY>]`, with
-  `ready_aged_minutes` defaulting to 45. A client.toml with either key is
-  refused by older clients; an older server ignores the parameter and
-  returns no such reason. autobahn-skills goes to 0.4.22: the unattended
-  lead's rules say a `ready_aged` task is work to triage, not a dispatch
-  order.
+  one, in no running attempt group and not labelled `needs-owner`,
+  untouched for that long; `since` is when it crossed. A task also named
+  in the lead handoff's Next dispatches is reported under both kinds. A
+  project opts in with `ready_aged = true` in client.toml's
+  `[leads.projects.<KEY>]`, with `ready_aged_minutes` defaulting to 45; a
+  value outside 1 to 43200 is refused when client.toml is loaded. A task
+  that crosses the threshold while a lead runs starts one more lead after
+  that lead's clean end; one a lead was started for and left is not demand
+  again until it is updated. A client.toml with either key is refused by
+  older clients; an older server ignores the parameter and returns no such
+  reason. autobahn-skills goes to 0.4.27: in an opted-in project an
+  unattended lead may dispatch an aged ready task its triage finds fit,
+  although no handoff names it, and otherwise asks the owner or moves the
+  task to `backlog`, saying in its handoff ("Ready-aged") what it did with
+  each.
 - autobahn-client: adding slots to a group no longer erases its `stopped`
   marker before the scope check (AB-3982). `add_slots` cleared the stop once
   the server had the slots, then started the group's lowest planned slot,

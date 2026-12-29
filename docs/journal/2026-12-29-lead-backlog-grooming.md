@@ -45,7 +45,8 @@ parks the rest with their gate named.
   a "Grooming the backlog" section — same checklist, cap and proposed
   exclusion; an ambiguous gate gets an `ask_owner` question instead of a
   promotion; promoting is not dispatching, so a promoted task still rides
-  the handoff. The may list names grooming so it does not read as a new
+  the handoff (in a project with `ready_aged = true` it also becomes demand
+  one threshold after the promotion since AB-3694; see Decisions). The may list names grooming so it does not read as a new
   line of work.
 - `plugins/autobahn-skills/skills/lead-suspend/SKILL.md`: the handoff doc
   template gains "## Backlog, gated" (task, gate, what was checked;
@@ -71,7 +72,12 @@ parks the rest with their gate named.
   reasons older than the session's launch (`effective_reasons`,
   `crates/autobahn-client/src/leads/decide.rs`), so they do not start a
   lead. The next lead, started for any other reason, dispatches them.
-  AB-3694 is meant to close this.
+  AB-3694 changed this for a project with `ready_aged = true` in
+  client.toml: a promoted task becomes `ready_aged` demand one threshold
+  (`ready_aged_minutes`, default 45) after the promotion, which a lead's
+  handoff does not move, so a promotion can start a later lead. The five
+  promotions per session, `min_gap_minutes` and `max_sessions_per_day`
+  bound it. Without the opt-in a promotion still starts no lead.
 - **A cap of five promotions per session.** A large backlog is groomed
   incrementally, and a runaway pass cannot flood `ready` (the cap is the
   task's "say 5").
@@ -94,9 +100,10 @@ parks the rest with their gate named.
 
 ## Left to do
 
-- AB-3694 (ready-aged demand) is tracked separately. Until it lands, a
-  promotion does not start a lead; the next lead dispatches it from the
-  handoff.
+- AB-3694 (ready-aged demand) landed separately: in a project with
+  `ready_aged = true` a promotion starts a later lead one threshold after
+  it (see Decisions); in any other project a promotion does not start a
+  lead, and the next lead dispatches it from the handoff.
 
 ## Verification
 

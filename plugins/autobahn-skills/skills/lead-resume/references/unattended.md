@@ -93,12 +93,9 @@ reason only to such a call), groom the backlog as above (promote ungated
 `backlog` tasks to `ready`, capped at five per session), file tasks, ask
 owner questions, and write docs and the lead handoff.
 
-A lead may be launched for `ready_aged` (AB-3694): a project with
-`ready_aged = true` in `[leads.projects]` counts a ready task no one holds,
-untouched for `ready_aged_minutes` (default 45), as demand, so work filed
-outside a lead session is not left waiting. Such a task is not a dispatch
-order: triage it as any ready task, and leave it if it is not yours to
-take.
+In a project with `ready_aged = true` it may also dispatch the ready tasks
+its triage finds fit to dispatch, although no handoff names them (see
+"Ready-aged tasks").
 
 It may not:
 
@@ -114,9 +111,46 @@ It may not:
   memory rules;
 - answer its own owner questions, or mark one applied without an answer;
 - start a new line of work: dispatch a task not named in the handoff or
-  filed by its own review;
+  filed by its own review, except a `ready_aged` task its triage finds fit
+  in a project with `ready_aged = true`;
 - act outward beyond PRs on the project's own repository (no email, chat
   or other repositories).
+
+## Ready-aged tasks
+
+A project with `ready_aged = true` in client.toml's
+`[leads.projects.<KEY>]` counts a ready task as demand once it has gone
+untouched for `ready_aged_minutes` (default 45), so work filed outside a
+lead session starts a lead (AB-3694). The reason says there is work, not
+"dispatch exactly this": triage each one.
+
+At resume, read `ready_aged` and `ready_aged_minutes` for the project from
+client.toml (`$AUTOBAHN_CONFIG`, else
+`$XDG_CONFIG_HOME/autobahn/client.toml`, else
+`~/.config/autobahn/client.toml`). When `ready_aged` is true, pass
+`ready_aged_minutes` (45 when unset) to the `lead_demand` call of
+"Merging". Each `ready_aged` reason names a task that is
+ready, not proposed, held by no one, in no running attempt group and not
+labelled `needs-owner`. Check, citing what you read:
+
+- the body is self-sufficient: a worker with no context can do it;
+- the acceptance criteria name a test command;
+- nothing gates it (the gate checklist of "Grooming the backlog");
+- no other session or group has it: `get_task` shows no live lease, and
+  `list_groups` no open group for it.
+
+Then do one of three things with each:
+
+- **dispatch** it, when every check holds, within the worker budget, as
+  `lead-resume` step 5 dispatches;
+- **ask** the owner with `ask_owner`, when what it needs is the owner's
+  call;
+- **move it to `backlog`** with `update_task` and a `log_progress` note
+  saying why, when it is not workable now.
+
+The suspend handoff lists each `ready_aged` task under "Ready-aged" with
+what this session did with it and why. A task a lead was started for and
+left `ready` is not demand again until it is updated.
 
 ## When to stop
 
