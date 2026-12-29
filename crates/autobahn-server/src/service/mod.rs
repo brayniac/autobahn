@@ -34,6 +34,7 @@ mod workstreams;
 
 pub use attention::{
     ATTENTION_KINDS, AttentionItem, CatchUp, CatchUpEvent, CatchUpQuery, HandoffSummary, Holding,
+    LEAD_HANDLED_KINDS,
 };
 pub use auth::{ActorSettings, LAST_USED_INTERVAL_MS, TokenInfo};
 pub use docs::{DocScope, KnowledgeQuery};
