@@ -13666,7 +13666,9 @@ design text below:
 - The refusals that stop the pass are: a missing `env` name, token or gateway
   setting, a changed task text, no remote with the group's URL, and a task
   that has a job outside the group. Any other error is recorded in the group
-  file and the next pass tries again. `dispatch(task, group)` clears the stop.
+  file and the next pass tries again. A lead's `dispatch(task, group)`, a
+  repeat of the group's dispatch, or a dispatch that adds slots clears the
+  stop, once the slot it starts passes the scope check.
 - The pass skips a group whose next slot has a start failure. An error in
   `prepare` after the claim leaves one too, so the lead dispatches that slot.
 - `dispatch` (a first call, a repeated call with the same arguments, or
