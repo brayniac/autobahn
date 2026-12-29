@@ -50,7 +50,8 @@ Docs: docs/design.md "The automatic-work budget", README.md, CHANGELOG.md.
 Verification: `cargo test --locked -p autobahn-client` passed on Linux
 (498 unit tests, the integration suites). The macOS function was compiled
 on its own in a scratch crate on Linux (no Darwin target installed). It
-first ran on a Mac under AB-3737; see "Checked on the MacBook".
+was first observed running on a Mac under AB-3737; see "Checked on the
+MacBook 2026-12-29 (AB-3737)".
 
 ## Decisions
 
@@ -68,7 +69,9 @@ first ran on a Mac under AB-3737; see "Checked on the MacBook".
   in the installed binary (a search of the bundled script found the
   `find-generic-password` call and the `Claude Code-device-keys` service,
   not the credentials name's construction). AB-3737 checked the rule on a
-  Mac on 2026-12-29 and it holds; see "Checked on the MacBook".
+  Mac on 2026-12-29: the suffixed name held for one `CLAUDE_CONFIG_DIR`
+  profile, and the unsuffixed default is inferred from the item names.
+  See "Checked on the MacBook 2026-12-29 (AB-3737)".
   A configured `credentials` file names its profile by its directory; a
   file in `~/.claude` is the default profile. Reopen if the macOS client's
   `leads check` reports "the macOS keychain has no item": list the names
@@ -108,29 +111,36 @@ first ran on a Mac under AB-3737; see "Checked on the MacBook".
   over-budget one warns, and the lead was launched under a known budget;
   making the two differ was not asked for.
 
-## Checked on the MacBook
+## Checked on the MacBook 2026-12-29 (AB-3737)
 
-AB-3737, 2026-12-29, macOS 27.3 on aarch64, a client built from main
-after 7e72d591 merged, Claude Code 2.1.358.
+macOS 27.3 on aarch64, Claude Code 2.1.358 (`claude --version`). The
+installed client was built 2026-12-28 17:34 PST, five minutes after
+7e72d591 merged, and contains that commit's `first-run prompts` string.
+The client service was started from it at 17:34:39 PST. client.toml has
+no `keychain_service` and no `credentials` key.
 
 - Measured, one run: `autobahn-client leads check` with
   `CLAUDE_CONFIG_DIR=/Users/brian/.claude-brian` printed a weekly usage
   figure and ended the budget line `read with the token from the macOS
   keychain item "Claude Code-credentials-86710591"`. So `macos_keychain`
-  compiles and runs on Darwin. No `keychain_service` is set.
+  compiles and runs on Darwin.
 - Measured: `86710591` is the first 8 hex digits of the SHA-256 of the
   exact string `/Users/brian/.claude-brian`. The same string with a
   trailing `/` gives `01b7b171`, which no item has.
 - Measured: `security dump-keychain` without `-d` lists nine services
   starting `Claude Code`: `Claude Code-credentials`, seven
   `Claude Code-credentials-<8 hex>`, and `Claude Code-write-check`. Six
-  of the seven suffixes are the hashes of profile directories that exist
-  on the machine, among them `/Users/brian/.claude` (`dd7710dc`).
+  of the seven suffixes are the hashes of the paths of profile
+  directories in the owner's home, among them `/Users/brian/.claude`
+  (`dd7710dc`); the seventh (`f3bd2bea`) matches none of the eight paths
+  tried.
 - Inferred from those names: the default profile is unsuffixed when
   `CLAUDE_CONFIG_DIR` is unset, and suffixed like any other when the
-  variable is set to `~/.claude`. `keychain_service()` does the same: it
-  hashes whatever non-empty `CLAUDE_CONFIG_DIR` holds. Which session
-  wrote each item was not observed.
+  variable holds the default directory's absolute path.
+  `keychain_service()` does the same when `credentials` is unset: it
+  hashes whatever non-empty `CLAUDE_CONFIG_DIR` holds. With `credentials`
+  set to a file in `~/.claude` it looks up the unsuffixed name, whatever
+  the variable holds. Which session wrote each item was not observed.
 
 ## Left to do
 

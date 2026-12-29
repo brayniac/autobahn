@@ -9327,9 +9327,10 @@ Code-credentials` for the default profile and, for a `CLAUDE_CONFIG_DIR`
 profile, the same with `-` and the first 8 hex digits of the SHA-256 of
 the profile directory appended (the directory of a configured
 `credentials` file, else `CLAUDE_CONFIG_DIR`); `keychain_service`
-overrides it. The rule was not checked against a Mac's keychain when it
-was written; `security dump-keychain` (without `-d`, which prints no
-secrets) lists the names. Off macOS a missing file is an error and the
+overrides it. The rule was checked on a Mac for one `CLAUDE_CONFIG_DIR`
+profile (AB-3737, docs/journal/2026-12-28-keychain-budget-read.md);
+`security dump-keychain` (without `-d`, which prints no secrets) lists
+the names. Off macOS a missing file is an error and the
 budget is unknown. `leads list` and `leads check` print a budget line for
 every `[subscriptions]` entry, the `[leads]` one first, naming the file or
 keychain item its token was read from. A worker that is subscription-billed but
