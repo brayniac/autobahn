@@ -22,8 +22,12 @@ package when that version is new.
   `MemoryMax=` on each lead's scope and on a new per-job `systemd-run
   --user --scope` with `OOMPolicy=continue`; where the scope cannot be
   started the lead or the job runs bare, as before. On macOS only the cap
-  gates. A zero, a floor at or above `MemTotal` or a max under its high is
-  refused when client.toml is read; clients from before this refuse a
+  gates. The lead count's tmux call is bounded at 2 s, and falls back to
+  the lead records, logged once, when tmux fails or times out; a lead
+  launch's tmux call is bounded at 10 s. A zero (but
+  `admission_settle_secs = 0`, which turns the settle time off), a floor
+  at or above `MemTotal` or a max under its high is refused when
+  client.toml is read; clients from before this refuse a
   client.toml with `[host]`. Without `[host]` nothing changes (README,
   "Headless workers").
 - autobahn-server: the web UI signs people in with OpenID Connect instead

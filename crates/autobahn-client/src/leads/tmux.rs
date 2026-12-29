@@ -100,7 +100,13 @@ pub struct Tmux {
     pub socket: PathBuf,
     /// `systemd-run`, which puts a lead's command in a scope of its own.
     pub systemd_run: PathBuf,
+    /// How long a launch's tmux call may take; [`LAUNCH_TIMEOUT`] but in a
+    /// test.
+    pub launch_timeout: Duration,
 }
+
+/// How long the tmux call of a launch may take before it counts as failed.
+pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The platform's limit on a unix socket path, with its NUL.
 pub const SOCKET_PATH_MAX: usize = if cfg!(target_os = "macos") { 104 } else { 108 };
@@ -128,6 +134,7 @@ impl Tmux {
             bin,
             socket,
             systemd_run: "systemd-run".into(),
+            launch_timeout: LAUNCH_TIMEOUT,
         }
     }
 
@@ -237,9 +244,22 @@ impl Mux for Tmux {
         } else {
             c.args(&argv);
         }
-        let out = c
-            .output()
-            .with_context(|| format!("running {}", self.bin.display()))?;
+        // Bounded: the leads loop launches under `locks/host.lock` when
+        // `[host]` gates (AB-4231), and a tmux that hangs would hold every
+        // admission on the state directory. A launch that timed out may
+        // still have started its session: kill it, so it is not left
+        // running with no record (the next round would count it as a
+        // session it does not know and leave it alone), and fail; the
+        // round after launches again.
+        let out = match crate::experiment::run_with_timeout(c, self.launch_timeout) {
+            Ok(out) => out,
+            Err(e) => {
+                let mut k = self.cmd();
+                k.args(["kill-session", "-t", &format!("={}", l.session)]);
+                let _ = crate::experiment::run_with_timeout(k, self.launch_timeout);
+                return Err(e).with_context(|| format!("running {}", self.bin.display()));
+            }
+        };
         if !out.status.success() {
             bail!(
                 "tmux new-session: {}",
@@ -774,6 +794,43 @@ mod tests {
         std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p
+    }
+
+    /// N1 of the second AB-4231 review: a tmux that hangs fails the launch
+    /// at the timeout, and the session it may have started is killed.
+    #[test]
+    fn a_launch_on_a_tmux_that_hangs_times_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let bin = script(
+            dir.path(),
+            "tmux",
+            &format!("echo \"$*\" >> {}; exec sleep 60", calls.display()),
+        );
+        let mut t = Tmux::new(bin, dir.path().join("t.sock"));
+        t.launch_timeout = Duration::from_millis(500);
+        let started = std::time::Instant::now();
+        let err = t
+            .launch(&Launch {
+                session: "lead-AB".into(),
+                dir: dir.path().into(),
+                env: vec![],
+                unset: vec![],
+                argv: vec!["true".into()],
+                unit: scope_unit("AB", "s"),
+                props: vec![],
+            })
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("timed out"), "{err:#}");
+        // The launch and the kill, each bounded.
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        let calls = std::fs::read_to_string(&calls).unwrap();
+        assert!(calls.contains("new-session"), "{calls}");
+        assert!(calls.contains("kill-session -t =lead-AB"), "{calls}");
     }
 
     #[test]

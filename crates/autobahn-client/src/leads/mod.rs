@@ -986,30 +986,36 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         let mut running = (recorded.len() + unknown.len()) as u32;
         // The host gate (AB-4231): the notice names the gate that holds
         // now, so `leads list` shows it; each launch below decides on a
-        // fresh reading under `locks/host.lock`.
-        let host_avail = crate::host::available_mib(&self.meminfo);
-        if cfg.host.min_available_mib.is_some() && host_avail.is_none() && !self.warned_meminfo {
-            self.warned_meminfo = true;
-            tracing::warn!(
-                "leads: [host] min_available_mib is set but {} has no MemAvailable \
-                 reading on this OS; only max_agent_jobs gates",
-                self.meminfo.display()
-            );
-        }
-        if let Some(w) = cfg.host.cap_warning(leads)
-            && !self.warned_cap
-        {
-            self.warned_cap = true;
-            tracing::warn!("leads: {w}");
-        }
-        let hold = crate::host::blocked(
-            &cfg.host,
-            &crate::host::Reading {
-                available_mib: host_avail,
-                agents: running + crate::host::running_jobs(&self.state_dir, None),
-                since_admission_ms: None,
-            },
-        );
+        // fresh reading under `locks/host.lock`. Without `[host]` gates,
+        // nothing is read, and a notice left from before is cleared.
+        let hold = if cfg.host.gates() {
+            let host_avail = crate::host::available_mib(&self.meminfo);
+            if cfg.host.min_available_mib.is_some() && host_avail.is_none() && !self.warned_meminfo
+            {
+                self.warned_meminfo = true;
+                tracing::warn!(
+                    "leads: [host] min_available_mib is set but {} has no MemAvailable \
+                     reading on this OS; only max_agent_jobs gates",
+                    self.meminfo.display()
+                );
+            }
+            if let Some(w) = cfg.host.cap_warning(leads)
+                && !self.warned_cap
+            {
+                self.warned_cap = true;
+                tracing::warn!("leads: {w}");
+            }
+            crate::host::blocked(
+                &cfg.host,
+                &crate::host::Reading {
+                    available_mib: host_avail,
+                    agents: self.host_agents(cfg, running),
+                    since_admission_ms: None,
+                },
+            )
+        } else {
+            None
+        };
         host_notices(&self.state_dir, hold.as_ref(), now);
         let logins = self
             .credentials_preflight(cfg, &enabled, now, &mut did)
@@ -2143,11 +2149,20 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         };
         let r = crate::host::Reading {
             available_mib: crate::host::available_mib(&self.meminfo),
-            agents: leads + crate::host::running_jobs(&self.state_dir, None),
+            agents: self.host_agents(cfg, leads),
             since_admission_ms: crate::host::since_admission_ms(&self.state_dir),
         };
         let why = crate::host::blocked(&cfg.host, &r).map(|h| h.why);
         (Some(lock), why)
+    }
+
+    /// The agents the cap counts with `leads` lead sessions running: those
+    /// and the running jobs. Without `max_agent_jobs`, 0, read from nothing.
+    fn host_agents(&self, cfg: &Config, leads: u32) -> u32 {
+        if cfg.host.max_agent_jobs.is_none() {
+            return 0;
+        }
+        leads + crate::host::running_jobs(&self.state_dir, None)
     }
 
     #[allow(clippy::too_many_arguments)]

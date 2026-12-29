@@ -287,14 +287,19 @@ supervisor log says "waiting in the queue, held by the host gate:
 starts, in ticket order, once the reading is back over the floor or a
 slot frees. A worker's own `max_jobs` still applies inside the cap.
 
-The floor and the cap work together. The cap is exact: an admitted job
-counts from the moment it leaves the queue and a lead from its tmux
-session, and every admission decides under one lock, so a burst cannot
-pass the cap. The floor reads `MemAvailable`, which shows a new agent's
-memory only once it has started, so a burst would all pass on one stale
-reading. With the floor set, each admission (a job leaving the queue or a
-lead launch) therefore holds the next one for `admission_settle_secs`
-(default 30; 0 turns it off), and the next one then reads the floor again.
+The floor and the cap work together. The cap is exact while tmux answers:
+an admitted job counts from the moment it leaves the queue and a lead
+from its tmux session, and every admission decides under one lock, so a
+burst cannot pass the cap. When the leads' tmux server is there but tmux
+fails or takes over 2 s, the leads are counted from the lead records not
+marked ended instead, which can count a dead session but not miss a live
+one, and the log says so once (`leads check` on each run). Without
+`max_agent_jobs`, nothing is counted and tmux is not run. The floor reads
+`MemAvailable`, which shows a new agent's memory only once it has
+started, so a burst would all pass on one stale reading. With the floor
+set, each admission (a job leaving the queue or a lead launch) therefore
+holds the next one for `admission_settle_secs` (default 30; 0 turns it
+off), and the next one then reads the floor again.
 A burst of dispatches on a host near its floor starts one agent per settle
 time; the cap bounds the burst however much memory is free.
 
@@ -304,8 +309,9 @@ not in `MemAvailable` and needs no part of the floor. Set
 `max_agent_jobs` above `[leads] max_concurrent`: else the lead sessions
 alone can fill the cap and their dispatches wait until a lead ends
 (`leads check` and the leads service warn). A floor at or above the host's
-`MemTotal`, a zero, or a `*_max_mib` under its `*_high_mib` is refused when
-the file is read.
+`MemTotal`, a zero for any key but `admission_settle_secs` (where 0 turns
+the settle time off), or a `*_max_mib` under its `*_high_mib` is refused
+when the file is read.
 
 On Linux with a systemd user manager, each job's supervisor (and so its
 worker and builds) runs in a scope of its own,

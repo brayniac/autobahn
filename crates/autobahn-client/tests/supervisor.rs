@@ -10124,6 +10124,56 @@ async fn the_agent_cap_queues_a_dispatch_across_workers() {
     wait_done(&d, &q.id, 60).await;
 }
 
+/// N1 of the second AB-4231 review: a tmux that hangs on the leads' socket
+/// held `locks/host.lock` for as long as it hung, so a queued job's cancel
+/// took a minute and every other admission waited. Now the lead count gives
+/// up after 2 s and falls back to the lead records: the cancel is handled
+/// in a few seconds, and another job leaves the queue though every count
+/// hangs.
+#[tokio::test]
+async fn a_tmux_that_hangs_does_not_hold_a_queued_cancel() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = setup().await;
+    let socket = s.tmp.path().join("state/leads/tmux.sock");
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    std::fs::write(&socket, "").unwrap();
+    let bin = s.tmp.path().join("hang-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let tmux = bin.join("tmux");
+    std::fs::write(&tmux, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let meminfo = s.tmp.path().join("meminfo");
+    write_meminfo(&meminfo, 4096);
+    let wa = gated(&s);
+    let wb = wa.clone();
+    let mut b = D::new(wa);
+    b.workers.push(("pi-b".into(), wb));
+    b.extra_env.push(("PATH".into(), path));
+    b.hooks.meminfo = Some(meminfo.clone());
+    b.host.min_available_mib = Some(8192);
+    b.host.max_agent_jobs = Some(4);
+    let d = b.build(&s);
+    let a = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    assert_eq!(a.phase.as_deref(), Some("queued"), "{a:?}");
+    wait_log(&s, &a.id, "counting 0 lead session(s) from the lead records", 30).await;
+    wait_log(&s, &a.id, "held by the host gate: min_available_mib", 30).await;
+    let t = std::time::Instant::now();
+    d.cancel(&a.id).await.unwrap();
+    let job = wait_done(&d, &a.id, 60).await;
+    assert_eq!(job.end.as_deref(), Some("canceled"), "{job:?}");
+    assert!(
+        t.elapsed() < Duration::from_secs(15),
+        "the cancel took {:?}",
+        t.elapsed()
+    );
+    write_meminfo(&meminfo, 16384);
+    let q = d.dispatch("WEB-2", "pi-b", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &q.id).join("started"), 30).await;
+    std::fs::write(job_dir(&s, &q.id).join("go"), "").unwrap();
+    wait_done(&d, &q.id, 60).await;
+}
+
 /// A fake `systemd-run` that records its arguments in `<tmp>/scope-args`
 /// (one call per line) and execs the command after `--`; with `fail` set,
 /// it refuses every call, as a host without a user manager does.

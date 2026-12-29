@@ -136,6 +136,10 @@ struct FakeMux {
     oom: Mutex<Vec<(String, tmux::Oom)>>,
     /// The units each journal read asked for.
     journal_reads: Mutex<Vec<Vec<String>>>,
+    /// A state directory whose `locks/host.lock` each launch tries, and
+    /// whether the lock was free then, one entry per launch.
+    host_lock_probe: Mutex<Option<PathBuf>>,
+    host_lock_free_at_launch: Mutex<Vec<bool>>,
 }
 
 impl FakeMux {
@@ -180,6 +184,10 @@ impl Mux for &FakeMux {
         self.panes.lock().unwrap().keys().cloned().collect()
     }
     fn launch(&self, l: &Launch) -> Result<()> {
+        if let Some(sd) = self.host_lock_probe.lock().unwrap().as_ref() {
+            let free = crate::host::try_lock(sd).unwrap().is_some();
+            self.host_lock_free_at_launch.lock().unwrap().push(free);
+        }
         self.launched.lock().unwrap().push(l.clone());
         self.panes.lock().unwrap().insert(
             l.session.clone(),
@@ -3661,5 +3669,44 @@ async fn a_round_counts_jobs_and_waits_for_the_host_lock() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    assert!(w.mux.exists("AB"));
+}
+
+/// N5 of the second AB-4231 review: a lead launch holds `locks/host.lock`
+/// through the launch, so no queued job passes the gate on a count that
+/// does not have the new lead yet.
+#[tokio::test]
+async fn a_launch_holds_the_host_lock_through_the_launch() {
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.meminfo = PathBuf::from("/nonexistent/meminfo");
+    *w.mux.host_lock_probe.lock().unwrap() = Some(w.tmp.path().to_path_buf());
+    let c = cfg(&format!("[host]\nmax_agent_jobs = 4\n{AB}"));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    assert!(w.mux.exists("AB"));
+    assert_eq!(*w.mux.host_lock_free_at_launch.lock().unwrap(), vec![false]);
+}
+
+/// N4 of the second AB-4231 review: without `[host]`, a round reads no
+/// gate, and a host notice left from a config that had one is cleared.
+#[tokio::test]
+async fn without_host_a_round_clears_the_host_notices() {
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.meminfo = fake_meminfo(&w, 4096);
+    w.demand("AB", 20 * MIN);
+    lp.round(&cfg(&format!("[host]\nmin_available_mib = 8192\n{AB}")))
+        .await;
+    let host_notice = |w: &World| {
+        read_notices(w.tmp.path())
+            .into_iter()
+            .any(|n| n.kind.starts_with("host-"))
+    };
+    assert!(host_notice(&w));
+    assert!(!w.mux.exists("AB"));
+    w.clock.advance(MIN);
+    lp.round(&cfg(AB)).await;
+    assert!(!host_notice(&w));
     assert!(w.mux.exists("AB"));
 }

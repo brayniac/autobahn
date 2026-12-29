@@ -6298,8 +6298,24 @@ gates and two pairs of scope memory bounds. The gate is in
 All three are read fresh at each decision, under `locks/host.lock`, which
 every admission takes with `LOCK_NB` (busy: try again on the next poll or
 round) and holds until the admitted job has written `starting` or the
-lead's tmux session exists, and then records the admission's time. The cap
-is exact under the lock: the next decision counts the last admission. The
+lead's tmux session exists, and then records the admission's time. A
+recorded time after now (the clock was stepped back) counts as no record;
+read as "just admitted", it would hold every admission until the clock
+caught up. The cap is exact under the lock while tmux answers: the next
+decision counts the last admission. The lead count runs `tmux
+list-panes` under the lock, bounded at 2 s (`LEADS_COUNT_TIMEOUT`) and on
+a blocking thread of the job's runtime; when the socket exists but tmux
+is missing, fails or times out, it counts the lead records not marked
+ended instead (they can count a dead session but not miss a live one, so
+the cap errs toward holding), and a held job logs that once, `leads check`
+on each run. Without `max_agent_jobs`, no agent is counted and tmux is not
+run. A lead launch's tmux call is bounded at 10 s (`LAUNCH_TIMEOUT`,
+`leads/tmux.rs`), since it too runs under the lock; one that times out may
+still have started its session, so the launch kills the session by name
+(itself bounded) and fails, and the next round launches again. If that
+kill fails too, the session runs with no record: the round counts it
+toward `max_concurrent` and the cap and leaves it alone, as any session it
+does not know, until the owner ends it. The
 floor is not: `MemAvailable` shows a new agent's memory only once it has
 loaded, so at exactly the floor a burst of three dispatches and two leads
 all passed on one reading (the AB-4231 review). The settle time closes
@@ -6315,7 +6331,8 @@ spare are held for long; a reservation could then let them through.
 Decided: opt-in, with no built-in floor; a default floor would queue
 dispatches on a small or loaded host with no word from its owner, and
 would make test suites depend on the memory of the machine they run on. A
-zero, a floor at or above `MemTotal` (when it can be read) and a
+zero (for any key but `admission_settle_secs`, where 0 turns the settle
+time off), a floor at or above `MemTotal` (when it can be read) and a
 `*_max_mib` under its `*_high_mib` are refused at parse. A cap not above
 `[leads] max_concurrent` is warned about (by `leads check` and once per
 leads service run), since the leads alone could then fill it and wait on

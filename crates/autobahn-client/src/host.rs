@@ -12,7 +12,7 @@
 //! server, and the time of the last admission from `locks/host-admitted`.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use crate::config::HostConfig;
 use crate::jobfiles::{self, LOCK_FILE, Layout, Phase};
@@ -40,12 +40,23 @@ fn field_mib(text: &str, field: &str) -> Option<u64> {
     Some(n / 1024)
 }
 
+/// How long the `tmux list-panes` that counts the leads may take. It runs
+/// under `locks/host.lock`, so a tmux that hangs would hold every admission
+/// on this state directory, and a queued job's cancel and lease renewal
+/// behind it, for as long as it hangs.
+pub const LEADS_COUNT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The agents running against this state directory: jobs past the queue and
 /// not done whose owner is alive (minus `exclude`, the asker's own), plus
-/// live lead sessions on this state directory's tmux server (see
-/// [`running_leads`]).
-pub fn running_agents(state_dir: &Path, tmux: &Path, exclude: Option<&str>) -> u32 {
-    running_jobs(state_dir, exclude) + running_leads(state_dir, tmux)
+/// the lead sessions (see [`running_leads`]), and why the lead count is
+/// from the lead records rather than tmux, if it is.
+pub fn running_agents(
+    state_dir: &Path,
+    tmux: &Path,
+    exclude: Option<&str>,
+) -> (u32, Option<String>) {
+    let (leads, fallback) = running_leads(state_dir, tmux);
+    (running_jobs(state_dir, exclude) + leads, fallback)
 }
 
 /// The jobs of this state directory that hold or are about to hold
@@ -79,26 +90,52 @@ pub fn running_jobs(state_dir: &Path, exclude: Option<&str>) -> u32 {
 /// is not enough: with the leads service stopped nobody marks a dead
 /// session's record ended, and it would hold a slot of the cap for good.
 /// A session the service does not know (no record) counts too, as it
-/// counts toward `max_concurrent`. No tmux server, or no tmux: none.
-pub fn running_leads(state_dir: &Path, tmux: &Path) -> u32 {
+/// counts toward `max_concurrent`. No tmux server (no socket): none.
+///
+/// When the socket exists but tmux cannot say (it is missing, fails, or
+/// takes over [`LEADS_COUNT_TIMEOUT`]), the count falls back to the lead
+/// records not marked ended, and the second value says why, for the caller
+/// to log. The records can count a dead session, never miss a live one the
+/// service launched, so the cap errs toward holding.
+pub fn running_leads(state_dir: &Path, tmux: &Path) -> (u32, Option<String>) {
     let socket = crate::leads::state::socket(state_dir);
     if !socket.exists() {
-        return 0;
+        return (0, None);
     }
-    let Ok(out) = Command::new(tmux)
-        .arg("-S")
+    let mut c = Command::new(tmux);
+    c.arg("-S")
         .arg(&socket)
-        .args(["list-panes", "-a", "-F", "#{session_name} #{pane_dead}"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
-        return 0;
+        .args(["list-panes", "-a", "-F", "#{session_name} #{pane_dead}"]);
+    let why = match crate::experiment::run_with_timeout(c, LEADS_COUNT_TIMEOUT) {
+        Ok(out) if out.status.success() => {
+            return (live_leads(&String::from_utf8_lossy(&out.stdout)), None);
+        }
+        Ok(out) => format!(
+            "{} list-panes failed: {}",
+            tmux.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+        Err(e) => format!("{} list-panes: {e:#}", tmux.display()),
     };
-    if !out.status.success() {
-        return 0;
-    }
-    live_leads(&String::from_utf8_lossy(&out.stdout))
+    let n = recorded_leads(state_dir);
+    (
+        n,
+        Some(format!(
+            "{why}; counting {n} lead session(s) from the lead records instead"
+        )),
+    )
+}
+
+/// The lead records with a session not marked ended.
+fn recorded_leads(state_dir: &Path) -> u32 {
+    crate::leads::state::project_keys(state_dir)
+        .iter()
+        .filter(|k| {
+            crate::leads::state::ProjectDir::new(state_dir, k)
+                .current()
+                .is_some_and(|c| c.ended.is_none())
+        })
+        .count() as u32
 }
 
 /// The live `lead-*` sessions in `list-panes -a` output of
@@ -139,14 +176,16 @@ pub fn record_admission(state_dir: &Path) {
 }
 
 /// The ms since the last admission on this state directory, `None` for
-/// none on record.
+/// none on record. A time after now (the clock was stepped back since)
+/// counts as none: read as "just admitted", it would hold every admission
+/// until the clock caught up with it.
 pub fn since_admission_ms(state_dir: &Path) -> Option<u64> {
     let t: u64 = std::fs::read_to_string(admitted_path(state_dir))
         .ok()?
         .trim()
         .parse()
         .ok()?;
-    Some(jobfiles::now_ms().saturating_sub(t))
+    jobfiles::now_ms().checked_sub(t)
 }
 
 /// What the gate reads at one decision.
@@ -154,22 +193,38 @@ pub fn since_admission_ms(state_dir: &Path) -> Option<u64> {
 pub struct Reading {
     /// MemAvailable in MiB; `None` on an OS without it.
     pub available_mib: Option<u64>,
-    /// Lead sessions plus jobs running.
+    /// Lead sessions plus jobs running; 0, uncounted, without a cap.
     pub agents: u32,
     /// The ms since the last admission; `None` for none on record.
     pub since_admission_ms: Option<u64>,
 }
 
 impl Reading {
-    /// A fresh reading for a dispatch: MemAvailable from `meminfo`, every
-    /// agent on this state directory but job `exclude`, and the last
-    /// admission.
-    pub fn now(state_dir: &Path, meminfo: &Path, tmux: &Path, exclude: Option<&str>) -> Self {
-        Self {
-            available_mib: available_mib(meminfo),
-            agents: running_agents(state_dir, tmux, exclude),
-            since_admission_ms: since_admission_ms(state_dir),
-        }
+    /// A fresh reading for a dispatch under `host`: MemAvailable from
+    /// `meminfo`, the last admission, and, only with `max_agent_jobs` set,
+    /// every agent on this state directory but job `exclude`. With the
+    /// reading, why the lead count fell back to the lead records, if it did
+    /// (see [`running_leads`]).
+    pub fn now(
+        host: &HostConfig,
+        state_dir: &Path,
+        meminfo: &Path,
+        tmux: &Path,
+        exclude: Option<&str>,
+    ) -> (Self, Option<String>) {
+        let (agents, fallback) = if host.max_agent_jobs.is_some() {
+            running_agents(state_dir, tmux, exclude)
+        } else {
+            (0, None)
+        };
+        (
+            Self {
+                available_mib: available_mib(meminfo),
+                agents,
+                since_admission_ms: since_admission_ms(state_dir),
+            },
+            fallback,
+        )
     }
 }
 
@@ -457,7 +512,111 @@ mod tests {
         assert_eq!(live_leads(""), 0);
         let d = tempfile::tempdir().unwrap();
         // No tmux server on the state directory: none.
-        assert_eq!(running_leads(d.path(), Path::new("tmux")), 0);
+        assert_eq!(running_leads(d.path(), Path::new("tmux")), (0, None));
+    }
+
+    /// A lead record with a session, ended or not.
+    fn lead_record(state_dir: &Path, key: &str, ended: bool) {
+        let mut c: crate::leads::state::Current = serde_json::from_value(serde_json::json!({
+            "session": format!("s-{key}"),
+            "started_ms": 1,
+            "argv": ["claude"],
+            "client": "c",
+            "converted": false,
+        }))
+        .unwrap();
+        if ended {
+            c.ended = serde_json::from_value(serde_json::json!({ "at_ms": 2 })).unwrap();
+        }
+        let pd = crate::leads::state::ProjectDir::new(state_dir, key);
+        std::fs::create_dir_all(&pd.dir).unwrap();
+        pd.set_current(Some(&c)).unwrap();
+    }
+
+    fn script(dir: &Path, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join("tmux");
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    /// N1 and N3 of the second AB-4231 review: a tmux that hangs holds the
+    /// count for [`LEADS_COUNT_TIMEOUT`] at most, and a tmux that cannot
+    /// say falls back to the lead records, with the reason to log.
+    #[test]
+    fn a_tmux_that_hangs_or_fails_falls_back_to_the_lead_records() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(crate::leads::state::root(d.path())).unwrap();
+        std::fs::write(crate::leads::state::socket(d.path()), "").unwrap();
+        lead_record(d.path(), "AB", false);
+        lead_record(d.path(), "WEB", true);
+        let ok = script(bin.path(), "echo 'lead-AB 0'; echo 'lead-X 0'");
+        assert_eq!(running_leads(d.path(), &ok), (2, None));
+        let fails = script(bin.path(), "echo no server >&2; exit 1");
+        let (n, why) = running_leads(d.path(), &fails);
+        assert_eq!(n, 1);
+        let why = why.unwrap();
+        assert!(
+            why.contains("no server") && why.contains("lead records"),
+            "{why}"
+        );
+        let (n, why) = running_leads(d.path(), Path::new("/nonexistent/tmux"));
+        assert_eq!((n, why.is_some()), (1, true));
+        let hangs = script(bin.path(), "exec sleep 60");
+        let t = std::time::Instant::now();
+        let (n, why) = running_leads(d.path(), &hangs);
+        assert!(t.elapsed() < LEADS_COUNT_TIMEOUT * 3, "{:?}", t.elapsed());
+        assert_eq!(n, 1);
+        assert!(why.unwrap().contains("timed out"));
+    }
+
+    /// N1 of the second AB-4231 review: with only the floor set, the
+    /// reading counts no agents and runs no tmux.
+    #[test]
+    fn a_reading_without_the_cap_runs_no_tmux() {
+        let d = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(crate::leads::state::root(d.path())).unwrap();
+        std::fs::write(crate::leads::state::socket(d.path()), "").unwrap();
+        let ran = bin.path().join("ran");
+        let tmux = script(
+            bin.path(),
+            &format!("touch {}; echo 'lead-AB 0'", ran.display()),
+        );
+        let _job = fake_running_job(d.path(), "a");
+        let meminfo = Path::new("/nonexistent/meminfo");
+        let (r, _) = Reading::now(
+            &host("min_available_mib = 1"),
+            d.path(),
+            meminfo,
+            &tmux,
+            None,
+        );
+        assert_eq!(r.agents, 0);
+        assert!(!ran.exists());
+        let (r, _) = Reading::now(&host("max_agent_jobs = 9"), d.path(), meminfo, &tmux, None);
+        assert_eq!(r.agents, 2);
+        assert!(ran.exists());
+    }
+
+    /// N2 of the second AB-4231 review: an admission time after now (the
+    /// clock stepped back) is no record, not "just admitted".
+    #[test]
+    fn an_admission_in_the_future_is_no_record() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(Layout::new(d.path()).locks()).unwrap();
+        let later = jobfiles::now_ms() + 3_600_000;
+        std::fs::write(admitted_path(d.path()), later.to_string()).unwrap();
+        assert_eq!(since_admission_ms(d.path()), None);
+        let h = host("min_available_mib = 8192");
+        let rd = Reading {
+            available_mib: Some(65536),
+            agents: 0,
+            since_admission_ms: since_admission_ms(d.path()),
+        };
+        assert_eq!(blocked(&h, &rd), None);
     }
 
     #[test]

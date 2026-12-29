@@ -24,10 +24,12 @@ logins are (AB-4231).
 `crates/autobahn-client`:
 
 - `config.rs`: the optional `[host]` table (`HostConfig`):
-  `min_available_mib`, `max_agent_jobs`, `lead_memory_high_mib`,
-  `lead_memory_max_mib`, `job_memory_high_mib`, `job_memory_max_mib`.
-  Zero, a floor above `MemTotal` and a max under its high are refused at
-  parse (`host_values_that_cannot_gate_are_refused`).
+  `min_available_mib`, `max_agent_jobs`, `admission_settle_secs`,
+  `lead_memory_high_mib`, `lead_memory_max_mib`, `job_memory_high_mib`,
+  `job_memory_max_mib`. A zero (but `admission_settle_secs = 0`, which
+  turns the settle time off), a floor at or above `MemTotal` and a max
+  under its high are refused at parse
+  (`host_values_that_cannot_gate_are_refused`).
 - `host.rs`: `MemAvailable`/`MemTotal` from a meminfo file, the agent count
   (live lead panes on the state directory's tmux server, plus jobs past
   the queue with a live owner), the settle time from
@@ -44,8 +46,8 @@ logins are (AB-4231).
 - `leads/`: each launch reads the gate fresh under `locks/host.lock`
   (with the round's own sessions and launches counted) and defers a launch
   it holds, after the budget check; a client-wide notice per gate while it
-  holds; `leads check` prints the reading; the AB-3891 wrapper takes the lead bounds as a third argument
-  used in the probe and the exec.
+  holds; `leads check` prints the reading; the AB-3891 wrapper takes the
+  lead bounds as a third argument used in the probe and the exec.
 
 Docs: README ("Headless workers", "Automatic lead sessions"),
 `docs/design.md` ("The host gate", under per-worker concurrency).
@@ -87,6 +89,47 @@ A T2 review rejected the first version (215cfca) on 2026-12-29. The fixes:
   (`host_values_that_cannot_gate_are_refused`), and the host lock is held
   while a job leaves the queue (`a_job_leaving_the_queue_holds_the_host_lock`,
   with a `leave_queue_pause` debug hook).
+
+## Second review fixes
+
+A second T2 review on 2026-12-29 confirmed the fixes above and rejected
+cf22926 for two findings, with five more to fix:
+
+- N1, a tmux that hangs froze the gate: `running_leads` ran `tmux
+  list-panes` with no timeout under `locks/host.lock`, so a queued job's
+  cancel took 66.8 s with a tmux that slept 60 s, and every other
+  admission found the lock busy. The call is now bounded at 2 s
+  (`host::LEADS_COUNT_TIMEOUT`, through `experiment::run_with_timeout`,
+  which kills the call's process group) and the supervisor reads the gate
+  on a blocking thread. Without `max_agent_jobs` nothing is counted and
+  tmux is not run. A lead launch's tmux call, also under the lock, is
+  bounded at 10 s (`tmux::LAUNCH_TIMEOUT`). A launch that timed out may
+  still have started its session: the launch then kills the session by
+  name (bounded too) and fails, so the record is cleared, the reservation
+  released and a launch notice set, and the next round launches again. If
+  the kill fails as well, the session runs with no record; the round
+  counts it toward `max_concurrent` and the cap and leaves it alone, as any
+  session it does not know, until the owner ends it. Tests:
+  `a_tmux_that_hangs_or_fails_falls_back_to_the_lead_records`,
+  `a_reading_without_the_cap_runs_no_tmux` (`host.rs`),
+  `a_launch_on_a_tmux_that_hangs_times_out` (`leads/tmux.rs`),
+  `a_tmux_that_hangs_does_not_hold_a_queued_cancel`
+  (`tests/supervisor.rs`).
+- N2, an admission time in the future held everything: after the clock
+  was stepped back, `saturating_sub` read `locks/host-admitted` as "just
+  admitted". A future time is now no record. Test:
+  `an_admission_in_the_future_is_no_record`.
+- N3: a tmux that is missing or fails while its socket exists counted 0
+  leads with no word. It now counts the lead records not marked ended,
+  which can count a dead session but not miss a live one the service
+  launched, and a held job logs the reason once (`GateLog`), `leads check`
+  on each run.
+- N4: without `[host]` a round read every job's state and `/proc/meminfo`;
+  it now reads nothing and clears old host notices. Test:
+  `without_host_a_round_clears_the_host_notices`.
+- N5: no test failed if `host.lock` was dropped before the lead launch.
+  Test: `a_launch_holds_the_host_lock_through_the_launch` (the fake mux
+  tries the lock during the launch).
 
 ## Decisions
 
@@ -135,6 +178,15 @@ props assertions
 (`leads/tmux.rs`) and the `host.rs` unit tests.
 
 ## Left open
+
+- N7 of the second review, a known limit: after a settle time ends, the
+  next admission goes to whoever takes `host.lock` first. A queued job
+  tries about once a second and the leads round once per round, so while
+  dispatches queue near the floor they take most settle slots and lead
+  launches wait. A lead deferred by a busy lock waits a whole round. Not
+  fixed here: a fair order needs a shared ticket across jobs and leads,
+  more than a review fix. Reopen if a lead fleet is starved behind queued
+  dispatches on a host held at the floor.
 
 - The gate is per client state directory; two clients on one host do not
   see each other's jobs.

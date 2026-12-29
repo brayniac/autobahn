@@ -553,19 +553,17 @@ pub(crate) async fn check_with(
     // The host gate and the scope bounds (`[host]`, AB-4231). Over the
     // floor or the cap is a state, not a fault of the setup: not `bad`.
     if cfg.host.gates() {
-        let _ = writeln!(
-            s,
-            "host: {}",
-            crate::host::check_line(
-                &cfg.host,
-                &crate::host::Reading::now(
-                    sd,
-                    meminfo,
-                    cfg.leads.tmux.as_deref().unwrap_or(Path::new("tmux")),
-                    None,
-                ),
-            )
+        let (reading, fallback) = crate::host::Reading::now(
+            &cfg.host,
+            sd,
+            meminfo,
+            cfg.leads.tmux.as_deref().unwrap_or(Path::new("tmux")),
+            None,
         );
+        let _ = writeln!(s, "host: {}", crate::host::check_line(&cfg.host, &reading));
+        if let Some(why) = fallback {
+            let _ = writeln!(s, "host: warning: {why}");
+        }
     }
     if let Some(w) = cfg.host.cap_warning(&cfg.leads) {
         let _ = writeln!(s, "host: warning: {w}");

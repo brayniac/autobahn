@@ -2508,6 +2508,8 @@ struct GateLog {
     held: Option<crate::host::Hold>,
     /// Whether the job said the floor does not gate on this OS.
     warned_no_reading: bool,
+    /// Whether the job said the lead count fell back to the lead records.
+    warned_fallback: bool,
 }
 
 /// The host gate (AB-4231), then the worker's slots. The gate is checked
@@ -2523,12 +2525,27 @@ async fn try_admission(sup: &mut Sup, max: Option<u32>, gate_log: &mut GateLog) 
             // Another queued job or a lead launch is at the gate.
             return Ok(SlotTry::Wait);
         };
-        let reading = crate::host::Reading::now(
-            &sup.layout.state_dir,
-            &sup.hooks.meminfo(),
-            &sup.spec.leads_tmux(),
-            Some(&sup.id),
+        // On a thread of its own: counting the leads runs tmux, bounded
+        // by `host::LEADS_COUNT_TIMEOUT`, which must not stall this
+        // runtime's other tasks while it waits.
+        let (host, state_dir, meminfo, tmux, id) = (
+            sup.spec.host.clone(),
+            sup.layout.state_dir.clone(),
+            sup.hooks.meminfo(),
+            sup.spec.leads_tmux(),
+            sup.id.clone(),
         );
+        let (reading, fallback) = tokio::task::spawn_blocking(move || {
+            crate::host::Reading::now(&host, &state_dir, &meminfo, &tmux, Some(&id))
+        })
+        .await
+        .context("reading the host gate")?;
+        if let Some(why) = fallback
+            && !gate_log.warned_fallback
+        {
+            gate_log.warned_fallback = true;
+            tracing::warn!("job {}: [host] max_agent_jobs: {why}", sup.id);
+        }
         if sup.spec.host.min_available_mib.is_some()
             && reading.available_mib.is_none()
             && !gate_log.warned_no_reading
