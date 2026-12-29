@@ -1196,7 +1196,9 @@ impl Dispatcher {
         // the slot to `planned`.
         for (id, st) in local_jobs(&self.layout(), group) {
             if st.phase != Phase::Done {
-                self.settle_interrupted_dispatch(&id).await.map_err(before)?;
+                self.settle_interrupted_dispatch(&id)
+                    .await
+                    .map_err(before)?;
             }
         }
         let Some(g) = fetch(lead, group).await.map_err(before)? else {
