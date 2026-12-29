@@ -7,6 +7,46 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: a lead whose subscription's `profile` is `~/.claude`
+  launches with `CLAUDE_CONFIG_DIR` unset again (AB-4113, a regression of
+  AB-3041). Set to `~/.claude`, Claude Code reads `~/.claude/.claude.json`
+  instead of `~/.claude.json`, so the lead started without the `autobahn`
+  MCP servers, could not claim its lease and died at the 3-minute timeout,
+  three in a row stopping the project. The launch now removes the variable
+  (also from the leads' tmux server's environment), and the preflight,
+  the usage reading and the owner texts treat that profile as the default
+  login. The preflight also checks, by name only, that the lead's login
+  has the MCP servers `autobahn` and `autobahn-client` and the plugin
+  `autobahn-skills@autobahn`; a subscription whose login lacks one is
+  skipped by the routing (the `lead-tools` notice and `leads check` name
+  the file and what is missing), and with none left nothing launches. A
+  second profile needs a login, both servers and the plugin set up in it.
+- autobahn-client: an OOM kill of one process in an unattended lead's tmux
+  pane no longer ends the whole lead session (AB-3891). tmux puts each pane
+  in its own systemd scope, and the user manager's default `OOMPolicy=stop`
+  stopped all of it with SIGTERM when the kernel killed a build or test: the
+  lead, its MCP client and the job supervisors and workers it had started,
+  logged only as "died (exit status 143)". On Linux the pane now runs a
+  wrapper that waits for tmux's own scope (at most 10 s, or 2 s where tmux
+  asks for none), checks that `systemd-run --user --scope` works in the
+  tmux server's environment, and runs the lead's command in a scope of its
+  own with `OOMPolicy=continue`, so only the killed process fails. Where it
+  does not work the lead runs as before, with a line in the pane. The
+  launch does not wait for the wrapper: each round reads which unit the
+  pane runs in until it is the lead's own scope, and logs once when it is
+  another. On macOS the launch is unchanged. A pane ended by a signal is
+  still classified by its exit status alone. A session that dies of an OOM
+  kill says so ("systemd stopped its scope after an OOM kill in it",
+  "killed by the OOM killer"), read from the journal of its own scope and
+  of the unit last read for it, and an earlier OOM kill the lead survived
+  is noted after the real reason, in the log and in `leads list`, which now
+  shows the reason for every death. `leads check` says what a launch does.
+- autobahn-client: adding slots to a group no longer erases its `stopped`
+  marker before the scope check (AB-3982). `add_slots` cleared the stop once
+  the server had the slots, then started the group's lowest planned slot,
+  which can belong to a worker off an unattended lead's subscription; the
+  refusal left the genuine stop gone. The stop is now cleared in
+  `start_slot`, after its scope check.
 - A dispatch now breaks the lease of a job that has already recorded a
   failed attempt, instead of waiting out the 60-minute expiry (AB-3995).
   In one night four tasks sat un-redispatchable for up to an hour because
@@ -34,12 +74,6 @@ package when that version is new.
   `catch_up`. Lease durations are unchanged (the 60-minute expiry stays
   the backstop for a hard-killed supervisor), and lead leases are
   untouched.
-- autobahn-client: adding slots to a group no longer erases its `stopped`
-  marker before the scope check (AB-3982). `add_slots` cleared the stop once
-  the server had the slots, then started the group's lowest planned slot,
-  which can belong to a worker off an unattended lead's subscription; the
-  refusal left the genuine stop gone. The stop is now cleared in
-  `start_slot`, after its scope check.
 - autobahn-client: a scope-refused interrupted-repeat group dispatch no
   longer erases the group's `stopped` marker (AB-3772). A repeated
   `dispatch(task, workers, ...)` with identical arguments cleared the stop
