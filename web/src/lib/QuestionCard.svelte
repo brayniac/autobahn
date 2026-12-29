@@ -1,13 +1,20 @@
 <script lang="ts">
   import { getToken, postAnswer } from "./answer";
   import { taskHref } from "./data";
-  import type { InboxQuestion } from "./types/api";
+  import type { InboxQuestion, SignedIn } from "./types/api";
 
   let {
     q,
+    auth = null,
     fetchImpl = fetch,
     store = localStorage,
-  }: { q: InboxQuestion; fetchImpl?: typeof fetch; store?: Storage } = $props();
+  }: {
+    q: InboxQuestion;
+    /** The signed-in state; null when web sign-in is not configured. */
+    auth?: SignedIn | null;
+    fetchImpl?: typeof fetch;
+    store?: Storage;
+  } = $props();
 
   let choice = $state("");
   let note = $state("");
@@ -17,10 +24,18 @@
 
   async function submit() {
     error = null;
-    const token = getToken(store);
-    if (token === null) {
-      error = "No answer token in this browser: set one on the token page.";
-      return;
+    // Signed in, the browser's session cookie answers; otherwise the
+    // stored answer token does, whether or not sign-in is configured.
+    let token: string | null = null;
+    if (auth?.actor == null) {
+      token = getToken(store);
+      if (token === null) {
+        error =
+          auth !== null
+            ? "Not signed in: sign in to answer."
+            : "No answer token in this browser: set one on the token page.";
+        return;
+      }
     }
     if (choice === "") {
       error = "Pick an option.";

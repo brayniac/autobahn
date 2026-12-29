@@ -60,6 +60,7 @@ describe("Questions on the inbox", () => {
       notifications: [],
       leads: [],
       alerts: [],
+      auth: null,
     };
     const { container } = render(Inbox, { data });
     const card = container.querySelector("article#WEB-3-q1")!;
@@ -97,6 +98,7 @@ describe("Questions on the inbox", () => {
         notifications: [],
         leads: [],
         alerts: [],
+        auth: null,
       },
     });
     expect(screen.getByText("No open owner questions.")).toBeTruthy();
@@ -217,5 +219,124 @@ describe("The token page", () => {
       expect(screen.getByRole("status").textContent).toContain("refused"),
     );
     expect(getToken(store)).toBeNull();
+  });
+});
+
+describe("Web sign-in (AB-3948)", () => {
+  it("posts with the session, not a bearer header, when signed in", async () => {
+    const fetchImpl = vi.fn(async () =>
+      ok({ id: Q.id, state: "answered", answer: "a" }),
+    );
+    const { container } = render(QuestionCard, {
+      q: Q,
+      auth: { actor: "alice" },
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      store: memStore(), // no token anywhere in this browser
+    });
+    await fireEvent.click(container.querySelector('input[value="a"]')!);
+    await fireEvent.click(screen.getByRole("button", { name: "Answer" }));
+    await waitFor(() => expect(screen.getByText("Answered: a.")).toBeTruthy());
+    const [url, init] = fetchImpl.mock.calls[0] as unknown as [
+      string,
+      RequestInit,
+    ];
+    expect(url).toBe(answerPath(Q.id));
+    const headers = init.headers as Record<string, string>;
+    expect(headers.Authorization).toBeUndefined();
+  });
+
+  it("asks to sign in when sign-in is on, signed out, and no token", async () => {
+    const fetchImpl = vi.fn();
+    const { container } = render(QuestionCard, {
+      q: Q,
+      auth: { actor: null },
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      store: memStore(),
+    });
+    await fireEvent.click(container.querySelector('input[value="a"]')!);
+    await fireEvent.click(screen.getByRole("button", { name: "Answer" }));
+    expect(screen.getByRole("alert").textContent).toContain("sign in");
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("the inbox names the signed-in person and signs out", async () => {
+    const fetchImpl = vi.fn(async () => new Response(null, { status: 204 }));
+    const reload = vi.fn();
+    const data: InboxData = {
+      questions: [Q],
+      unstructured: [],
+      items: [],
+      flags: [],
+      notifications: [],
+      leads: [],
+      alerts: [],
+      auth: { actor: "alice" },
+    };
+    const { container } = render(Inbox, {
+      data,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      reload,
+    });
+    expect(container.querySelector("#signin-state")!.textContent).toContain(
+      "Signed in as alice",
+    );
+    // The token-page hint is gone; the card is still there.
+    expect(screen.queryByRole("link", { name: "token page" })).toBeNull();
+    expect(container.querySelector("article#WEB-3-q1")).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(reload).toHaveBeenCalled());
+    const [url, init] = fetchImpl.mock.calls[0] as unknown as [
+      string,
+      RequestInit,
+    ];
+    expect(url).toBe("/api/logout");
+    expect(init.method).toBe("POST");
+  });
+
+  it("the inbox links to sign-in when signed out", () => {
+    const { container } = render(Inbox, {
+      data: {
+        questions: [],
+        unstructured: [],
+        items: [],
+        flags: [],
+        notifications: [],
+        leads: [],
+        alerts: [],
+        auth: { actor: null },
+      },
+    });
+    const link = container.querySelector("#signin-state a")!;
+    expect(link.getAttribute("href")).toBe("/api/oidc/login");
+    expect(link.textContent).toBe("Sign in");
+  });
+
+  it("the token page shows the signed-in state instead of the form", async () => {
+    const fetchImpl = vi.fn(async () => new Response(null, { status: 204 }));
+    const reload = vi.fn();
+    const signedIn = render(InboxToken, {
+      data: { auth: { actor: "alice" } },
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      reload,
+    });
+    expect(
+      signedIn.container.querySelector("#signin-state")!.textContent,
+    ).toContain("Signed in as alice");
+    expect(signedIn.container.querySelector("input")).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() => expect(reload).toHaveBeenCalled());
+    signedIn.unmount();
+
+    const signedOut = render(InboxToken, {
+      data: { auth: { actor: null } },
+    });
+    expect(
+      signedOut.container.querySelector("#signin-state")!.textContent,
+    ).toContain("Not signed in");
+    expect(signedOut.container.querySelector("input")).toBeNull();
+    const link = signedOut.container.querySelector(
+      'a[href="/api/oidc/login"]',
+    )!;
+    expect(link.textContent).toBe("Sign in");
   });
 });
