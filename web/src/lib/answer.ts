@@ -3,6 +3,11 @@
 // GET-only; the answer goes to the JSON API, through the server's bearer
 // layer, with the answer token as `Authorization: Bearer`. A bearer header,
 // not a cookie, so a page on another site cannot send it.
+//
+// With web sign-in configured (AB-3948) the browser holds a session cookie
+// instead: the answer posts with no Authorization header and the server
+// resolves the `HttpOnly` cookie, which this script cannot read, to the
+// signed-in person.
 
 /** The `localStorage` key of the answer token. */
 export const TOKEN_KEY = "autobahn-answer-token";
@@ -26,28 +31,45 @@ export function answerPath(id: string): string {
   return `/api/questions/${encodeURIComponent(id)}/answer`;
 }
 
+/** Where the sign-in starts when web sign-in is configured. */
+export const SIGNIN_PATH = "/api/oidc/login";
+
+/** End the session. Returns whether the server confirmed it. */
+export async function logout(
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  try {
+    const resp = await fetchImpl("/api/logout", { method: "POST" });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
 export type AnswerResult =
   | { ok: true; state: string; answer: string }
   | { ok: false; status: number; error: string };
 
-/** Post an answer with the stored token. */
+/** Post an answer: with `token` as a bearer header, or, when `token` is
+ * null, with the session cookie the browser sends on its own. */
 export async function postAnswer(
   id: string,
   answer: string,
   note: string,
-  token: string,
+  token: string | null,
   fetchImpl: typeof fetch = fetch,
 ): Promise<AnswerResult> {
   const body: { answer: string; note?: string } = { answer };
   if (note.trim() !== "") body.note = note.trim();
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (token !== null) headers.Authorization = `Bearer ${token}`;
   let resp: Response;
   try {
     resp = await fetchImpl(answerPath(id), {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-      },
+      headers,
       body: JSON.stringify(body),
     });
   } catch (e) {

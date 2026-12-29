@@ -617,6 +617,7 @@ async fn the_route_answers_with_the_selection() {
         metrics_exclude_projects: vec![],
         ui_exclude_projects: vec![],
         researcher_url: None,
+        web_auth: None,
     };
     let app = api::router(w.svc.clone(), config);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

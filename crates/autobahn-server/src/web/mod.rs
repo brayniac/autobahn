@@ -1,15 +1,19 @@
 //! Read-only web UI: server-rendered status pages (design milestone 2).
 //!
 //! The pages are served outside the bearer-token layer, like `/metrics`, and
-//! only to requests whose `Host` passes [`crate::api::host_allowed`]. There
-//! is no login: every read runs as [`viewer`], a fixed admin actor that is
-//! not stored in the database. The Host check blocks DNS rebinding from a
-//! browser; it does not limit which clients can read. Any client that can
-//! connect to the listen address sees every customer's projects except the
-//! ones in `exclude` (for example by sending the server's IP as Host). Only GET (and the
-//! HEAD axum answers with it) is routed; every write stays in MCP.
+//! only to requests whose `Host` passes [`crate::api::host_allowed`]. Every
+//! read runs as [`viewer`], a fixed admin actor that is not stored in the
+//! database. The Host check blocks DNS rebinding from a browser; it does not
+//! limit which clients can read. Any client that can connect to the listen
+//! address sees every customer's projects except the ones in `exclude` (for
+//! example by sending the server's IP as Host). Only GET (and the HEAD axum
+//! answers with it) is routed; every write stays in MCP — except, with web
+//! sign-in configured (AB-3948), the sign-in routes [`login`] mounts here:
+//! `GET /api/oidc/login` and `/api/oidc/callback` write only the session
+//! store, and `POST /api/logout` ends a session.
 
 mod app;
+mod login;
 mod markdown;
 mod research;
 pub mod research_client;
@@ -137,6 +141,9 @@ struct Ui {
     /// Optional client to `researcher serve`. When `Some`, `/research*`
     /// routes are mounted and the `Research` nav tab is shown.
     research: Option<Arc<research_client::ResearchClient>>,
+    /// Web sign-in (AB-3948). When `Some`, the sign-in routes are mounted
+    /// and the inbox pages show the signed-in state.
+    auth: Option<Arc<crate::signin::WebAuth>>,
 }
 
 impl Ui {
@@ -177,10 +184,14 @@ fn viewer() -> Actor {
 /// authentication layer. `hosts` are the names `host_allowed` accepts.
 /// When `researcher_url` is `Some`, `/research*` routes are mounted and the
 /// `Research` nav tab is enabled; when `None`, `/research*` is unmounted.
+/// When `web_auth` is `Some`, the sign-in routes are mounted; when `None`,
+/// they stay unrouted and answer 401 from the bearer fallback, as before
+/// AB-3948.
 pub fn router(
     hosts: Arc<Vec<String>>,
     exclude: Vec<String>,
     researcher_url: Option<String>,
+    web_auth: Option<Arc<crate::signin::WebAuth>>,
 ) -> Router<Service> {
     let research = researcher_url.map(|u| {
         Arc::new(
@@ -208,6 +219,15 @@ pub fn router(
         .route("/d/{project}/{*path}", get(doc))
         // Not `/d/.../path.json`: a doc path may end in `.json`.
         .route("/d.json/{project}/{*path}", get(doc_json));
+    if let Some(auth) = web_auth.clone() {
+        r = r.merge(
+            Router::new()
+                .route("/api/oidc/login", get(login::oidc_login))
+                .route("/api/oidc/callback", get(login::oidc_callback))
+                .route("/api/logout", axum::routing::post(login::logout))
+                .layer(Extension(auth)),
+        );
+    }
     if research.is_some() {
         r = r
             .route("/research", get(research::overview))
@@ -226,30 +246,34 @@ pub fn router(
             .route("/research/feedback", get(research::feedback))
             .route("/research/feedback.json", get(research::feedback_json));
     }
-    r.layer(Extension(Arc::new(Ui { exclude, research })))
-        .layer(middleware::from_fn(move |req: Request, next: Next| {
-            let hosts = hosts.clone();
-            async move {
-                if !crate::api::host_allowed(req.headers(), &hosts) {
-                    return StatusCode::FORBIDDEN.into_response();
-                }
-                let mut resp = next.run(req).await;
-                let h = resp.headers_mut();
-                h.insert(
-                    header::CONTENT_SECURITY_POLICY,
-                    HeaderValue::from_static(CSP),
-                );
-                h.insert(
-                    header::X_CONTENT_TYPE_OPTIONS,
-                    HeaderValue::from_static("nosniff"),
-                );
-                h.insert(
-                    header::REFERRER_POLICY,
-                    HeaderValue::from_static("no-referrer"),
-                );
-                resp
+    r.layer(Extension(Arc::new(Ui {
+        exclude,
+        research,
+        auth: web_auth,
+    })))
+    .layer(middleware::from_fn(move |req: Request, next: Next| {
+        let hosts = hosts.clone();
+        async move {
+            if !crate::api::host_allowed(req.headers(), &hosts) {
+                return StatusCode::FORBIDDEN.into_response();
             }
-        }))
+            let mut resp = next.run(req).await;
+            let h = resp.headers_mut();
+            h.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static(CSP),
+            );
+            h.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            h.insert(
+                header::REFERRER_POLICY,
+                HeaderValue::from_static("no-referrer"),
+            );
+            resp
+        }
+    }))
 }
 
 /// A page handler's error: a service error or a template failure, carrying
@@ -1260,7 +1284,11 @@ async fn about_json(
 
 /// The inbox's data: the proposed tasks of every project the UI shows,
 /// newest first.
-async fn inbox_data(svc: &Service, ui: &Ui) -> Result<app::InboxData, Error> {
+async fn inbox_data(
+    svc: &Service,
+    ui: &Ui,
+    headers: &axum::http::HeaderMap,
+) -> Result<app::InboxData, Error> {
     let v = viewer();
     let hidden = Hidden::load(svc, &v, ui).await?;
     let mut tasks = Vec::new();
@@ -1395,6 +1423,7 @@ async fn inbox_data(svc: &Service, ui: &Ui) -> Result<app::InboxData, Error> {
         items,
         flags,
         notifications,
+        auth: auth_view(ui, headers),
     })
 }
 
@@ -1547,29 +1576,52 @@ fn demand_label(kind: &str, n: i64) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// The signed-in state for a page, from the session cookie: `None` when
+/// web sign-in is not configured, else the signed-in actor handle or
+/// `None` of it (AB-3948).
+fn auth_view(ui: &Ui, headers: &axum::http::HeaderMap) -> Option<app::SignedIn> {
+    let auth = ui.auth.as_ref()?;
+    Some(app::SignedIn {
+        actor: login::signed_in(auth, headers),
+    })
+}
+
 /// `/inbox/token`: keep an answer token in this browser. The page's script
 /// stores it in `localStorage`; nothing is sent to the server but the
-/// token check, `GET /api/me` with the token as a bearer header.
-async fn inbox_token(Extension(ui): Extension<Arc<Ui>>) -> Page {
+/// token check, `GET /api/me` with the token as a bearer header. With web
+/// sign-in configured the page shows the signed-in state instead of the
+/// paste form.
+async fn inbox_token(Extension(ui): Extension<Arc<Ui>>, headers: axum::http::HeaderMap) -> Page {
     app::shell(
         "inbox-token.html",
-        &app::InboxTokenData {},
+        &app::InboxTokenData {
+            auth: auth_view(&ui, &headers),
+        },
         ui.research_enabled(),
     )
     .map_err(|e| ui.fail(e))
 }
 
-async fn inbox(State(svc): State<Service>, Extension(ui): Extension<Arc<Ui>>) -> Page {
-    let data = inbox_data(&svc, &ui).await.map_err(|e| ui.fail(e))?;
+async fn inbox(
+    State(svc): State<Service>,
+    Extension(ui): Extension<Arc<Ui>>,
+    headers: axum::http::HeaderMap,
+) -> Page {
+    let data = inbox_data(&svc, &ui, &headers)
+        .await
+        .map_err(|e| ui.fail(e))?;
     app::shell("inbox.html", &data, ui.research_enabled()).map_err(|e| ui.fail(e))
 }
 
 async fn inbox_json(
     State(svc): State<Service>,
     Extension(ui): Extension<Arc<Ui>>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, WebError> {
     Ok(usage::json_response(
-        &inbox_data(&svc, &ui).await.map_err(|e| ui.fail(e))?,
+        &inbox_data(&svc, &ui, &headers)
+            .await
+            .map_err(|e| ui.fail(e))?,
     ))
 }
 
