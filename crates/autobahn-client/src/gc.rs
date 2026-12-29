@@ -2000,6 +2000,7 @@ mod tests {
                 memory_arm: None,
                 memory_fetch_status: None,
                 gateway: None,
+                api_credit: None,
                 sandbox: None,
             };
             std::fs::write(
@@ -2161,6 +2162,7 @@ mod tests {
             memory_arm: None,
             memory_fetch_status: None,
             gateway: None,
+            api_credit: None,
             sandbox: None,
         };
 

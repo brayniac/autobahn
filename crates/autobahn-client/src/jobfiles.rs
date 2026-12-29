@@ -600,6 +600,13 @@ pub struct Spec {
     /// and on a spec from before AB-87.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<crate::sandbox::SandboxSpec>,
+    /// The subscription whose monthly API credit the worker's key spends
+    /// (its `api_credit`, AB-3041), which the worker config in this spec
+    /// never carries: the job's end writes its cost and credit error to
+    /// that credit's ledger. `None` for any other worker and on a spec
+    /// from before AB-3041.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_credit: Option<String>,
 }
 
 fn is_default_push(p: &PushConfig) -> bool {
@@ -683,6 +690,7 @@ impl Spec {
             memory_arm: None,
             memory_fetch_status: None,
             gateway: None,
+            api_credit: None,
             sandbox: None,
         }
     }

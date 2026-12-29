@@ -1737,6 +1737,7 @@ impl Dispatcher {
             memory_fetch_status: prepared.memory_fetch_status,
             gateway: gateway_job.clone(),
             sandbox: sandbox.map(|s| s.spec),
+            api_credit: w.api_credit.clone(),
         };
         st.job.branch = prepared.branch.clone();
         st.job.base = prepared.base_desc.clone();
@@ -4199,7 +4200,7 @@ pub(crate) fn credit_entry_of(
     if st.phase != Phase::Done {
         return None;
     }
-    let name = spec.worker_config.api_credit.clone()?;
+    let name = spec.api_credit.clone()?;
     let dir = spec.job_dir.join(TRAJECTORY_DIR);
     let format = spec.worker_config.trajectory_format.as_deref();
     let cost_usd = usage_of_files(&dir, None, format).and_then(|u| u.cost_usd);
