@@ -897,14 +897,20 @@ and a task asks you to sign in again (`claude auth login`), and it closes
 once the login is valid; 48 hours before the expiry (`[leads]
 credentials_warn_hours`) a task warns you once. It launches the CLI with
 `DISABLE_AUTOUPDATER=1`, so lead sessions never stop at an update prompt:
-update the lead CLI yourself (`claude update`). `leads check` shows each
+update the lead CLI yourself (`claude update`). It checks that the login
+has the MCP servers `autobahn` and `autobahn-client` (at user scope, for
+the repo, or in its `.mcp.json`) and the skills plugin
+(`autobahn-skills@autobahn`) enabled, reading their names only; without
+them a lead could not claim its lease, so none launches and a notice
+names the file and what is missing. `leads check` shows each
 project's preflight. A failed preflight is not a death. Other lead CLIs
 (agy, pi) are not checked. A `claude` lead that still stops at a prompt
 is killed at the 3-minute timeout below, and the client asks you at once,
 on a task with its screen, to answer the prompt by hand and reset.
 
 A session that has not claimed the lead lease 3 minutes after its launch
-is killed and counted as a death. After 3 deaths in a row the client
+is killed and counted as a death; a likely cause is a lead started
+without its MCP tools, which `leads check` checks. After 3 deaths in a row the client
 stops, and asks you on a task "automatic lead for AB keeps dying" whether
 to reset or disable.
 
@@ -964,7 +970,16 @@ without serves every lead, and a lead no pool serves is not launched. A
 subscription of a vendor other than claude has no usage reader and must
 set `automatic_share = 1` or `0`. A launch runs under the pool whose burn
 window is open, else the one whose window resets soonest — unused quota
-is lost at the reset — and a spent pool falls through. Each login is
+is lost at the reset — and a spent pool falls through. `profile =
+"~/.claude"` is the default login: its leads run with `CLAUDE_CONFIG_DIR`
+unset, since set to `~/.claude` Claude Code reads another config file
+(`~/.claude/.claude.json`, not `~/.claude.json`). Any other profile needs
+what the default one has, each step run with `CLAUDE_CONFIG_DIR` set to
+it: a login (`claude auth login`), both MCP servers (the `claude mcp add`
+commands above, with `--scope user`) and the plugin (`claude plugin
+install autobahn-skills@autobahn`). A pool whose login lacks a server or
+the plugin falls through like a spent one, and the notice `lead-tools`
+says which. Each login is
 checked in its own profile; the launch log and `leads check` name the
 choice and the reason (docs/design.md, "Routing automatic work across
 subscriptions"). An account's monthly API credit can be a pool of its

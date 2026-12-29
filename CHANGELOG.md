@@ -7,6 +7,20 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: a lead whose subscription's `profile` is `~/.claude`
+  launches with `CLAUDE_CONFIG_DIR` unset again (AB-4113, a regression of
+  AB-3041). Set to `~/.claude`, Claude Code reads `~/.claude/.claude.json`
+  instead of `~/.claude.json`, so the lead started without the `autobahn`
+  MCP servers, could not claim its lease and died at the 3-minute timeout,
+  three in a row stopping the project. The launch now removes the variable
+  (also from the leads' tmux server's environment), and the preflight,
+  the usage reading and the owner texts treat that profile as the default
+  login. The preflight also checks, by name only, that the lead's login
+  has the MCP servers `autobahn` and `autobahn-client` and the plugin
+  `autobahn-skills@autobahn`; a subscription whose login lacks one is
+  skipped by the routing (the `lead-tools` notice and `leads check` name
+  the file and what is missing), and with none left nothing launches. A
+  second profile needs a login, both servers and the plugin set up in it.
 - autobahn-client: adding slots to a group no longer erases its `stopped`
   marker before the scope check (AB-3982). `add_slots` cleared the stop once
   the server had the slots, then started the group's lowest planned slot,
