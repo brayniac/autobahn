@@ -935,6 +935,7 @@ mod tests {
             model: Some("qwen".into()),
             billing: Billing::Local,
             subscription: None,
+            api_credit: None,
             headless: true,
             command: vec!["SECRETCMD".into(), "{prompt}".into()],
             token: Some("SECRETTOKEN".into()),

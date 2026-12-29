@@ -183,6 +183,7 @@ fn worker(script: &Path) -> WorkerConfig {
         model: Some("qwen3-coder".into()),
         billing: Billing::Local,
         subscription: None,
+        api_credit: None,
         headless: true,
         command: vec!["sh".into(), script.display().to_string(), "{prompt}".into()],
         token: None,
@@ -8272,6 +8273,309 @@ async fn a_dispatch_on_an_unreadable_budget_warns_and_proceeds() {
         "{:?}",
         job.warnings
     );
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+}
+
+/// A writer the test's log lines go to.
+#[derive(Clone, Default)]
+struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// A config with the `billing = "api"` workers `names`, each running
+/// `script` with a claude stream-json trajectory on stdout and backed by
+/// subscription anthropic's credit ($100, cycle day 14).
+fn credit_cfg(script: &Path, names: &[&str]) -> Config {
+    use autobahn_client::config::{ApiCreditConfig, SubscriptionConfig};
+    let mut w = worker(script);
+    w.agent = "claude-code".into();
+    w.trajectory_format = Some("claude-stream-json".into());
+    w.trajectory_stdout = true;
+    w.billing = Billing::Api;
+    w.api_credit = Some("anthropic".into());
+    let mut cfg = Config {
+        allow_api_billing: true,
+        ..Default::default()
+    };
+    for n in names {
+        cfg.workers.insert((*n).into(), w.clone());
+    }
+    cfg.subscriptions.insert(
+        "anthropic".into(),
+        SubscriptionConfig {
+            api_credit: Some(ApiCreditConfig {
+                grant_usd: 100.0,
+                cycle_day: 14,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    cfg
+}
+
+/// Options whose cost endpoint reports $10 spent, refreshed now: before
+/// any job of the test ends, so every job's own cost counts on top.
+fn credit_opts() -> Options {
+    use autobahn_client::credit::{CostReading, FakeCredit};
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut o = opts(None);
+    o.dispatch_hooks.fake_credit = Some(FakeCredit(Arc::new(move |_, _| {
+        Ok(CostReading {
+            spent_usd: 10.0,
+            refreshed_at_ms: Some(now),
+        })
+    })));
+    o
+}
+
+/// Sweep the state directory as gc would 25 hours from now with every
+/// retention at a day, and check that job `id`'s directory is gone.
+async fn sweep_job_away(s: &Setup, id: &str) {
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    let day = Duration::from_secs(86_400);
+    let o = autobahn_client::gc::Options {
+        dry_run: false,
+        now_ms: autobahn_client::jobfiles::now_ms() + 25 * 3_600_000,
+        worktree_retention: day,
+        job_dir_retention: day,
+        uploaded_retention: day,
+        build_dirs: vec![],
+        measure_kept: false,
+    };
+    let t0 = std::time::Instant::now();
+    while layout.job_dir(id).exists() && t0.elapsed() < Duration::from_secs(10) {
+        autobahn_client::gc::sweep(&layout, &o).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!layout.job_dir(id).exists(), "gc kept job {id}");
+}
+
+/// A stream-json result line, with `is_error` and `total_cost_usd`.
+fn result_line(is_error: bool, result: &str, cost: f64) -> String {
+    format!(
+        "printf '%s\\n' '{{\"type\":\"result\",\"is_error\":{is_error},\"result\":\"{result}\",\
+         \"total_cost_usd\":{cost}}}'\n"
+    )
+}
+
+/// AB-3041, AB-3275: a job on the credit's key whose agent ended on the
+/// API's "credit balance is too low" error exhausts the credit for the
+/// rest of the cycle, though the (lagging) cost reading shows credit
+/// left; and it still does once gc has removed the job's directory, from
+/// the credit's ledger.
+#[tokio::test]
+async fn a_credit_too_low_error_refuses_the_next_dispatch_after_gc() {
+    let s = setup().await;
+    let body = format!(
+        "{}{GOOD}",
+        result_line(true, "Credit balance is too low", 0.0)
+    );
+    let sh = script(&s, "too-low.sh", &body);
+    let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api"]), credit_opts());
+    let job = d.dispatch("WEB-1", "api", &s.repo).await.unwrap();
+    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    sweep_job_away(&s, &job.id).await;
+    let e = d.dispatch("WEB-2", "api", &s.repo).await.unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(msg.contains("credit balance is too low"), "{msg}");
+}
+
+/// AB-3041: the cost a credit-backed job reported counts against the credit
+/// after gc has removed its directory, and it counts for every worker on
+/// the credit, not only the one that ran it.
+#[tokio::test]
+async fn a_jobs_cost_spends_the_credit_for_every_worker_after_gc() {
+    let s = setup().await;
+    let body = format!("{}{GOOD}", result_line(false, "done", 95.0));
+    let sh = script(&s, "costly.sh", &body);
+    let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api-1", "api-2"]), credit_opts());
+    let job = d.dispatch("WEB-1", "api-1", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    sweep_job_away(&s, &job.id).await;
+    for w in ["api-2", "api-1"] {
+        let e = d.dispatch("WEB-2", w, &s.repo).await.unwrap_err();
+        let msg = format!("{e:#}");
+        assert!(
+            msg.contains("is exhausted") && msg.contains("$-5.00"),
+            "{msg}"
+        );
+    }
+}
+
+/// AB-3041: only the agent's own terminal error exhausts the credit. A
+/// successful job that read a file quoting the error (a tool_result), whose
+/// model wrote it in a reply, and whose stderr carries it leaves the credit
+/// as it was.
+#[tokio::test]
+async fn a_job_that_only_quotes_the_credit_error_leaves_the_credit() {
+    let s = setup().await;
+    let quoted = r#"printf '%s\n' '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"- A job that got the API credit balance is too low error"}]}}'
+printf '%s\n' '{"type":"assistant","message":{"model":"claude-opus-5-5","content":[{"type":"text","text":"The changelog says: credit balance is too low."}]}}'
+echo 'Credit balance too low' >&2
+"#;
+    let body = format!("{quoted}{}{GOOD}", result_line(false, "done", 1.0));
+    let sh = script(&s, "quotes.sh", &body);
+    let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api"]), credit_opts());
+    let job = d.dispatch("WEB-1", "api", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+    let job = d.dispatch("WEB-2", "api", &s.repo).await.unwrap();
+    assert_eq!(but_argv(&job.warnings), Vec::<&String>::new());
+    d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+}
+
+/// AB-3041: a credit ledger that cannot be parsed refuses the dispatch: the
+/// guard fails closed on its own records as on the reading.
+#[tokio::test]
+async fn an_unreadable_credit_ledger_refuses_the_dispatch() {
+    let s = setup().await;
+    let sh = script(&s, "good.sh", GOOD);
+    let state = s.tmp.path().join("state");
+    let p = autobahn_client::credit::ledger_path(&state, "anthropic");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, "not json").unwrap();
+    let d = dispatcher_cfg(&s, credit_cfg(&sh, &["api"]), credit_opts());
+    let e = d.dispatch("WEB-1", "api", &s.repo).await.unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains("could not be read") && msg.contains("credit ledger"),
+        "{msg}"
+    );
+}
+
+/// AB-3041: the API-credit guard. A `billing = "api"` worker whose
+/// `api_credit` pool is exhausted or unreadable is refused before the
+/// claim, with the error naming the explicit override; with
+/// `allow_over_credit` the job runs and the override is a job warning;
+/// with credit left it runs unwarned.
+#[tokio::test]
+async fn an_api_worker_on_a_spent_credit_is_refused_without_the_override() {
+    use autobahn_client::config::{ApiCreditConfig, SubscriptionConfig};
+    use autobahn_client::credit::{CostReading, FakeCredit};
+
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let now = chrono::Utc::now().timestamp_millis();
+    let reading = move |spent_usd: f64| CostReading {
+        spent_usd,
+        refreshed_at_ms: Some(now),
+    };
+    let mut w = worker(&good);
+    w.billing = Billing::Api;
+    w.api_credit = Some("anthropic".into());
+    let cfg = |allow_over_credit: bool| {
+        let mut cfg = Config {
+            allow_api_billing: true,
+            ..Default::default()
+        };
+        cfg.workers.insert("api".into(), w.clone());
+        cfg.subscriptions.insert(
+            "anthropic".into(),
+            SubscriptionConfig {
+                api_credit: Some(ApiCreditConfig {
+                    grant_usd: 100.0,
+                    cycle_day: 14,
+                    allow_over_credit,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        cfg
+    };
+    let with_spend = |spent_usd: f64| {
+        let mut o = opts(None);
+        o.dispatch_hooks.fake_credit =
+            Some(FakeCredit(Arc::new(move |_, _| Ok(reading(spent_usd)))));
+        o
+    };
+
+    // Exhausted: refused, and the error names the override key.
+    let d = dispatcher_cfg(&s, cfg(false), with_spend(100.0));
+    let e = d.dispatch("WEB-1", "api", &s.repo).await.unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains("is exhausted") && msg.contains("allow_over_credit = true"),
+        "{msg}"
+    );
+    // Refused before the claim: the task is as it was, and no job exists.
+    let t = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(t.task.state, "ready");
+    assert_eq!(t.task.lease_holder, None);
+    assert!(!t.history.iter().any(|e| e.kind == "task_claimed"));
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    assert!(layout.job_ids().is_empty(), "{:?}", layout.job_ids());
+
+    // Unreadable: the guard fails closed, unlike the weekly budget's
+    // warning (AB-3693).
+    let mut o = opts(None);
+    o.dispatch_hooks.fake_credit = Some(FakeCredit(Arc::new(|_, _| {
+        anyhow::bail!("the cost endpoint is unreachable")
+    })));
+    let d = dispatcher_cfg(&s, cfg(false), o);
+    let e = d.dispatch("WEB-1", "api", &s.repo).await.unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains("could not be read") && msg.contains("allow_over_credit = true"),
+        "{msg}"
+    );
+
+    // The explicit override: the job runs, and the override is a warning
+    // on the job and a line in the dispatch log.
+    let d = dispatcher_cfg(&s, cfg(true), with_spend(100.0));
+    let buf = LogBuf::default();
+    let log = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish(),
+    );
+    let job = {
+        use tracing::instrument::WithSubscriber;
+        d.dispatch("WEB-1", "api", &s.repo)
+            .with_subscriber(log)
+            .await
+            .unwrap()
+    };
+    let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        logged.contains("dispatching WEB-1 to worker api")
+            && logged.contains("allow_over_credit is set"),
+        "{logged}"
+    );
+    assert!(
+        job.warnings.iter().any(|w| w.contains("is exhausted")
+            && w.contains("allow_over_credit is set")
+            && w.contains("bill money past the credit")),
+        "{:?}",
+        job.warnings
+    );
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+    // Credit left: no credit warning, and the job runs.
+    let d = dispatcher_cfg(&s, cfg(false), with_spend(10.0));
+    let job = d.dispatch("WEB-2", "api", &s.repo).await.unwrap();
+    assert_eq!(but_argv(&job.warnings), Vec::<&String>::new());
     let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 }

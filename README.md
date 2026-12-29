@@ -949,11 +949,29 @@ subscription's usage was read with. An open burn window and an unreadable
 or stale budget raise notices of their own; a budget notice that names its
 window's reset expires there.
 
-An unattended lead dispatches only workers naming its `[leads]
-subscription` or `billing = "local"` ones; `dispatch` refuses any other
-(docs/design.md, "A lead's dispatch is confined to its own subscription").
-With `[leads] subscription` unset, unattended leads may dispatch local
-workers only.
+An unattended lead dispatches only workers naming the subscription it
+was launched under or `billing = "local"` ones; `dispatch` refuses any
+other (docs/design.md, "A lead's dispatch is confined to its own
+subscription"). With no `[leads]` subscription set, unattended leads may
+dispatch local workers only.
+
+With several accounts, `[leads] subscriptions = ["a", "b"]` lists the
+pools and each `[subscriptions.<name>]` may set `vendor` and `profile`
+(the login's config directory, set in the launch environment as
+`CLAUDE_CONFIG_DIR` for claude, or as `profile_env` for another vendor).
+A pool with an explicit `vendor` serves only leads of that vendor; one
+without serves every lead, and a lead no pool serves is not launched. A
+subscription of a vendor other than claude has no usage reader and must
+set `automatic_share = 1` or `0`. A launch runs under the pool whose burn
+window is open, else the one whose window resets soonest — unused quota
+is lost at the reset — and a spent pool falls through. Each login is
+checked in its own profile; the launch log and `leads check` name the
+choice and the reason (docs/design.md, "Routing automatic work across
+subscriptions"). An account's monthly API credit can be a pool of its
+own: `[subscriptions.<name>.api_credit]` names the grant, the billing
+cycle day and the reserve kept back, and a `billing = "api"` worker with
+`api_credit = "<name>"` is refused while the credit is exhausted or
+unreadable, unless the table sets `allow_over_credit = true`.
 
 `autobahn-client leads` lists each project's session and state; `leads stop
 AB` winds AB's lead down; `leads reset AB` clears its death count and an
