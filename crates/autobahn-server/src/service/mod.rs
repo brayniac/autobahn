@@ -261,6 +261,17 @@ impl Service {
             let c = self.resolve_customer(actor, customer).await?;
             qb.push(" AND e.customer_id = ").push_bind(c.id);
         }
+        if project.is_none() {
+            // As in `catch_up`: what is left of a merged project is in no
+            // listing, so activity over every project leaves out the events
+            // that stay on its row. Events with no project are kept, and
+            // naming its `_MERGED` key still reads them.
+            qb.push(
+                " AND NOT EXISTS (SELECT 1 FROM projects m \
+                 WHERE m.id = COALESCE(t.project_id, e.project_id) \
+                 AND m.merged_into IS NOT NULL)",
+            );
+        }
         qb.push(" ORDER BY e.id DESC LIMIT ")
             .push_bind(limit.clamp(1, 500));
         Ok(qb.build_query_as().fetch_all(&self.pool).await?)

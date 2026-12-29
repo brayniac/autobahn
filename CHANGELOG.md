@@ -155,6 +155,11 @@ package when that version is new.
   creation, updates, renames and training changes) no longer show on the
   activity page or in an unscoped `catch_up`. Its old key and refs still
   resolve to the destination, and its exact `_MERGED` key still reads it.
+- autobahn-server: `GET /api/activity` with no project named, over every
+  project or over a customer, leaves out the events that stay on a
+  merged-away project's `<KEY>_MERGED` row, as `catch_up` does (AB-3919).
+  Events with no project still appear, and naming the `_MERGED` key still
+  returns its events.
 - autobahn-client: automatic lead launches route across several configured
   subscriptions by reset time (AB-3041). `[leads] subscriptions` lists the
   pools; each `[subscriptions.<name>]` can set `vendor`, `profile` (the
