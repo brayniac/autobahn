@@ -1119,12 +1119,12 @@ sudo install -o root -g autobahn -m 0640 server.toml /etc/autobahn/server.toml
 echo 'AUTOBAHN_SERVER_CONFIG=/etc/autobahn/server.toml' | sudo tee -a /etc/autobahn/server.env
 # 4. Restart, and check that it started with sign-in on.
 sudo systemctl restart autobahn-server
-journalctl -u autobahn-server -n 20 | grep 'web sign-in enabled'
+sudo journalctl -u autobahn-server -n 50 | grep 'web sign-in enabled'
 systemctl is-active autobahn-server
 ```
 
 Delete the file `secret` once it is installed. If the service does not
-start, `journalctl -u autobahn-server` names the file or the setting it
+start, `sudo journalctl -u autobahn-server` names the file or the setting it
 refused; until the config is right, remove the line from `server.env` and
 restart to go back to the pasted token.
 
@@ -1137,13 +1137,16 @@ server, so it must reach the issuer over HTTPS. `GET /api/oidc/login` starts
 a sign-in (the inbox links to it), and `POST /api/logout` ends the session.
 
 With the config set, `/inbox` and `/inbox/token` show who is signed in, the
-token paste form is hidden, and a signed-in browser needs no answer token.
-Without `--config` nothing else changes: the sign-in routes stay unrouted
-and the token page works as before, so the change deploys safely before the
-config exists. The data of `/inbox` and `/inbox/token` (and `/inbox.json`)
-gains `"auth": null`, and startup logs one line saying sign-in is off. To remove a person, delete their `[[web.users]]` entry and restart;
-their saved sessions are dropped on load. Reads stay as they are: pages are
-served without a login, under the Host check above.
+token paste form is hidden, and the inbox answers only with the session: an
+answer token stored in the browser from before is never sent, and both
+pages delete it. Without `--config` nothing else changes: the sign-in
+routes stay unrouted and the token page works as before, so the change
+deploys safely before the config exists. The data of `/inbox` and
+`/inbox/token` (and `/inbox.json`) gains `"auth": null`, and startup logs
+one line saying sign-in is off. To remove a person, delete their
+`[[web.users]]` entry and restart; their saved sessions are dropped on
+load. Reads stay as they are: pages are served without a login, under the
+Host check above.
 
 ### Research pages
 

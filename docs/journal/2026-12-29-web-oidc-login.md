@@ -134,5 +134,25 @@ cookie that holds only an opaque session id.
 
 ## Verification
 
-- `cargo test --locked --workspace`
-- `.autobahn/pre-handoff`
+Run on 2026-12-29 at the branch head, on a shared host under heavy load.
+
+- `cargo test --locked -p autobahn-server --lib --test cli --test web_login
+  --test web`: 124, 13, 17 and 93 passed (one ignored, the screenshot
+  server).
+- `bash scripts/ci-web.sh`: eslint, prettier, svelte-check (0 errors, 0
+  warnings), vitest (249 passed) and the build; "web-dist matches the
+  source".
+- Each check in `oidc.rs` and `web/login.rs` was broken once, and the
+  named test failed every time (13 of 13 killed): the signature
+  (`insecure_decode`; `bad_signature_is_refused`), `aud`
+  (`wrong_audience_is_refused`), `azp`
+  (`several_audiences_need_azp_to_be_the_client`), `exp`
+  (`expired_token_is_refused`), `nbf` (`future_nbf_is_refused`),
+  `email_verified` (`unverified_email_is_refused`), the JWKS refetch on an
+  unknown kid (`unknown_key_id_fetches_the_jwks_again`), the no-redirect
+  client (`token_endpoint_redirect_is_not_followed`), the state's single
+  use and its expiry (`reused_state_is_refused`,
+  `expired_state_is_refused`), the bound on pending sign-ins
+  (`pending_sign_ins_are_bounded`), the session cookie's `Max-Age`
+  (`signing_in_answers_a_question_as_the_person`) and `Secure` on the state
+  cookie (`a_good_token_signs_in`).
