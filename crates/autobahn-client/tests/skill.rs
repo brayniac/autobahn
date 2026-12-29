@@ -220,6 +220,8 @@ fn the_lead_skills_state_the_lease_and_unattended_rules() {
         "`release_lead`",
         "`handoff_path`",
         "`handoff_version`",
+        "Releasing before the doc is written is an error",
+        "\"Jobs running\"",
         "**Lease lost.**",
         "## Ready to merge",
         "`ask_owner`",
@@ -257,6 +259,8 @@ fn the_lead_skills_state_the_lease_and_unattended_rules() {
         "(`/exit`)",
         "After `lead-suspend`, end your turn",
         "\"Suspend now with the lead-suspend skill.\"",
+        "Releasing the lead lease before the suspend handoff doc is written is an error",
+        "\"Jobs running\"",
     ] {
         assert!(
             unattended.contains(must),
