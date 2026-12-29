@@ -453,6 +453,139 @@ async fn a_clean_suspend_respawns_only_for_newer_reasons() {
 }
 
 #[tokio::test]
+async fn a_reason_arising_while_the_lead_ran_relaunches_after_its_clean_end() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    // A new reason (an owner answers) while the lead is suspending; the
+    // suspend ends clean a minute later without seeing it (AB-3981).
+    w.demand("AB", 0);
+    w.clock.advance(MIN);
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(did.iter().any(|l| l.contains("ended clean")), "{did:?}");
+    assert_eq!(
+        w.pd("AB").last_end().unwrap().started_ms,
+        Some(T0 + MIN),
+        "the clean end records the session's launch"
+    );
+    // Past min_gap_minutes, the unseen reason launches the next lead.
+    w.clock.advance(31 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+}
+
+#[tokio::test]
+async fn a_leads_repeated_listing_of_a_waiting_task_launches_nothing_but_an_answer_does() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    for n in 0..3 {
+        // Each lead is launched for fresh demand, lists the same waiting
+        // task in a new doc version and suspends clean.
+        w.demand("AB", 20 * MIN);
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+        let did = lp.round(&c).await;
+        assert_eq!(w.mux.launches().len(), n + 1, "{did:?}");
+        w.lead_claims("AB");
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+        w.doc_written("handoffs/lead-2026-12-29");
+        let doc_at = w.clock.now();
+        w.clock.advance(MIN);
+        w.lead_suspends("AB");
+        w.mux.with("AB", |p| p.dead = Some(Some(0)));
+        lp.round(&c).await;
+        assert!(w.pd("AB").last_end().unwrap().clean);
+        w.server.set("AB", |d| {
+            d.reasons.push(Reason {
+                kind: "ready_dispatch".into(),
+                task: "AB-2".into(),
+                since: doc_at,
+            })
+        });
+        // Hours pass: the listing is not news, and no lead launches.
+        for _ in 0..4 {
+            w.clock.advance(60 * MIN);
+            lp.round(&c).await;
+            lp.round(&c).await;
+        }
+        assert_eq!(w.mux.launches().len(), n + 1, "relaunched for its listing");
+    }
+    // An owner's answer that arrives while a lead runs does launch one.
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.launches().len(), 4);
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.demand("AB", 0);
+    w.server
+        .set("AB", |d| d.reasons[0].kind = "owner_answered".into());
+    w.clock.advance(MIN);
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    lp.round(&c).await;
+    w.clock.advance(60 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.launches().len(), 5, "the answer was dropped");
+}
+
+#[tokio::test]
+async fn fully_filtered_demand_is_said_once_in_sixty_passes_not_on_each() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    w.clock.advance(MIN);
+    // The classification pass already filters the reason the lead was
+    // launched for, which the server still reports, and says so once.
+    let did = lp.round(&c).await;
+    // It names both boundaries: `ready_dispatch` is filtered by the end.
+    let e = w.pd("AB").last_end().unwrap();
+    let want = format!(
+        "all 1 server demand reason(s) predate the last clean-ended \
+         session's launch at {} (ready_dispatch: its end at {})",
+        crate::leads::rfc3339(e.started_ms.unwrap()),
+        crate::leads::rfc3339(e.at_ms)
+    );
+    assert!(did.iter().any(|l| l.contains(&want)), "{did:?}");
+    // The next 2 * FILTERED_DEMAND_LOG_EVERY passes repeat it twice.
+    let mut said = 0;
+    for _ in 0..2 * FILTERED_DEMAND_LOG_EVERY {
+        w.clock.advance(MIN);
+        let did = lp.round(&c).await;
+        said += did.iter().filter(|l| l.contains("predate")).count();
+    }
+    assert_eq!(said, 2);
+    assert!(!w.mux.exists("AB"), "a filtered reason never launches");
+    // A reason newer than the launch ends the silence.
+    w.demand("AB", 15 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.mux.exists("AB"));
+}
+
+#[tokio::test]
 async fn a_death_backs_off_records_usage_releases_and_says_so_in_the_next_prompt() {
     let w = World::new();
     let mut lp = w.lp();
@@ -959,7 +1092,8 @@ async fn a_nudged_leads_own_dispatches_do_not_launch_another_lead() {
     w.mux.with("AB", |p| p.dead = Some(Some(0)));
     lp.round(&c).await;
     assert!(w.pd("AB").last_end().unwrap().clean);
-    // The server dates the doc's "Next dispatches" from its version.
+    // The server dates the doc's "Next dispatches" from its version,
+    // which is after the session's launch; the end filters them.
     w.server.set("AB", |d| {
         d.needed = true;
         d.reasons = vec![Reason {
