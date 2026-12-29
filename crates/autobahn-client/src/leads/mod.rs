@@ -769,9 +769,10 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         // every `[leads]` subscription that applies to the lead command
         // (those of its vendor and those with no vendor), or with none
         // that applies, no launch. A running lead is never wound down for
-        // it; the idle rule ends it. An unknown budget launches nothing either (AB-3693): a
-        // lead launched here is unattended, and failing open would leave
-        // the share unenforced for as long as the usage cannot be read.
+        // it; the idle rule ends it. An unknown budget launches nothing
+        // either (AB-3693): a lead launched here is unattended, and failing
+        // open would leave the share unenforced for as long as the usage
+        // cannot be read.
         // With several subscriptions, the launch runs under the one whose
         // window resets soonest, preferring an open burn window; a spent
         // one falls through (AB-3041, [`route_for`]).
