@@ -126,11 +126,27 @@ once and its test failed:
 `a_session_that_never_claims_the_lease_is_killed_as_died_after_3_minutes`
 is the control: a screen with no dialog is one death, as before.
 
-Not shown: a real unattended launch on the MacBook after this change, and
-the prompts a profile meets after a real `claude auth login` (the
-throwaway profile never had a real login).
+Not shown: the prompts a profile meets after a real `claude auth login`
+(the throwaway profile never had a real login).
+
+## Checked on the MacBook
+
+AB-3737, 2026-12-29, the lead profile `/Users/brian/.claude-brian`, which
+has a real login.
+
+- `autobahn-client leads check` printed, for each of the two projects
+  the machine leads, `first-run prompts: ok (hasCompletedOnboarding,
+  claudeInChromeDefaultEnabled settled in
+  /Users/brian/.claude-brian/.claude.json)`.
+- `leads list` showed one project at 4 of 6 launches for the day, the
+  last session `ended clean`, and a session launched unattended at
+  08:04:32Z. At 08:09Z, past the 3-minute claim deadline, that session
+  was alive and its screen showed it calling tools, with no dialog. That
+  project's lead is the one that stopped at the Chrome dialog on
+  2026-12-28.
+- Not told apart: whether the client seeded the two keys or the owner had
+  answered the dialogs by then. `leads check` prints `ok` for both.
 
 ## Left to do
 
-- Confirm on the MacBook's lead profile: `leads check` shows the
-  first-run keys seeded, and the next lead launches with no dialog.
+Nothing.
