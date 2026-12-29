@@ -958,19 +958,20 @@ dispatch local workers only.
 With several accounts, `[leads] subscriptions = ["a", "b"]` lists the
 pools and each `[subscriptions.<name>]` may set `vendor` and `profile`
 (the login's config directory, set in the launch environment as
-`CLAUDE_CONFIG_DIR`, or as `profile_env`). A pool with an explicit
-`vendor` serves only leads of that vendor; one without serves every
-lead. A subscription of a vendor other than claude has no usage reader
-and must set `automatic_share = 1` or `0`. A launch runs under the pool
-whose burn window is open, else the one whose window resets soonest —
-unused quota is lost at the reset — and a spent pool falls through.
-Each login is checked in its own profile; the launch log and `leads
-check` name the choice and the reason (docs/design.md, "Routing automatic
-work across subscriptions"). An account's monthly API credit can be a pool of its
-own: `[subscriptions.<name>.api_credit]` names the grant and the billing
-cycle day, and a `billing = "api"` worker with `api_credit = "<name>"` is
-refused while the credit is exhausted or unreadable, unless the table
-sets `allow_over_credit = true`.
+`CLAUDE_CONFIG_DIR` for claude, or as `profile_env` for another vendor).
+A pool with an explicit `vendor` serves only leads of that vendor; one
+without serves every lead, and a lead no pool serves is not launched. A
+subscription of a vendor other than claude has no usage reader and must
+set `automatic_share = 1` or `0`. A launch runs under the pool whose burn
+window is open, else the one whose window resets soonest — unused quota
+is lost at the reset — and a spent pool falls through. Each login is
+checked in its own profile; the launch log and `leads check` name the
+choice and the reason (docs/design.md, "Routing automatic work across
+subscriptions"). An account's monthly API credit can be a pool of its
+own: `[subscriptions.<name>.api_credit]` names the grant, the billing
+cycle day and the reserve kept back, and a `billing = "api"` worker with
+`api_credit = "<name>"` is refused while the credit is exhausted or
+unreadable, unless the table sets `allow_over_credit = true`.
 
 `autobahn-client leads` lists each project's session and state; `leads stop
 AB` winds AB's lead down; `leads reset AB` clears its death count and an

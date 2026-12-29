@@ -1588,6 +1588,89 @@ async fn a_subscription_without_a_vendor_gates_every_lead_command() {
     }
 }
 
+/// AB-3041: with `[leads]` subscriptions configured, a lead command none
+/// of them applies to is not launched ungated: a vendor-`claude` entry
+/// does not serve the wrapper `/opt/claude-lead` (vendor `claude-lead`),
+/// at 100% usage or with `automatic_share = 0`. The launch waits, with a
+/// notice naming the vendor.
+#[tokio::test]
+async fn a_command_no_configured_subscription_serves_is_not_launched() {
+    let base = "[leads]\nenabled = true\nsubscriptions = [\"a\"]\n\
+         [leads.projects.AB]\nrepo = \"/src/ab\"\ncommand = [\"/opt/claude-lead\"]\n\
+         [subscriptions.a]\nvendor = \"claude\"\n";
+    for text in [
+        base.to_string(),
+        base.replace("vendor = \"claude\"\n", "vendor = \"claude\"\nautomatic_share = 0\n"),
+    ] {
+        let w = World::new();
+        let mut lp = w.lp();
+        let reading = serve_usage(&mut lp);
+        set_usage(&reading, 100.0, Some(w.clock.now() + WEEK / 2));
+        let c = cfg(&text);
+        w.demand("AB", 20 * MIN);
+        for _ in 0..3 {
+            lp.round(&c).await;
+            w.clock.advance(MIN);
+        }
+        assert!(!w.mux.exists("AB"), "{text}");
+        let n: Vec<_> = read_notices(w.tmp.path())
+            .into_iter()
+            .filter(|n| n.kind == "lead-route")
+            .collect();
+        assert!(
+            n.len() == 1 && n[0].message.contains("vendor \"claude-lead\""),
+            "{n:?}"
+        );
+    }
+}
+
+/// AB-3041: `leads check` prints the route line `launch_lines` writes: no
+/// subscription configured (launched under none, said so), and a command
+/// no configured subscription serves (no launch, a fault of the setup).
+#[tokio::test]
+async fn leads_check_prints_the_route() {
+    let login = Login::new();
+    let sd = tempfile::tempdir().unwrap();
+    let args = super::cli::Args {
+        config: None,
+        state_dir: None,
+        server: None,
+        token: None,
+        command: None,
+    };
+    let budget = crate::budget::Budget::with_fake(Some(crate::budget::FakeUsage(Arc::new(
+        |_, _| anyhow::bail!("no reading"),
+    ))));
+    let project = format!(
+        "[leads]\nenabled = true\ntmux = \"/nonexistent/tmux\"\n{{subs}}\
+         [leads.projects.AB]\nrepo = {:?}\ncommand = [\"/opt/claude-lead\"]\n",
+        login.repo.to_str().unwrap()
+    );
+    let none = cfg(&project.replace("{subs}", ""));
+    let (text, _) =
+        super::cli::check_with(&args, &none, sd.path(), Some("AB"), &budget, &login.env)
+            .await
+            .unwrap();
+    assert!(
+        text.contains("route: under no subscription (no [leads] subscription is configured"),
+        "{text}"
+    );
+    let unserved = cfg(&format!(
+        "{}[subscriptions.a]\nvendor = \"claude\"\n",
+        project.replace("{subs}", "subscriptions = [\"a\"]\n")
+    ));
+    let (text, code) =
+        super::cli::check_with(&args, &unserved, sd.path(), Some("AB"), &budget, &login.env)
+            .await
+            .unwrap();
+    assert!(
+        text.contains("route: no launch: no [leads] subscription applies")
+            && text.contains("vendor \"claude-lead\""),
+        "{text}"
+    );
+    assert_ne!(code, 0, "{text}");
+}
+
 #[tokio::test]
 async fn share_zero_pauses_without_a_reading_and_share_one_never_pauses() {
     let w = World::new();

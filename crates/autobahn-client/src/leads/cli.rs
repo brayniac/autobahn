@@ -283,10 +283,6 @@ pub fn list(cfg: &Config, sd: &Path, now_ms: i64) -> String {
     s
 }
 
-/// Each `[subscriptions]` entry's weekly usage against the automatic-work
-/// allowance (AB-2514, AB-3628) and where its token was read from
-/// (AB-3693), the `[leads]` subscription first, or `None` when there is no
-/// entry.
 /// What `leads check` says about project `p`'s next launch: the
 /// subscription the routing would run it under and why (AB-3041), or why
 /// none, and the launch preflight in that subscription's login, writing
@@ -300,13 +296,26 @@ pub(crate) fn launch_lines(
     let mut bad = false;
     let route = super::route_for(pools, &super::vendor_of(&p.command));
     let chosen = match &route {
-        super::Route::None => None,
+        super::Route::None => {
+            let _ = writeln!(
+                s,
+                "  route: under no subscription (no [leads] subscription is configured, so no \
+                 budget gates the launch)"
+            );
+            None
+        }
         super::Route::Chosen(c) => {
             let _ = writeln!(s, "  route: under subscription {} ({})", c.name, c.reason);
             Some(c)
         }
         // Over budget is a state, not a fault of the setup: not `bad`.
         super::Route::Over(why) => {
+            let _ = writeln!(s, "  route: no launch: {why}");
+            None
+        }
+        // A setup no subscription serves is a fault of the setup.
+        super::Route::Unserved(why) => {
+            bad = true;
             let _ = writeln!(s, "  route: no launch: {why}");
             None
         }
@@ -335,6 +344,10 @@ pub(crate) fn launch_lines(
     (s, bad)
 }
 
+/// Each `[subscriptions]` entry's weekly usage against the automatic-work
+/// allowance (AB-2514, AB-3628) and where its token was read from
+/// (AB-3693), the `[leads]` subscription first, or `None` when there is no
+/// entry.
 async fn budget_line(cfg: &Config) -> Option<String> {
     budget_lines(cfg, &crate::budget::Budget::new()).await
 }
@@ -451,6 +464,27 @@ pub(crate) fn unbudgeted_line(cfg: &Config) -> Option<String> {
 }
 
 async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(String, i32)> {
+    check_with(
+        a,
+        cfg,
+        sd,
+        key,
+        &crate::budget::Budget::new(),
+        &super::preflight::LeadEnv::from_process(),
+    )
+    .await
+}
+
+/// [`check`] with the budget that reads the usage and the environment the
+/// preflight checks, which a test fakes.
+pub(crate) async fn check_with(
+    a: &Args,
+    cfg: &Config,
+    sd: &Path,
+    key: Option<&str>,
+    budget: &crate::budget::Budget,
+    env: &super::preflight::LeadEnv,
+) -> Result<(String, i32)> {
     let mut s = String::new();
     let mut bad = false;
     let socket = state::socket(sd);
@@ -482,8 +516,7 @@ async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(
     let client = registry::client_id(sd)?;
     let _ = writeln!(s, "client id: {client}");
     let _ = writeln!(s, "tags: {}", registry::tags(cfg).join(", "));
-    let budget = crate::budget::Budget::new();
-    if let Some(line) = budget_lines(cfg, &budget).await {
+    if let Some(line) = budget_lines(cfg, budget).await {
         s.push_str(&line);
     }
     if let Some(line) = unbudgeted_line(cfg) {
@@ -516,10 +549,9 @@ async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(
     // Each login is checked in its own profile with its own credentials
     // file, and a project's preflight in the login its launch would be
     // routed to (AB-3041).
-    let env = super::preflight::LeadEnv::from_process();
     let now = chrono::Utc::now().timestamp_millis();
-    let pools = super::lead_pools(cfg, &budget, now).await;
-    let logins = super::lead_logins(cfg, &env, now);
+    let pools = super::lead_pools(cfg, budget, now).await;
+    let logins = super::lead_logins(cfg, env, now);
     for k in projects {
         let _ = writeln!(s, "\n{k}:");
         let Some(p) = cfg.leads.project(&k) else {

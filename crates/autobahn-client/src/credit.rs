@@ -237,7 +237,7 @@ impl CreditBudget {
         let spent = (reading.spent_usd + since).max(whole);
         let grant = credit.grant_usd;
         let remaining = grant - spent;
-        let reserve = credit.reserve_usd();
+        let reserve = credit.reserve_usd;
         if remaining <= reserve {
             let floor = if reserve > 0.0 {
                 format!(" is at its reserve (${reserve:.2})")
@@ -586,7 +586,12 @@ mod tests {
     }
 
     fn credit(extra: &str) -> ApiCreditConfig {
-        toml::from_str(&format!("grant_usd = 100\ncycle_day = 14\n{extra}")).unwrap()
+        let reserve = if extra.contains("reserve_usd") {
+            ""
+        } else {
+            "reserve_usd = 0\n"
+        };
+        toml::from_str(&format!("grant_usd = 100\ncycle_day = 14\n{reserve}{extra}")).unwrap()
     }
 
     /// A reading of `spent_usd` whose data is fresh up to `REFRESHED`.

@@ -397,13 +397,18 @@ pub(crate) fn set_budget_notice(
 /// The launch routing's choice for one vendor (AB-3041).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Route {
-    /// No `[leads]` subscription of the vendor is configured: the lead is
-    /// launched under none, as before AB-2514.
+    /// No `[leads]` subscription is configured (neither `subscription` nor
+    /// `subscriptions`): the lead is launched under none, as before
+    /// AB-2514.
     None,
     /// Launch under this subscription.
     Chosen(Chosen),
     /// Every candidate is spent or unknown: no launch, with this message.
     Over(String),
+    /// `[leads]` subscriptions are configured but none applies to the
+    /// command's vendor: no launch, with this message, which is also a
+    /// notice, since no budget notice names it.
+    Unserved(String),
 }
 
 /// The subscription a launch runs under and why it was chosen.
@@ -452,7 +457,24 @@ pub(crate) fn route_for(standings: &[LeadPool<'_>], vendor: &str) -> Route {
         .filter(|p| p.any_vendor || p.sub.vendor.as_deref() == Some(vendor))
         .collect();
     if candidates.is_empty() {
-        return Route::None;
+        // With `[leads]` subscriptions configured, a command none of them
+        // applies to is not ungated: it would launch with no budget and no
+        // message. Only a config with neither key launches under none.
+        if standings.is_empty() {
+            return Route::None;
+        }
+        let names: Vec<String> = standings
+            .iter()
+            .map(|p| match p.sub.vendor.as_deref() {
+                Some(v) => format!("{} (vendor {v})", p.name),
+                None => p.name.clone(),
+            })
+            .collect();
+        return Route::Unserved(format!(
+            "no [leads] subscription applies to a lead command of vendor {vendor:?} ({}); set \
+             a subscription's vendor to {vendor:?} or leave its vendor out",
+            names.join(", ")
+        ));
     }
     let pools: Vec<crate::pools::Pool> = candidates
         .iter()
@@ -744,8 +766,9 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         self.register(cfg, now).await;
 
         // The automatic-work budget (AB-2514): at or past the allowance of
-        // every `[leads]` subscription of the lead command's vendor, no
-        // launch. A running lead is never wound down for it; the idle rule
+        // every `[leads]` subscription that applies to the lead command
+        // (those of its vendor and those with no vendor), or with none
+        // that applies, no launch. A running lead is never wound down for it; the idle rule
         // ends it. An unknown budget launches nothing either (AB-3693): a
         // lead launched here is unattended, and failing open would leave
         // the share unenforced for as long as the usage cannot be read.
@@ -862,9 +885,10 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 now,
             );
             let refused = refusal.clone().or(unsandboxed);
-            // The launch routing (AB-3041): which subscription of this
-            // project's vendor the launch would run under. Per vendor, so
-            // one vendor's spent quota never pauses another's leads.
+            // The launch routing (AB-3041): which subscription the launch
+            // would run under, among those of this project's vendor and
+            // those with no vendor. Per vendor, so one vendor's spent quota
+            // never pauses another's leads.
             let vendor = vendor_of(&p.command);
             let route = routes
                 .entry(vendor.clone())
@@ -873,8 +897,13 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             let (chosen, over_budget) = match &route {
                 Route::None => (None, None),
                 Route::Chosen(c) => (Some(c.clone()), None),
-                Route::Over(why) => (None, Some(why.clone())),
+                Route::Over(why) | Route::Unserved(why) => (None, Some(why.clone())),
             };
+            let unserved = match &route {
+                Route::Unserved(why) => Some(why.as_str()),
+                _ => None,
+            };
+            set_notice(&self.state_dir, k, "lead-route", unserved, now);
             // The launch preflight (AB-3647, AB-3709): seeds the repo's trust
             // record and the first-run answers, and finds what would stop
             // the lead at a prompt. A failure is

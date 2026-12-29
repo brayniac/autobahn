@@ -331,8 +331,6 @@ impl SubscriptionConfig {
 pub const DEFAULT_VENDOR: &str = "claude";
 /// The profile variable of vendor `"claude"`.
 pub const CLAUDE_PROFILE_ENV: &str = "CLAUDE_CONFIG_DIR";
-/// `[subscriptions.<name>.api_credit] reserve_usd` when unset.
-pub const DEFAULT_CREDIT_RESERVE_USD: f64 = 0.0;
 /// `api_credit burn_window_hours` when unset. The credit expires monthly,
 /// so its burn window is longer than the weekly default.
 pub const DEFAULT_CREDIT_BURN_WINDOW_HOURS: f64 = 24.0;
@@ -356,7 +354,7 @@ pub const DEFAULT_CREDIT_STALE_MINUTES: u64 = 120;
 /// cycle_day = 14             # day of month the plan renews; 29-31 clamp
 /// admin_key_env = "AUTOBAHN_CREDIT_ADMIN_KEY"
 /// api_key_id = "apikey_..."  # cost filter: the key's id, not its secret
-/// reserve_usd = 10
+/// reserve_usd = 10          # required; 0 keeps nothing back
 /// ```
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -381,9 +379,12 @@ pub struct ApiCreditConfig {
     /// `api_key_id`.
     pub workspace_id: Option<String>,
     /// Stop dispatching credit-backed workers when the remaining credit is
-    /// at or under this, in USD. Default 0. The cost data lags 4 to 24
-    /// hours, so a reserve covers spend the reading has not seen yet.
-    pub reserve_usd: Option<f64>,
+    /// at or under this, in USD. Required, so the owner chooses it; 0 is
+    /// allowed when written out. The cost data lags 4 to 24 hours and a
+    /// running job reports its cost only when it ends, so the reserve is
+    /// what covers that spend: what the reading and the client's records
+    /// have not seen yet.
+    pub reserve_usd: f64,
     /// Hours before the cycle's end in which the credit pool's burn window
     /// is open (what is unspent then is lost). Default 24; 0 disables it.
     pub burn_window_hours: Option<f64>,
@@ -404,10 +405,6 @@ pub struct ApiCreditConfig {
 }
 
 impl ApiCreditConfig {
-    pub fn reserve_usd(&self) -> f64 {
-        self.reserve_usd.unwrap_or(DEFAULT_CREDIT_RESERVE_USD)
-    }
-
     pub fn burn_window_hours(&self) -> f64 {
         self.burn_window_hours
             .unwrap_or(DEFAULT_CREDIT_BURN_WINDOW_HOURS)
@@ -475,9 +472,11 @@ pub struct LeadsConfig {
     /// with this key is refused by clients from before it was added.
     pub subscription: Option<String>,
     /// Several `[subscriptions]` entries lead launches route across
-    /// (AB-3041): each launch runs under the one of the lead command's
-    /// vendor whose window resets soonest and still has budget, preferring
-    /// an open burn window; a spent one falls through. With more than one
+    /// (AB-3041): each launch runs under the one, among those whose
+    /// `vendor` is the lead command's and those with no `vendor`, whose
+    /// window resets soonest and still has budget, preferring an open burn
+    /// window; a spent one falls through, and a command none of them
+    /// applies to is not launched. With more than one
     /// entry, each must set `profile`, since the launch selects the login
     /// by it. Mutually exclusive with `subscription`. A client.toml with
     /// this key is refused by clients from before it was added.
@@ -1505,6 +1504,19 @@ impl Config {
             if s.profile_env.is_some() && s.profile.is_none() {
                 bail!("subscriptions.{name}: profile_env without profile has nothing to point at");
             }
+            // A claude login is metered from `<profile>/.credentials.json`;
+            // a launch that sets the profile in another variable runs
+            // another login than the one the budget reads.
+            if s.vendor() == DEFAULT_VENDOR
+                && let Some(e) = s.profile_env.as_deref()
+                && e != CLAUDE_PROFILE_ENV
+            {
+                bail!(
+                    "subscriptions.{name}: profile_env = {e:?} for vendor \"claude\": the claude \
+                     CLI reads its login from {CLAUDE_PROFILE_ENV}, which the usage reading \
+                     meters, so leave profile_env out or set it to {CLAUDE_PROFILE_ENV}"
+                );
+            }
             if s.profile.is_some() && s.profile_env().is_none() {
                 bail!(
                     "subscriptions.{name}: vendor {:?} has no known profile variable; set \
@@ -1520,9 +1532,7 @@ impl Config {
                 if !(1..=31).contains(&c.cycle_day) {
                     bail!("{} must be a day of the month, 1 to 31", at("cycle_day"));
                 }
-                if let Some(r) = c.reserve_usd
-                    && !(0.0..c.grant_usd).contains(&r)
-                {
+                if !(0.0..c.grant_usd).contains(&c.reserve_usd) {
                     bail!(
                         "{} must be at least 0 and under grant_usd",
                         at("reserve_usd")
@@ -2178,6 +2188,11 @@ mod tests {
         }
         let e = err("[subscriptions.a]\nprofile_env = \"X\"\n");
         assert!(e.contains("profile_env without profile"), "{e}");
+        // A claude login is read from CLAUDE_CONFIG_DIR; another variable
+        // would launch one login and meter another.
+        let e = err("[subscriptions.a]\nprofile = \"/p\"\nprofile_env = \"HOME\"\n");
+        assert!(e.contains("profile_env = \"HOME\" for vendor \"claude\""), "{e}");
+        parse("[subscriptions.a]\nprofile = \"/p\"\nprofile_env = \"CLAUDE_CONFIG_DIR\"\n").unwrap();
     }
 
     /// The API-credit arm's keys (AB-3041; the reading is AB-3275).
@@ -2185,7 +2200,8 @@ mod tests {
     fn api_credit_tables_parse_and_are_checked() {
         let parse = |text: &str| Config::parse(Path::new("client.toml"), text);
         let err = |text: &str| format!("{:#}", parse(text).unwrap_err());
-        const CREDIT: &str = "[subscriptions.a.api_credit]\ngrant_usd = 100\ncycle_day = 14\n";
+        const CREDIT: &str =
+            "[subscriptions.a.api_credit]\ngrant_usd = 100\ncycle_day = 14\nreserve_usd = 0\n";
         let cfg = parse(&format!(
             "{CREDIT}admin_key_env = \"K\"\napi_key_id = \"apikey_1\"\n\
              [workers.burn]\nagent = \"claude-code\"\nbilling = \"api\"\n\
@@ -2195,7 +2211,7 @@ mod tests {
         let w = &cfg.workers["burn"];
         let (name, _, credit) = cfg.credit_of(w).unwrap();
         assert_eq!(name, "a");
-        assert_eq!(credit.reserve_usd(), 0.0);
+        assert_eq!(credit.reserve_usd, 0.0);
         assert_eq!(credit.burn_window_hours(), 24.0);
         assert_eq!(credit.poll_minutes(), 30);
         assert_eq!(credit.stale_minutes(), 120);
@@ -2204,17 +2220,22 @@ mod tests {
         let v = serde_json::to_value(w).unwrap();
         assert!(v.get("api_credit").is_none());
 
-        let e = err("[subscriptions.a.api_credit]\ncycle_day = 14\n");
+        let e = err("[subscriptions.a.api_credit]\ncycle_day = 14\nreserve_usd = 0\n");
         assert!(e.contains("grant_usd"), "{e}");
-        let e = err("[subscriptions.a.api_credit]\ngrant_usd = 0\ncycle_day = 14\n");
+        // The reserve is the owner's choice: required, 0 allowed.
+        let e = err("[subscriptions.a.api_credit]\ngrant_usd = 100\ncycle_day = 14\n");
+        assert!(e.contains("reserve_usd"), "{e}");
+        let e = err("[subscriptions.a.api_credit]\ngrant_usd = 100\ncycle_day = 14\nreserve_usd = -1\n");
+        assert!(e.contains("reserve_usd must be at least 0"), "{e}");
+        let e = err("[subscriptions.a.api_credit]\ngrant_usd = 0\ncycle_day = 14\nreserve_usd = 0\n");
         assert!(e.contains("grant_usd must be above 0"), "{e}");
         for d in ["0", "32"] {
             let e = err(&format!(
-                "[subscriptions.a.api_credit]\ngrant_usd = 100\ncycle_day = {d}\n"
+                "[subscriptions.a.api_credit]\ngrant_usd = 100\ncycle_day = {d}\nreserve_usd = 0\n"
             ));
             assert!(e.contains("cycle_day"), "{e}");
         }
-        let e = err(&format!("{CREDIT}reserve_usd = 100\n"));
+        let e = err(&CREDIT.replace("reserve_usd = 0", "reserve_usd = 100"));
         assert!(e.contains("under grant_usd"), "{e}");
         let e = err(&format!("{CREDIT}burn_window_hours = 672\n"));
         assert!(e.contains("burn_window_hours"), "{e}");
