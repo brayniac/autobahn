@@ -262,6 +262,46 @@ start in order as slots free up. Clients from before `max_jobs` was added
 refuse a client.toml that has it, so upgrade every client that reads the
 file before adding it.
 
+A shared host can bound the whole agent load with a `[host]` table
+(docs/design.md, "The host gate"). It is opt-in: with no `[host]`, nothing
+is gated or bounded.
+
+```toml
+[host]
+min_available_mib = 16384     # floor of MemAvailable, in MiB
+max_agent_jobs = 12           # lead sessions + jobs at once, this client
+lead_memory_high_mib = 24576  # MemoryHigh= of each lead's scope
+lead_memory_max_mib = 32768   # MemoryMax= of each lead's scope
+job_memory_high_mib = 12288   # MemoryHigh= of each job's scope
+job_memory_max_mib = 16384    # MemoryMax= of each job's scope
+```
+
+Every key is optional. A dispatch, attended or from a lead, that finds
+`MemAvailable` (from `/proc/meminfo`) under `min_available_mib`, or the
+running lead sessions and jobs of this client at `max_agent_jobs`, is
+claimed and queued (`phase = queued`, as behind `max_jobs`), and its
+supervisor log says "waiting in the queue, held by the host gate:
+<gate>: <reading>". It starts, in ticket order, once the reading is back
+over the floor or a slot frees. A worker's own `max_jobs` still applies
+inside the cap. Set the floor to cover the host's non-agent peak: services,
+page cache and the owner's own work. Memory already carved out, such as VM
+hugepages, is not in `MemAvailable` and needs no part of the floor. A floor
+above the host's `MemTotal`, a zero, or a `*_max_mib` under its
+`*_high_mib` is refused when the file is read.
+
+On Linux with a systemd user manager, each job's supervisor (and so its
+worker and builds) runs in a scope of its own,
+`autobahn-job-<id>-<suffix>.scope`, with `OOMPolicy=continue` and the
+`job_memory_*` bounds as `MemoryHigh=` and `MemoryMax=`: the kernel
+reclaims from agents first and, at the hard limit, kills inside the scope
+before VMs and system services feel pressure. Where `systemd-run --user
+--scope` does not work, the job runs unscoped, as before, with a warning
+in the dispatching process's log. Without `job_memory_*` no job scope is
+started. On macOS there is no `MemAvailable` reading, so only
+`max_agent_jobs` gates and the scope bounds do nothing; the leads service
+logs that once. Clients from before `[host]` refuse a client.toml that has
+it.
+
 A worker may set `gateway = true`, which sets `AUTOBAHN_GATEWAY_URL` and
 `AUTOBAHN_GATEWAY_TOKEN` in the worker's environment; the agent's own
 configuration sends its requests there (docs/inference-gateway.md, A2).
@@ -989,6 +1029,17 @@ own: `[subscriptions.<name>.api_credit]` names the grant, the billing
 cycle day and the reserve kept back, and a `billing = "api"` worker with
 `api_credit = "<name>"` is refused while the credit is exhausted or
 unreadable, unless the table sets `allow_over_credit = true`.
+
+The `[host]` table (see "Headless workers") gates launches too: a lead
+launch that would cross `min_available_mib` or `max_agent_jobs` is
+deferred and the round retries, as over budget, with a `host` notice
+naming the gate. Lead sessions count toward `max_agent_jobs` with the
+jobs. `lead_memory_high_mib` and `lead_memory_max_mib` become `MemoryHigh=`
+and `MemoryMax=` of each lead's `OOMPolicy=continue` scope, so an OOM kill
+at the limit takes one process, not the session; where the scope cannot
+be started the lead runs bare, as before. `leads check` prints a `host:`
+line with the current reading, the count, and the gate that holds, if
+any, and the scope properties.
 
 `autobahn-client leads` lists each project's session and state; `leads stop
 AB` winds AB's lead down; `leads reset AB` clears its death count and an

@@ -7,6 +7,22 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: an optional `[host]` table bounds the agent load of a
+  shared host (AB-4231). `min_available_mib` (a floor of `MemAvailable`
+  from `/proc/meminfo`) and `max_agent_jobs` (lead sessions plus jobs on
+  this client, across workers) queue a dispatch, attended or from a lead,
+  behind the gate as behind `max_jobs`, with a supervisor log line naming
+  the gate and the reading, and defer a lead launch (the round retries,
+  with a `host` notice); `leads check` prints a `host:` line with the
+  reading. `lead_memory_high_mib`/`lead_memory_max_mib` and
+  `job_memory_high_mib`/`job_memory_max_mib` set `MemoryHigh=` and
+  `MemoryMax=` on each lead's scope and on a new per-job `systemd-run
+  --user --scope` with `OOMPolicy=continue`; where the scope cannot be
+  started the lead or the job runs bare, as before. On macOS only the cap
+  gates. A zero, a floor above `MemTotal` or a max under its high is
+  refused when client.toml is read; clients from before this refuse a
+  client.toml with `[host]`. Without `[host]` nothing changes (README,
+  "Headless workers").
 - autobahn-server: the web UI signs people in with OpenID Connect instead
   of a pasted answer token, when configured (AB-3948). A new `serve
   --config FILE` (env `AUTOBAHN_SERVER_CONFIG`, not the client's
