@@ -7,15 +7,6 @@ package when that version is new.
 
 ## Unreleased
 
-- autobahn-client: a `dispatch(task, group, workers)` interrupted after
-  the server added the slots, by a kill or a failed `fetch` before the next
-  slot was dispatched, no longer adds the slots a second time when it is
-  repeated (AB-4059). The group file keeps the call's request id
-  (`pending_add`) until the slot's dispatch has an outcome, and the error
-  says to repeat the dispatch with the same arguments.
-  A call that reuses a pending request warns that it added no new slots
-  if the request had added them, and a refusal for a group with no slot to
-  dispatch says the request is cleared, so the next identical call adds.
 - autobahn-server: the web UI signs people in with OpenID Connect instead
   of a pasted answer token, when configured (AB-3948). A new `serve
   --config FILE` (env `AUTOBAHN_SERVER_CONFIG`, not the client's
@@ -389,6 +380,15 @@ package when that version is new.
   `DISABLE_AUTOUPDATER=1`. A failed preflight is not counted as a death.
   `leads check` shows the preflight per project. A client.toml with
   `credentials_warn_hours` is refused by older clients.
+- autobahn-client: a `dispatch(task, group, workers)` interrupted after
+  the server added the slots, by a kill or a failed `fetch` before the next
+  slot was dispatched, no longer adds the slots a second time when it is
+  repeated (AB-4059). The group file keeps the call's request id
+  (`pending_add`) until the slot's dispatch has an outcome, and the error
+  says to repeat the dispatch with the same arguments.
+  A call that reuses a pending request warns that it added no new slots
+  if the request had added them, and a refusal for a group with no slot to
+  dispatch says the request is cleared, so the next identical call adds.
 
 ## 0.1.36 - 2026-12-28
 

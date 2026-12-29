@@ -78,7 +78,7 @@ Tests, in `crates/autobahn-client/tests/supervisor/groups.rs`:
   slots 1 and 2 run, then the repeat is refused with the "already added"
   wording, `pending_add` is gone, and an add of two workers gives 5 slots.
   Removing the three clears on the definite answers fails it.
-- `repeat_the_add`, the helper of the first two tests above, also checks
+- `repeat_the_add`, the helper of the three repeat tests above, also checks
   the reuse warning.
 
 ## Decisions
