@@ -7,6 +7,19 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: the job-end sweep no longer reports a process that was
+  mid-exit as left running (AB-3757). A scoped sweep (tests, and a debug
+  build's sweep-scope hook) skipped such a process at the signal — its cwd
+  link is already unreadable during an `exit_group` — while its stat state
+  was not yet Z, so the start-time re-read still counted it; a non-empty
+  `left` is now confirmed by a second read after one kill-round gap
+  (100 ms). An unscoped sweep self-corrected with an extra round, so
+  production job ends only gain the more truthful report. The leftover-scan
+  tests also stop counting a concurrent suite's processes from another
+  checkout: their fixed job ids made both runs' sleepers carry the same
+  `AUTOBAHN_WORKER` marker, which the scan matches machine-wide by design
+  (real job ids are unique per dispatch); each test id is now unique per
+  run.
 - autobahn-client: a job's supervisor no longer reads another actor's
   unrelated event on the claimed task — a lead's `log_progress` or an
   `owner_answer_applied` — as a lease loss (AB-3841). On the first
