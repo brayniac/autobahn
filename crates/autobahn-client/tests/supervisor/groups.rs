@@ -795,8 +795,8 @@ async fn adding_a_slot_whose_next_slot_is_refused_keeps_the_stopped_marker() {
 }
 
 /// Stops the pass of a two-slot group on its remote: `origin` points
-/// elsewhere, so the next job's remote is not found. Returns the group id
-/// and a function-free handle: the caller adds the `up` remote to recover.
+/// elsewhere, so the next job's remote is not found. Returns the group id.
+/// To recover, the caller adds a remote (`up`) with the group's URL.
 async fn stopped_on_remote(d: &Arc<Dispatcher>, s: &Setup) -> String {
     let v = start(d, s).await;
     wait_done(d, &v.jobs[0].id, 60).await;

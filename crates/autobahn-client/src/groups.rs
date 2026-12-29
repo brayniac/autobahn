@@ -1240,11 +1240,11 @@ impl Dispatcher {
         if let Some(why) = self.scope_refusal(worker) {
             bail!("slot {slot} ({worker}): {why}");
         }
-        // The lead's `dispatch(task, group)`, or a repeated
-        // `dispatch(task, workers, ...)`, clears the resume pass's stop
-        // here, after the scope check and not before it (AB-3659,
-        // AB-3772): a refused slot dispatch leaves a genuine stop marker in
-        // place.
+        // The lead's `dispatch(task, group)`, a repeated
+        // `dispatch(task, workers, ...)`, or a dispatch that adds slots
+        // (`add_slots`) clears the resume pass's stop here, after the
+        // scope check and not before it (AB-3659, AB-3772, AB-3982): a
+        // refused slot dispatch leaves a genuine stop marker in place.
         if clear_stop {
             update(&layout, group, |g| g.stopped = None).await?;
         }
