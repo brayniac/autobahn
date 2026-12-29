@@ -328,8 +328,11 @@ fn match_judge_reads_profile_categories_from_the_config() {
             .contains("no paper in the database has this category");
         assert_eq!(warned, !setting.is_empty(), "{setting:?}");
         let out = stdout(&o);
+        let last = out.lines().last().unwrap_or_default();
         assert!(
-            out.starts_with(&format!("judged {judged}: ")),
+            last.starts_with(&format!(
+                "judge summary: {judged} attempted, {judged} judged "
+            )),
             "{setting:?}: {out}"
         );
     }

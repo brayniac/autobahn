@@ -765,7 +765,8 @@ because the judge that held them stopped without judging them. So:
    hung holder does. Pairs still held then are counted as `held` in the
    report. The run finishes with status `failed` and the command exits with
    an error that names the count and says another judge holds them, as it
-   does today for failed requests (`r.failed > 0` in `main.rs`).
+   does for failed requests above the tolerated residue
+   (`JudgeReport::error` in `judge.rs`).
 5. A run that stopped after `MAX_CONSECUTIVE_FAILURES` (10) failed requests
    (`report.stopped`) skips the wait: its model is failing, and judging the
    deferred pairs would fail too. It reports them as `held`.
