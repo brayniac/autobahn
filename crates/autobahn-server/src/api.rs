@@ -54,6 +54,10 @@ pub struct Config {
     /// Optional base URL of a `researcher serve` instance. When `Some`,
     /// `/research*` routes are mounted and the `Research` nav tab is shown.
     pub researcher_url: Option<String>,
+    /// Web sign-in, from `serve --config` (AB-3948). When `Some`, the
+    /// sign-in routes are mounted and a session cookie authenticates
+    /// wherever an answer token does. When `None`, nothing changes.
+    pub web_auth: Option<Arc<crate::signin::WebAuth>>,
 }
 
 pub fn router(svc: Service, config: Config) -> Router {
@@ -73,6 +77,7 @@ pub fn router(svc: Service, config: Config) -> Router {
         metrics_hosts.clone(),
         config.ui_exclude_projects,
         config.researcher_url,
+        config.web_auth.clone(),
     );
     let api = Router::new()
         .route("/me", get(me))
@@ -118,11 +123,15 @@ pub fn router(svc: Service, config: Config) -> Router {
     // (under /api or not) answers 401 without a valid token, as it did before
     // the UI routes were merged in, and an unauthenticated caller cannot tell
     // real /api routes from missing ones.
+    let auth_state = AuthState {
+        svc: svc.clone(),
+        web_auth: config.web_auth,
+    };
     Router::new()
         .nest("/api", api)
         .nest_service("/mcp", mcp)
         .fallback(|| async { Error::NotFound("no such route".into()) })
-        .layer(middleware::from_fn_with_state(svc.clone(), authenticate))
+        .layer(middleware::from_fn_with_state(auth_state, authenticate))
         .merge(ui)
         .route("/healthz", get(|| async { "ok" }))
         .route(
@@ -143,20 +152,35 @@ pub fn router(svc: Service, config: Config) -> Router {
         .with_state(svc)
 }
 
+/// The authentication layer's state: the service, and web sign-in when
+/// `serve --config` turned it on.
+#[derive(Clone)]
+struct AuthState {
+    svc: Service,
+    web_auth: Option<Arc<crate::signin::WebAuth>>,
+}
+
 /// Resolve `Authorization: Bearer <token>` to an [`Actor`] and attach it to
-/// the request. Rejects the request with 401 otherwise.
+/// the request. With web sign-in configured, a request without that header
+/// may instead carry the session cookie, which resolves to the mapped
+/// user's human actor with [`Actor::answer_only`] set, so a session is
+/// accepted exactly where an answer token is (AB-3948). Rejects the
+/// request with 401 otherwise.
 async fn authenticate(
-    State(svc): State<Service>,
+    State(st): State<AuthState>,
     mut req: Request,
     next: Next,
 ) -> Result<Response> {
-    let token = req
+    let svc = &st.svc;
+    let bearer = req
         .headers()
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .ok_or(Error::Unauthorized)?;
-    let actor = svc.authenticate(token.trim()).await?;
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let actor = match bearer {
+        Some(token) => svc.authenticate(token.trim()).await?,
+        None => session_actor(&st, req.method().clone(), req.headers()).await?,
+    };
     // The long-lived token of a role that runs jobs may call three MCP tools,
     // which `Mcp::call_tool` checks, and `/api/me`. An answer token may call
     // the MCP tools `Mcp::call_tool` lets it, `/api/me`, and read and answer
@@ -171,6 +195,42 @@ async fn authenticate(
     }
     req.extensions_mut().insert(actor);
     Ok(next.run(req).await)
+}
+
+/// The actor of the request's session cookie: the mapped user's human
+/// actor, [`Actor::answer_only`]. Unauthorized without web sign-in, a
+/// cookie, or a live session, or when the mapped user no longer exists. A
+/// write (a non-GET method) must also carry the page's own `Origin`: the
+/// `SameSite=Strict` cookie already keeps a cross-site page from sending
+/// the session, so this is a second fence, as in bark.
+async fn session_actor(
+    st: &AuthState,
+    method: axum::http::Method,
+    headers: &axum::http::HeaderMap,
+) -> Result<Actor> {
+    let auth = st.web_auth.as_ref().ok_or(Error::Unauthorized)?;
+    let id = headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|h| crate::signin::cookie_from_header(h, crate::signin::COOKIE))
+        .ok_or(Error::Unauthorized)?;
+    let handle = auth.sessions.actor_for(id).ok_or(Error::Unauthorized)?;
+    if method != axum::http::Method::GET && method != axum::http::Method::HEAD {
+        let origin = headers
+            .get(axum::http::header::ORIGIN)
+            .and_then(|v| v.to_str().ok());
+        if origin != Some(auth.public_origin.as_str()) {
+            return Err(Error::Forbidden("cross-origin request refused".into()));
+        }
+    }
+    let mut actor = st
+        .svc
+        .human_actor(&handle)
+        .await
+        .map_err(|_| Error::Unauthorized)?;
+    actor.answer_only = true;
+    Ok(actor)
 }
 
 /// Whether an answer token may call `method path`, besides `/api/me` and

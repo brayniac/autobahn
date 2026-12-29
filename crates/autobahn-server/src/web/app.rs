@@ -137,6 +137,19 @@ pub(super) struct InboxData {
     /// Open no-capable-client alerts (AB-2531), newest first: a project
     /// that needs a lead and has no client alive that can lead it.
     pub alerts: Vec<InboxAlert>,
+    /// The signed-in state; `None` when web sign-in is not configured
+    /// (AB-3948).
+    pub auth: Option<SignedIn>,
+}
+
+/// The signed-in state of the browser, on the pages that answer questions,
+/// when web sign-in (`serve --config`) is on.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(super) struct SignedIn {
+    /// The signed-in person's actor handle, e.g. `alice`; `None` when the
+    /// browser is not signed in.
+    pub actor: Option<String>,
 }
 
 /// An open no-capable-client alert on the inbox.
@@ -352,10 +365,15 @@ pub(super) struct InboxUnstructured {
 }
 
 /// `/inbox/token`: the page that keeps an answer token in the browser's
-/// `localStorage`. It has no data from the server.
+/// `localStorage`. With web sign-in configured it shows the signed-in
+/// state instead of the paste form.
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
-pub(super) struct InboxTokenData {}
+pub(super) struct InboxTokenData {
+    /// The signed-in state; `None` when web sign-in is not configured
+    /// (AB-3948).
+    pub auth: Option<SignedIn>,
+}
 
 /// One project's open research flags on the inbox.
 #[derive(Serialize)]
@@ -1274,6 +1292,7 @@ mod tests {
         let cfg = ts_rs::Config::new().with_large_int("number");
         let decls = [
             InboxData::decl(&cfg),
+            SignedIn::decl(&cfg),
             InboxQuestion::decl(&cfg),
             InboxOption::decl(&cfg),
             InboxUnstructured::decl(&cfg),
@@ -1417,6 +1436,7 @@ mod tests {
             notifications: vec![],
             leads: vec![],
             alerts: vec![],
+            auth: None,
         };
         let Html(body) = shell("inbox.html", &data, false).unwrap();
         assert!(!body.contains(DATA_MARKER), "{body}");

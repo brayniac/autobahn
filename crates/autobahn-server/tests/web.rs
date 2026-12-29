@@ -257,6 +257,7 @@ async fn world(ui_exclude: &[&str]) -> World {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: ui_exclude.iter().map(|s| s.to_string()).collect(),
             researcher_url: None,
+            web_auth: None,
         },
     );
     let base = listen(app).await;
@@ -1890,6 +1891,7 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: ui_exclude.iter().map(|s| s.to_string()).collect(),
             researcher_url: None,
+            web_auth: None,
         },
     );
     let base = listen(app).await;
@@ -4766,6 +4768,7 @@ async fn overview_shows_memory_activations_without_user_description_and_outside_
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec!["SECRET".into()],
             researcher_url: None,
+            web_auth: None,
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4933,6 +4936,7 @@ async fn overview_hides_a_repository_activation_of_a_project_merged_into_a_hidde
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec!["SECRET".into()],
             researcher_url: None,
+            web_auth: None,
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5007,6 +5011,7 @@ async fn overview_json_reflects_task_claim_and_move_to_review_with_connect_src_c
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
             researcher_url: None,
+            web_auth: None,
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5331,6 +5336,7 @@ async fn lead_world() -> World {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec!["SECRET".into()],
             researcher_url: None,
+            web_auth: None,
         },
     );
     let base = listen(app).await;

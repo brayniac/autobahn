@@ -161,6 +161,7 @@ async fn setup_with_clock(clock: Clock) -> Setup {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
             researcher_url: None,
+            web_auth: None,
         },
     );
     let server = ServerThread::start(app);
@@ -5112,6 +5113,7 @@ async fn restart_server_behind(s: &Setup, proxy: &proxy::Proxy) {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
             researcher_url: None,
+            web_auth: None,
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
