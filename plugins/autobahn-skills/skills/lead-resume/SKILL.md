@@ -398,8 +398,9 @@ steps above where they differ. In short:
   push, no config, tracker-settings or lead-settings change, no accepting
   what needs an owner, never answering its own questions, no new line of
   work, nothing outward beyond PRs on the project's repository;
-- when the backlog is groomed and only running jobs, open owner questions or blocked tasks remain,
-  suspend with `lead-suspend` (at most one wait of up to 10 minutes first),
+- when the backlog is groomed and only running jobs, open owner questions
+  or blocked tasks remain, suspend with `lead-suspend` (at most one wait of
+  up to 10 minutes first),
   then end your turn; the client exits the CLI (`/exit`).
 
 If the owner attaches to the session and says they are there, treat the

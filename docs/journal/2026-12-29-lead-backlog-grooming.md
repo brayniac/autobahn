@@ -31,13 +31,15 @@ their gate named.
   `proposed: false` and `limit: 500`, skipping tasks whose recorded gate
   still stands; per task, a gate checklist (an unmerged dependency
   named in the body or project summary, an owner gate such as spend,
-  hardware or the `needs-owner` label (a question or an action), phase ordering, an explicit
+  hardware or the `needs-owner` label (a question or an action), phase
+  ordering, an explicit
   decision to defer), citing what was checked. An ungated task is promoted
   with a `log_progress` note saying why it is workable now, then
   `update_task` with `state: "ready"`, and carried into the suspend
   handoff's "Next dispatches" with a worker suggestion. A gated task stays
   parked, listed under "Backlog, gated". At most five promotions or 20
-  tasks checked and three gate questions per session; never a `proposed` task; an undecidable gate goes to the owner
+  tasks checked and three gate questions per session; never a `proposed`
+  task; an undecidable gate goes to the owner
   instead. The tool table gains `log_progress`.
 - `plugins/autobahn-skills/skills/lead-resume/references/unattended.md`:
   a "Grooming the backlog" section — same checklist, cap and proposed
