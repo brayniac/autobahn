@@ -50,12 +50,62 @@ package when that version is new.
   creation, updates, renames and training changes) no longer show on the
   activity page or in an unscoped `catch_up`. Its old key and refs still
   resolve to the destination, and its exact `_MERGED` key still reads it.
+- autobahn-client: automatic lead launches route across several configured
+  subscriptions by reset time (AB-3041). `[leads] subscriptions` lists the
+  pools; each `[subscriptions.<name>]` can set `vendor`, `profile` (the
+  login's config directory, set in the launch env as `CLAUDE_CONFIG_DIR`
+  for claude or `profile_env` for another vendor) and its own AB-3628
+  pacing knobs. A pool with an explicit `vendor` serves only leads of that
+  vendor; one without, and the singular `[leads] subscription`, serve
+  every lead as before. A lead command no configured pool serves is not
+  launched, with a notice naming its vendor. A
+  subscription of a vendor other than claude has no usage reader: it must
+  set `automatic_share` to 1 or 0, and is never read with a Claude login.
+  A launch runs under the subscription whose burn window is open, else the
+  one whose window resets soonest; a spent or unknown one falls through,
+  and with every pool spent nothing launches. Each login is checked in its
+  own profile with its own credentials file, and the credentials notices
+  name it. The choice and its reason are logged and recorded on the lead
+  (`leads check` shows them, with the preflight in that login), and
+  dispatch reads the recorded subscription for the AB-3126 scope check as
+  before; an attended caller is warned for a worker on none of the listed
+  subscriptions.
+- autobahn-client: an Anthropic account's monthly API credit is an optional
+  second pool (AB-3041): `[subscriptions.<name>.api_credit]` with
+  `grant_usd` and `cycle_day` (no API reports either; AB-3275), the
+  required `reserve_usd` (0 allowed), and optionally `admin_key_env` plus
+  `api_key_id` or `workspace_id`, by which the cycle's spend is read from
+  the Admin API cost endpoint, plus the cost the client's own ended
+  credit-backed jobs reported since the reading's `data_refreshed_at`; the
+  reserve covers the 4-24 h data lag and jobs still running. A job whose
+  agent ended on the API's "credit balance is too low" error, or that
+  failed with it, exhausts the credit until the cycle ends; a job that
+  only quoted the text does not. These records are kept in a per-credit
+  ledger in the state directory, so gc's removal of a job directory does
+  not drop them. A `billing = "api"` worker names the pool
+  with `api_credit = "<name>"`, and its dispatch is refused — before the
+  claim, unlike the weekly budget's warning — while the credit is exhausted
+  or unreadable, unless `allow_over_credit = true` on the table; the
+  override is logged and warns on the job.
 - A client-start or service pass no longer leaves a done role job's token
   files and tokens until the next pass when the job's `supervisor.lock` is
   held for a moment. The pass's own earlier steps take that lock, and a child
   the client forks meanwhile holds a copy until it starts its program; the
   revocation now tries again for up to 1 s, as the kept-release resume does
   (AB-3651).
+- autobahn-client: the job-end sweep no longer reports a process that was
+  mid-exit as left running (AB-3757). A scoped sweep (tests, and a debug
+  build's sweep-scope hook) skipped such a process at the signal — its cwd
+  link is already unreadable during an `exit_group` — while its stat state
+  was not yet Z, so the start-time re-read still counted it; a non-empty
+  `left` is now confirmed by a second read after one kill-round gap
+  (100 ms). An unscoped sweep self-corrected with an extra round, so
+  production job ends only gain the more truthful report. The leftover-scan
+  tests also stop counting a concurrent run's processes from another
+  checkout: their fixed job ids made both runs' sleepers carry the same
+  `AUTOBAHN_WORKER` marker, which the scan matches machine-wide by design
+  (real job ids are unique per dispatch); each test id is now unique per
+  run.
 - With a project's `lead.enabled` true, `attention` leaves out `review`
   and `open_questions` (AB-3790): a task in review is lead demand, and the
   reviewing lead triages the open questions of its handoff. For a task in
@@ -91,6 +141,24 @@ package when that version is new.
   suspends only when nudged, or that forgot only the `handoff_path`
   argument, still ends clean, dated after its doc so the doc's own "Next
   dispatches" do not launch another lead.
+- Skills (au 0.4.25): a lead that runs out of non-blocked work grooms the
+  backlog before the research inbox (AB-3729). lead-resume step 5 gains a
+  "Groom the backlog" step: for each open, unproposed `backlog` task,
+  check what actually gates it (an unmerged dependency named in the body
+  or project summary, an owner gate, phase ordering, an explicit decision
+  to defer), promote an ungated task to `ready` with a `log_progress`
+  note saying why it is workable now, and carry it into the suspend
+  handoff's "Next dispatches" with a worker suggestion, for the next
+  lead to dispatch. The listing alone does not start that lead: after a
+  clean suspend the client ignores reasons older than the suspend. The
+  backlog is listed with `limit: 500`; a session stops after five
+  promotions or 20 tasks checked, and a gated task whose gate still stands
+  is skipped next time. At most three owner questions about gates per
+  session; never a `proposed` task (accepting is `accept_task`, which
+  needs `can_accept`). A gated task stays parked and is listed in the
+  handoff's new "Backlog, gated" section with its gate named, or as
+  undecided. An unattended lead applies the same judgment, and files an
+  `ask_owner` question instead of promoting when a gate is ambiguous.
 - Skills (au 0.4.23): unattended.md and lead-suspend state that releasing
   the lead lease before the suspend doc is written is an error the client
   enforces (AB-3818), and that in-flight dispatched jobs belong in the
