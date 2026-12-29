@@ -1764,7 +1764,13 @@ async fn resume_group(
     if let Some(s) = stalled(layout, &g, &task, &settled) {
         return Ok(Outcome::NeedsLead(stall_text(s)));
     }
-    if !task["lease_holder"].is_null() {
+    // A lease whose job recorded a failed attempt is no reason to wait: the
+    // slot's dispatch breaks it (AB-3995).
+    if !task["lease_holder"].is_null()
+        && crate::dispatch::dead_lease(tracker, &g.task, &task)
+            .await?
+            .is_none()
+    {
         return waiting("the task has a lease");
     }
     if g.slots.iter().any(|s| s.state == "claimed") {

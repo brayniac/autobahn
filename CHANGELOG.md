@@ -73,6 +73,33 @@ package when that version is new.
   which can belong to a worker off an unattended lead's subscription; the
   refusal left the genuine stop gone. The stop is now cleared in
   `start_slot`, after its scope check.
+- A dispatch now breaks the lease of a job that has already recorded a
+  failed attempt, instead of waiting out the 60-minute expiry (AB-3995).
+  In one night four tasks sat un-redispatchable for up to an hour because
+  a failed job's supervisor skipped its release (AB-3841's misdiagnosed
+  lease loss) and the lease had to rot; a lease whose holder has formally
+  declared failure protects nothing. `claim_task` gains `over_failed_job`:
+  inside the claim's transaction it verifies that the named job holds the
+  live lease and that its newest attempt at the task, recorded by the
+  lease's own actor, is `failed` (a canceled worker's attempt is `failed`
+  too), then ends the lease as the sweeper would (a task claimed from
+  `review` goes back to `review`, any other to `ready`), records a
+  `lease_broken` event naming the holder, the job and the attempt, applies
+  a pending group abandon, and claims. A claim refused after the break
+  rolls it back, and two racing dispatches cannot both break one lease.
+  Task reads gain `in_progress_from` while a task is in progress. The
+  client's `dispatch` sends the field when the lease's session id is a job
+  id whose newest attempt at the task failed, gives the task back to the
+  dead job's origin if the new job fails too, and notes the takeover in
+  the job's warnings and the client log; a group's resume pass starts the
+  next slot over such a lease instead of waiting. Any other lease (its
+  holder may be alive and mid-upload) is refused exactly as before. A job
+  canceled before its worker ran records no attempt, so its lease is not
+  breakable; its supervisor releases the task itself. `lease_broken` ends
+  a lease interval for lead-usage attribution and is listed by
+  `catch_up`. Lease durations are unchanged (the 60-minute expiry stays
+  the backstop for a hard-killed supervisor), and lead leases are
+  untouched.
 - autobahn-client: a scope-refused interrupted-repeat group dispatch no
   longer erases the group's `stopped` marker (AB-3772). A repeated
   `dispatch(task, workers, ...)` with identical arguments cleared the stop

@@ -370,6 +370,14 @@ pub struct ClaimArgs {
     /// turn it off. Default false.
     #[serde(default)]
     pub suppress_memories: bool,
+    /// For a dispatch over the lease of a job that already recorded a failed
+    /// attempt at the task: that job's id, from the lease's session id. The
+    /// claim verifies the attempt (the job's newest, recorded by the lease's
+    /// actor) and breaks the lease atomically, returning a task claimed from
+    /// review to review first; when the named job does not hold the lease
+    /// or its newest attempt did not fail, the claim is refused as without
+    /// this field.
+    pub over_failed_job: Option<String>,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -1269,6 +1277,7 @@ impl Mcp {
                     agent: p.agent.as_ref(),
                     group: group.as_ref(),
                     suppress_memories: p.suppress_memories,
+                    over_failed_job: p.over_failed_job.as_deref(),
                 },
             )
             .await

@@ -2328,3 +2328,50 @@ async fn dispatch_refuses_invalid_group_argument_combinations() {
     c.stdin = None;
     let _ = c.child.wait().await;
 }
+
+/// AB-3995: slot 0's job failed and its release never reached the server,
+/// so its lease stays though its failed attempt is recorded. The pass does
+/// not wait the lease out: slot 1's dispatch breaks it and starts at once.
+#[tokio::test]
+async fn the_pass_starts_the_next_slot_over_a_failed_slots_dead_lease() {
+    let s = setup().await;
+    let d = two(worker(&script(
+        &s,
+        "bad.sh",
+        "echo 'compiler exploded'\nexit 3",
+    )))
+    .build(&s);
+    let v = start(&d, &s).await;
+    let g = v.group.clone();
+    let one = v.jobs[0].id.clone();
+    let j = wait_done(&d, &one, 60).await;
+    assert_eq!(j.end.as_deref(), Some("failed"), "{j:?}");
+    assert_eq!(attempts(&s, "WEB-1").await.len(), 1);
+    // The skipped release: put slot 0's lease back as its claim made it.
+    sqlx::query(
+        "UPDATE tasks SET state = 'in_progress', lease_session_id = ?1, \
+         lease_expires_at = 9000000000000, lease_actor_id = (SELECT actor_id FROM events \
+         WHERE kind = 'task_claimed' AND json_extract(data, '$.agent.session_id') = ?1)",
+    )
+    .bind(&one)
+    .execute(s.svc.pool())
+    .await
+    .unwrap();
+    assert!(!task(&s, "WEB-1").await["task"]["lease_holder"].is_null());
+    let (n, two) = dispatched(pass(&d, &s).await);
+    assert_eq!(n, 1);
+    let t = task(&s, "WEB-1").await;
+    let broke: Vec<&Value> = t["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "lease_broken")
+        .collect();
+    assert_eq!(broke.len(), 1, "{t}");
+    assert_eq!(broke[0]["data"]["job"], one);
+    wait_done(&d, &two, 60).await;
+    assert_eq!(
+        slots(&s, &g).await,
+        vec![slot("ended", 0), slot("ended", 0)]
+    );
+}

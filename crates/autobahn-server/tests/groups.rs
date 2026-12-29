@@ -1244,6 +1244,118 @@ async fn a_pending_abandon_is_applied_when_the_lease_clears() {
     }
 }
 
+/// A group claim over the lease of the job named `dead` (AB-3995).
+async fn claim_over(
+    w: &World,
+    actor: &Actor,
+    reference: &str,
+    group: Option<(&str, i64)>,
+    job: &str,
+    dead: &str,
+) -> Result<(), Error> {
+    let a = agent(job);
+    let gc = group.map(|(g, slot)| GroupClaim {
+        group: g.into(),
+        slot,
+    });
+    w.svc
+        .claim_task_with(
+            actor,
+            reference,
+            &ClaimOptions {
+                agent: Some(&a),
+                group: gc.as_ref(),
+                over_failed_job: Some(dead),
+                ..Default::default()
+            },
+        )
+        .await
+        .map(|_| ())
+}
+
+/// AB-3995: slot 0's job recorded its failed attempt and its release was
+/// skipped. Slot 1's claim breaks the dead lease and starts at once: the
+/// break runs before the group's "the task has a lease" check.
+#[tokio::test]
+async fn the_next_slot_breaks_a_failed_slots_dead_lease() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "claude"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    w.svc
+        .record_attempt(&w.pi, &attempt(&t, Some(&job(1)), AttemptOutcome::Failed))
+        .await
+        .unwrap();
+    // Without the break, the lease refuses the slot as before.
+    conflict(
+        claim(&w, &w.claude, &t, &gid(1), 1, &job(2)).await,
+        "has a lease",
+    );
+    claim_over(&w, &w.claude, &t, Some((&gid(1), 1)), &job(2), &job(1))
+        .await
+        .unwrap();
+    let d = w.svc.get_task(&w.alice, &t).await.unwrap();
+    assert_eq!(d.task.lease_session_id.as_deref(), Some(job(2).as_str()));
+    assert_eq!(events(&w, &t, "lease_broken").await, 1);
+    let (state, slots) = states(&w, &t).await;
+    assert_eq!(state, GroupState::Open);
+    assert_eq!(slots, [SlotState::Ended, SlotState::Claimed]);
+}
+
+/// The break shares the claim's transaction: a claim the group checks
+/// refuse after the break leaves the dead lease where it was.
+#[tokio::test]
+async fn a_refused_claim_does_not_keep_its_break() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "claude"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    w.svc
+        .record_attempt(&w.pi, &attempt(&t, Some(&job(1)), AttemptOutcome::Failed))
+        .await
+        .unwrap();
+    // Slot 0 has ended: another job's claim of it is refused after the
+    // break, and so is a claim without the group.
+    conflict(
+        claim_over(&w, &w.claude, &t, Some((&gid(1), 0)), &job(2), &job(1)).await,
+        "slot 0",
+    );
+    conflict(
+        claim_over(&w, &w.claude, &t, None, &job(2), &job(1)).await,
+        "has attempt group",
+    );
+    let d = w.svc.get_task(&w.alice, &t).await.unwrap();
+    assert_eq!(d.task.state, "in_progress");
+    assert_eq!(d.task.lease_session_id.as_deref(), Some(job(1).as_str()));
+    assert_eq!(events(&w, &t, "lease_broken").await, 0);
+}
+
+/// An `abandoning` group waits for its task's lease to clear; breaking a
+/// dead lease clears it, so the pending abandon is applied in the same
+/// transaction and a claim without the group proceeds.
+#[tokio::test]
+async fn breaking_a_dead_lease_applies_a_pending_abandon() {
+    let w = world().await;
+    let t = task(&w).await;
+    create(&w, &t, &gid(1), &["pi", "claude"]).await;
+    claim(&w, &w.pi, &t, &gid(1), 0, &job(1)).await.unwrap();
+    w.svc
+        .record_attempt(&w.pi, &attempt(&t, Some(&job(1)), AttemptOutcome::Failed))
+        .await
+        .unwrap();
+    w.svc.abandon_group(&w.lead, &gid(1), "stop").await.unwrap();
+    assert_eq!(states(&w, &t).await.0, GroupState::Abandoning);
+    claim_over(&w, &w.claude, &t, None, &job(2), &job(1))
+        .await
+        .unwrap();
+    let (state, slots) = states(&w, &t).await;
+    assert_eq!(state, GroupState::Abandoned);
+    assert_eq!(slots, [SlotState::Ended]);
+    assert_eq!(events(&w, &t, "group_abandoned").await, 1);
+    let d = w.svc.get_task(&w.alice, &t).await.unwrap();
+    assert_eq!(d.task.lease_session_id.as_deref(), Some(job(2).as_str()));
+}
+
 #[tokio::test]
 async fn a_job_does_not_reclaim_its_slot_of_an_abandoned_group() {
     let w = world().await;
