@@ -186,7 +186,11 @@ later. `a_tmux_server_without_a_user_bus_runs_the_bare_command` starts the
 tmux server without `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`; the
 command runs bare and exits 7.
 `without_systemd_or_the_property_the_launch_runs_the_bare_command` uses a
-missing `systemd-run` and one that refuses the property. In `leads::tests`,
+missing `systemd-run` and one that refuses the property, and
+`a_systemd_run_without_expand_environment_still_gives_the_scope` one that
+refuses `--expand-environment=no` (it fails with the `--quiet` form taken
+out of the wrapper). At 89ff174, `leads::tmux` passed 30 of 30 runs in a
+row (`AUTOBAHN_TEST_SYSTEMD=1`, `--test-threads=4`). In `leads::tests`,
 `a_lead_in_tmuxs_own_scope_is_logged_once_and_its_oom_stop_found` checks
 the fallback line (once over several rounds, none while starting) and the
 journal read of both units, and

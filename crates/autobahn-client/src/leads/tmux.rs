@@ -853,6 +853,32 @@ mod tests {
         }
     }
 
+    /// A `systemd-run` before 254 does not know `--expand-environment`:
+    /// the wrapper's second form still puts the lead in its scope.
+    #[test]
+    fn a_systemd_run_without_expand_environment_still_gives_the_scope() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        if !have("tmux", &["-V"]) {
+            return skip("no tmux");
+        }
+        let s = Server::new(Some(
+            "for a; do [ \"$a\" = --expand-environment=no ] && \
+             { echo 'unrecognized option' >&2; exit 1; }; done; exec systemd-run \"$@\"",
+        ));
+        if let Err(why) = probe_scope(&s.t.systemd_run) {
+            return skip(&why);
+        }
+        let unit = s.launch("old", "sleep 300");
+        assert_eq!(
+            s.settled("old"),
+            PaneUnit::Settled(Some(unit)),
+            "{}",
+            s.t.scrollback("old").unwrap_or_default()
+        );
+    }
+
     /// The acceptance run (AB-3891): a lead launched through the real tmux
     /// and systemd-run, in a scope capped at 200 MB, outlives the OOM kill
     /// of a child that asks for 400 MB, and the kill is found in the scope's
