@@ -23,7 +23,7 @@ pub mod server;
 pub mod state;
 pub mod tmux;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -408,7 +408,8 @@ pub(crate) enum Route {
     None,
     /// Launch under this subscription.
     Chosen(Chosen),
-    /// Every candidate is spent or unknown: no launch, with this message.
+    /// Every candidate is spent, unknown or lacks the lead's tools: no
+    /// launch, with this message.
     Over(String),
     /// `[leads]` subscriptions are configured but none applies to the
     /// command's vendor: no launch, with this message, which is also a
@@ -455,8 +456,14 @@ pub(crate) struct LeadPool<'a> {
 /// every command ([`LeadPool::any_vendor`]) — an open burn window first,
 /// then the soonest reset; a spent or unknown one falls through. A
 /// subscription of another explicit vendor never enters, so its spent
-/// quota never pauses this lead.
-pub(crate) fn route_for(standings: &[LeadPool<'_>], vendor: &str) -> Route {
+/// quota never pauses this lead. A subscription named in `unfit` (its
+/// login lacks the lead's tools, AB-4113) falls through like a spent one,
+/// with that reason.
+pub(crate) fn route_for(
+    standings: &[LeadPool<'_>],
+    vendor: &str,
+    unfit: &BTreeMap<String, String>,
+) -> Route {
     let candidates: Vec<&LeadPool<'_>> = standings
         .iter()
         .filter(|p| p.any_vendor || p.sub.vendor.as_deref() == Some(vendor))
@@ -483,7 +490,14 @@ pub(crate) fn route_for(standings: &[LeadPool<'_>], vendor: &str) -> Route {
     }
     let pools: Vec<crate::pools::Pool> = candidates
         .iter()
-        .map(|p| crate::pools::Pool::of_standing(&p.name, &p.standing))
+        .map(|p| {
+            let mut pool = crate::pools::Pool::of_standing(&p.name, &p.standing);
+            if let Some(why) = unfit.get(&p.name) {
+                pool.usable = false;
+                pool.why_not = Some(format!("its login lacks the lead's tools: {why}"));
+            }
+            pool
+        })
         .collect();
     match crate::pools::choose(&pools) {
         Ok(c) => {
@@ -519,6 +533,24 @@ pub(crate) async fn lead_pools<'a>(
     out
 }
 
+/// The subscriptions among `logins` whose profile lacks the lead's tools
+/// for `p` ([`preflight::tools`], AB-4113), each with why. Only claude
+/// leads are checked, and only a subscription's own login: the service's
+/// own login (no claude subscription listed) is the preflight's to block.
+pub(crate) fn unfit_logins(p: &LeadProject, logins: &[Login]) -> BTreeMap<String, String> {
+    if preflight::Cli::of(&p.command) != preflight::Cli::Claude {
+        return BTreeMap::new();
+    }
+    logins
+        .iter()
+        .filter_map(|l| {
+            let name = l.sub.as_ref()?;
+            let c = preflight::tools(p, &l.env);
+            (c.state == preflight::State::Fail).then(|| (name.clone(), c.detail))
+        })
+        .collect()
+}
+
 /// The login a launch under `chosen` runs: that subscription's own, else
 /// the primary's (`logins` is never empty).
 pub(crate) fn login_for<'a>(logins: &'a [Login], chosen: Option<&Chosen>) -> &'a Login {
@@ -548,7 +580,12 @@ pub(crate) fn lead_logins(cfg: &Config, env: &preflight::LeadEnv, now: i64) -> V
     let login = |sub: Option<(&str, &crate::config::SubscriptionConfig)>| {
         let mut e = env.clone();
         if let Some(p) = sub.and_then(|(_, s)| s.profile.as_deref()) {
-            e.config_dir = Some(expand_home(p, env.home.as_deref()));
+            // The default directory is the default login, with no
+            // CLAUDE_CONFIG_DIR (AB-4113): set to it, the CLI would read
+            // another global config.
+            let dir = expand_home(p, env.home.as_deref());
+            e.config_dir =
+                (!preflight::is_default_profile(&dir, env.home.as_deref())).then_some(dir);
         }
         let configured = sub.and_then(|(_, s)| s.credentials_file());
         let path = e.credentials(configured.as_deref());
@@ -569,6 +606,45 @@ pub(crate) fn lead_logins(cfg: &Config, env: &preflight::LeadEnv, now: i64) -> V
         out.push(login(None));
     }
     out
+}
+
+/// The profile variable a launch sets, and the variables it removes from
+/// the session's environment (AB-4113): the chosen subscription's profile,
+/// else the preflight's `CLAUDE_CONFIG_DIR`. A claude lead in the default
+/// profile has `CLAUDE_CONFIG_DIR` removed, not set to `~/.claude` (which
+/// is another global config to the CLI) nor left to whatever the tmux
+/// server's environment holds. Without a preflight, nothing is removed.
+fn launch_profile(
+    chosen: Option<&Chosen>,
+    env: Option<&preflight::LeadEnv>,
+    cli: &preflight::Cli,
+) -> (Option<(String, String)>, Vec<String>) {
+    let home = env.and_then(|e| e.home.as_deref());
+    let claude = crate::config::CLAUDE_PROFILE_ENV;
+    match chosen.and_then(|c| Some((c.profile.as_deref()?, c.profile_env.as_deref()?))) {
+        Some((p, var)) => {
+            let dir = expand_home(p, home);
+            if var == claude && preflight::is_default_profile(&dir, home) {
+                (None, vec![var.to_string()])
+            } else {
+                (
+                    Some((var.to_string(), dir.display().to_string())),
+                    Vec::new(),
+                )
+            }
+        }
+        None => match env {
+            Some(preflight::LeadEnv {
+                config_dir: Some(d),
+                ..
+            }) => (
+                Some((claude.to_string(), d.display().to_string())),
+                Vec::new(),
+            ),
+            Some(_) if *cli == preflight::Cli::Claude => (None, vec![claude.to_string()]),
+            _ => (None, Vec::new()),
+        },
+    }
 }
 
 /// `p` with a leading `~/` expanded against `home`.
@@ -933,10 +1009,39 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             // those with no vendor. Per vendor, so one vendor's spent quota
             // never pauses another's leads.
             let vendor = vendor_of(&p.command);
-            let route = routes
-                .entry(vendor.clone())
-                .or_insert_with(|| route_for(&standings, &vendor))
-                .clone();
+            // A subscription whose login lacks the lead's MCP servers or
+            // its skills plugin for this project drops out of the routing
+            // (AB-4113): a lead launched there could not claim its lease.
+            let unfit = logins
+                .as_deref()
+                .map(|l| unfit_logins(p, l))
+                .unwrap_or_default();
+            set_notice(
+                &self.state_dir,
+                k,
+                "lead-tools",
+                (!unfit.is_empty())
+                    .then(|| {
+                        let named: Vec<String> = unfit
+                            .iter()
+                            .map(|(n, why)| format!("subscription {n}'s login: {why}"))
+                            .collect();
+                        format!(
+                            "no lead is launched under a login without the lead's tools: {}",
+                            named.join("; ")
+                        )
+                    })
+                    .as_deref(),
+                now,
+            );
+            let route = if unfit.is_empty() {
+                routes
+                    .entry(vendor.clone())
+                    .or_insert_with(|| route_for(&standings, &vendor, &unfit))
+                    .clone()
+            } else {
+                route_for(&standings, &vendor, &unfit)
+            };
             let (chosen, over_budget) = match &route {
                 Route::None => (None, None),
                 Route::Chosen(c) => (Some(c.clone()), None),
@@ -1296,7 +1401,9 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         // else whatever the service's own environment gives the CLI.
         let login = match &pd.deaths().profile {
             Some(p) => format!("the lead's login (CLAUDE_CONFIG_DIR={})", p.display()),
-            None => "the lead's login (the service's CLAUDE_CONFIG_DIR, else ~/.claude)".into(),
+            None => {
+                "the lead's login (the default login, ~/.claude with no CLAUDE_CONFIG_DIR)".into()
+            }
         };
         let (title, body, q) = if pd.deaths().at_prompt {
             let title =
@@ -1330,8 +1437,10 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             let body = format!(
                 "The autobahn-client service on {} (client {}) stopped launching automatic leads \
                  for {key} after {MAX_DEATHS} sessions in a row ended without a clean suspend. The \
-                 scrollback logs are in {} on that machine. The owner question on this task says \
-                 what the client does next.",
+                 scrollback logs are in {} on that machine. A session that did not claim the \
+                 lead lease most likely started without the autobahn MCP tools: `autobahn-client \
+                 leads check {key}` checks the lead's login for them. The owner question on this \
+                 task says what the client does next.",
                 self.display,
                 self.client,
                 pd.dir.display()
@@ -1496,8 +1605,12 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                          launch"
                     )
                 } else {
+                    // AB-4113: the usual cause is a lead started without
+                    // its MCP tools, which the preflight now checks.
                     format!(
-                        "the session did not claim the lead lease within {mins} minutes of its launch"
+                        "the session did not claim the lead lease within {mins} minutes of its \
+                         launch; a likely cause is a lead started without the autobahn MCP \
+                         tools (`autobahn-client leads check` checks its login for them)"
                     )
                 };
                 self.kill_and_end_at(key, cur, &why, prompt, demand, did)
@@ -1876,9 +1989,18 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         } else {
             // The usage the dead session did not record (in the profile it
             // ran under, AB-3041), and its lease.
+            // A session with no recorded profile ran in the default one
+            // (AB-4113: its launch unset CLAUDE_CONFIG_DIR), whatever the
+            // service's own environment says.
+            let profile = cur.profile.clone().or_else(|| {
+                self.preflight
+                    .as_ref()
+                    .and_then(|e| e.home.as_ref())
+                    .map(|h| h.join(".claude"))
+            });
             if let Err(e) = self
                 .server
-                .record_usage(key, &cur.session, cur.profile.as_deref())
+                .record_usage(key, &cur.session, profile.as_deref())
                 .await
             {
                 tracing::info!("leads {key}: recording the dead session's usage: {e:#}");
@@ -1940,19 +2062,11 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         // The login the launch runs: the chosen subscription's profile
         // (AB-3041), else the one the preflight checked, whatever the tmux
         // server's own environment says.
-        let home = self.preflight.as_ref().and_then(|e| e.home.clone());
-        let profile =
-            match chosen.and_then(|c| Some((c.profile.as_deref()?, c.profile_env.as_deref()?))) {
-                Some((p, var)) => Some((
-                    var.to_string(),
-                    expand_home(p, home.as_deref()).display().to_string(),
-                )),
-                None => self
-                    .preflight
-                    .as_ref()
-                    .and_then(|e| e.config_dir.as_ref())
-                    .map(|d| ("CLAUDE_CONFIG_DIR".to_string(), d.display().to_string())),
-            };
+        let (profile, unset) = launch_profile(
+            chosen,
+            self.preflight.as_ref(),
+            &preflight::Cli::of(&p.command),
+        );
         let cur = Current {
             session: session.clone(),
             started_ms: now,
@@ -1997,6 +2111,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             .chain(preflight::launch_env(&preflight::Cli::of(&p.command)))
             .chain(profile)
             .collect(),
+            unset,
             argv,
             unit: tmux::scope_unit(key, &session),
         };

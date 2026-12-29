@@ -484,3 +484,166 @@ async fn a_lead_survives_a_service_restart_and_the_new_service_adopts_it() {
     kill_group(&mut svc2);
     w.kill_tmux();
 }
+
+/// The stub for the AB-4113 test, installed as `claude` so the launch is
+/// preflighted as a claude lead: it prints its CLAUDE_CONFIG_DIR (or that
+/// it has none) and waits.
+const ENV_STUB: &str = r#"#!/usr/bin/env bash
+echo "config_dir=${CLAUDE_CONFIG_DIR-unset} session=$AUTOBAHN_LEAD_SESSION"
+while :; do sleep 0.2; done
+"#;
+
+/// The lead's tools in a profile: the MCP servers in `global`, the plugin
+/// in `settings`, and a login in `creds_dir`.
+fn tools(global: &std::path::Path, settings: &std::path::Path, creds_dir: &std::path::Path) {
+    for p in [global, settings] {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    }
+    std::fs::create_dir_all(creds_dir).unwrap();
+    std::fs::write(
+        global,
+        r#"{"mcpServers":{"autobahn":{"type":"http"},"autobahn-client":{"command":"c"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        settings,
+        r#"{"enabledPlugins":{"autobahn-skills@autobahn":true}}"#,
+    )
+    .unwrap();
+    let far = chrono::Utc::now().timestamp_millis() + 30 * 86_400_000;
+    std::fs::write(
+        creds_dir.join(".credentials.json"),
+        format!(
+            r#"{{"claudeAiOauth":{{"accessToken":"a","expiresAt":{far},"refreshToken":"r","refreshTokenExpiresAt":{far}}}}}"#
+        ),
+    )
+    .unwrap();
+}
+
+/// AB-4113: with two subscriptions, one whose profile is `~/.claude` and
+/// one another directory, a lead launched under the first has no
+/// CLAUDE_CONFIG_DIR — though the leads' tmux server holds one in its
+/// environment — and its preflight seeded `$HOME/.claude.json`; under the
+/// second the variable is that directory. Through a real tmux on the
+/// leads' own socket.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_default_profile_lead_has_no_claude_config_dir_in_a_real_tmux() {
+    if !have_tmux() {
+        return;
+    }
+    for (first, want_main) in [("main", true), ("work", false)] {
+        let w = World::new().await;
+        let sd = w.state_dir();
+        let home = w.tmp.path().join("home");
+        let other = w.tmp.path().join("other");
+        let service_profile = w.tmp.path().join("service-profile");
+        std::fs::create_dir_all(&service_profile).unwrap();
+        tools(
+            &home.join(".claude.json"),
+            &home.join(".claude/settings.json"),
+            &home.join(".claude"),
+        );
+        tools(
+            &other.join(".claude.json"),
+            &other.join("settings.json"),
+            &other,
+        );
+        let bin = w.tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("claude");
+        std::fs::write(&stub, ENV_STUB).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let order = if first == "main" {
+            "\"main\", \"work\""
+        } else {
+            "\"work\", \"main\""
+        };
+        let cfg: Config = toml::from_str(&format!(
+            "[leads]\nenabled = true\nsubscriptions = [{order}]\n\
+             [leads.projects.AB]\nrepo = \"{}\"\ncommand = [\"{}\"]\n\
+             start_after_minutes = 0\nmin_gap_minutes = 0\n\
+             [subscriptions.main]\nautomatic_share = 1\nprofile = \"~/.claude\"\n\
+             [subscriptions.work]\nautomatic_share = 1\nprofile = \"{}\"\n",
+            w.repo().display(),
+            stub.display(),
+            other.display()
+        ))
+        .unwrap();
+        // The leads' tmux server, started with a CLAUDE_CONFIG_DIR in its
+        // environment, which every session it starts would inherit.
+        let socket = autobahn_client::leads::state::socket(&sd);
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let ok = Command::new("tmux")
+            .arg("-S")
+            .arg(&socket)
+            .args(["new-session", "-d", "-s", "keep", "sleep", "600"])
+            .env("CLAUDE_CONFIG_DIR", &service_profile)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let server = TrackerServer::new(Tracker::new(&w.base, &w.token), None, sd.clone());
+        let mux = Tmux::new("tmux".into(), socket.clone());
+        let client = registry::client_id(&sd).unwrap();
+        let mut lp = Loop::new(
+            server,
+            mux,
+            SystemClock,
+            sd.clone(),
+            client,
+            "test-box".into(),
+            Timing::default(),
+        );
+        // The service's own environment names a profile too.
+        lp.preflight = Some(autobahn_client::leads::preflight::LeadEnv {
+            config_dir: Some(service_profile.clone()),
+            home: Some(home.clone()),
+            oauth_token: false,
+            keychain: false,
+        });
+        w.review_task("first").await;
+        lp.round(&cfg).await;
+        let did = lp.round(&cfg).await;
+        assert!(w.has_session(), "{did:?}");
+        let mut screen = String::new();
+        until("the stub to print its env", 10, || {
+            screen = w
+                .tmux()
+                .args(["capture-pane", "-p", "-t", "=lead-AB:"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            screen.contains("config_dir=")
+        })
+        .await;
+        let cur = w.pd().current().unwrap();
+        if want_main {
+            assert_eq!(cur.subscription.as_deref(), Some("main"));
+            assert!(screen.contains("config_dir=unset"), "{screen}");
+            assert_eq!(cur.profile, None);
+            // The preflight read and seeded the global config the CLI reads
+            // with no CLAUDE_CONFIG_DIR.
+            let v: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap())
+                    .unwrap();
+            let repo = std::fs::canonicalize(w.repo()).unwrap();
+            assert_eq!(
+                v["projects"][repo.to_str().unwrap()]["hasTrustDialogAccepted"],
+                true,
+                "{v}"
+            );
+            assert!(!home.join(".claude/.claude.json").exists());
+        } else {
+            assert_eq!(cur.subscription.as_deref(), Some("work"));
+            assert!(
+                screen.contains(&format!("config_dir={}", other.display())),
+                "{screen}"
+            );
+        }
+        assert!(
+            !screen.contains(&service_profile.display().to_string()),
+            "{screen}"
+        );
+        w.kill_tmux();
+    }
+}
