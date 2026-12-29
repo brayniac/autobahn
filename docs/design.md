@@ -3454,9 +3454,11 @@ and 0.173.0 (`codex exec`) do not pass `AUTOBAHN_WORKER` to a stdio server
 unless its config lists the variable in `env_vars`; on 0.173.0, `checkpoint`
 ran unguarded without `AUTOBAHN_WORKER` in `env_vars` and was refused with it
 (AB-10). `scripts/connect-agent codex` writes
-`env_vars = ["AUTOBAHN_WORKER"]` into the `autobahn-client` table in
-config.toml (AB-70); with it, a `codex exec` (0.173.0) started with
-`AUTOBAHN_WORKER` set was refused `pickup` and `checkpoint`. A Codex profile
+`env_vars = ["AUTOBAHN_WORKER", "AUTOBAHN_LEAD_UNATTENDED",
+"AUTOBAHN_LEAD_SUBSCRIPTION"]` into the `autobahn-client` table in
+config.toml (AB-70, and AB-3126 for the two lead variables); with it, a
+`codex exec` (0.173.0) started with `AUTOBAHN_WORKER` set was refused
+`pickup` and `checkpoint`. A Codex profile
 whose `autobahn-client` table lacks that key (registered by hand or by an
 older script) needs it, or
 `-c 'mcp_servers.autobahn-client.env_vars=["AUTOBAHN_WORKER"]'` in the
@@ -15072,7 +15074,7 @@ kind, so under several kinds at once (for example `review` and
 | `failed_attempt` | the task is open, no `task_claimed` event followed the `attempt_recorded` event of its newest attempt with outcome `failed`, and no lease on the task is live | the attempt's creation time |
 | `open_questions` | the task is open and its newest handoff has a non-empty "Open questions" section | the handoff's creation time |
 | `lease_expired` | the task is `in_progress` with a lease past its expiry (not yet swept), or the newest `lease_expired` event for the task recorded `in_progress` and sent the task to `ready` (events from before `to` was recorded count as sent to `ready`), the task is `ready` and no claim followed | the lease expiry, or the event time |
-| `blocked` | the task is in state `blocked` | the task's last update |
+| `blocked` | the task is in state `blocked` and its `blocked_on` is `person` or unset (not `external`) | the task's last update |
 | `proposed` | the task is open and proposed (created by a held actor, not yet accepted); `why` names the creator | the task's creation |
 | `proposed_memory` | a memory waits for `review_memory`; more than 5 in one scope are one item | the oldest proposal's creation |
 | `owner_rules_over_cap` | the standing owner rules of a project are too long for a worker to get them all; one item per project | the creation of the newest rule left out |
@@ -15112,8 +15114,23 @@ Limits of what the server knows:
   and does not produce this). Nor does a state change: a task completed
   without a claim and later reopened, or moved to `backlog`, is listed
   again with its old failure.
-- There is no "blocked on a decision" state or tag. Every `blocked` task is
-  listed; the reader decides whether it needs a decision.
+- A `blocked` task carries `blocked_on` (AB-3697, migration 0032): `person`
+  (a decision or action only a person can give), `external` (a machine or the
+  clock: a parked experiment, a backfill, a sampler) or unset. It is set with
+  `update_task` (only on a blocked task or with `state` blocked; a held actor
+  cannot set it, since `external` removes the task from this feed) and shown
+  by `get_task`, `search_tasks` and `project_brief`. `attention` lists a
+  blocked task when it is `person` or unset, so a task nobody marked still
+  appears, as before; an `external` one is left out, with no separate kind.
+  The mark lasts as long as the block: a trigger clears it whenever the
+  state changes to anything but `blocked`. `release_task` to `blocked` with
+  a handoff that has `autobahn-park:` lines, on a task labelled
+  `experiment`, sets `external`, so the client's parked-experiment flow
+  needs no human step, and the resumed dispatch's claim and release clear
+  it. Any other release to `blocked` leaves it unset. `lead_demand`'s
+  `experiment_returned` does not read it. A timed wait (`blocked_until`) was
+  not added: one field covers it, with the owner marking the wait `external`
+  and `lead_demand` or a watcher returning the task.
 - A section is "Open questions" if a `#` heading (up to three spaces of
   indent, one or more `#`, then a space, a tab or the end of the line) has
   that text (case-insensitive, optional trailing colon and closing `#`s). A

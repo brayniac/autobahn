@@ -18,6 +18,39 @@ package when that version is new.
   the task "automatic lead for KEY stopped at a prompt the preflight does
   not know" instead of after three deaths. The prompts and their keys are
   listed in docs/design.md, "First-run prompts".
+- autobahn-client: `pickup` refuses a task whose live lease the caller's
+  own actor holds in another session (`lease_session_id` is not the
+  caller's session id, and not a dispatched job's), naming that session and
+  its latest progress note. Before, two sessions under one actor token, such
+  as an attended and an unattended lead, each took the other's lease as
+  their own. `take_over: true` claims it anyway and records a progress note
+  saying so; the result's `taken_over_from` names the session. A job's
+  lease is still refused by the server as before (AB-3660).
+- Skills (au 0.4.22): lead-resume, delegate and autobahn read a task lease
+  as held by a session, not an actor, and say when `take_over` is allowed
+  (AB-3660).
+- A lead's dispatch of a group's slot that its scope refuses (AB-3126) no
+  longer clears the group's `stopped` marker (AB-3659); the marker is
+  cleared only once the slot's scope check passes.
+- A blocked task can say what it waits on (AB-3697): `update_task` takes
+  `blocked_on`, `person` or `external` (a machine or the clock), and
+  `get_task`, `search_tasks` and `project_brief` show it. `attention`'s
+  `blocked` kind, and so the web UI's "Needs you", leaves out a task marked
+  `external`; unset or `person` is listed as before. A task of the
+  `experiment` label released to `blocked` with `autobahn-park:` lines is
+  marked `external` by the server, and leaving `blocked` clears the mark.
+  Migration 0032 adds a nullable column and a trigger, with no backfill.
+  To go back, stop the service, then run on the database as root with
+  sqlite3 and install the previous version:
+
+  ```sql
+  BEGIN;
+  DROP TRIGGER tasks_blocked_on_cleared;
+  ALTER TABLE tasks DROP COLUMN blocked_on;
+  DELETE FROM _sqlx_migrations WHERE version = 32;
+  COMMIT;
+  ```
+
 - `lead.enabled = false` now stops automatic leads (AB-3708). Before, only
   the no-capable-client alert read it, and a client that listed the
   project launched leads for it. `lead_demand` returns `needed: false` for
