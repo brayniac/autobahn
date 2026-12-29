@@ -77,6 +77,11 @@ pub struct Current {
     /// of `/exit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspend_nudge_ms: Option<i64>,
+    /// The systemd unit the pane runs in, as the last round read it: the
+    /// `autobahn-lead-*.scope` the client asked for, or tmux's own
+    /// `tmux-spawn-*.scope` (AB-3891).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
     /// Set when the session is gone and its end not yet classified (the
     /// server could not be asked).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -110,6 +115,14 @@ pub struct Ended {
     /// know (AB-3709).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prompt: bool,
+    /// `#{pane_dead_signal}`: the signal that ended the pane's command. It
+    /// names a death; whether the end was clean is read from `status` alone
+    /// (AB-3891).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    /// What systemd logged of an OOM kill in the session's unit (AB-3891).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oom: Option<super::tmux::Oom>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,6 +171,9 @@ pub struct LastEnd {
     pub at_ms: i64,
     pub clean: bool,
     pub session: String,
+    /// Why a session died, as the death's log line says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// When the ended session was launched. A clean end filters demand
     /// reasons against this, so a reason that arose while the session ran
     /// is not presumed handled (AB-3981); `ready_dispatch` is filtered
@@ -373,6 +389,7 @@ mod tests {
             wind_down: None,
             exit_sent_ms: None,
             suspend_nudge_ms: None,
+            unit: Some("autobahn-lead-AB-s.scope".into()),
             ended: None,
         };
         p.set_current(Some(&c)).unwrap();
