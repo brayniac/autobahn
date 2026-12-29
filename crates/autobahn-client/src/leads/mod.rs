@@ -1138,6 +1138,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     killed: None,
                     log: None,
                     prompt: false,
+                    oom: self.oom_killed(&cur),
                 });
                 let _ = pd.set_current(Some(&cur));
                 self.screens.remove(key);
@@ -1147,12 +1148,16 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             Pane::Dead(status) => {
                 let log = self.save_log(&pd, &cur, &name);
                 let _ = self.mux.kill(&name);
+                // An OOM kill of a child the lead survived is not the
+                // reason a lead that then exited 0 ended.
+                let oom = status.unwrap_or(0) != 0 && self.oom_killed(&cur);
                 cur.ended = Some(Ended {
                     at_ms: now,
                     status,
                     killed: None,
                     log,
                     prompt: false,
+                    oom,
                 });
                 let _ = pd.set_current(Some(&cur));
                 self.screens.remove(key);
@@ -1377,6 +1382,11 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         }
     }
 
+    /// Whether systemd logged an OOM kill in the session's unit.
+    fn oom_killed(&self, cur: &Current) -> bool {
+        cur.unit.as_deref().is_some_and(|u| self.mux.oom_killed(u))
+    }
+
     fn save_log(&self, pd: &ProjectDir, cur: &Current, name: &str) -> Option<PathBuf> {
         let text = self.mux.scrollback(name).ok()?;
         let path = pd.log_path(cur.started_ms, &cur.session);
@@ -1428,6 +1438,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             killed: Some(why.into()),
             log,
             prompt,
+            oom: false,
         });
         let _ = pd.set_current(Some(&cur));
         self.finish(key, cur, demand, did).await;
@@ -1473,6 +1484,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             killed: None,
             log: None,
             prompt: false,
+            oom: false,
         });
         let exit_ok = ended.status.unwrap_or(0) == 0;
         let mut handed_off = handed_off(d, &cur);
@@ -1521,6 +1533,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 at_ms: at,
                 clean: true,
                 session: cur.session.clone(),
+                reason: None,
             });
             did.push(format!("{key}: session {} ended clean", cur.session));
         } else {
@@ -1546,17 +1559,13 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             deaths.next_ms =
                 Some(ended.at_ms + scaled(backoff(deaths.count), self.timing.minute_ms));
             let _ = pd.set_deaths(&deaths);
+            let why = death_reason(&ended, handed_off);
             let _ = pd.set_last_end(&LastEnd {
                 at_ms: ended.at_ms,
                 clean: false,
                 session: cur.session.clone(),
+                reason: Some(why.clone()),
             });
-            let why = match (&ended.killed, ended.status) {
-                (Some(k), _) => k.clone(),
-                (None, Some(s)) if s != 0 => format!("exit status {s}"),
-                _ if !handed_off => "no lead handoff released by this session".into(),
-                _ => "its usage was not recorded".into(),
-            };
             did.push(format!(
                 "{key}: session {} died ({why}); death {} in a row",
                 cur.session, deaths.count
@@ -1594,6 +1603,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             wind_down: None,
             exit_sent_ms: None,
             suspend_nudge_ms: None,
+            unit: None,
             ended: None,
         };
         if let Err(e) = pd.set_current(Some(&cur)) {
@@ -1630,10 +1640,15 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             )
             .collect(),
             argv,
+            unit: tmux::scope_unit(key, &session),
         };
         self.debounce.insert(key.to_string(), 0);
         match self.mux.launch(&l) {
-            Ok(()) => {
+            Ok(unit) => {
+                if unit.is_some() {
+                    let cur = Current { unit, ..cur };
+                    let _ = pd.set_current(Some(&cur));
+                }
                 set_notice(&self.state_dir, key, "launch", None, now);
                 did.push(format!("{key}: launched session {session}"));
                 true
@@ -1651,6 +1666,23 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 false
             }
         }
+    }
+}
+
+/// Why a session that is not clean died, for the death's log line and
+/// `leads list`. An OOM kill is named, not only its exit status: systemd
+/// stops a scope whose process the kernel killed with SIGTERM, which reads
+/// as a plain "exit status 143" (AB-3891).
+fn death_reason(ended: &Ended, handed_off: bool) -> String {
+    match (&ended.killed, ended.status) {
+        (Some(k), _) => k.clone(),
+        (None, s) if ended.oom => match s {
+            Some(s) => format!("killed by the OOM killer, exit status {s}"),
+            None => "killed by the OOM killer".into(),
+        },
+        (None, Some(s)) if s != 0 => format!("exit status {s}"),
+        _ if !handed_off => "no lead handoff released by this session".into(),
+        _ => "its usage was not recorded".into(),
     }
 }
 
@@ -1720,10 +1752,10 @@ pub async fn run_every(
         )
     };
     let cfg = d.current_config();
-    let mux = tmux::Tmux {
-        bin: cfg.leads.tmux.clone().unwrap_or_else(|| "tmux".into()),
-        socket: state::socket(&state_dir),
-    };
+    let mux = tmux::Tmux::new(
+        cfg.leads.tmux.clone().unwrap_or_else(|| "tmux".into()),
+        state::socket(&state_dir),
+    );
     let mut lp = Loop::new(
         make(&server_url),
         mux,

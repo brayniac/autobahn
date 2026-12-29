@@ -7,6 +7,19 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: an OOM kill of one process in an unattended lead's tmux
+  pane no longer ends the whole lead session (AB-3891). tmux puts each pane
+  in its own systemd scope, and the user manager's default `OOMPolicy=stop`
+  stopped all of it with SIGTERM when the kernel killed a build or test: the
+  lead, its MCP client and the job supervisors and workers it had started,
+  logged only as "died (exit status 143)". On Linux with a user systemd the
+  client now starts the lead's command in a scope of its own with
+  `OOMPolicy=continue` (`systemd-run --user --scope`), so only the killed
+  process fails. Without `systemd-run` or the property it launches as before
+  and logs why; macOS is unchanged. A session that does die after an OOM
+  kill in its scope is reported as "killed by the OOM killer, exit status
+  N", in the log and in `leads list`, which now shows the reason for every
+  death. `leads check` says which launch applies.
 - autobahn-client: a job's supervisor no longer reads another actor's
   unrelated event on the claimed task — a lead's `log_progress` or an
   `owner_answer_applied` — as a lease loss (AB-3841). On the first

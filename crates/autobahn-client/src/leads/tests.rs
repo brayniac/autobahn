@@ -116,6 +116,8 @@ struct FakeMux {
     panes: Mutex<HashMap<String, FakePane>>,
     launched: Mutex<Vec<Launch>>,
     no_tmux: bool,
+    /// Units whose journal records an OOM kill.
+    oom: Mutex<Vec<String>>,
 }
 
 impl FakeMux {
@@ -156,7 +158,7 @@ impl Mux for &FakeMux {
     fn sessions(&self) -> Vec<String> {
         self.panes.lock().unwrap().keys().cloned().collect()
     }
-    fn launch(&self, l: &Launch) -> Result<()> {
+    fn launch(&self, l: &Launch) -> Result<Option<String>> {
         self.launched.lock().unwrap().push(l.clone());
         self.panes.lock().unwrap().insert(
             l.session.clone(),
@@ -166,7 +168,10 @@ impl Mux for &FakeMux {
                 typed: vec![],
             },
         );
-        Ok(())
+        Ok(Some(l.unit.clone()))
+    }
+    fn oom_killed(&self, unit: &str) -> bool {
+        self.oom.lock().unwrap().iter().any(|u| u == unit)
     }
     fn screen(&self, session: &str) -> Result<String> {
         Ok(self.panes.lock().unwrap()[session].screen.clone())
@@ -444,6 +449,56 @@ async fn a_clean_suspend_respawns_only_for_newer_reasons() {
 }
 
 #[tokio::test]
+async fn a_session_stopped_after_an_oom_kill_dies_of_the_oom_kill() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    lp.round(&c).await;
+    let cur = w.pd("AB").current().unwrap();
+    let unit = tmux::scope_unit("AB", &cur.session);
+    assert_eq!(w.mux.launches()[0].unit, unit);
+    assert_eq!(cur.unit.as_deref(), Some(unit.as_str()));
+    w.mux.oom.lock().unwrap().push(unit);
+    // systemd's stop of the scope: SIGTERM.
+    w.mux.with("AB", |p| p.dead = Some(Some(143)));
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(
+        did.iter()
+            .any(|l| l.contains("died (killed by the OOM killer, exit status 143)")),
+        "{did:?}"
+    );
+    assert_eq!(w.pd("AB").deaths().count, 1);
+    let end = w.pd("AB").last_end().unwrap();
+    assert_eq!(
+        end.reason.as_deref(),
+        Some("killed by the OOM killer, exit status 143")
+    );
+}
+
+#[tokio::test]
+async fn a_session_that_exits_0_after_an_oom_kill_of_a_child_is_not_an_oom_death() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    lp.round(&c).await;
+    let cur = w.pd("AB").current().unwrap();
+    w.mux
+        .oom
+        .lock()
+        .unwrap()
+        .push(tmux::scope_unit("AB", &cur.session));
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(!did.iter().any(|l| l.contains("OOM")), "{did:?}");
+}
+
+#[tokio::test]
 async fn a_death_backs_off_records_usage_releases_and_says_so_in_the_next_prompt() {
     let w = World::new();
     let mut lp = w.lp();
@@ -456,6 +511,11 @@ async fn a_death_backs_off_records_usage_releases_and_says_so_in_the_next_prompt
     w.clock.advance(MIN);
     let did = lp.round(&c).await;
     assert!(did.iter().any(|l| l.contains("exit status 1")), "{did:?}");
+    assert!(!did.iter().any(|l| l.contains("OOM")), "{did:?}");
+    assert_eq!(
+        w.pd("AB").last_end().unwrap().reason.as_deref(),
+        Some("exit status 1")
+    );
     assert!(w.server.called(&format!("record_usage AB {s}")));
     assert!(w.server.called(&format!("release AB {s}")));
     let d = w.pd("AB").deaths();

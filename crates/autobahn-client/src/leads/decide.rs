@@ -311,6 +311,7 @@ mod tests {
             at_ms: NOW - 29 * MIN,
             clean: false,
             session: "s".into(),
+            reason: None,
         });
         c.waits("min_gap");
         c.last_end.as_mut().unwrap().at_ms = NOW - 30 * MIN;
@@ -324,6 +325,7 @@ mod tests {
             at_ms: NOW - 40 * MIN,
             clean: true,
             session: "s".into(),
+            reason: None,
         });
         // The reason the last lead left behind.
         c.demand = demand(&[NOW - 60 * MIN]);

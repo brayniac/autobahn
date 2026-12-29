@@ -8968,6 +8968,38 @@ session id is `AUTOBAHN_LEAD_SESSION` and its `record_lead_usage`
 renews the lease. After a death the prompt adds "The previous lead session
 died without a handoff at TIME ...".
 
+On Linux with a user systemd, the command runs in a transient scope of its
+own with `OOMPolicy=continue` (AB-3891): `systemd-run --user --scope --quiet
+--collect --unit=autobahn-lead-<KEY>-<uuid>.scope
+--property=OOMPolicy=continue -- <command>`. tmux puts each pane in a
+`tmux-spawn-*.scope`, and the user manager's `DefaultOOMPolicy` is `stop`,
+so an OOM kill of any process in it (a build, a test, a link step) made
+systemd stop the whole scope with SIGTERM: the lead, its MCP client, and
+the job supervisors and workers that client started, which run in the same
+scope. With `continue` only the kernel's victim dies, and the lead sees a
+failed command. The property cannot be set on a running scope
+(`systemctl --user set-property` refuses `OOMPolicy`), so the command
+starts in a new scope; `systemd-run --scope` execs it, so the pane's exit
+status is the command's. The first launch asks whether this works by
+running `true` that way; when it does not (no `systemd-run`, no user bus,
+a systemd that refuses the property for a scope), the launch runs the bare
+command as before and logs "lead sessions start without a scope of their
+own with OOMPolicy=continue ...: <why>" once. On macOS nothing changes and
+nothing is logged. `leads check` reports which of the two applies. The
+owner's systemd configuration and tmux server are not touched.
+
+The launch records the unit the pane runs in (`current`'s `unit`: the
+client's scope, or tmux's `tmux-spawn-*.scope` read from the pane's
+`/proc/<pid>/cgroup` when it fell back). A pane ended by a signal reads
+as 128 plus the signal (SIGTERM: 143). When a session ends with a nonzero
+status or its tmux session is gone, the client reads the unit's journal
+(`journalctl --user -u <unit>`); a line "killed by the OOM killer" or
+"Failed with result 'oom-kill'" makes the death's reason "killed by the
+OOM killer, exit status N" instead of "exit status N". The reason is in
+the death's log line and in `last_end` (`reason`), and `leads list` shows
+it after "died". A session that exits 0 after a child's OOM kill is not an
+OOM death.
+
 Watching a running session, every round:
 
 - the reservation must become the lease within 3 minutes, or the screen is

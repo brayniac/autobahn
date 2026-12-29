@@ -67,6 +67,11 @@ pub struct Current {
     /// of `/exit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspend_nudge_ms: Option<i64>,
+    /// The systemd unit the pane runs in, when the launch knew it: the
+    /// `autobahn-lead-*.scope` the client asked for, or tmux's own
+    /// `tmux-spawn-*.scope` (AB-3891).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
     /// Set when the session is gone and its end not yet classified (the
     /// server could not be asked).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,6 +105,9 @@ pub struct Ended {
     /// know (AB-3709).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prompt: bool,
+    /// systemd logged an OOM kill in the session's unit (AB-3891).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub oom: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +152,9 @@ pub struct LastEnd {
     pub at_ms: i64,
     pub clean: bool,
     pub session: String,
+    /// Why a session died, as the death's log line says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// The owner question the client asked about a project whose lead keeps
@@ -341,6 +352,7 @@ mod tests {
             wind_down: None,
             exit_sent_ms: None,
             suspend_nudge_ms: None,
+            unit: Some("autobahn-lead-AB-s.scope".into()),
             ended: None,
         };
         p.set_current(Some(&c)).unwrap();

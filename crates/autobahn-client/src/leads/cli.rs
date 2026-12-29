@@ -241,7 +241,11 @@ pub fn list(cfg: &Config, sd: &Path, now_ms: i64) -> String {
                 s,
                 "  last session {} ended {} at {}",
                 e.session,
-                if e.clean { "clean" } else { "died" },
+                match (&e.clean, &e.reason) {
+                    (true, _) => "clean".to_string(),
+                    (false, Some(why)) => format!("died ({why})"),
+                    (false, None) => "died".to_string(),
+                },
                 rfc3339(e.at_ms)
             );
         }
@@ -394,10 +398,10 @@ async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(
     let mut s = String::new();
     let mut bad = false;
     let socket = state::socket(sd);
-    let mux = Tmux {
-        bin: cfg.leads.tmux.clone().unwrap_or_else(|| "tmux".into()),
-        socket: socket.clone(),
-    };
+    let mux = Tmux::new(
+        cfg.leads.tmux.clone().unwrap_or_else(|| "tmux".into()),
+        socket.clone(),
+    );
     if !cfg.leads.enabled {
         let _ = writeln!(s, "[leads] enabled is off: the service launches no lead");
     }
@@ -417,6 +421,17 @@ async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(
         }
         None => {
             let _ = writeln!(s, "socket: {}", socket.display());
+        }
+    }
+    if cfg!(target_os = "linux") {
+        // Not a failure: the launch falls back to the bare command.
+        match tmux::probe_scope(&mux.systemd_run) {
+            Ok(()) => {
+                let _ = writeln!(s, "oom: each lead runs in a scope with OOMPolicy=continue");
+            }
+            Err(why) => {
+                let _ = writeln!(s, "oom: {}", tmux::fallback_line(&why));
+            }
         }
     }
     let client = registry::client_id(sd)?;
