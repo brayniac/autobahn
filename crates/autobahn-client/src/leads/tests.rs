@@ -484,6 +484,67 @@ async fn a_reason_arising_while_the_lead_ran_relaunches_after_its_clean_end() {
 }
 
 #[tokio::test]
+async fn a_leads_repeated_listing_of_a_waiting_task_launches_nothing_but_an_answer_does() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    for n in 0..3 {
+        // Each lead is launched for fresh demand, lists the same waiting
+        // task in a new doc version and suspends clean.
+        w.demand("AB", 20 * MIN);
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+        let did = lp.round(&c).await;
+        assert_eq!(w.mux.launches().len(), n + 1, "{did:?}");
+        w.lead_claims("AB");
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+        w.doc_written("handoffs/lead-2026-12-29");
+        let doc_at = w.clock.now();
+        w.clock.advance(MIN);
+        w.lead_suspends("AB");
+        w.mux.with("AB", |p| p.dead = Some(Some(0)));
+        lp.round(&c).await;
+        assert!(w.pd("AB").last_end().unwrap().clean);
+        w.server.set("AB", |d| {
+            d.reasons.push(Reason {
+                kind: "ready_dispatch".into(),
+                task: "AB-2".into(),
+                since: doc_at,
+            })
+        });
+        // Hours pass: the listing is not news, and no lead launches.
+        for _ in 0..4 {
+            w.clock.advance(60 * MIN);
+            lp.round(&c).await;
+            lp.round(&c).await;
+        }
+        assert_eq!(w.mux.launches().len(), n + 1, "relaunched for its listing");
+    }
+    // An owner's answer that arrives while a lead runs does launch one.
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.launches().len(), 4);
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.demand("AB", 0);
+    w.server
+        .set("AB", |d| d.reasons[0].kind = "owner_answered".into());
+    w.clock.advance(MIN);
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    lp.round(&c).await;
+    w.clock.advance(60 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.launches().len(), 5, "the answer was dropped");
+}
+
+#[tokio::test]
 async fn fully_filtered_demand_is_said_once_in_sixty_passes_not_on_each() {
     let w = World::new();
     let mut lp = w.lp();
@@ -1009,7 +1070,7 @@ async fn a_released_lead_whose_doc_check_keeps_failing_is_killed_after_twice_the
 }
 
 #[tokio::test]
-async fn a_nudged_leads_own_dispatches_launch_the_next_lead_past_the_gap() {
+async fn a_nudged_leads_own_dispatches_do_not_launch_another_lead() {
     let w = World::new();
     let mut lp = w.lp();
     let c = cfg(AB);
@@ -1028,9 +1089,7 @@ async fn a_nudged_leads_own_dispatches_launch_the_next_lead_past_the_gap() {
     lp.round(&c).await;
     assert!(w.pd("AB").last_end().unwrap().clean);
     // The server dates the doc's "Next dispatches" from its version,
-    // which is after the session's launch, so they count (AB-3981: a
-    // clean end presumes handled only what predates the launch) and the
-    // next lead dispatches them — but only past min_gap_minutes.
+    // which is after the session's launch; the end filters them.
     w.server.set("AB", |d| {
         d.needed = true;
         d.reasons = vec![Reason {
@@ -1039,14 +1098,10 @@ async fn a_nudged_leads_own_dispatches_launch_the_next_lead_past_the_gap() {
             since: doc_at,
         }];
     });
-    w.clock.advance(10 * MIN);
+    w.clock.advance(60 * MIN);
     lp.round(&c).await;
     lp.round(&c).await;
-    assert_eq!(w.mux.launches().len(), 1, "relaunched within min_gap");
-    w.clock.advance(50 * MIN);
-    lp.round(&c).await;
-    lp.round(&c).await;
-    assert_eq!(w.mux.launches().len(), 2, "not relaunched for the doc");
+    assert_eq!(w.mux.launches().len(), 1, "relaunched for its own doc");
 }
 
 #[tokio::test]

@@ -48,10 +48,9 @@ review-fix commit after them on this branch.
   doc (or the release, if later), because the server dates the doc's
   `ready_dispatch` reasons from the doc version and a reason of the end's
   own second counts (`effective_reasons` in
-  `crates/autobahn-client/src/leads/decide.rs`). The filtering half of
-  this is superseded: AB-3981 filters demand against the session's
-  launch, so the doc's own dispatches relaunch past `min_gap_minutes`;
-  the dating stays, for the gap
+  `crates/autobahn-client/src/leads/decide.rs`). AB-3981 filters
+  other demand against the session's launch but keeps `ready_dispatch`
+  filtered against the end, so this holds
   ([2026-12-29-demand-filter-session-start](2026-12-29-demand-filter-session-start.md)).
 - `crates/autobahn-client/src/leads/server.rs`:
   `LeadServer::lead_handoffs` over `list_docs`, filtered by a client copy

@@ -893,10 +893,14 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             if passes == 0 && !d.reasons.is_empty() {
                 let c = self.filtered.entry(k.clone()).or_insert(0);
                 if c.is_multiple_of(FILTERED_DEMAND_LOG_EVERY) {
-                    let from = last.as_ref().map_or(now, |e| e.filter_from());
+                    let (word, from) = match last.as_ref() {
+                        Some(e) if e.started_ms.is_some() => ("launch", e.filter_from()),
+                        Some(e) => ("end", e.filter_from()),
+                        None => ("end", now),
+                    };
                     did.push(format!(
                         "{k}: no launch: all {} server demand reason(s) predate the last \
-                         clean-ended session's launch at {}",
+                         clean-ended session's {word} at {}",
                         d.reasons.len(),
                         rfc3339(from)
                     ));
@@ -1801,9 +1805,11 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             // The end is the release's own time, or the second after a
             // handoff doc written later (a lead that suspended when
             // nudged): min_gap_minutes counts from the session's last act.
-            // Demand is filtered against `started_ms`, not this (AB-3981);
-            // only a record read by a client from before AB-3981 filters
-            // against it.
+            // Demand is filtered against `started_ms`, not this (AB-3981),
+            // except `ready_dispatch`, which is filtered against this: the
+            // server dates it from the newest handoff doc, which each lead
+            // rewrites. A record without `started_ms` (written before
+            // AB-3981) falls back to this for every reason.
             let mut at = d.last_release.as_ref().map_or(ended.at_ms, |r| r.at);
             if let Some(w) = doc_ms {
                 at = at.max(floor_s(w) + 1000);

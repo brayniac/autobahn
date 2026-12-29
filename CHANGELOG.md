@@ -23,6 +23,9 @@ package when that version is new.
   of nothing. `ready_dispatch` reasons stay filtered against the end,
   because the server dates them from the newest handoff doc version, so a
   lead's own listing of a still-waiting task does not launch another lead.
+- Skills (au 0.4.26): lead-resume's backlog-grooming note says that after
+  a clean suspend the client ignores dispatches listed before it, not all
+  older reasons (AB-3981).
 - autobahn-client: a scope-refused interrupted-repeat group dispatch no
   longer erases the group's `stopped` marker (AB-3772). A repeated
   `dispatch(task, workers, ...)` with identical arguments cleared the stop
@@ -147,7 +150,8 @@ package when that version is new.
   note saying why it is workable now, and carry it into the suspend
   handoff's "Next dispatches" with a worker suggestion, for the next
   lead to dispatch. The listing alone does not start that lead: after a
-  clean suspend the client ignores reasons older than the suspend. The
+  clean suspend the client ignores dispatches listed before it (other
+  reasons are filtered by the session's launch, AB-3981). The
   backlog is listed with `limit: 500`; a session stops after five
   promotions or 20 tasks checked, and a gated task whose gate still stands
   is skipped next time. At most three owner questions about gates per

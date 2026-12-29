@@ -35,13 +35,14 @@ at zero.
   `Current.started_ms` on the end.
 - `crates/autobahn-client/src/leads/decide.rs`: after a clean end,
   `effective_reasons` keeps a reason whose `since` is at or after that
-  session's launch (second precision, as before). The lead is presumed to
-  have handled the demand it was launched for; demand that arose while it
-  ran is not presumed handled.
+  session's launch (second precision, as before), and a `ready_dispatch`
+  reason only if it is at or after the session's end. The lead is presumed
+  to have handled the demand it was launched for; demand that arose while
+  it ran is not presumed handled.
 - `crates/autobahn-client/src/leads/mod.rs`: when the server reports
   demand but every reason is filtered, the round pushes one `did` line —
   "no launch: all N server demand reason(s) predate the last clean-ended
-  session's launch at ..." — on the first such pass and then every
+  session's launch at ..." ("end at" for a record without `started_ms`) — on the first such pass and then every
   `FILTERED_DEMAND_LOG_EVERY` (60) passes, about hourly at the service's
   60 s pass, so this stall shape is visible in the service journal.
 - `docs/design.md` "Lead sessions in tmux": the filter boundary, the log
@@ -56,21 +57,19 @@ at zero.
   `max_sessions_per_day` already bound (`decide::decide`). Reopen if
   spurious relaunches show up in practice; the suspend path would then
   record the newest reason timestamp the lead processed.
-- **A nudged lead's own `ready_dispatch` reasons now launch the next
-  lead, past `min_gap_minutes`.** This supersedes part of AB-3818's clean
-  classification
-  ([2026-12-29-lead-release-without-suspend](2026-12-29-lead-release-without-suspend.md)):
-  dating the end the second after the handoff doc kept the doc's own
-  dispatches from relaunching, which relied on filtering against the end.
-  A doc version is written after the session's launch, so its reasons now
-  count. They are real pending work for the next session, the launch
-  waits out `min_gap_minutes`, and a lead that dispatches them clears the
-  reasons; the end is still dated after the doc so the gap counts from
-  the session's last act. The test asserting no relaunch
-  (`a_nudged_leads_own_dispatches_do_not_launch_another_lead`) now
-  asserts the relaunch waits out the gap
-  (`a_nudged_leads_own_dispatches_launch_the_next_lead_past_the_gap`,
-  `crates/autobahn-client/src/leads/tests.rs`).
+- **`ready_dispatch` is filtered against the session's end, every other
+  reason against its start.** The server dates `ready_dispatch` from the
+  newest version of the handoff doc, and each lead writes a new version
+  that lists a still-waiting task again. Filtering it by the start
+  relaunched a lead for the same task until the daily cap: a review
+  simulation with one waiting task took all six launches of the day in
+  about 3.3 hours, and an owner's answer then waited 9 hours. So AB-3818's
+  decision stands: a lead's own Next dispatches do not launch another lead
+  (`a_nudged_leads_own_dispatches_do_not_launch_another_lead`,
+  `a_leads_repeated_listing_of_a_waiting_task_launches_nothing_but_an_answer_does`,
+  `crates/autobahn-client/src/leads/tests.rs`). Changing that is AB-3694's
+  subject. The gap that remains: a task updated between the doc write and
+  the release is dated before the end and filtered.
 - **The filtered-demand line goes through the round's `did` lines**, like
   the other classification messages, so `run_every` logs it and the
   existing tests can assert on it; a separate `tracing` call would need a
@@ -83,11 +82,19 @@ at zero.
   stalled project would drown the service journal; one per 60 passes
   surfaces the stall within the hour. Reopen if an hourly line proves too
   slow to notice.
-- **Filtering `ready_dispatch` against the end while other kinds use the
-  launch**: keeps AB-3818's no-self-relaunch property, but special-cases
-  a server reason kind in the client and leaves the same stall shape for
-  a task that becomes ready mid-session. Reopen if doc-driven relaunches
-  churn (a lead that repeatedly lists dispatches it cannot start).
+- **Filtering `ready_dispatch` by the start**: see the decision above; the
+  daily cap is spent on one waiting task. Reopen if AB-3694 changes how
+  the server dates the reason.
+- **Recording what the lead last saw**: more exact, but it needs a server
+  or skill change. Reopen if the remaining gap above is seen in practice.
+
+## Known costs
+
+- A task in review that a lead picks up and releases unmerged moves its
+  `updated_at` and causes one more launch. Reopen if sessions are seen
+  repeating on it.
+- The boundary compares the client's clock with server times, so a client
+  clock that runs ahead by S drops reasons from the first S of a session.
 
 ## Verification
 

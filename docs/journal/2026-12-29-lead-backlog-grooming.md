@@ -67,7 +67,8 @@ parks the rest with their gate named.
   with `proposed: false` so these never enter the pass.
 - **Promotions ride the handoff's "Next dispatches".** The server
   reports them as `ready_dispatch`, but after a clean suspend the client
-  drops reasons older than the suspend (`effective_reasons`,
+  drops `ready_dispatch` reasons older than the suspend, and other
+  reasons older than the session's launch (`effective_reasons`,
   `crates/autobahn-client/src/leads/decide.rs`), so they do not start a
   lead. The next lead, started for any other reason, dispatches them.
   AB-3694 is meant to close this.

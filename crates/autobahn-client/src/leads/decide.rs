@@ -30,7 +30,10 @@ pub fn scaled(d: Duration, minute_ms: i64) -> i64 {
 }
 
 /// The reasons that count: after a clean suspend, only those that became
-/// true after that session's launch. Demand the lead was launched for and
+/// true after that session's launch (`ready_dispatch` after its end: the
+/// server dates it from the newest handoff doc version, and each lead
+/// writes a new one listing a still-waiting task again, so filtering it by
+/// the launch would relaunch a lead for the same task until the daily cap). Demand the lead was launched for and
 /// left (owner questions it waits on) does not relaunch a lead every
 /// cooldown; demand that arose while it ran counts, because a suspend takes
 /// minutes and a reason arriving between the lead's last demand check and
@@ -44,7 +47,16 @@ pub fn effective_reasons<'a>(d: &'a Demand, last: Option<&LastEnd>) -> Vec<&'a R
     d.reasons
         .iter()
         .filter(|r| match last {
-            Some(e) if e.clean => r.since >= e.filter_from().div_euclid(1000) * 1000,
+            Some(e) if e.clean => {
+                // The session's own handoff doc dates these: its listing
+                // is not news to the next lead.
+                let from = if r.kind == "ready_dispatch" {
+                    e.at_ms
+                } else {
+                    e.filter_from()
+                };
+                r.since >= from.div_euclid(1000) * 1000
+            }
             _ => true,
         })
         .collect()

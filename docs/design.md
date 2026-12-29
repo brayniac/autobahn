@@ -9024,7 +9024,10 @@ project unless `allow_unsandboxed_workers` is true. After a clean suspend
 only reasons whose `since` is at or after that session's launch count
 (AB-3981): the lead is presumed to have handled what it was launched for,
 not a reason that arose while it ran, which can arrive between its last
-demand check and its suspend and go unseen. When the server reports demand
+demand check and its suspend and go unseen. `ready_dispatch` is the
+exception: it counts only if its `since` is at or after the session's
+end, because the server dates it from the newest handoff doc version and
+every lead's doc lists a still-waiting task again. When the server reports demand
 but every reason is filtered this way, the round logs one line about it
 per 60 passes (about hourly), so the wait is visible in the journal. No
 launch without a successful `lead_demand`.
@@ -9089,8 +9092,8 @@ cleared, and the end is dated at the release, or the second after the doc
 when the doc was found by `list_docs` and written later
 (`min_gap_minutes` counts from the session's last act); the end records
 the session's launch, which the demand filter compares against (AB-3981),
-so the doc's own `ready_dispatch` reasons launch the next lead, though
-only past `min_gap_minutes`. Died: the client
+except for `ready_dispatch`, which it compares with the end: the doc's own
+listing does not launch the next lead. Died: the client
 records the session's usage from its transcript
 (`record_lead_usage`, best effort), releases the lease if the session still
 holds it, and backs off 30 minutes, doubling to 4 hours. The server's
