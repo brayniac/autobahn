@@ -7,6 +7,12 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: adding slots to a group no longer erases its `stopped`
+  marker before the scope check (AB-3982). `add_slots` cleared the stop once
+  the server had the slots, then started the group's lowest planned slot,
+  which can belong to a worker off an unattended lead's subscription; the
+  refusal left the genuine stop gone. The stop is now cleared in
+  `start_slot`, after its scope check.
 - autobahn-client: a scope-refused interrupted-repeat group dispatch no
   longer erases the group's `stopped` marker (AB-3772). A repeated
   `dispatch(task, workers, ...)` with identical arguments cleared the stop

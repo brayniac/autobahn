@@ -1148,11 +1148,10 @@ impl Dispatcher {
         }
         update(&layout, group, |g| {
             clear_pending(g, &pending.request);
-            g.stopped = None;
         })
         .await?;
         crate::faults::pause("group_after_add_slots").await?;
-        self.dispatch_next(lead, group, warnings, false).await
+        self.dispatch_next(lead, group, warnings, true).await
     }
 
     /// Dispatch the lowest planned slot of `group` and return its view. An
