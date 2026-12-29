@@ -44,18 +44,19 @@ const MAX_TOKENS: u32 = 512;
 /// the retry's verdict is stored under the unchanged template hash.
 const RETRY_MAX_TOKENS: u32 = 2048;
 
-/// A run retries at most this many failed pairs (one retry each), so a
-/// systemic failure — the gateway down, every reply truncated — does not
-/// double every request before the consecutive-failure stop ends the run.
-/// Policy, sized to dwarf the residue a run tolerates
-/// ([`FAILED_PAIRS_MAX`]) while staying far under a run's thousands of
-/// pairs.
-pub const RUN_RETRY_CAP: usize = 20;
+/// A run retries at most this many failed pairs (one request each), so a
+/// systemic failure (the gateway down, every reply truncated) adds at most
+/// this many requests before the consecutive-failure stop ends the run.
+/// Policy: kept below [`MAX_CONSECUTIVE_FAILURES`] so an outage stays
+/// bounded, and at the tolerated residue ([`FAILED_PAIRS_MAX`]) so a run
+/// can retry every pair it could tolerate failing.
+pub const RUN_RETRY_CAP: usize = 5;
 
 /// A run exits 0 despite failed pairs when they number at most this many
-/// and at most [`FAILED_SHARE_MAX`] of the pairs attempted. Policy, from
-/// the 2026-12-28 incident: one failed pair of 18,405 failed the daily
-/// unit, though the next day's window would have retried it anyway.
+/// and at most [`FAILED_SHARE_MAX`] of the pairs attempted. Policy: a
+/// failed pair has no verdict, so a later run whose window includes the
+/// paper tries it again; a handful of them is not worth failing a run of
+/// thousands.
 pub const FAILED_PAIRS_MAX: usize = 5;
 
 /// See [`FAILED_PAIRS_MAX`]: the tolerated residue's largest share of the
@@ -334,18 +335,13 @@ impl Server {
             .unwrap_or(&self.url)
     }
 
-    /// Judge one paper. Retries network errors, 5xx and 429; a 4xx or a
-    /// reply that does not parse is an error at once.
-    pub fn judge(&self, prompt: &Prompt, title: &str, abstract_: &str) -> Result<Judgement> {
-        self.send(prompt, title, abstract_, MAX_TOKENS)
-            .map_err(|f| f.error)
-    }
-
     /// Judge one paper with at most one more try within the run: a reply
     /// cut off at [`MAX_TOKENS`] is sent again with [`RETRY_MAX_TOKENS`],
     /// and a request that failed in transit, or kept answering 5xx or 429
-    /// past [`Server::judge`]'s retries, is sent again unchanged. The retry
-    /// draws on `budget`, shared by the run's workers (see
+    /// past its retries, is sent again unchanged. The retry is a single
+    /// request, not a new series, so a pair that keeps failing does not
+    /// hold its claim for a second series of waits. The retry draws on
+    /// `budget`, shared by the run's workers (see
     /// [`RUN_RETRY_CAP`]).
     pub fn judge_pair(
         &self,
@@ -354,7 +350,7 @@ impl Server {
         abstract_: &str,
         budget: &RetryBudget,
     ) -> Result<Judgement> {
-        let first = match self.send(prompt, title, abstract_, MAX_TOKENS) {
+        let first = match self.send(prompt, title, abstract_, MAX_TOKENS, self.max_retries) {
             Ok(j) => return Ok(j),
             Err(f) => f,
         };
@@ -374,15 +370,15 @@ impl Server {
             error = format!("{:#}", first.error),
             max_tokens, "retrying the request once"
         );
-        match self.send(prompt, title, abstract_, max_tokens) {
+        match self.send(prompt, title, abstract_, max_tokens, 1) {
             Ok(j) => Ok(j),
             Err(second) => Err(second.error.context("failed again on the retry")),
         }
     }
 
-    /// One request series: network errors, 5xx and 429 are retried
-    /// [`Server::max_retries`] times; a 4xx or a reply that does not parse
-    /// is an error at once. A failure says how [`Server::judge_pair`] may
+    /// One request series of at most `attempts` requests: network errors,
+    /// 5xx and 429 are tried again until then; a 4xx or a reply that does
+    /// not parse is an error at once. A failure says how [`Server::judge_pair`] may
     /// retry it.
     fn send(
         &self,
@@ -390,6 +386,7 @@ impl Server {
         title: &str,
         abstract_: &str,
         max_tokens: u32,
+        attempts: u32,
     ) -> std::result::Result<Judgement, RequestFailure> {
         let fail = |error: anyhow::Error, retry| RequestFailure { error, retry };
         let body = prompt.request_with(&self.model, title, abstract_, max_tokens);
@@ -398,7 +395,7 @@ impl Server {
             Err(e) => return Err(fail(e.into(), None)),
         };
         let mut last = String::new();
-        for attempt in 1..=self.max_retries {
+        for attempt in 1..=attempts {
             let mut req = self
                 .client
                 .post(&self.url)
@@ -438,7 +435,7 @@ impl Server {
                 }
                 Err(e) => last = e.to_string(),
             }
-            if attempt < self.max_retries {
+            if attempt < attempts {
                 let wait = self.retry_base * attempt;
                 warn!(attempt, error = %last, wait_secs = wait.as_secs(), "retrying");
                 sleep(wait);
@@ -446,8 +443,7 @@ impl Server {
         }
         Err(fail(
             anyhow::anyhow!(
-                "giving up after {} attempts; last error: {last}",
-                self.max_retries
+                "giving up after {attempts} attempts; last error: {last}"
             ),
             Some(Retry::Resend),
         ))
@@ -714,9 +710,9 @@ impl JudgeReport {
             && self.failed as f64 <= FAILED_SHARE_MAX * self.attempted() as f64
     }
 
-    /// The one-line summary `match judge` prints last, so the daily log's
-    /// tail says what happened: attempted, judged and failed counts
-    /// (AB-4027).
+    /// The one-line summary `match judge` prints last on success (an error
+    /// follows it on failure), so the daily log's tail says what happened:
+    /// attempted, judged and failed counts.
     pub fn summary(&self) -> String {
         format!(
             "judge summary: {} attempted, {} judged ({} strong, {} weak, {} none), \
@@ -1744,7 +1740,9 @@ keywords = ["k"]
             head
         });
         let prompt = Prompt::new(&fixed_profile());
-        server(&base).judge(&prompt, "T", "A").unwrap();
+        server(&base)
+            .judge_pair(&prompt, "T", "A", &RetryBudget::new(0))
+            .unwrap();
         head.join().unwrap()
     }
 
@@ -2157,12 +2155,13 @@ keywords = ["k"]
 
     #[test]
     fn a_transient_failure_is_resent_once() {
-        // Five 503s in a row: the request's own four attempts give up, the
-        // in-run resend eats the fifth and succeeds on its second attempt.
+        // 503s in a row: the request's own series of attempts gives up,
+        // and the in-run resend, a single request, succeeds.
+        let attempts = server("http://unused").max_retries as usize;
         let n = Arc::new(AtomicUsize::new(0));
         let n2 = n.clone();
         let (base, count) = serve(move |_| {
-            if n2.fetch_add(1, Ordering::SeqCst) < 5 {
+            if n2.fetch_add(1, Ordering::SeqCst) < attempts {
                 (503, "busy".into())
             } else {
                 verdict("none")
@@ -2173,7 +2172,88 @@ keywords = ["k"]
         let r = run_judge(&mut db, &server(&base), &prompts, &window()).unwrap();
         assert_eq!((r.none, r.failed), (1, 0), "{r:?}");
         assert_eq!(r.error(&base), None, "exits 0");
-        assert_eq!(count.load(Ordering::SeqCst), 6);
+        assert_eq!(count.load(Ordering::SeqCst), attempts + 1);
+    }
+
+    #[test]
+    fn an_outage_adds_at_most_the_retry_cap_in_requests() {
+        // Every reply 503, one job: the first RUN_RETRY_CAP failed pairs
+        // get one resend each, then the consecutive-failure stop ends the
+        // run. The cap is below the stop, so the resends cannot double
+        // every request the outage costs.
+        let (base, count) = serve(|_| (503, "down".into()));
+        let titles: Vec<(String, String)> = (0..3 * MAX_CONSECUTIVE_FAILURES)
+            .map(|i| (format!("2611.{i:05}"), format!("Paper {i}")))
+            .collect();
+        let refs: Vec<(&str, &str)> = titles
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        let mut db = db_with_papers(&refs);
+        let mut plan = window();
+        plan.jobs = 1;
+        let prompts = [Prompt::new(&fixed_profile())];
+        let server = server(&base);
+        let attempts = server.max_retries as usize;
+        let r = run_judge(&mut db, &server, &prompts, &plan).unwrap();
+        assert!(r.stopped, "{r:?}");
+        assert_eq!(r.failed, MAX_CONSECUTIVE_FAILURES, "{r:?}");
+        const { assert!(RUN_RETRY_CAP < MAX_CONSECUTIVE_FAILURES) };
+        assert_eq!(
+            count.load(Ordering::SeqCst),
+            MAX_CONSECUTIVE_FAILURES * attempts + RUN_RETRY_CAP
+        );
+    }
+
+    #[test]
+    fn a_body_lost_in_transit_is_resent() {
+        // The first reply's connection closes partway through the body;
+        // the series does not retry a 200, so only the in-run resend
+        // recovers the pair.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            for i in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).unwrap();
+                    if h == "\r\n" || h.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; len]).unwrap();
+                let body = verdict("none").1;
+                let reply = if i == 0 {
+                    // Promise the whole body, send half, and close.
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\
+                         connection: close\r\n\r\n{}",
+                        body.len(),
+                        &body[..body.len() / 2]
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\
+                         connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        let mut db = db_with_papers(&[("2611.00001", "Lost body")]);
+        let prompts = [Prompt::new(&fixed_profile())];
+        let mut plan = window();
+        plan.jobs = 1;
+        let r = run_judge(&mut db, &server(&base), &prompts, &plan).unwrap();
+        served.join().unwrap();
+        assert_eq!((r.none, r.failed), (1, 0), "{r:?}");
     }
 
     #[test]
@@ -2222,9 +2302,11 @@ keywords = ["k"]
 
     #[test]
     fn failures_above_the_residue_threshold_exit_one() {
-        // 6 of 18 pairs get a 400 (never retried), spread out so the run
-        // is not stopped; 6 is above FAILED_PAIRS_MAX, so the run exits 1.
-        let (base, _) = serve(|req| {
+        // 6 of 18 pairs get a 400 (never retried, so 18 requests), spread
+        // out so the run is not stopped. 6 is above both FAILED_PAIRS_MAX
+        // and FAILED_SHARE_MAX of 18, so the run exits 1; the boundaries
+        // of each limit are in the next test.
+        let (base, count) = serve(|req| {
             let i: usize = title_of(req).trim_start_matches("Paper ").parse().unwrap();
             if i.is_multiple_of(3) {
                 (400, "bad request".into())
@@ -2245,6 +2327,7 @@ keywords = ["k"]
         let prompts = [Prompt::new(&fixed_profile())];
         let r = run_judge(&mut db, &server(&base), &prompts, &plan).unwrap();
         assert_eq!((r.none, r.failed, r.stopped), (12, 6, false), "{r:?}");
+        assert_eq!(count.load(Ordering::SeqCst), 18, "a 4xx is not retried");
         let e = r.error(&base).expect("exits 1");
         assert!(e.contains("6 of 18 requests failed"), "{e}");
         let status: String = db
@@ -2272,7 +2355,7 @@ keywords = ["k"]
     #[test]
     fn the_retry_budget_caps_in_run_retries() {
         // Every second pair is always cut off: the first RUN_RETRY_CAP of
-        // them are retried (two requests each), the rest fail at once.
+        // them are retried (one more request each), the rest fail at once.
         let (base, count) = serve(|req| {
             let i: usize = title_of(req).trim_start_matches("Paper ").parse().unwrap();
             if i.is_multiple_of(2) {

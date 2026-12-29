@@ -411,13 +411,16 @@ enum MatchCommand {
     /// is in none of the profile's categories. A pair already judged by this
     /// model with the current profile is skipped; editing a profile changes
     /// its prompt, so its pairs are judged again. A failed request is sent
-    /// once more within the run — after a reply cut off at max_tokens with
-    /// a larger reply budget, after a transport failure or persistent
-    /// 5xx/429 unchanged — at most 20 retries per run. Stops after 10
-    /// consecutive failed requests. At the end it prints each pair still
-    /// failed and a summary line with the pairs attempted, judged and
-    /// failed, and exits 0 when the failed pairs are at most 5 and at most
-    /// 0.1% of the pairs attempted (the next day's window retries them).
+    /// once more within the run, as a single request — after a reply cut
+    /// off at max_tokens with a larger reply budget, after a transport
+    /// failure or persistent 5xx/429 unchanged — at most 5 retries per
+    /// run. Stops after 10 consecutive failed requests. At the end it
+    /// prints each pair still failed when there are at most 5, then a
+    /// summary line with the pairs attempted, judged and failed; on
+    /// failure an error follows it. It exits 0 when the failed pairs are
+    /// at most 5 and at most 0.1% of the pairs attempted: a later run
+    /// whose window includes the paper tries it again. So a run of fewer
+    /// than 1,000 pairs exits 1 on any failed pair.
     /// If the environment variable RESEARCHER_LLM_TOKEN is set
     /// and not blank, its trimmed value is sent as a bearer token, as the
     /// inference gateway requires; otherwise the contents of the instance's
@@ -1397,16 +1400,6 @@ fn main() -> Result<()> {
                 waits: judge::ClaimWaits::default(),
             };
             let r = judge::run_judge(&mut db, &server, &prompts, &plan)?;
-            // A tolerated residue is small, so list it in full at the end:
-            // the log's tail then names each unjudged pair. A larger
-            // failure was already logged pair by pair as it happened, and
-            // the summary and the error carry its size.
-            if r.failed_pairs.len() <= judge::FAILED_PAIRS_MAX {
-                for f in &r.failed_pairs {
-                    println!("failed: {} {}: {}", f.paper_id, f.profile, f.error);
-                }
-            }
-            println!("{}", r.summary());
             println!(
                 "verdicts written: {} through serve, {} directly; {} retries",
                 r.via_serve, r.direct, r.retries
@@ -1418,6 +1411,17 @@ fn main() -> Result<()> {
                     r.deferred, r.held, r.without_claims
                 );
             }
+            // A tolerated residue is small, so list it in full at the end,
+            // just before the summary, which is the last line on success:
+            // the log's tail then names each unjudged pair. A larger
+            // failure was already logged pair by pair as it happened, and
+            // the summary and the error carry its size.
+            if r.failed_pairs.len() <= judge::FAILED_PAIRS_MAX {
+                for f in &r.failed_pairs {
+                    println!("failed: {} {}: {}", f.paper_id, f.profile, f.error);
+                }
+            }
+            println!("{}", r.summary());
             if let Some(e) = r.error(&url) {
                 bail!("{e}");
             }
