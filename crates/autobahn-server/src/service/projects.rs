@@ -474,14 +474,43 @@ impl Service {
         after_commit(self.get_project(actor, key).await)
     }
 
+    /// Projects never include what is left of a merged project
+    /// (`merged_into` set), even with `include_inactive`: the leftover is
+    /// only an alias anchor, and no person or agent should see it listed. It
+    /// can still be read by its exact `<KEY>_MERGED` key through
+    /// `get_project`. A caller that must account for every project row, such
+    /// as the overview deciding what an exclusion hides, uses
+    /// [`Service::list_projects_with_merged`] instead.
     pub async fn list_projects(
         &self,
         actor: &Actor,
         customer: Option<&str>,
         include_inactive: bool,
     ) -> Result<Vec<Project>> {
+        self.list_projects_where(actor, customer, include_inactive, false)
+            .await
+    }
+
+    /// Every project `actor` can see, active or not, merged-away leftovers
+    /// included. Not a listing: a merged source keeps its `repo` and `repos`
+    /// on its leftover row, so a check of which repositories belong to a
+    /// project must read that row too.
+    pub(crate) async fn list_projects_with_merged(&self, actor: &Actor) -> Result<Vec<Project>> {
+        self.list_projects_where(actor, None, true, true).await
+    }
+
+    async fn list_projects_where(
+        &self,
+        actor: &Actor,
+        customer: Option<&str>,
+        include_inactive: bool,
+        include_merged: bool,
+    ) -> Result<Vec<Project>> {
         let mut qb = QueryBuilder::<Sqlite>::new(PROJECT_SELECT);
         push_visible(&mut qb, actor, "p.customer_id");
+        if !include_merged {
+            qb.push(" AND p.merged_into IS NULL");
+        }
         if let Some(slug) = customer {
             let c = self.resolve_customer(actor, slug).await?;
             qb.push(" AND p.customer_id = ").push_bind(c.id);

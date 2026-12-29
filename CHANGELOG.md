@@ -7,12 +7,35 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: a job's supervisor no longer reads another actor's
+  unrelated event on the claimed task — a lead's `log_progress` or an
+  `owner_answer_applied` — as a lease loss (AB-3841). On the first
+  unattended fleet night, three workers' failure reports led with a bogus
+  "the job's lease was lost (event N … follows the job's claim)" line
+  while `get_task` still showed the job's own lease. Only an event that
+  takes the lease or the task (another session's claim or renewal, a
+  release, a completion, a handoff, a group abandon, an `update_task` that
+  changes the state or the title, body or acceptance) counts now; a label,
+  priority, assignee, workstream or `blocked_on` edit does not. Whether the
+  lease still names the job is checked on the renewal response's holder and
+  session before any push, as before. A genuine loss — the lease expires and
+  another session claims (AB-3660's session-scoped semantics), or the task
+  is re-scoped meanwhile — is still reported.
 - The web lead status page says when `lead.enabled = false` suppresses
   demand (AB-3756). Such a project showed "quiet" beside nonzero demand
   counts, with nothing naming the setting; its row now reads
   "Off: lead.enabled = false" beside the counts, and sorts after expired
   leases and before quiet projects. `/inbox.json`'s lead rows gain the
   `off` status. A disabled project with no demand still reads "quiet".
+- A merged-away project (what `project-merge` leaves as `<KEY>_MERGED`) no
+  longer appears in any listing: `list_projects` leaves it out even with
+  `include_inactive`, so the API, the MCP tool, the web overview, the usage
+  and activity pages, the inbox's lead rows and the scorecard never show it
+  (AB-3805). `lead_alerts` with no project named and `catch_up` over every
+  project leave it out too, so the events that stay on its row (its own
+  creation, updates, renames and training changes) no longer show on the
+  activity page or in an unscoped `catch_up`. Its old key and refs still
+  resolve to the destination, and its exact `_MERGED` key still reads it.
 - A client-start or service pass no longer leaves a done role job's token
   files and tokens until the next pass when the job's `supervisor.lock` is
   held for a moment. The pass's own earlier steps take that lock, and a child
@@ -31,6 +54,29 @@ package when that version is new.
   "With lead" badge now counts tasks in review from the task counts, so a
   queued review still reads "With lead"; under leads an open handoff
   question no longer counts toward it, nor toward the Attention column.
+- autobahn-client: the leads loop no longer exits an unattended lead that
+  released its lead lease without a suspend handoff (AB-3818). Until now
+  such a lead was `/exit`ed, and the state only the handoff doc carries
+  (jobs running and what to check in their reviews, held task leases,
+  answers not yet applied) was lost with the CLI. Before typing `/exit`
+  into a released session, the client now checks that the release named a
+  `handoff_path`, or that a `handoffs/lead-YYYY-MM-DD` doc version was
+  written during the session (`list_docs`, so the check works against a
+  0.1.36 server). If neither, it types "Suspend now with the lead-suspend
+  skill." instead, and kills the session `suspend_grace_minutes` after the
+  nudge if the doc never appears, the kill reason naming the missing
+  `handoffs/lead-*` doc; `leads list` shows the nudged session. After the
+  nudge the twice-the-grace deadline for a busy session counts from the
+  nudge, and a `list_docs` that keeps failing ends the session at that
+  deadline. The end classification reads the doc as ground truth too (a
+  repeated `release_lead` keeps the stored release), so a lead that
+  suspends only when nudged, or that forgot only the `handoff_path`
+  argument, still ends clean, dated after its doc so the doc's own "Next
+  dispatches" do not launch another lead.
+- Skills (au 0.4.23): unattended.md and lead-suspend state that releasing
+  the lead lease before the suspend doc is written is an error the client
+  enforces (AB-3818), and that in-flight dispatched jobs belong in the
+  doc's "Jobs running" section, never excuse skipping the doc.
 - autobahn-client: the leads loop's launch preflight also answers Claude
   Code's first-run prompts in the lead's profile (AB-3709): it seeds
   `hasCompletedOnboarding: true`, so a new profile shows no theme picker,

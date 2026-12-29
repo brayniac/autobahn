@@ -226,13 +226,35 @@ meanings.
 
 ### The source project's row
 
-The row stays, so that its settings and history can be read. `projects.key`
+The row stays, so that its settings and history can be read and so that
+`OLD` and `OLD-N` keep resolving through its aliases. `projects.key`
 is unique and required, and `OLD` now names NEW, so the row gets the key
 `OLD_MERGED`. `_` is not allowed in a project key, so no project can be
 created or renamed with that form. `get_project` and `project_usage` accept
 it and show an empty project. Keeping `OLD` as the row's key was ruled out:
 the overview and the usage page list projects and then read each one by key,
 and would count NEW twice.
+
+The row is hidden from every listing: `list_projects` leaves out a project
+whose `merged_into` is set, even with `include_inactive`, and the overview,
+the usage page, the inbox's lead rows, the activity page and the scorecard
+all list projects through it. `lead_alerts` with no project named and
+`catch_up` over every project leave out the row's alerts and events too, and
+`check_lead_alerts` skips a merged project and clears its open alert. `OLD`
+and `OLD-N` still resolve to NEW, and reading the leftover takes its exact
+key, `OLD_MERGED`. The overview's check of which customers and repositories
+belong to a hidden project still reads the row
+(`list_projects_with_merged`): its `repo` and `repos` stay on it, so without
+it a repository-scoped memory activation of a source merged into a hidden
+project would show.
+
+Hiding the row hides its own events. The merge moved the source's tasks,
+docs, workstreams, lead usage and most events to NEW, but the events about
+the row itself (`project_created`, `project_updated`, `project_renamed`,
+`project_merged` and `training_changed` recorded against it) stay on it, and
+no longer show on the activity page or in an unscoped `catch_up`. NEW's own
+`project_merged` event records the merge. `catch_up` naming `OLD_MERGED`
+still returns them.
 
 The status is `done`, and `Merged into NEW on <date>: OLD-1..OLD-26 are
 NEW-588..NEW-613.` is put before the summary. `merged_into` holds NEW's id.
@@ -7251,8 +7273,8 @@ draft's re-claim condition, give wrong answers:
   worker's actor as holder. The draft's re-claim required "no
   `lease_holder`" and so sent that case to the side branch although the
   lease was the job's own.
-- `update_task` with an explicit state clears the lease
-  (`tasks.rs:409-417`) and records `task_updated`; edits of the body,
+- `update_task` with an explicit state clears the lease (`update_task`
+  appends `LEASE_CLEARED`) and records `task_updated`; edits of the body,
   title, assignee or labels record `task_updated` without a `state` key
   (`tasks.rs:465-471`). The stage-1 check counts only the first kind; a
   re-claim decided by it would follow a person who rewrote the task body.
@@ -7265,12 +7287,29 @@ Definitions, over `get_task`'s `history` (ordered by event `id`,
   id. `dispatch` claims with that session id (stage 1, "The worker's actor
   and the lease check"), and every claim a stage-2 owner makes (S2) uses it
   too. `C0` is the first of them; `Cn` the newest.
-- Allowed events: the job's claim events; `progress` by `worker_actor` (the
-  job's renewals; `log_progress` after a sweep still records one,
-  `tasks.rs:663-702`); `lease_expired` with no actor (the sweeper,
-  `tasks.rs:908-914`); `attempt_recorded` and `attempt_reviewed` by any
-  actor, which record training data and change neither the task's state,
-  its lease nor its handoffs.
+- Allowed events: every event that takes neither the lease nor the task.
+  Not allowed: a `task_claimed` or `lease_renewed` that is not the job's,
+  a `task_released`, a `task_completed`, a `handoff_written` (part of a
+  release, or the job's own; the rules below sort those out), a
+  `group_abandoned` (the sweeper records it after `lease_expired`, so a
+  job that wakes reads the abandon as a lost lease), a `lease_expired`
+  with an actor, and a `task_updated` that re-scopes the task: one whose
+  `data` has a `state` or `reproposed` (`update_task` clears the lease
+  with `LEASE_CLEARED`), or a `title`, `body` or `acceptance`. A text
+  edit may leave the lease naming the job — `update_task`'s
+  `foreign_lease` refuses only a different actor, so any session of the
+  worker's actor edits without `force` — but the job is working from text
+  that has changed. Everything else is allowed: the job's claim events;
+  `lease_expired` with no actor (the sweeper, `tasks.rs:908-914`); and any
+  event that changes neither the lease nor the task's scope — a
+  `progress` note or an `owner_answer_applied` by any actor, a
+  `task_updated` of labels, priority, assignee, workstream or
+  `blocked_on` only, `attempt_recorded` and `attempt_reviewed`. Until
+  AB-3841 this was a narrow allowlist instead, and a lead's normal
+  `log_progress` or `owner_answer_applied` on a dispatched task read as a
+  lease loss; whether the lease still names the job is decided from the
+  lease events here and from the renewal response's holder and session
+  before any push (S2 step 3).
 - The job's own release: a `task_released` by `worker_actor` whose
   `data.note` starts with `autobahn job <id>`. Stage 2 passes that note on
   every `release_task` a job makes (`finish`, the fallback release, the
@@ -7334,10 +7373,17 @@ claimed from `blocked` stays `blocked` because `claim_task` does not move it
 got there through an event that is not allowed. So no state condition is
 needed; this answers finding 12.
 
-`Touched` covers every case the review's finding 2 listed: a state change
-by `update_task`, an edit of the body or assignee, a release or claim by
-anyone, the worker's own actor in another session (its claim has another
-session id), and a `progress` note by another actor.
+`Touched` covers what takes the lease or the task from the job: a state
+change by `update_task` (the server clears the lease on it) or a
+re-proposal, an edit of the body, title or acceptance (the job's text
+changed), a group abandon, a release, completion or claim by anyone else,
+and the worker's own actor in another session (its claim has another
+session id). A `progress` note or an
+applied owner answer by another actor leaves the lease in place and is
+allowed, as is a label, priority, assignee, workstream or `blocked_on`
+edit (AB-3841): on the first unattended fleet night, a lead's
+`log_progress` and `owner_answer_applied` on dispatched tasks read as
+lease losses and misattributed three workers' unrelated failures.
 
 `OwnHandoff` is a `write_handoff` the job made with nothing else after its
 claim: the swept-lease handoff of a stage-1 supervisor whose result it did
@@ -8028,7 +8074,7 @@ that stage 1 answered on main cite the code at 5e4385a.
 | # | Finding | Answer |
 |---|---|---|
 | 1 | Lease ownership: `lease_holder` shows the job's actor until the sweep, so "nobody holds the lease" sent the job's own lease to the side branch | S1: ownership from the history; `Own { swept: false }` covers an expired, unswept lease; rule 2 of the draft is replaced |
-| 2 | Other people's changes: `update_task` with a state, and body or assignee edits, did not stop a re-claim; a same-actor dispatch could race it | S1: any event outside the allowed set is `Touched`; S2 step 3 re-reads the history after the claim |
+| 2 | Other people's changes: `update_task` with a state, and body or assignee edits, did not stop a re-claim; a same-actor dispatch could race it | S1: any event that takes the lease or the task is `Touched` (AB-3841 narrowed this from every event outside an allowlist, which read a lead's `log_progress` or `owner_answer_applied` as a loss; an assignee edit alone no longer stops a re-claim, a claim does); S2 step 3 re-reads the history after the claim |
 | 3 | `dispatch`'s wait returned only on `queued`, `running` with `exec_ok`, or `done`, so a fast worker that passed through `finishing` or `uploading` timed out the wait and was canceled | Fixed in stage 1: the wait returns the job for every phase except `dispatching`, `starting`, `running` or `stopping` without `exec_ok`, and `recovering` (`dispatch.rs:1346-1359`) |
 | 4 | The slot check matched slot `n` across all workers, so one worker's job starved another worker's queue | Fixed in stage 1: `try_slots` (`supervisor.rs:1990`) skips a state whose `job.worker` differs (`supervisor.rs:2005`, and again under the lock) |
 | 5 | Recovery did not advance its own phase | S8 |
@@ -8931,7 +8977,17 @@ Watching a running session, every round:
   `/exit` typed into it. Claude Code gives an agent no way to run a
   built-in slash command, and an interactive session does not end with the
   turn, so the client does it; it kills the session if it still runs
-  `suspend_grace_minutes` later;
+  `suspend_grace_minutes` later. But a release that named no
+  `handoff_path` is not exited until the suspend doc exists (AB-3818): the
+  client asks `list_docs` for a `handoffs/lead-YYYY-MM-DD` doc version
+  written at or after the session's start (a client-only check, so it
+  works against a deployed server), types the suspend instruction instead
+  of `/exit` when there is none, and kills the session
+  `suspend_grace_minutes` after that nudge if the doc never appears, the
+  reason naming the missing doc. After a nudge, the twice-the-grace kill
+  of a session never idle counts from the nudge; a `list_docs` that keeps
+  failing ends the session at that deadline, the reason saying the check
+  failed;
 - a wind-down (config, `max_concurrent`, `leads stop`, the owner's
   "disable", or the pane at its prompt and unchanged for `idle_minutes`)
   waits for the pane to be idle (the screen unchanged across two reads 30 s
@@ -8945,10 +9001,17 @@ saved to `<state_dir>/leads/<KEY>/<start>-<uuid>.log` (the last 16 MiB;
 removed by the job-directory sweep after `[gc] job_dir_retention_days`) and
 is classified from `lead_demand`: **clean** when its exit status was 0 (or
 it was killed), `last_release` names the session at or after its start
-with a handoff path, `last_end` is that release, and `lead_usage_mark` has
+with a handoff path — or, when the release named none, a
+`handoffs/lead-*` doc version was written during the session (AB-3818; a
+repeated `release_lead` keeps the stored release, so the doc is the
+ground truth for a lead that suspended only when nudged) — `last_end` is
+that release, and `lead_usage_mark` has
 a mark for the session; else **died**. Without the server's answer the
 record is kept and classified at a later round. Clean: the death count is
-cleared. Died: the client records the session's usage from its transcript
+cleared, and the end is dated at the release, or the second after the doc
+when the doc was found by `list_docs` and written later, so the doc's own
+`ready_dispatch` reasons do not launch another lead. Died: the client
+records the session's usage from its transcript
 (`record_lead_usage`, best effort), releases the lease if the session still
 holds it, and backs off 30 minutes, doubling to 4 hours. The server's
 times are whole seconds, so comparisons with the session's start are made
