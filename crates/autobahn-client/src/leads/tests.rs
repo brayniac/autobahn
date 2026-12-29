@@ -2023,6 +2023,61 @@ async fn a_dead_routed_lead_is_read_and_asked_about_in_its_own_profile() {
     );
 }
 
+/// AB-3041: `leads check` names the subscription the next launch would
+/// run under and why — an open burn window here — and runs the preflight
+/// in that subscription's login, not the primary's.
+#[tokio::test]
+async fn leads_check_names_the_route_and_checks_its_login() {
+    let w = World::new();
+    let login = Login::new();
+    let b = login._tmp.path().join("b");
+    // a resets sooner but never burns; b's default window is open. a's
+    // login is missing, b's valid.
+    let (_a, c) = two_profiles(&login, &b);
+    let mut c = c;
+    c.subscriptions.get_mut("a").unwrap().burn_window_hours = Some(0.0);
+    login_in(&b, T0 + 30 * DAY);
+    let mut lp = w.lp();
+    let usages = serve_usages(&mut lp);
+    set_sub_usage(&usages, "a", 10.0, Some(w.clock.now() + 6 * 60 * MIN));
+    set_sub_usage(&usages, "b", 10.0, Some(w.clock.now() + 10 * 60 * MIN));
+    let now = w.clock.now();
+    let pools = super::lead_pools(&c, &lp.budget, now).await;
+    let logins = super::lead_logins(&c, &login.env, now);
+    let p = c.leads.project("AB").unwrap();
+    let (text, bad) = super::cli::launch_lines(p, &pools, &logins);
+    assert!(
+        text.contains("route: under subscription b (") && text.contains("burn window is open"),
+        "{text}"
+    );
+    assert!(
+        text.contains("preflight (subscription b's login): ok"),
+        "{text}"
+    );
+    assert!(!bad, "{text}");
+    // Routed to a, its missing login fails the preflight.
+    set_sub_usage(&usages, "b", 100.0, Some(w.clock.now() + 10 * 60 * MIN));
+    // A fresh budget, so the new reading is not served from the cache.
+    let budget = crate::budget::Budget::with_fake(Some(crate::budget::FakeUsage(Arc::new({
+        let u = usages.clone();
+        move |name, _| {
+            u.lock()
+                .unwrap()
+                .get(name)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("no reading"))
+        }
+    }))));
+    let pools = super::lead_pools(&c, &budget, now).await;
+    let (text, bad) = super::cli::launch_lines(p, &pools, &logins);
+    assert!(text.contains("route: under subscription a ("), "{text}");
+    assert!(
+        text.contains("preflight (subscription a's login): FAILED"),
+        "{text}"
+    );
+    assert!(bad, "{text}");
+}
+
 #[tokio::test]
 async fn a_login_near_its_expiry_warns_once_and_launches() {
     let w = World::new();

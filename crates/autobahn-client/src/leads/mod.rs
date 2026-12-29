@@ -396,7 +396,7 @@ pub(crate) fn set_budget_notice(
 
 /// The launch routing's choice for one vendor (AB-3041).
 #[derive(Debug, Clone, PartialEq)]
-enum Route {
+pub(crate) enum Route {
     /// No `[leads]` subscription of the vendor is configured: the lead is
     /// launched under none, as before AB-2514.
     None,
@@ -408,20 +408,20 @@ enum Route {
 
 /// The subscription a launch runs under and why it was chosen.
 #[derive(Debug, Clone, PartialEq)]
-struct Chosen {
-    name: String,
+pub(crate) struct Chosen {
+    pub(crate) name: String,
     /// The subscription's `profile`, as configured (`~/` unexpanded).
     profile: Option<PathBuf>,
     /// The variable the launch sets to the profile.
     profile_env: Option<String>,
     /// The routing's reason, logged with the launch and recorded on the
     /// session.
-    reason: String,
+    pub(crate) reason: String,
 }
 
 /// The vendor of a lead command, as subscriptions name it: `"claude"` for
 /// the claude CLI, the program's name otherwise (`"agy"`, `"pi"`).
-fn vendor_of(command: &[String]) -> String {
+pub(crate) fn vendor_of(command: &[String]) -> String {
     match preflight::Cli::of(command) {
         preflight::Cli::Claude => crate::config::DEFAULT_VENDOR.to_string(),
         preflight::Cli::Other(name) => name,
@@ -429,7 +429,7 @@ fn vendor_of(command: &[String]) -> String {
 }
 
 /// One `[leads]` subscription's standing this round, for [`route_for`].
-struct LeadPool<'a> {
+pub(crate) struct LeadPool<'a> {
     name: String,
     sub: &'a crate::config::SubscriptionConfig,
     standing: crate::budget::Standing,
@@ -446,7 +446,7 @@ struct LeadPool<'a> {
 /// then the soonest reset; a spent or unknown one falls through. A
 /// subscription of another explicit vendor never enters, so its spent
 /// quota never pauses this lead.
-fn route_for(standings: &[LeadPool<'_>], vendor: &str) -> Route {
+pub(crate) fn route_for(standings: &[LeadPool<'_>], vendor: &str) -> Route {
     let candidates: Vec<&LeadPool<'_>> = standings
         .iter()
         .filter(|p| p.any_vendor || p.sub.vendor.as_deref() == Some(vendor))
@@ -470,6 +470,34 @@ fn route_for(standings: &[LeadPool<'_>], vendor: &str) -> Route {
         }
         Err(why) => Route::Over(why),
     }
+}
+
+/// The `[leads]` subscriptions' standings at `now`, in the owner's order,
+/// for [`route_for`].
+pub(crate) async fn lead_pools<'a>(
+    cfg: &'a Config,
+    budget: &crate::budget::Budget,
+    now: i64,
+) -> Vec<LeadPool<'a>> {
+    let singular = cfg.leads.subscriptions.is_empty();
+    let mut out = Vec::new();
+    for (name, sub) in cfg.lead_subscriptions() {
+        out.push(LeadPool {
+            name: name.to_string(),
+            sub,
+            standing: budget.standing(name, sub, now).await,
+            any_vendor: singular || sub.vendor.is_none(),
+        });
+    }
+    out
+}
+
+/// The login a launch under `chosen` runs: that subscription's own, else
+/// the primary's (`logins` is never empty).
+pub(crate) fn login_for<'a>(logins: &'a [Login], chosen: Option<&Chosen>) -> &'a Login {
+    chosen
+        .and_then(|c| logins.iter().find(|l| l.sub.as_deref() == Some(&c.name)))
+        .unwrap_or(&logins[0])
 }
 
 /// One lead login the launch preflight checks (AB-3041).
@@ -724,17 +752,9 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         // With several subscriptions, the launch runs under the one whose
         // window resets soonest, preferring an open burn window; a spent
         // one falls through (AB-3041, [`route_for`]).
-        let mut standings: Vec<LeadPool<'_>> = Vec::new();
-        let singular = cfg.leads.subscriptions.is_empty();
-        for (name, sub) in cfg.lead_subscriptions() {
-            let standing = self.budget.standing(name, sub, now).await;
-            record_budget(&self.state_dir, name, &standing, now);
-            standings.push(LeadPool {
-                name: name.to_string(),
-                sub,
-                standing,
-                any_vendor: singular || sub.vendor.is_none(),
-            });
+        let standings = lead_pools(cfg, &self.budget, now).await;
+        for p in &standings {
+            record_budget(&self.state_dir, &p.name, &p.standing, now);
         }
         let mut routes: HashMap<String, Route> = HashMap::new();
 
@@ -866,10 +886,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     // The chosen subscription's own login, checked in its
                     // own profile with its own credentials file, whatever
                     // the service's environment is; else the primary's.
-                    let login = chosen
-                        .as_ref()
-                        .and_then(|c| logins.iter().find(|l| l.sub.as_deref() == Some(&c.name)))
-                        .unwrap_or(&logins[0]);
+                    let login = login_for(logins, chosen.as_ref());
                     let o = preflight::evaluate(p, &login.env, &login.check, true);
                     for c in [&o.trust, &o.first_run] {
                         if c.state == preflight::State::Seeded {

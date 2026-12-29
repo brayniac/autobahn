@@ -281,6 +281,54 @@ pub fn list(cfg: &Config, sd: &Path, now_ms: i64) -> String {
 /// allowance (AB-2514, AB-3628) and where its token was read from
 /// (AB-3693), the `[leads]` subscription first, or `None` when there is no
 /// entry.
+/// What `leads check` says about project `p`'s next launch: the
+/// subscription the routing would run it under and why (AB-3041), or why
+/// none, and the launch preflight in that subscription's login, writing
+/// nothing. Returns the text and whether the preflight blocks the launch.
+pub(crate) fn launch_lines(
+    p: &crate::config::LeadProject,
+    pools: &[super::LeadPool<'_>],
+    logins: &[super::Login],
+) -> (String, bool) {
+    let mut s = String::new();
+    let mut bad = false;
+    let route = super::route_for(pools, &super::vendor_of(&p.command));
+    let chosen = match &route {
+        super::Route::None => None,
+        super::Route::Chosen(c) => {
+            let _ = writeln!(s, "  route: under subscription {} ({})", c.name, c.reason);
+            Some(c)
+        }
+        // Over budget is a state, not a fault of the setup: not `bad`.
+        super::Route::Over(why) => {
+            let _ = writeln!(s, "  route: no launch: {why}");
+            None
+        }
+    };
+    let login = super::login_for(logins, chosen);
+    let o = super::preflight::evaluate(p, &login.env, &login.check, false);
+    let _ = writeln!(
+        s,
+        "  preflight{}: {}",
+        login
+            .sub
+            .as_deref()
+            .map(|n| format!(" (subscription {n}'s login)"))
+            .unwrap_or_default(),
+        match o.blocking() {
+            Some(_) => "FAILED, no launch",
+            None => "ok",
+        }
+    );
+    if o.blocking().is_some() {
+        bad = true;
+    }
+    for line in o.lines() {
+        let _ = writeln!(s, "    {line}");
+    }
+    (s, bad)
+}
+
 async fn budget_line(cfg: &Config) -> Option<String> {
     budget_lines(cfg, &crate::budget::Budget::new()).await
 }
@@ -428,7 +476,8 @@ async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(
     let client = registry::client_id(sd)?;
     let _ = writeln!(s, "client id: {client}");
     let _ = writeln!(s, "tags: {}", registry::tags(cfg).join(", "));
-    if let Some(line) = budget_line(cfg).await {
+    let budget = crate::budget::Budget::new();
+    if let Some(line) = budget_lines(cfg, &budget).await {
         s.push_str(&line);
     }
     if let Some(line) = unbudgeted_line(cfg) {
@@ -458,17 +507,13 @@ async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(
     // The launch preflight (AB-3647), as the service's loop would find it
     // now, but writing nothing: with this command's environment, which is
     // the service's when run as the same user with the same profile.
+    // Each login is checked in its own profile with its own credentials
+    // file, and a project's preflight in the login its launch would be
+    // routed to (AB-3041).
     let env = super::preflight::LeadEnv::from_process();
-    let creds = super::preflight::credentials(
-        &env,
-        env.credentials(
-            cfg.lead_subscription()
-                .and_then(|(_, s)| s.credentials.as_deref()),
-        )
-        .as_deref(),
-        chrono::Utc::now().timestamp_millis(),
-        cfg.leads.credentials_warn().as_millis() as i64,
-    );
+    let now = chrono::Utc::now().timestamp_millis();
+    let pools = super::lead_pools(cfg, &budget, now).await;
+    let logins = super::lead_logins(cfg, &env, now);
     for k in projects {
         let _ = writeln!(s, "\n{k}:");
         let Some(p) = cfg.leads.project(&k) else {
@@ -502,21 +547,9 @@ async fn check(a: &Args, cfg: &Config, sd: &Path, key: Option<&str>) -> Result<(
             bad = true;
             let _ = writeln!(s, "  disabled: {}", why.trim());
         }
-        let o = super::preflight::evaluate(p, &env, &creds, false);
-        let _ = writeln!(
-            s,
-            "  preflight: {}",
-            match o.blocking() {
-                Some(_) => "FAILED, no launch",
-                None => "ok",
-            }
-        );
-        if o.blocking().is_some() {
-            bad = true;
-        }
-        for line in o.lines() {
-            let _ = writeln!(s, "    {line}");
-        }
+        let (lines, blocked) = launch_lines(p, &pools, &logins);
+        s.push_str(&lines);
+        bad |= blocked;
         let Some(ts) = &tracker_server else {
             let _ = writeln!(s, "  (no token: the server's demand is not checked)");
             continue;
