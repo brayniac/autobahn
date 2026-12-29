@@ -169,10 +169,11 @@ server without `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`; the
 command runs bare and exits 7.
 `without_systemd_or_the_property_the_launch_runs_the_bare_command` uses a
 missing `systemd-run` and one that refuses the property, and checks the log
-line. The scope tests ran 100 times in a row (4,000 race launches); see the
-commit for the count. These tests skip, printing why, where tmux, a user
-systemd or python3 is missing; with `AUTOBAHN_TEST_SYSTEMD=1` a skip
-fails. No CI configuration in this repository sets it, and whether
+line. At a18ea62, `leads::tmux::tests` passed 100 of 100 runs in a row
+(`AUTOBAHN_TEST_SYSTEMD=1`, `--test-threads=4`): 4,000 race launches and
+100 OOM kills, and no settle on a wrapper's cmdline. These tests skip,
+printing why, where tmux, a user systemd or python3 is missing; with
+`AUTOBAHN_TEST_SYSTEMD=1` a skip fails. No CI configuration in this repository sets it, and whether
 rack-ci's hosts have tmux and a user systemd was not checked, so CI may
 skip them.
 
