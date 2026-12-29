@@ -105,8 +105,12 @@ v2), 2026-12-29.
   n=0 m=100...`: a read of `/proc/<pid>/cmdline` during the exec of `sh`
   can return only the start of the cmdline. The 2 s reread covered it (the
   run passed). `still_starting` now also counts a `sh -c` whose script is
-  a prefix of the wrapper's. Reopen if a launch logs the fallback line
-  while `AUTOBAHN_LEAD_SCOPE` is in the lead's environment.
+  a prefix of the wrapper's. `settled_unit` and `AUTOBAHN_LEAD_SCOPE` were
+  then removed (see Ruled out): a round reads the unit once, at least a
+  round after the launch, and a read that comes in the moment between
+  `systemd-run`'s exec and the cgroup move is corrected by the next round;
+  only its fallback line would be wrong. Reopen if a fallback line is
+  logged for a session whose `current.unit` later reads as its own scope.
 - tmux can report a pane dead before it has reaped the command, with
   neither `#{pane_dead_status}` nor `#{pane_dead_signal}`: the acceptance
   test once read `Dead { status: None, signal: None }` for a pane whose
@@ -124,56 +128,72 @@ v2), 2026-12-29.
 
 - `crates/autobahn-client/src/leads/tmux.rs`: on Linux `Tmux::launch` runs
   `wrapper_argv`: `sh -c WRAPPER autobahn-lead-scope <systemd-run> <unit>
-  <option> <command>`. `WRAPPER` waits (at most 30 s, see Findings, else 2 s)
-  while `/proc/self/cgroup` equals `/proc/$PPID/cgroup` (the tmux server's),
-  runs `systemd-run --user --scope ... --property=OOMPolicy=continue -- true`
-  (under `timeout 10` where it exists), and on success execs the command through
-  `systemd-run --user --scope --quiet --collect --unit=<unit>
-  --property=OOMPolicy=continue`; otherwise it prints why to the pane and execs
-  the bare command. On the scope path it exports `AUTOBAHN_LEAD_SCOPE=<unit>`,
-  and `settled_unit` waits for the cgroup while the pid's environment has it,
-  and 2 s more before it reports another unit. It exports
-  `AUTOBAHN_LEAD_SCOPE_WAIT`, the number of 20 ms steps it waited.
-  `extra_option` adds `--expand-environment=no` for systemd 254 and later.
-  `settled_unit` then reads the pane pid's unit until the pid has left tmux's
-  fork, the wrapper and `systemd-run` (at most 25 s), and leaves it out when it
-  is the tmux server's cgroup; a unit other than the client's scope is logged
-  with `fallback_line`. Nothing is cached. `Pane::Dead` carries `status` and
-  `signal`. `Mux::oom` reads `journalctl --user -u <unit>` with a 10 s timeout
-  (`crate::experiment::run_with_timeout`) into `Oom::Killed` or `Oom::Stopped`
-  (`oom_in_journal`).
-- `leads/mod.rs`: `current` records `unit`; `Ended` records `signal`,
-  `vanished` and `oom`. Clean or died is decided from the status as on
-  main. `death_reason` names an OOM death for `Oom::Stopped`, or for
+  <command>`, and returns once tmux has started the pane. `WRAPPER` waits,
+  by `date +%s`, at most 10 s where tmux will ask for a scope (see
+  Findings), else 2 s, while `/proc/self/cgroup` equals `/proc/$PPID/cgroup`
+  (the tmux server's). It then runs `systemd-run --user --scope ...
+  --property=OOMPolicy=continue <x> -- true` (under `timeout 10` where it
+  exists) with `<x>` first `--expand-environment=no`, then `--quiet` for a
+  `systemd-run` that refuses that option, and on the first success execs
+  the command through `systemd-run --user --scope --quiet --collect
+  --unit=<unit> --property=OOMPolicy=continue <x>`; otherwise it prints why
+  to the pane and execs the bare command. A Linux without systemd starts
+  the lead after the 2 s wait, with that one line in the pane.
+  `Mux::pane_unit` reads the pane pid's cgroup once: `Starting` while the
+  pid is tmux's fork, the wrapper or `systemd-run` (`still_starting`, which
+  also counts a partial read of the wrapper's cmdline), `Settled(None)` for
+  the tmux server's cgroup, else `Settled(<unit>)`. `Pane::Dead` carries
+  `status` and `signal`. `Mux::oom` runs `journalctl --user
+  --since=@<start> -u <unit>...` through `tokio::process` with a 10 s
+  timeout, so it does not block the service, into `Oom::Killed` or
+  `Oom::Stopped` (`oom_in_journal`).
+- `leads/mod.rs`: each round, while a live session's `current.unit` is not
+  its own scope, `read_unit` reads `pane_unit` once and stores a settled
+  unit; the first time a session is seen settled in another unit the round
+  logs `fallback_line`. At a session's end (not one the client killed) the
+  journal is read for `scope_unit(key, session)`, whose name is always
+  known and holds the session's uuid, so it cannot match an earlier
+  session, and for `current.unit` if it is another; `--since` the
+  session's start keeps a `tmux-spawn-*` name's earlier runs out. `Ended`
+  records `signal` and `oom`. Clean or died is decided from the status as
+  on main. `death_reason` names an OOM death for `Oom::Stopped`, or for
   `Oom::Killed` with SIGKILL (signal 9 or status 137); for any other end
   with an OOM kill in the journal it adds "(an earlier OOM kill in its
-  scope)", or for a vanished session "the tmux session vanished after an
-  OOM kill in its scope". `last_end` keeps the reason; `leads list` prints
-  it; `leads check` says what a launch does and whether `systemd-run`
-  works from its own environment.
+  scope)". `last_end` keeps the reason; `leads list` prints it; `leads
+  check` says what a launch does and whether `systemd-run` works from its
+  own environment.
 - `docs/design.md`, "Lead sessions in tmux", states the behaviour.
+
+A lead that runs in tmux's own scope (the fallback) and dies before any
+round has read its unit gets no OOM reason: only its own scope's journal is
+read, and the pid is gone. Reopen if such a death is seen; the launch could
+then read the unit once a few seconds after `new-session`.
 
 Verification, on the development machine: `XDG_RUNTIME_DIR=/run/user/$UID
 cargo test --locked -p autobahn-client`. In `leads::tmux::tests`:
 `a_lead_scope_outlives_an_oom_kill_of_a_child` is the acceptance run:
 through real tmux and `systemd-run`, with the test adding `MemoryMax=200M
 MemorySwapMax=0` in front of the client's options, a child that sets its
-`oom_score_adj` to 1000 and asks for 1 GB is killed (137), the pane's
-command goes on to exit 7, and the scope's journal has `Oom::Killed`.
-Mutation check: with the wrapper's policy changed to `stop` it fails with
-`Dead { status: None, signal: Some(15) }`, the incident.
-`every_launch_ends_in_the_clients_scope` launches 40 panes and checks each
-pid's cgroup half a second later.
-`a_tmux_server_without_a_user_bus_runs_the_bare_command` starts the tmux
-server without `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`; the
+`oom_score_adj` to 1000 and asks for 400 MB is killed (137), the pane's
+command goes on to exit 7, and the scope's journal has `Oom::Killed`. The
+child runs only if its cgroup is the capped scope, so a launch that missed
+the scope fails the test instead of allocating outside the cap. Mutation
+check: with the wrapper's policy changed to `stop` it fails with `Dead {
+status: None, signal: Some(15) }`, the incident.
+`every_launch_ends_in_the_clients_scope` launches 40 panes, waits for each
+to settle through `pane_unit`, and checks each pid's cgroup half a second
+later. `a_tmux_server_without_a_user_bus_runs_the_bare_command` starts the
+tmux server without `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`; the
 command runs bare and exits 7.
 `without_systemd_or_the_property_the_launch_runs_the_bare_command` uses a
-missing `systemd-run` and one that refuses the property, and checks the log
-line. At a18ea62, `leads::tmux::tests` passed 100 of 100 runs in a row
-(`AUTOBAHN_TEST_SYSTEMD=1`, `--test-threads=4`): 4,000 race launches and
-100 OOM kills, and no settle on a wrapper's cmdline. These tests skip,
-printing why, where tmux, a user systemd or python3 is missing; with
-`AUTOBAHN_TEST_SYSTEMD=1` a skip fails. No CI configuration in this repository sets it, and whether
+missing `systemd-run` and one that refuses the property. In `leads::tests`,
+`a_lead_in_tmuxs_own_scope_is_logged_once_and_its_oom_stop_found` checks
+the fallback line (once over several rounds, none while starting) and the
+journal read of both units, and
+`a_lead_that_dies_before_its_unit_is_read_has_its_own_scope_read` the
+death before the first read. These tests skip, printing why, where tmux, a
+user systemd or python3 is missing; with `AUTOBAHN_TEST_SYSTEMD=1` a skip
+fails. No CI configuration in this repository sets it, and whether
 rack-ci's hosts have tmux and a user systemd was not checked, so CI may
 skip them.
 
@@ -185,7 +205,20 @@ skip them.
 - Probing `systemd-run` once in the service and caching it: the service's
   environment is not the pane's (Findings), and a cached failure outlives
   its cause.
-
+- Waiting in the launch for the pane to reach its unit (`settled_unit`,
+  d5ebd4a to 9fe810e): it was the largest part of the change, blocked the
+  leads loop with `std::thread::sleep` for up to 25 s per launch, read the
+  lead's environment (`AUTOBAHN_LEAD_SCOPE`), and still recorded the wrong
+  unit when a launch was slower than its limit; under load the wrapper
+  needs longer than any wait the loop can afford. The per-round read
+  replaces it. Reopen if a round's single read is seen to record a wrong
+  unit that the next round does not correct.
+- Counting the wrapper's waits in 20 ms steps: at a load of 180 the 10 s
+  wait took 24.7 s (the second review). It uses the clock.
+- Choosing `--expand-environment=no` from `systemd-run --version`
+  (`extra_option`): the wrapper tries both forms instead, with one call
+  fewer at launch; the second review ran 100 launches, 25 of them with a
+  `systemd-run` that refuses the option, all in their own scope.
 - `systemctl --user set-property --runtime <scope> OOMPolicy=continue` on
   the running `tmux-spawn-*.scope`: refused, "Cannot set property
   OOMPolicy, or unknown property" (systemd 257). Reopen if a systemd

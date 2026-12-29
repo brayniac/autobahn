@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,20 @@ pub enum Oom {
     Stopped,
 }
 
+/// Which unit a pane's command runs in, as one read finds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneUnit {
+    /// Not known: the pane or its process is gone, or this is not Linux.
+    Unknown,
+    /// The wrapper or `systemd-run` still runs: the command's unit is not
+    /// final yet.
+    Starting,
+    /// The command runs in this unit; `None` when it has none of its own
+    /// (it shares the tmux server's cgroup, whose journal is not the
+    /// session's).
+    Settled(Option<String>),
+}
+
 /// What a launch starts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
@@ -54,12 +68,15 @@ pub trait Mux {
     fn pane(&self, session: &str) -> Pane;
     /// Names of the sessions on the socket.
     fn sessions(&self) -> Vec<String>;
-    /// Start the session. Returns the systemd unit its pane runs in, when
-    /// the pane has one of its own (not the tmux server's).
-    fn launch(&self, l: &Launch) -> Result<Option<String>>;
-    /// What systemd logged about an OOM kill in `unit`: `None` when nothing,
-    /// or when the journal could not be read.
-    fn oom(&self, unit: &str) -> Option<Oom>;
+    /// Start the session. It returns once tmux has started the pane; the
+    /// pane's command reaches its unit later (see [`Mux::pane_unit`]).
+    fn launch(&self, l: &Launch) -> Result<()>;
+    /// The systemd unit the session's pane runs in, read once.
+    fn pane_unit(&self, session: &str) -> PaneUnit;
+    /// What systemd logged about an OOM kill in any of `units` since
+    /// `since_ms`: `None` when nothing, or when the journal could not be
+    /// read. It does not block the thread.
+    fn oom(&self, units: &[String], since_ms: i64) -> impl Future<Output = Option<Oom>> + Send;
     /// The visible screen.
     fn screen(&self, session: &str) -> Result<String>;
     /// The whole scrollback.
@@ -85,11 +102,6 @@ pub const SOCKET_PATH_MAX: usize = if cfg!(target_os = "macos") { 104 } else { 1
 /// as failed.
 const SYSTEMD_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long a launch waits for the pane's command to reach its final unit:
-/// the wrapper's own wait (up to 10 s) and its probe (up to 10 s), with
-/// margin.
-const SETTLE: Duration = Duration::from_secs(25);
-
 /// Why `socket` cannot be a unix socket path here, if it cannot.
 pub fn socket_problem(socket: &Path) -> Option<String> {
     let n = socket.as_os_str().len();
@@ -110,90 +122,6 @@ impl Tmux {
             socket,
             systemd_run: "systemd-run".into(),
         }
-    }
-
-    /// The unit the session's pane runs in once the wrapper is done with
-    /// it: `expected` as soon as the pane is in it, else whatever unit the
-    /// pane has when its pid no longer runs tmux (before its exec), the
-    /// wrapper or `systemd-run`, and the wrapper did not start the command
-    /// through `systemd-run` (`AUTOBAHN_LEAD_SCOPE`),
-    /// or [`SETTLE`] has passed. `None` when the pane is gone, has no unit,
-    /// or shares the tmux server's cgroup (that unit's journal is not the
-    /// session's).
-    fn settled_unit(&self, session: &str, expected: &str) -> Option<String> {
-        let t = target(session);
-        let pid = self
-            .run(&["list-panes", "-t", &t, "-F", "#{pane_pid}"])
-            .ok()?
-            .trim()
-            .to_string();
-        let server_pid = self
-            .run(&["display-message", "-p", "-t", &t, "#{pid}"])
-            .ok()
-            .map(|p| p.trim().to_string());
-        let server = server_pid
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(format!("/proc/{p}/cgroup")).ok());
-        // A pane's pid between tmux's fork and its exec of the wrapper
-        // still shows the server's command line.
-        let server_cmdline = server_pid
-            .and_then(|p| std::fs::read(format!("/proc/{p}/cmdline")).ok())
-            .unwrap_or_default();
-        let run = self.systemd_run.display().to_string();
-        let start = Instant::now();
-        let cgroup = loop {
-            let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-            if unit_of_cgroup(&cg).as_deref() == Some(expected) {
-                return Some(expected.to_string());
-            }
-            if start.elapsed() >= SETTLE {
-                break cg;
-            }
-            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-            let forked = cmdline.is_empty() || cmdline == server_cmdline;
-            // `systemd-run --scope` can exec the command a moment before
-            // the pid shows in the scope's cgroup; the wrapper marks that
-            // path in the command's environment.
-            let scoped = || {
-                let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
-                env.split(|b| *b == 0)
-                    .any(|v| v == format!("AUTOBAHN_LEAD_SCOPE={expected}").as_bytes())
-            };
-            if !(forked || still_starting(&cmdline, &run) || scoped()) {
-                let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
-                let shown: String = String::from_utf8_lossy(&cmdline).chars().take(60).collect();
-                tracing::debug!(
-                    "leads: pane {pid} of {session} settled after {:?}: {} bytes, {} args, \
-                     args[3] {:?}, {shown:?}",
-                    start.elapsed(),
-                    cmdline.len(),
-                    args.len(),
-                    args.get(3).map(|a| String::from_utf8_lossy(a).into_owned())
-                );
-                break cg;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        // A last look, in case the move into the scope was only late.
-        let mut cgroup = cgroup;
-        let grace = Instant::now();
-        while grace.elapsed() < Duration::from_secs(2) {
-            if unit_of_cgroup(&cgroup).as_deref() == Some(expected) {
-                return Some(expected.to_string());
-            }
-            std::thread::sleep(Duration::from_millis(50));
-            match std::fs::read_to_string(format!("/proc/{pid}/cgroup")) {
-                Ok(cg) => cgroup = cg,
-                Err(_) => break,
-            }
-        }
-        if unit_of_cgroup(&cgroup).as_deref() == Some(expected) {
-            return Some(expected.to_string());
-        }
-        if server.as_deref() == Some(cgroup.as_str()) {
-            return None;
-        }
-        unit_of_cgroup(&cgroup)
     }
 
     fn cmd(&self) -> Command {
@@ -257,7 +185,7 @@ impl Mux for Tmux {
             .unwrap_or_default()
     }
 
-    fn launch(&self, l: &Launch) -> Result<Option<String>> {
+    fn launch(&self, l: &Launch) -> Result<()> {
         // No systemd off Linux: the bare command, as it always was.
         let wrap = cfg!(target_os = "linux");
         if let Some(dir) = self.socket.parent() {
@@ -286,8 +214,7 @@ impl Mux for Tmux {
         }
         c.arg("--");
         if wrap {
-            let extra = extra_option(&self.systemd_run);
-            c.args(wrapper_argv(&self.systemd_run, &l.unit, extra, &l.argv));
+            c.args(wrapper_argv(&self.systemd_run, &l.unit, &l.argv));
         } else {
             c.args(&l.argv);
         }
@@ -300,24 +227,66 @@ impl Mux for Tmux {
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        if !wrap {
-            return Ok(None);
-        }
-        let unit = self.settled_unit(&l.session, &l.unit);
-        if unit.as_deref() != Some(l.unit.as_str()) {
-            tracing::info!("leads: {}", fallback_line(&l.session, unit.as_deref()));
-        }
-        Ok(unit)
+        Ok(())
     }
 
-    fn oom(&self, unit: &str) -> Option<Oom> {
+    fn pane_unit(&self, session: &str) -> PaneUnit {
         if !cfg!(target_os = "linux") {
-            return None;
+            return PaneUnit::Unknown;
         }
-        let mut c = Command::new("journalctl");
-        c.args(["--user", "--no-pager", "-q", "-o", "cat", "-u", unit]);
-        let out = crate::experiment::run_with_timeout(c, SYSTEMD_TIMEOUT).ok()?;
-        oom_in_journal(&String::from_utf8_lossy(&out.stdout))
+        let t = target(session);
+        let Ok(out) = self.run(&[
+            "list-panes",
+            "-t",
+            &t,
+            "-F",
+            "#{pane_dead} #{pane_pid} #{pid}",
+        ]) else {
+            return PaneUnit::Unknown;
+        };
+        let mut it = out.split_whitespace();
+        let (Some("0"), Some(pid), Some(server)) = (it.next(), it.next(), it.next()) else {
+            return PaneUnit::Unknown;
+        };
+        let read = |pid: &str, f: &str| std::fs::read(format!("/proc/{pid}/{f}")).ok();
+        let Some(cgroup) = read(pid, "cgroup") else {
+            return PaneUnit::Unknown;
+        };
+        let cmdline = read(pid, "cmdline").unwrap_or_default();
+        // Between tmux's fork and its exec of the wrapper, the pane's pid
+        // still shows the server's command line.
+        let forked = cmdline.is_empty() || Some(&cmdline) == read(server, "cmdline").as_ref();
+        if forked || still_starting(&cmdline, &self.systemd_run.display().to_string()) {
+            return PaneUnit::Starting;
+        }
+        if read(server, "cgroup").as_ref() == Some(&cgroup) {
+            return PaneUnit::Settled(None);
+        }
+        PaneUnit::Settled(unit_of_cgroup(&String::from_utf8_lossy(&cgroup)))
+    }
+
+    fn oom(&self, units: &[String], since_ms: i64) -> impl Future<Output = Option<Oom>> + Send {
+        let units = units.to_vec();
+        async move {
+            if !cfg!(target_os = "linux") || units.is_empty() {
+                return None;
+            }
+            let mut c = tokio::process::Command::new("journalctl");
+            c.args(["--user", "--no-pager", "-q", "-o", "cat"]);
+            c.arg(format!("--since=@{}", since_ms.div_euclid(1000)));
+            for u in &units {
+                c.arg("-u").arg(u);
+            }
+            c.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let out = tokio::time::timeout(SYSTEMD_TIMEOUT, c.output())
+                .await
+                .ok()?
+                .ok()?;
+            oom_in_journal(&String::from_utf8_lossy(&out.stdout))
+        }
     }
 
     fn screen(&self, session: &str) -> Result<String> {
@@ -375,7 +344,7 @@ pub fn scope_unit(key: &str, session: &str) -> String {
 const WRAPPER_NAME: &str = "autobahn-lead-scope";
 
 /// The wrapper the pane runs on Linux: `sh -c WRAPPER autobahn-lead-scope
-/// <systemd-run> <unit> <option> <argv>...`.
+/// <systemd-run> <unit> <argv>...`.
 ///
 /// tmux puts each pane in a `tmux-spawn-*.scope`, and the user manager's
 /// `DefaultOOMPolicy` is `stop`: an OOM kill of any process in the scope
@@ -387,38 +356,43 @@ const WRAPPER_NAME: &str = "autobahn-lead-scope";
 /// tmux asks systemd for its scope after the fork and does not wait for it,
 /// so a `systemd-run` started at once can lose the pid back to tmux's
 /// scope. The wrapper first waits until its cgroup is no longer the tmux
-/// server's: at most 10 s where the tmux server has libsystemd mapped and
-/// a user bus in its environment (so it asks for a scope), else at most
-/// 2 s. It exports the number of 20 ms waits as `AUTOBAHN_LEAD_SCOPE_WAIT`.
-/// It then tries the scope with `true`, in the tmux server's environment,
-/// which is the one the lead gets (a user bus the service can reach may be
-/// missing there). On success it exports the unit as `AUTOBAHN_LEAD_SCOPE`
-/// and execs the command through `systemd-run --scope`, which execs it in
-/// turn: the pane's pid and status are the command's. Otherwise it prints
-/// why to the pane and execs the bare command.
-const WRAPPER: &str = r#"n=0 m=100
+/// server's, by the clock: at most 10 s where the tmux server has
+/// libsystemd mapped and a user bus in its environment (so it asks for a
+/// scope), else at most 2 s (a Linux without systemd starts the lead after
+/// those 2 s). It then tries the scope with `true`, in the tmux server's
+/// environment, which is the one the lead gets (a user bus the service can
+/// reach may be missing there), first with `--expand-environment=no` (whose
+/// default for `--scope` a later systemd switches on, which would expand
+/// `${...}` in the lead's prompt), then, for a systemd before 254 that does
+/// not know the option, with `--quiet` again in its place. On success it
+/// execs the command through `systemd-run --scope`, which execs it in turn:
+/// the pane's pid and status are the command's. Otherwise it prints why to
+/// the pane, one line, and execs the bare command.
+const WRAPPER: &str = r#"s=2
 if [ -n "$DBUS_SESSION_BUS_ADDRESS$XDG_RUNTIME_DIR" ] && grep -q libsystemd /proc/$PPID/maps 2>/dev/null; then
-  m=500
+  s=10
 fi
-while [ "$n" -lt "$m" ] && [ "$(cat /proc/self/cgroup 2>/dev/null)" = "$(cat /proc/$PPID/cgroup 2>/dev/null)" ]; do
-  sleep 0.02; n=$((n+1))
+end=$(($(date +%s)+s))
+while [ "$(date +%s)" -lt "$end" ] && [ "$(cat /proc/self/cgroup 2>/dev/null)" = "$(cat /proc/$PPID/cgroup 2>/dev/null)" ]; do
+  sleep 0.02
 done
-run=$1 u=$2 x=$3
-shift 3
+run=$1 u=$2
+shift 2
 t=
 command -v timeout >/dev/null 2>&1 && t="timeout 10"
-export AUTOBAHN_LEAD_SCOPE_WAIT=$n
-if why=$($t "$run" --user --scope --quiet --collect "--unit=probe-$u" --property=OOMPolicy=continue "$x" -- true </dev/null 2>&1); then
-  export AUTOBAHN_LEAD_SCOPE="$u"
-  exec "$run" --user --scope --quiet --collect "--unit=$u" --property=OOMPolicy=continue "$x" -- "$@"
-fi
-echo "autobahn-client: no scope of its own with OOMPolicy=continue for this lead (waited $n): $why" >&2
+i=0
+for x in --expand-environment=no --quiet; do
+  i=$((i+1))
+  if why=$($t "$run" --user --scope --quiet --collect "--unit=probe-$i-$u" --property=OOMPolicy=continue "$x" -- true </dev/null 2>&1); then
+    exec "$run" --user --scope --quiet --collect "--unit=$u" --property=OOMPolicy=continue "$x" -- "$@"
+  fi
+done
+echo "autobahn-client: no scope of its own with OOMPolicy=continue for this lead: $why" >&2
 exec "$@"
 "#;
 
-/// The pane's argv on Linux: [`WRAPPER`] around `argv`. `extra` is one more
-/// `systemd-run` option, from [`extra_option`].
-pub fn wrapper_argv(systemd_run: &Path, unit: &str, extra: &str, argv: &[String]) -> Vec<String> {
+/// The pane's argv on Linux: [`WRAPPER`] around `argv`.
+pub fn wrapper_argv(systemd_run: &Path, unit: &str, argv: &[String]) -> Vec<String> {
     let mut v = vec![
         "sh".to_string(),
         "-c".into(),
@@ -426,7 +400,6 @@ pub fn wrapper_argv(systemd_run: &Path, unit: &str, extra: &str, argv: &[String]
         WRAPPER_NAME.into(),
         systemd_run.display().to_string(),
         unit.into(),
-        extra.into(),
     ];
     v.extend(argv.iter().cloned());
     v
@@ -441,7 +414,8 @@ fn still_starting(cmdline: &[u8], systemd_run: &str) -> bool {
     let name = |a: &[u8]| -> Vec<u8> { a.rsplit(|b| *b == b'/').next().unwrap_or(a).to_vec() };
     let ours = name(systemd_run.as_bytes());
     // A read during the exec of `sh` can return only the start of its
-    // cmdline: 32 bytes, `sh -c n=0 m=100...`, was seen (AB-3891, journal).
+    // cmdline: 32 bytes, `sh -c <the start of WRAPPER>`, was seen (AB-3891,
+    // journal).
     let name_at = WRAPPER_NAME.as_bytes();
     let wrapper_start = args.len() >= 3
         && args[0].ends_with(b"sh")
@@ -454,34 +428,6 @@ fn still_starting(cmdline: &[u8], systemd_run: &str) -> bool {
             let n = name(a);
             n == ours || n == b"systemd-run"
         })
-}
-
-/// `--expand-environment=no` where `systemd_run` knows it (systemd 254 and
-/// later): its default for `--scope` is to be switched on in a later
-/// release, which would expand `${...}` in the lead's prompt. Else
-/// `--quiet`, which the wrapper passes already, as a harmless filler.
-fn extra_option(systemd_run: &Path) -> &'static str {
-    let mut c = Command::new(systemd_run);
-    c.arg("--version");
-    let version = crate::experiment::run_with_timeout(c, SYSTEMD_TIMEOUT)
-        .ok()
-        .and_then(|o| systemd_version(&String::from_utf8_lossy(&o.stdout)));
-    if version.is_some_and(|v| v >= 254) {
-        "--expand-environment=no"
-    } else {
-        "--quiet"
-    }
-}
-
-/// N of a `systemd N (...)` first line.
-fn systemd_version(text: &str) -> Option<u32> {
-    let first = text.lines().next()?;
-    first
-        .strip_prefix("systemd ")?
-        .split(' ')
-        .next()?
-        .parse()
-        .ok()
 }
 
 /// Whether `systemd_run` can start a user scope with `OOMPolicy=continue`
@@ -534,12 +480,12 @@ fn unique() -> String {
 /// The log line of a launch whose pane is not in its own scope: `unit` is
 /// the one it is in, if any.
 pub fn fallback_line(session: &str, unit: Option<&str>) -> String {
-    let wher = match unit {
+    let place = match unit {
         Some(u) => format!("runs in {u}"),
         None => "has no systemd unit of its own".into(),
     };
     format!(
-        "lead session {session} {wher}, not in a scope of its own with OOMPolicy=continue \
+        "lead session {session} {place}, not in a scope of its own with OOMPolicy=continue \
          (systemd-run could not start one from the tmux server's environment), so an OOM \
          kill of any process in it may stop the whole session"
     )
@@ -585,7 +531,6 @@ pub fn at_prompt(screen: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
 
     #[test]
     fn a_prompt_is_seen_only_without_a_turn_running() {
@@ -612,22 +557,15 @@ mod tests {
         let argv = vec!["claude".to_string(), "go on".to_string()];
         let unit = scope_unit("ab", "u-1");
         assert_eq!(unit, "autobahn-lead-AB-u-1.scope");
-        let v = wrapper_argv(Path::new("systemd-run"), &unit, "--quiet", &argv);
+        let v = wrapper_argv(Path::new("systemd-run"), &unit, &argv);
         assert_eq!(&v[..2], ["sh", "-c"]);
         assert_eq!(v[3], WRAPPER_NAME);
-        assert_eq!(
-            &v[4..],
-            ["systemd-run", &unit, "--quiet", "claude", "go on"]
-        );
+        assert_eq!(&v[4..], ["systemd-run", &unit, "claude", "go on"]);
         let w = &v[2];
         assert!(w.contains("--property=OOMPolicy=continue"), "{w}");
         assert!(w.contains("/proc/$PPID/cgroup"), "{w}");
+        assert!(w.contains("--expand-environment=no --quiet"), "{w}");
         assert!(w.contains("exec \"$@\""), "{w}");
-        assert_eq!(
-            systemd_version("systemd 257 (257.13-1~deb13u1)\n+PAM\n"),
-            Some(257)
-        );
-        assert_eq!(systemd_version("nope\n"), None);
     }
 
     #[test]
@@ -709,10 +647,10 @@ mod tests {
             Self { t, dir }
         }
 
-        fn launch(&self, session: &str, cmd: &str) -> (String, Option<String>) {
+        /// Launch `cmd` in `session`; the unit asked for.
+        fn launch(&self, session: &str, cmd: &str) -> String {
             let unit = scope_unit("TEST", &format!("{session}-{}", unique()));
-            let got = self
-                .t
+            self.t
                 .launch(&Launch {
                     session: session.into(),
                     dir: self.dir.path().into(),
@@ -721,7 +659,21 @@ mod tests {
                     unit: unit.clone(),
                 })
                 .unwrap();
-            (unit, got)
+            unit
+        }
+
+        /// The pane's unit once it has settled, read every 50 ms for at
+        /// most 60 s; `Unknown` when the pane is gone first.
+        fn settled(&self, session: &str) -> PaneUnit {
+            let start = std::time::Instant::now();
+            loop {
+                match self.t.pane_unit(session) {
+                    PaneUnit::Starting if start.elapsed() < Duration::from_secs(60) => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    u => return u,
+                }
+            }
         }
 
         /// The pane once it is dead with a status or signal, waiting at
@@ -770,31 +722,6 @@ mod tests {
         p
     }
 
-    /// The `tracing` lines `f` logs.
-    fn logged<R>(f: impl FnOnce() -> R) -> (R, String) {
-        #[derive(Clone, Default)]
-        struct Buf(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buf = Buf::default();
-        let w = buf.clone();
-        let sub = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_ansi(false)
-            .with_writer(move || w.clone())
-            .finish();
-        let r = tracing::subscriber::with_default(sub, f);
-        let text = String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned();
-        (r, text)
-    }
-
     #[test]
     fn without_systemd_or_the_property_the_launch_runs_the_bare_command() {
         let missing = Path::new("/nonexistent/systemd-run");
@@ -814,7 +741,8 @@ mod tests {
             "echo 'Unknown assignment: OOMPolicy=continue' >&2; exit 1",
         ] {
             let s = Server::new(Some(body));
-            let ((unit, got), log) = logged(|| s.launch("bare", "echo ran; exit 7"));
+            let unit = s.launch("bare", "echo ran; sleep 1; exit 7");
+            let got = s.settled("bare");
             let pane = s.wait_dead("bare");
             let screen = s.t.scrollback("bare").unwrap_or_default();
             assert_eq!(
@@ -827,9 +755,10 @@ mod tests {
             );
             assert!(screen.contains("ran"), "{screen}");
             assert!(screen.contains("no scope of its own"), "{screen}");
-            assert_ne!(got.as_deref(), Some(unit.as_str()));
-            assert!(log.contains("lead session bare"), "{log}");
-            assert!(log.contains("OOMPolicy=continue"), "{log}");
+            assert!(
+                matches!(&got, PaneUnit::Settled(u) if u.as_ref() != Some(&unit)),
+                "{got:?}"
+            );
         }
     }
 
@@ -855,7 +784,8 @@ mod tests {
             .unwrap()
             .success();
         assert!(ok);
-        let ((unit, got), log) = logged(|| s.launch("nobus", "echo ran; exit 7"));
+        let unit = s.launch("nobus", "echo ran; sleep 1; exit 7");
+        let got = s.settled("nobus");
         let pane = s.wait_dead("nobus");
         let screen = s.t.scrollback("nobus").unwrap_or_default();
         assert_eq!(
@@ -868,8 +798,10 @@ mod tests {
         );
         assert!(screen.contains("ran"), "{screen}");
         assert!(screen.contains("no scope of its own"), "{screen}");
-        assert_ne!(got.as_deref(), Some(unit.as_str()));
-        assert!(log.contains("lead session nobus"), "{log}");
+        assert!(
+            matches!(&got, PaneUnit::Settled(u) if u.as_ref() != Some(&unit)),
+            "{got:?}"
+        );
     }
 
     /// tmux asks systemd for its own scope without waiting (AB-3891): each
@@ -886,40 +818,28 @@ mod tests {
             return skip(&why);
         }
         let s = Server::new(None);
-        let mut units = vec![];
         let why = |session: &str| {
-            let pid =
-                s.t.run(&["list-panes", "-t", &target(session), "-F", "#{pane_pid}"])
-                    .unwrap_or_default();
-            let env = std::fs::read(format!("/proc/{}/environ", pid.trim())).unwrap_or_default();
-            let waited = env
-                .split(|b| *b == 0)
-                .find(|v| v.starts_with(b"AUTOBAHN_LEAD_SCOPE_WAIT="))
-                .map(|v| String::from_utf8_lossy(v).into_owned());
-            let cmdline =
-                std::fs::read(format!("/proc/{}/cmdline", pid.trim())).unwrap_or_default();
-            std::thread::sleep(Duration::from_secs(1));
             format!(
-                "{:?} {waited:?} cmdline {:?}, a second later {:?}: {}",
+                "{:?}: {}",
                 s.t.pane(session),
-                String::from_utf8_lossy(&cmdline),
-                unit_of_cgroup(&s.pane_cgroup(session)),
                 s.t.scrollback(session).unwrap_or_default().trim()
             )
         };
-        for i in 0..40 {
-            let session = format!("race-{i}");
-            let ((unit, got), log) = logged(|| s.launch(&session, "sleep 300"));
-            if log.contains("n=0 m=") {
-                eprintln!("ODD settle on the wrapper: {log}");
-            }
+        let units: Vec<(String, String)> = (0..40)
+            .map(|i| {
+                let session = format!("race-{i}");
+                let unit = s.launch(&session, "sleep 300");
+                (session, unit)
+            })
+            .collect();
+        for (session, unit) in &units {
+            let got = s.settled(session);
             assert_eq!(
-                got.as_deref(),
-                Some(unit.as_str()),
-                "launch {i}: {log} {}",
-                why(&session)
+                got,
+                PaneUnit::Settled(Some(unit.clone())),
+                "{session}: {}",
+                why(session)
             );
-            units.push((session, unit));
         }
         std::thread::sleep(Duration::from_millis(500));
         for (session, unit) in &units {
@@ -935,7 +855,7 @@ mod tests {
 
     /// The acceptance run (AB-3891): a lead launched through the real tmux
     /// and systemd-run, in a scope capped at 200 MB, outlives the OOM kill
-    /// of a child that asks for 1 GB, and the kill is found in the scope's
+    /// of a child that asks for 400 MB, and the kill is found in the scope's
     /// journal. The child raises its own `oom_score_adj`, so it and not the
     /// lead's shell is the kernel's victim. Skipped where tmux, a user
     /// systemd or python3 is missing, unless `AUTOBAHN_TEST_SYSTEMD=1`.
@@ -954,10 +874,17 @@ mod tests {
         if let Err(why) = probe_scope(&s.t.systemd_run) {
             return skip(&why);
         }
-        let hog = "python3 -c \"open('/proc/self/oom_score_adj', 'w').write('1000'); \
-                   bytearray(1024 * 1024 * 1024)\"; echo child $?; sleep 1; exit 7";
-        let (unit, got) = s.launch("oom", hog);
-        assert_eq!(got.as_deref(), Some(unit.as_str()));
+        // The hog runs only in the capped scope: this machine runs other
+        // work and is short of memory.
+        let hog = "grep -q autobahn-lead-TEST /proc/self/cgroup || { echo not in the capped \
+                   scope; exit 9; }; python3 -c \"open('/proc/self/oom_score_adj', 'w')\
+                   .write('1000'); bytearray(400 * 1024 * 1024)\"; echo child $?; sleep 1; \
+                   exit 7";
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let unit = s.launch("oom", hog);
         let pane = s.wait_dead("oom");
         let screen = s.t.scrollback("oom").unwrap_or_default();
         assert_eq!(
@@ -970,9 +897,13 @@ mod tests {
         );
         assert!(screen.contains("child 137"), "{screen}");
         // The journal may lag the kill by a moment.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let mut seen = None;
         for _ in 0..50 {
-            seen = s.t.oom(&unit);
+            seen = rt.block_on(s.t.oom(std::slice::from_ref(&unit), since));
             if seen.is_some() {
                 break;
             }

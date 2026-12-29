@@ -77,7 +77,7 @@ pub struct Current {
     /// of `/exit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suspend_nudge_ms: Option<i64>,
-    /// The systemd unit the pane runs in, when the launch knew it: the
+    /// The systemd unit the pane runs in, as the last round read it: the
     /// `autobahn-lead-*.scope` the client asked for, or tmux's own
     /// `tmux-spawn-*.scope` (AB-3891).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -120,9 +120,6 @@ pub struct Ended {
     /// (AB-3891).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
-    /// The tmux session was gone, not a dead pane.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub vanished: bool,
     /// What systemd logged of an OOM kill in the session's unit (AB-3891).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oom: Option<super::tmux::Oom>,
