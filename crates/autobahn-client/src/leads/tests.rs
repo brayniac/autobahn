@@ -3638,13 +3638,13 @@ async fn a_round_counts_jobs_and_waits_for_the_host_lock() {
     lp.meminfo = PathBuf::from("/nonexistent/meminfo");
     let c = cfg(&format!("[host]\nmax_agent_jobs = 1\n{AB}"));
     w.demand("AB", 20 * MIN);
-    let job = crate::host::fake_running_job(w.tmp.path(), "j1");
+    let _job = crate::host::fake_running_job(w.tmp.path(), "j1");
     for _ in 0..3 {
         lp.round(&c).await;
         w.clock.advance(MIN);
     }
     assert!(!w.mux.exists("AB"), "a running job fills the cap of one");
-    drop(job);
+    crate::host::end_fake_job(w.tmp.path(), "j1");
     let lock = crate::host::try_lock(w.tmp.path()).unwrap().unwrap();
     for _ in 0..2 {
         lp.round(&c).await;
@@ -3652,6 +3652,14 @@ async fn a_round_counts_jobs_and_waits_for_the_host_lock() {
     }
     assert!(!w.mux.exists("AB"), "another admission holds the lock");
     drop(lock);
-    lp.round(&c).await;
+    // A child another test thread forked before its exec may hold the
+    // lock's descriptor a moment longer (AB-1281): retry the round.
+    for _ in 0..200 {
+        lp.round(&c).await;
+        if w.mux.exists("AB") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     assert!(w.mux.exists("AB"));
 }

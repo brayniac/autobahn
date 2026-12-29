@@ -326,6 +326,17 @@ pub(crate) fn fake_running_job(state_dir: &Path, id: &str) -> std::fs::File {
     procs::try_lock(&ctl.join(LOCK_FILE)).unwrap().unwrap()
 }
 
+/// End a job of [`fake_running_job`] by its phase. Dropping its lock is
+/// not enough in a test: a child another test thread forks before its exec
+/// holds the lock's descriptor until then (as in AB-1281).
+#[cfg(test)]
+pub(crate) fn end_fake_job(state_dir: &Path, id: &str) {
+    let ctl = Layout::new(state_dir).ctl(id);
+    let mut st = jobfiles::read_state(&ctl).unwrap();
+    st.phase = Phase::Done;
+    jobfiles::write_state(&ctl, &mut st, false).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,11 +422,11 @@ mod tests {
     #[test]
     fn running_jobs_count_live_owners_only() {
         let d = tempfile::tempdir().unwrap();
-        let a = fake_running_job(d.path(), "a");
+        let _a = fake_running_job(d.path(), "a");
         let _b = fake_running_job(d.path(), "b");
         assert_eq!(running_jobs(d.path(), None), 2);
         assert_eq!(running_jobs(d.path(), Some("a")), 1);
-        drop(a);
+        end_fake_job(d.path(), "a");
         assert_eq!(running_jobs(d.path(), None), 1);
     }
 
@@ -428,7 +439,13 @@ mod tests {
         record_admission(d.path());
         drop(l);
         assert!(since_admission_ms(d.path()).unwrap() < 60_000);
-        assert!(try_lock(d.path()).unwrap().is_some());
+        // Free again, once any child another test thread forked with the
+        // descriptor has exec'd (AB-1281).
+        let t = std::time::Instant::now();
+        while try_lock(d.path()).unwrap().is_none() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(10));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     /// M5 of the AB-4231 review: a lead counts while its pane runs, not
