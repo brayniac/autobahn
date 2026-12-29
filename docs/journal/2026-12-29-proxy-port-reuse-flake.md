@@ -5,19 +5,20 @@ updated: 2026-12-29
 task: AB-3773
 branch: task/ab-3773
 prs: []
-commits: [b820697]
+commits: [b820697, 4637067]
 ---
 # `release_resumption_uses_a_token_rotated_after_start`: a stopped test proxy frees its port, and a foreign server answers 401
 
 ## Goal
 
 `release_resumption_uses_a_token_rotated_after_start`
-(`crates/autobahn-client/tests/supervisor.rs`, line 4847 at `2364fd1`) failed
-once on 2026-12-28, in run 14 of an AB-3651 20x sweep of
+(`crates/autobahn-client/tests/supervisor.rs`) failed once on 2026-12-28, in run 14 of an AB-3651 20x sweep of
 `cargo test --locked -q -p autobahn-client --test supervisor` under load
 average 12-42. Its setup helper `keep_a_release` asserted
 `err.contains("unreachable for")` on the job's error and instead got an HTTP
-401 from `get_task`. Name the mechanism with evidence and deflake.
+401 from `get_task`. That the freed port caused it is an inference from the
+matching signature (the foreign listener was not recorded); the positive
+control below reproduces the signature. Name the mechanism with evidence and deflake.
 
 Outcome: reproduced by a positive control. The test's `proxy::Proxy`
 (`crates/autobahn-client/tests/support/proxy.rs`) released its ephemeral port
@@ -36,7 +37,7 @@ connections are still refused and the port cannot be taken.
    `Proxy::start`). The 20x sweep runs 20 test processes, each running tests
    in parallel, so ephemeral binds are frequent, and one can receive the
    freed port.
-3. The supervisor's release path secures the lease (`lease::Secured::run`,
+3. The supervisor's release path secures the lease (`lease::Secure::run`,
    `crates/autobahn-client/src/lease.rs:471`), whose `get_task` reconnects
    the MCP client. The initialize request reaches the foreign server and is
    answered `HTTP 401 Unauthorized` (its database knows no token of ours).
@@ -48,9 +49,12 @@ connections are still refused and the port cannot be taken.
 5. `is_refusal` (`crates/autobahn-client/src/tracker.rs:80`) is narrower than
    `classify`: it matches only a `ToolError` (the server's answer to a sent
    tool call), not a refused initialize. So `lease.rs`'s `get()` maps the
-   error to `Secured::NoResponse`, and the stage-1 keep path
-   (`keep_release_as_stage1`, `crates/autobahn-client/src/supervisor.rs`)
-   writes `release.pending.json` with the job error set to the 401 text:
+   error to `Secured::NoResponse`. With the `stage1_keep_release` test hook,
+   which this helper sets, `keep_release_as_stage1`
+   (`crates/autobahn-client/src/supervisor.rs`) writes
+   `release.pending.json` with the job error set to the 401 text. Without
+   the hook the supervisor exits in `finishing` and a recovery retries. The
+   text:
 
    ```
    autobahn get_task call failed: could not connect to autobahn at
@@ -103,8 +107,17 @@ release, and no "unreachable for" — on every run
   `SO_REUSEADDR` can still share a bound, non-listening port on Linux, but
   no test binds another test's address on purpose.
 - Fix the proxy, not the one test: every test using `behind_proxy` (the
-  kept-release and renewal families) had the same window; this one was just
-  the one the sweep caught.
+  kept-release and renewal families) and `tests/retry.rs`, which uses the
+  same proxy, had the same window; this one was just the one the sweep
+  caught.
+- Hold the port on Linux only. On macOS a SYN to a bound, non-listening
+  socket is dropped, not refused (xnu `bsd/netinet/tcp_input.c`: a segment
+  matching a socket in TCPS_CLOSED takes `goto drop`), so each connection
+  would wait for the 10 s connect timeout and tests that pass there today
+  would fail. There `stop()` leaves the port free and the original, rare
+  flake stays possible.
+- `restart()` calls `listen()` on the held socket instead of dropping it and
+  binding again, so no other process can take the port in between.
 
 ## Ruled out
 
@@ -112,12 +125,14 @@ release, and no "unreachable for" — on every run
   happens only after the failing helper returns (see Mechanism). Reopen if
   the test ever fails after `rotated_after_start` with a 401 whose token is
   `not-a-token`.
+- Holding the port on macOS this way (see Decisions): reopen if a way to
+  get a refusal from a held port there is found.
 - Treating the 401 differently in `lease.rs` (for example `Secured::Lost` on
   a refused initialize): a genuine 401 means the job's token was rotated,
   and keeping the release for `resume_pending_releases`, which re-reads the
   token from client.toml, is exactly what this test verifies. Product
   behavior unchanged. Reopen if a kept release loops forever on a 401 in
-  production.
+  production. The product's misleading message on a 401 is a separate task.
 - Holding the port without `SO_REUSEADDR` (airtight even against explicit
   reuseaddr binds): fails to bind against TIME_WAIT for up to 60 s, which
   would make `stop()` unreliable. Reopen only with a way to avoid TIME_WAIT
@@ -145,7 +160,7 @@ At commit `b820697` on the 32-CPU Linux 7.2.12 machine, while other jobs ran:
   family again passed 20/20; 6 of 20 runs fully green. The failures were
   the leftover-scan family again — in run 5 the reported `left` pids ran
   another workspace's supervisor binary
-  (`/tmp/claude-1000/s/.../ab3772/target/.../supervisor-...`), AB-3757's
+  (another checkout's supervisor test binary), AB-3757's
   foreign-process counting exactly — plus five singleton timing flakes at
   that load (`a_live_supervisor_reclaims_at_its_next_renewal` twice, missed
   its reclaim window by 1.5 s;

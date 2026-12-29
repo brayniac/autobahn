@@ -253,6 +253,7 @@ fn worker(script: &Path) -> WorkerConfig {
         model: Some("qwen3-coder".into()),
         billing: Billing::Local,
         subscription: None,
+        api_credit: None,
         headless: true,
         command: vec!["sh".into(), script.display().to_string(), "{prompt}".into()],
         token: None,
@@ -5056,6 +5057,7 @@ async fn keep_a_release(
 /// AB-3773: a stopped proxy refuses connections, as a server that has
 /// exited does, and holds its port, so a concurrent test's server cannot
 /// bind it and answer a retried call with a 401 for the unknown token.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_stopped_proxy_refuses_connections_and_holds_its_port() {
     let p = proxy::Proxy::start("http://127.0.0.1:1").await;

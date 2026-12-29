@@ -18,7 +18,9 @@ pub struct Proxy {
     /// connection is still refused (no listening socket), but the port
     /// cannot go to a concurrent test's `bind("127.0.0.1:0")`, whose server
     /// would answer a retried call with a 401 for the foreign token
-    /// (AB-3773).
+    /// (AB-3773). Linux only: macOS drops a SYN to a bound, non-listening
+    /// socket instead of refusing it, so there the port stays free and the
+    /// flake stays possible.
     holder: Mutex<Option<TcpSocket>>,
 }
 
@@ -69,6 +71,11 @@ impl Proxy {
             t.abort();
             let _ = t.await;
         }
+        // Linux only: macOS drops a SYN to a bound, non-listening socket
+        // instead of refusing it, so there the port is left free (AB-3773).
+        if cfg!(not(target_os = "linux")) {
+            return;
+        }
         let mut tries = 0;
         let sock = loop {
             let s = TcpSocket::new_v4().unwrap();
@@ -97,7 +104,11 @@ impl Proxy {
 
     /// Listen on the same port again.
     pub async fn restart(&self) {
-        *self.holder.lock().unwrap() = None;
+        let held = self.holder.lock().unwrap().take();
+        if let Some(sock) = held {
+            self.serve(sock.listen(1024).unwrap());
+            return;
+        }
         let mut tries = 0;
         let listener = loop {
             match TcpListener::bind(self.addr).await {

@@ -3961,6 +3961,78 @@ the tables the copy leaves out: `gc` uses the default `[gc]` retention,
 `resume` finds no `[resume.projects]` worker, and the memory commands and
 `journal-sync` use the copy's server unless given `--server`.
 
+#### Putting an existing Claude Code worker under isolation
+
+AB-3802. A Claude Code worker whose `command` is a wrapper script that
+takes its login from the Claude Code profile in `CLAUDE_CONFIG_DIR` is
+converted in these steps, in order:
+
+1. The owner creates the login token with `claude setup-token` in their own
+   terminal and writes it to a file of mode 0600. An agent session does not
+   run this step and does not read the file: the token would be in its
+   transcript. One file serves every worker that shares the login.
+2. Each worker's `command` runs `claude` itself, not a wrapper. The Seatbelt
+   profile denies `~/.claude*/autobahn-worker-token`, so a wrapper that
+   reads it gets no token; a sandboxed dispatch is refused unless the
+   worker's environment has `CLAUDE_CODE_OAUTH_TOKEN`, which step 3 sets.
+   Anything else the wrapper exported moves to `set_env`. client.toml must be mode 0600 once a worker
+   has `set_env`.
+3. Each worker gets `set_env_from_file` with `CLAUDE_CODE_OAUTH_TOKEN`
+   naming the owner's file. Dispatch reads the file outside the sandbox, so
+   it may be under `~/.config/autobahn`, which the worker cannot read.
+4. Each worker's `command` passes `--strict-mcp-config --mcp-config <file>`.
+   A job with no role reads that file under the Seatbelt profile, so it
+   must be outside `~/.config/autobahn` and the other denied paths; a role
+   job reads dispatch's copy in `supervisors/<id>/`. Workers that use the
+   same autobahn token may name the same file. A server that the Claude
+   Code profile's `.claude.json` configures and the file leaves out does
+   not load for these workers, in their unsandboxed jobs too.
+5. `env = ["CLAUDE_CONFIG_DIR"]` stays if the worker had it: the job's
+   settings, skills and hooks are linked from that Claude Code profile.
+   Every job logs in with the token in the owner's file, whichever profile
+   dispatched it.
+6. `[isolation.workers.<name>] enabled = true` for each worker. The client
+   registers `isolated:<name>` only for a worker that the table's or the
+   worker's own setting isolates; a worker that is sandboxed only through
+   `[isolation.projects.<KEY>]` gets no tag.
+7. A project whose jobs need what the sandbox refuses (`aws`, `gh`, ssh
+   keys) gets `[isolation.projects.<KEY>] enabled = false`, which wins over
+   the worker's setting, or `read` and `ports` grants if those are enough.
+   `set_env_from_file` and `--mcp-config` apply to its unsandboxed jobs as
+   well.
+
+```toml
+[workers.claude-opus]
+agent = "claude-code"
+model = "claude-opus-5-5"
+billing = "subscription"
+headless = true
+command = ["claude", "--strict-mcp-config", "--mcp-config", "/Users/me/.local/etc/autobahn-worker/claude-mcp.json", "-p", "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose", "--model", "{model}"]
+trajectory_format = "claude-stream-json"
+trajectory_stdout = true
+token_env = "AUTOBAHN_TOKEN_CLAUDE_WORKER"
+env = ["CLAUDE_CONFIG_DIR"]
+set_env = { CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS = "10800000" }
+set_env_from_file = { CLAUDE_CODE_OAUTH_TOKEN = "/Users/me/.config/autobahn/claude-oauth-token" }
+
+[isolation.workers.claude-opus]
+enabled = true
+
+[isolation.projects.EC2WORK]
+enabled = false
+```
+
+To check it: `list_workers` returns no `warnings` (with one, client.toml
+did not load and the last good config is in use) and shows each worker
+with `dispatchable: true`; a client whose service runs with `[leads] enabled`
+registers the `isolated:<name>` tags at the next round of its leads loop,
+and `list_clients` shows them; in a sandboxed job, `gh auth status` exits
+126 and the job's warnings include `the sandbox refused 1 command(s) from
+the worker:` when it is the only refused command. Without `[leads]
+allow_unsandboxed_workers`, no lead launches for a project in which any
+headless worker runs unsandboxed: a led project opted out in step 7, or
+any led project while a pi or agy worker runs unsandboxed for it.
+
 #### What a sandboxed worker cannot do
 
 - Read the credentials above, use `gcloud`, `aws` or `gh` (refused and
@@ -8958,7 +9030,7 @@ writes `current`, then runs one tmux command on the dedicated socket
 remain-on-exit on`, `set-option -g history-limit 100000`, `new-session -d
 -s lead-<KEY> -c <repo>` with `AUTOBAHN_LEAD_UNATTENDED=1`,
 `AUTOBAHN_LEAD_SESSION=<uuid>`, `AUTOBAHN_LEAD_CLIENT=<client id>` and
-`AUTOBAHN_LEAD_SUBSCRIPTION=<[leads] subscription>` (empty for none; the
+`AUTOBAHN_LEAD_SUBSCRIPTION=<the routed subscription>` (empty for none; the
 same name is recorded in `current` as `subscription`, see "A lead's
 dispatch is confined to its own subscription" below), and the command
 plus the compiled-in resume prompt (`leads::prompt`) as the last argument.
@@ -9255,9 +9327,10 @@ Code-credentials` for the default profile and, for a `CLAUDE_CONFIG_DIR`
 profile, the same with `-` and the first 8 hex digits of the SHA-256 of
 the profile directory appended (the directory of a configured
 `credentials` file, else `CLAUDE_CONFIG_DIR`); `keychain_service`
-overrides it. The rule was not checked against a Mac's keychain when it
-was written; `security dump-keychain` (without `-d`, which prints no
-secrets) lists the names. Off macOS a missing file is an error and the
+overrides it. The rule was checked on a Mac for one `CLAUDE_CONFIG_DIR`
+profile (AB-3737, docs/journal/2026-12-28-keychain-budget-read.md);
+`security dump-keychain` (without `-d`, which prints no secrets) lists
+the names. Off macOS a missing file is an error and the
 budget is unknown. `leads list` and `leads check` print a budget line for
 every `[subscriptions]` entry, the `[leads]` one first, naming the file or
 keychain item its token was read from. A worker that is subscription-billed but
@@ -9348,11 +9421,11 @@ warn for attended**, checked in `dispatch::scope::check`:
   as attended. Whether agy passes them is not verified. The check fails
   open: a client that sees no `AUTOBAHN_LEAD_UNATTENDED` warns rather than
   refuses. The lead's subscription is that
-  environment's `AUTOBAHN_LEAD_SUBSCRIPTION`, the `[leads] subscription`
-  at launch, not at dispatch, so a later edit of client.toml or a
-  per-launch choice (AB-3041) does not change what a running lead may
-  dispatch. Empty means launched under none, and then only local workers
-  pass.
+  environment's `AUTOBAHN_LEAD_SUBSCRIPTION`, the subscription the launch
+  chose (AB-3041), not one read at dispatch, so a later edit of
+  client.toml or a later launch's choice does not change what a running
+  lead may dispatch. Empty means launched under none, and then only local
+  workers pass.
 - An unattended lead's dispatch of any other worker is refused before the
   claim and before a role's tokens are minted, with an error naming the
   worker's subscription and the lead's and ending "nothing was dispatched";
@@ -9367,14 +9440,109 @@ warn for attended**, checked in `dispatch::scope::check`:
   recorded), and the experiment pass counts no try against `MAX_TRIES`.
   The service, or an attended client, dispatches it on its next pass.
 - Any other caller (an attended session, the owner by hand, the service's
-  passes, `maintain`) is compared with `[leads] subscription`. A worker
-  outside the rule gets a warning on the job naming both, and the job
-  runs, the shape of the budget's warning above. With no `[leads]
-  subscription` there is no subscription to call the caller's own, and
-  nothing is warned.
+  passes, `maintain`) is compared with the `[leads]` subscriptions
+  (`subscriptions`, else `subscription`), any of which a lead may be
+  launched under (AB-3041). A worker on none of them, and not local, gets
+  a warning on the job naming both, and the job runs, the shape of the
+  budget's warning above. With neither key set there is no subscription
+  to call the caller's own, and nothing is warned.
 
 The worker-side `subscription` key and the per-subscription budget are
 unchanged.
+
+#### Routing automatic work across subscriptions (AB-3041)
+
+Owner direction 2026-12-27: with several subscriptions configured,
+automatic work prefers the pool whose quota window resets first — its
+remaining quota is use-it-or-lose-it — and, with AB-3628's burn window
+open, uses the remainder up. Because AB-3126 confines a lead's tree to
+the subscription it was launched under, the choice happens at lead
+launch, not at dispatch (owner decision, same date, superseding the
+task's earlier dispatch-time framing).
+
+`[leads] subscriptions` lists the candidate pools (the singular
+`subscription` still parses as a one-entry list); each
+`[subscriptions.<name>]` may set `vendor`, `profile` (the login's config
+directory; `~/` expands against the lead environment's home) and
+`profile_env` (the variable the launch sets to the profile; for vendor
+`"claude"` only `CLAUDE_CONFIG_DIR`, which the usage reading meters, and
+another value is refused at parse). An unset `vendor` reads as
+`"claude"` for the profile variable and the usage reading. Only claude
+has a usage reader, so a subscription of another vendor must set
+`automatic_share` to 1 (never gated) or 0 (paused), and the keys that
+read a Claude login (`credentials`, `keychain_service`, `usage_url`) are
+refused on it. The budget's OAuth token follows the subscription's
+`credentials`, else `<profile>/.credentials.json`, so two logins read two
+different quotas. The launch preflight checks every listed claude login
+in its own profile with its own credentials file, runs a launch's checks
+in the chosen subscription's login (even when that is the service's own
+profile), and seeds that profile; the credentials notices and owner task
+name each login that is expired or expiring, and an expired login stops
+only the launches routed to it while a cached usage reading still routes
+there; once the reading fails it is unknown and falls through, and since
+no lead then runs under it, nothing refreshes its access token. The
+session records the
+`CLAUDE_CONFIG_DIR` it was launched with, so a dead lead's usage is read
+there and an owner question about a prompt names that login.
+
+Each round the leads loop evaluates every listed subscription's standing
+and, for each lead command, chooses among the subscriptions that apply to
+it (`pools.rs`): one whose explicit `vendor` is the command's, or one
+with no explicit `vendor` (and the singular `subscription`), which
+applies to every command, as before routing — a command's vendor is its
+program's file name, so a wrapper script would otherwise match no pool
+and launch ungated. With `[leads]` subscriptions configured and none
+that applies to the command, nothing launches, with a `lead-route` notice
+naming the vendor, and `leads check` reports it as a fault; only a
+config with neither key launches under no subscription, which `leads
+check` says too. One vendor's spent quota never pauses another's
+explicitly vendored leads. It launches under: a pool whose burn window is
+open first — its remainder is lost at its reset — then
+the pool whose window resets soonest, a pool with no known reset last;
+spent and unknown pools fall through; a tie keeps the owner's configured
+order, so the choice is deterministic. The chosen pool and the reason,
+including what fell through, go to the launch log and the lead's record
+(`subscription_reason`), and `AUTOBAHN_LEAD_SUBSCRIPTION` carries the
+choice for AB-3126's check as before. `leads check` prints, per project,
+the subscription the next launch would run under and why, and runs the
+preflight in that login. With every applicable pool spent, nothing
+launches and each subscription keeps its own notice.
+
+An Anthropic account's monthly API credit (Max and Ultra plans carry
+one; it is spent only through API keys of the account's linked Console
+organization and expires at each billing cycle) is an optional second
+pool: `[subscriptions.<name>.api_credit]` with `grant_usd` and
+`cycle_day` (configuration; no API reports the balance, the grant or the
+cycle date — AB-3275, `docs/journal/2026-12-28-api-credit-reading.md`),
+`admin_key_env` plus `api_key_id` or `workspace_id` to read the cycle's
+spend from the Admin API cost endpoint (4-24 h lag), `reserve_usd`
+(required, 0 allowed; what is kept back for spend not yet seen: the lag,
+and jobs still running, killed or queued), and its own
+`burn_window_hours` (default 24). The spend is the endpoint's total plus
+the cost the client's own ended credit-backed jobs on this machine
+reported since the response's `data_refreshed_at`, or those jobs' cost
+over the whole cycle when that is more; a null `data_refreshed_at`, or no
+admin key, is no reading. A job of the cycle whose agent ended on the
+API's "credit balance is too low" error (a stream-json `result` with
+`is_error`, or a message Claude Code wrote for an API error), or that
+failed with it, makes the credit exhausted until the cycle ends; text the
+job only read or quoted never counts. Those records live in a per-credit
+ledger in the state directory (`credit/<hex name>.json`: job id, end
+time, cost and the error flag, one entry per job, kept two cycles),
+written when the job's supervisor ends and by gc before it removes
+anything of a job, so they outlive gc's removal of the job directory; a
+ledger that cannot be read refuses the dispatch. The request follows no
+redirect, since it carries the admin key. A `billing = "api"` worker
+names the pool with `api_credit = "<name>"`. Its dispatch is
+refused, before the claim, while the credit is exhausted or unreadable:
+this guard fails closed, unlike the weekly budget's warning, because API
+billing past the credit charges real money. `allow_over_credit = true`
+on the table is the explicit owner override; every dispatch under it is
+logged and carries a job warning. Leads are never launched on API
+billing: credit pools gate dispatches, not launches. Preferring a credit
+pool that expires before every weekly reset would mean an unattended
+lead dispatching API-billed workers, which AB-3126 refuses. The owner
+kept that rule (AB-3908), so nothing uses `Pool::of_credit`.
 
 #### Ruled out
 
@@ -15159,6 +15327,46 @@ counts, and renders recent activations in its own section (reading `user`-scoped
 activations through a separate query that never selects `description` or
 `body`).
 
+In a project whose `lead.enabled` is true (the flag that allows automatic
+lead launches, AB-3708), `attention` leaves out `review` and
+`open_questions` (AB-3790, `LEAD_HANDLED_KINDS` in `service/attention.rs`).
+The test for each kind is whether an unattended lead handles it without the
+owner:
+
+- `review`: yes. A task in review is lead demand; `lead_demand`'s `review`
+  reason summons a lead to review it.
+- `open_questions`: left out. For a task in review, the lead that reviews
+  the handoff answers its open questions, passes them to the next worker or
+  escalates them to the owner. For a task in any other state no lead starts
+  because of the question: it stays in the latest handoff until someone
+  picks the task up, and neither `attention` nor the overview badge shows
+  it.
+- `failed_attempt` and `lease_expired`: no. `lead_demand` has no reason for
+  them, so no lead starts, and the `lead-resume` skill's
+  `references/unattended.md` lets an unattended lead dispatch only a task
+  that a handoff names or its own review filed.
+- `blocked`: already filtered by `blocked_on` (AB-3697); a task blocked on
+  a person or with `blocked_on` unset is the owner's.
+- `proposed`: no. `references/unattended.md` forbids an unattended lead to
+  accept what needs an owner, and no lead step lists proposals. The web
+  Inbox and the overview's Proposed column read this kind.
+- The four memory kinds: no. The lead flag does not scope them; their items
+  can belong to a customer, a repository or a person.
+
+The left-out items are not paged, but are still reachable: a task in review
+through `lead_demand`, `project_brief` and `search_tasks`, a handoff's open
+questions through the task's latest handoff (`get_task`, `list_handoffs`).
+With `lead.enabled` false — the person is the only reviewer and triager —
+every kind is listed, as before. `lead.enabled` is true unless it is set, so
+the filter applies by default; a project that no lead runs should set it to
+false (`update_project`).
+
+Owner questions (`ask_owner`) and tasks labelled `needs-owner` are not
+`attention` kinds, with leads on or off. They reach the owner through the
+web Inbox, which lists open owner questions and labelled tasks with no open
+question, and the overview's "Needs you" badge, which counts labelled
+tasks.
+
 Limits of what the server knows:
 
 - Attempts are stored as `succeeded` or `failed` only. The server has no job
@@ -16089,9 +16297,16 @@ in this order:
    "N proposed", in that order. `blocked` is not one of them; it is a later
    rule. A research flag is not a `proposed` item (AB-545), so open flags do
    not set this badge.
-3. With lead (indigo): no kind above, and at least one item of kind
-   `review`, `failed_attempt`, `open_questions` or `lease_expired`, in that
-   order in the reason. An `open_questions` item is a handoff's Open
+3. With lead (indigo): no kind above, and at least one task in state
+   `review` or one attention item of kind `failed_attempt`,
+   `open_questions` or `lease_expired`, in that order in the reason. Tasks
+   in review come from the project brief's task counts, not the feed:
+   `attention` leaves `review` out in a project with `lead.enabled` true
+   (AB-3790), and a queued review is still the lead's work. The counts leave
+   out open proposed tasks, which are always in `backlog`, so they count the
+   same tasks the `review` kind lists. In such a project `attention` lists
+   no `open_questions` items either, so an open handoff question there does
+   not count toward With lead. An `open_questions` item is a handoff's Open
    questions section on a task that is neither labelled nor blocked: most
    are for the next worker or the lead, and the lead labels the ones that
    are the owner's. An `open_questions` item on a labelled task is not
@@ -16099,10 +16314,12 @@ in this order:
    blocked task counts for neither badge until the task is unblocked. The
    reason names the item "open question". AB-175 and AB-176 had a separate
    kind, "open question in review", for a question on a task in review or
-   claimed from review; it is folded into "open question", since every
-   unlabelled question now reads With lead. The attention service and the
-   MCP `attention` tool are unchanged: they list every question as
-   `open_questions` and know nothing of the label.
+   claimed from review; it is folded into "open question", since, with
+   `lead.enabled` false, every unlabelled question on a task that is not
+   blocked reads With lead. The attention service and the
+   MCP `attention` tool know nothing of the label: with `lead.enabled`
+   false they list every question as `open_questions`, and with it true
+   none.
 4. Moving (green): at least one task in progress.
 5. Waiting (amber): at least one blocked task and nothing above.
 6. Ready (blue): at least one ready task with nobody on it.
@@ -16113,9 +16330,12 @@ in this order:
 Needs you and With lead count the attention list the page already reads,
 plus the tasks labelled `needs-owner` that are not done, canceled or
 blocked, from `Service::open_tasks_labelled` (one query for the page, not one
-per project); the other rules use the task counts from `project_brief`. The
-row's attention column and `/overview.json` count the same items as the
-badge, so a labelled task with an open question counts once. The overview's last
+per project). With lead also counts tasks in review from `project_brief`'s
+task counts, which the other rules read alone. The row's attention column
+and `/overview.json`'s `attention` count the same feed items and owner
+decisions as the badge, so a labelled task with an open question counts
+once; they do not count the tasks in review, which in a project with
+`lead.enabled` true are in the Review column only. The overview's last
 activity is relative ("just now" under a minute, then "N min ago",
 "N h ago", "N d ago", "N mo ago", and "never" for a project
 with no events), computed against the server's clock at render time; the
