@@ -560,7 +560,7 @@ struct Claim {
 
 /// A lease a dispatch may claim over (AB-3995): the holding job has
 /// recorded a failed attempt at the task, so the lease protects nothing.
-struct DeadLease {
+pub(crate) struct DeadLease {
     /// The job in the lease's session id.
     job: String,
     /// The job's failed attempt, for the takeover note.
@@ -568,13 +568,17 @@ struct DeadLease {
 }
 
 /// The dead lease on the task `t` (a `get_task` response's `task`), if its
-/// holder is a dispatched job whose newest attempt at the task has outcome
-/// `failed` — a canceled worker's attempt is `failed` too. None for any
-/// other lease: a holder without a recorded terminal outcome may be alive
-/// and mid-upload (a release retries for up to 15 minutes), so only the
-/// server's 60-minute expiry ends its lease. The claim re-verifies on the
+/// holder is a dispatched job whose newest attempt at the task, recorded by
+/// the lease's actor, has outcome `failed` — a canceled worker's attempt
+/// is `failed` too. None for any other lease: a holder without a recorded
+/// terminal outcome may be alive and mid-upload (a release retries for up
+/// to 15 minutes), so only the server's 60-minute expiry ends its lease. The claim re-verifies on the
 /// server, atomically, so a stale read here breaks nothing.
-async fn dead_lease(tracker: &Tracker, task: &str, t: &Value) -> Result<Option<DeadLease>> {
+pub(crate) async fn dead_lease(
+    tracker: &Tracker,
+    task: &str,
+    t: &Value,
+) -> Result<Option<DeadLease>> {
     let Some(job) = t["lease_session_id"]
         .as_str()
         .filter(|s| autobahn_types::is_job_id(s))
@@ -584,12 +588,14 @@ async fn dead_lease(tracker: &Tracker, task: &str, t: &Value) -> Result<Option<D
     let attempts: Value = tracker
         .call("list_attempts", json!({ "task": task }))
         .await?;
-    // Newest first; the job's newest attempt decides.
+    // Newest first; the job's newest attempt by the lease's own actor
+    // decides, as on the server: another actor's attempt naming the job is
+    // no evidence.
     let newest = attempts["items"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|a| a["job_id"].as_str() == Some(job));
+        .find(|a| a["job_id"].as_str() == Some(job) && a["recorded_by"] == t["lease_holder"]);
     Ok(newest
         .filter(|a| a["outcome"].as_str() == Some("failed"))
         .and_then(|a| a["id"].as_str())
@@ -1404,10 +1410,15 @@ impl Dispatcher {
                 )));
             }
         }
-        let prior_state = current["task"]["state"]
-            .as_str()
-            .unwrap_or("ready")
-            .to_string();
+        // Over a dead lease the task is `in_progress` with the dead job's
+        // claim; the claim breaks the lease first and puts the task back
+        // where that claim took it from, as an expiry would (AB-3995), so
+        // that origin is the state this job gives the task back to.
+        let prior_state = match (&over, current["task"]["in_progress_from"].as_str()) {
+            (Some(_), Some(from)) if current["task"]["state"] == "in_progress" => from,
+            _ => current["task"]["state"].as_str().unwrap_or("ready"),
+        }
+        .to_string();
         if cfg!(debug_assertions)
             && let Some(p) = &self.dispatch_hooks.pause_before_claim
         {

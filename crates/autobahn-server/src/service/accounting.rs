@@ -10,10 +10,10 @@
 //! when that task is the only task of the project with a lease interval
 //! that overlaps the window. A lease interval runs from a `task_claimed`
 //! event (a dispatch or a pickup) to the task's next `task_released`,
-//! `task_completed` or `lease_expired` event, or the `task_updated` event of
-//! a state change, whichever comes first; a lease still held ends at its
-//! `lease_expires_at`. A task released, reopened and claimed again has one
-//! interval per lease. Attributing every overlapping task would count a
+//! `task_completed`, `lease_expired` or `lease_broken` event, or the
+//! `task_updated` event of a state change, whichever comes first; a lease
+//! still held ends at its `lease_expires_at`. A task released, reopened and
+//! claimed again has one interval per lease. Attributing every overlapping task would count a
 //! window once per task.
 
 use std::collections::{BTreeMap, HashMap};
@@ -1154,7 +1154,7 @@ impl Service {
         let events: Vec<LeaseEvent> = sqlx::query_as(
             "SELECT e.task_id, e.at, e.kind = 'task_claimed' AS opens FROM events e \
              JOIN tasks t ON t.id = e.task_id WHERE t.project_id = ? AND (e.kind IN \
-             ('task_claimed', 'task_released', 'task_completed', 'lease_expired') \
+             ('task_claimed', 'task_released', 'task_completed', 'lease_expired', 'lease_broken') \
              OR (e.kind = 'task_updated' AND (json_extract(e.data, '$.state') IS NOT NULL \
              OR json_extract(e.data, '$.reproposed') IS NOT NULL))) \
              ORDER BY e.task_id, e.at, e.id",
@@ -1264,4 +1264,104 @@ fn prefixed(table: &str) -> String {
         .map(|c| format!("{table}.{c}"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::Clock;
+    use crate::model::{AgentInfo, NewAttempt, TaskState};
+    use crate::service::{ClaimOptions, NewTask};
+
+    fn job_agent(job: &str) -> AgentInfo {
+        AgentInfo {
+            agent: "pi".into(),
+            model: None,
+            session_id: Some(job.into()),
+            machine: None,
+        }
+    }
+
+    /// A claim over a broken lease starts a new interval: `lease_broken`
+    /// ends the dead job's (AB-3995), as `lease_expired` would have.
+    #[tokio::test]
+    async fn a_broken_lease_ends_its_interval() {
+        const JOB_1: &str = "6b000001-11-1-aaaaaaaa";
+        const JOB_2: &str = "6b000002-22-1-bbbbbbbb";
+        let clock = Clock::manual(1_800_000_000_000);
+        let svc = Service::open_with_clock("sqlite::memory:", clock.clone())
+            .await
+            .unwrap();
+        let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+        let bob = svc.create_user("bob", "Bob", false).await.unwrap();
+        svc.create_customer(None, "acme", "Acme").await.unwrap();
+        svc.add_member("acme", "alice").await.unwrap();
+        svc.add_member("acme", "bob").await.unwrap();
+        svc.create_project(&alice, "acme", "web", "Website", "", None)
+            .await
+            .unwrap();
+        let t = svc
+            .create_task(
+                &alice,
+                NewTask {
+                    project: "WEB".into(),
+                    title: "t".into(),
+                    state: Some(TaskState::Ready),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let r = t.reference.clone();
+        let start = clock.now();
+        svc.claim_task(&alice, &r, None, Some(&job_agent(JOB_1)))
+            .await
+            .unwrap();
+        clock.advance(10 * 60_000);
+        let attempt: NewAttempt = serde_json::from_value(serde_json::json!({
+            "task": r,
+            "agent": job_agent(JOB_1),
+            "outcome": "failed",
+            "base_commit": "93d4dfc",
+            "prompt": "p",
+            "job_id": JOB_1,
+        }))
+        .unwrap();
+        svc.record_attempt(&alice, &attempt).await.unwrap();
+        clock.advance(10 * 60_000);
+        let broke = clock.now();
+        let agent = job_agent(JOB_2);
+        svc.claim_task_with(
+            &bob,
+            &r,
+            &ClaimOptions {
+                agent: Some(&agent),
+                over_failed_job: Some(JOB_1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        clock.advance(10 * 60_000);
+        let released = clock.now();
+        svc.release_task(&bob, &r, None, None, None, false)
+            .await
+            .unwrap();
+        let spans = svc.task_spans(&t.project_id).await.unwrap();
+        assert_eq!(
+            spans,
+            [
+                Span {
+                    task_id: t.id.clone(),
+                    start,
+                    end: broke,
+                },
+                Span {
+                    task_id: t.id.clone(),
+                    start: broke,
+                    end: released,
+                },
+            ]
+        );
+    }
 }

@@ -1843,20 +1843,39 @@ A job lease whose holder has recorded a failed attempt protects nothing: the
 job is over, and only a skipped release kept the lease (AB-3995; AB-3841's
 misdiagnosed lease losses left four tasks waiting out the 60-minute expiry
 in one night). `claim_task` with `over_failed_job: <job id>` breaks such a
-lease and claims in one transaction: it verifies, under the write lock, that
-the named job holds the live lease and that its newest attempt at the task
-has outcome `failed` (a canceled worker's attempt is `failed` too), records
-a `lease_broken` event with the holder, the job and the attempt id, and then
-claims as if the lease were free. When the verification fails — the named
-job does not hold the lease, or its newest attempt did not fail, or there is
-none — nothing is broken and the usual refusal stands, so a holder that is
-alive and mid-upload keeps its lease. Two racing claims cannot both break
-one lease: the loser's transaction sees the winner's lease. The client's
-`dispatch` passes the field when `get_task` shows the lease's session id is
-a job id and `list_attempts` shows that job's newest attempt failed; any
-other lease still refuses the dispatch with "is leased by". Lease durations
-are unchanged: the 60-minute expiry stays the backstop for a supervisor that
-died without recording anything. Lead leases are untouched.
+lease and claims in one transaction. It verifies, under the write lock, that
+the named job holds the live lease and that the newest attempt at the task
+with that job id, recorded by the lease's own actor, has outcome `failed` (a
+canceled worker's attempt is `failed` too). The actor check matters:
+`record_attempt` lets any actor that once claimed the task record an attempt
+naming any job, so an attempt by another actor is no evidence. Once the
+evidence is there, any actor that may claim the task may break the lease.
+
+The break ends the lease as the sweeper ends an expired one: a task claimed
+from `review` goes back to `review` with its assignee, any other task in
+progress to `ready`, unassigned. It records a `lease_broken` event with the
+holder, the job, the attempt id, `state` (before) and `to` (after), runs the
+group hooks every lease-clearing transaction runs (a pending abandon of an
+`abandoning` group is applied), and only then runs the claim's own checks
+(the group slot checks among them) and the claim, which records the right
+`from_state`. A claim those checks refuse rolls the break back with it, and
+of two racing claims the loser's transaction sees the winner's lease. When
+the verification fails (the named job does not hold the lease, its newest
+attempt did not fail, or there is none) nothing is broken and the usual
+refusal stands, so a holder that is alive and mid-upload keeps its lease.
+
+Task reads carry `in_progress_from` while the task is `in_progress`: the
+state its claim took it from. The client's `dispatch` passes
+`over_failed_job` when `get_task` shows the lease's session id is a job id
+and `list_attempts` shows that job's newest attempt failed, and then gives
+the task back to `in_progress_from` (not `in_progress`) if the new job does
+not succeed; any other lease still refuses the dispatch with "is leased by".
+A group's resume pass does not wait on such a lease either: the next slot's
+dispatch breaks it. Lease durations are unchanged: the 60-minute expiry stays
+the backstop for a supervisor that died without recording anything. A job
+canceled before its worker ran records no attempt, so its lease is not
+breakable; its supervisor releases the task itself, and the expiry is the
+backstop. Lead leases are untouched.
 
 ## Lead leases
 
@@ -13039,9 +13058,9 @@ windows.
 A window is attributed to a task only when exactly one of the project's
 tasks has a lease interval overlapping it. A lease interval runs from a
 `task_claimed` event (a dispatch or a pickup) to the task's next
-`task_released`, `task_completed` or `lease_expired` event, or the
-`task_updated` event of a state change, whichever comes first; a lease still
-held ends at its `lease_expires_at`. A task released to ready has no interval
+`task_released`, `task_completed`, `lease_expired` or `lease_broken` event,
+or the `task_updated` event of a state change, whichever comes first; a
+lease still held ends at its `lease_expires_at`. A task released to ready has no interval
 after the release, and a task reopened and claimed again has one interval per
 lease. A window that overlaps two tasks' intervals, or none, stays
 unattributed. Attribution is computed when usage is read, so a task
@@ -15481,7 +15500,8 @@ and finds themes. Event kinds included: `task_created`, `task_claimed`,
 defined for `attention` above), trimmed; if every non-blank line is a
 heading, the text of the first heading that has text, else empty; and
 `handoff.left_to_do`), `attempt_recorded` (outcome in `data`),
-`attempt_reviewed` (verdict in `data`), `lease_expired`, `doc_written`,
+`attempt_reviewed` (verdict in `data`), `lease_expired`, `lease_broken`
+(holder, job and attempt in `data`), `doc_written`,
 `journal_synced` (commit and counts in `data`),
 `project_created`, `project_updated`, `project_renamed`, `project_merged`,
 `workstream_created`, `workstream_updated`, `group_created`,

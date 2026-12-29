@@ -8855,3 +8855,39 @@ async fn concurrent_dispatches_break_a_dead_lease_exactly_once() {
     let winner = a.or(b).unwrap();
     d.cancel(&winner.id).await.unwrap();
 }
+
+/// A task claimed from `review` by the dead job goes back to `review` when
+/// the job over its broken lease fails too, assigned, as it would after the
+/// lease's expiry: the dispatch takes the dead job's origin, not the
+/// `in_progress` it read, as the state to give the task back to.
+#[tokio::test]
+async fn a_failed_job_over_a_broken_lease_returns_a_review_task_to_review() {
+    let s = setup().await;
+    s.svc
+        .claim_task(&s.admin, "WEB-1", None, None)
+        .await
+        .unwrap();
+    s.svc
+        .release_task(
+            &s.admin,
+            "WEB-1",
+            Some(autobahn_server::model::TaskState::Review),
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let dead = "6b000001-77-1-deadbeef";
+    stage_dead_lease(&s, dead).await;
+
+    let bad = script(&s, "bad.sh", "echo 'compiler exploded'\nexit 3");
+    let d = dispatcher(&s, vec![("pi-local", worker(&bad))]);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    let t = s.svc.resolve_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(t.state, "review");
+    assert!(t.assignee.is_some(), "{t:?}");
+    assert_eq!(t.lease_holder, None);
+}
