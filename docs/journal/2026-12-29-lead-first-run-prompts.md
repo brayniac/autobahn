@@ -126,11 +126,34 @@ once and its test failed:
 `a_session_that_never_claims_the_lease_is_killed_as_died_after_3_minutes`
 is the control: a screen with no dialog is one death, as before.
 
-Not shown: a real unattended launch on the MacBook after this change, and
-the prompts a profile meets after a real `claude auth login` (the
-throwaway profile never had a real login).
+Not shown: the prompts a profile meets after a real `claude auth login`
+(the throwaway profile never had a real login).
+
+## Checked on the MacBook 2026-12-29 (AB-3737)
+
+The lead profile `/Users/brian/.claude-brian`, which has a real login.
+The client service was started 2026-12-28 17:34:39 PST from a binary
+built five minutes after 7e72d591 merged.
+
+- `autobahn-client leads check` printed, for each of the two projects
+  the machine leads, `first-run prompts: ok (hasCompletedOnboarding,
+  claudeInChromeDefaultEnabled settled in
+  /Users/brian/.claude-brian/.claude.json)`.
+- `leads list` showed one project at 4 of 6 launches for the day, the
+  previous session `ended clean` at 07:21Z, and a session the service
+  started at 08:04:32Z. At 08:09Z, past the 3-minute claim deadline, that
+  session was alive and its screen showed it calling tools, with no
+  dialog.
+- Not shown: seeding on a profile with a real login. The keys were
+  already settled when checked, and `ok` does not say whether the client
+  seeded them or the owner answered the dialogs. `leads check` never
+  seeds and never prints `seeded`; only the leads loop's preflight seeds,
+  and it reports `<KEY>: seeded ...`.
 
 ## Left to do
 
-- Confirm on the MacBook's lead profile: `leads check` shows the
-  first-run keys seeded, and the next lead launches with no dialog.
+- Seeding on a profile with a real login is unobserved. The first launch
+  on a new lead profile on macOS shows it: the leads loop's line for that
+  round reads `<KEY>: seeded hasCompletedOnboarding = true,
+  claudeInChromeDefaultEnabled = false in <profile>/.claude.json`
+  (`leads/mod.rs`, the `State::Seeded` branch).

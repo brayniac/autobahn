@@ -7,8 +7,9 @@
 //! (`billing = "local"`). Strictly the same entry, not the same vendor. An
 //! unattended lead (`AUTOBAHN_LEAD_UNATTENDED=1` in the dispatching
 //! process's environment) is refused any other worker; any other caller
-//! gets a warning on the job and the job runs, the shape of the budget's
-//! warning (AB-2514).
+//! gets a warning on the job when the worker is on none of the `[leads]`
+//! subscriptions (any of which a lead may be launched under, AB-3041), and
+//! the job runs, the shape of the budget's warning (AB-2514).
 
 use crate::config::{Billing, Config, WorkerConfig};
 
@@ -35,9 +36,11 @@ pub enum Scope {
 
 /// The rule for a dispatch of `worker` (`w`) by a process whose
 /// environment is `env`. An unattended lead's subscription is the one its
-/// launch put in [`LEAD_SUBSCRIPTION_ENV`]; any other caller's is `[leads]
-/// subscription`, and with none set it gets no warning, because there is no
-/// subscription to call its own.
+/// launch put in [`LEAD_SUBSCRIPTION_ENV`]. Any other caller's are the
+/// `[leads]` subscriptions — `subscriptions`, else `subscription` — since
+/// the launch may route a lead to any of them (AB-3041): it is warned when
+/// the worker is on none of them, and with none set it gets no warning,
+/// because there is no subscription to call its own.
 pub fn check(cfg: &Config, env: &[(String, String)], worker: &str, w: &WorkerConfig) -> Scope {
     let get = |k: &str| {
         env.iter()
@@ -46,15 +49,20 @@ pub fn check(cfg: &Config, env: &[(String, String)], worker: &str, w: &WorkerCon
             .filter(|v| !v.is_empty())
     };
     let unattended = get(LEAD_UNATTENDED_ENV) == Some("1");
-    let lead_sub = if unattended {
-        get(LEAD_SUBSCRIPTION_ENV)
+    let lead_subs: Vec<&str> = if unattended {
+        get(LEAD_SUBSCRIPTION_ENV).into_iter().collect()
     } else {
-        match cfg.leads.subscription.as_deref() {
-            Some(s) => Some(s),
-            None => return Scope::Allowed,
+        let subs: Vec<&str> = if cfg.leads.subscriptions.is_empty() {
+            cfg.leads.subscription.as_deref().into_iter().collect()
+        } else {
+            cfg.leads.subscriptions.iter().map(String::as_str).collect()
+        };
+        if subs.is_empty() {
+            return Scope::Allowed;
         }
+        subs
     };
-    let Some(why) = off_subscription(worker, w, lead_sub) else {
+    let Some(why) = off_subscription(worker, w, &lead_subs) else {
         return Scope::Allowed;
     };
     if unattended {
@@ -71,12 +79,13 @@ pub fn check(cfg: &Config, env: &[(String, String)], worker: &str, w: &WorkerCon
     }
 }
 
-/// Why `w` is neither on `lead_sub` nor local, or `None` when it is one of
-/// them.
-fn off_subscription(worker: &str, w: &WorkerConfig, lead_sub: Option<&str>) -> Option<String> {
-    let lead = match lead_sub {
-        Some(s) => format!("the lead's subscription is {s:?}"),
-        None => "the lead was launched under no subscription ([leads] subscription unset)".into(),
+/// Why `w` is neither on one of `lead_subs` nor local, or `None` when it
+/// is.
+fn off_subscription(worker: &str, w: &WorkerConfig, lead_subs: &[&str]) -> Option<String> {
+    let lead = match lead_subs {
+        [] => "the lead was launched under no subscription ([leads] subscription unset)".into(),
+        [s] => format!("the lead's subscription is {s:?}"),
+        subs => format!("the lead's subscription is one of {subs:?}"),
     };
     match w.billing {
         Billing::Local => None,
@@ -84,7 +93,7 @@ fn off_subscription(worker: &str, w: &WorkerConfig, lead_sub: Option<&str>) -> O
             "worker {worker} bills per token (API), not a subscription, and is not local; {lead}"
         )),
         Billing::Subscription => match w.subscription.as_deref() {
-            Some(ws) if Some(ws) == lead_sub => None,
+            Some(ws) if lead_subs.contains(&ws) => None,
             Some(ws) => Some(format!(
                 "worker {worker} bills subscription {ws:?}, and {lead}"
             )),
@@ -167,5 +176,34 @@ mod tests {
         // An unattended value other than 1 is not an unattended lead.
         let e = env(&[("AUTOBAHN_LEAD_UNATTENDED", "0")]);
         assert!(matches!(check(&cfg, &e, "b", &b), Scope::Warn(_)));
+    }
+
+    /// AB-3041: under `[leads] subscriptions` a lead may be launched under
+    /// any of them, so another caller is warned only for a worker on none.
+    #[test]
+    fn another_caller_is_warned_against_every_listed_subscription() {
+        let mut cfg = Config::default();
+        cfg.leads.subscriptions = vec!["a".into(), "b".into()];
+        let a = worker(Billing::Subscription, Some("a"));
+        let b = worker(Billing::Subscription, Some("b"));
+        let c = worker(Billing::Subscription, Some("c"));
+        assert_eq!(check(&cfg, &[], "a", &a), Scope::Allowed);
+        assert_eq!(check(&cfg, &[], "b", &b), Scope::Allowed);
+        let Scope::Warn(m) = check(&cfg, &[], "c", &c) else {
+            panic!()
+        };
+        assert!(
+            m.contains("\"c\"") && m.contains("one of [\"a\", \"b\"]") && m.contains("runs anyway"),
+            "{m}"
+        );
+        let api = worker(Billing::Api, None);
+        assert!(matches!(check(&cfg, &[], "api", &api), Scope::Warn(_)));
+        // An unattended lead is still held to the one it was launched
+        // under.
+        let lead = env(&[
+            ("AUTOBAHN_LEAD_UNATTENDED", "1"),
+            (LEAD_SUBSCRIPTION_ENV, "a"),
+        ]);
+        assert!(matches!(check(&cfg, &lead, "b", &b), Scope::Refuse(_)));
     }
 }

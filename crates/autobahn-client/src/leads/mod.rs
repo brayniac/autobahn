@@ -394,6 +394,186 @@ pub(crate) fn set_budget_notice(
     }
 }
 
+/// The launch routing's choice for one vendor (AB-3041).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Route {
+    /// No `[leads]` subscription is configured (neither `subscription` nor
+    /// `subscriptions`): the lead is launched under none, as before
+    /// AB-2514.
+    None,
+    /// Launch under this subscription.
+    Chosen(Chosen),
+    /// Every candidate is spent or unknown: no launch, with this message.
+    Over(String),
+    /// `[leads]` subscriptions are configured but none applies to the
+    /// command's vendor: no launch, with this message, which is also a
+    /// notice, since no budget notice names it.
+    Unserved(String),
+}
+
+/// The subscription a launch runs under and why it was chosen.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Chosen {
+    pub(crate) name: String,
+    /// The subscription's `profile`, as configured (`~/` unexpanded).
+    profile: Option<PathBuf>,
+    /// The variable the launch sets to the profile.
+    profile_env: Option<String>,
+    /// The routing's reason, logged with the launch and recorded on the
+    /// session.
+    pub(crate) reason: String,
+}
+
+/// The vendor of a lead command, as subscriptions name it: `"claude"` for
+/// the claude CLI, the program's name otherwise (`"agy"`, `"pi"`).
+pub(crate) fn vendor_of(command: &[String]) -> String {
+    match preflight::Cli::of(command) {
+        preflight::Cli::Claude => crate::config::DEFAULT_VENDOR.to_string(),
+        preflight::Cli::Other(name) => name,
+    }
+}
+
+/// One `[leads]` subscription's standing this round, for [`route_for`].
+pub(crate) struct LeadPool<'a> {
+    name: String,
+    sub: &'a crate::config::SubscriptionConfig,
+    standing: crate::budget::Standing,
+    /// It applies to every lead command, whatever its vendor: the singular
+    /// `[leads] subscription` (as before AB-3041), or an entry of the list
+    /// with no explicit `vendor`.
+    any_vendor: bool,
+}
+
+/// Which of the `[leads]` subscriptions a launch of a `vendor` command runs
+/// under now (AB-3041): [`crate::pools::choose`] over the standings of
+/// those whose explicit `vendor` is the command's, and those that apply to
+/// every command ([`LeadPool::any_vendor`]) — an open burn window first,
+/// then the soonest reset; a spent or unknown one falls through. A
+/// subscription of another explicit vendor never enters, so its spent
+/// quota never pauses this lead.
+pub(crate) fn route_for(standings: &[LeadPool<'_>], vendor: &str) -> Route {
+    let candidates: Vec<&LeadPool<'_>> = standings
+        .iter()
+        .filter(|p| p.any_vendor || p.sub.vendor.as_deref() == Some(vendor))
+        .collect();
+    if candidates.is_empty() {
+        // With `[leads]` subscriptions configured, a command none of them
+        // applies to is not ungated: it would launch with no budget and no
+        // message. Only a config with neither key launches under none.
+        if standings.is_empty() {
+            return Route::None;
+        }
+        let names: Vec<String> = standings
+            .iter()
+            .map(|p| match p.sub.vendor.as_deref() {
+                Some(v) => format!("{} (vendor {v})", p.name),
+                None => p.name.clone(),
+            })
+            .collect();
+        return Route::Unserved(format!(
+            "no [leads] subscription applies to a lead command of vendor {vendor:?} ({}); set \
+             a subscription's vendor to {vendor:?} or leave its vendor out",
+            names.join(", ")
+        ));
+    }
+    let pools: Vec<crate::pools::Pool> = candidates
+        .iter()
+        .map(|p| crate::pools::Pool::of_standing(&p.name, &p.standing))
+        .collect();
+    match crate::pools::choose(&pools) {
+        Ok(c) => {
+            let LeadPool { name, sub, .. } = candidates[c.index];
+            Route::Chosen(Chosen {
+                name: name.clone(),
+                profile: sub.profile.clone(),
+                profile_env: sub.profile_env().map(String::from),
+                reason: c.reason,
+            })
+        }
+        Err(why) => Route::Over(why),
+    }
+}
+
+/// The `[leads]` subscriptions' standings at `now`, in the owner's order,
+/// for [`route_for`].
+pub(crate) async fn lead_pools<'a>(
+    cfg: &'a Config,
+    budget: &crate::budget::Budget,
+    now: i64,
+) -> Vec<LeadPool<'a>> {
+    let singular = cfg.leads.subscriptions.is_empty();
+    let mut out = Vec::new();
+    for (name, sub) in cfg.lead_subscriptions() {
+        out.push(LeadPool {
+            name: name.to_string(),
+            sub,
+            standing: budget.standing(name, sub, now).await,
+            any_vendor: singular || sub.vendor.is_none(),
+        });
+    }
+    out
+}
+
+/// The login a launch under `chosen` runs: that subscription's own, else
+/// the primary's (`logins` is never empty).
+pub(crate) fn login_for<'a>(logins: &'a [Login], chosen: Option<&Chosen>) -> &'a Login {
+    chosen
+        .and_then(|c| logins.iter().find(|l| l.sub.as_deref() == Some(&c.name)))
+        .unwrap_or(&logins[0])
+}
+
+/// One lead login the launch preflight checks (AB-3041).
+#[derive(Debug, Clone)]
+pub(crate) struct Login {
+    /// The `[leads]` subscription whose login it is; `None` for the
+    /// service's own login when no claude subscription is listed.
+    pub(crate) sub: Option<String>,
+    /// The service's environment with the subscription's profile as its
+    /// `CLAUDE_CONFIG_DIR`, when it sets one.
+    pub(crate) env: preflight::LeadEnv,
+    pub(crate) check: preflight::Check,
+}
+
+/// The logins lead launches may run (AB-3041), each checked in its own
+/// profile with its own credentials file: every claude subscription of
+/// [`Config::lead_subscriptions`] in order, else the service's own login.
+/// The first is the primary's.
+pub(crate) fn lead_logins(cfg: &Config, env: &preflight::LeadEnv, now: i64) -> Vec<Login> {
+    let warn_ms = cfg.leads.credentials_warn().as_millis() as i64;
+    let login = |sub: Option<(&str, &crate::config::SubscriptionConfig)>| {
+        let mut e = env.clone();
+        if let Some(p) = sub.and_then(|(_, s)| s.profile.as_deref()) {
+            e.config_dir = Some(expand_home(p, env.home.as_deref()));
+        }
+        let configured = sub.and_then(|(_, s)| s.credentials_file());
+        let path = e.credentials(configured.as_deref());
+        let check = preflight::credentials(&e, path.as_deref(), now, warn_ms);
+        Login {
+            sub: sub.map(|(n, _)| n.to_string()),
+            env: e,
+            check,
+        }
+    };
+    let mut out: Vec<Login> = cfg
+        .lead_subscriptions()
+        .into_iter()
+        .filter(|(_, s)| s.vendor() == crate::config::DEFAULT_VENDOR)
+        .map(|s| login(Some(s)))
+        .collect();
+    if out.is_empty() {
+        out.push(login(None));
+    }
+    out
+}
+
+/// `p` with a leading `~/` expanded against `home`.
+fn expand_home(p: &Path, home: Option<&Path>) -> PathBuf {
+    match (p.strip_prefix("~"), home) {
+        (Ok(rest), Some(h)) => h.join(rest),
+        _ => p.to_path_buf(),
+    }
+}
+
 /// Remove the scrollback logs older than `retention` (the job-directory
 /// sweep's retention). Returns how many were removed.
 pub fn sweep_logs(state_dir: &Path, retention: Duration) -> usize {
@@ -585,26 +765,22 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
 
         self.register(cfg, now).await;
 
-        // The automatic-work budget (AB-2514): at or past the automatic
-        // share of the subscription's weekly quota, no launch. A running
-        // lead is never wound down for it; the idle rule ends it. An
-        // unknown budget launches nothing either (AB-3693): a lead
-        // launched here is unattended, and failing open would leave the
-        // share unenforced for as long as the usage cannot be read.
-        let over_budget = match cfg.lead_subscription() {
-            None => None,
-            Some((name, sub)) => {
-                let standing = self.budget.standing(name, sub, now).await;
-                record_budget(&self.state_dir, name, &standing, now);
-                match standing {
-                    crate::budget::Standing::Over { message, .. } => Some(message),
-                    crate::budget::Standing::Unknown { message } => {
-                        Some(format!("{message}; {UNKNOWN_RULE}"))
-                    }
-                    _ => None,
-                }
-            }
-        };
+        // The automatic-work budget (AB-2514): at or past the allowance of
+        // every `[leads]` subscription that applies to the lead command
+        // (those of its vendor and those with no vendor), or with none
+        // that applies, no launch. A running lead is never wound down for
+        // it; the idle rule ends it. An unknown budget launches nothing
+        // either (AB-3693): a lead launched here is unattended, and failing
+        // open would leave the share unenforced for as long as the usage
+        // cannot be read.
+        // With several subscriptions, the launch runs under the one whose
+        // window resets soonest, preferring an open burn window; a spent
+        // one falls through (AB-3041, [`route_for`]).
+        let standings = lead_pools(cfg, &self.budget, now).await;
+        for p in &standings {
+            record_budget(&self.state_dir, &p.name, &p.standing, now);
+        }
+        let mut routes: HashMap<String, Route> = HashMap::new();
 
         // Demand: each enabled project, and each project with a session on
         // record (to classify its end), listed or not.
@@ -683,7 +859,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             }
         }
         let mut running = (recorded.len() + unknown.len()) as u32;
-        let creds = self
+        let logins = self
             .credentials_preflight(cfg, &enabled, now, &mut did)
             .await;
         for (k, p) in &enabled {
@@ -710,13 +886,38 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 now,
             );
             let refused = refusal.clone().or(unsandboxed);
+            // The launch routing (AB-3041): which subscription the launch
+            // would run under, among those of this project's vendor and
+            // those with no vendor. Per vendor, so one vendor's spent quota
+            // never pauses another's leads.
+            let vendor = vendor_of(&p.command);
+            let route = routes
+                .entry(vendor.clone())
+                .or_insert_with(|| route_for(&standings, &vendor))
+                .clone();
+            let (chosen, over_budget) = match &route {
+                Route::None => (None, None),
+                Route::Chosen(c) => (Some(c.clone()), None),
+                Route::Over(why) | Route::Unserved(why) => (None, Some(why.clone())),
+            };
+            let unserved = match &route {
+                Route::Unserved(why) => Some(why.as_str()),
+                _ => None,
+            };
+            set_notice(&self.state_dir, k, "lead-route", unserved, now);
             // The launch preflight (AB-3647, AB-3709): seeds the repo's trust
             // record and the first-run answers, and finds what would stop
             // the lead at a prompt. A failure is
-            // a wait, never a launch, so never a death.
-            let blocked = match (&self.preflight, &creds) {
-                (Some(env), Some(creds)) => {
-                    let o = preflight::evaluate(p, env, creds, true);
+            // a wait, never a launch, so never a death. A launch routed to
+            // a subscription with its own profile (AB-3041) is checked and
+            // seeded in that profile, since that is the login it runs.
+            let blocked = match &logins {
+                Some(logins) => {
+                    // The chosen subscription's own login, checked in its
+                    // own profile with its own credentials file, whatever
+                    // the service's environment is; else the primary's.
+                    let login = login_for(logins, chosen.as_ref());
+                    let o = preflight::evaluate(p, &login.env, &login.check, true);
                     for c in [&o.trust, &o.first_run] {
                         if c.state == preflight::State::Seeded {
                             did.push(format!("{k}: {}", c.detail));
@@ -758,8 +959,10 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             });
             match v {
                 Verdict::Launch => {
-                    let sub = cfg.lead_subscription().map(|(n, _)| n);
-                    if self.launch(k, p, sub, last.as_ref(), now, &mut did).await {
+                    if self
+                        .launch(k, p, chosen.as_ref(), last.as_ref(), now, &mut did)
+                        .await
+                    {
                         running += 1;
                     }
                 }
@@ -785,33 +988,67 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         enabled: &[(String, &LeadProject)],
         now: i64,
         did: &mut Vec<String>,
-    ) -> Option<preflight::Check> {
+    ) -> Option<Vec<Login>> {
         let env = self.preflight.clone()?;
-        let warn_ms = cfg.leads.credentials_warn().as_millis() as i64;
-        let configured = cfg
-            .lead_subscription()
-            .and_then(|(_, s)| s.credentials.clone());
-        let path = env.credentials(configured.as_deref());
-        let c = preflight::credentials(&env, path.as_deref(), now, warn_ms);
+        let logins = lead_logins(cfg, &env, now);
         // The task goes in the first project led with claude.
         let Some(project) = enabled
             .iter()
             .find(|(_, p)| preflight::Cli::of(&p.command) == preflight::Cli::Claude)
             .map(|(k, _)| k.clone())
         else {
-            return Some(c);
+            return Some(logins);
         };
-        let kind = match c.state {
-            preflight::State::Fail => Some("expired"),
-            preflight::State::Warn => Some("expiring"),
-            _ => None,
+        // Each login is named in the text (AB-3041): the subscription,
+        // and the check's own detail names its profile.
+        let detail_of = |state: preflight::State| -> Vec<String> {
+            logins
+                .iter()
+                .filter(|l| l.check.state == state)
+                .map(|l| match &l.sub {
+                    Some(n) => format!("subscription {n}'s login: {}", l.check.detail),
+                    None => l.check.detail.clone(),
+                })
+                .collect()
         };
+        let expired = detail_of(preflight::State::Fail);
+        let expiring = detail_of(preflight::State::Warn);
+        let kind = if !expired.is_empty() {
+            Some("expired")
+        } else if !expiring.is_empty() {
+            Some("expiring")
+        } else {
+            None
+        };
+        let named = |state: preflight::State| -> String {
+            let names: Vec<&str> = logins
+                .iter()
+                .filter(|l| l.check.state == state)
+                .filter_map(|l| l.sub.as_deref())
+                .collect();
+            match names.as_slice() {
+                [] => "the lead login".into(),
+                [n] => format!("the lead login of subscription {n}"),
+                ns => format!("the lead logins of subscriptions {}", ns.join(", ")),
+            }
+        };
+        let expired_text = expired.join("; ");
+        let expiring_text = expiring.join("; ");
+        // An expired login stops only the launches routed to it; with every
+        // login expired, none launches.
+        let all_expired = expired.len() == logins.len();
         set_notice(
             &self.state_dir,
             "",
             "credentials",
             (kind == Some("expired"))
-                .then(|| format!("no lead is launched: {}", c.detail))
+                .then(|| {
+                    if all_expired {
+                        format!("no lead is launched: {expired_text}")
+                    } else {
+                        format!("no lead is launched under an expired login: {expired_text}")
+                    }
+                })
                 .as_deref(),
             now,
         );
@@ -819,9 +1056,21 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             &self.state_dir,
             "",
             "credentials-expiring",
-            (kind == Some("expiring")).then_some(c.detail.as_str()),
+            (!expiring.is_empty()).then_some(expiring_text.as_str()),
             now,
         );
+        let c = preflight::Check {
+            state: if kind == Some("expired") {
+                preflight::State::Fail
+            } else {
+                preflight::State::Warn
+            },
+            detail: if kind == Some("expired") {
+                expired_text.clone()
+            } else {
+                expiring_text.clone()
+            },
+        };
         let held = state::credentials_task(&self.state_dir);
         if let Some(t) = &held
             && Some(t.kind.as_str()) != kind
@@ -836,26 +1085,35 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                         "leads: closing the credentials task {} failed: {e:#}",
                         t.task
                     );
-                    return Some(c);
+                    return Some(logins);
                 }
             }
         }
         let Some(kind) = kind else {
-            return Some(c);
+            return Some(logins);
         };
         if state::credentials_task(&self.state_dir).is_some() {
-            return Some(c);
+            return Some(logins);
         }
         let title = if kind == "expired" {
+            let who = named(preflight::State::Fail);
+            let verb = if who.starts_with("the lead logins") {
+                "need"
+            } else {
+                "needs"
+            };
             format!(
-                "automatic leads on {}: the lead login needs signing in",
+                "automatic leads on {}: {who} {verb} signing in",
                 self.display
             )
         } else {
-            format!(
-                "automatic leads on {}: the lead login expires soon",
-                self.display
-            )
+            let who = named(preflight::State::Warn);
+            let verb = if who.starts_with("the lead logins") {
+                "expire"
+            } else {
+                "expires"
+            };
+            format!("automatic leads on {}: {who} {verb} soon", self.display)
         };
         let body = format!(
             "The autobahn-client service on {} (client {}) checked the lead login before a \
@@ -884,7 +1142,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             }
             Err(e) => tracing::warn!("leads: opening the credentials task failed: {e:#}"),
         }
-        Some(c)
+        Some(logins)
     }
 
     async fn register(&mut self, cfg: &Config, now: i64) {
@@ -992,6 +1250,12 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             "detail": format!("`autobahn-client leads reset {key}` on the machine undoes it.")});
         // AB-3709: a lead stopped at a dialog the preflight does not know is
         // asked about at once, not after three deaths.
+        // The login the dead session ran (AB-3041): its recorded profile,
+        // else whatever the service's own environment gives the CLI.
+        let login = match &pd.deaths().profile {
+            Some(p) => format!("the lead's login (CLAUDE_CONFIG_DIR={})", p.display()),
+            None => "the lead's login (the service's CLAUDE_CONFIG_DIR, else ~/.claude)".into(),
+        };
         let (title, body, q) = if pd.deaths().at_prompt {
             let title =
                 format!("automatic lead for {key} stopped at a prompt the preflight does not know");
@@ -999,10 +1263,9 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 "The autobahn-client service on {} (client {}) launched an automatic lead for \
                  {key} that sat at an interactive prompt of its CLI until the launch timeout \
                  killed it. A relaunch would stop at it again, so the client stopped launching. \
-                 Answer the prompt once by hand, in the lead's login (the service's \
-                 CLAUDE_CONFIG_DIR, else ~/.claude), and add its config key to the launch \
-                 preflight (docs/design.md, \"First-run prompts\"). The scrollback logs are in {} \
-                 on that machine.",
+                 Answer the prompt once by hand, in {login}, and add its config key to the \
+                 launch preflight (docs/design.md, \"First-run prompts\"). The scrollback logs \
+                 are in {} on that machine.",
                 self.display,
                 self.client,
                 pd.dir.display()
@@ -1011,8 +1274,8 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 question: format!(
                     "The automatic lead for {key} on {} stopped at an interactive prompt the \
                      launch preflight does not know (the screen is below), so the client stopped \
-                     launching it. Once the prompt is answered by hand in the lead's login, reset \
-                     and retry, or disable automatic leads for {key} on this client?",
+                     launching it. Once the prompt is answered by hand in {login}, reset and \
+                     retry, or disable automatic leads for {key} on this client?",
                     self.display
                 ),
                 context,
@@ -1524,8 +1787,13 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             });
             did.push(format!("{key}: session {} ended clean", cur.session));
         } else {
-            // The usage the dead session did not record, and its lease.
-            if let Err(e) = self.server.record_usage(key, &cur.session).await {
+            // The usage the dead session did not record (in the profile it
+            // ran under, AB-3041), and its lease.
+            if let Err(e) = self
+                .server
+                .record_usage(key, &cur.session, cur.profile.as_deref())
+                .await
+            {
                 tracing::info!("leads {key}: recording the dead session's usage: {e:#}");
             }
             if d.lead_lease
@@ -1540,6 +1808,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             // A prompt the preflight does not know goes to the owner now:
             // a relaunch would stop at it again.
             deaths.at_prompt = ended.prompt;
+            deaths.profile = cur.profile.clone();
             if ended.prompt {
                 deaths.count = deaths.count.max(MAX_DEATHS);
             }
@@ -1571,7 +1840,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         &mut self,
         key: &str,
         p: &LeadProject,
-        subscription: Option<&str>,
+        chosen: Option<&Chosen>,
         last: Option<&LastEnd>,
         now: i64,
         did: &mut Vec<String>,
@@ -1584,12 +1853,33 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             tracing::warn!("leads {key}: the launch reservation was refused: {e:#}");
             return false;
         }
+        // The login the launch runs: the chosen subscription's profile
+        // (AB-3041), else the one the preflight checked, whatever the tmux
+        // server's own environment says.
+        let home = self.preflight.as_ref().and_then(|e| e.home.clone());
+        let profile =
+            match chosen.and_then(|c| Some((c.profile.as_deref()?, c.profile_env.as_deref()?))) {
+                Some((p, var)) => Some((
+                    var.to_string(),
+                    expand_home(p, home.as_deref()).display().to_string(),
+                )),
+                None => self
+                    .preflight
+                    .as_ref()
+                    .and_then(|e| e.config_dir.as_ref())
+                    .map(|d| ("CLAUDE_CONFIG_DIR".to_string(), d.display().to_string())),
+            };
         let cur = Current {
             session: session.clone(),
             started_ms: now,
             argv: argv.clone(),
             client: self.client.clone(),
-            subscription: subscription.map(String::from),
+            subscription: chosen.map(|c| c.name.clone()),
+            subscription_reason: chosen.map(|c| c.reason.clone()),
+            profile: profile
+                .as_ref()
+                .filter(|(var, _)| var == crate::config::CLAUDE_PROFILE_ENV)
+                .map(|(_, dir)| PathBuf::from(dir)),
             converted: false,
             wind_down: None,
             exit_sent_ms: None,
@@ -1614,20 +1904,13 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 // Empty when launched under no subscription.
                 (
                     crate::dispatch::scope::LEAD_SUBSCRIPTION_ENV.into(),
-                    subscription.unwrap_or_default().into(),
+                    chosen.map(|c| c.name.clone()).unwrap_or_default(),
                 ),
             ]
             .into_iter()
             // No update prompt at launch (AB-3647).
             .chain(preflight::launch_env(&preflight::Cli::of(&p.command)))
-            // The login the preflight checked, whatever the tmux server's
-            // own environment says.
-            .chain(
-                self.preflight
-                    .as_ref()
-                    .and_then(|e| e.config_dir.as_ref())
-                    .map(|d| ("CLAUDE_CONFIG_DIR".into(), d.display().to_string())),
-            )
+            .chain(profile)
             .collect(),
             argv,
         };
@@ -1635,7 +1918,13 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         match self.mux.launch(&l) {
             Ok(()) => {
                 set_notice(&self.state_dir, key, "launch", None, now);
-                did.push(format!("{key}: launched session {session}"));
+                did.push(match chosen {
+                    Some(c) => format!(
+                        "{key}: launched session {session} under subscription {} ({})",
+                        c.name, c.reason
+                    ),
+                    None => format!("{key}: launched session {session}"),
+                });
                 true
             }
             Err(e) => {
