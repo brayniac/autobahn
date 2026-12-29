@@ -18,9 +18,10 @@
 //!   section names a task that is `ready`, not proposed, held by no one and
 //!   in no running attempt group.
 //! - `ready_aged`: a task that is `ready`, not proposed, held by no one and
-//!   in no running attempt group, last updated at least the caller's
-//!   `ready_aged_minutes` ago; only when the caller passes that threshold
-//!   (AB-3694). Work filed outside a lead session is otherwise never
+//!   in no running attempt group, not labelled `needs-owner`, last updated
+//!   at least the caller's `ready_aged_minutes` ago; a task also named in
+//!   "Next dispatches" is reported under both kinds; only when the caller
+//!   passes that threshold (AB-3694). Work filed outside a lead session is otherwise never
 //!   demand, and an unattended lead's "Next dispatches" cannot name work
 //!   filed after it suspended.
 //! - `research_flag`: an open research flag, only when the caller asks with
@@ -61,6 +62,7 @@ use super::clients::{Capability, capability, lead_settings};
 use super::leads::{LeadEnd, LeadLease, LeadRelease, normalize_client};
 use super::projects::ProjectRef;
 use super::questions::OwnerQuestion;
+use super::questions::NEEDS_OWNER_LABEL;
 use super::{OPEN_FLAG, Service};
 use crate::error::{Error, Result};
 use crate::model::{Actor, LeadSettings, ts};
@@ -437,8 +439,10 @@ impl Service {
             conn = self.pool.acquire().await?;
         }
 
-        // A task already named in Next dispatches is reported once, as
-        // ready_dispatch.
+        // A task named in Next dispatches is reported under both kinds: the
+        // client filters ready_dispatch against a clean end and ready_aged
+        // against the ended lead's launch, so dropping either would lose a
+        // launch. A task labelled needs-owner waits on the owner, not a lead.
         if let Some(m) = q.ready_aged_minutes {
             let age = i64::from(m) * 60_000;
             let sql = format!(
@@ -446,6 +450,8 @@ impl Service {
                  NULL AS body FROM tasks t JOIN projects p ON p.id = t.project_id \
                  WHERE t.project_id = ?1 AND t.state = 'ready' AND t.proposed = 0 \
                  AND {UNHELD} AND t.updated_at + ?3 <= ?2 \
+                 AND NOT EXISTS (SELECT 1 FROM task_labels l WHERE l.task_id = t.id \
+                     AND l.label = '{NEEDS_OWNER_LABEL}') \
                  AND NOT EXISTS (SELECT 1 FROM attempt_groups g WHERE g.task_id = t.id \
                      AND g.state IN ('open', 'abandoning'))"
             );
@@ -456,12 +462,6 @@ impl Service {
                 .fetch_all(&mut *conn)
                 .await?;
             for r in rows {
-                if reasons
-                    .iter()
-                    .any(|x: &DemandReason| x.kind == "ready_dispatch" && x.task == r.task)
-                {
-                    continue;
-                }
                 reasons.push(reason("ready_aged", r));
             }
         }

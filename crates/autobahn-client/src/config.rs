@@ -427,6 +427,10 @@ pub const DEFAULT_LEAD_START_AFTER_MINUTES: u64 = 10;
 /// task goes untouched before it counts as lead demand, when the project
 /// sets `ready_aged = true`.
 pub const DEFAULT_LEAD_READY_AGED_MINUTES: u32 = 45;
+/// The largest `ready_aged_minutes` the server takes: 30 days. A value
+/// outside 1 to this makes the server refuse every `lead_demand` call for
+/// the project, so the config is refused when loaded instead.
+pub const MAX_LEAD_READY_AGED_MINUTES: u32 = 30 * 24 * 60;
 /// `min_gap_minutes` when unset.
 pub const DEFAULT_LEAD_MIN_GAP_MINUTES: u64 = 30;
 /// `max_sessions_per_day` when unset.
@@ -519,7 +523,8 @@ pub struct LeadProject {
     #[serde(default)]
     pub ready_aged: bool,
     /// The age for `ready_aged`, from the task's last update. Default 45;
-    /// 1 to 43200. Read only with `ready_aged = true`.
+    /// 1 to 43200, else the file is refused. Read only with
+    /// `ready_aged = true`.
     pub ready_aged_minutes: Option<u32>,
     /// The oldest reason must be this old before a launch. Default 10.
     pub start_after_minutes: Option<u64>,
@@ -1433,6 +1438,8 @@ impl Config {
             toml::from_str(text).with_context(|| format!("parsing {}", path.display()))?;
         cfg.check_subscriptions()
             .with_context(|| format!("in {}", path.display()))?;
+        cfg.check_leads()
+            .with_context(|| format!("in {}", path.display()))?;
         #[cfg(unix)]
         if cfg
             .workers
@@ -1645,6 +1652,23 @@ impl Config {
                 bail!(
                     "[leads] subscriptions lists {sub:?}, which has no profile; with more \
                      than one subscription the launch selects the login by profile (AB-3041)"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a `[leads.projects]` value the server would refuse on every
+    /// `lead_demand` call (AB-3694).
+    fn check_leads(&self) -> Result<()> {
+        for (key, p) in &self.leads.projects {
+            if let Some(m) = p
+                .ready_aged_minutes
+                .filter(|m| !(1..=MAX_LEAD_READY_AGED_MINUTES).contains(m))
+            {
+                bail!(
+                    "[leads.projects.{key}] ready_aged_minutes must be 1 to \
+                     {MAX_LEAD_READY_AGED_MINUTES}, not {m}"
                 );
             }
         }
@@ -2632,6 +2656,29 @@ mod tests {
         assert!(
             toml::from_str::<Config>("[leads.projects.AB]\nrepo = \"/x\"\nbogus = 1\n").is_err()
         );
+    }
+
+    #[test]
+    fn ready_aged_minutes_out_of_range_is_refused_on_load() {
+        let parse = |m: u32| {
+            Config::parse(
+                Path::new("client.toml"),
+                &format!(
+                    "[leads.projects.AB]\nrepo = \"/x\"\nready_aged = true\n\
+                     ready_aged_minutes = {m}\n"
+                ),
+            )
+        };
+        for m in [1, 45, MAX_LEAD_READY_AGED_MINUTES] {
+            parse(m).unwrap();
+        }
+        for m in [0, MAX_LEAD_READY_AGED_MINUTES + 1] {
+            let e = format!("{:#}", parse(m).unwrap_err());
+            assert!(
+                e.contains("[leads.projects.AB] ready_aged_minutes must be 1 to 43200"),
+                "{e}"
+            );
+        }
     }
 
     #[test]

@@ -745,7 +745,17 @@ async fn ready_aged_skips_proposed_leased_grouped_and_other_states() {
 }
 
 #[tokio::test]
-async fn ready_aged_does_not_repeat_a_ready_dispatch() {
+async fn ready_aged_skips_a_task_labelled_needs_owner() {
+    let w = world().await;
+    task_with(&w, "waits on the owner", &["needs-owner"]).await;
+    let plain = task(&w, "plain").await;
+    w.clock.advance(60 * MIN);
+    let d = demand_with(&w, &aged(45)).await;
+    assert_eq!(of(&d, "ready_aged"), [(plain, T0 + 45 * MIN)]);
+}
+
+#[tokio::test]
+async fn ready_aged_also_reports_a_ready_dispatch() {
     let w = world().await;
     let named = task(&w, "named").await;
     let other = task(&w, "other").await;
@@ -758,10 +768,15 @@ async fn ready_aged_does_not_repeat_a_ready_dispatch() {
     w.clock.advance(60 * MIN);
     let d = demand_with(&w, &aged(45)).await;
     assert_eq!(of(&d, "ready_dispatch"), [(named.clone(), T0)]);
-    assert_eq!(of(&d, "ready_aged"), [(other.clone(), T0 + 45 * MIN)]);
+    // The client filters the two kinds against different times after a
+    // clean end, so a named task is reported under both.
+    assert_eq!(
+        of(&d, "ready_aged"),
+        [(named.clone(), T0 + 45 * MIN), (other.clone(), T0 + 45 * MIN)]
+    );
     // Kind order: ready_dispatch, then ready_aged.
     let kinds: Vec<&str> = d.reasons.iter().map(|r| r.kind.as_str()).collect();
-    assert_eq!(kinds, ["ready_dispatch", "ready_aged"]);
+    assert_eq!(kinds, ["ready_dispatch", "ready_aged", "ready_aged"]);
 }
 
 // ---- research_flag --------------------------------------------------------
