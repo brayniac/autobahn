@@ -12,14 +12,18 @@ package when that version is new.
   in its own systemd scope, and the user manager's default `OOMPolicy=stop`
   stopped all of it with SIGTERM when the kernel killed a build or test: the
   lead, its MCP client and the job supervisors and workers it had started,
-  logged only as "died (exit status 143)". On Linux with a user systemd the
-  client now starts the lead's command in a scope of its own with
-  `OOMPolicy=continue` (`systemd-run --user --scope`), so only the killed
-  process fails. Without `systemd-run` or the property it launches as before
-  and logs why; macOS is unchanged. A session that does die after an OOM
-  kill in its scope is reported as "killed by the OOM killer, exit status
-  N", in the log and in `leads list`, which now shows the reason for every
-  death. `leads check` says which launch applies.
+  logged only as "died (exit status 143)". On Linux the pane now runs a
+  wrapper that waits for tmux's own scope, checks that `systemd-run --user
+  --scope` works in the tmux server's environment, and runs the lead's
+  command in a scope of its own with `OOMPolicy=continue`, so only the
+  killed process fails. Where it does not work the lead runs as before and
+  the service logs which unit it runs in. On macOS the launch is unchanged.
+  A pane ended by a signal is still classified by its exit status alone. A
+  session that dies of an OOM kill says so ("systemd stopped its scope after
+  an OOM kill in it", "killed by the OOM killer"), and an earlier OOM kill
+  the lead survived is noted after the real reason, in the log and in
+  `leads list`, which now shows the reason for every death. `leads check`
+  says what a launch does.
 - autobahn-client: a job's supervisor no longer reads another actor's
   unrelated event on the claimed task — a lead's `log_progress` or an
   `owner_answer_applied` — as a lease loss (AB-3841). On the first

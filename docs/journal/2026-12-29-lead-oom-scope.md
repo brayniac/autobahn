@@ -48,37 +48,100 @@ v2), 2026-12-29.
   (`crates/autobahn-client/src/service.rs`, `systemd_unit`). Inferred, not
   tested: an OOM kill there stops the service's main process only, and
   `Restart=on-failure` restarts it; its jobs live on. Not changed here.
-- macOS has no systemd: the probe is skipped and nothing changes.
+- tmux 3.5a asks systemd for the pane's `tmux-spawn-*` scope after the
+  fork and does not wait for it (the review of the first attempt, cc64ee0,
+  from tmux's `spawn.c` and `compat/systemd.c`). A `systemd-run --scope` run at
+  once by the pane can start its scope first; tmux's scope then takes the
+  pid back and the lead runs under `OOMPolicy=stop`. The review measured it
+  in 6 of 350 launches, and the first attempt's acceptance test failed 8 of
+  350 runs. A wrapper that waits until its cgroup is no longer the tmux
+  server's, then starts the scope, was in the client's scope in 150 of 150
+  launches (the review's run).
+- The first attempt probed `systemd-run` once in the service's environment,
+  but the pane runs in the tmux server's. With `XDG_RUNTIME_DIR` and
+  `DBUS_SESSION_BUS_ADDRESS` both missing from the server's environment,
+  every lead died at once with status 1 (the review's finding). The probe
+  now runs in the pane.
+- tmux gives a dead pane either `#{pane_dead_status}` or
+  `#{pane_dead_signal}`. Folding the signal into a status (128 + n), as the
+  first attempt did, turned a lead that suspended properly and was then
+  killed into a death with back-off (the review's finding). The signal is
+  now kept apart and used only in the death's reason.
+- Right after `new-session` returns, the pane's pid can still be tmux's
+  fork, before its exec of the wrapper: its cmdline is the server's, and
+  its cgroup the server's or tmux's scope. The first version of
+  `settled_unit` (d5ebd4a) took such a pid as settled and reported
+  `tmux-spawn-*` or no unit for a pane that then reached the client's
+  scope: `every_launch_ends_in_the_clients_scope` failed in 7 of 16 runs of
+  `leads::tmux::tests` with 4 test threads. An instrumented copy of the
+  wrapper had 40 of 40 launches in their own scope, waiting at most one
+  20 ms step. A pid whose cmdline is the server's now counts as starting.
+- In a scope with `continue` the journal logs only "A process of this unit
+  has been killed by the OOM killer", for any victim; "Failed with result
+  'oom-kill'" appears only where systemd stopped the scope. So the first
+  line alone does not say the lead died of it (the review's finding).
+- macOS has no systemd: the pane runs the bare command, as on main.
 
 ## What shipped
 
-- `crates/autobahn-client/src/leads/tmux.rs`: `Tmux::launch` wraps the
-  command as `systemd-run --user --scope --quiet --collect
-  --unit=autobahn-lead-<KEY>-<uuid>.scope --property=OOMPolicy=continue --
-  <command>` (`scope_argv`, `scope_unit`) when `probe_scope` (runs `true`
-  that way, once per `Tmux`) succeeds; otherwise it launches the bare
-  command and logs `fallback_line` once (Linux only). It returns the unit
-  the pane runs in: its own scope, or tmux's, read from the pane pid's
-  cgroup (`unit_of_cgroup`). `Mux::oom_killed` reads `journalctl --user -u
-  <unit>` (`oom_in_journal`). A pane ended by a signal now reads as 128
-  plus the signal (`parse_pane`), where before it had no status.
-- `leads/mod.rs`: `current` records `unit`; a dead pane with a nonzero
-  status, or a vanished session, is checked for an OOM kill, and
-  `death_reason` names it ("killed by the OOM killer, exit status 143").
-  `last_end` keeps the reason; `leads list` prints it; `leads check`
-  reports whether the scope launch applies.
+- `crates/autobahn-client/src/leads/tmux.rs`: on Linux `Tmux::launch` runs
+  `wrapper_argv`: `sh -c WRAPPER autobahn-lead-scope <systemd-run> <unit>
+  <option> <command>`. `WRAPPER` waits (at most 100 x 20 ms) while
+  `/proc/self/cgroup` equals `/proc/$PPID/cgroup` (the tmux server's), runs
+  `systemd-run --user --scope ... --property=OOMPolicy=continue -- true` (under
+  `timeout 10` where it exists), and on success execs the command through
+  `systemd-run --user --scope --quiet --collect --unit=<unit>
+  --property=OOMPolicy=continue`; otherwise it execs the bare command.
+  `extra_option` adds `--expand-environment=no` for systemd 254 and later.
+  `settled_unit` then reads the pane pid's unit until the pid has left tmux's
+  fork, the wrapper and `systemd-run` (at most 15 s), and leaves it out when it
+  is the tmux server's cgroup; a unit other than the client's scope is logged
+  with `fallback_line`. Nothing is cached. `Pane::Dead` carries `status` and
+  `signal`. `Mux::oom` reads `journalctl --user -u <unit>` with a 10 s timeout
+  (`crate::experiment::run_with_timeout`) into `Oom::Killed` or `Oom::Stopped`
+  (`oom_in_journal`).
+- `leads/mod.rs`: `current` records `unit`; `Ended` records `signal`,
+  `vanished` and `oom`. Clean or died is decided from the status as on
+  main. `death_reason` names an OOM death for `Oom::Stopped`, or for
+  `Oom::Killed` with SIGKILL (signal 9 or status 137); for any other end
+  with an OOM kill in the journal it adds "(an earlier OOM kill in its
+  scope)", or for a vanished session "the tmux session vanished after an
+  OOM kill in its scope". `last_end` keeps the reason; `leads list` prints
+  it; `leads check` says what a launch does and whether `systemd-run`
+  works from its own environment.
 - `docs/design.md`, "Lead sessions in tmux", states the behaviour.
 
-Verification: `cargo test --locked -p autobahn-client` (see the commit).
-`leads::tmux::tests::a_lead_scope_outlives_an_oom_kill_of_a_child` is the
-acceptance run: through real tmux and `systemd-run`, with the test adding
-`MemoryMax=100M` in front of the client's options, the pane's command
-survives a child's OOM kill (child 137, pane status 7) and the kill is found
-in the scope's journal. It skips without tmux, python3 or a user systemd.
-Mutation check: with the property changed to `OOMPolicy=stop` the test
-fails with `Dead(Some(143))`, the incident's status.
+Verification, on the development machine: `XDG_RUNTIME_DIR=/run/user/$UID
+cargo test --locked -p autobahn-client`. In `leads::tmux::tests`:
+`a_lead_scope_outlives_an_oom_kill_of_a_child` is the acceptance run:
+through real tmux and `systemd-run`, with the test adding `MemoryMax=200M
+MemorySwapMax=0` in front of the client's options, a child that sets its
+`oom_score_adj` to 1000 and asks for 1 GB is killed (137), the pane's
+command goes on to exit 7, and the scope's journal has `Oom::Killed`.
+Mutation check: with the wrapper's policy changed to `stop` it fails with
+`Dead { status: None, signal: Some(15) }`, the incident.
+`every_launch_ends_in_the_clients_scope` launches 40 panes and checks each
+pid's cgroup half a second later.
+`a_tmux_server_without_a_user_bus_runs_the_bare_command` starts the tmux
+server without `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`; the
+command runs bare and exits 7.
+`without_systemd_or_the_property_the_launch_runs_the_bare_command` uses a
+missing `systemd-run` and one that refuses the property, and checks the log
+line. The scope tests ran 100 times in a row (4,000 race launches); see the
+commit for the count. These tests skip, printing why, where tmux, a user
+systemd or python3 is missing; with `AUTOBAHN_TEST_SYSTEMD=1` a skip
+fails. No CI configuration in this repository sets it, and whether
+rack-ci's hosts have tmux and a user systemd was not checked, so CI may
+skip them.
 
 ## Ruled out
+
+- Trusting the unit the launch asked for: tmux can take the pid back after
+  `systemd-run`'s scope has started (Findings). Reopen if tmux waits for its
+  scope job before running the pane's command.
+- Probing `systemd-run` once in the service and caching it: the service's
+  environment is not the pane's (Findings), and a cached failure outlives
+  its cause.
 
 - `systemctl --user set-property --runtime <scope> OOMPolicy=continue` on
   the running `tmux-spawn-*.scope`: refused, "Cannot set property
@@ -108,5 +171,5 @@ fails with `Dead(Some(143))`, the incident's status.
 - The service unit's `OOMPolicy` (see Findings): reopen if a resumed job's
   OOM kill is seen to restart the service.
 - The kernel can choose the lead CLI itself as the victim. Then the session
-  still dies, now reported as an OOM kill. `OOMScoreAdjust` on the lead's
-  scope could steer the victim to the build; not tried.
+  still dies, now reported as "killed by the OOM killer". `OOMScoreAdjust`
+  on the lead's scope could steer the victim to the build; not tried.

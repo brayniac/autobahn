@@ -113,7 +113,8 @@ impl Tmux {
 
     /// The unit the session's pane runs in once the wrapper is done with
     /// it: `expected` as soon as the pane is in it, else whatever unit the
-    /// pane has when its pid no longer runs the wrapper or `systemd-run`,
+    /// pane has when its pid no longer runs tmux (before its exec), the
+    /// wrapper or `systemd-run`,
     /// or [`SETTLE`] has passed. `None` when the pane is gone, has no unit,
     /// or shares the tmux server's cgroup (that unit's journal is not the
     /// session's).
@@ -124,10 +125,18 @@ impl Tmux {
             .ok()?
             .trim()
             .to_string();
-        let server = self
+        let server_pid = self
             .run(&["display-message", "-p", "-t", &t, "#{pid}"])
             .ok()
-            .and_then(|p| std::fs::read_to_string(format!("/proc/{}/cgroup", p.trim())).ok());
+            .map(|p| p.trim().to_string());
+        let server = server_pid
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(format!("/proc/{p}/cgroup")).ok());
+        // A pane's pid between tmux's fork and its exec of the wrapper
+        // still shows the server's command line.
+        let server_cmdline = server_pid
+            .and_then(|p| std::fs::read(format!("/proc/{p}/cmdline")).ok())
+            .unwrap_or_default();
         let run = self.systemd_run.display().to_string();
         let start = Instant::now();
         let cgroup = loop {
@@ -136,7 +145,8 @@ impl Tmux {
                 return Some(expected.to_string());
             }
             let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-            if !still_starting(&cmdline, &run) || start.elapsed() >= SETTLE {
+            let forked = cmdline.is_empty() || cmdline == server_cmdline;
+            if !(forked || still_starting(&cmdline, &run)) || start.elapsed() >= SETTLE {
                 break cg;
             }
             std::thread::sleep(Duration::from_millis(20));

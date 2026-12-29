@@ -8968,37 +8968,57 @@ session id is `AUTOBAHN_LEAD_SESSION` and its `record_lead_usage`
 renews the lease. After a death the prompt adds "The previous lead session
 died without a handoff at TIME ...".
 
-On Linux with a user systemd, the command runs in a transient scope of its
-own with `OOMPolicy=continue` (AB-3891): `systemd-run --user --scope --quiet
---collect --unit=autobahn-lead-<KEY>-<uuid>.scope
---property=OOMPolicy=continue -- <command>`. tmux puts each pane in a
-`tmux-spawn-*.scope`, and the user manager's `DefaultOOMPolicy` is `stop`,
-so an OOM kill of any process in it (a build, a test, a link step) made
-systemd stop the whole scope with SIGTERM: the lead, its MCP client, and
-the job supervisors and workers that client started, which run in the same
-scope. With `continue` only the kernel's victim dies, and the lead sees a
-failed command. The property cannot be set on a running scope
-(`systemctl --user set-property` refuses `OOMPolicy`), so the command
-starts in a new scope; `systemd-run --scope` execs it, so the pane's exit
-status is the command's. The first launch asks whether this works by
-running `true` that way; when it does not (no `systemd-run`, no user bus,
-a systemd that refuses the property for a scope), the launch runs the bare
-command as before and logs "lead sessions start without a scope of their
-own with OOMPolicy=continue ...: <why>" once. On macOS nothing changes and
-nothing is logged. `leads check` reports which of the two applies. The
+On Linux the pane runs the command through a small `sh` wrapper (AB-3891,
+`WRAPPER` in `leads/tmux.rs`) that puts it in a transient user scope of its
+own, `autobahn-lead-<KEY>-<uuid>.scope`, with `OOMPolicy=continue`. tmux
+puts each pane in a `tmux-spawn-*.scope`, and the user manager's
+`DefaultOOMPolicy` is `stop`: in such a scope an OOM kill of any process (a
+build, a test, a link step) makes systemd stop the whole scope with SIGTERM,
+which takes the lead, its MCP client, and the job supervisors and workers
+that client started, since they run in the same scope. In the client's
+scope only the kernel's victim dies, and the lead sees a failed command.
+
+The wrapper first waits, at most 2 s, until its cgroup is no longer the tmux
+server's: tmux asks systemd for its scope after the fork and does not wait,
+so a scope started at once could lose the pid back to tmux's. It then runs
+`systemd-run --user --scope ... -- true` with the property; this probe runs
+in the pane, so in the tmux server's environment, which is the one the lead
+gets. On success it execs `systemd-run --user --scope --quiet --collect
+--unit=<unit> --property=OOMPolicy=continue -- <command>` (with
+`--expand-environment=no` where `systemd-run` is 254 or later), which execs
+the command: the pane's pid and exit status are the command's. Otherwise
+(no `systemd-run`, no user bus in the tmux server's environment, a systemd
+that refuses the property for a scope, or a probe that takes more than
+10 s) it execs the bare command. The property cannot be set on a running
+scope (`systemctl --user set-property` refuses `OOMPolicy`), which is why
+the command starts in a new one.
+
+After `new-session` the client reads the unit of the pane's pid from
+`/proc/<pid>/cgroup`, waiting (at most 15 s) until the pid no longer
+shows the tmux server's command line (forked, not yet exec'd), the wrapper
+or `systemd-run`, and records it as `current`'s `unit`, unless the
+pane shares the tmux server's cgroup. When it is not the client's scope the
+service logs "lead session <name> runs in <unit>, not in a scope of its own
+with OOMPolicy=continue ...". On macOS the pane runs the bare command,
+nothing is read or logged, and no unit is recorded. `leads check` says what
+a launch does and whether `systemd-run` works from its own environment. The
 owner's systemd configuration and tmux server are not touched.
 
-The launch records the unit the pane runs in (`current`'s `unit`: the
-client's scope, or tmux's `tmux-spawn-*.scope` read from the pane's
-`/proc/<pid>/cgroup` when it fell back). A pane ended by a signal reads
-as 128 plus the signal (SIGTERM: 143). When a session ends with a nonzero
-status or its tmux session is gone, the client reads the unit's journal
-(`journalctl --user -u <unit>`); a line "killed by the OOM killer" or
-"Failed with result 'oom-kill'" makes the death's reason "killed by the
-OOM killer, exit status N" instead of "exit status N". The reason is in
-the death's log line and in `last_end` (`reason`), and `leads list` shows
-it after "died". A session that exits 0 after a child's OOM kill is not an
-OOM death.
+A pane's end is read as its exit status and, apart, the signal that ended
+it (`#{pane_dead_signal}`). Whether a session ended clean depends on the
+status alone (a pane ended by a signal has none), so a lead that suspended
+properly and was then killed ended clean. When a session ends and its unit
+is known, the client reads the unit's journal (`journalctl --user -u
+<unit>`, at most 10 s). The death's reason names an OOM kill only where it
+ended the lead: "systemd stopped its scope after an OOM kill in it, signal
+15" when the journal has "Failed with result 'oom-kill'" (a scope with
+`stop`, such as tmux's), or "killed by the OOM killer, signal 9" when the
+journal has "killed by the OOM killer" and the lead itself was killed with
+SIGKILL (status 137 or signal 9). Otherwise an OOM kill in the unit is
+added after the real reason: "exit status 1 (an earlier OOM kill in its
+scope)", or "...; the tmux session vanished after an OOM kill in its scope".
+The reason is in the death's log line and in `last_end` (`reason`), and
+`leads list` shows it after "died".
 
 Watching a running session, every round:
 
