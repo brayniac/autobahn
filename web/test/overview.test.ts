@@ -173,6 +173,52 @@ describe("Overview", () => {
     );
   });
 
+  it("links a nonzero count to the filtered board, keeps zero as text", () => {
+    const { container } = render(Overview, {
+      data: {
+        ...DATA,
+        projects: [
+          row({
+            key: "WEB",
+            backlog: 3,
+            ready: 0,
+            in_progress: 2,
+            review: 1,
+            blocked: 4,
+            proposed: 5,
+            research_flags: 6,
+            attention: 7,
+          }),
+        ],
+      },
+    });
+    const cells = [...container.querySelectorAll("tbody td.n")];
+    const hrefs = cells.map((c) => c.querySelector("a")?.getAttribute("href"));
+    expect(hrefs.slice(0, 7)).toEqual([
+      "/p/WEB?state=backlog",
+      undefined, // ready is 0: plain text
+      "/p/WEB?state=in_progress",
+      "/p/WEB?state=review",
+      "/p/WEB?state=blocked",
+      "/p/WEB?proposed=true",
+      "/p/WEB?proposed=true",
+    ]);
+    // Attention has no filtered view yet; it stays text.
+    expect(cells[7].querySelector("a")).toBeNull();
+    expect(cells[1].textContent?.trim()).toBe("0");
+  });
+
+  it("collapses the heatmap method prose into a closed details", () => {
+    const { container } = render(Overview, { data: DATA });
+    const details = container.querySelector("details.method")!;
+    expect(details).not.toBeNull();
+    expect(details.hasAttribute("open")).toBe(false);
+    expect(details.querySelector("summary")?.textContent).toBe(
+      "How these numbers are counted",
+    );
+    expect(details.textContent).toContain("Each square is one UTC day");
+  });
+
   it("renders names as text and wraps the table in a scroll box", () => {
     const { container } = render(Overview, { data: DATA });
     expect(container.querySelector("tbody u")).toBeNull();

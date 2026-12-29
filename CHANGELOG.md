@@ -7,6 +7,15 @@ package when that version is new.
 
 ## Unreleased
 
+- Web UI: first slice of the AB-3999 redesign (`docs/web-ui-redesign.md`;
+  audit in `docs/web-ui-audit.md`, taken against the committed
+  `seed_ui_fixture` example). The task page shows every time as a relative
+  age ("3 d ago", "in 20 min") with the RFC 3339 instant in the title
+  attribute, and attempt durations humanized ("32 min", not "1920s"). The
+  overview's per-state, proposed and research-flag counts link to the
+  board filtered to exactly those tasks (`?state=`, `?proposed=true`); a
+  zero stays text. The overview's heatmap and cost method paragraphs
+  collapse into a closed "How these numbers are counted" details element.
 - autobahn-client: a scope-refused interrupted-repeat group dispatch no
   longer erases the group's `stopped` marker (AB-3772). A repeated
   `dispatch(task, workers, ...)` with identical arguments cleared the stop

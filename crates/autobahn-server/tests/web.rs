@@ -804,7 +804,8 @@ async fn task_page_renders_markdown_and_escapes_raw_html() {
         "pi-local",
         "pi (m1)",
         "succeeded",
-        "61s",
+        // 61_000 ms, humanized (layout rule L5, docs/web-ui-redesign.md).
+        "1 min",
         "<strong>reject</strong> by bob",
         // askama escapes `<` as `&#60;`.
         "the form still &#60;b&#62;fails&#60;/b&#62;",

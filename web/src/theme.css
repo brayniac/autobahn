@@ -473,6 +473,16 @@ section {
   stroke: var(--text);
   stroke-width: 1;
 }
+/* Method prose (how a page's numbers are counted) collapses behind a
+   summary line; layout rule L3 in docs/web-ui-redesign.md. */
+details.method {
+  margin: var(--space-4) 0;
+}
+details.method summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: var(--font-s);
+}
 .subnav {
   display: flex;
   flex-wrap: wrap;

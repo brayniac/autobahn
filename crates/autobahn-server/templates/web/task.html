@@ -11,11 +11,11 @@
 </p>
 <div class="scroll-x">
 <table>
-<tr><th>Created by</th><td>{{ task.created_by }}{% if held_creator %} <span class="tag held">held</span>{% endif %}, {{ created }}</td></tr>
-<tr><th>Updated</th><td>{{ updated }}</td></tr>
+<tr><th>Created by</th><td>{{ task.created_by }}{% if held_creator %} <span class="tag held">held</span>{% endif %}, <span title="{{ created.at }}">{{ created.age }}</span></td></tr>
+<tr><th>Updated</th><td><span title="{{ updated.at }}">{{ updated.age }}</span></td></tr>
 {% if let Some(w) = task.workstream %}<tr><th>Workstream</th><td>{{ w }}</td></tr>{% endif %}
 {% if let Some(a) = task.assignee %}<tr><th>Assignee</th><td>{{ a }}</td></tr>{% endif %}
-{% if let Some(l) = task.lease_holder %}<tr><th>Lease</th><td>{{ l }}{% if let Some(e) = lease_expires %} until {{ e }}{% endif %}</td></tr>{% endif %}
+{% if let Some(l) = task.lease_holder %}<tr><th>Lease</th><td>{{ l }}{% if let Some(e) = lease_expires %}, expires <span title="{{ e.at }}">{{ e.age }}</span>{% endif %}</td></tr>{% endif %}
 </table>
 </div>
 
@@ -35,16 +35,16 @@
 {% for q in questions %}
 <div class="question" id="{{ q.anchor }}">
 <h3>{{ q.id }} · {{ q.state }}</h3>
-<p class="muted">asked by {{ q.asked_by }}, {{ q.asked }}{% if q.state == "open" %} · <a href="/inbox#{{ q.anchor }}">answer in the inbox</a>{% endif %}</p>
+<p class="muted">asked by {{ q.asked_by }}, <span title="{{ q.asked.at }}">{{ q.asked.age }}</span>{% if q.state == "open" %} · <a href="/inbox#{{ q.anchor }}">answer in the inbox</a>{% endif %}</p>
 <div class="md">{{ q.question_html|safe }}</div>
 {% if let Some(c) = q.context_html %}<details><summary>Context</summary><div class="md">{{ c|safe }}</div></details>{% endif %}
 <ul>
 {% for (id, label, recommended, chosen) in q.options %}<li>{% if *chosen %}<strong>{% endif %}<code>{{ id }}</code> {{ label }}{% if *chosen %}</strong> (answer){% endif %}{% if *recommended %} <span class="tag">recommended</span>{% endif %}</li>
 {% endfor %}{% if q.other %}<li><strong>other</strong> (answer)</li>{% endif %}
 </ul>
-{% if let Some(a) = q.answered %}<p>Answered {{ a }}{% if let Some(n) = q.answer_note %}: {{ n }}{% endif %}</p>{% endif %}
-{% if let Some(a) = q.applied %}<p>Applied {{ a }}{% if let Some(n) = q.applied_note %}: {{ n }}{% endif %}</p>{% endif %}
-{% if let Some(w) = q.withdrawn %}<p>Withdrawn {{ w }}{% if let Some(n) = q.withdrawn_note %}: {{ n }}{% endif %}</p>{% endif %}
+{% if let Some((by, at)) = q.answered %}<p>Answered by {{ by }} <span title="{{ at.at }}">{{ at.age }}</span>{% if let Some(n) = q.answer_note %}: {{ n }}{% endif %}</p>{% endif %}
+{% if let Some(a) = q.applied %}<p>Applied <span title="{{ a.at }}">{{ a.age }}</span>{% if let Some(n) = q.applied_note %}: {{ n }}{% endif %}</p>{% endif %}
+{% if let Some((by, at)) = q.withdrawn %}<p>Withdrawn by {{ by }} <span title="{{ at.at }}">{{ at.age }}</span>{% if let Some(n) = q.withdrawn_note %}: {{ n }}{% endif %}</p>{% endif %}
 </div>
 {% endfor %}
 </section>
@@ -74,7 +74,7 @@
 </div>
 {% if let Some(sel) = g.selection %}
 <h3>Selection</h3>
-<p class="muted">{{ sel.created_at }} · {{ sel.selected_by }}</p>
+<p class="muted"><span title="{{ sel.created.at }}">{{ sel.created.age }}</span> · {{ sel.selected_by }}</p>
 <p>Chosen: {% if let Some(c) = sel.chosen %}<code>{{ c }}</code>{% else %}none{% endif %}</p>
 {% if !sel.tiers.is_empty() %}<ul>
 {% for t in sel.tiers %}<li>Tier {{ t.rank }}: {% for a in t.attempts %}{% if !loop.first %}, {% endif %}<code>{{ a }}</code>{% endfor %}</li>
@@ -88,7 +88,7 @@
 <h2>Handoffs</h2>
 {% if handoffs.is_empty() %}<p class="muted">None.</p>{% endif %}
 {% for h in handoffs %}
-<h3>{{ h.created_at }} · {{ h.author }}</h3>
+<h3><span title="{{ h.created.at }}">{{ h.created.age }}</span> · {{ h.author }}</h3>
 <p class="muted">{% if let Some(a) = h.agent %}{{ a }}{% endif %}{% if let Some(c) = h.code %} · {{ c }}{% endif %}</p>
 <div class="md">{{ h.body_html|safe }}</div>
 {% endfor %}
@@ -101,11 +101,11 @@
 <table>
 <tr><th>Recorded</th><th>Attempt</th><th>Worker</th><th>Agent</th><th>Outcome</th><th>Duration</th><th class="n">Tokens</th><th class="n">Cost (USD)</th><th>Reviews</th></tr>
 {% for a in attempts %}
-<tr><td>{{ a.created_at }}</td><td><code>{{ a.id }}</code></td><td>{{ a.worker }}</td><td>{{ a.agent }}</td>
+<tr><td><span title="{{ a.created.at }}">{{ a.created.age }}</span></td><td><code>{{ a.id }}</code></td><td>{{ a.worker }}</td><td>{{ a.agent }}</td>
 <td>{{ a.outcome }}{% if let Some(e) = a.error %}<div class="muted">{{ e }}</div>{% endif %}</td>
 <td>{% if let Some(d) = a.duration %}{{ d }}{% endif %}</td>
 {% if let Some((tokens, cost)) = a.spend %}<td class="n">{{ tokens }}</td><td class="n">{{ cost }}</td>{% else %}<td class="n muted" colspan="2">no usage</td>{% endif %}
-<td>{% for r in a.reviews %}<div><strong>{{ r.verdict }}</strong> by {{ r.reviewer }}, {{ r.created_at }}{% if !r.findings.is_empty() %}<ul>{% for f in r.findings %}<li>{{ f }}</li>{% endfor %}</ul>{% endif %}</div>{% endfor %}</td></tr>
+<td>{% for r in a.reviews %}<div><strong>{{ r.verdict }}</strong> by {{ r.reviewer }}, <span title="{{ r.created.at }}">{{ r.created.age }}</span>{% if !r.findings.is_empty() %}<ul>{% for f in r.findings %}<li>{{ f }}</li>{% endfor %}</ul>{% endif %}</div>{% endfor %}</td></tr>
 {% endfor %}
 </table>
 </div>
