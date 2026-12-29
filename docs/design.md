@@ -9004,7 +9004,8 @@ After `new-session` the client reads the unit of the pane's pid from
 the tmux server's command line (forked, not yet exec'd), the wrapper or
 `systemd-run`, nor, in its environment, `AUTOBAHN_LEAD_SCOPE` naming the
 unit (`systemd-run --scope` can exec the command a moment before the pid
-shows in the scope's cgroup), and records it as `current`'s `unit`, unless
+shows in the scope's cgroup), then reads it for 2 s more if it is not the
+client's scope, and records it as `current`'s `unit`, unless
 the pane shares the tmux server's cgroup. When it is not the client's scope
 the service logs "lead session <name> runs in <unit>, not in a scope of its
 own with OOMPolicy=continue ...". On macOS the pane runs the bare command,

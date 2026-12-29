@@ -94,6 +94,17 @@ v2), 2026-12-29.
   later than 2 s. In 200 concurrent launches of the instrumented wrapper
   70 waited the full 2 s, but in those no tmux scope came at all, and none
   was taken back.
+- After that fix (ca78ecc), 2 runs in 118 still failed the same test, each
+  `settled_unit` having stopped on a cmdline that its debug line showed as
+  the wrapper's (`sh -c n=0 m=100 ...`), which `still_starting` should have
+  read as starting through `args[3] == "autobahn-lead-scope"`. Why that
+  read failed is not known: the debug line cut the cmdline at 120
+  characters. `still_starting` now looks for the wrapper's name anywhere in
+  the cmdline, `settled_unit` reads the cgroup for 2 s more before it
+  reports a unit other than the client's scope, and its debug line gives
+  the cmdline's length, argument count and `args[3]`. Reopen if a launch
+  logs the fallback line while `AUTOBAHN_LEAD_SCOPE` is in the lead's
+  environment.
 - tmux can report a pane dead before it has reaped the command, with
   neither `#{pane_dead_status}` nor `#{pane_dead_signal}`: the acceptance
   test once read `Dead { status: None, signal: None }` for a pane whose
@@ -118,8 +129,9 @@ v2), 2026-12-29.
   `systemd-run --user --scope --quiet --collect --unit=<unit>
   --property=OOMPolicy=continue`; otherwise it prints why to the pane and execs
   the bare command. On the scope path it exports `AUTOBAHN_LEAD_SCOPE=<unit>`,
-  and `settled_unit` waits for the cgroup while the pid's environment has it. It
-  exports `AUTOBAHN_LEAD_SCOPE_WAIT`, the number of 20 ms steps it waited.
+  and `settled_unit` waits for the cgroup while the pid's environment has it,
+  and 2 s more before it reports another unit. It exports
+  `AUTOBAHN_LEAD_SCOPE_WAIT`, the number of 20 ms steps it waited.
   `extra_option` adds `--expand-environment=no` for systemd 254 and later.
   `settled_unit` then reads the pane pid's unit until the pid has left tmux's
   fork, the wrapper and `systemd-run` (at most 25 s), and leaves it out when it

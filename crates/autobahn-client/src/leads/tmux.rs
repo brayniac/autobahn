@@ -160,18 +160,36 @@ impl Tmux {
                     .any(|v| v == format!("AUTOBAHN_LEAD_SCOPE={expected}").as_bytes())
             };
             if !(forked || still_starting(&cmdline, &run) || scoped()) {
-                let shown: String = String::from_utf8_lossy(&cmdline)
-                    .chars()
-                    .take(120)
-                    .collect();
+                let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+                let shown: String = String::from_utf8_lossy(&cmdline).chars().take(60).collect();
                 tracing::debug!(
-                    "leads: pane {pid} of {session} settled after {:?} running {shown:?}",
-                    start.elapsed()
+                    "leads: pane {pid} of {session} settled after {:?}: {} bytes, {} args, \
+                     args[3] {:?}, {shown:?}",
+                    start.elapsed(),
+                    cmdline.len(),
+                    args.len(),
+                    args.get(3).map(|a| String::from_utf8_lossy(a).into_owned())
                 );
                 break cg;
             }
             std::thread::sleep(Duration::from_millis(20));
         };
+        // A last look, in case the move into the scope was only late.
+        let mut cgroup = cgroup;
+        let grace = Instant::now();
+        while grace.elapsed() < Duration::from_secs(2) {
+            if unit_of_cgroup(&cgroup).as_deref() == Some(expected) {
+                return Some(expected.to_string());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            match std::fs::read_to_string(format!("/proc/{pid}/cgroup")) {
+                Ok(cg) => cgroup = cg,
+                Err(_) => break,
+            }
+        }
+        if unit_of_cgroup(&cgroup).as_deref() == Some(expected) {
+            return Some(expected.to_string());
+        }
         if server.as_deref() == Some(cgroup.as_str()) {
             return None;
         }
@@ -422,7 +440,10 @@ fn still_starting(cmdline: &[u8], systemd_run: &str) -> bool {
     // may exec another `systemd-run`.
     let name = |a: &[u8]| -> Vec<u8> { a.rsplit(|b| *b == b'/').next().unwrap_or(a).to_vec() };
     let ours = name(systemd_run.as_bytes());
-    args.get(3) == Some(&WRAPPER_NAME.as_bytes())
+    // The wrapper's name anywhere: a read of the wrapper's cmdline has once
+    // failed `args[3] == WRAPPER_NAME` (AB-3891, journal).
+    let name_at = WRAPPER_NAME.as_bytes();
+    cmdline.windows(name_at.len()).any(|w| w == name_at)
         || args.iter().take(2).any(|a| {
             let n = name(a);
             n == ours || n == b"systemd-run"
@@ -880,6 +901,9 @@ mod tests {
         for i in 0..40 {
             let session = format!("race-{i}");
             let ((unit, got), log) = logged(|| s.launch(&session, "sleep 30"));
+            if log.contains("n=0 m=") {
+                eprintln!("ODD settle on the wrapper: {log}");
+            }
             assert_eq!(
                 got.as_deref(),
                 Some(unit.as_str()),
