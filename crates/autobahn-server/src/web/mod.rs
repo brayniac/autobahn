@@ -1428,7 +1428,7 @@ async fn lead_rows(
 
 /// The order of a lead row's status on the inbox.
 fn lead_rank(status: &str) -> usize {
-    ["needed", "held", "expired", "quiet"]
+    ["needed", "held", "expired", "off", "quiet"]
         .iter()
         .position(|s| *s == status)
         .unwrap_or(usize::MAX)
@@ -1455,6 +1455,11 @@ async fn lead_row(svc: &Service, v: &Actor, key: &str, now: i64) -> Result<app::
         "held"
     } else if d.needed {
         "needed"
+    } else if !d.settings.enabled && !d.reasons.is_empty() {
+        // `lead.enabled = false` makes `needed` false while the reasons
+        // stay listed (AB-3708); without this the row would read "quiet"
+        // beside nonzero demand, naming nothing (AB-3756).
+        "off"
     } else if d.expired_lease.is_some() {
         "expired"
     } else {

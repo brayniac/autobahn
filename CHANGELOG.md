@@ -7,6 +7,12 @@ package when that version is new.
 
 ## Unreleased
 
+- The web lead status page says when `lead.enabled = false` suppresses
+  demand (AB-3756). Such a project showed "quiet" beside nonzero demand
+  counts, with nothing naming the setting; its row now reads
+  "Off: lead.enabled = false" beside the counts, and sorts after expired
+  leases and before quiet projects. `/inbox.json`'s lead rows gain the
+  `off` status. A disabled project with no demand still reads "quiet".
 - A merged-away project (what `project-merge` leaves as `<KEY>_MERGED`) no
   longer appears in any listing: `list_projects` leaves it out even with
   `include_inactive`, so the API, the MCP tool, the web overview, the usage

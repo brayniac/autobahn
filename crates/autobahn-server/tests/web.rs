@@ -5445,6 +5445,79 @@ async fn an_expired_lease_with_demand_reads_as_needed() {
 }
 
 #[tokio::test]
+async fn lead_enabled_false_with_demand_reads_as_off_not_quiet() {
+    use autobahn_server::service::clients::LeadSettingsUpdate;
+    let w = lead_world().await;
+    let alice = w.svc.authenticate(&w.token).await.unwrap();
+    let disable = |key: &'static str| {
+        let svc = w.svc.clone();
+        let alice = alice.clone();
+        async move {
+            svc.update_project(
+                &alice,
+                key,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&LeadSettingsUpdate {
+                    enabled: Some(false),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    disable("WEB").await;
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    let web = lead_of(&data, "WEB");
+    // The demand stays listed, and the status names the setting that
+    // suppresses it instead of reading "quiet" beside it (AB-3756).
+    assert_eq!(web["status"], "off", "{web}");
+    assert_eq!(web["demand_text"], "2 reviews");
+    assert!(web["lease"].is_null(), "{web}");
+    // The off row sorts after held and expired, before quiet.
+    let order: Vec<String> = lead_rows(&data)
+        .iter()
+        .map(|r| r["project"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(order, ["OPS", "DOCS", "WEB", "IDLE", "QUIET"], "{data}");
+    // The project page's own row says the same.
+    let project = page_data("/p/WEB", &page(&w, "/p/WEB").await);
+    assert_eq!(project["lead"]["status"], "off");
+    assert_eq!(project["lead_enabled"], false);
+    // Disabled with nothing waiting is still quiet: the setting is named
+    // only while it suppresses demand.
+    disable("IDLE").await;
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    assert_eq!(lead_of(&data, "IDLE")["status"], "quiet");
+    // Disabled with demand outranks an expired lease: the setting still
+    // names itself, and the expired lease's details stay in the row body.
+    task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "DOCS".into(),
+            title: "review me".into(),
+            state: Some(TaskState::Review),
+            ..Default::default()
+        },
+    )
+    .await;
+    disable("DOCS").await;
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    let docs = lead_of(&data, "DOCS");
+    assert_eq!(docs["status"], "off", "{docs}");
+    assert_eq!(docs["expired_lease"]["session"], "docs-lead");
+    // A live lease outranks the setting: a hand-run lead still reads held.
+    disable("OPS").await;
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    assert_eq!(lead_of(&data, "OPS")["status"], "held");
+}
+
+#[tokio::test]
 async fn inbox_json_carries_the_lead_rows_from_lead_demand() {
     use autobahn_server::service::lead_demand::LeadDemandQuery;
     let w = lead_world().await;
