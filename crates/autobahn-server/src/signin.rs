@@ -768,7 +768,10 @@ mod tests {
             cookie_from_header("a=b; autobahn_session=abc; c=d", COOKIE_INSECURE),
             Some("abc")
         );
-        assert_eq!(cookie_from_header("autobahn_session=", COOKIE_INSECURE), None);
+        assert_eq!(
+            cookie_from_header("autobahn_session=", COOKIE_INSECURE),
+            None
+        );
         assert_eq!(
             cookie_from_header("xautobahn_session=abc", COOKIE_INSECURE),
             None
@@ -1225,7 +1228,10 @@ actor = "alice"
         }
         for (bad, want) in [
             ("https://autobahn.example.test/", "as a browser sends it"),
-            ("https://autobahn.example.test/inbox", "as a browser sends it"),
+            (
+                "https://autobahn.example.test/inbox",
+                "as a browser sends it",
+            ),
             ("https://Autobahn.example.test", "as a browser sends it"),
             ("https://autobahn.example.test:443", "as a browser sends it"),
             ("http://127.0.0.1:80", "as a browser sends it"),

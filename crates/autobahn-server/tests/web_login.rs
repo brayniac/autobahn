@@ -233,11 +233,9 @@ impl World {
 
     /// A whole sign-in as `email`: the response of the callback.
     async fn sign_in(&self, email: &str) -> reqwest::Response {
-        self.sign_in_with(|idp, nonce| {
-            fake_idp::keys()[0].sign("k1", &idp.claims(nonce, email))
-        })
-        .await
-        .0
+        self.sign_in_with(|idp, nonce| fake_idp::keys()[0].sign("k1", &idp.claims(nonce, email)))
+            .await
+            .0
     }
 
     /// A whole sign-in whose ID token `token` makes from the provider and
@@ -249,7 +247,8 @@ impl World {
     ) -> (reqwest::Response, Callback) {
         let s = self.start_sign_in().await;
         let code = format!("code-{}", signin::random_hex());
-        self.idp.grant(&code, token(&self.idp, &s.nonce), &s.challenge);
+        self.idp
+            .grant(&code, token(&self.idp, &s.nonce), &s.challenge);
         let callback = Callback {
             code,
             state: s.state,
@@ -533,7 +532,10 @@ async fn sessions_survive_a_restart_via_the_state_file() {
     let r = w2
         .client
         .get(format!("{fresh}/api/me"))
-        .header(header::COOKIE, format!("__Host-autobahn_session={session2}"))
+        .header(
+            header::COOKIE,
+            format!("__Host-autobahn_session={session2}"),
+        )
         .send()
         .await
         .unwrap();

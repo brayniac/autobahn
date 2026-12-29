@@ -578,10 +578,17 @@ mod tests {
 
         let issuer = format!("http://{addr}");
         let p = offline(&issuer);
-        let d = discovery(&issuer, &format!("{issuer}/token"), &format!("{issuer}/jwks"));
+        let d = discovery(
+            &issuer,
+            &format!("{issuer}/token"),
+            &format!("{issuer}/jwks"),
+        );
         let e = p.exchange(&d, "code", "verifier").await.err().unwrap();
         assert!(matches!(&e, Error::Provider(m) if m.contains("307")), "{e}");
-        assert!(!followed.load(Ordering::SeqCst), "the redirect was followed");
+        assert!(
+            !followed.load(Ordering::SeqCst),
+            "the redirect was followed"
+        );
     }
 
     fn discovery(issuer: &str, token: &str, jwks: &str) -> Discovery {
