@@ -69,7 +69,11 @@ process is wrong anywhere, so the fix is in `sweep_job_processes`: when
 the filtered `left` is not empty, read each candidate's start time once
 more after `KILL_ROUND_GAP` (100 ms) and keep only those still found. A
 genuine leftover still reads `Found`; a mid-exit process is a zombie or
-gone by then.
+gone by then unless its exit takes longer than the gap. The entry
+2026-12-14-job-end-sweep-left-race.md rules out more rounds or longer gaps,
+because a wait does not remove its race and slows job ends. This is a
+different race, which a wait does close, and the wait happens only when
+`left` is not empty.
 
 Cause 3, the sleepers expire.
 `a_process_that_survives_the_kill_is_reported_left_running`
@@ -77,13 +81,10 @@ uses `skip_kill_for_test`, so the survivor is never killed and the sweep
 runs all 50 `KILL_ROUNDS`. Each round is a 100 ms gap plus a scan of the
 whole process table. The sleepers lived 60 s, so once a round averaged over
 about 1.2 s they exited by themselves, `left` came back empty and the
-assertion failed. That is another race from the one in
-2026-12-14-job-end-sweep-left-race.md, which rules out more rounds or
-longer gaps: here the wait happens only when `left` is not empty, and the
-fix is in the test. Its sleepers now use `AUTOBAHN_TEST_EXIT_AFTER_MS`
-of 300000, outliving any sweep, and the test kills and reaps all three
-children before it asserts, so a failure leaves no sleeper behind.
-Proof: with `KILL_ROUND_GAP` set to 1300 ms temporarily, the old test failed
+assertion failed. The fix is in the test. Its sleepers now use
+`AUTOBAHN_TEST_EXIT_AFTER_MS` of 300000, which outlives the sweep, and the
+test kills and reaps all three children before it checks the result, so a
+failed check leaves no sleeper behind. Proof: with `KILL_ROUND_GAP` set to 1300 ms temporarily, the old test failed
 after about 60 s with `left: []` and the new one passed after about 90 s.
 
 ## Reproduction
@@ -135,10 +136,14 @@ run a & run b & wait
 
 ## Verification
 
-- The reproduction above: 0 of 30 concurrent iterations failed with both
-  fixes; see Reproduction for the old code's failure rates.
-- `cargo test --locked -p autobahn-client --test supervisor` passed
-  (281 tests, 0 failed, 1 ignored).
+- The reproduction above: 0 of 30 concurrent iterations failed with the
+  fixes for causes 1 and 2 (at c2040a3). On a busier machine the survivor
+  test still failed until cause 3 was fixed; then all six scan and sweep
+  tests passed in 8 of 8 concurrent iterations at a load of 210 to 250.
+- `cargo test --locked -p autobahn-client --test supervisor` at a load of
+  220 to 240: 275 passed, 6 failed, 1 ignored. None of the six is a sweep
+  test. Rerun alone, three times each, they passed in 17 of 18 runs; the
+  other run failed on a time limit.
 - `cargo fmt --all -- --check` and
   `cargo clippy --locked --workspace --all-targets -- -D warnings` clean
   via `.autobahn/pre-handoff`.

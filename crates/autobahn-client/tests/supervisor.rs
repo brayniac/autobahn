@@ -253,6 +253,7 @@ fn worker(script: &Path) -> WorkerConfig {
         model: Some("qwen3-coder".into()),
         billing: Billing::Local,
         subscription: None,
+        api_credit: None,
         headless: true,
         command: vec!["sh".into(), script.display().to_string(), "{prompt}".into()],
         token: None,
@@ -3110,23 +3111,24 @@ fn a_process_that_survives_the_kill_is_reported_left_running() {
     let mut outside = spawn(t);
     let pid = |c: &std::process::Child| c.id() as i32;
     skip_kill_for_test(pid(&survives));
-    let r = sweep_job_processes(id, &mine, None, &[], Some(&mine)).unwrap();
+    let r = sweep_job_processes(id, &mine, None, &[], Some(&mine));
+    let (d, sv, o) = (pid(&dies), pid(&survives), pid(&outside));
+    let running: Vec<(u32, bool)> = [&survives, &outside]
+        .iter()
+        .map(|c| (c.id(), alive(pid(c))))
+        .collect();
+    // End them all, and reap them, so a failure leaves nothing behind.
+    for c in [&mut dies, &mut survives, &mut outside] {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    let r = r.unwrap();
     let sorted = |mut v: Vec<i32>| {
         v.sort_unstable();
         v
     };
     let killed = sorted(r.killed.iter().map(|l| l.pid).collect());
     let left = sorted(r.left.iter().map(|l| l.pid).collect());
-    let (d, sv, o) = (pid(&dies), pid(&survives), pid(&outside));
-    // End them all, and reap them, so a failure leaves nothing behind.
-    let running: Vec<(u32, bool)> = [&survives, &outside]
-        .iter()
-        .map(|c| (c.id(), alive(pid(c))))
-        .collect();
-    for c in [&mut dies, &mut survives, &mut outside] {
-        let _ = c.kill();
-        let _ = c.wait();
-    }
     assert_eq!(killed, sorted(vec![d, sv]), "{r:?}");
     assert_eq!(left, sorted(vec![sv, o]), "{r:?}");
     // The ones left running really are.
