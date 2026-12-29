@@ -293,11 +293,13 @@ if not, handle it below, even if its attempt already has a review:
 - **In `review` with no job.** The attempt id and base commit are in
   `list_attempts`. Review it as above.
 - **Listed under "Tasks this session holds".** The previous lead's lease
-  expires 30 minutes after its last progress. If `lease_holder` is your
-  own actor (`whoami`; the next lead usually runs under the same token),
-  `pickup` it now and continue what the doc lists for it. Otherwise
-  handle it by its state once it has left `in_progress`; if it was
-  released with a checkpoint, read that handoff.
+  expires 30 minutes after its last progress, and `pickup` refuses a live
+  lease held by another session, even your own actor's. If the lease is
+  live and the doc shows its session suspended, pass `take_over: true`
+  attended; unattended, wait for it to expire instead, and handle the task
+  then. Once no live lease stands (or after the takeover), `pickup` it and
+  continue what the doc lists for it. If it was released with a
+  checkpoint, read that handoff.
 - **Parked experiment task.** Check each id in its park lines with the
   SystemsLab `get_experiment` tool. If any is not in a terminal state
   (`success`, `failure`, `error`, `cancelled`, `timeout`), leave the task.
