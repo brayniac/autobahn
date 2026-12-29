@@ -63,14 +63,16 @@ accepting review and green CI on its head, then `apply_answer`.
 
 ## Grooming the backlog
 
-The "Groom the backlog" step of `lead-resume` step 5 applies unattended
-with the same judgment: the same gate checklist (an unmerged dependency
-named in the body or the project summary, an owner gate such as spend or
-hardware or an open `needs-owner` question, phase ordering, an explicit
-decision to defer), at most five promotions per session, and never a
-`proposed` task (accepting one is `accept_task`, a different act that
-needs `can_accept`). A task whose gate is ambiguous gets an `ask_owner`
-question instead of a promotion, and stays in `backlog` until the answer.
+The "Groom the backlog" step of `lead-resume` step 5 is the full
+procedure and holds if this summary differs. Unattended it applies with the
+same judgment: the same gate checklist (an unmerged dependency named in the
+body or the project summary, an owner gate such as spend, hardware or the
+`needs-owner` label (a question or an action), phase ordering, an explicit
+decision to defer), the same limits (five promotions, 20 tasks checked,
+three owner questions about gates per session), and never a `proposed`
+task (accepting one is `accept_task`, a different act that needs
+`can_accept`). A task whose gate is ambiguous gets an `ask_owner` question
+instead of a promotion, and stays in `backlog` until the answer.
 
 Promoting is not dispatching: a promoted task is not dispatched in this
 session unless the handoff or one of this session's reviews names it (see
@@ -113,10 +115,12 @@ It may not:
 
 Do not poll running jobs in a loop, and do not keep a running job watched
 as `lead-resume` step 4 says for an attended session. When all that is
-left is running jobs, open owner questions or blocked tasks, suspend with
-`lead-suspend`: a job that finishes comes back as review demand and the
-client starts a new lead for it. The one wait allowed is a single wait of
-at most 10 minutes for a job expected to finish within that time, with
+left is running jobs, open owner questions or blocked tasks, and the
+backlog is groomed (this session's pass is done or has reached a limit),
+suspend with `lead-suspend`: a job that finishes comes back as review
+demand and the client starts a new lead for it. The one wait allowed is a
+single wait of at most 10 minutes for a job expected to finish within that
+time, with
 `wait_job` (calls of under 120 s each in Claude Code), because a relaunch
 costs a full resume.
 

@@ -13,7 +13,8 @@ prs: []
 A lead that finishes its reviews and the handoff's listed dispatches went
 to the research inbox and suspended; `backlog` tasks are invisible to the
 loop, so workable items sat parked until the owner hand-promoted them
-(AB-3729, owner decision of 2026-12-28). Demand never counts backlog:
+(AB-3729, owner decision of 2026-12-28). No reason counts an
+unproposed task for being in `backlog`:
 `lead_demand`'s `ready_dispatch` reason takes a task from the newest
 handoff's "Next dispatches" only when its state is `ready`
 (`crates/autobahn-server/src/service/lead_demand.rs:384`), and no other
@@ -26,16 +27,17 @@ their gate named.
 - `plugins/autobahn-skills/skills/lead-resume/SKILL.md`: step 5 gains
   "Groom the backlog", after the listed dispatches and step 4's reviews
   and before the research inbox (now its own "The research inbox"
-  subsection). `search_tasks` with `states: ["backlog"]` and
-  `proposed: false`; per task, a gate checklist (an unmerged dependency
+  subsection). `search_tasks` with `states: ["backlog"]`,
+  `proposed: false` and `limit: 500`, skipping tasks whose recorded gate
+  still stands; per task, a gate checklist (an unmerged dependency
   named in the body or project summary, an owner gate such as spend,
-  hardware or an open `needs-owner` question, phase ordering, an explicit
+  hardware or the `needs-owner` label (a question or an action), phase ordering, an explicit
   decision to defer), citing what was checked. An ungated task is promoted
   with a `log_progress` note saying why it is workable now, then
   `update_task` with `state: "ready"`, and carried into the suspend
   handoff's "Next dispatches" with a worker suggestion. A gated task stays
-  parked, listed under "Backlog, gated". At most five promotions per
-  session; never a `proposed` task; an undecidable gate goes to the owner
+  parked, listed under "Backlog, gated". At most five promotions or 20
+  tasks checked and three gate questions per session; never a `proposed` task; an undecidable gate goes to the owner
   instead. The tool table gains `log_progress`.
 - `plugins/autobahn-skills/skills/lead-resume/references/unattended.md`:
   a "Grooming the backlog" section — same checklist, cap and proposed
@@ -47,26 +49,26 @@ their gate named.
   template gains "## Backlog, gated" (task, gate, what was checked;
   carried forward while gated), and "Next dispatches, in order" says to
   include the promoted tasks with a worker suggestion.
-- `CHANGELOG.md`; autobahn-skills 0.4.24 in both plugin manifests.
+- `CHANGELOG.md`; autobahn-skills 0.4.25 in both plugin manifests.
 
 ## Decisions
 
 - **Promotion is `update_task` with `state: "ready"`, after a
   `log_progress` note.** `log_progress` records a note without needing a
   lease and does not change `updated_at`
-  (`crates/autobahn-server/src/service/tasks.rs:1149`), so the note-then-
-  promote order cannot make the state change stale.
+  (`crates/autobahn-server/src/service/tasks.rs:1149`), so the note does
+  not change the task's place in lists ordered by `updated_at`.
 - **Never promote a `proposed` task.** Accepting is a different act that
   needs `can_accept`, and the server enforces it: `update_task` on a
   proposed task refuses every state but `canceled`
   (`crates/autobahn-server/src/service/tasks.rs:663`). The search filters
   with `proposed: false` so these never enter the pass.
-- **Promotions ride the handoff's "Next dispatches".** A promotion alone
-  summons nothing today; a `ready` task named in that section is read as
-  `ready_dispatch` demand (`lead_demand.rs:368-384`), so the pair works
-  now. Once AB-3694's ready-aged demand lands (owner-decided the same day
-  as AB-3729), a promotion alone will also summon a lead for opted-in
-  projects; the handoff listing stays correct either way.
+- **Promotions ride the handoff's "Next dispatches".** The server
+  reports them as `ready_dispatch`, but after a clean suspend the client
+  drops reasons older than the suspend (`effective_reasons`,
+  `crates/autobahn-client/src/leads/decide.rs`), so they do not start a
+  lead. The next lead, started for any other reason, dispatches them.
+  AB-3694 is meant to close this.
 - **A cap of five promotions per session.** A large backlog is groomed
   incrementally, and a runaway pass cannot flood `ready` (the cap is the
   task's "say 5").
@@ -89,7 +91,10 @@ their gate named.
 
 ## Left to do
 
-Nothing for this task. AB-3694 (ready-aged demand) is tracked separately.
+- AB-3694 (ready-aged demand) is tracked separately. Until it lands, a
+  promotion does not start a lead; the next lead dispatches it from the
+  handoff.
+
 
 ## Verification
 

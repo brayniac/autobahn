@@ -328,30 +328,33 @@ Items in "Decided, not filed" become tasks when they are next to matter.
 
 ### Groom the backlog
 
-When the listed dispatches are made and step 4's reviews are done, groom
-the backlog before turning to the research inbox: `search_tasks` with
-`states: ["backlog"]` and `proposed: false`. For each task, check what
-actually gates it, and cite what you checked:
+When every listed dispatch is made or waits on something, and no finished
+job is left to review, groom the backlog before the research inbox (running
+jobs do not hold it up). List it with `search_tasks`: `project`,
+`states: ["backlog"]`, `proposed: false`, `limit: 500` (the default is
+50). Skip a task in the handoff's "Backlog, gated" whose gate still stands:
+check the gate, not the body. Take the rest by priority and check what
+gates each, citing what you checked:
 
 - a dependency named in the body or the project summary that has not
   merged;
-- an owner gate: spend, hardware, or an open `needs-owner` question;
+- an owner gate: spend, hardware, or the `needs-owner` label (a question
+  or an action);
 - phase ordering: the task belongs to a later phase than the open work;
 - an explicit decision to defer it, in the body, a note or a doc.
 
-Promote a task nothing gates to `ready`: a `log_progress` note saying why
-it is workable now and what was checked, then `update_task` with
-`state: "ready"`. A promotion by itself dispatches nothing, so carry each
-promoted task into the suspend handoff's "Next dispatches" with a worker
-suggestion; a `ready` task named there is demand for the next lead. Leave
-a gated task in `backlog`, and list it in the handoff's "Backlog, gated"
-with its gate named, so the next grooming pass is cheap. Promote at most
-five tasks per session; a larger backlog is groomed over sessions. Never
-promote a `proposed` task: accepting one is a different act
-(`accept_task`, which needs `can_accept`), and `update_task` refuses
-every state on it but `canceled`. A task whose gate you cannot decide is
-not promoted: ask the owner (unattended, file it with `ask_owner` per
-`references/unattended.md`) and leave it parked.
+Promote a task nothing gates: a `log_progress` note saying why it is
+workable now and what was checked, then `update_task` with
+`state: "ready"`. List it in the suspend handoff's "Next dispatches" with
+a worker suggestion. The listing alone does not start the next lead: after
+a clean suspend the client ignores reasons older than the suspend. List a
+gated task in "Backlog, gated" with its gate.
+Stop after five promotions or 20 tasks checked; the next session goes on
+from there. Never promote a `proposed` task: accepting one is
+`accept_task`, which needs `can_accept`. If you cannot decide a gate, ask
+the owner (unattended, `ask_owner`), at most three such questions per
+session, and leave the task parked. "Groomed" means this session's pass is
+done or has reached a limit.
 
 ### The research inbox
 
@@ -395,7 +398,7 @@ steps above where they differ. In short:
   push, no config, tracker-settings or lead-settings change, no accepting
   what needs an owner, never answering its own questions, no new line of
   work, nothing outward beyond PRs on the project's repository;
-- when only running jobs, open owner questions or blocked tasks remain,
+- when the backlog is groomed and only running jobs, open owner questions or blocked tasks remain,
   suspend with `lead-suspend` (at most one wait of up to 10 minutes first),
   then end your turn; the client exits the CLI (`/exit`).
 
