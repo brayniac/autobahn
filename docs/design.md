@@ -8987,16 +8987,17 @@ which needs the finished experiments the loop does not read (the leads loop
 sends none); a quota message seen in the pane stopping launches for the
 day.
 
-#### The launch preflight (AB-3647)
+#### The launch preflight (AB-3647, AB-3709)
 
-Three things stop an unattended Claude Code lead at an interactive prompt,
+These things stop an unattended Claude Code lead at an interactive prompt,
 where it sits until the 3-minute convert timeout counts it as a death:
-a repository the CLI has no trust record for, a login that has expired,
-and an update prompt. The loop checks the first two before a launch
-(`leads::preflight`) and the launch environment removes the third. A
-failed preflight is a wait in `decide`, so it is never a launch and never
-a death. The service reads where the login is from its own environment:
-`CLAUDE_CONFIG_DIR` when set, else `HOME`.
+a repository the CLI has no trust record for, a profile's first-run
+prompts (below), a login that has expired, and an update prompt. The loop
+checks the first three before a launch (`leads::preflight`) and the launch
+environment removes the fourth. A failed preflight is a wait in `decide`,
+so it is never a launch and never a death. The service reads where the
+login is from its own environment: `CLAUDE_CONFIG_DIR` when set, else
+`HOME`.
 
 - Repo trust. Claude Code 2.1.358 has no `claude config` command; its own
   refusal text for an untrusted folder says to set
@@ -9009,6 +9010,11 @@ a death. The service reads where the login is from its own environment:
   missing: read, set, a temporary file with the old file's mode, a rename.
   A file or entry not of that shape fails the preflight with a notice and
   is not written. A repo that is the home folder fails.
+- First-run prompts. The preflight writes each key of
+  `preflight::FIRST_RUN_KEYS` that is missing from the same global config,
+  with the same read, set and rename, and keeps an owner's own answer
+  (below). A key that is not a boolean fails the preflight and nothing is
+  written.
 - Credentials. The file the budget reads (the lead subscription's
   `credentials`, else `<config dir>/.credentials.json`), of which only
   `claudeAiOauth`'s `expiresAt`, `refreshTokenExpiresAt` and whether the
@@ -9036,9 +9042,58 @@ a death. The service reads where the login is from its own environment:
   binary.
 
 A lead CLI other than `claude` (agy, pi) gets every check as "not
-checked": nothing is written, nothing blocks, and no updater variable is
-added. `CLAUDE_CONFIG_DIR` is still passed through when the service has
-it set, as for any lead CLI.
+checked": nothing is written, nothing blocks, no updater variable is
+added, and its screen is not read for a prompt (below). `CLAUDE_CONFIG_DIR`
+is still passed through when the service has it set, as for any lead CLI.
+
+##### First-run prompts
+
+A profile no one has started Claude Code in interactively raises prompts
+that the first session answers once; an unattended lead cannot. The list
+below is of Claude Code 2.1.358 (`preflight::CHECKED_CLI_VERSION`). Each
+seeded key was found by starting the CLI in a throwaway profile
+(`CLAUDE_CONFIG_DIR` under `/tmp`, in tmux), answering the prompt and
+diffing the profile's `.claude.json` (key names and booleans only), then
+checked by seeding the key in another fresh profile and seeing no prompt;
+the method, to repeat for the next prompt, is in
+`docs/journal/2026-12-29-lead-first-run-prompts.md`.
+
+| Prompt | When | Settled by |
+| --- | --- | --- |
+| Theme picker, "Choose the text style that looks best with your terminal" | `hasCompletedOnboarding` absent or false | seeded `hasCompletedOnboarding: true` |
+| "Trust this folder?" | no trust record on the repo or a folder above it | seeded `projects[<repo>].hasTrustDialogAccepted: true` |
+| "Claude in Chrome extension detected" | the CLI found the extension in a browser profile (cached as `cachedChromeExtensionInstalled`), the login is a claude.ai subscription, and the server's feature flag `tengu_chrome_auto_enable` (cached in the config) is on | seeded `claudeInChromeDefaultEnabled: false` ("No, keep browser tools off"); an owner's `true` is kept |
+| "Select login method" | no login | the credentials check: no launch, owner task |
+| Update prompt | a newer CLI | `DISABLE_AUTOUPDATER=1` in the launch env |
+
+Seen and not a prompt: the "Auto mode is now Claude Code's default
+permission mode" notice at the top of the first session, which waits for
+nothing. `theme` is not needed: without it the CLI uses its default.
+
+Not seeded. Each is named in the 2.1.358 binary but was not raised in the
+throwaway profile, and each is a decision the owner makes, not a default:
+
+- `--dangerously-skip-permissions` in the lead's command raises a bypass
+  mode warning (`skipDangerousModePermissionPrompt` in settings). The
+  default lead command is `claude`.
+- `ANTHROPIC_API_KEY` in the lead's environment raises an approval of that
+  key (`customApiKeyResponses`).
+- A repository's `.mcp.json` raises an approval of its servers
+  (`enabledMcpjsonServers`, `enableAllProjectMcpServers`).
+- Account notices the server sends, such as the consumer terms choice
+  (`groveChoiceSeenAt` in a profile where it was answered).
+
+The backstop for a prompt not on the list: when a session has not claimed
+its lease at the convert timeout, the loop reads its screen before killing
+it. If the last lines show a Claude Code selection dialog
+(`preflight::stopped_at_prompt`: "enter to confirm", "enter to continue",
+"enter to select", "↑/↓ to navigate" or "Select login method"), the death
+counts as all 3 at once (`Deaths.at_prompt`), since a relaunch would meet
+the same dialog, and the next round asks the owner on the task "automatic
+lead for KEY stopped at a prompt the preflight does not know", with the
+screen, to answer it once by hand in the lead's login and reset
+(recommended) or disable. A prompt drawn any other way is a death like any
+other, and 3 in a row raise "automatic lead for KEY keeps dying".
 
 #### The automatic-work budget (AB-2514)
 
