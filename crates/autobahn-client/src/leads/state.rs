@@ -47,12 +47,17 @@ pub struct Current {
     pub argv: Vec<String>,
     /// The client id it was launched with.
     pub client: String,
-    /// The `[subscriptions]` entry the session was launched under (`[leads]
-    /// subscription` at launch), also in its environment as
-    /// `AUTOBAHN_LEAD_SUBSCRIPTION`; `dispatch` confines the session to
-    /// workers on it or local ones (AB-3126). `None`: launched under none.
+    /// The `[subscriptions]` entry the session was launched under (the
+    /// launch routing's choice among `[leads] subscriptions`, AB-3041),
+    /// also in its environment as `AUTOBAHN_LEAD_SUBSCRIPTION`; `dispatch`
+    /// confines the session to workers on it or local ones (AB-3126).
+    /// `None`: launched under none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription: Option<String>,
+    /// Why the launch routing chose that subscription (AB-3041), so the
+    /// record of a launch names the pool and the reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_reason: Option<String>,
     /// The lead's own claim converted the launch reservation into the lease.
     #[serde(default)]
     pub converted: bool,
@@ -332,6 +337,7 @@ mod tests {
             argv: vec!["claude".into()],
             client: "c".into(),
             subscription: Some("anthropic".into()),
+            subscription_reason: Some("the only pool".into()),
             converted: false,
             wind_down: None,
             exit_sent_ms: None,

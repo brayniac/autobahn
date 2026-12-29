@@ -1068,6 +1068,179 @@ async fn the_leads_listing_drops_an_expired_notice() {
     assert!(read_notices(w.tmp.path()).is_empty());
 }
 
+/// Two claude subscriptions the launch routes across (AB-3041), each with
+/// its own login profile.
+const TWO_SUBS: &str = "[leads]\nenabled = true\nsubscriptions = [\"a\", \"b\"]\n\
+    [leads.projects.AB]\nrepo = \"/src/ab\"\n\
+    [subscriptions.a]\nprofile = \"/profiles/a\"\n\
+    [subscriptions.b]\nprofile = \"/profiles/b\"\n";
+
+/// A budget whose provider serves a reading per subscription name; a name
+/// with none set fails its read.
+fn serve_usages(lp: &mut L<'_>) -> Arc<Mutex<HashMap<String, crate::budget::Reading>>> {
+    use anyhow::Context as _;
+    let map: Arc<Mutex<HashMap<String, crate::budget::Reading>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let m = map.clone();
+    lp.budget = crate::budget::Budget::with_fake(Some(crate::budget::FakeUsage(Arc::new(
+        move |name, _| {
+            m.lock()
+                .unwrap()
+                .get(name)
+                .cloned()
+                .with_context(|| format!("no reading for {name}"))
+        },
+    ))));
+    map
+}
+
+fn set_sub_usage(
+    map: &Arc<Mutex<HashMap<String, crate::budget::Reading>>>,
+    name: &str,
+    used_percent: f64,
+    resets_at_ms: Option<i64>,
+) {
+    map.lock().unwrap().insert(
+        name.into(),
+        crate::budget::Reading {
+            used_percent,
+            resets_at_ms,
+            source: None,
+        },
+    );
+}
+
+/// The one launch's env, as a map.
+fn launch_env_of(w: &World) -> HashMap<String, String> {
+    let launches = w.mux.launches();
+    assert_eq!(launches.len(), 1, "{launches:?}");
+    launches[0].env.iter().cloned().collect()
+}
+
+/// AB-3041: with two subscriptions under budget, the launch runs under the
+/// one whose window resets soonest — its env carries that subscription and
+/// its profile, the record names it with the reason, and the launch log
+/// line does too.
+#[tokio::test]
+async fn the_launch_runs_under_the_sooner_resetting_subscription() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let usages = serve_usages(&mut lp);
+    let c = cfg(TWO_SUBS);
+    // Both under their paced limit; b resets sooner.
+    set_sub_usage(&usages, "a", 10.0, Some(w.clock.now() + WEEK / 2));
+    set_sub_usage(&usages, "b", 10.0, Some(w.clock.now() + WEEK / 4));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+    let env = launch_env_of(&w);
+    assert_eq!(env["AUTOBAHN_LEAD_SUBSCRIPTION"], "b");
+    assert_eq!(env["CLAUDE_CONFIG_DIR"], "/profiles/b");
+    let cur = w.pd("AB").current().unwrap();
+    assert_eq!(cur.subscription.as_deref(), Some("b"));
+    let reason = cur.subscription_reason.unwrap();
+    assert!(reason.contains("soonest reset"), "{reason}");
+    assert!(
+        did.iter()
+            .any(|l| l.contains("under subscription b") && l.contains("soonest reset")),
+        "{did:?}"
+    );
+}
+
+/// AB-3041: a subscription whose burn window is open is preferred over one
+/// merely resetting sooner — its remainder is lost at the reset.
+#[tokio::test]
+async fn an_open_burn_window_wins_the_launch_over_a_sooner_reset() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let usages = serve_usages(&mut lp);
+    // a resets sooner but never burns (burn_window_hours = 0); b's default
+    // 12-hour window is open.
+    let c = cfg(&TWO_SUBS.replace(
+        "[subscriptions.a]\n",
+        "[subscriptions.a]\nburn_window_hours = 0\n",
+    ));
+    set_sub_usage(&usages, "a", 10.0, Some(w.clock.now() + 6 * 60 * MIN));
+    set_sub_usage(&usages, "b", 10.0, Some(w.clock.now() + 10 * 60 * MIN));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+    assert_eq!(launch_env_of(&w)["AUTOBAHN_LEAD_SUBSCRIPTION"], "b");
+    let reason = w.pd("AB").current().unwrap().subscription_reason.unwrap();
+    assert!(reason.contains("burn window is open"), "{reason}");
+}
+
+/// AB-3041: a spent subscription falls through to the next (the reason
+/// names it), and with every one spent nothing launches, each with its
+/// notice.
+#[tokio::test]
+async fn a_spent_subscription_falls_through_and_all_spent_launches_nothing() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let usages = serve_usages(&mut lp);
+    let c = cfg(TWO_SUBS);
+    // b resets sooner but is past the share; a is under.
+    set_sub_usage(&usages, "a", 10.0, Some(w.clock.now() + WEEK / 2));
+    set_sub_usage(&usages, "b", 60.0, Some(w.clock.now() + WEEK / 4));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+    assert_eq!(launch_env_of(&w)["AUTOBAHN_LEAD_SUBSCRIPTION"], "a");
+    let reason = w.pd("AB").current().unwrap().subscription_reason.unwrap();
+    assert!(reason.contains("skipped subscription b"), "{reason}");
+
+    // Both spent: no launch, and each subscription's own notice stands.
+    let w = World::new();
+    let mut lp = w.lp();
+    let usages = serve_usages(&mut lp);
+    set_sub_usage(&usages, "a", 60.0, Some(w.clock.now() + WEEK / 2));
+    set_sub_usage(&usages, "b", 60.0, Some(w.clock.now() + WEEK / 4));
+    w.demand("AB", 20 * MIN);
+    for _ in 0..3 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(!w.mux.exists("AB"));
+    let kinds: Vec<String> = budget_notices(&w).into_iter().map(|(k, _)| k).collect();
+    assert_eq!(kinds, ["budget-a-spent", "budget-b-spent"], "{kinds:?}");
+}
+
+/// AB-3041: vendors are independent. A spent claude subscription pauses
+/// the claude lead but not the agy one, which launches under its own
+/// vendor's subscription, with that profile variable — and no
+/// CLAUDE_CONFIG_DIR.
+#[tokio::test]
+async fn vendors_route_independently() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let usages = serve_usages(&mut lp);
+    let c = cfg("[leads]\nenabled = true\nsubscriptions = [\"a\", \"g\"]\n\
+         [leads.projects.AB]\nrepo = \"/src/ab\"\n\
+         [leads.projects.AG]\nrepo = \"/src/ag\"\ncommand = [\"agy\"]\n\
+         [subscriptions.a]\nprofile = \"/profiles/a\"\n\
+         [subscriptions.g]\nvendor = \"agy\"\nprofile = \"/profiles/g\"\n\
+         profile_env = \"AGY_HOME\"\n");
+    set_sub_usage(&usages, "a", 60.0, Some(w.clock.now() + WEEK / 2));
+    set_sub_usage(&usages, "g", 10.0, Some(w.clock.now() + WEEK / 2));
+    w.demand("AB", 20 * MIN);
+    w.demand("AG", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    assert!(w.mux.exists("AG"), "{did:?}");
+    let env = launch_env_of(&w);
+    assert_eq!(env["AUTOBAHN_LEAD_SUBSCRIPTION"], "g");
+    assert_eq!(env["AGY_HOME"], "/profiles/g");
+    assert!(!env.contains_key("CLAUDE_CONFIG_DIR"), "{env:?}");
+}
+
 #[tokio::test]
 async fn share_zero_pauses_without_a_reading_and_share_one_never_pauses() {
     let w = World::new();
