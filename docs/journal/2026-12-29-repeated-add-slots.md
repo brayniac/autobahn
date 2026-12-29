@@ -1,5 +1,5 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-29
 updated: 2026-12-29
 task: AB-4059
@@ -22,8 +22,6 @@ slots again: the reviewer's probe ended with 4 slots instead of 3. The
 error of a failed `fetch` also did not say how to go on.
 
 ## What shipped
-
-Outcome open until the tests below pass.
 
 - `add_slots` no longer clears `pending_add` after the server's answer. It
   passes the request to `dispatch_next`, which clears it once the slot's
