@@ -113,8 +113,8 @@ Anthropic account's monthly API credit, follows the AB-3275 reading
   and the ended job directories on this machine that the ledger lacks and
   whose spec names a credit, for every worker backed by the same credit,
   each counted whole at its end with the cost its agent reported. A running
-  job is not counted. An unreadable ledger, or the unreadable spec of an ended job of
-  a backed worker, refuses the dispatch. `credit_entry_of` and
+  job is not counted. An unreadable ledger, or the unreadable spec of an
+  ended job of a backed worker, refuses the dispatch. `credit_entry_of` and
   `record_credit_job` build and write a job's entry; the job's spec
   records its credit (`Spec.api_credit`, since the worker config in the
   spec never carries `api_credit`). The supervisor writes the entry when
