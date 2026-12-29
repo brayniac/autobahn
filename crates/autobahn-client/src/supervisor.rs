@@ -543,6 +543,7 @@ pub fn run_job_main(args: &[String]) -> i32 {
     if let Some(owner) = payload.hooks.owner_pid() {
         watch_owner(owner, layout.ctl(&id), id.clone());
     }
+    let ledger_dir = state_dir.clone();
     rt.block_on(async move {
         let ctl = layout.ctl(&id);
         let p = payload.clone();
@@ -551,6 +552,21 @@ pub fn run_job_main(args: &[String]) -> i32 {
         } else {
             supervise_main(layout, id.clone(), payload).await
         };
+        // The credit guard's record of an ended credit-backed job (AB-3041),
+        // which outlives the job directory. gc writes it too, before it
+        // removes anything of the job, so a failure here is only logged.
+        if let Ok(st) = jobfiles::read_state(&ctl)
+            && let Ok(spec) = jobfiles::read_spec(&ctl)
+            && let Err(e) = crate::dispatch::record_credit_job(
+                &ledger_dir,
+                &id,
+                &st,
+                &spec,
+                jobfiles::now_ms() as i64,
+            )
+        {
+            tracing::warn!("job {id}: writing its API-credit ledger entry: {e:#}");
+        }
         // After `done` and with the job's locks free, so that neither a
         // waiting client nor a new dispatch of the task waits for this call.
         if let Ok(st) = jobfiles::read_state(&ctl)

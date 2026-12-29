@@ -784,6 +784,10 @@ impl Service {
         if let Some(key) = project {
             let p = self.resolve_project(actor, key).await?;
             qb.push(" AND a.project_id = ").push_bind(p.id);
+        } else {
+            // What is left of a merged project is in no listing; its alerts
+            // are read only by naming its `_MERGED` key.
+            qb.push(" AND p.merged_into IS NULL");
         }
         if !include_cleared {
             qb.push(" AND a.cleared_at IS NULL");

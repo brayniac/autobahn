@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use anyhow::{Result, bail};
 
-use super::server::{End, Lease, Question, Reason, Release};
+use super::server::{End, HandoffDoc, Lease, Question, Reason, Release};
 use super::tmux::Launch;
 use super::*;
 
@@ -21,6 +21,10 @@ struct FakeServer {
     calls: Mutex<Vec<String>>,
     /// Each lead_demand call's project and ask, in order.
     asks: Mutex<Vec<(String, DemandAsk)>>,
+    /// The project's lead handoff docs, as `list_docs` would list them.
+    docs: Mutex<Vec<HandoffDoc>>,
+    /// `list_docs` fails while `lead_demand` answers.
+    docs_down: Mutex<bool>,
 }
 
 impl FakeServer {
@@ -71,9 +75,24 @@ impl LeadServer for &FakeServer {
     async fn usage_recorded(&self, _p: &str, _s: &str) -> Result<bool> {
         Ok(*self.usage.lock().unwrap())
     }
-    async fn record_usage(&self, project: &str, session: &str) -> Result<()> {
+    async fn record_usage(
+        &self,
+        project: &str,
+        session: &str,
+        profile: Option<&std::path::Path>,
+    ) -> Result<()> {
         self.log(format!("record_usage {project} {session}"));
+        if let Some(p) = profile {
+            self.log(format!("record_usage_profile {session} {}", p.display()));
+        }
         Ok(())
+    }
+    async fn lead_handoffs(&self, project: &str) -> Result<Vec<HandoffDoc>> {
+        if *self.down.lock().unwrap() || *self.docs_down.lock().unwrap() {
+            bail!("unreachable");
+        }
+        self.log(format!("lead_handoffs {project}"));
+        Ok(self.docs.lock().unwrap().clone())
     }
     async fn register(&self, r: &Registration) -> Result<()> {
         self.log(format!("register {}", r.lead_projects.join(",")));
@@ -89,6 +108,7 @@ impl LeadServer for &FakeServer {
     }
     async fn ask_owner(&self, task: &str, q: &OwnerQuestion, _c: &str) -> Result<String> {
         self.log(format!("ask_owner {task} {}", q.recommendation));
+        self.log(format!("question_text {task} {}", q.question));
         Ok(format!("{task}#q1"))
     }
     async fn apply_answer(&self, id: &str, note: &str, _c: &str) -> Result<()> {
@@ -164,7 +184,8 @@ impl Mux for &FakeMux {
         Ok(self.panes.lock().unwrap()[session].screen.clone())
     }
     fn scrollback(&self, session: &str) -> Result<String> {
-        Ok(format!("scrollback of {session}\n"))
+        let screen = self.panes.lock().unwrap()[session].screen.clone();
+        Ok(format!("scrollback of {session}\n{screen}\n"))
     }
     fn type_line(&self, session: &str, text: &str) -> Result<()> {
         if let Some(p) = self.panes.lock().unwrap().get_mut(session) {
@@ -256,6 +277,32 @@ impl World {
                 client: Some("client-1".into()),
                 reserved: false,
             })
+        });
+    }
+    /// The lead released its lease without running lead-suspend: no
+    /// handoff doc, and no `handoff_path` on the release (AB-3818).
+    fn lead_releases_without_doc(&self, key: &str) {
+        let s = self.pd(key).current().unwrap().session;
+        let at = self.clock.now();
+        self.server.set(key, |d| {
+            d.lead_lease = None;
+            d.last_release = Some(Release {
+                session: s.clone(),
+                at,
+                handoff_path: None,
+            });
+            d.last_end = Some(End {
+                kind: "released".into(),
+                session: s,
+                at,
+            });
+        });
+    }
+    /// A lead handoff doc version written now.
+    fn doc_written(&self, path: &str) {
+        self.server.docs.lock().unwrap().push(HandoffDoc {
+            path: path.into(),
+            written_ms: self.clock.now(),
         });
     }
     /// The lead suspended: handoff, usage, release.
@@ -409,6 +456,139 @@ async fn a_clean_suspend_respawns_only_for_newer_reasons() {
 }
 
 #[tokio::test]
+async fn a_reason_arising_while_the_lead_ran_relaunches_after_its_clean_end() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    // A new reason (an owner answers) while the lead is suspending; the
+    // suspend ends clean a minute later without seeing it (AB-3981).
+    w.demand("AB", 0);
+    w.clock.advance(MIN);
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(did.iter().any(|l| l.contains("ended clean")), "{did:?}");
+    assert_eq!(
+        w.pd("AB").last_end().unwrap().started_ms,
+        Some(T0 + MIN),
+        "the clean end records the session's launch"
+    );
+    // Past min_gap_minutes, the unseen reason launches the next lead.
+    w.clock.advance(31 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+}
+
+#[tokio::test]
+async fn a_leads_repeated_listing_of_a_waiting_task_launches_nothing_but_an_answer_does() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    for n in 0..3 {
+        // Each lead is launched for fresh demand, lists the same waiting
+        // task in a new doc version and suspends clean.
+        w.demand("AB", 20 * MIN);
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+        let did = lp.round(&c).await;
+        assert_eq!(w.mux.launches().len(), n + 1, "{did:?}");
+        w.lead_claims("AB");
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+        w.doc_written("handoffs/lead-2026-12-29");
+        let doc_at = w.clock.now();
+        w.clock.advance(MIN);
+        w.lead_suspends("AB");
+        w.mux.with("AB", |p| p.dead = Some(Some(0)));
+        lp.round(&c).await;
+        assert!(w.pd("AB").last_end().unwrap().clean);
+        w.server.set("AB", |d| {
+            d.reasons.push(Reason {
+                kind: "ready_dispatch".into(),
+                task: "AB-2".into(),
+                since: doc_at,
+            })
+        });
+        // Hours pass: the listing is not news, and no lead launches.
+        for _ in 0..4 {
+            w.clock.advance(60 * MIN);
+            lp.round(&c).await;
+            lp.round(&c).await;
+        }
+        assert_eq!(w.mux.launches().len(), n + 1, "relaunched for its listing");
+    }
+    // An owner's answer that arrives while a lead runs does launch one.
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.launches().len(), 4);
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.demand("AB", 0);
+    w.server
+        .set("AB", |d| d.reasons[0].kind = "owner_answered".into());
+    w.clock.advance(MIN);
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    lp.round(&c).await;
+    w.clock.advance(60 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.launches().len(), 5, "the answer was dropped");
+}
+
+#[tokio::test]
+async fn fully_filtered_demand_is_said_once_in_sixty_passes_not_on_each() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    w.clock.advance(MIN);
+    // The classification pass already filters the reason the lead was
+    // launched for, which the server still reports, and says so once.
+    let did = lp.round(&c).await;
+    // It names both boundaries: `ready_dispatch` is filtered by the end.
+    let e = w.pd("AB").last_end().unwrap();
+    let want = format!(
+        "all 1 server demand reason(s) predate the last clean-ended \
+         session's launch at {} (ready_dispatch: its end at {})",
+        crate::leads::rfc3339(e.started_ms.unwrap()),
+        crate::leads::rfc3339(e.at_ms)
+    );
+    assert!(did.iter().any(|l| l.contains(&want)), "{did:?}");
+    // The next 2 * FILTERED_DEMAND_LOG_EVERY passes repeat it twice.
+    let mut said = 0;
+    for _ in 0..2 * FILTERED_DEMAND_LOG_EVERY {
+        w.clock.advance(MIN);
+        let did = lp.round(&c).await;
+        said += did.iter().filter(|l| l.contains("predate")).count();
+    }
+    assert_eq!(said, 2);
+    assert!(!w.mux.exists("AB"), "a filtered reason never launches");
+    // A reason newer than the launch ends the silence.
+    w.demand("AB", 15 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.mux.exists("AB"));
+}
+
+#[tokio::test]
 async fn a_death_backs_off_records_usage_releases_and_says_so_in_the_next_prompt() {
     let w = World::new();
     let mut lp = w.lp();
@@ -452,6 +632,7 @@ async fn three_deaths_stop_launches_and_ask_the_owner_whose_answer_is_applied() 
         .set_deaths(&Deaths {
             count: 2,
             next_ms: None,
+            ..Default::default()
         })
         .unwrap();
     launched(&w, &mut lp, &c).await;
@@ -512,6 +693,7 @@ async fn a_disable_answer_disables_the_project_on_this_client() {
     pd.set_deaths(&Deaths {
         count: 3,
         next_ms: None,
+        ..Default::default()
     })
     .unwrap();
     pd.set_asked(Some(&state::Asked {
@@ -565,6 +747,59 @@ async fn a_session_that_never_claims_the_lease_is_killed_as_died_after_3_minutes
             .any(|l| l.contains("did not claim the lead lease"))
     );
     assert_eq!(w.pd("AB").deaths().count, 1);
+}
+
+/// The bottom of the screen of a Claude Code 2.1.358 session at the Chrome
+/// dialog, as `tmux capture-pane` showed it in a fresh profile.
+const CHROME_DIALOG: &str = "\
+  Claude in Chrome extension detected
+  Claude will use your Chrome browser by default — navigating sites, filling forms, and capturing
+  ❯ No, keep browser tools off
+    Yes, use my browser
+  enter to confirm · esc to keep browser tools off
+";
+
+#[tokio::test]
+async fn a_lead_stopped_at_an_unknown_prompt_asks_the_owner_after_one_death() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.mux.with("AB", |p| p.screen = CHROME_DIALOG.into());
+    w.clock.advance(3 * MIN);
+    let did = lp.round(&c).await;
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    assert!(
+        did.iter().any(|l| l.contains("interactive prompt")),
+        "{did:?}"
+    );
+    let d = w.pd("AB").deaths();
+    assert!(d.at_prompt, "{d:?}");
+    assert_eq!(d.count, MAX_DEATHS, "a relaunch would meet the same prompt");
+
+    // The owner is asked at once, with the screen, under its own title.
+    lp.round(&c).await;
+    assert!(
+        w.server.called(
+            "owner_task AB automatic lead for AB stopped at a prompt the preflight does not know"
+        ),
+        "{:?}",
+        w.server.calls()
+    );
+    assert!(w.server.called("ask_owner AB-99 reset"));
+    assert!(
+        !w.server
+            .called("owner_task AB automatic lead for AB keeps dying")
+    );
+    let n = read_notices(w.tmp.path());
+    assert!(
+        n.iter()
+            .any(|n| n.kind == "keeps-dying" && n.message.contains("prompt")),
+        "{n:?}"
+    );
+    w.clock.advance(600 * MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.launches().len(), 1, "no relaunch before the answer");
 }
 
 #[tokio::test]
@@ -623,6 +858,270 @@ async fn a_released_lead_that_never_goes_idle_is_killed_after_twice_the_grace() 
     // clean end, and the deaths count stays clear.
     assert!(w.pd("AB").last_end().unwrap().clean);
     assert_eq!(w.pd("AB").deaths().count, 0);
+}
+
+#[tokio::test]
+async fn a_release_with_no_suspend_handoff_is_nudged_not_exited_and_exits_once_the_doc_exists() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    // The lead releases its lease without lead-suspend: no doc written.
+    w.lead_releases_without_doc("AB");
+    w.mux.with("AB", |p| p.screen = "done\n│ > \n".into());
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION], "{did:?}");
+    assert!(
+        did.iter().any(|l| l.contains("no suspend handoff")),
+        "{did:?}"
+    );
+    assert!(w.pd("AB").current().unwrap().suspend_nudge_ms.is_some());
+    // The nudged lead suspends: doc, usage; the repeated release does not
+    // change the stored one, so the doc is what the client sees.
+    *w.server.usage.lock().unwrap() = true;
+    w.doc_written("handoffs/lead-2026-12-29");
+    w.mux.with("AB", |p| p.screen = "suspended\n│ > \n".into());
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION, EXIT_COMMAND]);
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    lp.round(&c).await;
+    assert!(w.pd("AB").last_end().unwrap().clean);
+    assert_eq!(w.pd("AB").deaths().count, 0);
+}
+
+#[tokio::test]
+async fn a_nudged_lead_that_never_writes_the_doc_is_killed_after_the_grace() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.lead_releases_without_doc("AB");
+    w.mux.with("AB", |p| p.screen = "done\n│ > \n".into());
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION]);
+    // The doc never appears: the grace ends the session, and the journal
+    // line names the missing doc.
+    for _ in 0..14 {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+        assert!(w.mux.exists("AB"), "not past the grace yet");
+    }
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    assert!(did.iter().any(|l| l.contains("handoffs/lead-*")), "{did:?}");
+    assert!(!w.pd("AB").last_end().unwrap().clean);
+    assert_eq!(w.pd("AB").deaths().count, 1);
+}
+
+#[tokio::test]
+async fn a_release_that_names_no_doc_but_wrote_one_is_exited_and_clean() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    // The lead wrote the doc but called release_lead without handoff_path.
+    *w.server.usage.lock().unwrap() = true;
+    w.doc_written("handoffs/lead-2026-12-29");
+    w.lead_releases_without_doc("AB");
+    w.mux.with("AB", |p| p.screen = "done\n│ > \n".into());
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(
+        w.mux.typed("AB"),
+        [EXIT_COMMAND],
+        "no nudge: the doc exists"
+    );
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    lp.round(&c).await;
+    assert!(w.pd("AB").last_end().unwrap().clean);
+    assert_eq!(w.pd("AB").deaths().count, 0);
+}
+
+/// Launch AB, claim, release with no doc, sit idle: two rounds later the
+/// client has typed the suspend nudge.
+async fn nudged(w: &World, lp: &mut L<'_>, c: &Config) {
+    launched(w, lp, c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(c).await;
+    w.lead_releases_without_doc("AB");
+    w.mux.with("AB", |p| p.screen = "done\n│ > \n".into());
+    w.clock.advance(MIN);
+    lp.round(c).await;
+    w.clock.advance(MIN);
+    lp.round(c).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION]);
+}
+
+#[tokio::test]
+async fn a_lead_handoff_from_before_the_session_does_not_count_as_its_suspend_doc() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    // The last session's doc, written before this one started.
+    w.doc_written("handoffs/lead-2026-12-28");
+    w.clock.advance(MIN);
+    nudged(&w, &mut lp, &c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION]);
+}
+
+#[tokio::test]
+async fn a_lead_nudged_late_is_not_killed_while_it_writes_the_doc() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.lead_releases_without_doc("AB");
+    // Busy for 28 minutes after the release.
+    for i in 0..28 {
+        w.mux.with("AB", |p| {
+            p.screen = format!("✻ working {i} (esc to interrupt)")
+        });
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+    }
+    assert!(w.mux.typed("AB").is_empty());
+    // Idle: nudged at about 29 minutes after the release.
+    w.mux.with("AB", |p| p.screen = "done\n│ > \n".into());
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION]);
+    // It writes the doc and is still busy a few minutes later.
+    w.doc_written("handoffs/lead-2026-12-29");
+    for i in 0..3 {
+        w.mux.with("AB", |p| {
+            p.screen = format!("✻ writing {i} (esc to interrupt)")
+        });
+        w.clock.advance(MIN);
+        let did = lp.round(&c).await;
+        assert!(w.mux.exists("AB"), "killed while writing the doc: {did:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_busy_nudged_lead_that_never_writes_the_doc_is_killed_after_the_grace() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    nudged(&w, &mut lp, &c).await;
+    for i in 0..14 {
+        w.mux.with("AB", |p| {
+            p.screen = format!("✻ working {i} (esc to interrupt)")
+        });
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+        assert!(w.mux.exists("AB"), "not past the grace yet");
+    }
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    assert!(did.iter().any(|l| l.contains("handoffs/lead-*")), "{did:?}");
+    assert_eq!(w.pd("AB").deaths().count, 1);
+}
+
+#[tokio::test]
+async fn a_released_lead_whose_doc_check_keeps_failing_is_killed_after_twice_the_grace() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.lead_releases_without_doc("AB");
+    w.mux.with("AB", |p| p.screen = "done\n│ > \n".into());
+    // `list_docs` fails; `lead_demand` still answers.
+    *w.server.docs_down.lock().unwrap() = true;
+    for _ in 0..29 {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+        assert!(w.mux.exists("AB"), "not past twice the grace yet");
+        assert!(w.mux.typed("AB").is_empty(), "neither nudged nor exited");
+    }
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    assert!(
+        did.iter()
+            .any(|l| l.contains("check for a suspend handoff")),
+        "{did:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_nudged_leads_own_dispatches_do_not_launch_another_lead() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    nudged(&w, &mut lp, &c).await;
+    w.clock.advance(MIN);
+    *w.server.usage.lock().unwrap() = true;
+    w.doc_written("handoffs/lead-2026-12-29");
+    let doc_at = w.clock.now();
+    w.mux.with("AB", |p| p.screen = "suspended\n│ > \n".into());
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION, EXIT_COMMAND]);
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    lp.round(&c).await;
+    assert!(w.pd("AB").last_end().unwrap().clean);
+    // The server dates the doc's "Next dispatches" from its version,
+    // which is after the session's launch; the end filters them.
+    w.server.set("AB", |d| {
+        d.needed = true;
+        d.reasons = vec![Reason {
+            kind: "ready_dispatch".into(),
+            task: "AB-2".into(),
+            since: doc_at,
+        }];
+    });
+    w.clock.advance(60 * MIN);
+    lp.round(&c).await;
+    lp.round(&c).await;
+    assert_eq!(w.mux.launches().len(), 1, "relaunched for its own doc");
+}
+
+#[tokio::test]
+async fn the_leads_listing_shows_a_nudged_session() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    nudged(&w, &mut lp, &c).await;
+    let s = super::cli::list(&c, w.tmp.path(), w.clock.now());
+    assert!(
+        s.contains("released its lease with no handoffs/lead-* doc written, nudged to suspend at"),
+        "{s}"
+    );
 }
 
 #[tokio::test]
@@ -1013,6 +1512,304 @@ async fn the_leads_listing_drops_an_expired_notice() {
     let after = super::cli::list(&c, w.tmp.path(), resets);
     assert!(!after.contains("burn window is open"), "{after}");
     assert!(read_notices(w.tmp.path()).is_empty());
+}
+
+/// Two claude subscriptions the launch routes across (AB-3041), each with
+/// its own login profile.
+const TWO_SUBS: &str = "[leads]\nenabled = true\nsubscriptions = [\"a\", \"b\"]\n\
+    [leads.projects.AB]\nrepo = \"/src/ab\"\n\
+    [subscriptions.a]\nprofile = \"/profiles/a\"\n\
+    [subscriptions.b]\nprofile = \"/profiles/b\"\n";
+
+/// A budget whose provider serves a reading per subscription name; a name
+/// with none set fails its read.
+fn serve_usages(lp: &mut L<'_>) -> Arc<Mutex<HashMap<String, crate::budget::Reading>>> {
+    use anyhow::Context as _;
+    let map: Arc<Mutex<HashMap<String, crate::budget::Reading>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let m = map.clone();
+    lp.budget = crate::budget::Budget::with_fake(Some(crate::budget::FakeUsage(Arc::new(
+        move |name, _| {
+            m.lock()
+                .unwrap()
+                .get(name)
+                .cloned()
+                .with_context(|| format!("no reading for {name}"))
+        },
+    ))));
+    map
+}
+
+fn set_sub_usage(
+    map: &Arc<Mutex<HashMap<String, crate::budget::Reading>>>,
+    name: &str,
+    used_percent: f64,
+    resets_at_ms: Option<i64>,
+) {
+    map.lock().unwrap().insert(
+        name.into(),
+        crate::budget::Reading {
+            used_percent,
+            resets_at_ms,
+            source: None,
+        },
+    );
+}
+
+/// The one launch's env, as a map.
+fn launch_env_of(w: &World) -> HashMap<String, String> {
+    let launches = w.mux.launches();
+    assert_eq!(launches.len(), 1, "{launches:?}");
+    launches[0].env.iter().cloned().collect()
+}
+
+/// AB-3041: with two subscriptions under budget, the launch runs under the
+/// one whose window resets soonest — its env carries that subscription and
+/// its profile, the record names it with the reason, and the launch log
+/// line does too.
+#[tokio::test]
+async fn the_launch_runs_under_the_sooner_resetting_subscription() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let usages = serve_usages(&mut lp);
+    let c = cfg(TWO_SUBS);
+    // Both under their paced limit; b resets sooner.
+    set_sub_usage(&usages, "a", 10.0, Some(w.clock.now() + WEEK / 2));
+    set_sub_usage(&usages, "b", 10.0, Some(w.clock.now() + WEEK / 4));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+    let env = launch_env_of(&w);
+    assert_eq!(env["AUTOBAHN_LEAD_SUBSCRIPTION"], "b");
+    assert_eq!(env["CLAUDE_CONFIG_DIR"], "/profiles/b");
+    let cur = w.pd("AB").current().unwrap();
+    assert_eq!(cur.subscription.as_deref(), Some("b"));
+    let reason = cur.subscription_reason.unwrap();
+    assert!(reason.contains("soonest reset"), "{reason}");
+    assert!(
+        did.iter()
+            .any(|l| l.contains("under subscription b") && l.contains("soonest reset")),
+        "{did:?}"
+    );
+    // The listing names the session's pool and the reason too.
+    let listing = super::cli::list(&c, w.tmp.path(), w.clock.now());
+    assert!(
+        listing.contains("under subscription b (") && listing.contains("soonest reset"),
+        "{listing}"
+    );
+}
+
+/// AB-3041: a subscription whose burn window is open is preferred over one
+/// merely resetting sooner — its remainder is lost at the reset.
+#[tokio::test]
+async fn an_open_burn_window_wins_the_launch_over_a_sooner_reset() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let usages = serve_usages(&mut lp);
+    // a resets sooner but never burns (burn_window_hours = 0); b's default
+    // 12-hour window is open.
+    let c = cfg(&TWO_SUBS.replace(
+        "[subscriptions.a]\n",
+        "[subscriptions.a]\nburn_window_hours = 0\n",
+    ));
+    set_sub_usage(&usages, "a", 10.0, Some(w.clock.now() + 6 * 60 * MIN));
+    set_sub_usage(&usages, "b", 10.0, Some(w.clock.now() + 10 * 60 * MIN));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+    assert_eq!(launch_env_of(&w)["AUTOBAHN_LEAD_SUBSCRIPTION"], "b");
+    let reason = w.pd("AB").current().unwrap().subscription_reason.unwrap();
+    assert!(reason.contains("burn window is open"), "{reason}");
+}
+
+/// AB-3041: a spent subscription falls through to the next (the reason
+/// names it), and with every one spent nothing launches, each with its
+/// notice.
+#[tokio::test]
+async fn a_spent_subscription_falls_through_and_all_spent_launches_nothing() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let usages = serve_usages(&mut lp);
+    let c = cfg(TWO_SUBS);
+    // b resets sooner but is past the share; a is under.
+    set_sub_usage(&usages, "a", 10.0, Some(w.clock.now() + WEEK / 2));
+    set_sub_usage(&usages, "b", 60.0, Some(w.clock.now() + WEEK / 4));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+    assert_eq!(launch_env_of(&w)["AUTOBAHN_LEAD_SUBSCRIPTION"], "a");
+    let reason = w.pd("AB").current().unwrap().subscription_reason.unwrap();
+    assert!(reason.contains("skipped subscription b"), "{reason}");
+
+    // Both spent: no launch, and each subscription's own notice stands.
+    let w = World::new();
+    let mut lp = w.lp();
+    let usages = serve_usages(&mut lp);
+    set_sub_usage(&usages, "a", 60.0, Some(w.clock.now() + WEEK / 2));
+    set_sub_usage(&usages, "b", 60.0, Some(w.clock.now() + WEEK / 4));
+    w.demand("AB", 20 * MIN);
+    for _ in 0..3 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(!w.mux.exists("AB"));
+    let kinds: Vec<String> = budget_notices(&w).into_iter().map(|(k, _)| k).collect();
+    assert_eq!(kinds, ["budget-a-spent", "budget-b-spent"], "{kinds:?}");
+}
+
+/// AB-3041: vendors are independent. A spent claude subscription pauses
+/// the claude lead but not the agy one, which launches under its own
+/// vendor's subscription, with that profile variable — and no
+/// CLAUDE_CONFIG_DIR.
+#[tokio::test]
+async fn vendors_route_independently() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let usages = serve_usages(&mut lp);
+    let c = cfg("[leads]\nenabled = true\nsubscriptions = [\"a\", \"g\"]\n\
+         [leads.projects.AB]\nrepo = \"/src/ab\"\n\
+         [leads.projects.AG]\nrepo = \"/src/ag\"\ncommand = [\"agy\"]\n\
+         [subscriptions.a]\nvendor = \"claude\"\nprofile = \"/profiles/a\"\n\
+         [subscriptions.g]\nvendor = \"agy\"\nautomatic_share = 1\n\
+         profile = \"/profiles/g\"\nprofile_env = \"AGY_HOME\"\n");
+    set_sub_usage(&usages, "a", 60.0, Some(w.clock.now() + WEEK / 2));
+    w.demand("AB", 20 * MIN);
+    w.demand("AG", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    assert!(w.mux.exists("AG"), "{did:?}");
+    let env = launch_env_of(&w);
+    assert_eq!(env["AUTOBAHN_LEAD_SUBSCRIPTION"], "g");
+    assert_eq!(env["AGY_HOME"], "/profiles/g");
+    assert!(!env.contains_key("CLAUDE_CONFIG_DIR"), "{env:?}");
+}
+
+/// AB-3041: the singular `[leads] subscription` gates every lead command,
+/// as before routing, not only one named `claude`: a wrapper script's
+/// lead at 100% of the weekly limit does not launch. An entry of the list
+/// with no explicit vendor does the same.
+#[tokio::test]
+async fn a_subscription_without_a_vendor_gates_every_lead_command() {
+    let wrapped = |c: &str| {
+        c.replace(
+            "[leads.projects.AB]\nrepo = \"/src/ab\"\n",
+            "[leads.projects.AB]\nrepo = \"/src/ab\"\ncommand = [\"/opt/claude-lead\"]\n",
+        )
+    };
+    for text in [
+        wrapped(AB_BUDGET),
+        wrapped(&AB_BUDGET.replace(
+            "subscription = \"anthropic\"",
+            "subscriptions = [\"anthropic\"]",
+        )),
+    ] {
+        let w = World::new();
+        let mut lp = w.lp();
+        let reading = serve_usage(&mut lp);
+        set_usage(&reading, 100.0, Some(w.clock.now() + WEEK / 2));
+        let c = cfg(&text);
+        w.demand("AB", 20 * MIN);
+        for _ in 0..3 {
+            lp.round(&c).await;
+            w.clock.advance(MIN);
+        }
+        assert!(!w.mux.exists("AB"), "{text}");
+    }
+}
+
+/// AB-3041: with `[leads]` subscriptions configured, a lead command none
+/// of them applies to is not launched ungated: a vendor-`claude` entry
+/// does not serve the wrapper `/opt/claude-lead` (vendor `claude-lead`),
+/// at 100% usage or with `automatic_share = 0`. The launch waits, with a
+/// notice naming the vendor.
+#[tokio::test]
+async fn a_command_no_configured_subscription_serves_is_not_launched() {
+    let base = "[leads]\nenabled = true\nsubscriptions = [\"a\"]\n\
+         [leads.projects.AB]\nrepo = \"/src/ab\"\ncommand = [\"/opt/claude-lead\"]\n\
+         [subscriptions.a]\nvendor = \"claude\"\n";
+    for text in [
+        base.to_string(),
+        base.replace(
+            "vendor = \"claude\"\n",
+            "vendor = \"claude\"\nautomatic_share = 0\n",
+        ),
+    ] {
+        let w = World::new();
+        let mut lp = w.lp();
+        let reading = serve_usage(&mut lp);
+        set_usage(&reading, 100.0, Some(w.clock.now() + WEEK / 2));
+        let c = cfg(&text);
+        w.demand("AB", 20 * MIN);
+        for _ in 0..3 {
+            lp.round(&c).await;
+            w.clock.advance(MIN);
+        }
+        assert!(!w.mux.exists("AB"), "{text}");
+        let n: Vec<_> = read_notices(w.tmp.path())
+            .into_iter()
+            .filter(|n| n.kind == "lead-route")
+            .collect();
+        assert!(
+            n.len() == 1 && n[0].message.contains("vendor \"claude-lead\""),
+            "{n:?}"
+        );
+    }
+}
+
+/// AB-3041: `leads check` prints the route line `launch_lines` writes: no
+/// subscription configured (launched under none, said so), and a command
+/// no configured subscription serves (no launch, a fault of the setup).
+#[tokio::test]
+async fn leads_check_prints_the_route() {
+    let login = Login::new();
+    let sd = tempfile::tempdir().unwrap();
+    let args = super::cli::Args {
+        config: None,
+        state_dir: None,
+        server: None,
+        token: None,
+        command: None,
+    };
+    let budget =
+        crate::budget::Budget::with_fake(Some(crate::budget::FakeUsage(Arc::new(|_, _| {
+            anyhow::bail!("no reading")
+        }))));
+    let project = format!(
+        "[leads]\nenabled = true\ntmux = \"/nonexistent/tmux\"\n{{subs}}\
+         [leads.projects.AB]\nrepo = {:?}\ncommand = [\"/opt/claude-lead\"]\n",
+        login.repo.to_str().unwrap()
+    );
+    let none = cfg(&project.replace("{subs}", ""));
+    let (text, _) =
+        super::cli::check_with(&args, &none, sd.path(), Some("AB"), &budget, &login.env)
+            .await
+            .unwrap();
+    assert!(
+        text.contains("route: under no subscription (no [leads] subscription is configured"),
+        "{text}"
+    );
+    let unserved = cfg(&format!(
+        "{}[subscriptions.a]\nvendor = \"claude\"\n",
+        project.replace("{subs}", "subscriptions = [\"a\"]\n")
+    ));
+    let (text, code) =
+        super::cli::check_with(&args, &unserved, sd.path(), Some("AB"), &budget, &login.env)
+            .await
+            .unwrap();
+    assert!(
+        text.contains("route: no launch: no [leads] subscription applies")
+            && text.contains("vendor \"claude-lead\""),
+        "{text}"
+    );
+    assert_ne!(code, 0, "{text}");
 }
 
 #[tokio::test]
@@ -1519,6 +2316,14 @@ async fn the_preflight_seeds_repo_trust_before_the_launch() {
     // The record an interactively trusted repo has, written before tmux
     // started the CLI.
     assert_eq!(login.trusted(), Some(true));
+    // And the first-run answers (AB-3709): no theme picker, no Chrome
+    // dialog.
+    let v: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(login.profile().join(".claude.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(v["hasCompletedOnboarding"], true);
+    assert_eq!(v["claudeInChromeDefaultEnabled"], false);
     let l = &w.mux.launches()[0];
     let env: HashMap<_, _> = l.env.iter().cloned().collect();
     assert_eq!(env["DISABLE_AUTOUPDATER"], "1");
@@ -1601,6 +2406,202 @@ async fn expired_credentials_block_the_launch_with_one_owner_task_and_no_death()
             .iter()
             .any(|n| n.kind.starts_with("credentials"))
     );
+}
+
+/// Two claude subscriptions whose profiles are `a` and `b` under the
+/// login's temporary directory, for the routed preflight (AB-3041).
+fn two_profiles(login: &Login, b: &Path) -> (PathBuf, Config) {
+    let a = login._tmp.path().join("a");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(b).unwrap();
+    let c = cfg(&format!(
+        "[leads]\nenabled = true\nsubscriptions = [\"a\", \"b\"]\n\
+         [leads.projects.AB]\nrepo = {:?}\n\
+         [subscriptions.a]\nprofile = {:?}\n[subscriptions.b]\nprofile = {:?}\n",
+        login.repo.to_str().unwrap(),
+        a.to_str().unwrap(),
+        b.to_str().unwrap()
+    ));
+    (a, c)
+}
+
+/// A login file in `profile` whose refresh token expires at `at`.
+fn login_in(profile: &Path, at: i64) {
+    std::fs::write(
+        profile.join(".credentials.json"),
+        serde_json::json!({"claudeAiOauth": {
+            "accessToken": "a", "expiresAt": at,
+            "refreshToken": "r", "refreshTokenExpiresAt": at,
+        }})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+/// AB-3041: the routed preflight checks the chosen subscription's own
+/// login, in its own profile, even when that profile is the service's
+/// own `CLAUDE_CONFIG_DIR` — not the primary's credentials file. The
+/// primary's missing login is named in the notice and the owner task, and
+/// stops only the launches routed to it.
+#[tokio::test]
+async fn the_routed_preflight_checks_the_chosen_login_in_the_services_own_profile() {
+    let w = World::new();
+    let login = Login::new();
+    let b = login.profile().to_path_buf();
+    let (_a, c) = two_profiles(&login, &b);
+    login_in(&b, T0 + 30 * DAY);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let usages = serve_usages(&mut lp);
+    set_sub_usage(&usages, "a", 10.0, Some(w.clock.now() + WEEK / 2));
+    set_sub_usage(&usages, "b", 10.0, Some(w.clock.now() + WEEK / 4));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+    let env = launch_env_of(&w);
+    assert_eq!(env["AUTOBAHN_LEAD_SUBSCRIPTION"], "b");
+    assert_eq!(env["CLAUDE_CONFIG_DIR"], b.display().to_string());
+    let n = read_notices(w.tmp.path());
+    assert!(
+        n.iter().any(|n| n.kind == "credentials"
+            && n.message.contains("under an expired login")
+            && n.message.contains("subscription a's login")),
+        "{n:?}"
+    );
+    assert!(
+        w.server
+            .called("owner_task AB automatic leads on box: the lead login of subscription a needs signing in"),
+        "{:?}",
+        w.server.calls()
+    );
+}
+
+/// AB-3041: the ordinary routed case — the chosen profile differs from
+/// the service's, which has no login at all: the launch is checked and
+/// seeded in the chosen profile and runs there.
+#[tokio::test]
+async fn the_routed_preflight_checks_and_seeds_the_chosen_profile() {
+    let w = World::new();
+    let login = Login::new();
+    let b = login._tmp.path().join("b");
+    let (a, c) = two_profiles(&login, &b);
+    login_in(&a, T0 + 30 * DAY);
+    login_in(&b, T0 + 30 * DAY);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let usages = serve_usages(&mut lp);
+    set_sub_usage(&usages, "a", 10.0, Some(w.clock.now() + WEEK / 2));
+    set_sub_usage(&usages, "b", 10.0, Some(w.clock.now() + WEEK / 4));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+    assert_eq!(
+        launch_env_of(&w)["CLAUDE_CONFIG_DIR"],
+        b.display().to_string()
+    );
+    // Seeded in b's profile, not the service's.
+    assert!(b.join(".claude.json").is_file());
+    assert!(!login.profile().join(".claude.json").exists());
+    assert!(
+        !read_notices(w.tmp.path())
+            .iter()
+            .any(|n| n.kind.starts_with("credentials")),
+    );
+}
+
+/// AB-3041: a routed lead that dies has its usage recorded from its own
+/// profile, and a prompt it stopped at is to be answered in that login.
+#[tokio::test]
+async fn a_dead_routed_lead_is_read_and_asked_about_in_its_own_profile() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let usages = serve_usages(&mut lp);
+    let c = cfg(TWO_SUBS);
+    set_sub_usage(&usages, "a", 10.0, Some(w.clock.now() + WEEK / 2));
+    set_sub_usage(&usages, "b", 10.0, Some(w.clock.now() + WEEK / 4));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    let cur = w.pd("AB").current().unwrap();
+    assert_eq!(cur.profile.as_deref(), Some(Path::new("/profiles/b")));
+    w.mux.with("AB", |p| p.screen = CHROME_DIALOG.into());
+    w.clock.advance(3 * MIN);
+    lp.round(&c).await;
+    assert!(
+        w.server
+            .called(&format!("record_usage_profile {} /profiles/b", cur.session)),
+        "{:?}",
+        w.server.calls()
+    );
+    lp.round(&c).await;
+    assert!(
+        w.server
+            .calls()
+            .iter()
+            .any(|l| l.starts_with("question_text") && l.contains("CLAUDE_CONFIG_DIR=/profiles/b")),
+        "{:?}",
+        w.server.calls()
+    );
+}
+
+/// AB-3041: `leads check` names the subscription the next launch would
+/// run under and why — an open burn window here — and runs the preflight
+/// in that subscription's login, not the primary's.
+#[tokio::test]
+async fn leads_check_names_the_route_and_checks_its_login() {
+    let w = World::new();
+    let login = Login::new();
+    let b = login._tmp.path().join("b");
+    // a resets sooner but never burns; b's default window is open. a's
+    // login is missing, b's valid.
+    let (_a, c) = two_profiles(&login, &b);
+    let mut c = c;
+    c.subscriptions.get_mut("a").unwrap().burn_window_hours = Some(0.0);
+    login_in(&b, T0 + 30 * DAY);
+    let mut lp = w.lp();
+    let usages = serve_usages(&mut lp);
+    set_sub_usage(&usages, "a", 10.0, Some(w.clock.now() + 6 * 60 * MIN));
+    set_sub_usage(&usages, "b", 10.0, Some(w.clock.now() + 10 * 60 * MIN));
+    let now = w.clock.now();
+    let pools = super::lead_pools(&c, &lp.budget, now).await;
+    let logins = super::lead_logins(&c, &login.env, now);
+    let p = c.leads.project("AB").unwrap();
+    let (text, bad) = super::cli::launch_lines(p, &pools, &logins);
+    assert!(
+        text.contains("route: under subscription b (") && text.contains("burn window is open"),
+        "{text}"
+    );
+    assert!(
+        text.contains("preflight (subscription b's login): ok"),
+        "{text}"
+    );
+    assert!(!bad, "{text}");
+    // Routed to a, its missing login fails the preflight.
+    set_sub_usage(&usages, "b", 100.0, Some(w.clock.now() + 10 * 60 * MIN));
+    // A fresh budget, so the new reading is not served from the cache.
+    let budget = crate::budget::Budget::with_fake(Some(crate::budget::FakeUsage(Arc::new({
+        let u = usages.clone();
+        move |name, _| {
+            u.lock()
+                .unwrap()
+                .get(name)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("no reading"))
+        }
+    }))));
+    let pools = super::lead_pools(&c, &budget, now).await;
+    let (text, bad) = super::cli::launch_lines(p, &pools, &logins);
+    assert!(text.contains("route: under subscription a ("), "{text}");
+    assert!(
+        text.contains("preflight (subscription a's login): FAILED"),
+        "{text}"
+    );
+    assert!(bad, "{text}");
 }
 
 #[tokio::test]

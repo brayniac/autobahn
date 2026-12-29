@@ -891,14 +891,19 @@ Before each launch of a `claude` lead the service runs a preflight
 (docs/design.md, "The launch preflight"), in the login of its own
 environment (`CLAUDE_CONFIG_DIR`, else `~/.claude`). It writes the repo's
 trust record into the CLI's config when it is missing, so no trust prompt
-appears. It checks that the login's credentials file is there and has not
-expired: if it has, no lead launches and a task asks you to sign in again
-(`claude auth login`), and it closes once the login is valid; 48 hours
-before the expiry (`[leads] credentials_warn_hours`) a task warns you once.
-It launches the CLI with `DISABLE_AUTOUPDATER=1`, so lead sessions never
-stop at an update prompt: update the lead CLI yourself (`claude update`).
-`leads check` shows each project's preflight. A failed preflight is not a
-death. Other lead CLIs (agy, pi) are not checked.
+appears, and the answers to a new profile's first-run prompts: onboarding
+done (no theme picker) and, unless you turned them on, browser tools off
+(no "Claude in Chrome extension detected"). It checks that the login's
+credentials file is there and has not expired: if it has, no lead launches
+and a task asks you to sign in again (`claude auth login`), and it closes
+once the login is valid; 48 hours before the expiry (`[leads]
+credentials_warn_hours`) a task warns you once. It launches the CLI with
+`DISABLE_AUTOUPDATER=1`, so lead sessions never stop at an update prompt:
+update the lead CLI yourself (`claude update`). `leads check` shows each
+project's preflight. A failed preflight is not a death. Other lead CLIs
+(agy, pi) are not checked. A `claude` lead that still stops at a prompt
+is killed at the 3-minute timeout below, and the client asks you at once,
+on a task with its screen, to answer the prompt by hand and reset.
 
 A session that has not claimed the lead lease 3 minutes after its launch
 is killed and counted as a death. After 3 deaths in a row the client
@@ -946,11 +951,29 @@ subscription's usage was read with. An open burn window and an unreadable
 or stale budget raise notices of their own; a budget notice that names its
 window's reset expires there.
 
-An unattended lead dispatches only workers naming its `[leads]
-subscription` or `billing = "local"` ones; `dispatch` refuses any other
-(docs/design.md, "A lead's dispatch is confined to its own subscription").
-With `[leads] subscription` unset, unattended leads may dispatch local
-workers only.
+An unattended lead dispatches only workers naming the subscription it
+was launched under or `billing = "local"` ones; `dispatch` refuses any
+other (docs/design.md, "A lead's dispatch is confined to its own
+subscription"). With no `[leads]` subscription set, unattended leads may
+dispatch local workers only.
+
+With several accounts, `[leads] subscriptions = ["a", "b"]` lists the
+pools and each `[subscriptions.<name>]` may set `vendor` and `profile`
+(the login's config directory, set in the launch environment as
+`CLAUDE_CONFIG_DIR` for claude, or as `profile_env` for another vendor).
+A pool with an explicit `vendor` serves only leads of that vendor; one
+without serves every lead, and a lead no pool serves is not launched. A
+subscription of a vendor other than claude has no usage reader and must
+set `automatic_share = 1` or `0`. A launch runs under the pool whose burn
+window is open, else the one whose window resets soonest — unused quota
+is lost at the reset — and a spent pool falls through. Each login is
+checked in its own profile; the launch log and `leads check` name the
+choice and the reason (docs/design.md, "Routing automatic work across
+subscriptions"). An account's monthly API credit can be a pool of its
+own: `[subscriptions.<name>.api_credit]` names the grant, the billing
+cycle day and the reserve kept back, and a `billing = "api"` worker with
+`api_credit = "<name>"` is refused while the credit is exhausted or
+unreadable, unless the table sets `allow_over_credit = true`.
 
 `autobahn-client leads` lists each project's session and state; `leads stop
 AB` winds AB's lead down; `leads reset AB` clears its death count and an

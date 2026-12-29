@@ -478,25 +478,26 @@ const NEEDS_YOU_KINDS: [&str; 2] = [OWNER_DECISION, "proposed"];
 /// `open_questions` item counts here unless its task carries
 /// [`NEEDS_OWNER_LABEL`] or is blocked: most open questions are for the next
 /// worker or the lead, and the lead labels the ones that are the owner's.
-const WITH_LEAD_KINDS: [&str; 4] = [
-    "review",
-    "failed_attempt",
-    "open_questions",
-    "lease_expired",
-];
+/// Tasks in review count too, from the task counts rather than the feed:
+/// with `lead.enabled` true `attention` leaves out `review` (AB-3790), but a
+/// queued review is still the lead's work, so the badge keeps saying so. The
+/// two sources agree: the counts leave out open proposed tasks, and an open
+/// proposed task is always in backlog. `attention` also leaves out
+/// `open_questions` under `lead.enabled`, so there an open handoff question
+/// no longer counts toward "With lead".
+const WITH_LEAD_KINDS: [&str; 3] = ["failed_attempt", "open_questions", "lease_expired"];
 
 /// The overview's own kind for a task carrying [`NEEDS_OWNER_LABEL`] that is
 /// not done, canceled or blocked.
 /// It replaces the task's `open_questions` item, if it has one, so the
 /// question is counted once. The attention service does not produce this
-/// kind.
+/// kind, with `lead.enabled` true or false.
 const OWNER_DECISION: &str = "owner_decision";
 
 /// What the reason of a badge calls each kind: the phrase for a count of 1,
 /// then the phrase for any other count.
-const KIND_PHRASES: [(&str, &str, &str); 7] = [
+const KIND_PHRASES: [(&str, &str, &str); 6] = [
     (OWNER_DECISION, "owner decision", "owner decisions"),
-    ("review", "in review", "in review"),
     ("failed_attempt", "failed attempt", "failed attempts"),
     ("open_questions", "open question", "open questions"),
     ("lease_expired", "expired lease", "expired leases"),
@@ -510,8 +511,10 @@ const KIND_PHRASES: [(&str, &str, &str); 7] = [
 /// 2. "Needs you", when it has a proposed task or a task labelled
 ///    [`NEEDS_OWNER_LABEL`] that is not done, canceled or blocked (see
 ///    [`NEEDS_YOU_KINDS`]);
-/// 3. "With lead", when it has attention items of a kind the lead session
-///    handles (see [`WITH_LEAD_KINDS`]);
+/// 3. "With lead", when a task is in review (counted from `counts`, since
+///    `attention` leaves review out under `lead.enabled`) or it has
+///    attention items of a kind the lead session handles (see
+///    [`WITH_LEAD_KINDS`]);
 /// 4. "Moving", when a task is in progress;
 /// 5. "Waiting", when a task is blocked;
 /// 6. "Ready", when a task is ready and nobody is on it;
@@ -558,7 +561,12 @@ fn status_badge(
             reason: needs.join(", "),
         };
     }
-    let lead = kinds(&WITH_LEAD_KINDS);
+    let review = n("review");
+    let mut lead = Vec::new();
+    if review > 0 {
+        lead.push(format!("{review} in review"));
+    }
+    lead.extend(kinds(&WITH_LEAD_KINDS));
     if !lead.is_empty() {
         return app::OverviewBadge {
             label: "With lead".into(),
@@ -641,9 +649,11 @@ async fn overview_data(
     let hidden = Hidden::load(svc, &v, ui).await?;
     let period = usage::Period::ending(svc.clock().now(), days);
     // Attention items by kind, per project, plus one `owner_decision` per
-    // task labelled needs-owner that is not done, canceled or blocked. Needs you and With lead count these;
-    // the other badge rules use the task counts from `project_brief`. The
-    // badge adds one query, open_tasks_labelled below.
+    // task labelled needs-owner that is not done, canceled or blocked. Needs
+    // you and With lead count these; With lead also counts tasks in review
+    // from `project_brief`'s task counts, since `attention` leaves `review`
+    // out under `lead.enabled` (AB-3790), and the other badge rules use those
+    // counts too. The badge adds one query, open_tasks_labelled below.
     let mut attention: HashMap<String, HashMap<String, usize>> = HashMap::new();
     let mut attention_total: HashMap<String, usize> = HashMap::new();
     let mut count = |project: String, kind: String| {
@@ -689,14 +699,14 @@ async fn overview_data(
     }
     let now = svc.clock().now();
     let mut rows = Vec::new();
-    let all_projects = svc.list_projects(&v, None, true).await?;
     let mut customer_has_project: HashSet<String> = HashSet::new();
     let mut customer_has_visible: HashSet<String> = HashSet::new();
     let mut repo_has_project: HashSet<(String, String)> = HashSet::new();
     let mut repo_has_visible: HashSet<(String, String)> = HashSet::new();
-    // Every project, not only the active ones: a paused or done project
-    // shows its status as its badge.
-    for p in all_projects {
+    // What an exclusion hides is read from every project row, merged-away
+    // leftovers included: a merged source keeps its repositories on its
+    // leftover row, and that row is hidden when its destination is.
+    for p in svc.list_projects_with_merged(&v).await? {
         let is_hidden = hidden.has(&p.key);
         customer_has_project.insert(p.customer.clone());
         if !is_hidden {
@@ -709,7 +719,11 @@ async fn overview_data(
                 repo_has_visible.insert((p.customer.clone(), norm));
             }
         }
-        if is_hidden {
+    }
+    // Every listed project, not only the active ones: a paused or done
+    // project shows its status as its badge.
+    for p in svc.list_projects(&v, None, true).await? {
+        if hidden.has(&p.key) {
             continue;
         }
         let brief = svc.project_brief(&v, &p.key).await?;
@@ -1424,7 +1438,7 @@ async fn lead_rows(
 
 /// The order of a lead row's status on the inbox.
 fn lead_rank(status: &str) -> usize {
-    ["needed", "held", "expired", "quiet"]
+    ["needed", "held", "expired", "off", "quiet"]
         .iter()
         .position(|s| *s == status)
         .unwrap_or(usize::MAX)
@@ -1451,6 +1465,11 @@ async fn lead_row(svc: &Service, v: &Actor, key: &str, now: i64) -> Result<app::
         "held"
     } else if d.needed {
         "needed"
+    } else if !d.settings.enabled && !d.reasons.is_empty() {
+        // `lead.enabled = false` makes `needed` false while the reasons
+        // stay listed (AB-3708); without this the row would read "quiet"
+        // beside nonzero demand, naming nothing (AB-3756).
+        "off"
     } else if d.expired_lease.is_some() {
         "expired"
     } else {

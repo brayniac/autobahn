@@ -61,6 +61,26 @@ async fn world(ui_exclude: &[&str]) -> World {
     svc.create_project(&bob, "globex", "OPS", "Operations", "", None)
         .await
         .unwrap();
+    // `lead.enabled` defaults to true, which leaves `review` and
+    // `open_questions` out of the attention feed (AB-3790). These fixtures
+    // model projects a person runs.
+    for (who, key) in [(&alice, "WEB"), (&alice, "SECRET"), (&bob, "OPS")] {
+        svc.update_project(
+            who,
+            key,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&autobahn_server::service::clients::LeadSettingsUpdate {
+                enabled: Some(false),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    }
     let (finder, _) = svc
         .create_token_with(
             "alice",
@@ -1031,6 +1051,37 @@ async fn an_exclusion_hides_projects_merged_into_a_hidden_one() {
     }
 }
 
+/// What is left of a merged project is off the overview with no exclusion
+/// configured, while its old key still resolves to the destination.
+#[tokio::test]
+async fn the_overview_leaves_out_a_merged_project() {
+    let w = world(&[]).await;
+    let root = w.svc.create_user("merger", "M", true).await.unwrap();
+    let customer = w.svc.get_project(&root, "WEB").await.unwrap().customer;
+    w.svc
+        .create_project(&root, &customer, "GONE", "Gone", "", None)
+        .await
+        .unwrap();
+    w.svc
+        .merge_project("GONE", "WEB", &Default::default())
+        .await
+        .unwrap();
+    let body = page(&w, "/").await;
+    let data = overview_data(&body);
+    let keys: Vec<&str> = data["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["key"].as_str().unwrap())
+        .collect();
+    assert!(!keys.contains(&"GONE_MERGED"), "{keys:?}");
+    assert!(keys.contains(&"WEB"), "{keys:?}");
+    // The old key still reaches the destination's page.
+    let (status, body) = get_with(&w.base, "/p/GONE", None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("WEB"), "{body}");
+}
+
 /// Web doc pages under a merged key apply its `doc_prefix`, including when a
 /// path exists in both projects, and fall back to the destination's own doc.
 #[tokio::test]
@@ -1505,6 +1556,10 @@ fn failed_attempt(task: &str) -> NewAttempt {
 ///   an open question, beside one ready task;
 /// - OWNERBLK: two blocked tasks with an open question each, one of them
 ///   labelled needs-owner;
+/// - LEADSON and LEADPROP: the two projects whose `lead.enabled` stays true
+///   (every other project turns it off). LEADSON has a task in review and
+///   an open question on a ready task, both the lead's; LEADPROP has a
+///   proposal, which still waits on the owner (AB-3790);
 /// - HUSH: excluded from the UI when the caller asks for that.
 async fn badge_world(ui_exclude: &[&str]) -> World {
     let clock = Clock::manual(BADGE_START);
@@ -1541,11 +1596,37 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
         "OWNERNOQ",
         "OWNERSHUT",
         "OWNERBLK",
+        "LEADSON",
+        "LEADPROP",
     ];
     for key in keys {
         svc.create_project(&alice, "acme", key, key, "", None)
             .await
             .unwrap();
+    }
+    // `lead.enabled` defaults to true, which leaves the lead-handled
+    // attention kinds out of the feed (AB-3790). The fixtures model projects
+    // a person runs, so leads are turned off everywhere but LEADSON and
+    // LEADPROP, which cover the lead-enabled badge.
+    for key in keys {
+        if key == "LEADSON" || key == "LEADPROP" {
+            continue;
+        }
+        svc.update_project(
+            &alice,
+            key,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&autobahn_server::service::clients::LeadSettingsUpdate {
+                enabled: Some(false),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
     }
     let (finder, _) = svc
         .create_token_with(
@@ -1626,6 +1707,9 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
             Some(TaskState::Ready),
         ),
         ("OWNERBLK", "waits on an experiment", Some(TaskState::Ready)),
+        // LEADSON keeps lead.enabled true: its review is the lead's queue.
+        ("LEADSON", "a rejected task", Some(TaskState::Review)),
+        ("LEADSON", "a question for the lead", Some(TaskState::Ready)),
     ] {
         task(&svc, &alice, new(key, title, state)).await;
     }
@@ -1706,6 +1790,26 @@ async fn badge_world(ui_exclude: &[&str]) -> World {
     // A proposal, so the project's proposed item is the held actor's.
     task(&svc, &finder, new("NEEDY", "a suggestion", None)).await;
     task(&svc, &finder, new("PROPONLY", "a suggestion", None)).await;
+    // With leads on, an open question is the lead's (AB-3790), and a
+    // proposal still waits on the owner.
+    task(&svc, &finder, new("LEADPROP", "a suggestion", None)).await;
+    svc.claim_task(&worker, "LEADSON-2", None, None)
+        .await
+        .unwrap();
+    svc.write_handoff(
+        &worker,
+        "LEADSON-2",
+        &NewHandoff {
+            body: "# Goal\n\nFix it.\n\n## Open questions\n\n- which?\n".into(),
+            code: None,
+            agent: None,
+        },
+    )
+    .await
+    .unwrap();
+    svc.release_task(&worker, "LEADSON-2", None, None, None, false)
+        .await
+        .unwrap();
 
     svc.claim_task(&worker, "QREV-2", None, None).await.unwrap();
     svc.write_handoff(
@@ -1932,6 +2036,12 @@ async fn overview_badges_name_the_rule_behind_them() {
             "1 in review, 1 failed attempt",
         ),
         ("PROPONLY", "Needs you", "needs-you", "1 proposed"),
+        // With lead.enabled true the feed leaves review and open_questions
+        // out: the open question pages nobody, and the review reads With
+        // lead from the task counts (AB-3790). A proposal still reads Needs
+        // you there.
+        ("LEADSON", "With lead", "with-lead", "1 in review"),
+        ("LEADPROP", "Needs you", "needs-you", "1 proposed"),
         // An open question on a task with no needs-owner label is the lead's,
         // whatever state the task is in.
         ("QONLY", "With lead", "with-lead", "1 open question"),
@@ -1994,6 +2104,8 @@ async fn overview_badges_name_the_rule_behind_them() {
         "BOTH",
         "EMPTY",
         "FAILONLY",
+        "LEADPROP",
+        "LEADSON",
         "LEADTWO",
         "LEASEONLY",
         "MIXED",
@@ -2035,9 +2147,25 @@ async fn overview_badges_name_the_rule_behind_them() {
         ("OWNERSHUT", 0),
         ("OWNERBLK", 2),
         ("NEEDY", 5),
+        // The lead-enabled project's review and question are the lead's:
+        // they are not attention items (AB-3790). The proposal is.
+        ("LEADSON", 0),
+        ("LEADPROP", 1),
     ] {
         assert_eq!(overview_row(&body, key)["attention"], n, "{key} attention");
     }
+
+    // The Inbox lists a lead-enabled project's proposal: an unattended lead
+    // does not accept it, so the owner must (AB-3790).
+    let (_, inbox) = get_with(&w.base, "/inbox.json", Some("autobahn.internal")).await;
+    let inbox: serde_json::Value = serde_json::from_str(&inbox).unwrap();
+    let refs: Vec<&str> = inbox["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["reference"].as_str())
+        .collect();
+    assert!(refs.contains(&"LEADPROP-1"), "{inbox}");
 
     // /overview.json carries the same badges.
     let (_, json) = get_with(&w.base, "/overview.json", Some("autobahn.internal")).await;
@@ -4870,6 +4998,80 @@ async fn overview_shows_memory_activations_without_user_description_and_outside_
     assert!(after["memory_activations"].as_array().unwrap().is_empty());
 }
 
+/// A project merged into a hidden one keeps its repository on its leftover
+/// row, so a repository-scoped activation for that repository stays off the
+/// overview, though the leftover is in no listing and the customer has
+/// another visible project.
+#[tokio::test]
+async fn overview_hides_a_repository_activation_of_a_project_merged_into_a_hidden_one() {
+    use autobahn_server::model::{MemoryAuthority, MemoryScope, MemorySourceKind, MemoryType};
+    use autobahn_server::service::{MemoryRoute, NewMemory};
+
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "WEB", "Website", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&alice, "acme", "SECRET", "Secret", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&alice, "acme", "GONE", "Gone", "", Some("acme/gone-repo"))
+        .await
+        .unwrap();
+    svc.merge_project("GONE", "SECRET", &Default::default())
+        .await
+        .unwrap();
+    let app = api::router(
+        svc.clone(),
+        api::Config {
+            allowed_hosts: vec![],
+            metrics_exclude_projects: vec![],
+            ui_exclude_projects: vec!["SECRET".into()],
+            researcher_url: None,
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let w = World {
+        base,
+        svc: svc.clone(),
+        token: String::new(),
+    };
+    let m = svc
+        .write_memory(
+            &alice,
+            NewMemory {
+                scope: MemoryScope::Repository,
+                customer: Some("acme".into()),
+                project: None,
+                repo: Some("acme/gone-repo".into()),
+                mem_type: MemoryType::Feedback,
+                authority: Some(MemoryAuthority::Owner),
+                description: "Hidden gone-repo owner rule".into(),
+                body: "Body of the gone-repo rule".into(),
+                source_kind: MemorySourceKind::Conversation,
+                source_ref: "session:1".into(),
+                task: None,
+                expires_with_source_task: false,
+                model: None,
+                reverify_after_days: None,
+                supersedes_id: None,
+                confirm_supersede_owner: false,
+                allow_similar: true,
+                distinct_reason: Some("test".into()),
+                route: MemoryRoute::Api,
+            },
+        )
+        .await
+        .unwrap();
+    let raw = page(&w, "/overview.json").await;
+    assert!(!raw.contains(&m.id), "{raw}");
+    assert!(!raw.contains("gone-repo"), "{raw}");
+}
+
 #[tokio::test]
 async fn overview_json_reflects_task_claim_and_move_to_review_with_connect_src_csp() {
     let clock = Clock::manual(1_800_000_000_000);
@@ -4957,7 +5159,10 @@ async fn overview_json_reflects_task_claim_and_move_to_review_with_connect_src_c
     assert_eq!(row["badge"]["class"], "with-lead");
     assert_eq!(row["in_progress"], 0);
     assert_eq!(row["review"], 1);
-    assert_eq!(row["attention"], 1);
+    // The project keeps the default lead.enabled = true, so the review is
+    // the lead's: the badge reads With lead from the task counts while the
+    // attention feed carries no item (AB-3790).
+    assert_eq!(row["attention"], 0);
 }
 
 /// An owner question (AB-2529) on the inbox and in `/inbox.json`: its
@@ -5337,6 +5542,79 @@ async fn an_expired_lease_with_demand_reads_as_needed() {
     let docs = lead_of(&data, "DOCS");
     assert_eq!(docs["status"], "needed", "{docs}");
     assert_eq!(docs["expired_lease"]["session"], "docs-lead");
+}
+
+#[tokio::test]
+async fn lead_enabled_false_with_demand_reads_as_off_not_quiet() {
+    use autobahn_server::service::clients::LeadSettingsUpdate;
+    let w = lead_world().await;
+    let alice = w.svc.authenticate(&w.token).await.unwrap();
+    let disable = |key: &'static str| {
+        let svc = w.svc.clone();
+        let alice = alice.clone();
+        async move {
+            svc.update_project(
+                &alice,
+                key,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&LeadSettingsUpdate {
+                    enabled: Some(false),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    disable("WEB").await;
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    let web = lead_of(&data, "WEB");
+    // The demand stays listed, and the status names the setting that
+    // suppresses it instead of reading "quiet" beside it (AB-3756).
+    assert_eq!(web["status"], "off", "{web}");
+    assert_eq!(web["demand_text"], "2 reviews");
+    assert!(web["lease"].is_null(), "{web}");
+    // The off row sorts after held and expired, before quiet.
+    let order: Vec<String> = lead_rows(&data)
+        .iter()
+        .map(|r| r["project"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(order, ["OPS", "DOCS", "WEB", "IDLE", "QUIET"], "{data}");
+    // The project page's own row says the same.
+    let project = page_data("/p/WEB", &page(&w, "/p/WEB").await);
+    assert_eq!(project["lead"]["status"], "off");
+    assert_eq!(project["lead_enabled"], false);
+    // Disabled with nothing waiting is still quiet: the setting is named
+    // only while it suppresses demand.
+    disable("IDLE").await;
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    assert_eq!(lead_of(&data, "IDLE")["status"], "quiet");
+    // Disabled with demand outranks an expired lease: the setting still
+    // names itself, and the expired lease's details stay in the row body.
+    task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "DOCS".into(),
+            title: "review me".into(),
+            state: Some(TaskState::Review),
+            ..Default::default()
+        },
+    )
+    .await;
+    disable("DOCS").await;
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    let docs = lead_of(&data, "DOCS");
+    assert_eq!(docs["status"], "off", "{docs}");
+    assert_eq!(docs["expired_lease"]["session"], "docs-lead");
+    // A live lease outranks the setting: a hand-run lead still reads held.
+    disable("OPS").await;
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    assert_eq!(lead_of(&data, "OPS")["status"], "held");
 }
 
 #[tokio::test]

@@ -9,6 +9,13 @@
 //!   file, and blocks the launch when the login has expired.
 //! - Update prompts: the launch environment pins the auto-updater off
 //!   ([`launch_env`]).
+//! - First-run prompts (AB-3709): a profile no one has started the CLI in
+//!   interactively asks for a theme, and one on a machine with the Claude
+//!   in Chrome extension asks whether to use the browser. The preflight
+//!   seeds the answers ([`FIRST_RUN_KEYS`]) in the global config.
+//! - A prompt none of these knows: [`stopped_at_prompt`] reads the screen of
+//!   a lead that did not claim its lease in time, and the loop then asks the
+//!   owner at once instead of after 3 deaths.
 //!
 //! Only Claude Code is known. Another lead CLI (agy, pi) gets every check
 //! as "not checked", which blocks nothing.
@@ -165,11 +172,55 @@ impl Check {
     }
 }
 
+/// A first-run prompt of the CLI and the global config key that settles
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirstRunKey {
+    /// The top-level key in the global config.
+    pub key: &'static str,
+    /// What the preflight writes when the key is absent.
+    pub seed: bool,
+    /// Whether the other boolean also settles the prompt (the owner's own
+    /// answer), or is rewritten.
+    pub either_settles: bool,
+    /// The prompt, as the CLI shows it.
+    pub prompt: &'static str,
+}
+
+/// The first-run prompts of Claude Code [`CHECKED_CLI_VERSION`] that a
+/// global config key settles, each found by answering the prompt by hand
+/// in a fresh profile and diffing its config, then checked by seeding the
+/// key in another fresh profile and seeing no prompt. The trust dialog is
+/// per folder and seeded by [`trust`]; the login screen is the credentials
+/// check's. The full inventory, with the prompts not seeded and why, is in
+/// docs/design.md, "First-run prompts".
+pub const FIRST_RUN_KEYS: &[FirstRunKey] = &[
+    FirstRunKey {
+        key: "hasCompletedOnboarding",
+        seed: true,
+        // False shows the theme picker again.
+        either_settles: false,
+        prompt: "the onboarding theme picker (\"Choose the text style that looks best with \
+                 your terminal\")",
+    },
+    FirstRunKey {
+        key: "claudeInChromeDefaultEnabled",
+        seed: false,
+        // True is the "Yes, use my browser" answer, which the owner may
+        // have given on purpose.
+        either_settles: true,
+        prompt: "\"Claude in Chrome extension detected\" (seeded as \"No, keep browser tools \
+                 off\")",
+    },
+];
+
 /// One project's preflight.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub cli: Cli,
     pub trust: Check,
+    /// The [`FIRST_RUN_KEYS`].
+    pub first_run: Check,
     pub credentials: Check,
     pub updater: Check,
 }
@@ -186,9 +237,10 @@ impl Outcome {
         (!fails.is_empty()).then(|| fails.join("; "))
     }
 
-    fn checks(&self) -> [(&'static str, &Check); 3] {
+    fn checks(&self) -> [(&'static str, &Check); 4] {
         [
             ("repo trust", &self.trust),
+            ("first-run prompts", &self.first_run),
             ("credentials", &self.credentials),
             ("updater", &self.updater),
         ]
@@ -204,27 +256,38 @@ impl Outcome {
 }
 
 /// The preflight of `p`, given the client-wide credentials check `creds`
-/// (one login for every lead). `seed` writes a missing trust record; `leads
-/// check` passes false and only reports.
+/// (one login for every lead). `seed` writes a missing trust record and
+/// missing first-run keys; `leads check` passes false and only reports.
 pub fn evaluate(p: &LeadProject, env: &LeadEnv, creds: &Check, seed: bool) -> Outcome {
     let cli = Cli::of(&p.command);
     match &cli {
-        Cli::Claude => Outcome {
-            trust: match env.global_config() {
-                Some(file) => trust(&file, &p.repo, env.home.as_deref(), seed),
-                None => Check::new(
+        Cli::Claude => {
+            let no_config = || {
+                Check::new(
                     State::Fail,
                     "neither CLAUDE_CONFIG_DIR nor HOME is set, so the CLI's config is not found",
-                ),
-            },
-            credentials: creds.clone(),
-            updater: updater(&cli),
-            cli,
-        },
+                )
+            };
+            let file = env.global_config();
+            Outcome {
+                trust: match &file {
+                    Some(file) => trust(file, &p.repo, env.home.as_deref(), seed),
+                    None => no_config(),
+                },
+                first_run: match &file {
+                    Some(file) => first_run(file, seed),
+                    None => no_config(),
+                },
+                credentials: creds.clone(),
+                updater: updater(&cli),
+                cli,
+            }
+        }
         Cli::Other(name) => {
             let unknown = format!("{name:?} is not a lead CLI this client knows");
             Outcome {
                 trust: Check::new(State::Unchecked, unknown.clone()),
+                first_run: Check::new(State::Unchecked, unknown.clone()),
                 credentials: Check::new(State::Unchecked, unknown.clone()),
                 updater: updater(&cli),
                 cli,
@@ -281,15 +344,9 @@ pub fn trust(file: &Path, repo: &Path, home: Option<&Path>, seed: bool) -> Check
             ),
         );
     }
-    let text = match std::fs::read_to_string(file) {
-        Ok(t) => Some(t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            return Check::new(
-                State::Fail,
-                format!("{} cannot be read: {e}", file.display()),
-            );
-        }
+    let text = match read_config(file) {
+        Ok(t) => t,
+        Err(c) => return c,
     };
     let unrecognized = |what: &str| {
         Check::new(
@@ -385,11 +442,126 @@ pub fn trust(file: &Path, repo: &Path, home: Option<&Path>, seed: bool) -> Check
     }
 }
 
+/// The global config's text; `None` when there is no file yet.
+fn read_config(file: &Path) -> Result<Option<String>, Check> {
+    match std::fs::read_to_string(file) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Check::new(
+            State::Fail,
+            format!("{} cannot be read: {e}", file.display()),
+        )),
+    }
+}
+
+/// The [`FIRST_RUN_KEYS`] in the CLI's global config `file`: all settled,
+/// the missing ones seeded when `seed`, or a failure naming a key whose
+/// value is not a boolean. Nothing is written unless a key is missing.
+pub fn first_run(file: &Path, seed: bool) -> Check {
+    let text = match read_config(file) {
+        Ok(t) => t,
+        Err(c) => return c,
+    };
+    let unrecognized = |what: &str| {
+        Check::new(
+            State::Fail,
+            format!(
+                "{} {what}, which is not the format of Claude Code {CHECKED_CLI_VERSION}; start \
+                 the lead's CLI once by hand and answer its prompts",
+                file.display()
+            ),
+        )
+    };
+    let mut root: Map<String, Value> = match text.as_deref().map(serde_json::from_str::<Value>) {
+        None => Map::new(),
+        Some(Ok(Value::Object(m))) => m,
+        // No parse error text: it can quote the file.
+        Some(_) => return unrecognized("is not a JSON object"),
+    };
+    let mut missing = Vec::new();
+    for k in FIRST_RUN_KEYS {
+        match root.get(k.key) {
+            None => missing.push(k),
+            Some(Value::Bool(b)) if *b == k.seed || k.either_settles => {}
+            Some(Value::Bool(_)) => missing.push(k),
+            Some(_) => return unrecognized(&format!("has a {} that is not a boolean", k.key)),
+        }
+    }
+    if missing.is_empty() {
+        let keys: Vec<&str> = FIRST_RUN_KEYS.iter().map(|k| k.key).collect();
+        return Check::new(
+            State::Ok,
+            format!("{} settled in {}", keys.join(", "), file.display()),
+        );
+    }
+    let named: Vec<String> = missing
+        .iter()
+        .map(|k| format!("{} = {}", k.key, k.seed))
+        .collect();
+    if !seed {
+        let prompts: Vec<&str> = missing.iter().map(|k| k.prompt).collect();
+        return Check::new(
+            State::Warn,
+            format!(
+                "{} lacks {}, so a lead would stop at {}; the service seeds them before the next \
+                 launch",
+                file.display(),
+                named.join(", "),
+                prompts.join(" and ")
+            ),
+        );
+    }
+    for k in &missing {
+        root.insert(k.key.into(), Value::Bool(k.seed));
+    }
+    match write_config(file, &Value::Object(root)) {
+        Ok(()) => Check::new(
+            State::Seeded,
+            format!("seeded {} in {}", named.join(", "), file.display()),
+        ),
+        Err(e) => Check::new(
+            State::Fail,
+            format!("seeding {} in {}: {e:#}", named.join(", "), file.display()),
+        ),
+    }
+}
+
+/// The footers of Claude Code's selection dialogs ([`CHECKED_CLI_VERSION`]):
+/// the theme picker's "↑/↓ to navigate · enter to continue", the trust and
+/// Chrome dialogs' "enter to confirm · esc to ...", and the login method
+/// screen's heading. A lead's own prompt line has none of them.
+const PROMPT_MARKS: &[&str] = &[
+    "enter to confirm",
+    "enter to continue",
+    "enter to select",
+    "↑/↓ to navigate",
+    "select login method",
+];
+
+/// Whether `screen`, the visible pane of a `cli` lead that has not claimed
+/// its lease, shows the CLI waiting at an interactive dialog: a prompt the
+/// preflight did not settle, which a relaunch would meet again. Only the
+/// last lines are read, where the CLI draws its dialogs. Always false for a
+/// CLI other than Claude Code.
+pub fn stopped_at_prompt(cli: &Cli, screen: &str) -> bool {
+    if *cli != Cli::Claude {
+        return false;
+    }
+    let lines: Vec<String> = screen
+        .lines()
+        .map(|l| l.trim().to_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tail = &lines[lines.len().saturating_sub(12)..];
+    tail.iter()
+        .any(|l| PROMPT_MARKS.iter().any(|m| l.contains(m)))
+}
+
 /// Write `v` to `file` through a temporary file and a rename, keeping the
 /// file's mode (it can hold secrets). The keys come out sorted, which the
 /// CLI does not mind. The CLI writes this file too: a write of its between
-/// the read and the rename is lost, which is why the trust record is only
-/// written when it is missing.
+/// the read and the rename is lost, which is why the trust record and the
+/// first-run keys are only written when missing.
 fn write_config(file: &Path, v: &Value) -> anyhow::Result<()> {
     use anyhow::Context;
     let dir = file.parent().context("the config file has a parent")?;
@@ -609,7 +781,7 @@ mod tests {
         assert_eq!(o.trust.state, State::Seeded, "{:?}", o.trust);
         assert_eq!(o.blocking(), None);
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-        assert_eq!(v, interactively_trusted(&repo));
+        assert_eq!(v["projects"], interactively_trusted(&repo)["projects"]);
 
         // Seeded once: the next preflight finds it.
         let o = evaluate(&p, &env, &ok(), true);
@@ -684,6 +856,168 @@ mod tests {
             assert!(c.detail.contains(CHECKED_CLI_VERSION), "{c:?}");
             assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
         }
+    }
+
+    /// What Claude Code 2.1.358 wrote to the global config of a fresh
+    /// profile when its first-run prompts were answered by hand, cut to the
+    /// keys that settle them: the diff of the config before and after "No,
+    /// keep browser tools off" at "Claude in Chrome extension detected" is
+    /// `claudeInChromeDefaultEnabled: false` (with `numStartups` and the
+    /// project's session stats), and the theme picker shows until
+    /// `hasCompletedOnboarding` is true.
+    fn answered_by_hand() -> Value {
+        serde_json::json!({
+            "hasCompletedOnboarding": true,
+            "claudeInChromeDefaultEnabled": false,
+        })
+    }
+
+    #[test]
+    fn a_fresh_profile_gets_the_first_run_answers_and_the_trust_record() {
+        let (_tmp, env, repo) = world();
+        let file = env.global_config().unwrap();
+        assert!(!file.exists(), "a fresh profile has no config");
+        let p = project(&repo, "claude");
+
+        // Report only: named, not written.
+        let o = evaluate(&p, &env, &ok(), false);
+        assert_eq!(o.first_run.state, State::Warn, "{:?}", o.first_run);
+        assert!(
+            o.first_run
+                .detail
+                .contains("claudeInChromeDefaultEnabled = false")
+        );
+        assert!(
+            o.first_run
+                .detail
+                .contains("Claude in Chrome extension detected")
+        );
+        assert!(!file.exists());
+
+        let o = evaluate(&p, &env, &ok(), true);
+        assert_eq!(o.first_run.state, State::Seeded, "{:?}", o.first_run);
+        assert_eq!(o.trust.state, State::Seeded, "{:?}", o.trust);
+        assert_eq!(o.blocking(), None);
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let mut want = answered_by_hand();
+        want["projects"] = interactively_trusted(&repo)["projects"].clone();
+        assert_eq!(v, want);
+
+        // Every documented key is seeded, and the next preflight finds them.
+        for k in FIRST_RUN_KEYS {
+            assert_eq!(v[k.key], Value::Bool(k.seed), "{}", k.key);
+        }
+        let o = evaluate(&p, &env, &ok(), true);
+        assert_eq!(o.first_run.state, State::Ok, "{:?}", o.first_run);
+        assert_eq!(o.trust.state, State::Ok, "{:?}", o.trust);
+    }
+
+    #[test]
+    fn the_owners_own_answers_are_kept_and_the_rest_of_the_config_too() {
+        let (_tmp, env, _repo) = world();
+        let file = env.global_config().unwrap();
+        // Browser tools turned on by the owner: kept. Onboarding not done:
+        // the theme picker would show, so it is seeded.
+        std::fs::write(
+            &file,
+            r#"{"numStartups": 7, "claudeInChromeDefaultEnabled": true, "hasCompletedOnboarding": false}"#,
+        )
+        .unwrap();
+        let c = first_run(&file, true);
+        assert_eq!(c.state, State::Seeded, "{c:?}");
+        assert!(!c.detail.contains("claudeInChrome"), "{c:?}");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(v["numStartups"], 7);
+        assert_eq!(v["claudeInChromeDefaultEnabled"], true);
+        assert_eq!(v["hasCompletedOnboarding"], true);
+
+        // Settled: nothing is written.
+        let before = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(first_run(&file, true).state, State::Ok);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    }
+
+    #[test]
+    fn an_unrecognized_first_run_key_fails_without_writing() {
+        let (_tmp, env, _repo) = world();
+        let file = env.global_config().unwrap();
+        for text in [
+            "not json",
+            r#"["a list"]"#,
+            r#"{"hasCompletedOnboarding": "yes"}"#,
+            r#"{"claudeInChromeDefaultEnabled": 0}"#,
+        ] {
+            std::fs::write(&file, text).unwrap();
+            let c = first_run(&file, true);
+            assert_eq!(c.state, State::Fail, "{text}: {c:?}");
+            assert!(c.detail.contains(CHECKED_CLI_VERSION), "{c:?}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        }
+    }
+
+    /// The bottom of the screen at each first-run dialog of Claude Code
+    /// 2.1.358, captured from `tmux capture-pane` of a session started in a
+    /// fresh profile.
+    const THEME_PICKER: &str = "\
+ Let's get started.
+ Choose the text style that looks best with your terminal
+ To change this later, run /theme
+ ❯ ✔ Auto (match terminal)
+     Dark mode
+     Light mode
+  1  function greet() {
+  2 -  console.log(\"Hello, World!\");
+  2 +  console.log(\"Hello, Claude!\");
+  3  }
+ ↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting
+";
+    const TRUST_DIALOG: &str = "\
+ Trust this folder?
+ /tmp/repo
+ Files here can run code without asking. Learn more
+ ❯ No, exit
+   Yes, I trust this folder
+ enter to confirm · esc to cancel
+";
+    const CHROME_DIALOG: &str = "\
+  Claude in Chrome extension detected
+  Claude will use your Chrome browser by default — navigating sites, filling forms, and capturing screenshots in your
+  existing session.
+  This session is in Auto mode, which checks routine browser actions — you are only prompted when it is unsure. Turn
+  browser tools off for future sessions with /chrome.
+  ❯ No, keep browser tools off
+    Yes, use my browser
+  enter to confirm · esc to keep browser tools off
+";
+    const LOGIN_METHOD: &str = "\
+ Claude Code can be used with your Claude subscription or billed based on API usage through your Console account.
+ Select login method:
+ ❯ 1. Claude account with subscription · Individual, Team, or Enterprise
+   2. Anthropic Console account · API usage billing
+   3. 3rd-party platform · Bedrock, Microsoft Foundry, Google Vertex AI
+";
+    /// A session past its dialogs, at its own prompt.
+    const AT_ITS_PROMPT: &str = "\
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Opus 5.6 · Claude Max
+ ▝▝   ▝▝   /tmp/repo
+────────────────────────────────────────
+❯ 
+────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents      ◐ medium · /effort
+";
+
+    #[test]
+    fn a_first_run_dialog_is_told_from_the_leads_own_prompt() {
+        for s in [THEME_PICKER, TRUST_DIALOG, CHROME_DIALOG, LOGIN_METHOD] {
+            assert!(stopped_at_prompt(&Cli::Claude, s), "{s}");
+            assert!(!stopped_at_prompt(&Cli::Other("pi".into()), s));
+        }
+        assert!(!stopped_at_prompt(&Cli::Claude, AT_ITS_PROMPT));
+        assert!(!stopped_at_prompt(&Cli::Claude, ""));
+        // A dialog's footer scrolled far up is not the screen now.
+        let old = format!("{TRUST_DIALOG}{}", "output line\n".repeat(20));
+        assert!(!stopped_at_prompt(&Cli::Claude, &old));
     }
 
     fn write_creds(env: &LeadEnv, access_exp: i64, refresh_exp: Option<i64>) -> PathBuf {

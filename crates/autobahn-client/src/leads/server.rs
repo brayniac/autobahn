@@ -94,6 +94,31 @@ pub struct End {
     pub at: i64,
 }
 
+/// A lead handoff doc, as `list_docs` lists it.
+#[derive(Debug, Clone)]
+pub struct HandoffDoc {
+    /// `handoffs/lead-YYYY-MM-DD`.
+    pub path: String,
+    /// When its current version was written (`updated_at`).
+    pub written_ms: i64,
+}
+
+/// Whether `path` is an unscoped lead's handoff doc,
+/// `handoffs/lead-YYYY-MM-DD` (a topic lead's
+/// `handoffs/lead-YYYY-MM-DD-<scope>` is not). The same rule as the
+/// server's `lead_demand`.
+pub fn is_lead_handoff_path(path: &str) -> bool {
+    let Some(date) = path.strip_prefix("handoffs/lead-") else {
+        return false;
+    };
+    let b = date.as_bytes();
+    b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| match i {
+            4 | 7 => *c == b'-',
+            _ => c.is_ascii_digit(),
+        })
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Question {
     pub id: String,
@@ -167,8 +192,22 @@ pub trait LeadServer {
     /// Whether `record_lead_usage` recorded anything for `session`
     /// (`lead_usage_mark` has a mark).
     async fn usage_recorded(&self, project: &str, session: &str) -> Result<bool>;
-    /// Record a dead session's usage from its transcript.
-    async fn record_usage(&self, project: &str, session: &str) -> Result<()>;
+    /// Record a dead session's usage from its transcript, in `profile` (the
+    /// `CLAUDE_CONFIG_DIR` it ran under, AB-3041) or else the service's
+    /// own.
+    async fn record_usage(
+        &self,
+        project: &str,
+        session: &str,
+        profile: Option<&std::path::Path>,
+    ) -> Result<()>;
+    /// The project's lead handoff docs (`handoffs/lead-YYYY-MM-DD`), each
+    /// with when its current version was written, from `list_docs`. The
+    /// check before `/exit` (AB-3818) accepts a release that named its
+    /// `handoff_path`; otherwise it calls this and looks for a lead doc
+    /// version written during the session, so a lead that released first
+    /// and suspended only when nudged still gets its doc seen.
+    async fn lead_handoffs(&self, project: &str) -> Result<Vec<HandoffDoc>>;
     async fn register(&self, r: &Registration) -> Result<()>;
     /// The open task titled `title` in `project`, else a new one, blocked
     /// and labelled needs-owner. Returns its reference.
@@ -256,15 +295,44 @@ impl LeadServer for TrackerServer {
         Ok(!v["mark"].is_null())
     }
 
-    async fn record_usage(&self, project: &str, session: &str) -> Result<()> {
-        let profile = self
-            .profile
-            .as_ref()
+    async fn record_usage(
+        &self,
+        project: &str,
+        session: &str,
+        profile: Option<&std::path::Path>,
+    ) -> Result<()> {
+        let profile = profile
+            .or(self.profile.as_deref())
             .context("no Claude Code profile (CLAUDE_CONFIG_DIR or HOME) to read from")?;
         self.client
             .record_lead_usage(profile, project, session)
             .await?;
         Ok(())
+    }
+
+    async fn lead_handoffs(&self, project: &str) -> Result<Vec<HandoffDoc>> {
+        #[derive(Deserialize)]
+        struct Item {
+            path: String,
+            #[serde(deserialize_with = "de_ts")]
+            updated_at: i64,
+        }
+        #[derive(Deserialize)]
+        struct Items {
+            items: Vec<Item>,
+        }
+        let v: Items = self
+            .t()
+            .call("list_docs", json!({"project": project}))
+            .await?;
+        Ok(v.items
+            .into_iter()
+            .filter(|i| is_lead_handoff_path(&i.path))
+            .map(|i| HandoffDoc {
+                path: i.path,
+                written_ms: i.updated_at,
+            })
+            .collect())
     }
 
     async fn register(&self, r: &Registration) -> Result<()> {
@@ -368,5 +436,14 @@ mod tests {
         assert!(d.lead_lease.unwrap().reserved);
         assert_eq!(d.last_end.unwrap().kind, "released");
         assert_eq!(d.client_questions[0].answer.as_deref(), Some("reset"));
+    }
+
+    #[test]
+    fn lead_handoff_paths_match_the_servers_rule() {
+        assert!(is_lead_handoff_path("handoffs/lead-2026-12-25"));
+        assert!(!is_lead_handoff_path("handoffs/lead-2026-12-25-memory"));
+        assert!(!is_lead_handoff_path("handoffs/lead-2026-12-2"));
+        assert!(!is_lead_handoff_path("handoffs/lead-notes"));
+        assert!(!is_lead_handoff_path("design/lead-2026-12-25"));
     }
 }

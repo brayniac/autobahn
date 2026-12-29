@@ -253,6 +253,7 @@ fn worker(script: &Path) -> WorkerConfig {
         model: Some("qwen3-coder".into()),
         billing: Billing::Local,
         subscription: None,
+        api_credit: None,
         headless: true,
         command: vec!["sh".into(), script.display().to_string(), "{prompt}".into()],
         token: None,
@@ -1973,6 +1974,192 @@ async fn a_task_taken_by_another_actor_names_the_release() {
     );
 }
 
+/// AB-3841: another actor's writes on the claimed task while the worker
+/// runs — a `log_progress` note, an applied owner answer — are not a
+/// lease loss. A worker that then fails for its own reason is
+/// reported with that failure alone: no `lease_lost`, no side branch, the
+/// normal release, and a needs-attention line that names only the worker's
+/// exit.
+#[tokio::test]
+async fn anothers_progress_and_answers_on_the_claimed_task_are_not_a_lease_loss() {
+    use autobahn_server::service::questions::{NewAnswer, NewQuestion, QuestionOption};
+    let s = setup().await;
+    // A gated worker that fails for a reason of its own.
+    let fail = r#"
+echo work > work.txt
+touch "$AUTOBAHN_JOB_DIR/started"
+while [ ! -f "$AUTOBAHN_JOB_DIR/go" ]; do sleep 0.1; done
+exit 3
+"#;
+    let d = D::new(worker(&script(&s, "gated-fail.sh", fail))).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+    // The shapes from the first unattended fleet night: an attended lead's
+    // progress note and a dispatching lead's applied owner answer, both
+    // while the job's worker holds the lease. A label edit is covered by
+    // `a_label_edit_on_the_claimed_task_is_not_a_lease_loss`.
+    let _: Value = other_tracker(&s)
+        .call(
+            "log_progress",
+            json!({ "task": "WEB-1", "note": "lead: looked at it" }),
+        )
+        .await
+        .unwrap();
+    let q = s
+        .svc
+        .ask_owner(
+            &s.admin,
+            "WEB-1",
+            &NewQuestion {
+                question: "Which way?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "a".into(),
+                        label: "A".into(),
+                        detail: None,
+                    },
+                    QuestionOption {
+                        id: "b".into(),
+                        label: "B".into(),
+                        detail: None,
+                    },
+                ],
+                recommendation: "a".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    s.svc
+        .answer_question(
+            &s.admin,
+            &q.question.id,
+            &NewAnswer {
+                answer: "a".into(),
+                note: None,
+            },
+        )
+        .await
+        .unwrap();
+    s.svc
+        .apply_answer(&s.admin, &q.question.id, "told the worker", None)
+        .await
+        .unwrap();
+    std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
+    // Watch the record, not the dispatcher, so the notice below is still
+    // reported to this profile (AB-99).
+    let rec = wait_done_record(&s, &job.id, 60).await;
+    assert_eq!(rec["end"], json!("failed"), "{rec}");
+    assert!(rec["lease_lost"].is_null(), "{}", rec["lease_lost"]);
+    assert!(rec["side_branch"].is_null(), "{}", rec["side_branch"]);
+    let err = rec["job"]["error"].as_str().unwrap();
+    assert!(err.contains("worker exited with"), "{err}");
+    assert!(!err.to_lowercase().contains("lease"), "{err}");
+    // The job still owned the lease, so it released the task normally.
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["state"], "ready");
+    assert!(t["task"]["lease_holder"].is_null());
+    assert!(
+        after_claim(&t, &job.id).iter().any(|e| {
+            e["kind"] == "task_released"
+                && e["data"]["note"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with(&format!("autobahn job {}", job.id)))
+        }),
+        "{t}"
+    );
+    // The needs-attention text names only the real failure.
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    let scope = autobahn_client::notices::Scope::Profile(profile_a(&s));
+    let notices =
+        autobahn_client::notices::collect(&layout, &scope, autobahn_client::jobfiles::now_ms());
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let text = autobahn_client::notices::render(&notices);
+    let line = text
+        .lines()
+        .find(|l| l.contains(&job.id))
+        .unwrap_or_else(|| panic!("no line for the job: {text}"));
+    assert!(
+        line.contains("worker pi-local failed: worker exited with"),
+        "{line}"
+    );
+    assert!(!line.to_lowercase().contains("lease"), "{line}");
+}
+
+/// AB-3841: a labels-only `update_task` on the claimed task mid-run — by
+/// another session of the worker's own actor without `force`, and by
+/// another actor with `force` — takes neither the lease nor the task, so the
+/// job succeeds with no lease loss and no side branch.
+#[tokio::test]
+async fn a_label_edit_on_the_claimed_task_is_not_a_lease_loss() {
+    for (who, force) in [("own actor", false), ("other actor", true)] {
+        let s = setup().await;
+        let d = D::new(gated(&s)).build(&s);
+        let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+        wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+        let tracker = if force {
+            other_tracker(&s)
+        } else {
+            worker_tracker(&s)
+        };
+        let mut args = json!({ "task": "WEB-1", "labels": ["triaged"] });
+        if force {
+            args["force"] = json!(true);
+        }
+        let _: Value = tracker.call("update_task", args).await.unwrap();
+        let t = task(&s, "WEB-1").await;
+        assert!(
+            after_claim(&t, &job.id)
+                .iter()
+                .any(|e| { e["kind"] == "task_updated" && !e["data"]["labels"].is_null() }),
+            "{who}: {t}"
+        );
+        std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
+        let rec = wait_done_record(&s, &job.id, 60).await;
+        assert_eq!(rec["end"], json!("succeeded"), "{who}: {rec}");
+        assert!(rec["lease_lost"].is_null(), "{who}: {}", rec["lease_lost"]);
+        assert!(
+            rec["side_branch"].is_null(),
+            "{who}: {}",
+            rec["side_branch"]
+        );
+        assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review", "{who}");
+    }
+}
+
+/// AB-3841 kept what AB-3660 needs: a lease that expired and was claimed
+/// by another session of the same actor is a genuine loss, and the live
+/// supervisor reports it.
+#[tokio::test]
+async fn a_lease_reclaimed_by_another_session_is_still_a_loss() {
+    let s = setup().await;
+    let d = D::new(gated(&s)).build(&s);
+    let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+    wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+    expire_leases(&s).await;
+    // The same actor claims from another session (no job session id).
+    let _: Value = worker_tracker(&s)
+        .call("claim_task", json!({ "task": "WEB-1" }))
+        .await
+        .unwrap();
+    std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
+    let j = wait_done(&d, &job.id, 60).await;
+    assert!(!state(&s, &job.id)["lease_lost"].is_null());
+    let err = j.error.unwrap_or_default();
+    assert!(err.contains("the job's lease was lost"), "{err}");
+    assert!(err.contains("task_claimed"), "{err}");
+    // Nothing was released: the other session keeps the lease.
+    let t = task(&s, "WEB-1").await;
+    assert_eq!(t["task"]["lease_holder"], "alice/pi-local");
+    assert_eq!(t["task"]["state"], "in_progress");
+    assert!(
+        !after_claim(&t, &job.id)
+            .iter()
+            .any(|e| e["kind"] == "task_released"),
+        "{t}"
+    );
+}
+
 /// Row 15: dispatch stops after its claim.
 #[tokio::test]
 async fn a_dispatch_that_stopped_after_its_claim_is_released() {
@@ -2635,6 +2822,23 @@ fn the_worker_group_kill_takes_only_the_jobs_processes() {
     let _ = other.wait();
 }
 
+/// A job id for a scan or sweep test, unique to this run (AB-3757).
+/// `scan_job_processes` deliberately matches any process on the machine
+/// whose `AUTOBAHN_WORKER` is the job id — a worker's process can run
+/// anywhere, and a real id (`dispatch::new_job_id`) is unique per dispatch
+/// — so with a fixed id here, a concurrent run of this suite from another
+/// checkout spawns sleepers these tests' scans pick up. The sweep's
+/// `scope` keeps them from being signalled, so they land in
+/// `SweepReport::left` and fail the exact assertions. The pid and a
+/// random tail make the marker this run's own, as a real id's are.
+fn scan_test_id(n: u32) -> String {
+    format!(
+        "6b0dd479-{}-{n}-{}",
+        std::process::id(),
+        autobahn_client::procs::random_hex()
+    )
+}
+
 /// AB-186: which processes the job-end sweep takes, read without
 /// signalling any (`scan_job_processes`), then a sweep bounded to the job
 /// directory. Nothing here can signal a process outside the test's
@@ -2655,7 +2859,8 @@ fn the_worker_group_kill_takes_only_the_jobs_processes() {
 #[test]
 fn the_job_end_sweep_takes_only_the_jobs_processes() {
     use autobahn_client::procs::{ProcRead, scan_job_processes, start_time, sweep_job_processes};
-    let id = "6b0dd479-186-0-0badcafe";
+    let id = scan_test_id(0);
+    let id = id.as_str();
     let sibling = format!("{id}x");
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();
@@ -2834,7 +3039,8 @@ fn the_job_end_sweep_takes_only_the_jobs_processes() {
 #[test]
 fn a_process_that_exits_after_the_last_scan_is_not_reported_left_running() {
     use autobahn_client::procs::sweep_job_processes;
-    let id = "6b0dd479-195-0-0badcafe";
+    let id = scan_test_id(1);
+    let id = id.as_str();
     let tmp = tempfile::tempdir().unwrap();
     let mine = tmp.path().join("worktree");
     std::fs::create_dir_all(&mine).unwrap();
@@ -2881,7 +3087,8 @@ fn a_process_that_exits_after_the_last_scan_is_not_reported_left_running() {
 #[test]
 fn a_process_that_survives_the_kill_is_reported_left_running() {
     use autobahn_client::procs::{skip_kill_for_test, sweep_job_processes};
-    let id = "6b0dd479-195-1-0badcafe";
+    let id = scan_test_id(2);
+    let id = id.as_str();
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();
     let mine = t.join("worktree");
@@ -2892,7 +3099,10 @@ fn a_process_that_survives_the_kill_is_reported_left_running() {
         c.args(&argv[1..])
             .current_dir(cwd)
             .env("AUTOBAHN_WORKER", id)
-            .env("AUTOBAHN_TEST_SLEEP", "1")
+            // Outlives the sweep: the survivor keeps it going for all 50
+            // rounds, each a scan of the whole process table, which passes
+            // the usual 60 s on a loaded machine (AB-3757).
+            .env("AUTOBAHN_TEST_EXIT_AFTER_MS", "300000")
             .env("HYGIENE_SKIP", "1");
         c.spawn().unwrap()
     };
@@ -2901,23 +3111,29 @@ fn a_process_that_survives_the_kill_is_reported_left_running() {
     let mut outside = spawn(t);
     let pid = |c: &std::process::Child| c.id() as i32;
     skip_kill_for_test(pid(&survives));
-    let r = sweep_job_processes(id, &mine, None, &[], Some(&mine)).unwrap();
+    let r = sweep_job_processes(id, &mine, None, &[], Some(&mine));
+    let (d, sv, o) = (pid(&dies), pid(&survives), pid(&outside));
+    let running: Vec<(u32, bool)> = [&survives, &outside]
+        .iter()
+        .map(|c| (c.id(), alive(pid(c))))
+        .collect();
+    // End them all, and reap them, so a failure leaves nothing behind.
+    for c in [&mut dies, &mut survives, &mut outside] {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    let r = r.unwrap();
     let sorted = |mut v: Vec<i32>| {
         v.sort_unstable();
         v
     };
     let killed = sorted(r.killed.iter().map(|l| l.pid).collect());
     let left = sorted(r.left.iter().map(|l| l.pid).collect());
-    assert_eq!(killed, sorted(vec![pid(&dies), pid(&survives)]), "{r:?}");
-    assert_eq!(left, sorted(vec![pid(&survives), pid(&outside)]), "{r:?}");
+    assert_eq!(killed, sorted(vec![d, sv]), "{r:?}");
+    assert_eq!(left, sorted(vec![sv, o]), "{r:?}");
     // The ones left running really are.
-    for c in [&survives, &outside] {
-        assert!(alive(pid(c)), "pid {} is not running", c.id());
-    }
-    // End them all, and reap them, so the test leaves nothing behind.
-    for c in [&mut dies, &mut survives, &mut outside] {
-        let _ = c.kill();
-        let _ = c.wait();
+    for (p, up) in running {
+        assert!(up, "pid {p} is not running");
     }
 }
 
@@ -2952,11 +3168,8 @@ fn scan_skips_a_shell_under_an_unmarked_process(outer_bash: bool) {
     use autobahn_client::procs::{ProcRead, scan_job_processes, start_time};
     // Each case its own id, so the other's marked processes are not this
     // one's.
-    let id = if outer_bash {
-        "6b0dd479-186-2-0badcafe"
-    } else {
-        "6b0dd479-186-1-0badcafe"
-    };
+    let id = scan_test_id(if outer_bash { 4 } else { 3 });
+    let id = id.as_str();
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();
     let job = t.join("jobs").join(id);
@@ -3112,7 +3325,8 @@ fn the_job_end_scan_skips_a_shell_under_an_unmarked_process_under_a_shell() {
 #[test]
 fn the_job_end_scan_skips_a_process_with_a_terminal() {
     use autobahn_client::procs::{ProcRead, scan_job_processes, start_time};
-    let id = "6b0dd479-186-3-0badcafe";
+    let id = scan_test_id(5);
+    let id = id.as_str();
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();
     let job = t.join("jobs").join(id);

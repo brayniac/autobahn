@@ -1,6 +1,6 @@
 ---
 name: lead-resume
-description: Start a lead session on an autobahn project from the last lead's handoff — find and read the newest project doc "Lead handoff <date>", check job_status for every job and task it names and every task in review, check open or unselected attempt groups with list_groups and get_group, review each finished job not yet reviewed per the delegate skill (pickup for single jobs, or detached worktree without pickup for attempt groups, diff from the job's base, acceptance commands, review_attempt with its attempt id), select the winning attempt with select_attempt before merging any group attempt, merge or send back, keep running jobs and groups watched, then make the dispatches the doc lists in order (alternating worker order between groups). Use when the person asks to resume, continue or take over as lead on a project, points at a lead handoff doc, or starts a session with "read the lead handoff". For resuming one task's work, use the autobahn skill; to end a lead session, use lead-suspend.
+description: Start a lead session on an autobahn project from the last lead's handoff — find and read the newest project doc "Lead handoff <date>", check job_status for every job and task it names and every task in review, check open or unselected attempt groups with list_groups and get_group, review each finished job not yet reviewed per the delegate skill (pickup for single jobs, or detached worktree without pickup for attempt groups, diff from the job's base, acceptance commands, review_attempt with its attempt id), select the winning attempt with select_attempt before merging any group attempt, merge or send back, keep running jobs and groups watched, then make the dispatches the doc lists in order (alternating worker order between groups) and groom the backlog — promote open, unproposed `backlog` tasks that nothing gates to `ready`, at most five per session — before working the research inbox. Use when the person asks to resume, continue or take over as lead on a project, points at a lead handoff doc, or starts a session with "read the lead handoff". For resuming one task's work, use the autobahn skill; to end a lead session, use lead-suspend.
 ---
 
 # lead-resume
@@ -24,7 +24,8 @@ before acting on it.
 | `project_brief` | autobahn | open tasks, recent activity |
 | `search_tasks` | autobahn | tasks in `review` or `in_progress`; open tasks labelled `needs-owner` |
 | `get_task` | autobahn | a task's state, latest handoff and history |
-| `update_task` | autobahn | add or remove the `needs-owner` label; record an owner's answer in a task body |
+| `update_task` | autobahn | add or remove the `needs-owner` label; record an owner's answer in a task body; promote a groomed `backlog` task to `ready` |
+| `log_progress` | autobahn | the note saying why a promoted task is workable now |
 | `job_status` | autobahn-client | a job's or attempt group's state, or every job in this client's state directory |
 | `wait_job` | autobahn-client | wait for a job or attempt group; keep each call under 120 s in Claude Code |
 | `cancel_job` | autobahn-client | stop a job, or pass a group id to abandon the group and stop its running job |
@@ -203,8 +204,14 @@ Collect, without duplicates:
 ## 4. Handle each item
 
 First, for each finished job and each task in `review`: `get_task` and
-`list_attempts`. Skip it if the task is `done` or `canceled`, or if someone
-other than you holds its lease. If the task has an `open`, `abandoning`,
+`list_attempts`. Skip it if the task is `done` or `canceled`, or if another
+session holds its lease: `lease_session_id` is set and is not your session
+id. Your own actor in another session counts (an attended lead and an
+unattended one share an actor token), and so does a job id, which is a
+dispatched job's supervisor holding it. `pickup` refuses a lease another
+session of your actor holds, naming that session and its latest progress
+note; pass `take_over: true` only when that session has stopped, never
+unattended. If the task has an `open`, `abandoning`,
 unselected, or unmerged attempt group, handle it under the **Attempt group**
 bullets below rather than calling `pickup` (do not skip an earlier slot just
 because a later slot's job or attempt exists on the task). Otherwise, for a
@@ -287,11 +294,13 @@ if not, handle it below, even if its attempt already has a review:
 - **In `review` with no job.** The attempt id and base commit are in
   `list_attempts`. Review it as above.
 - **Listed under "Tasks this session holds".** The previous lead's lease
-  expires 30 minutes after its last progress. If `lease_holder` is your
-  own actor (`whoami`; the next lead usually runs under the same token),
-  `pickup` it now and continue what the doc lists for it. Otherwise
-  handle it by its state once it has left `in_progress`; if it was
-  released with a checkpoint, read that handoff.
+  expires 30 minutes after its last progress, and `pickup` refuses a live
+  lease held by another session, even your own actor's. If the lease is
+  live and the doc shows its session suspended, pass `take_over: true`
+  attended; unattended, wait for it to expire instead, and handle the task
+  then. Once no live lease stands (or after the takeover), `pickup` it and
+  continue what the doc lists for it. If it was released with a
+  checkpoint, read that handoff.
 - **Parked experiment task.** Check each id in its park lines with the
   SystemsLab `get_experiment` tool. If any is not in a terminal state
   (`success`, `failure`, `error`, `cancelled`, `timeout`), leave the task.
@@ -304,7 +313,7 @@ if not, handle it below, even if its attempt already has a review:
   The method review of the parked attempt is due either way (the
   `experiment` skill, "Reviewing a parked attempt").
 - **In `in_progress` and not listed under "Tasks this session holds".**
-  Someone else holds it. Leave it.
+  Another session holds it, perhaps of your own actor. Leave it.
 
 ## 5. Continue the dispatches
 
@@ -317,8 +326,44 @@ group (check the handoff doc's "Attempt groups" / "Next dispatches" or
 always the earlier slot. Keep each new job or group watched as in step 4.
 Items in "Decided, not filed" become tasks when they are next to matter.
 
-When the listed dispatches are made and nothing else waits on the lead,
-work the project's research inbox (open tasks labelled `research-flag`)
+### Groom the backlog
+
+When every listed dispatch is made or waits on something, and no finished
+job is left to review, groom the backlog before the research inbox (running
+jobs do not hold it up). List it with `search_tasks`: `project`,
+`states: ["backlog"]`, `proposed: false`, `limit: 500` (the default is
+50). Skip a task in the handoff's "Backlog, gated" whose gate still stands:
+check the gate, not the body; that does not count toward the 20 below.
+Take the rest by priority and check what gates each, citing what you
+checked:
+
+- a dependency named in the body or the project summary that has not
+  merged;
+- an owner gate: spend, hardware, or the `needs-owner` label (a question
+  or an action);
+- phase ordering: the task belongs to a later phase than the open work;
+- an explicit decision to defer it, in the body, a note or a doc.
+
+Promote a task nothing gates: a `log_progress` note saying why it is
+workable now and what was checked, then `update_task` with
+`state: "ready"`. List it in the suspend handoff's "Next dispatches" with
+a worker suggestion. The listing alone does not start the next lead: after
+a clean suspend the client ignores dispatches listed before it. List
+every other task you checked in "Backlog, gated" with its gate, or as
+"undecided" with its question id or "not asked"; the next session asks
+about the "not asked" ones first.
+
+Stop after five promotions or 20 tasks checked; the next session goes on
+from there. Never promote a `proposed` task: accepting one is
+`accept_task`, which needs `can_accept`. If you cannot decide a gate, ask
+the owner (unattended, `ask_owner`), at most three such questions per
+session, and leave the task parked. "Groomed" means this session's pass is
+done or has reached a limit.
+
+### The research inbox
+
+When the backlog is groomed and nothing else waits on the lead, work the
+project's research inbox (open tasks labelled `research-flag`)
 with the `research` skill.
 
 Step 2 asked the person every owner question whose task is not blocked.
@@ -357,9 +402,10 @@ steps above where they differ. In short:
   push, no config, tracker-settings or lead-settings change, no accepting
   what needs an owner, never answering its own questions, no new line of
   work, nothing outward beyond PRs on the project's repository;
-- when only running jobs, open owner questions or blocked tasks remain,
-  suspend with `lead-suspend` (at most one wait of up to 10 minutes first),
-  then end your turn; the client exits the CLI (`/exit`).
+- when the backlog is groomed and only running jobs, open owner questions
+  or blocked tasks remain, suspend with `lead-suspend` (at most one wait of
+  up to 10 minutes first), then end your turn; the client exits the CLI
+  (`/exit`).
 
 If the owner attaches to the session and says they are there, treat the
 rest of the session as attended.

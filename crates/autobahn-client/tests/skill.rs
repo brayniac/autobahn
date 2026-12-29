@@ -220,6 +220,8 @@ fn the_lead_skills_state_the_lease_and_unattended_rules() {
         "`release_lead`",
         "`handoff_path`",
         "`handoff_version`",
+        "Releasing before the doc is written is an error",
+        "\"Jobs running\"",
         "**Lease lost.**",
         "## Ready to merge",
         "`ask_owner`",
@@ -257,6 +259,8 @@ fn the_lead_skills_state_the_lease_and_unattended_rules() {
         "(`/exit`)",
         "After `lead-suspend`, end your turn",
         "\"Suspend now with the lead-suspend skill.\"",
+        "Releasing the lead lease before the suspend handoff doc is written is an error",
+        "\"Jobs running\"",
     ] {
         assert!(
             unattended.contains(must),
@@ -495,4 +499,28 @@ fn attempt_group_skills_state_their_tools_and_rules() {
         group_redirect_pos < later_job_skip_pos,
         "lead-resume must redirect attempt groups before skipping on a later job/attempt"
     );
+}
+
+/// A task lease belongs to a session, not an actor: an attended lead and an
+/// unattended one share an actor token, and `pickup` refuses a lease another
+/// session of the caller's actor holds unless `take_over` is passed
+/// (AB-3660).
+#[test]
+fn the_skills_tell_task_leases_apart_by_session() {
+    let resume = collapse_ws(LEAD_RESUME);
+    assert!(
+        !resume.contains("someone other than you holds its lease"),
+        "lead-resume still reads a lease by actor"
+    );
+    for must in ["another session holds its lease", "`lease_session_id`"] {
+        assert!(resume.contains(must), "lead-resume lacks {must:?}");
+    }
+    for (name, skill) in [
+        ("lead-resume", LEAD_RESUME),
+        ("delegate", DELEGATE),
+        ("autobahn", SKILL),
+    ] {
+        let s = collapse_ws(skill);
+        assert!(s.contains("`take_over: true`"), "{name} lacks take_over");
+    }
 }

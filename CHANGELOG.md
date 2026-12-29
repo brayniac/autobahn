@@ -18,6 +18,204 @@ package when that version is new.
   returns no such reason. autobahn-skills goes to 0.4.22: the unattended
   lead's rules say a `ready_aged` task is work to triage, not a dispatch
   order.
+- autobahn-client: adding slots to a group no longer erases its `stopped`
+  marker before the scope check (AB-3982). `add_slots` cleared the stop once
+  the server had the slots, then started the group's lowest planned slot,
+  which can belong to a worker off an unattended lead's subscription; the
+  refusal left the genuine stop gone. The stop is now cleared in
+  `start_slot`, after its scope check.
+- autobahn-client: a scope-refused interrupted-repeat group dispatch no
+  longer erases the group's `stopped` marker (AB-3772). A repeated
+  `dispatch(task, workers, ...)` with identical arguments cleared the stop
+  before any scope check ran, so when an unattended lead on another
+  subscription repeated an attended client's interrupted dispatch, the
+  refusal left the genuine stop gone and the next attended pass retried
+  instead of stopping. The repeat now clears the stop in `start_slot`,
+  after its scope check, as `dispatch(task, group)` has since AB-3659.
+- autobahn-client: a job's supervisor no longer reads another actor's
+  unrelated event on the claimed task — a lead's `log_progress` or an
+  `owner_answer_applied` — as a lease loss (AB-3841). On the first
+  unattended fleet night, three workers' failure reports led with a bogus
+  "the job's lease was lost (event N … follows the job's claim)" line
+  while `get_task` still showed the job's own lease. Only an event that
+  takes the lease or the task (another session's claim or renewal, a
+  release, a completion, a handoff, a group abandon, an `update_task` that
+  changes the state or the title, body or acceptance) counts now; a label,
+  priority, assignee, workstream or `blocked_on` edit does not. Whether the
+  lease still names the job is checked on the renewal response's holder and
+  session before any push, as before. A genuine loss — the lease expires and
+  another session claims (AB-3660's session-scoped semantics), or the task
+  is re-scoped meanwhile — is still reported.
+- The web lead status page says when `lead.enabled = false` suppresses
+  demand (AB-3756). Such a project showed "quiet" beside nonzero demand
+  counts, with nothing naming the setting; its row now reads
+  "Off: lead.enabled = false" beside the counts, and sorts after expired
+  leases and before quiet projects. `/inbox.json`'s lead rows gain the
+  `off` status. A disabled project with no demand still reads "quiet".
+- A merged-away project (what `project-merge` leaves as `<KEY>_MERGED`) no
+  longer appears in any listing: `list_projects` leaves it out even with
+  `include_inactive`, so the API, the MCP tool, the web overview, the usage
+  and activity pages, the inbox's lead rows and the scorecard never show it
+  (AB-3805). `lead_alerts` with no project named and `catch_up` over every
+  project leave it out too, so the events that stay on its row (its own
+  creation, updates, renames and training changes) no longer show on the
+  activity page or in an unscoped `catch_up`. Its old key and refs still
+  resolve to the destination, and its exact `_MERGED` key still reads it.
+- autobahn-client: automatic lead launches route across several configured
+  subscriptions by reset time (AB-3041). `[leads] subscriptions` lists the
+  pools; each `[subscriptions.<name>]` can set `vendor`, `profile` (the
+  login's config directory, set in the launch env as `CLAUDE_CONFIG_DIR`
+  for claude or `profile_env` for another vendor) and its own AB-3628
+  pacing knobs. A pool with an explicit `vendor` serves only leads of that
+  vendor; one without, and the singular `[leads] subscription`, serve
+  every lead as before. A lead command no configured pool serves is not
+  launched, with a notice naming its vendor. A
+  subscription of a vendor other than claude has no usage reader: it must
+  set `automatic_share` to 1 or 0, and is never read with a Claude login.
+  A launch runs under the subscription whose burn window is open, else the
+  one whose window resets soonest; a spent or unknown one falls through,
+  and with every pool spent nothing launches. Each login is checked in its
+  own profile with its own credentials file, and the credentials notices
+  name it. The choice and its reason are logged and recorded on the lead
+  (`leads check` shows them, with the preflight in that login), and
+  dispatch reads the recorded subscription for the AB-3126 scope check as
+  before; an attended caller is warned for a worker on none of the listed
+  subscriptions.
+- autobahn-client: an Anthropic account's monthly API credit is an optional
+  second pool (AB-3041): `[subscriptions.<name>.api_credit]` with
+  `grant_usd` and `cycle_day` (no API reports either; AB-3275), the
+  required `reserve_usd` (0 allowed), and optionally `admin_key_env` plus
+  `api_key_id` or `workspace_id`, by which the cycle's spend is read from
+  the Admin API cost endpoint, plus the cost the client's own ended
+  credit-backed jobs reported since the reading's `data_refreshed_at`; the
+  reserve covers the 4-24 h data lag and jobs still running. A job whose
+  agent ended on the API's "credit balance is too low" error, or that
+  failed with it, exhausts the credit until the cycle ends; a job that
+  only quoted the text does not. These records are kept in a per-credit
+  ledger in the state directory, so gc's removal of a job directory does
+  not drop them. A `billing = "api"` worker names the pool
+  with `api_credit = "<name>"`, and its dispatch is refused — before the
+  claim, unlike the weekly budget's warning — while the credit is exhausted
+  or unreadable, unless `allow_over_credit = true` on the table; the
+  override is logged and warns on the job.
+- A client-start or service pass no longer leaves a done role job's token
+  files and tokens until the next pass when the job's `supervisor.lock` is
+  held for a moment. The pass's own earlier steps take that lock, and a child
+  the client forks meanwhile holds a copy until it starts its program; the
+  revocation now tries again for up to 1 s, as the kept-release resume does
+  (AB-3651).
+- autobahn-client: the job-end sweep no longer reports a process that was
+  mid-exit as left running (AB-3757). A scoped sweep (tests, and a debug
+  build's sweep-scope hook) skipped such a process at the signal — its cwd
+  link is already unreadable during an `exit_group` — while its stat state
+  was not yet Z, so the start-time re-read still counted it; a non-empty
+  `left` is now confirmed by a second read after one kill-round gap
+  (100 ms). An unscoped sweep self-corrected with an extra round, so
+  production job ends only gain the more truthful report. The leftover-scan
+  tests also stop counting a concurrent run's processes from another
+  checkout: their fixed job ids made both runs' sleepers carry the same
+  `AUTOBAHN_WORKER` marker, which the scan matches machine-wide by design
+  (real job ids are unique per dispatch); each test id is now unique per
+  run.
+- With a project's `lead.enabled` true, `attention` leaves out `review`
+  and `open_questions` (AB-3790): a task in review is lead demand, and the
+  reviewing lead triages the open questions of its handoff. For a task in
+  any other state no lead starts because of a question: it stays in the
+  latest handoff until someone picks the task up, and neither `attention`
+  nor the overview badge shows it. The left-out items stay reachable in
+  `lead_demand`, `project_brief`, `search_tasks` and the task's latest
+  handoff. Every other kind is listed as before, since no unattended lead
+  handles it: `failed_attempt`, `lease_expired`, `blocked` on a person or
+  unset (AB-3697), `proposed` and the memory kinds. With `lead.enabled`
+  false every kind is listed. `lead.enabled` is true unless set, so a
+  project that no lead runs should set it to false. The web overview's
+  "With lead" badge now counts tasks in review from the task counts, so a
+  queued review still reads "With lead"; under leads an open handoff
+  question no longer counts toward it, nor toward the Attention column. The
+  delegate skill says so (autobahn-skills 0.4.24).
+- autobahn-client: a demand reason that arose while the previous lead ran
+  no longer stalls the project after that lead's clean end (AB-3981). The
+  leads loop filtered any reason whose `since` predated the last clean
+  end, presuming the lead handled everything pending when it suspended;
+  but a suspend takes minutes, and a reason arriving between the lead's
+  last demand check and its end — an owner's answer, 48 seconds before a
+  clean end, in the reported instance — was filtered on every later pass,
+  silently, while the server kept saying `needed: true`. The filter now
+  compares against the ended session's launch (recorded on `last_end`;
+  records from before this release fall back to the end time), so only
+  demand the lead was launched for is presumed handled. When the server
+  reports demand but every reason is filtered, the loop now logs one line
+  per 60 passes (about hourly) naming the count and the boundary, instead
+  of nothing. `ready_dispatch` reasons stay filtered against the end,
+  because the server dates them from the newest handoff doc version, so a
+  lead's own listing of a still-waiting task does not launch another lead.
+- Skills (au 0.4.26): lead-resume's backlog-grooming note says that after
+  a clean suspend the client ignores dispatches listed before it, not all
+  older reasons (AB-3981).
+- autobahn-client: the leads loop no longer exits an unattended lead that
+  released its lead lease without a suspend handoff (AB-3818). Until now
+  such a lead was `/exit`ed, and the state only the handoff doc carries
+  (jobs running and what to check in their reviews, held task leases,
+  answers not yet applied) was lost with the CLI. Before typing `/exit`
+  into a released session, the client now checks that the release named a
+  `handoff_path`, or that a `handoffs/lead-YYYY-MM-DD` doc version was
+  written during the session (`list_docs`, so the check works against a
+  0.1.36 server). If neither, it types "Suspend now with the lead-suspend
+  skill." instead, and kills the session `suspend_grace_minutes` after the
+  nudge if the doc never appears, the kill reason naming the missing
+  `handoffs/lead-*` doc; `leads list` shows the nudged session. After the
+  nudge the twice-the-grace deadline for a busy session counts from the
+  nudge, and a `list_docs` that keeps failing ends the session at that
+  deadline. The end classification reads the doc as ground truth too (a
+  repeated `release_lead` keeps the stored release), so a lead that
+  suspends only when nudged, or that forgot only the `handoff_path`
+  argument, still ends clean, dated after its doc so the doc's own "Next
+  dispatches" do not launch another lead.
+- Skills (au 0.4.25): a lead that runs out of non-blocked work grooms the
+  backlog before the research inbox (AB-3729). lead-resume step 5 gains a
+  "Groom the backlog" step: for each open, unproposed `backlog` task,
+  check what actually gates it (an unmerged dependency named in the body
+  or project summary, an owner gate, phase ordering, an explicit decision
+  to defer), promote an ungated task to `ready` with a `log_progress`
+  note saying why it is workable now, and carry it into the suspend
+  handoff's "Next dispatches" with a worker suggestion, for the next
+  lead to dispatch. The listing alone does not start that lead: after a
+  clean suspend the client ignores dispatches listed before it (other
+  reasons are filtered by the session's launch, AB-3981). The
+  backlog is listed with `limit: 500`; a session stops after five
+  promotions or 20 tasks checked, and a gated task whose gate still stands
+  is skipped next time. At most three owner questions about gates per
+  session; never a `proposed` task (accepting is `accept_task`, which
+  needs `can_accept`). A gated task stays parked and is listed in the
+  handoff's new "Backlog, gated" section with its gate named, or as
+  undecided. An unattended lead applies the same judgment, and files an
+  `ask_owner` question instead of promoting when a gate is ambiguous.
+- Skills (au 0.4.23): unattended.md and lead-suspend state that releasing
+  the lead lease before the suspend doc is written is an error the client
+  enforces (AB-3818), and that in-flight dispatched jobs belong in the
+  doc's "Jobs running" section, never excuse skipping the doc.
+- autobahn-client: the leads loop's launch preflight also answers Claude
+  Code's first-run prompts in the lead's profile (AB-3709): it seeds
+  `hasCompletedOnboarding: true`, so a new profile shows no theme picker,
+  and `claudeInChromeDefaultEnabled: false`, so a machine with the Claude
+  in Chrome extension shows no "Claude in Chrome extension detected"
+  prompt; an owner's own `true` is kept. `leads check` shows the check. A
+  lead the launch timeout kills while its screen shows a Claude Code
+  selection dialog counts as 3 deaths at once, and the owner is asked on
+  the task "automatic lead for KEY stopped at a prompt the preflight does
+  not know" instead of after three deaths. The prompts and their keys are
+  listed in docs/design.md, "First-run prompts".
+- autobahn-client: `pickup` refuses a task whose live lease the caller's
+  own actor holds in another session (`lease_session_id` is not the
+  caller's session id, and not a dispatched job's), naming that session and
+  its latest progress note. Before, two sessions under one actor token, such
+  as an attended and an unattended lead, each took the other's lease as
+  their own. `take_over: true` claims it anyway and records a progress note
+  saying so; the result's `taken_over_from` names the session. A job's
+  lease is still refused by the server as before (AB-3660).
+- Skills (au 0.4.22): lead-resume, delegate and autobahn read a task lease
+  as held by a session, not an actor, and say when `take_over` is allowed
+  (AB-3660).
 - A lead's dispatch of a group's slot that its scope refuses (AB-3126) no
   longer clears the group's `stopped` marker (AB-3659); the marker is
   cleared only once the slot's scope check passes.

@@ -61,6 +61,26 @@ about the list once per suspend. An owner's answer to that question naming
 PRs is their decision to merge those: merge each that still has an
 accepting review and green CI on its head, then `apply_answer`.
 
+## Grooming the backlog
+
+The "Groom the backlog" step of `lead-resume` step 5 is the full
+procedure and holds if this summary differs. Unattended it applies with the
+same judgment: the same gate checklist (an unmerged dependency named in the
+body or the project summary, an owner gate such as spend, hardware or the
+`needs-owner` label (a question or an action), phase ordering, an explicit
+decision to defer), the same limits (five promotions, 20 tasks checked,
+three owner questions about gates per session), and never a `proposed`
+task (accepting one is `accept_task`, a different act that needs
+`can_accept`). A task whose gate is ambiguous gets an `ask_owner` question
+instead of a promotion, and stays in `backlog` until the answer.
+
+Promoting is not dispatching: a promoted task is not dispatched in this
+session unless the handoff or one of this session's reviews names it (see
+"May and may not"). Each promotion gets its `log_progress` note saying
+why the task is workable now, and goes into the suspend handoff's "Next
+dispatches" with a worker suggestion; every other task checked is listed
+under "Backlog, gated" with its gate named, or as undecided.
+
 ## May and may not
 
 An unattended lead may review, record verdicts, select, merge as above,
@@ -69,8 +89,9 @@ its own reviews file (within the worker budget, to workers `list_workers`
 names), triage research flags when client.toml's `[leads.projects]`
 `research_inbox` opts the project in (the launching client passes
 `research_inbox` to `lead_demand`, which returns the `research_flag`
-reason only to such a call), file tasks, ask owner questions, and write
-docs and the lead handoff.
+reason only to such a call), groom the backlog as above (promote ungated
+`backlog` tasks to `ready`, capped at five per session), file tasks, ask
+owner questions, and write docs and the lead handoff.
 
 A lead may be launched for `ready_aged` (AB-3694): a project with
 `ready_aged = true` in `[leads.projects]` counts a ready task no one holds,
@@ -101,18 +122,35 @@ It may not:
 
 Do not poll running jobs in a loop, and do not keep a running job watched
 as `lead-resume` step 4 says for an attended session. When all that is
-left is running jobs, open owner questions or blocked tasks, suspend with
-`lead-suspend`: a job that finishes comes back as review demand and the
-client starts a new lead for it. The one wait allowed is a single wait of
-at most 10 minutes for a job expected to finish within that time, with
-`wait_job` (calls of under 120 s each in Claude Code), because a relaunch
-costs a full resume.
+left is running jobs, open owner questions or blocked tasks, and the
+backlog is groomed (this session's pass is done or has reached a limit),
+suspend with `lead-suspend`: a job that finishes comes back as review
+demand and the client starts a new lead for it. The one wait allowed is a
+single wait of at most 10 minutes for a job expected to finish within that
+time, with `wait_job` (calls of under 120 s each in Claude Code), because a
+relaunch costs a full resume.
+
+Releasing the lead lease before the suspend handoff doc is written is an
+error: everything that travels only in the doc — the jobs in flight and
+what to check in their reviews, tasks this session holds, answers not yet
+applied — dies with the CLI, and the next lead re-derives it. "Waiting on
+dispatched jobs" is not a reason to skip the doc; it is exactly the state
+the doc's "Jobs running" section exists for. `release_lead` is
+`lead-suspend`'s last step, after the doc and `record_lead_usage`, never
+before. The client enforces this (AB-3818): a released session whose
+suspend doc it cannot find is not exited — it is told to suspend, and
+killed `suspend_grace_minutes` later if the doc never appears, which
+counts as a death.
 
 After `lead-suspend`, end your turn. Claude Code gives an agent no way to
 run a built-in command such as `/exit`, and an interactive session does not
-end with the turn. The client sees the released lease, waits until the
-session sits idle at its prompt, and exits the CLI (`/exit`) for you; it
-kills a session still running `suspend_grace_minutes` later. A session that
-never suspends is wound down when it sits idle at its prompt for
+end with the turn. The client sees the released lease and checks for the
+suspend doc: it accepts a release that named its `handoff_path`;
+otherwise it looks for a `handoffs/lead-*` doc version written during the
+session. It waits until the session sits idle at its prompt, and exits
+the CLI (`/exit`) for you;
+it kills a session still running `suspend_grace_minutes` later. A session
+that never suspends is wound down when it sits idle at its prompt for
 `idle_minutes`: the client types "Suspend now with the lead-suspend skill."
-Do that when you see it.
+Do that when you see it — also after you already released the lease: it
+means the client found no suspend handoff doc for this session.

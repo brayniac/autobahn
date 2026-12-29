@@ -971,7 +971,9 @@ async fn a_replaced_token_is_taken_from_the_file_before_minting() {
 }
 
 /// Token files that a revocation without an answer left on a done role job
-/// are revoked by the next service pass and by a running client's pass.
+/// are revoked by the next service pass and by a running client's pass, also
+/// when a child forked from this process holds a copy of the job's lock as
+/// the one-shot passes start (AB-3651).
 #[tokio::test]
 async fn token_files_left_on_a_done_job_are_revoked_by_a_later_pass() {
     for pass in ["service", "client start", "running client"] {
@@ -989,13 +991,21 @@ async fn token_files_left_on_a_done_job_are_revoked_by_a_later_pass() {
         assert_eq!(r.job_tokens().await.1, 2);
         let own = Tracker::new(&s.base, &s.token);
         let state_dir = s.tmp.path().join("state");
+        // A pass's earlier steps take and drop the job's lock, and a child
+        // that another test forks meanwhile keeps a copy until its exec. The
+        // revocation that follows must wait for it, not skip the job.
+        let lock = ctl(s, &id).join("supervisor.lock");
         match pass {
             "service" => {
                 let mode = service::Mode::Service(d.running_resume_policy());
+                let child = held_by_a_forked_child(&lock, 400);
                 service::pass(&d, &state_dir, &s.base, &own, mode).await;
+                reap(child);
             }
             "client start" => {
+                let child = held_by_a_forked_child(&lock, 400);
                 service::pass(&d, &state_dir, &s.base, &own, service::Mode::ClientStart).await;
+                reap(child);
             }
             _ => {
                 let d2 = d.clone();

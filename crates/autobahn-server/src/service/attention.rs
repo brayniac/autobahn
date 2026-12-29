@@ -25,6 +25,19 @@ pub const ATTENTION_KINDS: [&str; 10] = [
     "memory_activated",
 ];
 
+/// The kinds `attention` leaves out for a project whose `lead.enabled` is
+/// true (AB-3790): work an unattended lead handles without the owner. A task
+/// in review is lead demand (`lead_demand`'s `review` reason summons a
+/// lead). For a task in review, the reviewing lead answers a handoff's open
+/// questions, passes them to the next worker or escalates them to the owner;
+/// for a task in any other state no lead starts because of the question, and
+/// it stays in the latest handoff until someone picks the task up. Every
+/// other kind pages in every project: no lead starts for a failed attempt or
+/// an expired lease, and an unattended lead dispatches only a task that a
+/// handoff names or its own review filed, and does not accept a proposed task
+/// that needs an owner.
+pub const LEAD_HANDLED_KINDS: [&str; 2] = ["review", "open_questions"];
+
 /// How far back a catch-up with no start time and no earlier catch-up looks.
 pub const DEFAULT_CATCH_UP_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -284,6 +297,11 @@ fn handoff_title(body: &str) -> String {
 }
 
 const TASK_FROM: &str = " FROM tasks t JOIN projects p ON p.id = t.project_id";
+
+/// SQL over a task's project `p`: lead placement is off, so the kinds in
+/// [`LEAD_HANDLED_KINDS`] page the person, who is the only reviewer and
+/// triager there.
+const LEADS_OFF: &str = "NOT p.lead_enabled";
 const TASK_COLS: &str =
     "SELECT p.key AS project, p.key || '-' || t.number AS task, t.title AS title";
 
@@ -352,6 +370,14 @@ impl Service {
     /// see (or just `project`). Ordered by kind in the order of
     /// [`ATTENTION_KINDS`], then oldest `since` first, then task reference.
     ///
+    /// For a project whose `lead.enabled` is true (the default) the kinds in
+    /// [`LEAD_HANDLED_KINDS`] are left out: the leads service handles them
+    /// without the owner. Tasks in review stay in `lead_demand`,
+    /// `project_brief` and `search_tasks`; open questions stay in the task's
+    /// latest handoff (`get_task`, `list_handoffs`), and for a task not in
+    /// review no lead starts because of them. With `lead.enabled`
+    /// false every kind is listed.
+    ///
     /// - `review`: tasks in state `review`; since is the task's last update.
     /// - `failed_attempt`: the task is open, no claim followed the
     ///   `attempt_recorded` event of its newest failed attempt, and no lease
@@ -387,10 +413,8 @@ impl Service {
         let open = "t.state NOT IN ('done', 'canceled')";
 
         let sel = format!("{TASK_COLS}, t.updated_at AS since, NULL AS extra{TASK_FROM}");
-        for r in self
-            .rows(actor, &projects, &sel, "t.state = 'review'")
-            .await?
-        {
+        let cond = format!("t.state = 'review' AND {LEADS_OFF}");
+        for r in self.rows(actor, &projects, &sel, &cond).await? {
             items.push(item(
                 "review",
                 r,
@@ -434,7 +458,8 @@ impl Service {
              JOIN handoffs h ON h.task_id = t.id"
         );
         let cond = format!(
-            "{open} AND h.id = (SELECT h2.id FROM handoffs h2 WHERE h2.task_id = t.id \
+            "{open} AND {LEADS_OFF} \
+             AND h.id = (SELECT h2.id FROM handoffs h2 WHERE h2.task_id = t.id \
              AND h2.group_id IS NULL ORDER BY h2.created_at DESC, h2.id DESC LIMIT 1)"
         );
         for mut r in self.rows(actor, &projects, &sel, &cond).await? {
@@ -606,6 +631,13 @@ impl Service {
         qb.push(")");
         push_visible(&mut qb, actor, "e.customer_id");
         push_projects(&mut qb, &projects, "COALESCE(t.project_id, e.project_id)");
+        if projects.is_none() {
+            // What is left of a merged project is in no listing, so a
+            // catch-up over every project leaves out the events that stay on
+            // its row (its own creation, updates, renames and training
+            // changes); naming its `_MERGED` key still reads them.
+            qb.push(" AND (p.id IS NULL OR p.merged_into IS NULL)");
+        }
         qb.push(" ORDER BY e.id ASC LIMIT ").push_bind(limit + 1);
         let mut rows: Vec<EventRow> = qb.build_query_as().fetch_all(&mut *tx).await?;
         let truncated = rows.len() as i64 > limit;

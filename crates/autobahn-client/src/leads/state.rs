@@ -47,12 +47,22 @@ pub struct Current {
     pub argv: Vec<String>,
     /// The client id it was launched with.
     pub client: String,
-    /// The `[subscriptions]` entry the session was launched under (`[leads]
-    /// subscription` at launch), also in its environment as
-    /// `AUTOBAHN_LEAD_SUBSCRIPTION`; `dispatch` confines the session to
-    /// workers on it or local ones (AB-3126). `None`: launched under none.
+    /// The `[subscriptions]` entry the session was launched under (the
+    /// launch routing's choice among `[leads] subscriptions`, AB-3041),
+    /// also in its environment as `AUTOBAHN_LEAD_SUBSCRIPTION`; `dispatch`
+    /// confines the session to workers on it or local ones (AB-3126).
+    /// `None`: launched under none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription: Option<String>,
+    /// Why the launch routing chose that subscription (AB-3041), so the
+    /// record of a launch names the pool and the reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription_reason: Option<String>,
+    /// The `CLAUDE_CONFIG_DIR` the launch set (the chosen subscription's
+    /// profile, AB-3041, else the service's own), where the session's
+    /// transcript is. `None`: the launch set none, so the CLI's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<PathBuf>,
     /// The lead's own claim converted the launch reservation into the lease.
     #[serde(default)]
     pub converted: bool,
@@ -62,6 +72,11 @@ pub struct Current {
     /// lease and sat at its prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_sent_ms: Option<i64>,
+    /// When the client typed the suspend instruction into a session that
+    /// released its lease without a suspend handoff doc (AB-3818), instead
+    /// of `/exit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspend_nudge_ms: Option<i64>,
     /// Set when the session is gone and its end not yet classified (the
     /// server could not be asked).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,6 +106,10 @@ pub struct Ended {
     /// The saved scrollback.
     #[serde(default)]
     pub log: Option<PathBuf>,
+    /// It was killed at an interactive prompt the launch preflight does not
+    /// know (AB-3709).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +141,16 @@ pub struct Deaths {
     /// No launch before this.
     #[serde(default)]
     pub next_ms: Option<i64>,
+    /// The last death was at an interactive prompt the launch preflight
+    /// does not know (AB-3709), which counts as all [`MAX_DEATHS`] at once.
+    ///
+    /// [`MAX_DEATHS`]: super::decide::MAX_DEATHS
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub at_prompt: bool,
+    /// The last dead session's `CLAUDE_CONFIG_DIR` (AB-3041), so the owner
+    /// question names the login the prompt is to be answered in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +158,22 @@ pub struct LastEnd {
     pub at_ms: i64,
     pub clean: bool,
     pub session: String,
+    /// When the ended session was launched. A clean end filters demand
+    /// reasons against this, so a reason that arose while the session ran
+    /// is not presumed handled (AB-3981); `ready_dispatch` is filtered
+    /// against `at_ms`. See [`super::decide::effective_reasons`]. A record
+    /// written before AB-3981 lacks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<i64>,
+}
+
+impl LastEnd {
+    /// The demand filter's boundary after a clean end, for every reason but
+    /// `ready_dispatch` (which uses `at_ms`): the ended session's launch, or
+    /// its end for a record written before AB-3981.
+    pub fn filter_from(&self) -> i64 {
+        self.started_ms.unwrap_or(self.at_ms)
+    }
 }
 
 /// The owner question the client asked about a project whose lead keeps
@@ -322,9 +367,12 @@ mod tests {
             argv: vec!["claude".into()],
             client: "c".into(),
             subscription: Some("anthropic".into()),
+            subscription_reason: Some("the only pool".into()),
+            profile: None,
             converted: false,
             wind_down: None,
             exit_sent_ms: None,
+            suspend_nudge_ms: None,
             ended: None,
         };
         p.set_current(Some(&c)).unwrap();
@@ -336,6 +384,7 @@ mod tests {
         p.set_deaths(&Deaths {
             count: 2,
             next_ms: Some(9),
+            ..Default::default()
         })
         .unwrap();
         p.set_disabled(Some("owner")).unwrap();

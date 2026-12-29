@@ -770,13 +770,24 @@ pub fn sweep_job_processes(
     }
     // The last scan can list a process that exited after the scan read it:
     // `signal_process` then sends nothing, the loop ends, and no later scan
-    // drops it. Reading the start time again does (AB-195).
-    report.left = scan
+    // drops it. Reading the start time again does (AB-195). A process
+    // mid-exit can pass that read: on Linux, during an `exit_group` the
+    // cwd link is already unreadable (so a scoped signal skips it, ending
+    // the rounds) while the stat state is not yet Z, so it reads as
+    // running. A second read after a round's gap drops it unless its exit
+    // takes longer than that; a process that is genuinely left still reads
+    // as found (AB-3757).
+    let mut left: Vec<(i32, StartTime)> = scan
         .jobs
         .iter()
         .filter(|(p, start)| !kept.contains(p) && start_time(*p) == ProcRead::Found(start.clone()))
-        .map(|(p, _)| scan.leftover(*p))
+        .cloned()
         .collect();
+    if !left.is_empty() {
+        std::thread::sleep(KILL_ROUND_GAP);
+        left.retain(|(p, start)| start_time(*p) == ProcRead::Found(start.clone()));
+    }
+    report.left = left.iter().map(|(p, _)| scan.leftover(*p)).collect();
     report.in_dir = std::mem::take(&mut scan.in_dir);
     Ok(report)
 }
