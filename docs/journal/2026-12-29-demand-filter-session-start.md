@@ -40,11 +40,13 @@ at zero.
   to have handled the demand it was launched for; demand that arose while
   it ran is not presumed handled.
 - `crates/autobahn-client/src/leads/mod.rs`: when the server reports
-  demand but every reason is filtered, the round pushes one `did` line —
+  demand but every reason is filtered, the round pushes one `did` line:
   "no launch: all N server demand reason(s) predate the last clean-ended
-  session's launch at ..." ("end at" for a record without `started_ms`) — on the first such pass and then every
-  `FILTERED_DEMAND_LOG_EVERY` (60) passes, about hourly at the service's
-  60 s pass, so this stall shape is visible in the service journal.
+  session's launch at ... (ready_dispatch: its end at ...)", or "end at ..."
+  alone for a record without `started_ms`. It comes on the first such pass
+  and then every `FILTERED_DEMAND_LOG_EVERY` (60) passes, about hourly at
+  the service's 60 s pass, so this stall shape is visible in the service
+  journal.
 - `docs/design.md` "Lead sessions in tmux": the filter boundary, the log
   line, and the clean classification's dating.
 
@@ -68,8 +70,10 @@ at zero.
   (`a_nudged_leads_own_dispatches_do_not_launch_another_lead`,
   `a_leads_repeated_listing_of_a_waiting_task_launches_nothing_but_an_answer_does`,
   `crates/autobahn-client/src/leads/tests.rs`). Changing that is AB-3694's
-  subject. The gap that remains: a task updated between the doc write and
-  the release is dated before the end and filtered.
+  subject. The gap that remains: a listed task that becomes dispatchable
+  while the lead runs, or before its release, is filtered. The next lead
+  launched for another reason dispatches it, or a later update to the task
+  counts as new; nothing else does until AB-3694.
 - **The filtered-demand line goes through the round's `did` lines**, like
   the other classification messages, so `run_every` logs it and the
   existing tests can assert on it; a separate `tracing` call would need a
@@ -95,6 +99,9 @@ at zero.
   repeating on it.
 - The boundary compares the client's clock with server times, so a client
   clock that runs ahead by S drops reasons from the first S of a session.
+- A lead that rewrites its handoff doc after a release that named it dates
+  its listing after the end, so it launches another lead. `lead-suspend`
+  releases last.
 
 ## Verification
 

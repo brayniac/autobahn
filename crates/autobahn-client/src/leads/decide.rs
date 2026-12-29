@@ -30,11 +30,12 @@ pub fn scaled(d: Duration, minute_ms: i64) -> i64 {
 }
 
 /// The reasons that count: after a clean suspend, only those that became
-/// true after that session's launch (`ready_dispatch` after its end: the
-/// server dates it from the newest handoff doc version, and each lead
-/// writes a new one listing a still-waiting task again, so filtering it by
-/// the launch would relaunch a lead for the same task until the daily cap). Demand the lead was launched for and
-/// left (owner questions it waits on) does not relaunch a lead every
+/// true after that session's launch, or after its end for
+/// `ready_dispatch`. The server dates that one from the newest handoff doc
+/// version, and each lead writes a new one listing a still-waiting task
+/// again, so filtering it by the launch would relaunch a lead for the same
+/// task until the daily cap. Demand the lead was launched for and left
+/// (owner questions it waits on) does not relaunch a lead every
 /// cooldown; demand that arose while it ran counts, because a suspend takes
 /// minutes and a reason arriving between the lead's last demand check and
 /// its clean end goes unseen — filtering against the end dropped such a

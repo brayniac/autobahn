@@ -559,11 +559,15 @@ async fn fully_filtered_demand_is_said_once_in_sixty_passes_not_on_each() {
     // The classification pass already filters the reason the lead was
     // launched for, which the server still reports, and says so once.
     let did = lp.round(&c).await;
-    assert!(
-        did.iter()
-            .any(|l| l.contains("all 1 server demand reason(s) predate")),
-        "{did:?}"
+    // It names both boundaries: `ready_dispatch` is filtered by the end.
+    let e = w.pd("AB").last_end().unwrap();
+    let want = format!(
+        "all 1 server demand reason(s) predate the last clean-ended \
+         session's launch at {} (ready_dispatch: its end at {})",
+        crate::leads::rfc3339(e.started_ms.unwrap()),
+        crate::leads::rfc3339(e.at_ms)
     );
+    assert!(did.iter().any(|l| l.contains(&want)), "{did:?}");
     // The next 2 * FILTERED_DEMAND_LOG_EVERY passes repeat it twice.
     let mut said = 0;
     for _ in 0..2 * FILTERED_DEMAND_LOG_EVERY {

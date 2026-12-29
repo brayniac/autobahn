@@ -9031,9 +9031,9 @@ not a reason that arose while it ran, which can arrive between its last
 demand check and its suspend and go unseen. `ready_dispatch` is the
 exception: it counts only if its `since` is at or after the session's
 end, because the server dates it from the newest handoff doc version and
-every lead's doc lists a still-waiting task again. When the server reports demand
-but every reason is filtered this way, the round logs one line about it
-per 60 passes (about hourly), so the wait is visible in the journal. No
+every lead's doc lists a still-waiting task again. When the server reports
+demand but every reason is filtered this way, the round logs one line about
+it per 60 passes (about hourly), so the wait is visible in the journal. No
 launch without a successful `lead_demand`.
 
 A launch reserves the lease (`claim_lead {client, session, reserve: true}`),

@@ -893,16 +893,23 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             if passes == 0 && !d.reasons.is_empty() {
                 let c = self.filtered.entry(k.clone()).or_insert(0);
                 if c.is_multiple_of(FILTERED_DEMAND_LOG_EVERY) {
-                    let (word, from) = match last.as_ref() {
-                        Some(e) if e.started_ms.is_some() => ("launch", e.filter_from()),
-                        Some(e) => ("end", e.filter_from()),
-                        None => ("end", now),
+                    let boundary = match last.as_ref() {
+                        Some(LastEnd {
+                            started_ms: Some(s),
+                            at_ms,
+                            ..
+                        }) => format!(
+                            "launch at {} (ready_dispatch: its end at {})",
+                            rfc3339(*s),
+                            rfc3339(*at_ms)
+                        ),
+                        Some(e) => format!("end at {}", rfc3339(e.at_ms)),
+                        None => format!("end at {}", rfc3339(now)),
                     };
                     did.push(format!(
                         "{k}: no launch: all {} server demand reason(s) predate the last \
-                         clean-ended session's {word} at {}",
-                        d.reasons.len(),
-                        rfc3339(from)
+                         clean-ended session's {boundary}",
+                        d.reasons.len()
                     ));
                 }
                 *c = c.saturating_add(1);
