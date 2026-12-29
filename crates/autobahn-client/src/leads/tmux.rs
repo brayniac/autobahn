@@ -86,8 +86,9 @@ pub const SOCKET_PATH_MAX: usize = if cfg!(target_os = "macos") { 104 } else { 1
 const SYSTEMD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a launch waits for the pane's command to reach its final unit:
-/// the wrapper's own wait (2 s) and its probe (up to 10 s), with margin.
-const SETTLE: Duration = Duration::from_secs(15);
+/// the wrapper's own wait (up to 30 s) and its probe (up to 10 s), with
+/// margin.
+const SETTLE: Duration = Duration::from_secs(45);
 
 /// Why `socket` cannot be a unix socket path here, if it cannot.
 pub fn socket_problem(socket: &Path) -> Option<String> {
@@ -347,24 +348,32 @@ const WRAPPER_NAME: &str = "autobahn-lead-scope";
 ///
 /// tmux asks systemd for its scope after the fork and does not wait for it,
 /// so a `systemd-run` started at once can lose the pid back to tmux's
-/// scope. The wrapper first waits, at most 2 s, until its cgroup is no
-/// longer the tmux server's. It then tries the scope with `true`, in the
+/// scope, and under load that scope can come seconds late. The wrapper
+/// first waits until its cgroup is no longer the tmux server's: at most
+/// 30 s where the tmux server has libsystemd mapped and a user bus in its
+/// environment (so it asks for a scope), else at most 2 s. It exports the
+/// number of 20 ms waits as `AUTOBAHN_LEAD_SCOPE_WAIT`. It then tries the scope with `true`, in the
 /// tmux server's environment, which is the one the lead gets (a user bus
 /// the service can reach may be missing there), and on success execs the
 /// command through `systemd-run --scope`, which execs it in turn: the
 /// pane's pid and status are the command's. Otherwise it execs the bare
 /// command.
-const WRAPPER: &str = r#"n=0
-while [ "$n" -lt 100 ] && [ "$(cat /proc/self/cgroup 2>/dev/null)" = "$(cat /proc/$PPID/cgroup 2>/dev/null)" ]; do
+const WRAPPER: &str = r#"n=0 m=100
+if [ -n "$DBUS_SESSION_BUS_ADDRESS$XDG_RUNTIME_DIR" ] && grep -q libsystemd /proc/$PPID/maps 2>/dev/null; then
+  m=1500
+fi
+while [ "$n" -lt "$m" ] && [ "$(cat /proc/self/cgroup 2>/dev/null)" = "$(cat /proc/$PPID/cgroup 2>/dev/null)" ]; do
   sleep 0.02; n=$((n+1))
 done
 run=$1 u=$2 x=$3
 shift 3
 t=
 command -v timeout >/dev/null 2>&1 && t="timeout 10"
-if $t "$run" --user --scope --quiet --collect "--unit=probe-$u" --property=OOMPolicy=continue "$x" -- true </dev/null >/dev/null 2>&1; then
+export AUTOBAHN_LEAD_SCOPE_WAIT=$n
+if why=$($t "$run" --user --scope --quiet --collect "--unit=probe-$u" --property=OOMPolicy=continue "$x" -- true </dev/null 2>&1); then
   exec "$run" --user --scope --quiet --collect "--unit=$u" --property=OOMPolicy=continue "$x" -- "$@"
 fi
+echo "autobahn-client: no scope of its own with OOMPolicy=continue for this lead (waited $n): $why" >&2
 exec "$@"
 "#;
 
@@ -664,12 +673,22 @@ mod tests {
             (unit, got)
         }
 
-        /// The pane once it is dead, waiting at most 10 s.
+        /// The pane once it is dead with a status or signal, waiting at
+        /// most 10 s: tmux can mark a pane dead a moment before it has
+        /// reaped the command.
         fn wait_dead(&self, session: &str) -> Pane {
             let mut pane = Pane::Alive;
             for _ in 0..100 {
                 pane = self.t.pane(session);
-                if pane != Pane::Alive {
+                let reaped = !matches!(
+                    pane,
+                    Pane::Alive
+                        | Pane::Dead {
+                            status: None,
+                            signal: None
+                        }
+                );
+                if reaped {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -755,6 +774,7 @@ mod tests {
                 "{screen}"
             );
             assert!(screen.contains("ran"), "{screen}");
+            assert!(screen.contains("no scope of its own"), "{screen}");
             assert_ne!(got.as_deref(), Some(unit.as_str()));
             assert!(log.contains("lead session bare"), "{log}");
             assert!(log.contains("OOMPolicy=continue"), "{log}");
@@ -795,6 +815,7 @@ mod tests {
             "{screen}"
         );
         assert!(screen.contains("ran"), "{screen}");
+        assert!(screen.contains("no scope of its own"), "{screen}");
         assert_ne!(got.as_deref(), Some(unit.as_str()));
         assert!(log.contains("lead session nobus"), "{log}");
     }
@@ -814,16 +835,41 @@ mod tests {
         }
         let s = Server::new(None);
         let mut units = vec![];
+        let why = |session: &str| {
+            let pid =
+                s.t.run(&["list-panes", "-t", &target(session), "-F", "#{pane_pid}"])
+                    .unwrap_or_default();
+            let env = std::fs::read(format!("/proc/{}/environ", pid.trim())).unwrap_or_default();
+            let waited = env
+                .split(|b| *b == 0)
+                .find(|v| v.starts_with(b"AUTOBAHN_LEAD_SCOPE_WAIT="))
+                .map(|v| String::from_utf8_lossy(v).into_owned());
+            format!(
+                "{:?} {waited:?}: {}",
+                s.t.pane(session),
+                s.t.scrollback(session).unwrap_or_default().trim()
+            )
+        };
         for i in 0..40 {
             let session = format!("race-{i}");
             let (unit, got) = s.launch(&session, "sleep 30");
-            assert_eq!(got.as_deref(), Some(unit.as_str()), "launch {i}");
+            assert_eq!(
+                got.as_deref(),
+                Some(unit.as_str()),
+                "launch {i}: {}",
+                why(&session)
+            );
             units.push((session, unit));
         }
         std::thread::sleep(Duration::from_millis(500));
         for (session, unit) in &units {
             let cg = s.pane_cgroup(session);
-            assert_eq!(unit_of_cgroup(&cg).as_deref(), Some(unit.as_str()), "{cg}");
+            assert_eq!(
+                unit_of_cgroup(&cg).as_deref(),
+                Some(unit.as_str()),
+                "{cg} {}",
+                why(session)
+            );
         }
     }
 

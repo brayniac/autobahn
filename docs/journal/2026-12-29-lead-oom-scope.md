@@ -76,6 +76,21 @@ v2), 2026-12-29.
   `leads::tmux::tests` with 4 test threads. An instrumented copy of the
   wrapper had 40 of 40 launches in their own scope, waiting at most one
   20 ms step. A pid whose cmdline is the server's now counts as starting.
+- With that fixed, the 2 s wait was still too short under load (129c3f4):
+  `every_launch_ends_in_the_clients_scope` failed in 3 of about 50 runs
+  while two loops of the tests ran at once, each failing pane alive, with
+  no fallback line (so the probe had succeeded) and in a `tmux-spawn-*`
+  scope: tmux's scope had come after the wait and taken the pid back. In
+  200 concurrent launches of the instrumented wrapper, 70 waited the full
+  2 s. The wait is now up to 30 s where tmux will ask for a scope: its
+  server has libsystemd mapped and a user bus in its environment.
+- tmux can report a pane dead before it has reaped the command, with
+  neither `#{pane_dead_status}` nor `#{pane_dead_signal}`: the acceptance
+  test once read `Dead { status: None, signal: None }` for a pane whose
+  screen already showed the child's 137. The test now waits for the status.
+  The leads loop reads such a pane as main did, as exit 0; not changed
+  here. Reopen if a death is seen classified clean with an exit status in
+  its saved log.
 - In a scope with `continue` the journal logs only "A process of this unit
   has been killed by the OOM killer", for any victim; "Failed with result
   'oom-kill'" appears only where systemd stopped the scope. So the first
@@ -86,20 +101,21 @@ v2), 2026-12-29.
 
 - `crates/autobahn-client/src/leads/tmux.rs`: on Linux `Tmux::launch` runs
   `wrapper_argv`: `sh -c WRAPPER autobahn-lead-scope <systemd-run> <unit>
-  <option> <command>`. `WRAPPER` waits (at most 100 x 20 ms) while
-  `/proc/self/cgroup` equals `/proc/$PPID/cgroup` (the tmux server's), runs
-  `systemd-run --user --scope ... --property=OOMPolicy=continue -- true` (under
-  `timeout 10` where it exists), and on success execs the command through
+  <option> <command>`. `WRAPPER` waits (at most 30 s, see Findings, else 2 s)
+  while `/proc/self/cgroup` equals `/proc/$PPID/cgroup` (the tmux server's),
+  runs `systemd-run --user --scope ... --property=OOMPolicy=continue -- true`
+  (under `timeout 10` where it exists), and on success execs the command through
   `systemd-run --user --scope --quiet --collect --unit=<unit>
-  --property=OOMPolicy=continue`; otherwise it execs the bare command.
-  `extra_option` adds `--expand-environment=no` for systemd 254 and later.
-  `settled_unit` then reads the pane pid's unit until the pid has left tmux's
-  fork, the wrapper and `systemd-run` (at most 15 s), and leaves it out when it
-  is the tmux server's cgroup; a unit other than the client's scope is logged
-  with `fallback_line`. Nothing is cached. `Pane::Dead` carries `status` and
-  `signal`. `Mux::oom` reads `journalctl --user -u <unit>` with a 10 s timeout
-  (`crate::experiment::run_with_timeout`) into `Oom::Killed` or `Oom::Stopped`
-  (`oom_in_journal`).
+  --property=OOMPolicy=continue`; otherwise it prints why to the pane and execs
+  the bare command. It exports `AUTOBAHN_LEAD_SCOPE_WAIT`, the number of 20 ms
+  steps it waited. `extra_option` adds `--expand-environment=no` for systemd 254
+  and later. `settled_unit` then reads the pane pid's unit until the pid has
+  left tmux's fork, the wrapper and `systemd-run` (at most 45 s), and leaves it
+  out when it is the tmux server's cgroup; a unit other than the client's scope
+  is logged with `fallback_line`. Nothing is cached. `Pane::Dead` carries
+  `status` and `signal`. `Mux::oom` reads `journalctl --user -u <unit>` with a
+  10 s timeout (`crate::experiment::run_with_timeout`) into `Oom::Killed` or
+  `Oom::Stopped` (`oom_in_journal`).
 - `leads/mod.rs`: `current` records `unit`; `Ended` records `signal`,
   `vanished` and `oom`. Clean or died is decided from the status as on
   main. `death_reason` names an OOM death for `Oom::Stopped`, or for
