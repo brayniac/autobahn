@@ -97,14 +97,16 @@ v2), 2026-12-29.
 - After that fix (ca78ecc), 2 runs in 118 still failed the same test, each
   `settled_unit` having stopped on a cmdline that its debug line showed as
   the wrapper's (`sh -c n=0 m=100 ...`), which `still_starting` should have
-  read as starting through `args[3] == "autobahn-lead-scope"`. Why that
-  read failed is not known: the debug line cut the cmdline at 120
-  characters. `still_starting` now looks for the wrapper's name anywhere in
-  the cmdline, `settled_unit` reads the cgroup for 2 s more before it
-  reports a unit other than the client's scope, and its debug line gives
-  the cmdline's length, argument count and `args[3]`. Reopen if a launch
-  logs the fallback line while `AUTOBAHN_LEAD_SCOPE` is in the lead's
-  environment.
+  read as starting through `args[3] == "autobahn-lead-scope"`.
+  `settled_unit` now reads the cgroup for 2 s more before it reports a
+  unit other than the client's scope, and its debug line gives the
+  cmdline's length, argument count and `args[3]` (f587c07). The next odd
+  settle, 110 µs after `new-session`, read 32 bytes in 3 arguments, `sh -c
+  n=0 m=100...`: a read of `/proc/<pid>/cmdline` during the exec of `sh`
+  can return only the start of the cmdline. The 2 s reread covered it (the
+  run passed). `still_starting` now also counts a `sh -c` whose script is
+  a prefix of the wrapper's. Reopen if a launch logs the fallback line
+  while `AUTOBAHN_LEAD_SCOPE` is in the lead's environment.
 - tmux can report a pane dead before it has reaped the command, with
   neither `#{pane_dead_status}` nor `#{pane_dead_signal}`: the acceptance
   test once read `Dead { status: None, signal: None }` for a pane whose

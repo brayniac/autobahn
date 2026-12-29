@@ -440,10 +440,16 @@ fn still_starting(cmdline: &[u8], systemd_run: &str) -> bool {
     // may exec another `systemd-run`.
     let name = |a: &[u8]| -> Vec<u8> { a.rsplit(|b| *b == b'/').next().unwrap_or(a).to_vec() };
     let ours = name(systemd_run.as_bytes());
-    // The wrapper's name anywhere: a read of the wrapper's cmdline has once
-    // failed `args[3] == WRAPPER_NAME` (AB-3891, journal).
+    // A read during the exec of `sh` can return only the start of its
+    // cmdline: 32 bytes, `sh -c n=0 m=100...`, was seen (AB-3891, journal).
     let name_at = WRAPPER_NAME.as_bytes();
-    cmdline.windows(name_at.len()).any(|w| w == name_at)
+    let wrapper_start = args.len() >= 3
+        && args[0].ends_with(b"sh")
+        && args[1] == b"-c"
+        && !args[2].is_empty()
+        && WRAPPER.as_bytes().starts_with(args[2]);
+    wrapper_start
+        || cmdline.windows(name_at.len()).any(|w| w == name_at)
         || args.iter().take(2).any(|a| {
             let n = name(a);
             n == ours || n == b"systemd-run"
@@ -634,6 +640,9 @@ mod tests {
         ));
         assert!(still_starting(&c(&[run, "--user", "--scope"]), run));
         assert!(still_starting(&c(&["/bin/sh", run, "--user"]), run));
+        // A partial read during the exec.
+        assert!(still_starting(&c(&["sh", "-c", &WRAPPER[..10]]), run));
+        assert!(!still_starting(&c(&["sh", "-c", "sleep 30"]), run));
         assert!(still_starting(
             &c(&["/usr/bin/systemd-run", "-p"]),
             "/tmp/x/run"
@@ -900,7 +909,7 @@ mod tests {
         };
         for i in 0..40 {
             let session = format!("race-{i}");
-            let ((unit, got), log) = logged(|| s.launch(&session, "sleep 30"));
+            let ((unit, got), log) = logged(|| s.launch(&session, "sleep 300"));
             if log.contains("n=0 m=") {
                 eprintln!("ODD settle on the wrapper: {log}");
             }
