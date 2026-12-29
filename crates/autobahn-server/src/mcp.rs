@@ -290,6 +290,12 @@ pub struct UpdateTaskArgs {
     pub workstream: Option<String>,
     /// Replaces all of the task's labels. An empty list removes them.
     pub labels: Option<Vec<String>>,
+    /// What a blocked task waits on: "person" (a decision or action only a
+    /// person can give) or "external" (a machine or the clock; attention
+    /// leaves it out). Empty string clears it. Only for a blocked task, or
+    /// together with state blocked; not for a held actor. Leaving blocked
+    /// clears it.
+    pub blocked_on: Option<String>,
     /// Edit even though another actor holds the lease. Recorded in the history.
     #[serde(default)]
     pub force: bool,
@@ -1133,6 +1139,7 @@ impl Mcp {
             ("assignee", p.assignee.is_some()),
             ("workstream", p.workstream.is_some()),
             ("labels", p.labels.is_some()),
+            ("blocked_on", p.blocked_on.is_some()),
         ]
         .into_iter()
         .filter_map(|(name, set)| set.then_some(name))
@@ -1146,6 +1153,7 @@ impl Mcp {
             assignee: p.assignee,
             workstream: p.workstream,
             labels: p.labels,
+            blocked_on: p.blocked_on,
             force: p.force,
         };
         out(self
@@ -1824,7 +1832,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the task is open, was not claimed after its latest failed attempt was recorded, and no one holds it), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked; there is no separate blocked-on-a-decision state), proposed (open tasks created by a held actor, waiting for accept_task or a decline; why names the creator; research flags, proposed tasks labelled research-flag by an actor that files flags and whose title, body, acceptance and labels no other actor has changed, are left out and counted in project_brief's inbox), proposed_memory (a memory waiting for review_memory; more than 5 in one scope are one item), owner_rules_over_cap (a project's standing owner rules are too long to give a worker all of them), stale_owner_memories (a scope's owner memories that a person should check), memory_activated (an owner or user-scoped memory activated in the last 14 days, by either route; import batches are grouped; nothing removes it early); within a kind, oldest first. A task can appear under several kinds. The memory kinds have no task, give the memory ids in memories, and have no project when the memories belong to a customer, a repository or a person."
+        description = "Everything waiting on a person, across every project you can see (or one project). Each item has kind, project, task, title, why it is waiting and since when (RFC 3339). Order is fixed: kind in the order review (tasks in review), failed_attempt (the task is open, was not claimed after its latest failed attempt was recorded, and no one holds it), open_questions (the latest handoff has a non-empty Open questions section; detail holds it), lease_expired (an in-progress task whose lease ran out), blocked (tasks in state blocked whose blocked_on is person or unset; one marked blocked_on external, waiting on a machine or the clock such as a parked experiment, is left out but still shows in project_brief and search_tasks), proposed (open tasks created by a held actor, waiting for accept_task or a decline; why names the creator; research flags, proposed tasks labelled research-flag by an actor that files flags and whose title, body, acceptance and labels no other actor has changed, are left out and counted in project_brief's inbox), proposed_memory (a memory waiting for review_memory; more than 5 in one scope are one item), owner_rules_over_cap (a project's standing owner rules are too long to give a worker all of them), stale_owner_memories (a scope's owner memories that a person should check), memory_activated (an owner or user-scoped memory activated in the last 14 days, by either route; import batches are grouped; nothing removes it early); within a kind, oldest first. A task can appear under several kinds. The memory kinds have no task, give the memory ids in memories, and have no project when the memories belong to a customer, a repository or a person."
     )]
     async fn attention(
         &self,
