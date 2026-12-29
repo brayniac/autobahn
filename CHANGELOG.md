@@ -116,6 +116,22 @@ package when that version is new.
   `catch_up`. Lease durations are unchanged (the 60-minute expiry stays
   the backstop for a hard-killed supervisor), and lead leases are
   untouched.
+- researcher: one failed judge request out of thousands no longer fails
+  the daily run (AB-4027). On 2026-12-28 the run judged 18,404 of 18,405
+  pairs over 6h53m, one reply was cut off at max_tokens, `match judge`
+  exited 1, and the unit showed failed. A failed request is now sent once
+  more within the run, as a single request — after a max_tokens cutoff
+  with a larger reply budget, after a transport failure or persistent
+  5xx/429 unchanged — at most 5 retries per run, below the stop after 10
+  consecutive failures, so a gateway outage still fails fast. The run
+  exits 0 when the pairs still failed are at most 5 and at most 0.1% of
+  the pairs attempted (a later run whose window includes the paper tries
+  it again), listing each failed pair id and reason before the summary;
+  it exits 1 above that, or when every pair failed, so a run of fewer than
+  1,000 pairs exits 1 on any failed pair. On success the run's last line
+  is now a summary with attempted, judged and failed counts (on failure
+  the error follows it), so the next incident is diagnosable from the
+  daily log's tail.
 - autobahn-client: a scope-refused interrupted-repeat group dispatch no
   longer erases the group's `stopped` marker (AB-3772). A repeated
   `dispatch(task, workers, ...)` with identical arguments cleared the stop
