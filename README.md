@@ -955,6 +955,20 @@ subscription` or `billing = "local"` ones; `dispatch` refuses any other
 With `[leads] subscription` unset, unattended leads may dispatch local
 workers only.
 
+With several accounts, `[leads] subscriptions = ["a", "b"]` lists the
+pools and each `[subscriptions.<name>]` may set `vendor` (default
+`"claude"`) and `profile` (the login's config directory, set in the
+launch environment as `CLAUDE_CONFIG_DIR`, or as `profile_env`). Per
+vendor, a launch runs under the pool whose burn window is open, else the
+one whose window resets soonest — unused quota is lost at the reset — and
+a spent pool falls through; the launch log and `leads check` name the
+choice and the reason (docs/design.md, "Routing automatic work across
+subscriptions"). An account's monthly API credit can be a pool of its
+own: `[subscriptions.<name>.api_credit]` names the grant and the billing
+cycle day, and a `billing = "api"` worker with `api_credit = "<name>"` is
+refused while the credit is exhausted or unreadable, unless the table
+sets `allow_over_credit = true`.
+
 `autobahn-client leads` lists each project's session and state; `leads stop
 AB` winds AB's lead down; `leads reset AB` clears its death count and an
 owner's "disable"; `leads check [AB]` says why a lead does not launch.

@@ -9311,6 +9311,55 @@ warn for attended**, checked in `dispatch::scope::check`:
 The worker-side `subscription` key and the per-subscription budget are
 unchanged.
 
+#### Routing automatic work across subscriptions (AB-3041)
+
+Owner direction 2026-12-27: with several subscriptions configured,
+automatic work prefers the pool whose quota window resets first — its
+remaining quota is use-it-or-lose-it — and, with AB-3628's burn window
+open, uses the remainder up. Because AB-3126 confines a lead's tree to
+the subscription it was launched under, the choice happens at lead
+launch, not at dispatch (owner decision, same date, superseding the
+task's earlier dispatch-time framing).
+
+`[leads] subscriptions` lists the candidate pools (the singular
+`subscription` still parses as a one-entry list); each
+`[subscriptions.<name>]` may set `vendor` (default `"claude"`), `profile`
+(the login's config directory; `~/` expands against the lead
+environment's home) and `profile_env` (the variable the launch sets to
+the profile, default `CLAUDE_CONFIG_DIR` for vendor `"claude"`). The
+budget's OAuth token follows the subscription's `credentials`, else
+`<profile>/.credentials.json`, so two logins read two different quotas,
+and the launch preflight checks and seeds the routed profile.
+
+Each round the leads loop evaluates every listed subscription's standing
+and, per vendor (`pools.rs`; vendors are independent, so one vendor's
+spent quota never pauses another's leads), launches under: a pool whose
+burn window is open first — its remainder is lost at its reset — then
+the pool whose window resets soonest, a pool with no known reset last;
+spent and unknown pools fall through; a tie keeps the owner's configured
+order, so the choice is deterministic. The chosen pool and the reason,
+including what fell through, go to the launch log and the lead's record
+(`subscription_reason`), and `AUTOBAHN_LEAD_SUBSCRIPTION` carries the
+choice for AB-3126's check as before. With every pool of the vendor
+spent, nothing launches and each subscription keeps its own notice.
+
+An Anthropic account's monthly API credit (Max and Ultra plans carry
+one; it is spent only through API keys of the account's linked Console
+organization and expires at each billing cycle) is an optional second
+pool: `[subscriptions.<name>.api_credit]` with `grant_usd` and
+`cycle_day` (configuration; no API reports the balance, the grant or the
+cycle date — AB-3275, `docs/journal/2026-12-28-api-credit-reading.md`),
+`admin_key_env` plus `api_key_id` or `workspace_id` to read the cycle's
+spend from the Admin API cost endpoint (4-24 h lag; `reserve_usd` covers
+it), and its own `burn_window_hours` (default 24). A `billing = "api"`
+worker names the pool with `api_credit = "<name>"`. Its dispatch is
+refused, before the claim, while the credit is exhausted or unreadable:
+this guard fails closed, unlike the weekly budget's warning, because API
+billing past the credit charges real money. `allow_over_credit = true`
+on the table is the explicit owner override; every dispatch under it is
+logged and carries a job warning. Leads are never launched on API
+billing: credit pools gate dispatches, not launches.
+
 #### Ruled out
 
 - A launchd `StartInterval` job or systemd timer running one pass and

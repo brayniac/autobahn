@@ -207,6 +207,18 @@ pub fn list(cfg: &Config, sd: &Path, now_ms: i64) -> String {
                         ""
                     }
                 );
+                // The launch routing's choice (AB-3041), so the listing
+                // says which pool the session burns and why.
+                if let Some(sub) = &c.subscription {
+                    let _ = writeln!(
+                        s,
+                        "  under subscription {sub}{}",
+                        c.subscription_reason
+                            .as_deref()
+                            .map(|r| format!(" ({r})"))
+                            .unwrap_or_default()
+                    );
+                }
                 let _ = writeln!(
                     s,
                     "  attach: {} -S {} attach -t {}",

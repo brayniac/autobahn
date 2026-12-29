@@ -69,7 +69,13 @@ Anthropic account's monthly API credit, follows the AB-3275 reading
   guard fails closed, unlike the weekly budget's warn-and-proceed
   (AB-2514/AB-3693): API billing past the credit charges real money.
 
-Docs: CHANGELOG.md; this entry.
+- `leads/cli.rs`: the listing's session block names the pool and the
+  reason (`under subscription <name> (<reason>)`), beside AB-3628's
+  per-subscription budget lines.
+
+Docs: docs/design.md "Routing automatic work across subscriptions
+(AB-3041)", README.md beside the AB-3126 paragraph, CHANGELOG.md; this
+entry.
 
 ## Decisions
 

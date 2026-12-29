@@ -1147,6 +1147,12 @@ async fn the_launch_runs_under_the_sooner_resetting_subscription() {
             .any(|l| l.contains("under subscription b") && l.contains("soonest reset")),
         "{did:?}"
     );
+    // The listing names the session's pool and the reason too.
+    let listing = super::cli::list(&c, w.tmp.path(), w.clock.now());
+    assert!(
+        listing.contains("under subscription b (") && listing.contains("soonest reset"),
+        "{listing}"
+    );
 }
 
 /// AB-3041: a subscription whose burn window is open is preferred over one
