@@ -442,9 +442,7 @@ impl Server {
             }
         }
         Err(fail(
-            anyhow::anyhow!(
-                "giving up after {attempts} attempts; last error: {last}"
-            ),
+            anyhow::anyhow!("giving up after {attempts} attempts; last error: {last}"),
             Some(Retry::Resend),
         ))
     }
