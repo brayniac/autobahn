@@ -121,6 +121,13 @@ hold the task: the task is done, canceled or unknown, someone else holds
 its lease, or no one does and you were not the last to claim it. Call
 `pickup` first.
 
+`pickup` refuses a task whose live lease another session of your own actor
+holds (its `lease_session_id` is not your session id), naming that session
+and its latest progress note: two sessions under one actor token look the
+same to the server. Leave the task to that session. Pass `take_over: true`
+to claim it anyway only when that session has stopped, or is this one from
+before a /clear; the takeover is recorded as a progress note.
+
 The lease lasts 30 minutes by default (`pickup` takes `lease_minutes`, up
 to 480) and `log_progress` extends it.
 
