@@ -2543,13 +2543,15 @@ async fn try_admission(sup: &mut Sup, max: Option<u32>, gate_log: &mut GateLog) 
         }
         if let Some(hold) = crate::host::blocked(&sup.spec.host, &reading) {
             if gate_log.held.as_ref().map(|h| h.gate) != Some(hold.gate) {
+                // The state first, so whoever sees the line sees the
+                // reason in `job_status` too.
+                let why = hold.why.clone();
+                sup.save(|s| s.host_hold = Some(why))?;
                 tracing::info!(
                     "job {}: waiting in the queue, held by the host gate: {}",
                     sup.id,
                     hold.why
                 );
-                let why = hold.why.clone();
-                sup.save(|s| s.host_hold = Some(why))?;
             }
             gate_log.held = Some(hold);
             return Ok(SlotTry::Wait);
