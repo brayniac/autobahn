@@ -182,6 +182,7 @@ fn worker(script: &Path) -> WorkerConfig {
         model: Some("qwen3-coder".into()),
         billing: Billing::Local,
         subscription: None,
+        api_credit: None,
         headless: true,
         command: vec!["sh".into(), script.display().to_string(), "{prompt}".into()],
         token: None,

@@ -1479,7 +1479,7 @@ impl Config {
             }
             if let Some(c) = &s.api_credit {
                 let at = |k: &str| format!("subscriptions.{name}.api_credit: {k}");
-                if !(c.grant_usd > 0.0) {
+                if !c.grant_usd.is_finite() || c.grant_usd <= 0.0 {
                     bail!("{} must be above 0", at("grant_usd"));
                 }
                 if !(1..=31).contains(&c.cycle_day) {
