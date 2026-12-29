@@ -25,6 +25,26 @@ package when that version is new.
   although no handoff names it, and otherwise asks the owner or moves the
   task to `backlog`, saying in its handoff ("Ready-aged") what it did with
   each.
+- autobahn-client: an OOM kill of one process in an unattended lead's tmux
+  pane no longer ends the whole lead session (AB-3891). tmux puts each pane
+  in its own systemd scope, and the user manager's default `OOMPolicy=stop`
+  stopped all of it with SIGTERM when the kernel killed a build or test: the
+  lead, its MCP client and the job supervisors and workers it had started,
+  logged only as "died (exit status 143)". On Linux the pane now runs a
+  wrapper that waits for tmux's own scope (at most 10 s, or 2 s where tmux
+  asks for none), checks that `systemd-run --user --scope` works in the
+  tmux server's environment, and runs the lead's command in a scope of its
+  own with `OOMPolicy=continue`, so only the killed process fails. Where it
+  does not work the lead runs as before, with a line in the pane. The
+  launch does not wait for the wrapper: each round reads which unit the
+  pane runs in until it is the lead's own scope, and logs once when it is
+  another. On macOS the launch is unchanged. A pane ended by a signal is
+  still classified by its exit status alone. A session that dies of an OOM
+  kill says so ("systemd stopped its scope after an OOM kill in it",
+  "killed by the OOM killer"), read from the journal of its own scope and
+  of the unit last read for it, and an earlier OOM kill the lead survived
+  is noted after the real reason, in the log and in `leads list`, which now
+  shows the reason for every death. `leads check` says what a launch does.
 - autobahn-client: adding slots to a group no longer erases its `stopped`
   marker before the scope check (AB-3982). `add_slots` cleared the stop once
   the server had the slots, then started the group's lowest planned slot,
