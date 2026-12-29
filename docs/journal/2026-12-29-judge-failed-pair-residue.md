@@ -54,8 +54,10 @@ the one failure, logged hours before the end).
   reply truncated) must not double every request. The existing stop after
   10 consecutive failures (`MAX_CONSECUTIVE_FAILURES`) still ends such a
   run; the cap, below that stop, bounds the extra requests before it does.
-  With one job and every reply 503, the run sends 10 x 4 + 5 = 45
-  requests (`an_outage_adds_at_most_the_retry_cap_in_requests`). A first
+  With one job and every reply 503, the run sends 4 requests per failed
+  pair plus 5 resends, 10 x 4 + 5 = 45 when the stop is prompt (a pair
+  already queued may still be sent;
+  `an_outage_adds_at_most_the_retry_cap_in_requests`). A first
   attempt had the cap at 20, so every request of an outage was doubled.
 - **Tolerated residue: `failed <= 5` and `failed <= 0.1%` of pairs
   attempted** (`FAILED_PAIRS_MAX`, `FAILED_SHARE_MAX`,

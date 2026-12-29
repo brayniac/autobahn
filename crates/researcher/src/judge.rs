@@ -2197,11 +2197,19 @@ keywords = ["k"]
         let attempts = server.max_retries as usize;
         let r = run_judge(&mut db, &server, &prompts, &plan).unwrap();
         assert!(r.stopped, "{r:?}");
-        assert_eq!(r.failed, MAX_CONSECUTIVE_FAILURES, "{r:?}");
+        // A pair already queued when the stop fires may still be sent, as
+        // in `retries_server_errors_and_stops_on_repeated_failures`; the
+        // count is exact for the pairs that failed: 10 x 4 + 5 = 45 when
+        // the stop is prompt.
+        let max = MAX_CONSECUTIVE_FAILURES + 2 * plan.jobs;
+        assert!(
+            (MAX_CONSECUTIVE_FAILURES..=max).contains(&r.failed),
+            "{r:?}"
+        );
         const { assert!(RUN_RETRY_CAP < MAX_CONSECUTIVE_FAILURES) };
         assert_eq!(
             count.load(Ordering::SeqCst),
-            MAX_CONSECUTIVE_FAILURES * attempts + RUN_RETRY_CAP
+            r.failed * attempts + RUN_RETRY_CAP
         );
     }
 
