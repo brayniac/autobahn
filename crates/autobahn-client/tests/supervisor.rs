@@ -161,6 +161,7 @@ async fn setup_with_clock(clock: Clock) -> Setup {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
             researcher_url: None,
+            web_auth: None,
         },
     );
     let server = ServerThread::start(app);
@@ -2822,6 +2823,23 @@ fn the_worker_group_kill_takes_only_the_jobs_processes() {
     let _ = other.wait();
 }
 
+/// A job id for a scan or sweep test, unique to this run (AB-3757).
+/// `scan_job_processes` deliberately matches any process on the machine
+/// whose `AUTOBAHN_WORKER` is the job id — a worker's process can run
+/// anywhere, and a real id (`dispatch::new_job_id`) is unique per dispatch
+/// — so with a fixed id here, a concurrent run of this suite from another
+/// checkout spawns sleepers these tests' scans pick up. The sweep's
+/// `scope` keeps them from being signalled, so they land in
+/// `SweepReport::left` and fail the exact assertions. The pid and a
+/// random tail make the marker this run's own, as a real id's are.
+fn scan_test_id(n: u32) -> String {
+    format!(
+        "6b0dd479-{}-{n}-{}",
+        std::process::id(),
+        autobahn_client::procs::random_hex()
+    )
+}
+
 /// AB-186: which processes the job-end sweep takes, read without
 /// signalling any (`scan_job_processes`), then a sweep bounded to the job
 /// directory. Nothing here can signal a process outside the test's
@@ -2842,7 +2860,8 @@ fn the_worker_group_kill_takes_only_the_jobs_processes() {
 #[test]
 fn the_job_end_sweep_takes_only_the_jobs_processes() {
     use autobahn_client::procs::{ProcRead, scan_job_processes, start_time, sweep_job_processes};
-    let id = "6b0dd479-186-0-0badcafe";
+    let id = scan_test_id(0);
+    let id = id.as_str();
     let sibling = format!("{id}x");
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();
@@ -3021,7 +3040,8 @@ fn the_job_end_sweep_takes_only_the_jobs_processes() {
 #[test]
 fn a_process_that_exits_after_the_last_scan_is_not_reported_left_running() {
     use autobahn_client::procs::sweep_job_processes;
-    let id = "6b0dd479-195-0-0badcafe";
+    let id = scan_test_id(1);
+    let id = id.as_str();
     let tmp = tempfile::tempdir().unwrap();
     let mine = tmp.path().join("worktree");
     std::fs::create_dir_all(&mine).unwrap();
@@ -3068,7 +3088,8 @@ fn a_process_that_exits_after_the_last_scan_is_not_reported_left_running() {
 #[test]
 fn a_process_that_survives_the_kill_is_reported_left_running() {
     use autobahn_client::procs::{skip_kill_for_test, sweep_job_processes};
-    let id = "6b0dd479-195-1-0badcafe";
+    let id = scan_test_id(2);
+    let id = id.as_str();
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();
     let mine = t.join("worktree");
@@ -3079,7 +3100,10 @@ fn a_process_that_survives_the_kill_is_reported_left_running() {
         c.args(&argv[1..])
             .current_dir(cwd)
             .env("AUTOBAHN_WORKER", id)
-            .env("AUTOBAHN_TEST_SLEEP", "1")
+            // Outlives the sweep: the survivor keeps it going for all 50
+            // rounds, each a scan of the whole process table, which passes
+            // the usual 60 s on a loaded machine (AB-3757).
+            .env("AUTOBAHN_TEST_EXIT_AFTER_MS", "300000")
             .env("HYGIENE_SKIP", "1");
         c.spawn().unwrap()
     };
@@ -3088,23 +3112,29 @@ fn a_process_that_survives_the_kill_is_reported_left_running() {
     let mut outside = spawn(t);
     let pid = |c: &std::process::Child| c.id() as i32;
     skip_kill_for_test(pid(&survives));
-    let r = sweep_job_processes(id, &mine, None, &[], Some(&mine)).unwrap();
+    let r = sweep_job_processes(id, &mine, None, &[], Some(&mine));
+    let (d, sv, o) = (pid(&dies), pid(&survives), pid(&outside));
+    let running: Vec<(u32, bool)> = [&survives, &outside]
+        .iter()
+        .map(|c| (c.id(), alive(pid(c))))
+        .collect();
+    // End them all, and reap them, so a failure leaves nothing behind.
+    for c in [&mut dies, &mut survives, &mut outside] {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    let r = r.unwrap();
     let sorted = |mut v: Vec<i32>| {
         v.sort_unstable();
         v
     };
     let killed = sorted(r.killed.iter().map(|l| l.pid).collect());
     let left = sorted(r.left.iter().map(|l| l.pid).collect());
-    assert_eq!(killed, sorted(vec![pid(&dies), pid(&survives)]), "{r:?}");
-    assert_eq!(left, sorted(vec![pid(&survives), pid(&outside)]), "{r:?}");
+    assert_eq!(killed, sorted(vec![d, sv]), "{r:?}");
+    assert_eq!(left, sorted(vec![sv, o]), "{r:?}");
     // The ones left running really are.
-    for c in [&survives, &outside] {
-        assert!(alive(pid(c)), "pid {} is not running", c.id());
-    }
-    // End them all, and reap them, so the test leaves nothing behind.
-    for c in [&mut dies, &mut survives, &mut outside] {
-        let _ = c.kill();
-        let _ = c.wait();
+    for (p, up) in running {
+        assert!(up, "pid {p} is not running");
     }
 }
 
@@ -3139,11 +3169,8 @@ fn scan_skips_a_shell_under_an_unmarked_process(outer_bash: bool) {
     use autobahn_client::procs::{ProcRead, scan_job_processes, start_time};
     // Each case its own id, so the other's marked processes are not this
     // one's.
-    let id = if outer_bash {
-        "6b0dd479-186-2-0badcafe"
-    } else {
-        "6b0dd479-186-1-0badcafe"
-    };
+    let id = scan_test_id(if outer_bash { 4 } else { 3 });
+    let id = id.as_str();
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();
     let job = t.join("jobs").join(id);
@@ -3299,7 +3326,8 @@ fn the_job_end_scan_skips_a_shell_under_an_unmarked_process_under_a_shell() {
 #[test]
 fn the_job_end_scan_skips_a_process_with_a_terminal() {
     use autobahn_client::procs::{ProcRead, scan_job_processes, start_time};
-    let id = "6b0dd479-186-3-0badcafe";
+    let id = scan_test_id(5);
+    let id = id.as_str();
     let tmp = tempfile::tempdir().unwrap();
     let t = tmp.path();
     let job = t.join("jobs").join(id);
@@ -5054,6 +5082,35 @@ async fn keep_a_release(
     job.id
 }
 
+/// AB-3773: a stopped proxy refuses connections, as a server that has
+/// exited does, and holds its port, so a concurrent test's server cannot
+/// bind it and answer a retried call with a 401 for the unknown token.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_stopped_proxy_refuses_connections_and_holds_its_port() {
+    let p = proxy::Proxy::start("http://127.0.0.1:1").await;
+    let addr: std::net::SocketAddr = p.url().trim_start_matches("http://").parse().unwrap();
+    p.stop().await;
+    let e = tokio::net::TcpStream::connect(addr).await.unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused, "{e}");
+    // The port stays owned: a bind without SO_REUSEADDR is refused. (A
+    // test's bind of "127.0.0.1:0" cannot be steered here; Linux's
+    // ephemeral allocation skips an owned port, measured at 0 collisions
+    // in 50,000 such binds with 2,000 ports held. An explicit bind with
+    // SO_REUSEADDR could share the port, but no test binds another's
+    // address on purpose.)
+    let held = tokio::net::TcpSocket::new_v4().unwrap();
+    let e = held.bind(addr).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
+    p.restart().await;
+    // Listening again: a connection is accepted.
+    tokio::net::TcpStream::connect(addr).await.unwrap();
+    p.stop().await;
+    let held = tokio::net::TcpSocket::new_v4().unwrap();
+    let e = held.bind(addr).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
+}
+
 #[tokio::test]
 async fn a_release_that_fails_past_its_budget_is_completed_at_the_next_client_start() {
     let mut s = setup().await;
@@ -5113,6 +5170,7 @@ async fn restart_server_behind(s: &Setup, proxy: &proxy::Proxy) {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
             researcher_url: None,
+            web_auth: None,
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

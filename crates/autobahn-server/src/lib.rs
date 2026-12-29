@@ -8,8 +8,10 @@ pub mod mcp;
 pub mod metrics;
 pub mod model;
 pub mod notify;
+pub mod oidc;
 pub mod search_eval;
 pub mod service;
+pub mod signin;
 pub mod web;
 pub use autobahn_types::usage;
 

@@ -7,6 +7,99 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: the web UI signs people in with OpenID Connect instead
+  of a pasted answer token, when configured (AB-3948). A new `serve
+  --config FILE` (env `AUTOBAHN_SERVER_CONFIG`, not the client's
+  `AUTOBAHN_CONFIG`; empty counts as unset) reads a TOML file naming
+  `public_origin`, the `[oidc]` provider (issuer, client_id,
+  client_secret_file, owned by the user `serve` runs as, mode 0600), an
+  optional `[session]` lifetime and state file, and `[[web.users]]`
+  entries mapping a verified email to a user's human actor; `serve` warns
+  about an entry whose actor names no such user. `GET /api/oidc/login`
+  302s to the provider, `GET /api/oidc/callback` finishes the flow
+  (authorization code with PKCE, ported from brayniac/bark) and sets an
+  `HttpOnly`, `SameSite=Strict`, `Secure` cookie
+  (`__Host-autobahn_session`) holding an opaque session id, and `POST
+  /api/logout` ends the session; with `[session] state_file` set, sessions
+  survive a restart. The session is accepted exactly where an answer token
+  is, so the inbox answers as the signed-in person and `owner_answered`
+  names them; a non-allowlisted account gets a refusal and no cookie, and
+  every cookie-authenticated write, logout included, must carry the page's
+  own `Origin`. `public_origin` and the issuer must be https off loopback.
+  The inbox and token pages show the signed-in state and a sign-in link
+  when the config is set, and delete an answer token stored in the
+  browser. Without `--config` nothing else changes: the sign-in routes
+  stay unrouted, `/inbox/token` keeps working, the inbox pages' data gains
+  `"auth": null` and startup logs that sign-in is off. `Secure` cookies
+  need HTTPS at `public_origin`; the front end terminates TLS, not this
+  server (README, "Web sign-in").
+- autobahn-client: a lead whose subscription's `profile` is `~/.claude`
+  launches with `CLAUDE_CONFIG_DIR` unset again (AB-4113, a regression of
+  AB-3041). Set to `~/.claude`, Claude Code reads `~/.claude/.claude.json`
+  instead of `~/.claude.json`, so the lead started without the `autobahn`
+  MCP servers, could not claim its lease and died at the 3-minute timeout,
+  three in a row stopping the project. The launch now removes the variable
+  (also from the leads' tmux server's environment), and the preflight,
+  the usage reading and the owner texts treat that profile as the default
+  login. The preflight also checks, by name only, that the lead's login
+  has the MCP servers `autobahn` and `autobahn-client` and the plugin
+  `autobahn-skills@autobahn`; a subscription whose login lacks one is
+  skipped by the routing (the `lead-tools` notice and `leads check` name
+  the file and what is missing), and with none left nothing launches. A
+  second profile needs a login, both servers and the plugin set up in it.
+- autobahn-client: an OOM kill of one process in an unattended lead's tmux
+  pane no longer ends the whole lead session (AB-3891). tmux puts each pane
+  in its own systemd scope, and the user manager's default `OOMPolicy=stop`
+  stopped all of it with SIGTERM when the kernel killed a build or test: the
+  lead, its MCP client and the job supervisors and workers it had started,
+  logged only as "died (exit status 143)". On Linux the pane now runs a
+  wrapper that waits for tmux's own scope (at most 10 s, or 2 s where tmux
+  asks for none), checks that `systemd-run --user --scope` works in the
+  tmux server's environment, and runs the lead's command in a scope of its
+  own with `OOMPolicy=continue`, so only the killed process fails. Where it
+  does not work the lead runs as before, with a line in the pane. The
+  launch does not wait for the wrapper: each round reads which unit the
+  pane runs in until it is the lead's own scope, and logs once when it is
+  another. On macOS the launch is unchanged. A pane ended by a signal is
+  still classified by its exit status alone. A session that dies of an OOM
+  kill says so ("systemd stopped its scope after an OOM kill in it",
+  "killed by the OOM killer"), read from the journal of its own scope and
+  of the unit last read for it, and an earlier OOM kill the lead survived
+  is noted after the real reason, in the log and in `leads list`, which now
+  shows the reason for every death. `leads check` says what a launch does.
+- autobahn-client: adding slots to a group no longer erases its `stopped`
+  marker before the scope check (AB-3982). `add_slots` cleared the stop once
+  the server had the slots, then started the group's lowest planned slot,
+  which can belong to a worker off an unattended lead's subscription; the
+  refusal left the genuine stop gone. The stop is now cleared in
+  `start_slot`, after its scope check.
+- A dispatch now breaks the lease of a job that has already recorded a
+  failed attempt, instead of waiting out the 60-minute expiry (AB-3995).
+  In one night four tasks sat un-redispatchable for up to an hour because
+  a failed job's supervisor skipped its release (AB-3841's misdiagnosed
+  lease loss) and the lease had to rot; a lease whose holder has formally
+  declared failure protects nothing. `claim_task` gains `over_failed_job`:
+  inside the claim's transaction it verifies that the named job holds the
+  live lease and that its newest attempt at the task, recorded by the
+  lease's own actor, is `failed` (a canceled worker's attempt is `failed`
+  too), then ends the lease as the sweeper would (a task claimed from
+  `review` goes back to `review`, any other to `ready`), records a
+  `lease_broken` event naming the holder, the job and the attempt, applies
+  a pending group abandon, and claims. A claim refused after the break
+  rolls it back, and two racing dispatches cannot both break one lease.
+  Task reads gain `in_progress_from` while a task is in progress. The
+  client's `dispatch` sends the field when the lease's session id is a job
+  id whose newest attempt at the task failed, gives the task back to the
+  dead job's origin if the new job fails too, and notes the takeover in
+  the job's warnings and the client log; a group's resume pass starts the
+  next slot over such a lease instead of waiting. Any other lease (its
+  holder may be alive and mid-upload) is refused exactly as before. A job
+  canceled before its worker ran records no attempt, so its lease is not
+  breakable; its supervisor releases the task itself. `lease_broken` ends
+  a lease interval for lead-usage attribution and is listed by
+  `catch_up`. Lease durations are unchanged (the 60-minute expiry stays
+  the backstop for a hard-killed supervisor), and lead leases are
+  untouched.
 - Web UI: first slice of the AB-3999 redesign (`docs/web-ui-redesign.md`;
   audit in `docs/web-ui-audit.md`, taken against the committed
   `seed_ui_fixture` example). The task page shows every time as a relative
@@ -24,6 +117,24 @@ package when that version is new.
   refusal left the genuine stop gone and the next attended pass retried
   instead of stopping. The repeat now clears the stop in `start_slot`,
   after its scope check, as `dispatch(task, group)` has since AB-3659.
+- Ready work filed outside a lead session can wake a lead (AB-3694).
+  `lead_demand` takes `ready_aged_minutes` (1 to 43200) and then returns a
+  `ready_aged` reason for each task that is ready, not proposed, held by no
+  one, in no running attempt group and not labelled `needs-owner`,
+  untouched for that long; `since` is when it crossed. A task also named
+  in the lead handoff's Next dispatches is reported under both kinds. A
+  project opts in with `ready_aged = true` in client.toml's
+  `[leads.projects.<KEY>]`, with `ready_aged_minutes` defaulting to 45; a
+  value outside 1 to 43200 is refused when client.toml is loaded. A task
+  that crosses the threshold while a lead runs starts one more lead after
+  that lead's clean end; one a lead was started for and left is not demand
+  again until it is updated. A client.toml with either key is refused by
+  older clients; an older server ignores the parameter and returns no such
+  reason. autobahn-skills goes to 0.4.27: in an opted-in project an
+  unattended lead may dispatch an aged ready task its triage finds fit,
+  although no handoff names it, and otherwise asks the owner or moves the
+  task to `backlog`, saying in its handoff ("Ready-aged") what it did with
+  each.
 - autobahn-client: a job's supervisor no longer reads another actor's
   unrelated event on the claimed task — a lead's `log_progress` or an
   `owner_answer_applied` — as a lease loss (AB-3841). On the first
@@ -96,6 +207,19 @@ package when that version is new.
   the client forks meanwhile holds a copy until it starts its program; the
   revocation now tries again for up to 1 s, as the kept-release resume does
   (AB-3651).
+- autobahn-client: the job-end sweep no longer reports a process that was
+  mid-exit as left running (AB-3757). A scoped sweep (tests, and a debug
+  build's sweep-scope hook) skipped such a process at the signal — its cwd
+  link is already unreadable during an `exit_group` — while its stat state
+  was not yet Z, so the start-time re-read still counted it; a non-empty
+  `left` is now confirmed by a second read after one kill-round gap
+  (100 ms). An unscoped sweep self-corrected with an extra round, so
+  production job ends only gain the more truthful report. The leftover-scan
+  tests also stop counting a concurrent run's processes from another
+  checkout: their fixed job ids made both runs' sleepers carry the same
+  `AUTOBAHN_WORKER` marker, which the scan matches machine-wide by design
+  (real job ids are unique per dispatch); each test id is now unique per
+  run.
 - With a project's `lead.enabled` true, `attention` leaves out `review`
   and `open_questions` (AB-3790): a task in review is lead demand, and the
   reviewing lead triages the open questions of its handoff. For a task in
@@ -112,6 +236,25 @@ package when that version is new.
   queued review still reads "With lead"; under leads an open handoff
   question no longer counts toward it, nor toward the Attention column. The
   delegate skill says so (autobahn-skills 0.4.24).
+- autobahn-client: a demand reason that arose while the previous lead ran
+  no longer stalls the project after that lead's clean end (AB-3981). The
+  leads loop filtered any reason whose `since` predated the last clean
+  end, presuming the lead handled everything pending when it suspended;
+  but a suspend takes minutes, and a reason arriving between the lead's
+  last demand check and its end — an owner's answer, 48 seconds before a
+  clean end, in the reported instance — was filtered on every later pass,
+  silently, while the server kept saying `needed: true`. The filter now
+  compares against the ended session's launch (recorded on `last_end`;
+  records from before this release fall back to the end time), so only
+  demand the lead was launched for is presumed handled. When the server
+  reports demand but every reason is filtered, the loop now logs one line
+  per 60 passes (about hourly) naming the count and the boundary, instead
+  of nothing. `ready_dispatch` reasons stay filtered against the end,
+  because the server dates them from the newest handoff doc version, so a
+  lead's own listing of a still-waiting task does not launch another lead.
+- Skills (au 0.4.26): lead-resume's backlog-grooming note says that after
+  a clean suspend the client ignores dispatches listed before it, not all
+  older reasons (AB-3981).
 - autobahn-client: the leads loop no longer exits an unattended lead that
   released its lead lease without a suspend handoff (AB-3818). Until now
   such a lead was `/exit`ed, and the state only the handoff doc carries
@@ -131,6 +274,25 @@ package when that version is new.
   suspends only when nudged, or that forgot only the `handoff_path`
   argument, still ends clean, dated after its doc so the doc's own "Next
   dispatches" do not launch another lead.
+- Skills (au 0.4.25): a lead that runs out of non-blocked work grooms the
+  backlog before the research inbox (AB-3729). lead-resume step 5 gains a
+  "Groom the backlog" step: for each open, unproposed `backlog` task,
+  check what actually gates it (an unmerged dependency named in the body
+  or project summary, an owner gate, phase ordering, an explicit decision
+  to defer), promote an ungated task to `ready` with a `log_progress`
+  note saying why it is workable now, and carry it into the suspend
+  handoff's "Next dispatches" with a worker suggestion, for the next
+  lead to dispatch. The listing alone does not start that lead: after a
+  clean suspend the client ignores dispatches listed before it (other
+  reasons are filtered by the session's launch, AB-3981). The
+  backlog is listed with `limit: 500`; a session stops after five
+  promotions or 20 tasks checked, and a gated task whose gate still stands
+  is skipped next time. At most three owner questions about gates per
+  session; never a `proposed` task (accepting is `accept_task`, which
+  needs `can_accept`). A gated task stays parked and is listed in the
+  handoff's new "Backlog, gated" section with its gate named, or as
+  undecided. An unattended lead applies the same judgment, and files an
+  `ask_owner` question instead of promoting when a gate is ambiguous.
 - Skills (au 0.4.23): unattended.md and lead-suspend state that releasing
   the lead lease before the suspend doc is written is an error the client
   enforces (AB-3818), and that in-flight dispatched jobs belong in the

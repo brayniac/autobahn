@@ -61,6 +61,26 @@ about the list once per suspend. An owner's answer to that question naming
 PRs is their decision to merge those: merge each that still has an
 accepting review and green CI on its head, then `apply_answer`.
 
+## Grooming the backlog
+
+The "Groom the backlog" step of `lead-resume` step 5 is the full
+procedure and holds if this summary differs. Unattended it applies with the
+same judgment: the same gate checklist (an unmerged dependency named in the
+body or the project summary, an owner gate such as spend, hardware or the
+`needs-owner` label (a question or an action), phase ordering, an explicit
+decision to defer), the same limits (five promotions, 20 tasks checked,
+three owner questions about gates per session), and never a `proposed`
+task (accepting one is `accept_task`, a different act that needs
+`can_accept`). A task whose gate is ambiguous gets an `ask_owner` question
+instead of a promotion, and stays in `backlog` until the answer.
+
+Promoting is not dispatching: a promoted task is not dispatched in this
+session unless the handoff or one of this session's reviews names it (see
+"May and may not"). Each promotion gets its `log_progress` note saying
+why the task is workable now, and goes into the suspend handoff's "Next
+dispatches" with a worker suggestion; every other task checked is listed
+under "Backlog, gated" with its gate named, or as undecided.
+
 ## May and may not
 
 An unattended lead may review, record verdicts, select, merge as above,
@@ -69,8 +89,13 @@ its own reviews file (within the worker budget, to workers `list_workers`
 names), triage research flags when client.toml's `[leads.projects]`
 `research_inbox` opts the project in (the launching client passes
 `research_inbox` to `lead_demand`, which returns the `research_flag`
-reason only to such a call), file tasks, ask owner questions, and write
-docs and the lead handoff.
+reason only to such a call), groom the backlog as above (promote ungated
+`backlog` tasks to `ready`, capped at five per session), file tasks, ask
+owner questions, and write docs and the lead handoff.
+
+In a project with `ready_aged = true` it may also dispatch the ready tasks
+its triage finds fit to dispatch, although no handoff names them (see
+"Ready-aged tasks").
 
 It may not:
 
@@ -86,20 +111,67 @@ It may not:
   memory rules;
 - answer its own owner questions, or mark one applied without an answer;
 - start a new line of work: dispatch a task not named in the handoff or
-  filed by its own review;
+  filed by its own review, except a `ready_aged` task its triage finds fit
+  in a project with `ready_aged = true`;
 - act outward beyond PRs on the project's own repository (no email, chat
   or other repositories).
+
+## Ready-aged tasks
+
+A project with `ready_aged = true` in client.toml's
+`[leads.projects.<KEY>]` counts a ready task as demand once it has gone
+untouched for `ready_aged_minutes` (default 45), so work filed outside a
+lead session starts a lead (AB-3694). The reason says there is work, not
+"dispatch exactly this": triage each one.
+
+At resume, read `ready_aged` and `ready_aged_minutes` for the project from
+client.toml (`$AUTOBAHN_CONFIG`, else
+`$XDG_CONFIG_HOME/autobahn/client.toml`, else
+`~/.config/autobahn/client.toml`). When `ready_aged` is true, pass
+`ready_aged_minutes` (45 when unset) to the `lead_demand` call of
+"Merging". Each `ready_aged` reason names a task that is
+ready, not proposed, held by no one, in no running attempt group and not
+labelled `needs-owner`. Check, citing what you read:
+
+- the body is self-sufficient: a worker with no context can do it;
+- the acceptance criteria name a test command;
+- nothing gates it (the gate checklist of "Grooming the backlog");
+- no other session or group has it: `get_task` shows no live lease, and
+  `list_groups` no open group for it;
+- no earlier attempt failed for a reason that still holds: read
+  `list_attempts` and the latest handoff. Do not dispatch a task again
+  after a failed attempt when nothing has changed since: a failure returns
+  it to `ready`, so it would start lead after lead. Ask, or move it to
+  `backlog`.
+
+Then do one of these with each:
+
+- **dispatch** it, when every check holds, within the worker budget, as
+  `lead-resume` step 5 dispatches;
+- **ask** the owner with `ask_owner`, when what it needs is the owner's
+  call;
+- **move it to `backlog`** with `update_task` and a `log_progress` note
+  saying why, when it is not workable now. That note is its gate: list the
+  task under "Backlog, gated" too, and do not promote it again until what
+  the note names has changed;
+- **leave it `ready`**, when it is fit but over the worker budget, and name
+  it in the handoff's "Next dispatches".
+
+The suspend handoff lists each `ready_aged` task under "Ready-aged" with
+what this session did with it and why. A task a lead was started for and
+left `ready` is not demand again until it is updated.
 
 ## When to stop
 
 Do not poll running jobs in a loop, and do not keep a running job watched
 as `lead-resume` step 4 says for an attended session. When all that is
-left is running jobs, open owner questions or blocked tasks, suspend with
-`lead-suspend`: a job that finishes comes back as review demand and the
-client starts a new lead for it. The one wait allowed is a single wait of
-at most 10 minutes for a job expected to finish within that time, with
-`wait_job` (calls of under 120 s each in Claude Code), because a relaunch
-costs a full resume.
+left is running jobs, open owner questions or blocked tasks, and the
+backlog is groomed (this session's pass is done or has reached a limit),
+suspend with `lead-suspend`: a job that finishes comes back as review
+demand and the client starts a new lead for it. The one wait allowed is a
+single wait of at most 10 minutes for a job expected to finish within that
+time, with `wait_job` (calls of under 120 s each in Claude Code), because a
+relaunch costs a full resume.
 
 Releasing the lead lease before the suspend handoff doc is written is an
 error: everything that travels only in the doc — the jobs in flight and

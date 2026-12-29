@@ -1148,11 +1148,10 @@ impl Dispatcher {
         }
         update(&layout, group, |g| {
             clear_pending(g, &pending.request);
-            g.stopped = None;
         })
         .await?;
         crate::faults::pause("group_after_add_slots").await?;
-        self.dispatch_next(lead, group, warnings, false).await
+        self.dispatch_next(lead, group, warnings, true).await
     }
 
     /// Dispatch the lowest planned slot of `group` and return its view. An
@@ -1241,11 +1240,11 @@ impl Dispatcher {
         if let Some(why) = self.scope_refusal(worker) {
             bail!("slot {slot} ({worker}): {why}");
         }
-        // The lead's `dispatch(task, group)`, or a repeated
-        // `dispatch(task, workers, ...)`, clears the resume pass's stop
-        // here, after the scope check and not before it (AB-3659,
-        // AB-3772): a refused slot dispatch leaves a genuine stop marker in
-        // place.
+        // The lead's `dispatch(task, group)`, a repeated
+        // `dispatch(task, workers, ...)`, or a dispatch that adds slots
+        // (`add_slots`) clears the resume pass's stop here, after the
+        // scope check and not before it (AB-3659, AB-3772, AB-3982): a
+        // refused slot dispatch leaves a genuine stop marker in place.
         if clear_stop {
             update(&layout, group, |g| g.stopped = None).await?;
         }
@@ -1765,7 +1764,13 @@ async fn resume_group(
     if let Some(s) = stalled(layout, &g, &task, &settled) {
         return Ok(Outcome::NeedsLead(stall_text(s)));
     }
-    if !task["lease_holder"].is_null() {
+    // A lease whose job recorded a failed attempt is no reason to wait: the
+    // slot's dispatch breaks it (AB-3995).
+    if !task["lease_holder"].is_null()
+        && crate::dispatch::dead_lease(tracker, &g.task, &task)
+            .await?
+            .is_none()
+    {
         return waiting("the task has a lease");
     }
     if g.slots.iter().any(|s| s.state == "claimed") {

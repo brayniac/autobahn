@@ -158,7 +158,7 @@ pub fn choose(pools: &[Pool]) -> Result<Choice, String> {
         return Err(if s.is_empty() {
             "no pool is configured".into()
         } else {
-            format!("every pool is spent or unknown: {}", s.join("; "))
+            format!("every pool is spent, unknown or unfit: {}", s.join("; "))
         });
     };
     let usable = pools.iter().filter(|p| p.usable).count();

@@ -7,13 +7,21 @@
 use std::net::SocketAddr;
 use std::sync::Mutex;
 
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::task::{JoinHandle, JoinSet};
 
 pub struct Proxy {
     addr: SocketAddr,
     upstream: Mutex<SocketAddr>,
     task: Mutex<Option<JoinHandle<()>>>,
+    /// Bound to `addr` without listening while the proxy is stopped. A
+    /// connection is still refused (no listening socket), but the port
+    /// cannot go to a concurrent test's `bind("127.0.0.1:0")`, whose server
+    /// would answer a retried call with a 401 for the foreign token
+    /// (AB-3773). Linux only: macOS drops a SYN to a bound, non-listening
+    /// socket instead of refusing it, so there the port stays free and the
+    /// flake stays possible.
+    holder: Mutex<Option<TcpSocket>>,
 }
 
 impl Proxy {
@@ -26,6 +34,7 @@ impl Proxy {
             addr,
             upstream: Mutex::new(upstream),
             task: Mutex::new(None),
+            holder: Mutex::new(None),
         };
         p.serve(listener);
         p
@@ -55,13 +64,34 @@ impl Proxy {
         *self.task.lock().unwrap() = Some(task);
     }
 
-    /// Close the listener and every forwarded connection.
+    /// Close the listener and every forwarded connection, and hold the port.
     pub async fn stop(&self) {
         let task = self.task.lock().unwrap().take();
         if let Some(t) = task {
             t.abort();
             let _ = t.await;
         }
+        // Linux only: macOS drops a SYN to a bound, non-listening socket
+        // instead of refusing it, so there the port is left free (AB-3773).
+        if cfg!(not(target_os = "linux")) {
+            return;
+        }
+        let mut tries = 0;
+        let sock = loop {
+            let s = TcpSocket::new_v4().unwrap();
+            // Closed forwarded connections can leave the port's address
+            // pairs in TIME_WAIT.
+            s.set_reuseaddr(true).unwrap();
+            match s.bind(self.addr) {
+                Ok(()) => break s,
+                Err(e) => {
+                    tries += 1;
+                    assert!(tries < 100, "holding {}: {e}", self.addr);
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        };
+        *self.holder.lock().unwrap() = Some(sock);
     }
 
     /// Listen on the same port again, forwarding to `upstream`
@@ -74,6 +104,11 @@ impl Proxy {
 
     /// Listen on the same port again.
     pub async fn restart(&self) {
+        let held = self.holder.lock().unwrap().take();
+        if let Some(sock) = held {
+            self.serve(sock.listen(1024).unwrap());
+            return;
+        }
         let mut tries = 0;
         let listener = loop {
             match TcpListener::bind(self.addr).await {

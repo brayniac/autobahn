@@ -1,0 +1,525 @@
+# A derived SDLC stage per task, and the pipeline view
+
+Design for AB-3996, 2026-12-29. Status: proposed; the owner questions at the
+end are open. Journal: `docs/journal/2026-12-29-task-stage-pipeline.md`.
+
+The owner reads the project page to see where work stands, and the board by
+state does not say. The states (`backlog`, `ready`, `in_progress`, `review`,
+`blocked`, `done`, `canceled`; `tasks.state`, migration 0001) are the
+scheduling machine: leases, dispatch, demand and the review gate depend on
+them. What the owner wants to read is the delivery pipeline — development,
+review, measuring, merge, research — and the system already records almost
+all of it outside the state. The clearest symptom: a parked experiment shows
+as "Blocked", when that task is measuring, not blocked (owner direction,
+2026-12-29, on AB-3996).
+
+This design adds a **derived `stage`**: a read-time function of data the
+server already has, returned as a field on task reads, never stored as
+truth; and a **pipeline view** in the web UI that groups tasks by stage in
+SDLC order. Nothing about the state machine changes (section "What does not
+change").
+
+## 1. Signals the server already has
+
+Every stage below derives from these. None is new, and none is cached:
+section 3.1 says why there is no park-line column.
+
+| Signal | Where it lives | Written by |
+|---|---|---|
+| `state` | `tasks.state` (migration 0001) | the state machine |
+| `proposed` | `tasks.proposed` (migration 0014, "Intake gate" in docs/design.md) | intake gate |
+| labels | `task_labels` (migration 0011) | lead, workers, researcher |
+| `blocked_on` (`person` \| `external`) | `tasks.blocked_on` (migration 0032; journal 2026-12-28-blocked-on.md) | `update_task`; set to `external` by a parked experiment release; cleared on leaving `blocked` by trigger |
+| live lease, and whether it is a job's | `tasks.lease_expires_at`, `lease_session_id` (`Task::lease_job`, `crates/autobahn-server/src/model.rs`) | claim/renew/release |
+| claimed from | `tasks.in_progress_from` (migration 0009); `from_state` in `task_claimed` | `claim_task` |
+| park lines in the newest handoff | `handoffs.body`, parsed by `autobahn_types::experiment::parked_experiments` (prefix `autobahn-park: systemslab `) | the experiment worker's handoff ("Experiments" in docs/design.md); later the Integrator's `autobahn-park: ci` lines ("Parking on CI") |
+| newest attempt, its outcome and its newest review | `attempts` (`outcome` `succeeded` \| `failed`, `attempts_task` index), `reviews` (`reviews_attempt` index; verdict `accept` \| `reject`, migration 0003) | job end (`record_attempt`), lead (`review_attempt`) |
+| newest attempt group and its selection | `attempt_groups`, `group_selections` (migration 0018) | group dispatch, `select_attempt` |
+| slots of the newest group | `group_jobs.state` (migration 0018) | group dispatch |
+| open owner question | `owner_questions.state = 'open'` (migration 0029) | `ask_owner` |
+| `needs-owner` label | `task_labels` | lead skills |
+
+Two signals the server does not have today, and which phase 1 therefore
+derives around (section 6): live PR/CI status, and whether a done task's
+artifact is deployed.
+
+## 2. The stage taxonomy and its derivation table
+
+Working names; question Q1 asks the owner to settle them. One stage per
+task, derived by the first matching row: the row order **is** the
+precedence (section 5).
+
+"Working" means `state = in_progress`, or a live lease, or an open attempt
+group. The merge gate is open when the newest attempt is outside a group,
+succeeded, and its newest review is `accept`; or is in a group whose newest
+selection chose an attempt. It is shut while the newest job claim has no
+attempt yet: a job's attempt is uploaded after the task enters review, so
+the accept of an earlier attempt would otherwise show as `merge`.
+
+| # | Stage | Condition |
+|---|---|---|
+| 1 | `canceled` | `state = canceled` |
+| 2 | `done` | `state = done` (phase 2 puts `deploy` before this row) |
+| 3 | `inbox` | proposed |
+| 4 | `merge` | `in_progress`, claimed from `review`, lease not a job's, merge gate open |
+| 5 | `review` | `in_progress`, claimed from `review`, lease not a job's |
+| 6 | `research` or `development` | working; `research` with a label of section 2.1 |
+| 7 | `needs-you` | open owner question, or `needs-owner`, or `blocked` on `person`, or `blocked` with `blocked_on` unset and not parked |
+| 8 | `measuring` | `blocked`, label `experiment`, park lines in the newest handoff |
+| 9 | `waiting-external` | `blocked` |
+| 10 | `merge` | `review`, merge gate open |
+| 11 | `review` | `review` |
+| 12 | `research` | a label of section 2.1 |
+| 13 | `queued` | `ready` |
+| 14 | `idea` | `backlog` |
+
+Reads also return `needs_owner`, true when the task has an open owner question,
+or is open and labelled `needs-owner`. The Waiting band lists these tasks beside
+their own stage, so it shows a question on a task that is being worked on. It
+also reads open questions on closed tasks, with the query the inbox uses
+(`open_questions`). A job waiting behind `max_jobs` holds the lease and reads as
+`development`; phase 2 can have the client report the queue.
+
+Notes on the rows:
+
+- Rows 4 and 5 are a lead (or a person) reviewing in its own session:
+  `claim_task` moves a `review` task to `in_progress` and records
+  `in_progress_from = 'review'` (`crates/autobahn-server/src/service/tasks.rs`,
+  the claim's `UPDATE`), so without them a lead's review would read as
+  development. A job's lease on such a task is rework, and falls to row 6.
+- Row 6 comes before the `blocked` rows because `claim_task` leaves a
+  `blocked` task `blocked` (the same `UPDATE` moves only `backlog`, `ready`
+  and `review`): a resumed experiment holds a live lease while still
+  `blocked`, and it is being worked, not measuring.
+- Row 7 "not parked" means row 8's condition does not hold, so a parked
+  experiment whose `blocked_on` was never set is still `measuring`. A parked
+  experiment marked `person` by hand is `needs-you`: a person said a person
+  must act.
+- Row 9 takes the rest of `blocked`: `blocked_on = 'external'` without park
+  lines, for example a backfill someone marked `external` by hand.
+- Row 12 is reached only in `backlog` or `ready`; rows 1-11 take the other
+  states.
+
+The function is total: rows 1-3 take `canceled`, `done` and every open
+proposed task; rows 4-6 take every working task; rows 7-9 take the rest of
+`blocked`; rows 10-11 the rest of `review`; rows 12-14 `ready` and
+`backlog`. An `in_progress` task is always working, so it never reaches
+row 7.
+
+There is no `test` stage. A worker's own test runs are part of
+`development`, experiments are `measuring`, and CI is `merge` once phase 2
+reports it.
+
+Phase 2 adds two rows without renumbering the rest (section 6): `1b` —
+`deploy`, before `done`: `state = done`, the project declares a deploy step,
+and no deploy record covers the task (question Q3); and `8b` — `merge` with
+detail "waiting on CI": `blocked` with `autobahn-park: ci` lines in the
+newest handoff, once the Integrator writes them ("Parking on CI" in
+docs/design.md).
+
+### 2.1 The research set
+
+Labels that put a task in `research`: `research-read` (reading tasks,
+journal 2026-12-22-research-skill.md), `research`, `design` and
+`investigation`. The last three are a convention this design introduces;
+nothing writes them today, so phase 1 ships with `research-read` doing the
+work and the lead labelling design tasks by hand. Question Q4 asks the
+owner whether to adopt them. `research-flag` is not in the set: an open
+flag is proposed and reads as `inbox` (row 3), and an accepted flag spawns
+a `research-read` task. The set is one `const` in the server, so widening
+it is a one-line change.
+
+### 2.2 Cases walked through the table
+
+| Case | Signals | Row | Stage |
+|---|---|---|---|
+| Lease expired, sweep not yet run | `in_progress`, not claimed from `review`, lease past expiry | 6 | `development`, "lease expired `<age>` ago" |
+| Lease expired, swept | the sweep moves `in_progress` to `ready`, or to `review` when claimed from review | 13 or 11 | `queued` or `review` |
+| Single attempt rejected, task left in review | `review`, newest attempt's newest review `reject` | 11 | `review`, "rejected `<age>` ago, awaiting rework" |
+| Single attempt rejected, task sent back | `ready` | 13 | `queued`, "rework after rejection" |
+| Group between slots | an open group, one slot ended, the next planned | 6 | `development`, "1 of 3 done" |
+| Group accepted, no selection | `review`, group finished, attempts accepted, no selection | 11 | `review`, "group finished, no attempt chosen" |
+| Parked experiment, `blocked_on = person` | `blocked`, `experiment`, park lines, `person` | 7 | `needs-you`, "blocked on a person" |
+| Parked experiment, `blocked_on` unset | `blocked`, `experiment`, park lines | 8 | `measuring` |
+| Open question, running task | live job lease, question open | 6 | `development`; `needs_owner` true |
+| Open question, task in review, accepted | `review`, gate open, question open | 7 | `needs-you`, "question `#qN` open" |
+| Open question, blocked task | `blocked`, question open | 7 | `needs-you` |
+| Open question, canceled task | `canceled`, question open | 1 | `canceled`; `needs_owner` true, so the Waiting band shows a question that should be withdrawn |
+
+The question on an accepted task in review wins over `merge` on purpose:
+the lead may merge it, but the owner's answer may change what is merged.
+
+### 2.3 The stage detail (one-liner)
+
+`stage_detail` is derived with the stage and answers "what exactly is it
+waiting on or doing", the line the owner reads on the pipeline view. Empty
+when there is nothing beyond the stage name. Per stage:
+
+| Stage | Detail |
+|---|---|
+| `inbox` | "proposed by `<creator>` `<age>` ago" (held creator as the board shows it) |
+| `idea` | empty |
+| `research` | "queued" / "reading under `<lease holder>`" |
+| `queued` | "ready for `<age>`" / "newest attempt failed `<age>` ago" / "rework after rejection" |
+| `development` | "`<lease holder>` holds the lease, expires in `<t>`" / "lease expired `<age>` ago" / "1 of 3 done" for a group |
+| `measuring` | "waiting on experiment `<id>`" (first id, "+N more" when several) |
+| `review` | "attempt by `<agent>` awaits review (`<age>`)" / "rejected `<age>` ago, awaiting rework" / "in review, no attempt recorded" / "group finished, no attempt chosen" / "held by `<holder>`" (rows 4-5) |
+| `merge` | "accepted `<age>` ago; branch `<attempts.branch>` unmerged" or "attempt `<n>` chosen from group" |
+| `needs-you` | "question `#qN` open `<age>`: `<question, first 100 chars>`" / "labelled needs-owner" / "blocked on a person `<age>`" |
+| `waiting-external` | "blocked on external `<age>`" |
+| `done`, `canceled` | empty |
+
+Ages and holders come from columns the reads already load
+(`lease_expires_at`, `updated_at`, question rows, the newest attempt). The
+detail is presentation, not contract: clients must not parse it, and the
+docs for the field say so.
+
+## 3. Where derivation runs, and its cost
+
+Server-side, at read time, in the service layer — one function in a new
+`crates/autobahn-server/src/service/stage.rs` — so the MCP tools, the JSON
+endpoints and the web UI cannot disagree. `stage` and `stage_detail` are
+`Option`, skipped by sqlx, filled only by `get_task`, `search_tasks` and
+`project_brief`, and omitted elsewhere. `TaskBrief`
+(`crates/autobahn-server/src/brief.rs`) needs its own fields: `project_brief`
+returns only `stage` (and `needs_owner`), without the detail, for size.
+Computed, never stored: there is no `tasks.stage` column, no event, and
+nothing to migrate when a rule changes.
+
+Per page of tasks (the board reads at most 20 per column, `?state=` at most
+500; journal 2026-12-14-board-column-caps.md), the signals need:
+
+- columns already loaded: `state`, `proposed`, `blocked_on`,
+  `lease_expires_at`, `lease_session_id`, labels; plus
+  `in_progress_from`, which the select must add;
+- one batched query over the page's task ids for the newest attempt, its
+  outcome and its newest review verdict (`attempts_task` and
+  `reviews_attempt` indexes);
+- one for the newest group, its slots and its newest selection
+  (`attempt_groups_task`, `group_jobs`, `group_selections`);
+- one for open owner questions (`owner_questions_state` index);
+- the park lines, next.
+
+Three extra indexed queries per read, each `IN`-bounded by the page size, is
+in line with what the board and `attention` already do.
+
+### 3.1 Reading park lines
+
+Only a `blocked` task labelled `experiment` needs its newest handoff. One
+query reads those bodies for the page (`group_id IS NULL`, newest first),
+and `parked_experiments` parses them. `lead_demand` already does this per
+project (`crates/autobahn-server/src/service/lead_demand.rs`). A cache
+column was ruled out: it is overwritten in place, so it cannot give the
+park lines at a past time. Reopen if the read is measurably slow.
+
+### 3.2 The stage at a past time
+
+The stage is a pure function `stage(history, t)`. The history is the task's
+events plus the rows of `handoffs`, `attempts`, `reviews`,
+`group_selections`, `group_jobs` and `owner_questions`, each used only if
+its time is at or before `t`. The function never reads the clock or a value
+that is overwritten in place. A live read builds the same signals from
+current columns with `t` = now. A stage timeline is the function applied at
+each change and each lease expiry, so a later taxonomy recomputes the past.
+
+Values that are overwritten in place come from their own timestamps: a
+question is open at `t` when `created_at <= t` and neither `answered_at`
+nor `withdrawn_at` is at or before `t`; a group's state comes from
+`group_created`, `group_abandoned` and its slots' times, not from
+`attempt_groups.state`; labels from the `task_created` and `task_updated`
+events, and `needs-owner` also from `label_added` in
+`owner_question_asked` and `label_removed` in `owner_answered` and
+`owner_question_withdrawn`.
+
+A lease's expiry at `t` is computed from events up to `t`: `at` plus
+`lease_minutes` for a `task_claimed` or `lease_renewed`, then at least 30
+minutes after each later `progress` or `handoff_written` event by the same
+actor. A release, a completion, a state change or `lease_expired` ends it.
+
+Two values are not recorded today. Task 1 adds them:
+
+- `blocked_on` in the `task_released` event;
+- `group_jobs.ended_at`, because a group's finish writes no event.
+
+Migration 0033 fills `ended_at` for slots already `ended`, `canceled` or
+`replaced`: the attempt's `created_at`, else the group's `updated_at`. New
+writes set it when a slot first leaves `planned` or `claimed` for one of
+those states. A slot exists from its `group_created` or `group_jobs_added`
+event.
+
+Older history uses these defaults: no labels before migration 0011;
+`blocked_on` replayed from the release rule, and unset before 0032;
+`lease_expired` without `to` means `ready`.
+
+## 4. The web pipeline view
+
+A read-only view of tasks grouped by stage, in SDLC order, replacing
+kanban-style reading. The owner does not drag anything; every mutation
+stays in MCP and the state machine.
+
+- **Order**: the flow strip runs `inbox`, `idea`, `research`, `queued`,
+  `development`, `measuring`, `review`, `merge`, then `done` as a count for
+  the period (no cards; `canceled` not shown). The two waiting stages,
+  `needs-you` and `waiting-external`, sit as a separate "Waiting" band above
+  the strip — they are interruptions of the flow, not steps of it, and
+  `needs-you` is the one the owner must act on, so it comes first and is
+  highlighted like the inbox's "needs a lead" rows. It also lists every
+  task with `needs_owner` set, beside its own stage.
+- **Per project**: the pipeline is a section of `/p/{KEY}`. Which of
+  pipeline and board is the default is question Q2; the other stays
+  reachable via `?view=board` / `?view=pipeline`, combining with the
+  existing `?ws=` filter as the board does. The kanban board stays for
+  operators either way.
+- **Fleet-wide**: a new `/pipeline` page (and `/pipeline.json`): one row
+  per project the UI shows, stage counts as the columns of the strip, and
+  under each project the tasks of the attention-worthy stages (`needs-you`,
+  `measuring`, `review`, `merge`, `development`) as rows. A stage cell
+  links to the project pipeline filtered to that stage (`?stage=`), which
+  lists up to 500 like the board's `?state=`.
+- **A task row** shows ref (linked to `/t/{REF}`), title, and
+  `stage_detail` — "waiting on experiment 7f2c…", "accepted 2 d ago; branch
+  task/ab-123 unmerged", "question #q2 open 5 h: …". Caps per stage as the
+  board's per-column caps, with "+N more" links.
+- **Counts** derive the stage of every open task from a query without
+  `body` and `acceptance`, with no 500-row limit; `/pipeline` runs it once
+  across the visible projects.
+- Plumbing follows the existing pages: data structs in `web/app.rs`, ts-rs
+  bindings regenerated, `web-dist/` rebuilt, CSP unchanged, router tests
+  pin `?view=`, `?stage=` and unknown values (empty view with a note, as
+  the board treats unknown `?state=`).
+
+## 5. Consistency rules
+
+- **Exactly one stage per task.** The derivation is one ordered table; the
+  first matching row wins, and the function is total over every
+  (state, signals) combination (section 2).
+- **Precedence when signals conflict** is the row order. The cases that
+  motivated it:
+  - Work in hand wins over everything but terminal and proposed (rows 4-6
+    before 7-14): a lead reviewing, a job running, a resumed experiment.
+    An open question or `needs-owner` on such a task does not change its
+    stage; `needs_owner` carries it to the Waiting band. Reopen if the
+    owner misses questions this way: the alternative is to move row 7
+    above row 4.
+  - A question or a person on a task not being worked wins over parked,
+    external, review and merge (row 7 before 8-11): the owner's answer may
+    change what is measured or merged.
+  - A parked experiment whose `blocked_on` was set to `person` by hand is
+    `needs-you` (row 7 before 8): the explicit marker outranks the park
+    lines.
+  - `review` state with park lines in an old handoff: row 8 requires
+    `blocked`, so the task is `review` or `merge`. The state machine
+    outranks stale text.
+  - An accepted review with a newer attempt: the merge gate reads the
+    **newest** attempt's newest review, so the task is `review`, not
+    `merge`; new work reopens the gate. (`review_attempt` may review an
+    older attempt than the newest; that review does not advance the
+    stage.) A failed newest attempt keeps the gate shut too.
+- **Tests pin the derivation table.** A table-driven test in
+  `crates/autobahn-server/tests/` builds one task per row of section 2, per
+  case of section 2.2 and per conflict case above, through the public
+  service calls (claim, handoff with park lines, record_attempt,
+  review_attempt, groups, ask_owner), and asserts the stage, `needs_owner`
+  and a detail substring. A replay test runs each case's calls, then
+  asserts that `stage(history, now)` equals the live read, and that
+  `stage(history, t)` for each earlier step equals what the live read
+  returned at that step. A rule change must edit the table in the doc and
+  the test together.
+- **The stage never feeds back into behaviour.** No scheduling, demand,
+  attention or gate reads `stage`; it is presentation. This keeps the
+  derivation free to change without migrations or semantics reviews.
+
+## 6. Phase split
+
+**Phase 1 (no new client or lead writers):** rows 1-14 of section 2, `stage`,
+`stage_detail` and `needs_owner` on reads, the stage timeline once task 1
+records its two values, usage by stage (section 6.1) and the pipeline
+views. The `merge` stage is coarse: "accepted, task not done" with the
+unmerged branch named, and no CI visibility; `done` is terminal with no
+deploy stage. Every signal is already written by the server, the client or
+the lead skills.
+
+**Phase 2 (one new writer each):**
+
+- **CI**: when the Integrator ships ("Parking on CI" in docs/design.md), a
+  `role: integrator` job parks a blocked task on `autobahn-park: ci
+  <owner/name>@<sha> <id>` lines. Row 8b turns those into `merge` with
+  detail "waiting on CI for `<sha>`". The park-line read of section 3.1
+  then also parses `ci` lines with their sha, and the same read covers
+  blocked tasks without the `experiment` label. No GitHub poller: the
+  server stays disconnected from CI, as `lead_demand` is from SystemsLab.
+- **Deploy**: the server has no release or deploy record; releases today
+  are tags, package publishes and CHANGELOG entries in the repositories,
+  plus release tasks in the tracker, none of which the server can read as
+  "this task's artifact shipped". If the owner wants the stage (question
+  Q3), the small version is a per-project setting (a `deploy` flag beside
+  `lead` in `projects`, set by `update_project`) plus a deploy record: a
+  release task or label the release procedure already creates, named in
+  the setting. Row 1b then reads it. Until then, `done` is the final stage
+  and no project shows `deploy`.
+- **PR state** (open/merged without CI): same route as CI, the
+  Integrator's merge report, not a webhook. Reopen webhooks only if the
+  coarse `merge` stage proves misleading in practice.
+- **Queued jobs**: the client could report a job waiting behind
+  `max_jobs`, so it reads as queued rather than `development`.
+
+### 6.1 Usage by stage
+
+Two views read the same usage rows (`attempts`, `reviews`, `lead_usage`).
+Each row goes whole into one bucket of each view, so the totals are equal.
+
+- By stage: an attempt counts in the stage at its job's `task_claimed`
+  event (`attempts.job_id`), not at `created_at`, which is after the task
+  reached review. Use the job's first `task_claimed`; without one, or
+  without a job id, `created_at` minus `duration_ms`, taken as 0 when unset.
+  A review counts in the stage at `usage_started_at`, else at
+  `created_at`. Lead windows go in "no stage": one can span a day and many
+  tasks.
+- By actor: an attempt counts in its task's stage at that time, a review
+  in `review`, and a lead window in `orchestration`. This covers all
+  recorded spend, including project-level lead windows, which have no task
+  to join through.
+
+Rows with no usage are counted and shown as "usage not recorded". A review
+a lead does in its own turns counts as orchestration. A review with `usage`
+but no transcript window can be counted twice if its session is also
+recorded.
+
+"Accounting schema" in docs/design.md plans a `usage_ledger` with a role
+and a task per row, and a task tag for `record_lead_usage` ("Recording the
+role"). When it ships, these views read it, and tagged lead windows move
+from "no stage" to their task's stage. Phase 2 needs nothing more here.
+
+## 7. What does NOT change
+
+- The task states, their transitions, and every rule that reads them:
+  leases, dispatch, `lead_demand`, `attention`, the review gate, release
+  states, the intake gate.
+- Lease semantics and demand reasons.
+- Every existing tool's contract: `stage`, `stage_detail` and
+  `needs_owner` are additive fields on reads; no tool takes a stage
+  argument, and nothing writes one. Task 1's additions are new keys in
+  existing events and a new nullable column.
+- The kanban board stays; the pipeline view is a second (possibly default)
+  read of the same data.
+- Parking still reuses `blocked` ("Experiments" in docs/design.md ruled a
+  new state out); this design is the complement: the reading layer that
+  makes `blocked`-as-parked legible.
+
+## 8. Ruled out
+
+- **A stored `tasks.stage` column kept by writers.** Every state-changing
+  path (and handoff, review, question, group and label writes) would have
+  to maintain it, and a missed writer shows a stale stage with no way to
+  tell. It would also break `stage(history, t)`: a stored stage has no
+  past. Derivation at read time cannot drift. Reopen only if the read-time
+  queries measurably slow the board or `search_tasks`.
+- **A park-line cache column** (`tasks.park_lines`, in the first draft of
+  this design). It is overwritten in place, so it cannot answer for a past
+  time, and only `blocked` tasks labelled `experiment` need a handoff body
+  (section 3.1). Reopen if that read is measurably slow; a cache must then
+  be keyed by handoff, not by task.
+- **New task states for measuring/merge/needs-you.** The "Experiments"
+  design already rejected a `parked` state: a migration, state-machine and
+  client changes for a condition the data identifies. The same holds for
+  every stage here. Reopen condition unchanged from that design.
+- **Deriving only in the web UI.** The MCP clients and the lead skills
+  would re-implement (and skew from) the table; the lead reads
+  `search_tasks`, not the web. The service is the one place both share.
+- **A GitHub/CI poller on the server for the merge stage.** The server
+  stays passive and disconnected from lab and CI; the caller-reports
+  pattern (`lead_demand.finished_experiments`, Integrator park lines)
+  already covers it. Reopen if the Integrator does not ship and the coarse
+  `merge` stage misleads.
+- **Stage-driven behaviour** (e.g. dispatch or attention reading stages):
+  rejected to keep the derivation freely changeable; see section 5.
+- **A second usage-accounting scheme for stages.** Section 6.1 reads the
+  existing rows now and the planned `usage_ledger` later.
+
+## 9. Implementation tasks
+
+To be filed in the AB backlog by the lead once this design is accepted,
+each self-contained (worker instructions in the task body). Order: 1 and 2,
+then 3 (after Q2 is answered) and 6, then 4; 5 when the Integrator ships.
+Deploy (question Q3) is deliberately not filed until the owner answers.
+
+1. **server: record what a past stage needs.** `blocked_on` in
+   `task_released` and `group_jobs.ended_at` (migration 0033, with the
+   backfill of `docs/pipeline.md` section 3.2). Acceptance: a test per
+   writer reads the value back; the backfill is tested on slots with and
+   without an attempt; a reopened group keeps its earlier slots' end times;
+   the CHANGELOG has the rollback statements.
+2. **server: derived `stage`, `stage_detail` and `needs_owner` on task
+   reads.** `service/stage.rs` with the table of `docs/pipeline.md` section
+   2 (rows 1-14, details per 2.3, research set per 2.1) as a function of a
+   signals struct and a time, and the live read that fills the struct from
+   current columns; `Option` fields on `Task` and `TaskBrief` per
+   section 3; batched signal reads and the park-line read per sections 3
+   and 3.1; returned by `get_task`, `search_tasks` and `project_brief`.
+   Acceptance: the table-driven test of section 5 with one case per row,
+   per case of section 2.2 and per conflict case; tool descriptions
+   updated; no behaviour reads the stage; tests mutation-checked. The replay
+   test of section 5 belongs to task 6.
+3. **web: the project pipeline view.** `/p/{KEY}` gains the pipeline
+   section per `docs/pipeline.md` section 4 (strip order, Waiting band
+   including `needs_owner` tasks, per-stage caps and `?stage=`, `?view=`
+   switch; default per the owner's answer to Q2); ts-rs bindings and
+   `web-dist/` rebuilt; router tests pin the parameters and unknown values.
+   Needs task 2 and the answer to Q2. Acceptance: a parked experiment task shows
+   under Measuring with its experiment id; an accepted-unmerged task under Merge
+   with its branch; board unchanged under `?view=board`.
+4. **web: the fleet-wide `/pipeline` page.** One row per visible project
+   with stage counts and the attention-worthy stages' tasks per section 4;
+   `/pipeline.json`; linked from the nav; same exclusion rules as `/`
+   (`--ui-exclude-project`). Needs task 3. Acceptance: counts match per-project
+   pipelines; hidden projects absent; router tests.
+5. **server: `merge` from `ci` park lines (phase 2, after the Integrator
+   writes them).** Row 8b of `docs/pipeline.md` section 2: `blocked` with
+   `ci` park lines is `merge`, detail "waiting on CI for `<sha>`"; a `ci`
+   park-line parser that keeps the sha; derivation and replay tests
+   extended. Blocked on the Integrator rollout stage that makes the
+   supervisor read `ci` lines ("Parking on CI", docs/design.md).
+6. **server: stage timeline and usage by stage.** Builds the signals struct of
+   task 2 from history (`docs/pipeline.md` section 3.2) and applies it at each
+   change, for `stage(history, t)`; adds the usage views of section 6.1. The
+   data of the task page `/t/{REF}` gains `stage_timeline`;
+   `/p/{KEY}/usage.json` gains `by_stage` and `by_actor`; both are shown on
+   their pages. Needs tasks 1 and 2. Acceptance: the replay test of section 5;
+   both usage views equal the sum of all usage rows on a fixture with a failed
+   attempt, a windowed review, a review without usage and an unattributed lead
+   window.
+
+## 10. Questions for the owner
+
+For the lead to ask as structured `ask_owner` questions on AB-3996 once
+this design is accepted, one per topic, with these words. `ask_owner` lets
+the owner give another answer by default, so no option says "other".
+
+**Q1: stage names.** "Each task will show one stage. Which names do you
+want? inbox (proposed, not accepted), idea (accepted, not ready), research,
+queued (ready for a worker), development, measuring (waiting for an
+experiment), review, merge (accepted, not merged), needs-you,
+waiting-external (a machine or a date), done, canceled. There is no test
+stage: a worker's own tests are development, and CI will show under merge
+later." Options: (a) these names; (b) the same, but backlog, ready and
+blocked instead of idea, queued and waiting-external. Recommendation: (a),
+so a stage is never mistaken for a task state.
+
+**Q2: the default project page.** "A project's page shows a kanban board
+today. A new view will show its tasks by stage of work. Which one should
+open first? The other stays one click away." Options: (a) the stage view;
+(b) the board. Recommendation: (a), because you said that the board does not
+show what stage work is in.
+
+**Q3: a deploy stage.** "Should a finished task show 'deploy' until its
+change is released? The tracker has no record of releases today, so this
+needs a setting per project and a step in the release procedure that records
+each release." Options: (a) yes, build it next; (b) no, done is the last
+stage; (c) decide after a few weeks of using the pipeline page.
+Recommendation: (c), nothing else depends on it.
+
+**Q4: research labels.** "Which labels should make a task show as research?
+Without a label, a design task shows as development once someone starts
+it." Options: (a) only research-read, which paper-reading tasks have today;
+(b) also research, design and investigation, which the lead adds when
+filing. Recommendation: (b).

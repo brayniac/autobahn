@@ -13,6 +13,12 @@
 //!   interactively asks for a theme, and one on a machine with the Claude
 //!   in Chrome extension asks whether to use the browser. The preflight
 //!   seeds the answers ([`FIRST_RUN_KEYS`]) in the global config.
+//! - Lead tools (AB-4113): a lead whose profile lacks the MCP servers
+//!   `autobahn` and `autobahn-client` starts without the tools it claims its
+//!   lease with, and dies at the claim timeout. The preflight checks their
+//!   names ([`LEAD_MCP_SERVERS`]) and the skills plugin's
+//!   ([`LEAD_PLUGINS`]), never a definition, and blocks the launch when one
+//!   is missing.
 //! - A prompt none of these knows: [`stopped_at_prompt`] reads the screen of
 //!   a lead that did not claim its lease in time, and the loop then asks the
 //!   owner at once instead of after 3 deaths.
@@ -26,6 +32,7 @@
 //! `$CLAUDE_CONFIG_DIR/.claude.json`, else `~/.claude.json`. A folder below a
 //! trusted one is trusted; the home folder's trust is never recorded.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -43,6 +50,41 @@ pub const UPDATER_PIN: (&str, &str) = ("DISABLE_AUTOUPDATER", "1");
 
 /// The default warning before a login expires.
 pub const DEFAULT_WARN_HOURS: u64 = 48;
+
+/// The MCP servers a lead claims its lease and works with (AB-4113), as
+/// the README registers them.
+pub const LEAD_MCP_SERVERS: &[&str] = &["autobahn", "autobahn-client"];
+
+/// The names the skills plugin is enabled under in `enabledPlugins`
+/// (`<name>@<marketplace>`): `autobahn-skills`, the marketplace entry's
+/// name, which Claude Code [`CHECKED_CLI_VERSION`] writes on `claude plugin
+/// install autobahn-skills@autobahn`, and `au`, the plugin's own name, whose
+/// prefix its skills carry.
+pub const LEAD_PLUGINS: &[&str] = &["autobahn-skills", "au"];
+
+/// Whether `dir`, a claude subscription's `profile` with `~/` expanded, is
+/// Claude Code's default directory `$HOME/.claude` (AB-4113), compared after
+/// canonicalization where both exist. Claude Code reads the default
+/// directory's global config from `~/.claude.json` only while
+/// `CLAUDE_CONFIG_DIR` is unset; set to `~/.claude` it reads
+/// `~/.claude/.claude.json`, another file. So a launch in the default
+/// profile unsets the variable rather than set it to this.
+pub fn is_default_profile(dir: &Path, home: Option<&Path>) -> bool {
+    let Some(home) = home else {
+        return false;
+    };
+    let default = home.join(".claude");
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| normalize(p));
+    canon(dir) == canon(&default)
+}
+
+/// `p` without `.` components and trailing separators, for comparing paths
+/// that do not exist.
+fn normalize(p: &Path) -> PathBuf {
+    p.components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect()
+}
 
 /// The lead CLI, from the command's program name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,11 +135,21 @@ impl LeadEnv {
         }
     }
 
-    /// The CLI's global config file, which holds the trust records.
+    /// The CLI's global config file, which holds the trust records and the
+    /// user-scope MCP servers.
     pub fn global_config(&self) -> Option<PathBuf> {
         match &self.config_dir {
             Some(d) => Some(d.join(".claude.json")),
             None => self.home.as_ref().map(|h| h.join(".claude.json")),
+        }
+    }
+
+    /// The CLI's user settings file, which lists the enabled plugins:
+    /// `settings.json` in the config dir, else in `~/.claude`.
+    pub fn user_settings(&self) -> Option<PathBuf> {
+        match &self.config_dir {
+            Some(d) => Some(d.join("settings.json")),
+            None => self.home.as_ref().map(|h| h.join(".claude/settings.json")),
         }
     }
 
@@ -223,6 +275,8 @@ pub struct Outcome {
     pub first_run: Check,
     pub credentials: Check,
     pub updater: Check,
+    /// The [`LEAD_MCP_SERVERS`] and the skills plugin (AB-4113).
+    pub tools: Check,
 }
 
 impl Outcome {
@@ -237,11 +291,12 @@ impl Outcome {
         (!fails.is_empty()).then(|| fails.join("; "))
     }
 
-    fn checks(&self) -> [(&'static str, &Check); 4] {
+    fn checks(&self) -> [(&'static str, &Check); 5] {
         [
             ("repo trust", &self.trust),
             ("first-run prompts", &self.first_run),
             ("credentials", &self.credentials),
+            ("lead tools", &self.tools),
             ("updater", &self.updater),
         ]
     }
@@ -279,6 +334,7 @@ pub fn evaluate(p: &LeadProject, env: &LeadEnv, creds: &Check, seed: bool) -> Ou
                     None => no_config(),
                 },
                 credentials: creds.clone(),
+                tools: tools(p, env),
                 updater: updater(&cli),
                 cli,
             }
@@ -289,10 +345,181 @@ pub fn evaluate(p: &LeadProject, env: &LeadEnv, creds: &Check, seed: bool) -> Ou
                 trust: Check::new(State::Unchecked, unknown.clone()),
                 first_run: Check::new(State::Unchecked, unknown.clone()),
                 credentials: Check::new(State::Unchecked, unknown.clone()),
+                tools: Check::new(State::Unchecked, unknown.clone()),
                 updater: updater(&cli),
                 cli,
             }
         }
+    }
+}
+
+/// The MCP server names of a config file: its top-level `mcpServers`.
+/// Each definition is matched as [`IgnoredAny`], so its URL, headers and
+/// environment (which hold tokens) are never held.
+#[derive(Deserialize, Default)]
+struct ServerNames {
+    #[serde(rename = "mcpServers")]
+    servers: Option<BTreeMap<String, IgnoredAny>>,
+}
+
+/// The global config's MCP server names: user scope, and local scope per
+/// project folder. Every other key is skipped unread.
+#[derive(Deserialize)]
+struct GlobalNames {
+    #[serde(rename = "mcpServers")]
+    servers: Option<BTreeMap<String, IgnoredAny>>,
+    projects: Option<BTreeMap<String, ServerNames>>,
+}
+
+/// A settings file's `enabledPlugins`, `<name>@<marketplace>` to whether it
+/// is on. Every other key (`env`, `apiKeyHelper`, ...) is skipped unread.
+#[derive(Deserialize)]
+struct PluginSettings {
+    #[serde(rename = "enabledPlugins")]
+    enabled: Option<BTreeMap<String, PluginFlag>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PluginFlag {
+    On(bool),
+    Other(IgnoredAny),
+}
+
+/// A JSON file parsed as `T`: `Ok(None)` when it does not exist, `Err` with
+/// a message naming the file when it cannot be read or is not in the form
+/// expected. No parse error text: it can quote the file.
+fn read_names<T: serde::de::DeserializeOwned>(file: &Path) -> Result<Option<T>, String> {
+    match std::fs::read_to_string(file) {
+        Ok(t) => serde_json::from_str(&t)
+            .map(Some)
+            .map_err(|_| format!("{} is not in the format expected", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{} cannot be read ({})", file.display(), e.kind())),
+    }
+}
+
+/// Whether the lead `p` will have its tools in the profile of `env`
+/// (AB-4113): each of [`LEAD_MCP_SERVERS`] at user scope in the global
+/// config, for the repo (its entry under `projects`, local scope) or in
+/// the repo's `.mcp.json` (project scope), and the skills plugin enabled
+/// in the user settings or the repo's `.claude/settings.json` or
+/// `.claude/settings.local.json`. Only names are read. A lead command that
+/// brings its own servers (`--mcp-config`) or plugins (`--plugin-dir`) is
+/// not checked for them. A failure names the login, the file and what is
+/// missing, and blocks the launch: such a lead would start without the
+/// tools it claims its lease with.
+pub fn tools(p: &LeadProject, env: &LeadEnv) -> Check {
+    let has_flag = |f: &str| {
+        p.command
+            .iter()
+            .any(|a| a == f || a.starts_with(&format!("{f}=")))
+    };
+    let (Some(global), Some(settings)) = (env.global_config(), env.user_settings()) else {
+        return Check::new(
+            State::Fail,
+            "neither CLAUDE_CONFIG_DIR nor HOME is set, so the CLI's config is not found",
+        );
+    };
+    let repo = std::fs::canonicalize(&p.repo).unwrap_or_else(|_| p.repo.clone());
+    let mut problems = Vec::new();
+    let mut found = Vec::new();
+    if has_flag("--mcp-config") {
+        found.push("the MCP servers come from the command's --mcp-config".to_string());
+    } else {
+        let mut names: Vec<String> = Vec::new();
+        match read_names::<GlobalNames>(&global) {
+            Ok(None) => {}
+            Ok(Some(g)) => {
+                names.extend(g.servers.unwrap_or_default().into_keys());
+                let projects = g.projects.unwrap_or_default();
+                for key in [repo.to_str(), p.repo.to_str()].into_iter().flatten() {
+                    if let Some(e) = projects.get(key) {
+                        names.extend(e.servers.clone().unwrap_or_default().into_keys());
+                    }
+                }
+            }
+            Err(e) => problems.push(e),
+        }
+        let mcp_json = repo.join(".mcp.json");
+        match read_names::<ServerNames>(&mcp_json) {
+            Ok(n) => names.extend(n.and_then(|n| n.servers).unwrap_or_default().into_keys()),
+            Err(e) => problems.push(e),
+        }
+        let missing: Vec<&str> = LEAD_MCP_SERVERS
+            .iter()
+            .copied()
+            .filter(|s| !names.iter().any(|n| n == s))
+            .collect();
+        if missing.is_empty() {
+            found.push(format!("MCP servers {}", LEAD_MCP_SERVERS.join(", ")));
+        } else {
+            problems.push(format!(
+                "{} has no MCP server {} at user scope or for {}, and {} has none either; add \
+                 {} in this profile (`{}claude mcp add --scope user ...`, as the README's \
+                 \"Connect Claude Code\" does)",
+                global.display(),
+                missing.join(" or "),
+                repo.display(),
+                mcp_json.display(),
+                if missing.len() == 1 { "it" } else { "them" },
+                env.config_dir
+                    .as_ref()
+                    .map(|d| format!("CLAUDE_CONFIG_DIR={} ", d.display()))
+                    .unwrap_or_default(),
+            ));
+        }
+    }
+    if has_flag("--plugin-dir") {
+        found.push("the plugins come from the command's --plugin-dir".to_string());
+    } else {
+        let files = [
+            settings.clone(),
+            repo.join(".claude/settings.json"),
+            repo.join(".claude/settings.local.json"),
+        ];
+        let mut on = false;
+        for f in &files {
+            match read_names::<PluginSettings>(f) {
+                Ok(s) => {
+                    on |= s
+                        .and_then(|s| s.enabled)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|(k, v)| {
+                            let name = k.split('@').next().unwrap_or(k);
+                            LEAD_PLUGINS.contains(&name) && matches!(v, PluginFlag::On(true))
+                        })
+                }
+                Err(e) => problems.push(e),
+            }
+        }
+        if on {
+            found.push(format!("plugin {}", LEAD_PLUGINS[0]));
+        } else {
+            problems.push(format!(
+                "{} enables no plugin {} (the au skills), and the repo's .claude settings do not \
+                 either; install it in this profile (`{}claude plugin install \
+                 autobahn-skills@autobahn`)",
+                settings.display(),
+                LEAD_PLUGINS[0],
+                env.config_dir
+                    .as_ref()
+                    .map(|d| format!("CLAUDE_CONFIG_DIR={} ", d.display()))
+                    .unwrap_or_default(),
+            ));
+        }
+    }
+    if problems.is_empty() {
+        Check::new(
+            State::Ok,
+            format!("{} in {}", found.join("; "), env.login()),
+        )
+    } else {
+        Check::new(
+            State::Fail,
+            format!("{}: {}", env.login(), problems.join("; ")),
+        )
     }
 }
 
@@ -740,6 +967,11 @@ mod tests {
         for d in [&home, &cfg, &repo] {
             std::fs::create_dir_all(d).unwrap();
         }
+        // The lead's tools (AB-4113) at project scope, so the global
+        // config stays fresh: `claude mcp add --scope project` writes the
+        // repo's `.mcp.json`, `claude plugin install --scope project` its
+        // `.claude/settings.json`.
+        tools_for_repo(&repo, LEAD_MCP_SERVERS);
         let env = LeadEnv {
             config_dir: Some(cfg),
             home: Some(home),
@@ -748,6 +980,25 @@ mod tests {
         };
         let repo = std::fs::canonicalize(repo).unwrap();
         (tmp, env, repo)
+    }
+
+    /// `servers` in `repo/.mcp.json` and the plugin in the repo's settings.
+    fn tools_for_repo(repo: &Path, servers: &[&str]) {
+        let defs: Map<String, Value> = servers
+            .iter()
+            .map(|s| (s.to_string(), serde_json::json!({"command": "c"})))
+            .collect();
+        std::fs::write(
+            repo.join(".mcp.json"),
+            serde_json::json!({ "mcpServers": defs }).to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo.join(".claude")).unwrap();
+        std::fs::write(
+            repo.join(".claude/settings.json"),
+            r#"{"enabledPlugins":{"autobahn-skills@autobahn":true}}"#,
+        )
+        .unwrap();
     }
 
     fn ok() -> Check {
@@ -1124,5 +1375,224 @@ mod tests {
             launch_env(&Cli::Claude),
             [("DISABLE_AUTOUPDATER".to_string(), "1".to_string())]
         );
+    }
+}
+
+#[cfg(test)]
+mod tools_tests {
+    //! AB-4113: the lead-tools check and the default profile. The shapes
+    //! are those Claude Code 2.1.358 wrote under a scratch HOME on
+    //! 2026-12-29 for `claude mcp add --scope user|local|project` and
+    //! `claude plugin install autobahn-skills@autobahn`.
+    use super::*;
+
+    const SECRET: &str = "fake-secret-in-a-definition";
+
+    struct W {
+        _tmp: tempfile::TempDir,
+        home: PathBuf,
+        repo: PathBuf,
+    }
+
+    fn w() -> W {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo = std::fs::canonicalize(repo).unwrap();
+        W {
+            _tmp: tmp,
+            home,
+            repo,
+        }
+    }
+
+    fn env(home: &Path, config_dir: Option<PathBuf>) -> LeadEnv {
+        LeadEnv {
+            config_dir,
+            home: Some(home.to_path_buf()),
+            oauth_token: false,
+            keychain: false,
+        }
+    }
+
+    fn project(repo: &Path, command: &[&str]) -> LeadProject {
+        LeadProject {
+            repo: repo.to_path_buf(),
+            command: command.iter().map(|s| s.to_string()).collect(),
+            ..toml::from_str("repo = \"/r\"").unwrap()
+        }
+    }
+
+    fn def() -> Value {
+        serde_json::json!({"type": "http", "url": "http://127.0.0.1:1/mcp",
+            "headers": {"Authorization": format!("Bearer {SECRET}")}})
+    }
+
+    fn plugin(file: &Path, key: &str, on: bool) {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            file,
+            serde_json::json!({"enabledPlugins": {key: on}, "env": {"T": SECRET}}).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn user_scope_servers_of_the_default_login_are_in_home_dot_claude_json() {
+        let w = w();
+        let e = env(&w.home, None);
+        assert_eq!(e.global_config(), Some(w.home.join(".claude.json")));
+        std::fs::write(
+            w.home.join(".claude.json"),
+            serde_json::json!({"mcpServers": {"autobahn": def(), "autobahn-client": def()},
+                "oauthAccount": {"emailAddress": SECRET}})
+            .to_string(),
+        )
+        .unwrap();
+        plugin(
+            &w.home.join(".claude/settings.json"),
+            "autobahn-skills@autobahn",
+            true,
+        );
+        let c = tools(&project(&w.repo, &["claude"]), &e);
+        assert_eq!(c.state, State::Ok, "{c:?}");
+        assert!(c.detail.contains("the default login"), "{c:?}");
+        assert!(!c.detail.contains(SECRET));
+
+        // The same servers seen from CLAUDE_CONFIG_DIR=~/.claude are not
+        // there: that profile's global config is ~/.claude/.claude.json.
+        let set = env(&w.home, Some(w.home.join(".claude")));
+        let c = tools(&project(&w.repo, &["claude"]), &set);
+        assert_eq!(c.state, State::Fail, "{c:?}");
+        let file = w.home.join(".claude/.claude.json").display().to_string();
+        assert!(c.detail.contains(&file), "{c:?}");
+        assert!(
+            c.detail
+                .contains("no MCP server autobahn or autobahn-client"),
+            "{c:?}"
+        );
+        assert!(c.detail.contains("CLAUDE_CONFIG_DIR="), "{c:?}");
+        assert!(!c.detail.contains(SECRET), "{c:?}");
+    }
+
+    #[test]
+    fn local_scope_and_project_scope_servers_count() {
+        let w = w();
+        let e = env(&w.home, None);
+        plugin(
+            &w.home.join(".claude/settings.json"),
+            "autobahn-skills@autobahn",
+            true,
+        );
+        // autobahn at local scope, autobahn-client in .mcp.json.
+        let mut projects = Map::new();
+        projects.insert(
+            w.repo.to_str().unwrap().into(),
+            serde_json::json!({"mcpServers": {"autobahn": def()}, "hasTrustDialogAccepted": true}),
+        );
+        std::fs::write(
+            w.home.join(".claude.json"),
+            serde_json::json!({ "projects": projects }).to_string(),
+        )
+        .unwrap();
+        let p = project(&w.repo, &["claude"]);
+        let c = tools(&p, &e);
+        assert_eq!(c.state, State::Fail, "{c:?}");
+        assert!(c.detail.contains("no MCP server autobahn-client "), "{c:?}");
+        std::fs::write(
+            w.repo.join(".mcp.json"),
+            serde_json::json!({"mcpServers": {"autobahn-client": def()}}).to_string(),
+        )
+        .unwrap();
+        let c = tools(&p, &e);
+        assert_eq!(c.state, State::Ok, "{c:?}");
+    }
+
+    #[test]
+    fn the_plugin_must_be_enabled_and_a_command_may_bring_its_own() {
+        let w = w();
+        let e = env(&w.home, None);
+        std::fs::write(
+            w.home.join(".claude.json"),
+            serde_json::json!({"mcpServers": {"autobahn": def(), "autobahn-client": def()}})
+                .to_string(),
+        )
+        .unwrap();
+        let settings = w.home.join(".claude/settings.json");
+        let p = project(&w.repo, &["claude"]);
+        let c = tools(&p, &e);
+        assert_eq!(c.state, State::Fail, "{c:?}");
+        assert!(
+            c.detail.contains(&settings.display().to_string())
+                && c.detail.contains("enables no plugin autobahn-skills"),
+            "{c:?}"
+        );
+        plugin(&settings, "autobahn-skills@autobahn", false);
+        assert_eq!(tools(&p, &e).state, State::Fail);
+        // The plugin's own name counts too.
+        plugin(&settings, "au@elsewhere", true);
+        assert_eq!(tools(&p, &e).state, State::Ok);
+        plugin(&settings, "other@autobahn", true);
+        assert_eq!(tools(&p, &e).state, State::Fail);
+        // Enabled for the repo only.
+        plugin(
+            &w.repo.join(".claude/settings.local.json"),
+            "autobahn-skills@autobahn",
+            true,
+        );
+        assert_eq!(tools(&p, &e).state, State::Ok);
+        std::fs::remove_file(w.repo.join(".claude/settings.local.json")).unwrap();
+        // A command bringing its own plugins and servers is not checked for
+        // them.
+        std::fs::remove_file(w.home.join(".claude.json")).unwrap();
+        let own = project(
+            &w.repo,
+            &["claude", "--plugin-dir", "/p", "--mcp-config=/m.json"],
+        );
+        assert_eq!(tools(&own, &e).state, State::Ok, "{:?}", tools(&own, &e));
+    }
+
+    #[test]
+    fn a_config_not_in_the_form_expected_fails_without_quoting_it() {
+        let w = w();
+        let e = env(&w.home, None);
+        std::fs::write(
+            w.home.join(".claude.json"),
+            format!(r#"{{"mcpServers": ["{SECRET}"]}}"#),
+        )
+        .unwrap();
+        plugin(
+            &w.home.join(".claude/settings.json"),
+            "autobahn-skills@autobahn",
+            true,
+        );
+        let c = tools(&project(&w.repo, &["claude"]), &e);
+        assert_eq!(c.state, State::Fail, "{c:?}");
+        assert!(c.detail.contains("is not in the format expected"), "{c:?}");
+        assert!(!c.detail.contains(SECRET), "{c:?}");
+    }
+
+    #[test]
+    fn the_default_profile_is_told_apart_from_another() {
+        let w = w();
+        let h = Some(w.home.as_path());
+        for d in [
+            w.home.join(".claude"),
+            w.home.join(".claude/"),
+            w.home.join(".claude/."),
+        ] {
+            assert!(is_default_profile(&d, h), "{}", d.display());
+        }
+        assert!(!is_default_profile(&w.home.join(".claude-work"), h));
+        assert!(!is_default_profile(&w.home.join(".claude"), None));
+        // A symlink to it is it.
+        let link = w.home.join("link");
+        std::os::unix::fs::symlink(w.home.join(".claude"), &link).unwrap();
+        assert!(is_default_profile(&link, h));
+        // A home that does not exist compares by its path.
+        let ghost = Path::new("/no/such/home");
+        assert!(is_default_profile(&ghost.join(".claude"), Some(ghost)));
     }
 }
