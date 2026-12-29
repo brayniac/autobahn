@@ -7,6 +7,20 @@ package when that version is new.
 
 ## Unreleased
 
+- Skills (au 0.4.24): a lead that runs out of non-blocked work grooms the
+  backlog before the research inbox (AB-3729). lead-resume step 5 gains a
+  "Groom the backlog" step: for each open, unproposed `backlog` task,
+  check what actually gates it (an unmerged dependency named in the body
+  or project summary, an owner gate, phase ordering, an explicit decision
+  to defer), promote an ungated task to `ready` with a `log_progress`
+  note saying why it is workable now, and carry it into the suspend
+  handoff's "Next dispatches" with a worker suggestion, where it counts
+  as `ready_dispatch` demand for the next lead. At most five promotions
+  per session; never a `proposed` task (accepting is `accept_task`, which
+  needs `can_accept`). A gated task stays parked and is listed in the
+  handoff's new "Backlog, gated" section with its gate named. An
+  unattended lead applies the same judgment, and files an `ask_owner`
+  question instead of promoting when a gate is ambiguous.
 - autobahn-client: a job's supervisor no longer reads another actor's
   unrelated event on the claimed task — a lead's `log_progress` or an
   `owner_answer_applied` — as a lease loss (AB-3841). On the first

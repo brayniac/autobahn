@@ -61,6 +61,24 @@ about the list once per suspend. An owner's answer to that question naming
 PRs is their decision to merge those: merge each that still has an
 accepting review and green CI on its head, then `apply_answer`.
 
+## Grooming the backlog
+
+The "Groom the backlog" step of `lead-resume` step 5 applies unattended
+with the same judgment: the same gate checklist (an unmerged dependency
+named in the body or the project summary, an owner gate such as spend or
+hardware or an open `needs-owner` question, phase ordering, an explicit
+decision to defer), at most five promotions per session, and never a
+`proposed` task (accepting one is `accept_task`, a different act that
+needs `can_accept`). A task whose gate is ambiguous gets an `ask_owner`
+question instead of a promotion, and stays in `backlog` until the answer.
+
+Promoting is not dispatching: a promoted task is not dispatched in this
+session unless the handoff or one of this session's reviews names it (see
+"May and may not"). Each promotion gets its `log_progress` note saying
+why the task is workable now, and goes into the suspend handoff's "Next
+dispatches" with a worker suggestion; a gated task is listed under
+"Backlog, gated" with its gate named.
+
 ## May and may not
 
 An unattended lead may review, record verdicts, select, merge as above,
@@ -69,8 +87,9 @@ its own reviews file (within the worker budget, to workers `list_workers`
 names), triage research flags when client.toml's `[leads.projects]`
 `research_inbox` opts the project in (the launching client passes
 `research_inbox` to `lead_demand`, which returns the `research_flag`
-reason only to such a call), file tasks, ask owner questions, and write
-docs and the lead handoff.
+reason only to such a call), groom the backlog as above (promote ungated
+`backlog` tasks to `ready`, capped at five per session), file tasks, ask
+owner questions, and write docs and the lead handoff.
 
 It may not:
 

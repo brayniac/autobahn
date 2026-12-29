@@ -232,9 +232,16 @@ reviews recorded (task and attempt id), attempt-group selections recorded
 
 ## Decided, not filed
 
+## Backlog, gated
+From the grooming pass (lead-resume, "Groom the backlog"): each `backlog`
+task checked and left parked, with its gate named. Carry the previous
+doc's rows forward while the task is still gated.
+| Task | Gate | Checked |
+
 ## Next dispatches, in order
 1. TASK to worker (or group `workers` in alternating order): why it is next;
-   what it waits on.
+   what it waits on. Include each task the grooming pass promoted to
+   `ready`, with a worker suggestion.
 
 ## How the lead works here
 Project practice: how reviews are run and recorded (`review_tier` on each

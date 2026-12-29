@@ -1,6 +1,6 @@
 ---
 name: lead-resume
-description: Start a lead session on an autobahn project from the last lead's handoff — find and read the newest project doc "Lead handoff <date>", check job_status for every job and task it names and every task in review, check open or unselected attempt groups with list_groups and get_group, review each finished job not yet reviewed per the delegate skill (pickup for single jobs, or detached worktree without pickup for attempt groups, diff from the job's base, acceptance commands, review_attempt with its attempt id), select the winning attempt with select_attempt before merging any group attempt, merge or send back, keep running jobs and groups watched, then make the dispatches the doc lists in order (alternating worker order between groups). Use when the person asks to resume, continue or take over as lead on a project, points at a lead handoff doc, or starts a session with "read the lead handoff". For resuming one task's work, use the autobahn skill; to end a lead session, use lead-suspend.
+description: Start a lead session on an autobahn project from the last lead's handoff — find and read the newest project doc "Lead handoff <date>", check job_status for every job and task it names and every task in review, check open or unselected attempt groups with list_groups and get_group, review each finished job not yet reviewed per the delegate skill (pickup for single jobs, or detached worktree without pickup for attempt groups, diff from the job's base, acceptance commands, review_attempt with its attempt id), select the winning attempt with select_attempt before merging any group attempt, merge or send back, keep running jobs and groups watched, then make the dispatches the doc lists in order (alternating worker order between groups) and groom the backlog — promote open, unproposed `backlog` tasks that nothing gates to `ready`, at most five per session — before working the research inbox. Use when the person asks to resume, continue or take over as lead on a project, points at a lead handoff doc, or starts a session with "read the lead handoff". For resuming one task's work, use the autobahn skill; to end a lead session, use lead-suspend.
 ---
 
 # lead-resume
@@ -24,7 +24,8 @@ before acting on it.
 | `project_brief` | autobahn | open tasks, recent activity |
 | `search_tasks` | autobahn | tasks in `review` or `in_progress`; open tasks labelled `needs-owner` |
 | `get_task` | autobahn | a task's state, latest handoff and history |
-| `update_task` | autobahn | add or remove the `needs-owner` label; record an owner's answer in a task body |
+| `update_task` | autobahn | add or remove the `needs-owner` label; record an owner's answer in a task body; promote a groomed `backlog` task to `ready` |
+| `log_progress` | autobahn | the note saying why a promoted task is workable now |
 | `job_status` | autobahn-client | a job's or attempt group's state, or every job in this client's state directory |
 | `wait_job` | autobahn-client | wait for a job or attempt group; keep each call under 120 s in Claude Code |
 | `cancel_job` | autobahn-client | stop a job, or pass a group id to abandon the group and stop its running job |
@@ -325,8 +326,37 @@ group (check the handoff doc's "Attempt groups" / "Next dispatches" or
 always the earlier slot. Keep each new job or group watched as in step 4.
 Items in "Decided, not filed" become tasks when they are next to matter.
 
-When the listed dispatches are made and nothing else waits on the lead,
-work the project's research inbox (open tasks labelled `research-flag`)
+### Groom the backlog
+
+When the listed dispatches are made and step 4's reviews are done, groom
+the backlog before turning to the research inbox: `search_tasks` with
+`states: ["backlog"]` and `proposed: false`. For each task, check what
+actually gates it, and cite what you checked:
+
+- a dependency named in the body or the project summary that has not
+  merged;
+- an owner gate: spend, hardware, or an open `needs-owner` question;
+- phase ordering: the task belongs to a later phase than the open work;
+- an explicit decision to defer it, in the body, a note or a doc.
+
+Promote a task nothing gates to `ready`: a `log_progress` note saying why
+it is workable now and what was checked, then `update_task` with
+`state: "ready"`. A promotion by itself dispatches nothing, so carry each
+promoted task into the suspend handoff's "Next dispatches" with a worker
+suggestion; a `ready` task named there is demand for the next lead. Leave
+a gated task in `backlog`, and list it in the handoff's "Backlog, gated"
+with its gate named, so the next grooming pass is cheap. Promote at most
+five tasks per session; a larger backlog is groomed over sessions. Never
+promote a `proposed` task: accepting one is a different act
+(`accept_task`, which needs `can_accept`), and `update_task` refuses
+every state on it but `canceled`. A task whose gate you cannot decide is
+not promoted: ask the owner (unattended, file it with `ask_owner` per
+`references/unattended.md`) and leave it parked.
+
+### The research inbox
+
+When the backlog is groomed and nothing else waits on the lead, work the
+project's research inbox (open tasks labelled `research-flag`)
 with the `research` skill.
 
 Step 2 asked the person every owner question whose task is not blocked.
