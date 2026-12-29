@@ -2085,6 +2085,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         self.debounce.insert(key.to_string(), 0);
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn launch(
         &mut self,
         key: &str,
