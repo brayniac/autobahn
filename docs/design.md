@@ -9468,8 +9468,8 @@ on the table is the explicit owner override; every dispatch under it is
 logged and carries a job warning. Leads are never launched on API
 billing: credit pools gate dispatches, not launches. Preferring a credit
 pool that expires before every weekly reset would mean an unattended
-lead dispatching API-billed workers, which AB-3126 refuses; that is
-AB-3908's owner question, and `Pool::of_credit` is not used yet.
+lead dispatching API-billed workers, which AB-3126 refuses. The owner
+kept that rule (AB-3908), so nothing uses `Pool::of_credit`.
 
 #### Ruled out
 

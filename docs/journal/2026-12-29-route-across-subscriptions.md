@@ -216,11 +216,14 @@ entry.
   `route_for`; they gate `billing = "api"` dispatches instead. A lead is
   an interactive-shaped session under a login; the credit is spent only
   through API keys (AB-3275), which is what workers use.
-- **The credit-preference criterion moved to AB-3908**: "a pool whose
+- **The credit-preference criterion is declined for now**: "a pool whose
   credit expiry is sooner than every weekly reset is preferred in the
   burn window" needs an unattended lead to dispatch API-billed workers,
-  which AB-3126 refuses (`dispatch/scope.rs`), and only the owner can
-  change that. The owner question is on AB-3908. Here `Pool::of_credit`
+  which AB-3126 refuses (`dispatch/scope.rs`). The owner kept that rule on
+  2026-12-29 (AB-3908): the guard stays, and an unattended lead never
+  spends API credit. The owner or an attended lead can still dispatch an
+  API worker, and the guard applies. Reopen if the owner wants the credit
+  used up automatically before it expires. Here `Pool::of_credit`
   and the pure choice exist
   (`a_credit_pool_expiring_soonest_is_preferred_in_its_burn_window`), but
   no launch or dispatch uses them.
@@ -384,8 +387,6 @@ with these changes:
 - The guard covers dispatch; a long-running job that crosses the
   exhaustion line mid-flight is not stopped (the weekly budget has the
   same property by design).
-- AB-3908: whether an unattended lead may burn a credit pool (the owner
-  question), and with it the credit-preference criterion above.
 - Follow-ups recorded, not built:
   - Per-model weekly limits do not steer the routing: `parse_usage` in
     `budget.rs` ignores `weekly_scoped`, so a pool whose model-scoped
