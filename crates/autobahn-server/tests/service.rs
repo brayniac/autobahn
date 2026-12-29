@@ -626,6 +626,10 @@ async fn an_expired_dead_lease_is_taken_without_a_break() {
 #[tokio::test]
 async fn a_failed_attempt_by_another_actor_does_not_break_the_lease() {
     let w = world().await;
+    w.svc
+        .create_token("alice", Some("papers"), "laptop")
+        .await
+        .unwrap();
     let held = w
         .svc
         .set_actor_intake("alice", Some("papers"), "held")

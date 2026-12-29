@@ -1344,7 +1344,7 @@ mod tests {
         .unwrap();
         clock.advance(10 * 60_000);
         let released = clock.now();
-        svc.release_task(&bob, &r, None, None, None, false)
+        svc.release_task_job(&bob, &r, None, None, None, false, Some(JOB_2), None)
             .await
             .unwrap();
         let spans = svc.task_spans(&t.project_id).await.unwrap();
