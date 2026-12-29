@@ -73,7 +73,10 @@ same audit record whichever interface it came through.
   workstream and any number of labels. `proposed` (a column, so the creator
   cannot clear it with `update_task`) is set on a task a held actor created,
   or whose title, body, acceptance or labels a held actor changed, until a
-  trusted actor accepts it.
+  trusted actor accepts it. A derived, read-time `stage` (the delivery
+  pipeline the owner reads: development, measuring, review, merge, ...) is
+  designed in [docs/pipeline.md](pipeline.md); it is computed from the state
+  and other existing data, never stored, and changes none of the above.
 - **workstream**: the goal a set of tasks in one project serves, such as
   "inference gateway" or "worker reliability". See "Workstreams and labels"
   below.
@@ -6743,8 +6746,9 @@ never by its arguments:
   found: ones that SIGKILL did not end within the rounds (at least 5 s, for
   example a process in uninterruptible sleep, which is also in the "killed"
   warning) and ones it could not be sent to (for example EPERM for another
-  user's process). One that exited after the last scan read it is not listed
-  (AB-195).
+  user's process). One that exited after the last scan read it, or was
+  exiting then, is not listed: the start time is read again, and once more
+  100 ms later if any are left (AB-195, AB-3757).
 - "processes not found to be this job's (...) have their working directory
   in the job directory and were left running: ..." for the rest.
 
@@ -13651,7 +13655,9 @@ design text below:
 - The refusals that stop the pass are: a missing `env` name, token or gateway
   setting, a changed task text, no remote with the group's URL, and a task
   that has a job outside the group. Any other error is recorded in the group
-  file and the next pass tries again. `dispatch(task, group)` clears the stop.
+  file and the next pass tries again. A lead's `dispatch(task, group)`, a
+  repeat of the group's dispatch, or a dispatch that adds slots clears the
+  stop, once the slot it starts passes the scope check.
 - The pass skips a group whose next slot has a start failure. An error in
   `prepare` after the claim leaves one too, so the lead dispatches that slot.
 - `dispatch` (a first call, a repeated call with the same arguments, or
