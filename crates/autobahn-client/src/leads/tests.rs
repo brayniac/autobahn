@@ -3406,3 +3406,149 @@ async fn the_services_own_login_without_the_lead_tools_is_not_launched() {
         pf.message
     );
 }
+
+/// A meminfo file under `w`'s tmp dir with `avail_mib` MiB available.
+fn fake_meminfo(w: &World, avail_mib: u64) -> PathBuf {
+    let p = w.tmp.path().join("meminfo");
+    std::fs::write(
+        &p,
+        format!(
+            "MemTotal:       {} kB\nMemAvailable:   {} kB\n",
+            128 * 1024 * 1024,
+            avail_mib * 1024
+        ),
+    )
+    .unwrap();
+    p
+}
+
+/// AB-4231: under `[host] min_available_mib` a launch is deferred with a
+/// notice naming the gate; over it the launch proceeds, its scope carries
+/// the configured memory bounds, and the notice clears.
+#[tokio::test]
+async fn the_host_floor_defers_a_launch_until_memory_frees() {
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.meminfo = fake_meminfo(&w, 4096);
+    let c = cfg(&format!(
+        "[host]\nmin_available_mib = 8192\nlead_memory_high_mib = 2048\n\
+         lead_memory_max_mib = 3072\n{AB}"
+    ));
+    w.demand("AB", 20 * MIN);
+    for _ in 0..3 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(!w.mux.exists("AB"));
+    let n = read_notices(w.tmp.path());
+    assert!(
+        n.iter().any(
+            |n| n.kind == "host" && n.message.contains("min_available_mib: 4096 MiB available")
+        ),
+        "{n:?}"
+    );
+    lp.meminfo = fake_meminfo(&w, 16384);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+    assert_eq!(
+        w.mux.launches()[0].props,
+        ["--property=MemoryHigh=2048M", "--property=MemoryMax=3072M"]
+    );
+    assert!(
+        !read_notices(w.tmp.path()).iter().any(|n| n.kind == "host"),
+        "the host notice clears"
+    );
+}
+
+/// AB-4231: `[host] max_agent_jobs` counts lead sessions; at the cap the
+/// next project's launch waits.
+#[tokio::test]
+async fn the_agent_cap_defers_a_second_lead() {
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.meminfo = PathBuf::from("/nonexistent/meminfo");
+    let c = cfg(&format!(
+        "[host]\nmax_agent_jobs = 1\n{AB}[leads.projects.CD]\nrepo = \"/src/cd\"\n"
+    ));
+    w.demand("AB", 20 * MIN);
+    w.demand("CD", 20 * MIN);
+    for _ in 0..3 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    let up = ["AB", "CD"].iter().filter(|k| w.mux.exists(k)).count();
+    assert_eq!(up, 1, "one lead under a cap of one");
+    let n = read_notices(w.tmp.path());
+    assert!(
+        n.iter()
+            .any(|n| n.kind == "host" && n.message.contains("max_agent_jobs")),
+        "{n:?}"
+    );
+}
+
+/// AB-4231: `leads check` prints the host gate with the current reading,
+/// and the scope bounds; at the floor it names the gate, and that is not a
+/// fault of the setup.
+#[tokio::test]
+async fn leads_check_prints_the_host_gate_and_reading() {
+    let login = Login::new();
+    let w = World::new();
+    let args = super::cli::Args {
+        config: None,
+        state_dir: None,
+        server: None,
+        token: None,
+        command: None,
+    };
+    let budget =
+        crate::budget::Budget::with_fake(Some(crate::budget::FakeUsage(Arc::new(|_, _| {
+            anyhow::bail!("no reading")
+        }))));
+    let c = cfg(&format!(
+        "[host]\nmin_available_mib = 8192\nmax_agent_jobs = 4\n\
+         job_memory_max_mib = 4096\n\
+         [leads]\nenabled = true\ntmux = \"/nonexistent/tmux\"\n\
+         [leads.projects.AB]\nrepo = {:?}\ncommand = [\"/opt/claude-lead\"]\n",
+        login.repo.to_str().unwrap()
+    ));
+    let low = fake_meminfo(&w, 4096);
+    let (text, _) = super::cli::check_with(
+        &args,
+        &c,
+        w.tmp.path(),
+        Some("AB"),
+        &budget,
+        &login.env,
+        &low,
+    )
+    .await
+    .unwrap();
+    assert!(
+        text.contains("host: 4096 MiB available (floor 8192 MiB)")
+            && text.contains("0 agent session(s) and job(s) running (cap 4)")
+            && text.contains(
+                "launches wait and dispatches queue: min_available_mib: 4096 MiB available"
+            ),
+        "{text}"
+    );
+    assert!(
+        text.contains("host: job scopes get --property=MemoryMax=4096M"),
+        "{text}"
+    );
+    let high = fake_meminfo(&w, 16384);
+    let (text, _) = super::cli::check_with(
+        &args,
+        &c,
+        w.tmp.path(),
+        Some("AB"),
+        &budget,
+        &login.env,
+        &high,
+    )
+    .await
+    .unwrap();
+    assert!(
+        text.contains("host: 16384 MiB available (floor 8192 MiB)") && !text.contains("wait"),
+        "{text}"
+    );
+}
