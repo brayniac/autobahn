@@ -12,9 +12,10 @@
 //!
 //! The leads loop chooses among the `[leads] subscriptions` of the lead
 //! command's own vendor — vendors are independent, so another vendor's
-//! spent quota never pauses a lead. Credit pools are ranked by the same
-//! function where both kinds are shown together (`leads list`); a lead is
-//! never launched on API billing (see the journal entry's ruled-out list).
+//! spent quota never pauses a lead. A lead is never launched on API
+//! billing (see the journal entry's ruled-out list), so a credit pool
+//! never enters a launch's choice; its standing gates `billing = "api"`
+//! dispatches instead (the credit guard in [`crate::dispatch`]).
 
 use crate::budget::{Phase, Standing};
 use crate::credit::CreditStanding;

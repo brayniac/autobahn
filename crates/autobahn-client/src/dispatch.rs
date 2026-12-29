@@ -383,6 +383,9 @@ pub struct DispatchHooks {
     /// Debug builds only: stands in for the subscription usage endpoint of
     /// the automatic-work budget (AB-2514).
     pub fake_usage: Option<crate::budget::FakeUsage>,
+    /// Debug builds only: stands in for the cost endpoint of the API-credit
+    /// guard (AB-3041).
+    pub fake_credit: Option<crate::credit::FakeCredit>,
 }
 
 /// The client.toml a [`Dispatcher`] was built from.
@@ -545,6 +548,8 @@ pub struct Dispatcher {
     /// The automatic-work budget's usage readings (AB-2514), shared with
     /// the service's leads loop through [`Self::budget`].
     budget: crate::budget::Budget,
+    /// The monthly API-credit readings of the credit guard (AB-3041).
+    credit: crate::credit::CreditBudget,
 }
 
 #[derive(Deserialize)]
@@ -680,6 +685,11 @@ impl Dispatcher {
                 .unwrap_or_else(supervisor::own_program),
             budget: crate::budget::Budget::with_fake(if cfg!(debug_assertions) {
                 opts.dispatch_hooks.fake_usage.clone()
+            } else {
+                None
+            }),
+            credit: crate::credit::CreditBudget::with_fake(if cfg!(debug_assertions) {
+                opts.dispatch_hooks.fake_credit.clone()
             } else {
                 None
             }),
@@ -1184,6 +1194,38 @@ impl Dispatcher {
         {
             return Err(Refusal::of(anyhow!("{m}; {MISSING_ENV_FIX}")));
         }
+        // The API-credit guard (AB-3041): a worker whose key spends a
+        // monthly credit (`api_credit = "<name>"`) is refused while that
+        // credit is exhausted or unreadable — API billing past the credit
+        // charges real money, so unlike the weekly budget's warning below
+        // this guard is mandatory and fails closed. It runs before the
+        // claim, so a refused task is left as it was. The explicit
+        // `allow_over_credit` override proceeds; it is logged here and
+        // warns on the job below.
+        let credit_warning = match cfg.credit_of(&w) {
+            None => None,
+            Some((sub_name, _, credit)) => {
+                let now = chrono::Utc::now().timestamp_millis();
+                match self.credit.standing(sub_name, credit, now).await {
+                    crate::credit::CreditStanding::Under { .. } => None,
+                    crate::credit::CreditStanding::Exhausted { message, .. }
+                    | crate::credit::CreditStanding::Unknown { message } => {
+                        if !credit.allow_over_credit {
+                            return Err(Refusal::of(anyhow!(
+                                "{message}; set allow_over_credit = true on \
+                                 [subscriptions.{sub_name}.api_credit] to dispatch anyway"
+                            )));
+                        }
+                        let m = format!(
+                            "{message}; allow_over_credit is set, so this job runs anyway and \
+                             may bill money past the credit"
+                        );
+                        tracing::warn!("dispatching {task} to worker {worker}: {m}");
+                        Some(m)
+                    }
+                }
+            }
+        };
         // The job's supervisor token for a role, else the worker's own.
         let own_token = w.resolve_token(worker, &self.parent_env);
         let token = match &role {
@@ -1488,6 +1530,7 @@ impl Dispatcher {
             }
         };
         prepared.warnings.extend(missing_env_msg);
+        prepared.warnings.extend(credit_warning);
         if let scope::Scope::Warn(m) = scope::check(cfg, &self.parent_env, worker, &w) {
             prepared.warnings.push(m);
         }

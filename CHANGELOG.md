@@ -7,7 +7,27 @@ package when that version is new.
 
 ## Unreleased
 
-- A client-start or service pass no longer leaves a done role job's token
+- autobahn-client: automatic lead launches route across several configured
+  subscriptions by reset time (AB-3041). `[leads] subscriptions` lists the
+  pools; each `[subscriptions.<name>]` can set `vendor` (default
+  `"claude"`), `profile` (the login's config directory, set in the launch
+  env as `CLAUDE_CONFIG_DIR` or `profile_env`) and its own AB-3628 pacing
+  knobs. Per vendor, a launch runs under the subscription whose burn window
+  is open, else the one whose window resets soonest; a spent or unknown one
+  falls through, and with every pool spent nothing launches. The choice and
+  its reason are logged and recorded on the lead (`leads check` shows them
+  and each pool's notice), and dispatch reads the recorded subscription for
+  the AB-3126 scope check as before.
+- autobahn-client: an Anthropic account's monthly API credit is an optional
+  second pool (AB-3041): `[subscriptions.<name>.api_credit]` with
+  `grant_usd` and `cycle_day` (no API reports either; AB-3275), and
+  optionally `admin_key_env` plus `api_key_id` or `workspace_id`, by which
+  the cycle's spend is read from the Admin API cost endpoint; `reserve_usd`
+  covers the 4-24 h data lag. A `billing = "api"` worker names the pool
+  with `api_credit = "<name>"`, and its dispatch is refused — before the
+  claim, unlike the weekly budget's warning — while the credit is exhausted
+  or unreadable, unless `allow_over_credit = true` on the table; the
+  override is logged and warns on the job.
   files and tokens until the next pass when the job's `supervisor.lock` is
   held for a moment. The pass's own earlier steps take that lock, and a child
   the client forks meanwhile holds a copy until it starts its program; the

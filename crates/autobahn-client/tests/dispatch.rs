@@ -8275,6 +8275,97 @@ async fn a_dispatch_on_an_unreadable_budget_warns_and_proceeds() {
     assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
 }
 
+/// AB-3041: the API-credit guard. A `billing = "api"` worker whose
+/// `api_credit` pool is exhausted or unreadable is refused before the
+/// claim, with the error naming the explicit override; with
+/// `allow_over_credit` the job runs and the override is a job warning;
+/// with credit left it runs unwarned.
+#[tokio::test]
+async fn an_api_worker_on_a_spent_credit_is_refused_without_the_override() {
+    use autobahn_client::config::{ApiCreditConfig, SubscriptionConfig};
+    use autobahn_client::credit::FakeCredit;
+
+    let s = setup().await;
+    let good = script(&s, "good.sh", GOOD);
+    let mut w = worker(&good);
+    w.billing = Billing::Api;
+    w.api_credit = Some("anthropic".into());
+    let cfg = |allow_over_credit: bool| {
+        let mut cfg = Config::default();
+        cfg.allow_api_billing = true;
+        cfg.workers.insert("api".into(), w.clone());
+        cfg.subscriptions.insert(
+            "anthropic".into(),
+            SubscriptionConfig {
+                api_credit: Some(ApiCreditConfig {
+                    grant_usd: 100.0,
+                    cycle_day: 14,
+                    allow_over_credit,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        cfg
+    };
+    let with_spend = |spent_usd: f64| {
+        let mut o = opts(None);
+        o.dispatch_hooks.fake_credit = Some(FakeCredit(Arc::new(move |_, _| Ok(spent_usd))));
+        o
+    };
+
+    // Exhausted: refused, and the error names the override key.
+    let d = dispatcher_cfg(&s, cfg(false), with_spend(100.0));
+    let e = d.dispatch("WEB-1", "api", &s.repo).await.unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains("is exhausted") && msg.contains("allow_over_credit = true"),
+        "{msg}"
+    );
+    // Refused before the claim: the task is as it was, and no job exists.
+    let t = s.svc.get_task(&s.admin, "WEB-1").await.unwrap();
+    assert_eq!(t.task.state, "ready");
+    assert_eq!(t.task.lease_holder, None);
+    assert!(!t.history.iter().any(|e| e.kind == "task_claimed"));
+    let layout = autobahn_client::jobfiles::Layout::new(&s.tmp.path().join("state"));
+    assert!(layout.job_ids().is_empty(), "{:?}", layout.job_ids());
+
+    // Unreadable: the guard fails closed, unlike the weekly budget's
+    // warning (AB-3693).
+    let mut o = opts(None);
+    o.dispatch_hooks.fake_credit = Some(FakeCredit(Arc::new(|_, _| {
+        anyhow::bail!("the cost endpoint is unreachable")
+    })));
+    let d = dispatcher_cfg(&s, cfg(false), o);
+    let e = d.dispatch("WEB-1", "api", &s.repo).await.unwrap_err();
+    let msg = format!("{e:#}");
+    assert!(
+        msg.contains("could not be read") && msg.contains("allow_over_credit = true"),
+        "{msg}"
+    );
+
+    // The explicit override: the job runs, and the override is a warning
+    // on the job (and in the dispatch log).
+    let d = dispatcher_cfg(&s, cfg(true), with_spend(100.0));
+    let job = d.dispatch("WEB-1", "api", &s.repo).await.unwrap();
+    assert!(
+        job.warnings.iter().any(|w| w.contains("is exhausted")
+            && w.contains("allow_over_credit is set")
+            && w.contains("bill money past the credit")),
+        "{:?}",
+        job.warnings
+    );
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+
+    // Credit left: no credit warning, and the job runs.
+    let d = dispatcher_cfg(&s, cfg(false), with_spend(10.0));
+    let job = d.dispatch("WEB-2", "api", &s.repo).await.unwrap();
+    assert_eq!(but_argv(&job.warnings), Vec::<&String>::new());
+    let job = d.wait(&job.id, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(job.state, JobState::Succeeded, "{:?}", job.error);
+}
+
 /// AB-3126: an unattended lead dispatches only workers on the subscription
 /// it was launched under or local ones. A worker on another subscription is
 /// refused, before the claim, with an error naming both; a local worker
