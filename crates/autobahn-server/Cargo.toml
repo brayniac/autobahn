@@ -28,12 +28,14 @@ autobahn-types = { path = "../autobahn-types" }
 anyhow = "1.0.105"
 askama = "0.16.1"
 axum = "0.8.9"
+base64 = "0.23.1"
 chrono = { version = "0.4.45", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 hex = "0.4.3"
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs"] }
 pulldown-cmark = { version = "0.13.6", default-features = false, features = ["html"] }
 rand = "0.10.4"
-reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["form", "json", "query", "rustls"] }
 rmcp = { version = "3.11.0", features = ["server", "transport-streamable-http-server", "macros"] }
 schemars = "1.2.3"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -49,6 +51,10 @@ uuid = { version = "1.29.3", features = ["v7"] }
 zstd = "0.14.5"
 
 [dev-dependencies]
+# RSA signing for the tests' fake OpenID Connect provider
+# (test-support/fake_idp.rs). Already in the tree through rustls and
+# jsonwebtoken.
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
 rmcp = { version = "3.11.0", features = ["client", "transport-streamable-http-client-reqwest"] }
 tempfile = "3"
 ts-rs = "12.0.1"

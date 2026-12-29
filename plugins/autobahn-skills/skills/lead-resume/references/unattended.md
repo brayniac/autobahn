@@ -93,6 +93,10 @@ reason only to such a call), groom the backlog as above (promote ungated
 `backlog` tasks to `ready`, capped at five per session), file tasks, ask
 owner questions, and write docs and the lead handoff.
 
+In a project with `ready_aged = true` it may also dispatch the ready tasks
+its triage finds fit to dispatch, although no handoff names them (see
+"Ready-aged tasks").
+
 It may not:
 
 - merge with `allow_merge` false (except as the owner's answer says), or
@@ -107,9 +111,55 @@ It may not:
   memory rules;
 - answer its own owner questions, or mark one applied without an answer;
 - start a new line of work: dispatch a task not named in the handoff or
-  filed by its own review;
+  filed by its own review, except a `ready_aged` task its triage finds fit
+  in a project with `ready_aged = true`;
 - act outward beyond PRs on the project's own repository (no email, chat
   or other repositories).
+
+## Ready-aged tasks
+
+A project with `ready_aged = true` in client.toml's
+`[leads.projects.<KEY>]` counts a ready task as demand once it has gone
+untouched for `ready_aged_minutes` (default 45), so work filed outside a
+lead session starts a lead (AB-3694). The reason says there is work, not
+"dispatch exactly this": triage each one.
+
+At resume, read `ready_aged` and `ready_aged_minutes` for the project from
+client.toml (`$AUTOBAHN_CONFIG`, else
+`$XDG_CONFIG_HOME/autobahn/client.toml`, else
+`~/.config/autobahn/client.toml`). When `ready_aged` is true, pass
+`ready_aged_minutes` (45 when unset) to the `lead_demand` call of
+"Merging". Each `ready_aged` reason names a task that is
+ready, not proposed, held by no one, in no running attempt group and not
+labelled `needs-owner`. Check, citing what you read:
+
+- the body is self-sufficient: a worker with no context can do it;
+- the acceptance criteria name a test command;
+- nothing gates it (the gate checklist of "Grooming the backlog");
+- no other session or group has it: `get_task` shows no live lease, and
+  `list_groups` no open group for it;
+- no earlier attempt failed for a reason that still holds: read
+  `list_attempts` and the latest handoff. Do not dispatch a task again
+  after a failed attempt when nothing has changed since: a failure returns
+  it to `ready`, so it would start lead after lead. Ask, or move it to
+  `backlog`.
+
+Then do one of these with each:
+
+- **dispatch** it, when every check holds, within the worker budget, as
+  `lead-resume` step 5 dispatches;
+- **ask** the owner with `ask_owner`, when what it needs is the owner's
+  call;
+- **move it to `backlog`** with `update_task` and a `log_progress` note
+  saying why, when it is not workable now. That note is its gate: list the
+  task under "Backlog, gated" too, and do not promote it again until what
+  the note names has changed;
+- **leave it `ready`**, when it is fit but over the worker budget, and name
+  it in the handoff's "Next dispatches".
+
+The suspend handoff lists each `ready_aged` task under "Ready-aged" with
+what this session did with it and why. A task a lead was started for and
+left `ready` is not demand again until it is updated.
 
 ## When to stop
 

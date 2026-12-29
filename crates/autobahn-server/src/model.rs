@@ -313,6 +313,12 @@ pub struct Task {
     /// The session id of the claim that holds the lease: a dispatched job's
     /// id, or the agent session's.
     pub lease_session_id: Option<String>,
+    /// For a task in progress, the state its claim moved it from (`backlog`,
+    /// `ready` or `review`): an expired or broken lease returns a task
+    /// claimed from `review` to `review`, any other to `ready`. Unset in
+    /// any other state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_progress_from: Option<String>,
     /// For a blocked task, what it waits on: `person` or `external` (a
     /// machine or the clock). Unset is listed by `attention` like `person`.
     /// Always unset when the task is not blocked.

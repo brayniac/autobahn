@@ -122,6 +122,9 @@ impl From<Task> for TaskBrief {
 }
 
 /// A task as `search_tasks` returns it: the full row or the brief.
+// Built once per row of a page and serialized at once, so the size gap
+// between the variants costs nothing worth a box.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum TaskItem {

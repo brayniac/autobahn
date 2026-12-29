@@ -348,8 +348,10 @@ Promote a task nothing gates: a `log_progress` note saying why it is
 workable now and what was checked, then `update_task` with
 `state: "ready"`. List it in the suspend handoff's "Next dispatches" with
 a worker suggestion. The listing alone does not start the next lead: after
-a clean suspend the client ignores reasons older than the suspend. List
-every other task you checked in "Backlog, gated" with its gate, or as
+a clean suspend the client ignores dispatches listed before it. With
+`ready_aged` on, it is demand a threshold after the promotion, bounded
+by the five-promotion cap, `min_gap_minutes` and `max_sessions_per_day`.
+List every other task you checked in "Backlog, gated" with its gate, or as
 "undecided" with its question id or "not asked"; the next session asks
 about the "not asked" ones first.
 
@@ -390,21 +392,21 @@ nobody watches it. Read `references/unattended.md` in this skill's
 directory at step 0 and follow it for the whole session; it overrides the
 steps above where they differ. In short:
 
-- no AskUserQuestion: file each owner question with `ask_owner` (question,
-  context, 2 to 8 options with ids, a recommendation); step 2 lists open
-  questions in the handoff instead of asking, carries out answered ones and
-  marks each with `apply_answer`; work that depends on an open question is
-  not dispatched;
+- no AskUserQuestion: file each owner question with `ask_owner`; step 2
+  lists open questions in the handoff instead of asking, carries out
+  answered ones and marks each with `apply_answer`; work that depends on
+  an open question is not dispatched;
 - merge only when `lead_demand`'s `settings.allow_merge` is true and the
   PR has a recorded accepting review and green CI; otherwise list it under
   "Ready to merge" in the handoff;
 - nothing on the reference's may-not list: no tag or release, no direct
   push, no config, tracker-settings or lead-settings change, no accepting
   what needs an owner, never answering its own questions, no new line of
-  work, nothing outward beyond PRs on the project's repository;
+  work but aged ready tasks in a `ready_aged` project (its "Ready-aged
+  tasks"), nothing outward beyond PRs on the project's repository;
 - when the backlog is groomed and only running jobs, open owner questions
-  or blocked tasks remain, suspend with `lead-suspend` (at most one wait of
-  up to 10 minutes first), then end your turn; the client exits the CLI
+  or blocked tasks remain, suspend with `lead-suspend` (one wait of at most
+  10 minutes first), then end your turn; the client exits the CLI
   (`/exit`).
 
 If the owner attaches to the session and says they are there, treat the

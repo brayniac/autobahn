@@ -426,6 +426,7 @@ async fn client_and_server_contract_against_in_process_researcher_serve() {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec!["SECRET".into()],
             researcher_url: Some(researcher_url),
+            web_auth: None,
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

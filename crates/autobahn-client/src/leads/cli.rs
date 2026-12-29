@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
-use super::server::LeadServer;
+use super::server::{DemandAsk, LeadServer};
 use super::state::{self, ProjectDir};
 use super::tmux::{self, Mux, Tmux};
 use super::{current_notices, registry, rfc3339};
@@ -253,7 +253,11 @@ pub fn list(cfg: &Config, sd: &Path, now_ms: i64) -> String {
                 s,
                 "  last session {} ended {} at {}",
                 e.session,
-                if e.clean { "clean" } else { "died" },
+                match (&e.clean, &e.reason) {
+                    (true, _) => "clean".to_string(),
+                    (false, Some(why)) => format!("died ({why})"),
+                    (false, None) => "died".to_string(),
+                },
                 rfc3339(e.at_ms)
             );
         }
@@ -294,7 +298,8 @@ pub(crate) fn launch_lines(
 ) -> (String, bool) {
     let mut s = String::new();
     let mut bad = false;
-    let route = super::route_for(pools, &super::vendor_of(&p.command));
+    let unfit = super::unfit_logins(p, logins);
+    let route = super::route_for(pools, &super::vendor_of(&p.command), &unfit);
     let chosen = match &route {
         super::Route::None => {
             let _ = writeln!(
@@ -488,10 +493,10 @@ pub(crate) async fn check_with(
     let mut s = String::new();
     let mut bad = false;
     let socket = state::socket(sd);
-    let mux = Tmux {
-        bin: cfg.leads.tmux.clone().unwrap_or_else(|| "tmux".into()),
-        socket: socket.clone(),
-    };
+    let mux = Tmux::new(
+        cfg.leads.tmux.clone().unwrap_or_else(|| "tmux".into()),
+        socket.clone(),
+    );
     if !cfg.leads.enabled {
         let _ = writeln!(s, "[leads] enabled is off: the service launches no lead");
     }
@@ -511,6 +516,25 @@ pub(crate) async fn check_with(
         }
         None => {
             let _ = writeln!(s, "socket: {}", socket.display());
+        }
+    }
+    if cfg!(target_os = "linux") {
+        // Not a failure: the launch falls back to the bare command. The
+        // launch decides in the pane, in the tmux server's environment;
+        // this probe runs in this process's.
+        let _ = writeln!(
+            s,
+            "oom: a launch runs the lead in a systemd scope of its own with OOMPolicy=continue \
+             when systemd-run works from the tmux server's environment, else the bare command \
+             with a log line"
+        );
+        match tmux::probe_scope(&mux.systemd_run) {
+            Ok(()) => {
+                let _ = writeln!(s, "oom: systemd-run works from this environment");
+            }
+            Err(why) => {
+                let _ = writeln!(s, "oom: systemd-run fails from this environment: {why}");
+            }
         }
     }
     let client = registry::client_id(sd)?;
@@ -592,7 +616,7 @@ pub(crate) async fn check_with(
             let _ = writeln!(s, "  (no token: the server's demand is not checked)");
             continue;
         };
-        match ts.demand(&k, &client, p.research_inbox).await {
+        match ts.demand(&k, &client, DemandAsk::of(p)).await {
             Ok(d) => {
                 let _ = writeln!(
                     s,

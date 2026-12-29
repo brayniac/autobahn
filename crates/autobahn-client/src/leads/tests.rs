@@ -19,6 +19,8 @@ struct FakeServer {
     down: Mutex<bool>,
     usage: Mutex<bool>,
     calls: Mutex<Vec<String>>,
+    /// Each lead_demand call's project and ask, in order.
+    asks: Mutex<Vec<(String, DemandAsk)>>,
     /// The project's lead handoff docs, as `list_docs` would list them.
     docs: Mutex<Vec<HandoffDoc>>,
     /// `list_docs` fails while `lead_demand` answers.
@@ -46,7 +48,8 @@ impl FakeServer {
 }
 
 impl LeadServer for &FakeServer {
-    async fn demand(&self, project: &str, _client: &str, _r: bool) -> Result<Demand> {
+    async fn demand(&self, project: &str, _client: &str, ask: DemandAsk) -> Result<Demand> {
+        self.asks.lock().unwrap().push((project.to_string(), ask));
         if *self.down.lock().unwrap() {
             bail!("unreachable");
         }
@@ -116,6 +119,10 @@ impl LeadServer for &FakeServer {
 
 struct FakePane {
     dead: Option<Option<i32>>,
+    /// What [`Mux::pane_unit`] reads: the launch's own scope at first.
+    unit: tmux::PaneUnit,
+    /// The signal of a dead pane.
+    signal: Option<i32>,
     screen: String,
     typed: Vec<String>,
 }
@@ -125,6 +132,10 @@ struct FakeMux {
     panes: Mutex<HashMap<String, FakePane>>,
     launched: Mutex<Vec<Launch>>,
     no_tmux: bool,
+    /// Units whose journal records an OOM kill.
+    oom: Mutex<Vec<(String, tmux::Oom)>>,
+    /// The units each journal read asked for.
+    journal_reads: Mutex<Vec<Vec<String>>>,
 }
 
 impl FakeMux {
@@ -157,7 +168,10 @@ impl Mux for &FakeMux {
         match self.panes.lock().unwrap().get(session) {
             None => Pane::Missing,
             Some(p) => match p.dead {
-                Some(s) => Pane::Dead(s),
+                Some(status) => Pane::Dead {
+                    status,
+                    signal: p.signal,
+                },
                 None => Pane::Alive,
             },
         }
@@ -171,11 +185,33 @@ impl Mux for &FakeMux {
             l.session.clone(),
             FakePane {
                 dead: None,
+                unit: tmux::PaneUnit::Settled(Some(l.unit.clone())),
+                signal: None,
                 screen: "starting".into(),
                 typed: vec![],
             },
         );
         Ok(())
+    }
+    fn pane_unit(&self, session: &str) -> tmux::PaneUnit {
+        match self.panes.lock().unwrap().get(session) {
+            Some(p) if p.dead.is_none() => p.unit.clone(),
+            _ => tmux::PaneUnit::Unknown,
+        }
+    }
+    fn oom(
+        &self,
+        units: &[String],
+        _since_ms: i64,
+    ) -> impl std::future::Future<Output = Option<tmux::Oom>> + Send {
+        self.journal_reads.lock().unwrap().push(units.to_vec());
+        let oom = self.oom.lock().unwrap();
+        let found = oom
+            .iter()
+            .filter(|(u, _)| units.contains(u))
+            .map(|(_, o)| *o)
+            .max_by_key(|o| matches!(o, tmux::Oom::Stopped));
+        std::future::ready(found)
     }
     fn screen(&self, session: &str) -> Result<String> {
         Ok(self.panes.lock().unwrap()[session].screen.clone())
@@ -452,6 +488,447 @@ async fn a_clean_suspend_respawns_only_for_newer_reasons() {
     assert!(!w.mux.launches()[1].argv.last().unwrap().contains("died"));
 }
 
+/// How a lead's pane ends, in [`oom_end`].
+enum PaneEnd {
+    Dead(Option<i32>, Option<i32>),
+    Vanished,
+}
+
+/// A converted session that ends as `end`, with `oom` in its unit's
+/// journal: the round's log lines and the recorded death reason.
+async fn oom_end(oom: Option<tmux::Oom>, end: PaneEnd) -> (Vec<String>, Option<String>) {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    lp.round(&c).await;
+    let cur = w.pd("AB").current().unwrap();
+    let unit = tmux::scope_unit("AB", &cur.session);
+    assert_eq!(w.mux.launches()[0].unit, unit);
+    assert_eq!(cur.unit.as_deref(), Some(unit.as_str()));
+    if let Some(o) = oom {
+        w.mux.oom.lock().unwrap().push((unit, o));
+    }
+    match end {
+        PaneEnd::Dead(status, signal) => w.mux.with("AB", |p| {
+            p.dead = Some(status);
+            p.signal = signal;
+        }),
+        PaneEnd::Vanished => {
+            w.mux
+                .panes
+                .lock()
+                .unwrap()
+                .remove(&state::session_name("AB"));
+        }
+    }
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert_eq!(w.pd("AB").deaths().count, 1, "{did:?}");
+    let end = w.pd("AB").last_end().unwrap();
+    assert!(!end.clean);
+    (did, end.reason)
+}
+
+#[tokio::test]
+async fn a_tmux_scope_stopped_for_an_oom_kill_is_an_oom_death() {
+    use tmux::Oom;
+    // systemd's stop of tmux's scope (OOMPolicy=stop): SIGTERM.
+    let (did, why) = oom_end(Some(Oom::Stopped), PaneEnd::Dead(None, Some(15))).await;
+    let want = "systemd stopped its scope after an OOM kill in it, signal 15";
+    assert_eq!(why.as_deref(), Some(want));
+    assert!(
+        did.iter().any(|l| l.contains(&format!("died ({want})"))),
+        "{did:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_lead_that_is_the_oom_killers_victim_is_an_oom_death() {
+    use tmux::Oom;
+    let (_, why) = oom_end(Some(Oom::Killed), PaneEnd::Dead(None, Some(9))).await;
+    assert_eq!(why.as_deref(), Some("killed by the OOM killer, signal 9"));
+}
+
+#[tokio::test]
+async fn an_oom_kill_the_lead_survived_is_not_the_reason_it_died() {
+    use tmux::Oom;
+    let (_, why) = oom_end(Some(Oom::Killed), PaneEnd::Dead(Some(1), None)).await;
+    assert_eq!(
+        why.as_deref(),
+        Some("exit status 1 (an earlier OOM kill in its scope)")
+    );
+    let (_, why) = oom_end(Some(Oom::Killed), PaneEnd::Dead(Some(0), None)).await;
+    assert_eq!(
+        why.as_deref(),
+        Some("no lead handoff released by this session (an earlier OOM kill in its scope)")
+    );
+    // SIGTERM in the client's scope is not systemd's OOM stop.
+    let (_, why) = oom_end(Some(Oom::Killed), PaneEnd::Dead(None, Some(15))).await;
+    assert_eq!(
+        why.as_deref(),
+        Some(
+            "signal 15, with no lead handoff released by this session (an earlier OOM kill \
+             in its scope)"
+        )
+    );
+    let (_, why) = oom_end(Some(Oom::Killed), PaneEnd::Vanished).await;
+    assert_eq!(
+        why.as_deref(),
+        Some("no lead handoff released by this session (an earlier OOM kill in its scope)")
+    );
+    let (_, why) = oom_end(None, PaneEnd::Dead(None, Some(15))).await;
+    assert_eq!(
+        why.as_deref(),
+        Some("signal 15, with no lead handoff released by this session")
+    );
+}
+
+/// A pane that settles in tmux's own scope, not the client's (no
+/// `systemd-run` from the tmux server's environment): one log line, and
+/// the unit is kept for the journal read at the end (AB-3891).
+#[tokio::test]
+async fn a_lead_in_tmuxs_own_scope_is_logged_once_and_its_oom_stop_found() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    let s = w.pd("AB").current().unwrap().session;
+    let own = tmux::scope_unit("AB", &s);
+    // The wrapper still runs: no line, no unit.
+    w.mux.with("AB", |p| p.unit = tmux::PaneUnit::Starting);
+    let did = lp.round(&c).await;
+    assert!(!did.iter().any(|l| l.contains("lead session")), "{did:?}");
+    assert_eq!(w.pd("AB").current().unwrap().unit, None);
+    let spawn = "tmux-spawn-6e.scope".to_string();
+    w.mux.with("AB", |p| {
+        p.unit = tmux::PaneUnit::Settled(Some(spawn.clone()))
+    });
+    let mut lines = vec![];
+    for _ in 0..3 {
+        w.clock.advance(MIN);
+        lines.extend(lp.round(&c).await);
+    }
+    let fell: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.contains("lead session"))
+        .collect();
+    assert_eq!(fell.len(), 1, "{lines:?}");
+    assert!(
+        fell[0].contains(&format!(
+            "AB: lead session {s} runs in {spawn}, not in a scope of its own with \
+             OOMPolicy=continue"
+        )),
+        "{fell:?}"
+    );
+    assert_eq!(w.pd("AB").current().unwrap().unit.as_ref(), Some(&spawn));
+    w.mux
+        .oom
+        .lock()
+        .unwrap()
+        .push((spawn.clone(), tmux::Oom::Stopped));
+    w.mux.with("AB", |p| {
+        p.dead = Some(None);
+        p.signal = Some(15);
+    });
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(
+        w.mux.journal_reads.lock().unwrap().last(),
+        Some(&vec![own, spawn])
+    );
+    assert_eq!(
+        w.pd("AB").last_end().unwrap().reason.as_deref(),
+        Some("systemd stopped its scope after an OOM kill in it, signal 15")
+    );
+}
+
+/// A lead that dies before any round read its unit, as after a slow launch
+/// or a client restart during one, is still looked for in its own scope's
+/// journal, whose name is always known.
+#[tokio::test]
+async fn a_lead_that_dies_before_its_unit_is_read_has_its_own_scope_read() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    let s = w.pd("AB").current().unwrap().session;
+    let own = tmux::scope_unit("AB", &s);
+    assert_eq!(w.pd("AB").current().unwrap().unit, None);
+    w.mux
+        .oom
+        .lock()
+        .unwrap()
+        .push((own.clone(), tmux::Oom::Killed));
+    w.mux.with("AB", |p| {
+        p.dead = Some(None);
+        p.signal = Some(9);
+    });
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(!did.iter().any(|l| l.contains("lead session")), "{did:?}");
+    assert_eq!(w.mux.journal_reads.lock().unwrap().last(), Some(&vec![own]));
+    assert_eq!(
+        w.pd("AB").last_end().unwrap().reason.as_deref(),
+        Some("killed by the OOM killer, signal 9")
+    );
+}
+
+/// A pane ended by a signal is classified by its status alone, as before
+/// the signal was read (AB-3891): a lead that suspended properly and was
+/// then killed ended clean.
+#[tokio::test]
+async fn a_lead_killed_by_a_signal_after_a_clean_suspend_ended_clean() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| {
+        p.dead = Some(None);
+        p.signal = Some(15);
+    });
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(did.iter().any(|l| l.contains("ended clean")), "{did:?}");
+    assert_eq!(w.pd("AB").deaths().count, 0);
+    assert!(w.pd("AB").last_end().unwrap().clean);
+}
+
+#[tokio::test]
+async fn a_reason_arising_while_the_lead_ran_relaunches_after_its_clean_end() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    // A new reason (an owner answers) while the lead is suspending; the
+    // suspend ends clean a minute later without seeing it (AB-3981).
+    w.demand("AB", 0);
+    w.clock.advance(MIN);
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(did.iter().any(|l| l.contains("ended clean")), "{did:?}");
+    assert_eq!(
+        w.pd("AB").last_end().unwrap().started_ms,
+        Some(T0 + MIN),
+        "the clean end records the session's launch"
+    );
+    // Past min_gap_minutes, the unseen reason launches the next lead.
+    w.clock.advance(31 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+}
+
+/// The project's demand is `ready_aged` for AB-5 since `aged_at`, plus a
+/// `ready_dispatch` for it since `listed_at` when the lead's handoff names
+/// it.
+fn aged_demand(w: &World, aged_at: i64, listed_at: Option<i64>) {
+    w.server.set("AB", |d| {
+        d.needed = true;
+        d.reasons = listed_at
+            .map(|since| Reason {
+                kind: "ready_dispatch".into(),
+                task: "AB-5".into(),
+                since,
+            })
+            .into_iter()
+            .chain([Reason {
+                kind: "ready_aged".into(),
+                task: "AB-5".into(),
+                since: aged_at,
+            }])
+            .collect();
+    });
+}
+
+/// The running lead lists AB-5 in a new handoff doc version and suspends
+/// clean; returns the doc's time.
+async fn lists_aged_and_suspends(w: &World, lp: &mut L<'_>, c: &Config, aged_at: i64) -> i64 {
+    w.doc_written("handoffs/lead-2026-12-29");
+    let doc_at = w.clock.now();
+    aged_demand(w, aged_at, Some(doc_at));
+    w.clock.advance(MIN);
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    lp.round(c).await;
+    assert!(w.pd("AB").last_end().unwrap().clean);
+    doc_at
+}
+
+#[tokio::test]
+async fn a_task_aging_past_the_threshold_while_a_lead_runs_starts_one_more_lead() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    // AB-5 crosses the ready_aged threshold while the lead runs; the lead
+    // leaves it ready and lists it in its handoff.
+    let aged_at = w.clock.now();
+    aged_demand(&w, aged_at, None);
+    w.clock.advance(MIN);
+    lists_aged_and_suspends(&w, &mut lp, &c, aged_at).await;
+    // Past min_gap_minutes it starts the next lead (AB-3981's filter dates
+    // ready_aged from the ended lead's launch).
+    w.clock.advance(31 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert_eq!(w.mux.launches().len(), 2, "{did:?}");
+    // That lead leaves it ready and lists it again: the task does not start
+    // a third, since neither reason is newer than the second lead.
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    lists_aged_and_suspends(&w, &mut lp, &c, aged_at).await;
+    for _ in 0..6 {
+        w.clock.advance(60 * MIN);
+        lp.round(&c).await;
+        lp.round(&c).await;
+    }
+    assert_eq!(w.mux.launches().len(), 2, "relaunched for the same task");
+}
+
+#[tokio::test]
+async fn a_task_aged_before_the_launch_starts_no_lead_after_its_clean_end() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    // AB-5 crossed the threshold 20 minutes ago; it launches the lead.
+    let aged_at = w.clock.now() - 20 * MIN;
+    aged_demand(&w, aged_at, None);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert_eq!(w.mux.launches().len(), 1, "{did:?}");
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    lists_aged_and_suspends(&w, &mut lp, &c, aged_at).await;
+    for _ in 0..6 {
+        w.clock.advance(60 * MIN);
+        lp.round(&c).await;
+        lp.round(&c).await;
+    }
+    assert_eq!(w.mux.launches().len(), 1, "relaunched for the same task");
+}
+
+#[tokio::test]
+async fn a_leads_repeated_listing_of_a_waiting_task_launches_nothing_but_an_answer_does() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    for n in 0..3 {
+        // Each lead is launched for fresh demand, lists the same waiting
+        // task in a new doc version and suspends clean.
+        w.demand("AB", 20 * MIN);
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+        let did = lp.round(&c).await;
+        assert_eq!(w.mux.launches().len(), n + 1, "{did:?}");
+        w.lead_claims("AB");
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+        w.doc_written("handoffs/lead-2026-12-29");
+        let doc_at = w.clock.now();
+        w.clock.advance(MIN);
+        w.lead_suspends("AB");
+        w.mux.with("AB", |p| p.dead = Some(Some(0)));
+        lp.round(&c).await;
+        assert!(w.pd("AB").last_end().unwrap().clean);
+        w.server.set("AB", |d| {
+            d.reasons.push(Reason {
+                kind: "ready_dispatch".into(),
+                task: "AB-2".into(),
+                since: doc_at,
+            })
+        });
+        // Hours pass: the listing is not news, and no lead launches.
+        for _ in 0..4 {
+            w.clock.advance(60 * MIN);
+            lp.round(&c).await;
+            lp.round(&c).await;
+        }
+        assert_eq!(w.mux.launches().len(), n + 1, "relaunched for its listing");
+    }
+    // An owner's answer that arrives while a lead runs does launch one.
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.launches().len(), 4);
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.demand("AB", 0);
+    w.server
+        .set("AB", |d| d.reasons[0].kind = "owner_answered".into());
+    w.clock.advance(MIN);
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    lp.round(&c).await;
+    w.clock.advance(60 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.launches().len(), 5, "the answer was dropped");
+}
+
+#[tokio::test]
+async fn fully_filtered_demand_is_said_once_in_sixty_passes_not_on_each() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    w.clock.advance(MIN);
+    // The classification pass already filters the reason the lead was
+    // launched for, which the server still reports, and says so once.
+    let did = lp.round(&c).await;
+    // It names both boundaries: `ready_dispatch` is filtered by the end.
+    let e = w.pd("AB").last_end().unwrap();
+    let want = format!(
+        "all 1 server demand reason(s) predate the last clean-ended \
+         session's launch at {} (ready_dispatch: its end at {})",
+        crate::leads::rfc3339(e.started_ms.unwrap()),
+        crate::leads::rfc3339(e.at_ms)
+    );
+    assert!(did.iter().any(|l| l.contains(&want)), "{did:?}");
+    // The next 2 * FILTERED_DEMAND_LOG_EVERY passes repeat it twice.
+    let mut said = 0;
+    for _ in 0..2 * FILTERED_DEMAND_LOG_EVERY {
+        w.clock.advance(MIN);
+        let did = lp.round(&c).await;
+        said += did.iter().filter(|l| l.contains("predate")).count();
+    }
+    assert_eq!(said, 2);
+    assert!(!w.mux.exists("AB"), "a filtered reason never launches");
+    // A reason newer than the launch ends the silence.
+    w.demand("AB", 15 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.mux.exists("AB"));
+}
+
 #[tokio::test]
 async fn a_death_backs_off_records_usage_releases_and_says_so_in_the_next_prompt() {
     let w = World::new();
@@ -465,6 +942,11 @@ async fn a_death_backs_off_records_usage_releases_and_says_so_in_the_next_prompt
     w.clock.advance(MIN);
     let did = lp.round(&c).await;
     assert!(did.iter().any(|l| l.contains("exit status 1")), "{did:?}");
+    assert!(!did.iter().any(|l| l.contains("OOM")), "{did:?}");
+    assert_eq!(
+        w.pd("AB").last_end().unwrap().reason.as_deref(),
+        Some("exit status 1")
+    );
     assert!(w.server.called(&format!("record_usage AB {s}")));
     assert!(w.server.called(&format!("release AB {s}")));
     let d = w.pd("AB").deaths();
@@ -959,7 +1441,8 @@ async fn a_nudged_leads_own_dispatches_do_not_launch_another_lead() {
     w.mux.with("AB", |p| p.dead = Some(Some(0)));
     lp.round(&c).await;
     assert!(w.pd("AB").last_end().unwrap().clean);
-    // The server dates the doc's "Next dispatches" from its version.
+    // The server dates the doc's "Next dispatches" from its version,
+    // which is after the session's launch; the end filters them.
     w.server.set("AB", |d| {
         d.needed = true;
         d.reasons = vec![Reason {
@@ -1948,6 +2431,7 @@ async fn a_changed_command_leaves_the_running_session_and_applies_at_the_next_la
     assert_eq!(w.pd("AB").current().unwrap(), {
         let mut b = before.clone();
         b.converted = true;
+        b.unit = Some(tmux::scope_unit("AB", &b.session));
         b
     });
     assert!(w.mux.typed("AB").is_empty() && w.mux.exists("AB"));
@@ -2125,6 +2609,7 @@ impl Login {
         for d in [&home, &profile, &repo] {
             std::fs::create_dir_all(d).unwrap();
         }
+        tools_in(&profile);
         Login {
             env: preflight::LeadEnv {
                 config_dir: Some(profile),
@@ -2135,6 +2620,9 @@ impl Login {
             repo: std::fs::canonicalize(&repo).unwrap(),
             _tmp: tmp,
         }
+    }
+    fn home(&self) -> &Path {
+        self.env.home.as_deref().unwrap()
     }
     fn profile(&self) -> &Path {
         self.env.config_dir.as_deref().unwrap()
@@ -2165,6 +2653,51 @@ impl Login {
 }
 
 const DAY: i64 = 24 * 60 * MIN;
+
+/// A token in a fake server definition, which no message may show.
+const SERVER_SECRET: &str = "fake-mcp-secret-4113";
+
+/// The lead's tools in the profile `dir`, as `claude mcp add --scope user`
+/// and `claude plugin install` record them (AB-4113): the two MCP servers
+/// in `<dir>/.claude.json` and the plugin in `<dir>/settings.json`. For the
+/// default profile the global config is `$HOME/.claude.json`, so pass the
+/// home and the settings dir apart with [`tools_at`].
+fn tools_in(dir: &Path) {
+    tools_at(
+        &dir.join(".claude.json"),
+        &dir.join("settings.json"),
+        &["autobahn", "autobahn-client"],
+    );
+}
+
+/// `servers` in the global config `global` (each with a definition holding
+/// [`SERVER_SECRET`]), merged into what is there, and the plugin enabled in
+/// `settings`.
+fn tools_at(global: &Path, settings: &Path, servers: &[&str]) {
+    std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let mut v: serde_json::Value = std::fs::read_to_string(global)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut defs = serde_json::Map::new();
+    for s in servers {
+        defs.insert(
+            s.to_string(),
+            serde_json::json!({"type": "http", "url": "http://127.0.0.1:1/mcp",
+                "headers": {"Authorization": format!("Bearer {SERVER_SECRET}")}}),
+        );
+    }
+    v["mcpServers"] = serde_json::Value::Object(defs);
+    std::fs::write(global, v.to_string()).unwrap();
+    std::fs::write(
+        settings,
+        serde_json::json!({"enabledPlugins": {"autobahn-skills@autobahn": true},
+            "env": {"SOME_TOKEN": SERVER_SECRET}})
+        .to_string(),
+    )
+    .unwrap();
+}
 
 #[tokio::test]
 async fn the_preflight_seeds_repo_trust_before_the_launch() {
@@ -2277,6 +2810,8 @@ fn two_profiles(login: &Login, b: &Path) -> (PathBuf, Config) {
     let a = login._tmp.path().join("a");
     std::fs::create_dir_all(&a).unwrap();
     std::fs::create_dir_all(b).unwrap();
+    tools_in(&a);
+    tools_in(b);
     let c = cfg(&format!(
         "[leads]\nenabled = true\nsubscriptions = [\"a\", \"b\"]\n\
          [leads.projects.AB]\nrepo = {:?}\n\
@@ -2368,7 +2903,7 @@ async fn the_routed_preflight_checks_and_seeds_the_chosen_profile() {
     );
     // Seeded in b's profile, not the service's.
     assert!(b.join(".claude.json").is_file());
-    assert!(!login.profile().join(".claude.json").exists());
+    assert_eq!(login.trusted(), None);
     assert!(
         !read_notices(w.tmp.path())
             .iter()
@@ -2520,4 +3055,340 @@ async fn a_non_claude_lead_cli_is_not_preflighted() {
     let env: HashMap<_, _> = w.mux.launches()[0].env.iter().cloned().collect();
     assert!(!env.contains_key("DISABLE_AUTOUPDATER"));
     assert!(!w.server.called("owner_task"));
+}
+
+#[tokio::test]
+async fn demand_asks_carry_each_projects_opt_ins() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg("[leads]\nenabled = true\n\
+        [leads.projects.AB]\nrepo = \"/a\"\nready_aged = true\n\
+        [leads.projects.WEB]\nrepo = \"/w\"\nresearch_inbox = true\n\
+        ready_aged_minutes = 90\n\
+        [leads.projects.OPS]\nrepo = \"/o\"\nready_aged = true\nready_aged_minutes = 20\n");
+    lp.round(&c).await;
+    let mut asks = w.server.asks.lock().unwrap().clone();
+    asks.sort_by(|a, b| a.0.cmp(&b.0));
+    let ask = |research_inbox, ready_aged_minutes| DemandAsk {
+        research_inbox,
+        ready_aged_minutes,
+    };
+    assert_eq!(
+        asks,
+        [
+            ("AB".to_string(), ask(false, Some(45))),
+            ("OPS".to_string(), ask(false, Some(20))),
+            // ready_aged_minutes alone does not opt in.
+            ("WEB".to_string(), ask(true, None)),
+        ]
+    );
+}
+
+/// Two claude subscriptions never gated by a budget, in this order: `first`
+/// and `second`, each `(name, profile)`, for the AB-4113 tests.
+fn two_unlimited(login: &Login, first: (&str, &str), second: (&str, &str)) -> Config {
+    cfg(&format!(
+        "[leads]\nenabled = true\nsubscriptions = [{:?}, {:?}]\n\
+         [leads.projects.AB]\nrepo = {:?}\n\
+         [subscriptions.{}]\nautomatic_share = 1\nprofile = {:?}\n\
+         [subscriptions.{}]\nautomatic_share = 1\nprofile = {:?}\n",
+        first.0,
+        second.0,
+        login.repo.to_str().unwrap(),
+        first.0,
+        first.1,
+        second.0,
+        second.1,
+    ))
+}
+
+/// AB-4113: a subscription whose profile is the default directory
+/// (`~/.claude`) launches with CLAUDE_CONFIG_DIR removed, not set: set to
+/// `~/.claude`, Claude Code reads `~/.claude/.claude.json`, which lacks the
+/// user-scope MCP servers of `~/.claude.json`. The preflight reads and
+/// seeds `$HOME/.claude.json`, and the record has no profile. Under another
+/// directory the variable is set. The service's own CLAUDE_CONFIG_DIR (the
+/// login's `profile` here) is not inherited either way.
+#[tokio::test]
+async fn a_default_profile_subscription_launches_without_claude_config_dir() {
+    let login = Login::new();
+    let home = login.home().to_path_buf();
+    // The default login: its servers in ~/.claude.json, its plugin and
+    // credentials in ~/.claude.
+    tools_at(
+        &home.join(".claude.json"),
+        &home.join(".claude/settings.json"),
+        &["autobahn", "autobahn-client"],
+    );
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    login_in(&home.join(".claude"), T0 + 30 * DAY);
+    let other = login._tmp.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    tools_in(&other);
+    login_in(&other, T0 + 30 * DAY);
+    let other_s = other.to_str().unwrap();
+
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = two_unlimited(&login, ("main", "~/.claude"), ("work", other_s));
+    launched(&w, &mut lp, &c).await;
+    let l = &w.mux.launches()[0];
+    let env: HashMap<_, _> = l.env.iter().cloned().collect();
+    assert_eq!(env["AUTOBAHN_LEAD_SUBSCRIPTION"], "main");
+    assert!(!env.contains_key("CLAUDE_CONFIG_DIR"), "{env:?}");
+    assert_eq!(l.unset, ["CLAUDE_CONFIG_DIR"]);
+    let cur = w.pd("AB").current().unwrap();
+    assert_eq!(cur.profile, None);
+    // The preflight seeded the global config the CLI will read.
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(
+        v["projects"][login.repo.to_str().unwrap()]["hasTrustDialogAccepted"],
+        true
+    );
+    assert!(!home.join(".claude/.claude.json").exists());
+    assert_eq!(login.trusted(), None, "not in the service's profile");
+
+    // The other directory first: set to it, nothing removed.
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = two_unlimited(&login, ("work", other_s), ("main", "~/.claude"));
+    launched(&w, &mut lp, &c).await;
+    let l = &w.mux.launches()[0];
+    let env: HashMap<_, _> = l.env.iter().cloned().collect();
+    assert_eq!(env["CLAUDE_CONFIG_DIR"], other_s);
+    assert!(l.unset.is_empty(), "{:?}", l.unset);
+    assert_eq!(
+        w.pd("AB").current().unwrap().profile.as_deref(),
+        Some(other.as_path())
+    );
+}
+
+/// AB-4113: the login of the default profile is the default login in the
+/// preflight, in its credentials and in what the owner is told to run.
+#[test]
+fn a_default_profile_is_the_default_login() {
+    let login = Login::new();
+    let home = login.home().to_path_buf();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    login_in(&home.join(".claude"), T0 + 30 * DAY);
+    for p in ["~/.claude", "~/.claude/", "~/.claude/."] {
+        let c = cfg(&format!(
+            "[leads]\nenabled = true\nsubscriptions = [\"main\", \"work\"]\n\
+             [leads.projects.AB]\nrepo = \"/src/ab\"\n\
+             [subscriptions.main]\nprofile = {p:?}\n\
+             [subscriptions.work]\nprofile = \"/profiles/w\"\n"
+        ));
+        let logins = super::lead_logins(&c, &login.env, T0);
+        assert_eq!(logins[0].env.config_dir, None, "{p}");
+        assert_eq!(
+            logins[0].env.global_config(),
+            Some(home.join(".claude.json"))
+        );
+        assert_eq!(
+            logins[0].check.state,
+            preflight::State::Ok,
+            "{}",
+            logins[0].check.detail
+        );
+        assert!(
+            logins[0]
+                .check
+                .detail
+                .contains(&home.join(".claude").display().to_string()),
+            "{}",
+            logins[0].check.detail
+        );
+        assert!(
+            !logins[0].check.detail.contains("CLAUDE_CONFIG_DIR="),
+            "{}",
+            logins[0].check.detail
+        );
+        assert_eq!(
+            logins[1].env.config_dir.as_deref(),
+            Some(Path::new("/profiles/w"))
+        );
+    }
+}
+
+/// AB-4113: a subscription whose login lacks one of the lead's MCP servers
+/// drops out of the routing, and the lead launches under the next one with
+/// budget; the reason, the notice and `leads check` name the login, the
+/// file and the server, and no server's definition.
+#[tokio::test]
+async fn a_login_without_the_lead_tools_drops_out_of_the_routing() {
+    let login = Login::new();
+    let a = login._tmp.path().join("a");
+    let b = login._tmp.path().join("b");
+    // a lacks autobahn-client; b has both.
+    tools_at(
+        &a.join(".claude.json"),
+        &a.join("settings.json"),
+        &["autobahn"],
+    );
+    tools_in(&b);
+    login_in(&a, T0 + 30 * DAY);
+    login_in(&b, T0 + 30 * DAY);
+    let c = two_unlimited(
+        &login,
+        ("a", a.to_str().unwrap()),
+        ("b", b.to_str().unwrap()),
+    );
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+    assert_eq!(launch_env_of(&w)["AUTOBAHN_LEAD_SUBSCRIPTION"], "b");
+    let reason = w.pd("AB").current().unwrap().subscription_reason.unwrap();
+    let file = a.join(".claude.json").display().to_string();
+    for want in [
+        "skipped subscription a",
+        "lacks the lead's tools",
+        &format!("CLAUDE_CONFIG_DIR={}", a.display()),
+        &file,
+        "no MCP server autobahn-client",
+    ] {
+        assert!(reason.contains(want), "{want}: {reason}");
+    }
+    assert!(!reason.contains(SERVER_SECRET), "{reason}");
+    assert!(
+        did.iter().any(|l| l.contains("skipped subscription a")),
+        "{did:?}"
+    );
+    let n = read_notices(w.tmp.path());
+    let tools = n.iter().find(|n| n.kind == "lead-tools").expect("{n:?}");
+    assert!(
+        tools.message.contains("subscription a's login")
+            && tools.message.contains(&file)
+            && tools.message.contains("autobahn-client"),
+        "{}",
+        tools.message
+    );
+    for n in &n {
+        assert!(!n.message.contains(SERVER_SECRET), "{}", n.message);
+    }
+    // `leads check` routes the same way and says why.
+    let pools = super::lead_pools(&c, &lp.budget, w.clock.now()).await;
+    let logins = super::lead_logins(&c, &login.env, w.clock.now());
+    let (text, bad) = super::cli::launch_lines(c.leads.project("AB").unwrap(), &pools, &logins);
+    assert!(text.contains("route: under subscription b ("), "{text}");
+    assert!(
+        text.contains(&file) && text.contains("autobahn-client"),
+        "{text}"
+    );
+    assert!(text.contains("lead tools: ok"), "{text}");
+    assert!(!bad, "{text}");
+    assert!(!text.contains(SERVER_SECRET), "{text}");
+}
+
+/// AB-4113: with no login that has the lead's tools, nothing launches and
+/// nothing dies; the round's wait, the notice and `leads check` name each
+/// login, its file and the missing server.
+#[tokio::test]
+async fn no_login_with_the_lead_tools_launches_nothing_and_kills_nothing() {
+    let login = Login::new();
+    let a = login._tmp.path().join("a");
+    let b = login._tmp.path().join("b");
+    tools_at(
+        &a.join(".claude.json"),
+        &a.join("settings.json"),
+        &["autobahn"],
+    );
+    tools_at(
+        &b.join(".claude.json"),
+        &b.join("settings.json"),
+        &["autobahn-client"],
+    );
+    login_in(&a, T0 + 30 * DAY);
+    login_in(&b, T0 + 30 * DAY);
+    let c = two_unlimited(
+        &login,
+        ("a", a.to_str().unwrap()),
+        ("b", b.to_str().unwrap()),
+    );
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    w.demand("AB", 20 * MIN);
+    for _ in 0..5 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(w.mux.launches().is_empty());
+    assert_eq!(w.pd("AB").deaths(), Deaths::default());
+    let n = read_notices(w.tmp.path());
+    let tools = n.iter().find(|n| n.kind == "lead-tools").expect("{n:?}");
+    for want in [
+        a.join(".claude.json").display().to_string(),
+        b.join(".claude.json").display().to_string(),
+        "no MCP server autobahn-client".into(),
+        "no MCP server autobahn at".into(),
+        format!("CLAUDE_CONFIG_DIR={}", b.display()),
+    ] {
+        assert!(tools.message.contains(&want), "{want}: {}", tools.message);
+    }
+    let pools = super::lead_pools(&c, &lp.budget, w.clock.now()).await;
+    let logins = super::lead_logins(&c, &login.env, w.clock.now());
+    let (text, _) = super::cli::launch_lines(c.leads.project("AB").unwrap(), &pools, &logins);
+    assert!(
+        text.contains("route: no launch: every pool is spent, unknown or unfit"),
+        "{text}"
+    );
+    assert!(text.contains("lacks the lead's tools"), "{text}");
+    for n in &n {
+        assert!(!n.message.contains(SERVER_SECRET), "{}", n.message);
+    }
+    assert!(!text.contains(SERVER_SECRET), "{text}");
+
+    // The servers added to a: the next round launches under it, and the
+    // notice names only b.
+    tools_in(&a);
+    lp.round(&c).await;
+    assert_eq!(launch_env_of(&w)["AUTOBAHN_LEAD_SUBSCRIPTION"], "a");
+    let n = read_notices(w.tmp.path());
+    let tools = n.iter().find(|n| n.kind == "lead-tools").expect("{n:?}");
+    assert!(
+        tools.message.contains("subscription b's login")
+            && !tools.message.contains("subscription a's login"),
+        "{}",
+        tools.message
+    );
+}
+
+/// AB-4113: the service's own login (no subscription) without the lead's
+/// tools fails the preflight: no launch, no death, and the notice names
+/// the file and the server.
+#[tokio::test]
+async fn the_services_own_login_without_the_lead_tools_is_not_launched() {
+    let login = Login::new();
+    login.login_until(T0 + 30 * DAY);
+    std::fs::remove_file(login.profile().join("settings.json")).unwrap();
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    w.demand("AB", 20 * MIN);
+    for _ in 0..5 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(w.mux.launches().is_empty());
+    assert_eq!(w.pd("AB").deaths(), Deaths::default());
+    let n = read_notices(w.tmp.path());
+    let pf = n.iter().find(|n| n.kind == "preflight").expect("{n:?}");
+    assert!(
+        pf.message.contains("lead tools")
+            && pf
+                .message
+                .contains(&login.profile().join("settings.json").display().to_string())
+            && pf.message.contains("autobahn-skills"),
+        "{}",
+        pf.message
+    );
 }
