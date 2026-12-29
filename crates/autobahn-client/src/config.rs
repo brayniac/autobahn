@@ -647,6 +647,8 @@ fn minutes(n: u64) -> Duration {
 /// min_available_mib = 16384   # floor of MemAvailable; launches and
 ///                             #   dispatches under it wait
 /// max_agent_jobs = 12         # lead sessions + jobs at once, this client
+/// admission_settle_secs = 30  # after an admission, the floor holds the
+///                             #   next one this long (0: off)
 /// lead_memory_high_mib = 24576  # MemoryHigh= of each lead's scope
 /// lead_memory_max_mib = 32768   # MemoryMax= of each lead's scope
 /// job_memory_high_mib = 12288   # MemoryHigh= of each job's scope
@@ -670,6 +672,12 @@ pub struct HostConfig {
     /// on this client, all workers. A launch or dispatch at the cap waits
     /// or queues. Workers' own `max_jobs` still apply within it.
     pub max_agent_jobs: Option<u32>,
+    /// With `min_available_mib` set: for this long after an admission (a
+    /// lead launch or a job leaving the queue) the next one waits, so
+    /// MemAvailable shows what the last one uses before the floor is read
+    /// again; without it a burst would all pass on one stale reading.
+    /// [`DEFAULT_SETTLE_SECS`] when unset; 0 turns it off.
+    pub admission_settle_secs: Option<u64>,
     /// `MemoryHigh=` of each lead session's scope, in MiB: the kernel
     /// reclaims from the scope above it. Linux with systemd only; where the
     /// scope cannot be started the lead runs bare, as before (AB-3891).
@@ -690,6 +698,34 @@ impl HostConfig {
     /// Whether a launch or dispatch is gated at all.
     pub fn gates(&self) -> bool {
         self.min_available_mib.is_some() || self.max_agent_jobs.is_some()
+    }
+
+    /// The settle time after an admission, in seconds.
+    pub fn settle_secs(&self) -> u64 {
+        self.admission_settle_secs.unwrap_or(DEFAULT_SETTLE_SECS)
+    }
+
+    /// Whether lead scopes carry memory bounds. A lead's jobs then get a
+    /// scope of their own even without job bounds, so they do not count
+    /// against their lead's limit (the MCP process that starts them runs
+    /// in the lead's scope).
+    pub fn lead_bounded(&self) -> bool {
+        self.lead_memory_high_mib.is_some() || self.lead_memory_max_mib.is_some()
+    }
+
+    /// A warning when the agent cap leaves no room for jobs once the
+    /// leads service runs its `max_concurrent` sessions: the leads would
+    /// then fill the cap and wait on their own queued jobs.
+    pub fn cap_warning(&self, leads: &LeadsConfig) -> Option<String> {
+        let cap = self.max_agent_jobs?;
+        let n = leads.max_concurrent();
+        (leads.enabled && cap <= n).then(|| {
+            format!(
+                "[host] max_agent_jobs ({cap}) is not above [leads] max_concurrent ({n}): \
+                 the lead sessions alone can fill the cap, and their dispatches then \
+                 queue until a lead ends"
+            )
+        })
     }
 
     /// The lead scope's extra `--property=` arguments.
@@ -720,10 +756,10 @@ impl HostConfig {
             bail!("[host] max_agent_jobs must be above 0 (leave it out for no cap)");
         }
         if let (Some(floor), Some(total)) = (self.min_available_mib, total_mib)
-            && floor > total
+            && floor >= total
         {
             bail!(
-                "[host] min_available_mib ({floor} MiB) is above this host's MemTotal \
+                "[host] min_available_mib ({floor} MiB) is not under this host's MemTotal \
                  ({total} MiB); nothing would ever launch"
             );
         }
@@ -752,6 +788,10 @@ impl HostConfig {
         Ok(())
     }
 }
+
+/// `[host] admission_settle_secs` when unset: long enough for a new
+/// agent's runtime to load and show in MemAvailable.
+pub const DEFAULT_SETTLE_SECS: u64 = 30;
 
 /// `--property=` arguments for a scope's memory bounds.
 fn properties(high_mib: Option<u64>, max_mib: Option<u64>) -> Vec<String> {
@@ -2217,10 +2257,16 @@ mod tests {
         refused(
             "min_available_mib = 9000",
             Some(8192),
-            "above this host's MemTotal",
+            "not under this host's MemTotal",
         );
         host("min_available_mib = 9000").check(None).unwrap();
-        host("min_available_mib = 8192").check(Some(8192)).unwrap();
+        // A floor of all the memory can never pass (M10 of the review).
+        refused(
+            "min_available_mib = 8192",
+            Some(8192),
+            "not under this host's MemTotal",
+        );
+        host("min_available_mib = 8191").check(Some(8192)).unwrap();
         // MemoryMax under MemoryHigh would undercut the reclaim threshold.
         refused(
             "lead_memory_high_mib = 2048\nlead_memory_max_mib = 1024",
@@ -2256,6 +2302,27 @@ mod tests {
         assert_eq!(h.job_properties(), ["--property=MemoryHigh=12288M"]);
         assert!(!HostConfig::default().gates());
         assert!(HostConfig::default().lead_properties().is_empty());
+        // Loading a client.toml runs the check (M4 of the review).
+        let e =
+            Config::parse(Path::new("client.toml"), "[host]\nmax_agent_jobs = 0\n").unwrap_err();
+        assert!(format!("{e:#}").contains("max_agent_jobs"), "{e:#}");
+        Config::parse(Path::new("client.toml"), "[host]\nmax_agent_jobs = 2\n").unwrap();
+        // A cap the leads alone can fill is warned about (M6).
+        let leads = |n: u32| LeadsConfig {
+            enabled: true,
+            max_concurrent: Some(n),
+            ..LeadsConfig::default()
+        };
+        let h = host("max_agent_jobs = 4");
+        assert!(
+            h.cap_warning(&leads(4))
+                .unwrap()
+                .contains("max_concurrent (4)")
+        );
+        assert!(h.cap_warning(&leads(5)).is_some());
+        assert_eq!(h.cap_warning(&leads(3)), None);
+        assert_eq!(h.cap_warning(&LeadsConfig::default()), None);
+        assert_eq!(HostConfig::default().cap_warning(&leads(9)), None);
     }
 
     /// The pacing keys of AB-3628: defaults when unset, values when set.

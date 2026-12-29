@@ -295,10 +295,15 @@ pub struct QueueView {
     pub position: u32,
     /// The queued jobs of the same worker ahead of this one.
     pub ahead: Vec<String>,
-    /// The worker's `max_jobs`.
+    /// The worker's `max_jobs`; 0 for a worker without one, whose job is
+    /// queued only by the host gate.
     pub slots: u32,
     /// The jobs of the same worker holding a slot.
     pub running: Vec<String>,
+    /// Why the host gate (`[host]`, AB-4231) holds the job, naming the gate
+    /// and its reading; absent when it does not hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<String>,
 }
 
 /// `Ok(job)` for a job that ended, or its error for a failed start.
@@ -1821,6 +1826,7 @@ impl Dispatcher {
             sandbox: sandbox.map(|s| s.spec),
             api_credit: w.api_credit.clone(),
             host: self.current().host.clone(),
+            leads_tmux: self.current().leads.tmux.clone(),
         };
         st.job.branch = prepared.branch.clone();
         st.job.base = prepared.base_desc.clone();
@@ -2249,6 +2255,7 @@ impl Dispatcher {
             ahead: queued[..pos].iter().map(|(_, i)| i.clone()).collect(),
             slots,
             running,
+            held_by: st.host_hold.clone(),
         }
     }
 

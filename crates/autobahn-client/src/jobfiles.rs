@@ -225,6 +225,11 @@ pub struct State {
     pub worker_actor: String,
     #[serde(default)]
     pub queue_ticket: Option<u64>,
+    /// While queued: why the host gate (AB-4231) holds the job, naming the
+    /// gate and the reading when the gate last changed. `None` when it does
+    /// not hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_hold: Option<String>,
     #[serde(default)]
     pub slot: Option<u32>,
     #[serde(default)]
@@ -408,6 +413,7 @@ impl State {
             prior_state,
             worker_actor,
             queue_ticket: None,
+            host_hold: None,
             slot: None,
             released: false,
             finish_returned: false,
@@ -614,6 +620,19 @@ pub struct Spec {
     /// this field can still read the spec.
     #[serde(default, skip_serializing_if = "is_default_host")]
     pub host: crate::config::HostConfig,
+    /// `[leads] tmux` at dispatch: the tmux the host gate asks for the
+    /// live lead sessions (AB-4231). `None`: `tmux` on `PATH`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leads_tmux: Option<PathBuf>,
+}
+
+impl Spec {
+    /// The tmux binary the host gate counts lead sessions with.
+    pub fn leads_tmux(&self) -> PathBuf {
+        self.leads_tmux
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("tmux"))
+    }
 }
 
 fn is_default_push(p: &PushConfig) -> bool {
@@ -704,6 +723,7 @@ impl Spec {
             api_credit: None,
             sandbox: None,
             host: crate::config::HostConfig::default(),
+            leads_tmux: None,
         }
     }
 

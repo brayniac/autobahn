@@ -718,27 +718,43 @@ pub async fn start_detached(
     }
 }
 
+/// The program `systemd-run` is to exec for `run-job`. systemd-run execs
+/// the command itself, so by then `/proc/self/exe` would name systemd-run's
+/// own binary; and the link's target is no good either once the client's
+/// binary has been replaced on disk (an upgrade while it runs, design.md
+/// "6. Upgrades"): it then reads `<path> (deleted)`. `/proc/<pid>/exe` of
+/// this process (`pid`) opens the binary this process runs, replaced or
+/// not, and this process is alive at the exec: [`start_detached`] waits
+/// for the intermediate, which systemd-run becomes.
+fn scope_program(program: &Path, pid: u32) -> PathBuf {
+    if program == Path::new("/proc/self/exe") {
+        PathBuf::from(format!("/proc/{pid}/exe"))
+    } else {
+        program.to_path_buf()
+    }
+}
+
 /// How long the job scope's probe may take before the job runs unscoped.
 const SCOPE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The systemd scope job `id`'s supervisor is started in (AB-4231), when
-/// the job's spec carries `[host]` job memory bounds: the `systemd-run
-/// --user --scope` program and arguments, ending with `--` and the resolved
-/// program, to put in front of `run-job`'s own arguments. `systemd-run
-/// --scope` execs the command in place, so the pid, the lock descriptors
-/// placed at 3 and 4, stdio and the exit status are the intermediate's as
-/// without it, and the whole job tree (the supervisor after its fork, the
-/// worker, its builds) stays in the scope. The scope has
-/// `OOMPolicy=continue`, so an OOM kill at `MemoryMax=` takes the kernel's
-/// victim inside the scope, not the scope (AB-3891). The unit name gets a
-/// unique suffix: a recovery may start while the dead job's worker still
-/// holds the old scope's name.
+/// the job's spec carries `[host]` job memory bounds, or lead memory bounds
+/// (a lead's MCP process runs in the lead's scope, and a job started bare
+/// from it would count against the lead's limit): the `systemd-run --user
+/// --scope` program and arguments, ending with `--` and the program, to put
+/// in front of `run-job`'s own arguments. `systemd-run --scope` execs the
+/// command in place, so the pid, the lock descriptors placed at 3 and 4,
+/// stdio and the exit status are the intermediate's as without it, and the
+/// whole job tree (the supervisor after its fork, the worker, its builds)
+/// stays in the scope. The scope has `OOMPolicy=continue`, so an OOM kill
+/// at `MemoryMax=` takes the kernel's victim inside the scope, not the
+/// scope (AB-3891). The unit name gets a unique suffix: a recovery may
+/// start while the dead job's worker still holds the old scope's name.
 ///
 /// `None` runs the bare command, as before this field: not Linux, no
-/// bounds in the spec, a `program` that cannot be named to `systemd-run`
-/// (`/proc/self/exe` that does not resolve), or a probe showing
-/// `systemd-run` cannot start a scope from this environment — the last two
-/// with a warning in the dispatching process's log.
+/// bounds in the spec, or a probe showing `systemd-run` cannot start a
+/// scope from this environment, the last with a warning in the
+/// dispatching process's log.
 async fn job_scope(
     ctl: &Path,
     id: &str,
@@ -748,26 +764,12 @@ async fn job_scope(
     if !cfg!(target_os = "linux") {
         return None;
     }
-    let props = jobfiles::read_spec(ctl).ok()?.host.job_properties();
-    if props.is_empty() {
+    let host = jobfiles::read_spec(ctl).ok()?.host;
+    let props = host.job_properties();
+    if props.is_empty() && !host.lead_bounded() {
         return None;
     }
-    // systemd-run execs the command itself, so by then "/proc/self/exe"
-    // would name systemd-run's own binary.
-    let program = if program == Path::new("/proc/self/exe") {
-        match std::fs::read_link(program) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(
-                    "job {id}: no scope with the [host] memory bounds: reading \
-                     /proc/self/exe: {e}; the job runs unscoped"
-                );
-                return None;
-            }
-        }
-    } else {
-        program.to_path_buf()
-    };
+    let program = scope_program(program, std::process::id());
     let run = hooks.systemd_run();
     let unique = format!(
         "{:x}",
@@ -887,8 +889,16 @@ pub async fn start_recovery(
     let r = start_detached(program, layout, id, true, &payload, &fds).await;
     drop(lock);
     drop(task_lock);
-    if let Err(e) = r {
-        tracing::warn!("job {id}: starting recovery failed: {e:#}");
+    match r {
+        Err(e) => tracing::warn!("job {id}: starting recovery failed: {e:#}"),
+        // The intermediate exits 0 once the recovery process is forked off;
+        // anything else means it never ran (AB-4231 review: a scope whose
+        // program could not be executed failed here without a word).
+        Ok(st) if !st.success() => tracing::warn!(
+            "job {id}: starting recovery failed: the start process exited {st}; see {}",
+            ctl.join(SUPERVISOR_LOG).display()
+        ),
+        Ok(_) => {}
     }
     Ok(st)
 }
@@ -2401,9 +2411,9 @@ async fn queue_stage(sup: &mut Sup, max: Option<u32>) -> Result<Next<()>> {
     let mut renew = tokio::time::interval(sup.hooks.renew_every());
     renew.tick().await;
     let mut renewer = Renewer::new(sup);
-    // The last host-gate reason logged, so the log gets one line per
-    // change, not one per second.
-    let mut gate_logged: Option<String> = None;
+    // What the host gate last held on, so the log gets one line per
+    // change of gate, not one per second.
+    let mut gate_log = GateLog::default();
     loop {
         if let Some(ms) = sup.hooks.queue_poll_offset_ms {
             tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -2433,7 +2443,7 @@ async fn queue_stage(sup: &mut Sup, max: Option<u32>) -> Result<Next<()>> {
         let position = queued.iter().position(|(_, i)| *i == sup.id).unwrap_or(0);
         // 3. The first may try the host gate and the slots.
         if position == 0 {
-            match try_admission(sup, max, &mut gate_logged).await? {
+            match try_admission(sup, max, &mut gate_log).await? {
                 SlotTry::Took => return Ok(Next::Go(())),
                 SlotTry::Ended => return Ok(Next::Ended),
                 SlotTry::Wait => {}
@@ -2468,9 +2478,10 @@ async fn queue_stage(sup: &mut Sup, max: Option<u32>) -> Result<Next<()>> {
             _ = renew.tick() => renewer.renew(format!(
                 "queued for worker {worker} (position {}){}",
                 position + 1,
-                gate_logged
-                    .as_deref()
-                    .map(|g| format!("; held by the host gate, {g}"))
+                gate_log
+                    .held
+                    .as_ref()
+                    .map(|h| format!("; held by the host gate, {}", h.why))
                     .unwrap_or_default(),
             )),
         }
@@ -2483,54 +2494,79 @@ enum SlotTry {
     Ended,
 }
 
+/// What the queue stage last said about the host gate (AB-4231), so the
+/// log gets a line when the gate that holds changes, not on every poll
+/// while the reading moves.
+#[derive(Default)]
+struct GateLog {
+    /// The gate that held at the last try, and its text.
+    held: Option<crate::host::Hold>,
+    /// Whether the job said the floor does not gate on this OS.
+    warned_no_reading: bool,
+}
+
 /// The host gate (AB-4231), then the worker's slots. The gate is checked
 /// and the queue left under `locks/host.lock`, one per state directory
-/// across every worker, so two queued jobs cannot pass one free admission
-/// together: the first holds the lock until its phase is `starting`, which
-/// the second's count then sees. `gate_logged` keeps the last reason
-/// logged, one line per change rather than one per second.
-async fn try_admission(
-    sup: &mut Sup,
-    max: Option<u32>,
-    gate_logged: &mut Option<String>,
-) -> Result<SlotTry> {
-    let _host_lock = if sup.spec.host.gates() {
-        let Some(l) = procs::try_lock(&sup.layout.host_lock())? else {
-            // Another queued job is at the gate or leaving the queue.
+/// across every worker and the leads service, so two admissions cannot pass
+/// one free slot or one reading together: the first holds the lock until
+/// its phase is `starting`, which the next one's count then sees, and
+/// records the admission, which starts the settle time the floor holds the
+/// next one for.
+async fn try_admission(sup: &mut Sup, max: Option<u32>, gate_log: &mut GateLog) -> Result<SlotTry> {
+    let host_lock = if sup.spec.host.gates() {
+        let Some(l) = crate::host::try_lock(&sup.layout.state_dir)? else {
+            // Another queued job or a lead launch is at the gate.
             return Ok(SlotTry::Wait);
         };
-        if let Some(why) = host_blocked(sup) {
-            if gate_logged.as_deref() != Some(why.as_str()) {
+        let reading = crate::host::Reading::now(
+            &sup.layout.state_dir,
+            &sup.hooks.meminfo(),
+            &sup.spec.leads_tmux(),
+            Some(&sup.id),
+        );
+        if sup.spec.host.min_available_mib.is_some()
+            && reading.available_mib.is_none()
+            && !gate_log.warned_no_reading
+        {
+            gate_log.warned_no_reading = true;
+            tracing::warn!(
+                "job {}: [host] min_available_mib is set but {} has no MemAvailable \
+                 reading on this OS; only max_agent_jobs gates",
+                sup.id,
+                sup.hooks.meminfo().display()
+            );
+        }
+        if let Some(hold) = crate::host::blocked(&sup.spec.host, &reading) {
+            if gate_log.held.as_ref().map(|h| h.gate) != Some(hold.gate) {
                 tracing::info!(
-                    "job {}: waiting in the queue, held by the host gate: {why}",
-                    sup.id
+                    "job {}: waiting in the queue, held by the host gate: {}",
+                    sup.id,
+                    hold.why
                 );
-                *gate_logged = Some(why);
+                let why = hold.why.clone();
+                sup.save(|s| s.host_hold = Some(why))?;
             }
+            gate_log.held = Some(hold);
             return Ok(SlotTry::Wait);
         }
-        *gate_logged = None;
+        if gate_log.held.take().is_some() {
+            sup.save(|s| s.host_hold = None)?;
+        }
         Some(l)
     } else {
         None
     };
-    match max {
+    let r = match max {
         Some(max) => try_slots(sup, max).await,
         // No `max_jobs`: only the host gate queued this job, and it is
         // open, so leave the queue without a slot.
         None => leave_queue(sup, None).await,
+    };
+    if host_lock.is_some() && matches!(r, Ok(SlotTry::Took)) {
+        crate::host::record_admission(&sup.layout.state_dir);
     }
-}
-
-/// Why the host gate holds this job (AB-4231), read fresh each try:
-/// MemAvailable from /proc/meminfo (or the test's file) and the agents
-/// running against this state directory, leads included, minus this job.
-fn host_blocked(sup: &Sup) -> Option<String> {
-    crate::host::blocked(
-        &sup.spec.host,
-        crate::host::available_mib(&sup.hooks.meminfo()),
-        crate::host::running_agents(&sup.layout.state_dir, Some(&sup.id)),
-    )
+    drop(host_lock);
+    r
 }
 
 async fn try_slots(sup: &mut Sup, max: u32) -> Result<SlotTry> {

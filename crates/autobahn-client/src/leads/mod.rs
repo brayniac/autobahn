@@ -190,6 +190,29 @@ pub(crate) fn current_notices(state_dir: &Path, now_ms: i64) -> Vec<LeadNotice> 
     current
 }
 
+/// The client-wide host gate notices (AB-4231): one kind per gate, so a
+/// change of gate tells the sessions again, while a moving reading under the
+/// same gate updates the text in place (`keep_since`, as the budget notices
+/// do) rather than telling every session at each new reading. The settle
+/// time is passing, not a state to tell anyone, and has no notice.
+fn host_notices(state_dir: &Path, hold: Option<&crate::host::Hold>, now: i64) {
+    use crate::host::Gate;
+    for g in [Gate::Cap, Gate::Floor] {
+        let message = hold
+            .filter(|h| h.gate == g)
+            .map(|h| format!("the host gate holds launches and dispatches: {}", h.why));
+        set_notice_inner(
+            state_dir,
+            "",
+            &format!("host-{}", g.key()),
+            message.as_deref(),
+            now,
+            true,
+            None,
+        );
+    }
+}
+
 fn set_notice(state_dir: &Path, project: &str, kind: &str, message: Option<&str>, now: i64) {
     set_notice_inner(state_dir, project, kind, message, now, false, None);
 }
@@ -765,6 +788,9 @@ pub struct Loop<S, M, C> {
     /// Whether the round has said that the floor is set but the OS gives no
     /// MemAvailable reading, once per service run.
     warned_meminfo: bool,
+    /// Whether the round has warned that the agent cap is not above
+    /// `max_concurrent`, once per service run.
+    warned_cap: bool,
 }
 
 fn hash(s: &str) -> u64 {
@@ -820,6 +846,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             preflight: None,
             meminfo: PathBuf::from(crate::host::MEMINFO),
             warned_meminfo: false,
+            warned_cap: false,
         }
     }
 
@@ -957,11 +984,10 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             }
         }
         let mut running = (recorded.len() + unknown.len()) as u32;
-        // The host gate (AB-4231): one MemAvailable reading and one job
-        // count per round; `running` moves as this round launches. The
-        // notice holds while the gate does, so `leads list` names it.
+        // The host gate (AB-4231): the notice names the gate that holds
+        // now, so `leads list` shows it; each launch below decides on a
+        // fresh reading under `locks/host.lock`.
         let host_avail = crate::host::available_mib(&self.meminfo);
-        let host_jobs = crate::host::running_jobs(&self.state_dir, None);
         if cfg.host.min_available_mib.is_some() && host_avail.is_none() && !self.warned_meminfo {
             self.warned_meminfo = true;
             tracing::warn!(
@@ -970,15 +996,21 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                 self.meminfo.display()
             );
         }
-        set_notice(
-            &self.state_dir,
-            "",
-            "host",
-            crate::host::blocked(&cfg.host, host_avail, running + host_jobs)
-                .map(|why| format!("the host gate holds launches and dispatches: {why}"))
-                .as_deref(),
-            now,
+        if let Some(w) = cfg.host.cap_warning(leads)
+            && !self.warned_cap
+        {
+            self.warned_cap = true;
+            tracing::warn!("leads: {w}");
+        }
+        let hold = crate::host::blocked(
+            &cfg.host,
+            &crate::host::Reading {
+                available_mib: host_avail,
+                agents: running + crate::host::running_jobs(&self.state_dir, None),
+                since_admission_ms: None,
+            },
         );
+        host_notices(&self.state_dir, hold.as_ref(), now);
         let logins = self
             .credentials_preflight(cfg, &enabled, now, &mut did)
             .await;
@@ -1116,8 +1148,12 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                     .as_deref(),
                 now,
             );
-            // The host gate (AB-4231), with this round's launches counted.
-            let host_gate = crate::host::blocked(&cfg.host, host_avail, running + host_jobs);
+            // The host gate (AB-4231), read fresh for each launch under
+            // `locks/host.lock`, held through the launch: a queued job
+            // cannot leave the queue between this reading and the launch,
+            // and the next launch sees this one in the count and the
+            // settle time. `running` has this round's launches.
+            let (host_lock, host_gate) = self.host_admission(cfg, running);
             let launches = pd.launches();
             let deaths = pd.deaths();
             let disabled = pd.disabled();
@@ -1153,6 +1189,9 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
                         )
                         .await
                     {
+                        if host_lock.is_some() {
+                            crate::host::record_admission(&self.state_dir);
+                        }
                         running += 1;
                     }
                 }
@@ -2083,6 +2122,32 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         let _ = pd.set_current(None);
         let _ = pd.set_stop(false);
         self.debounce.insert(key.to_string(), 0);
+    }
+
+    /// The host gate for one launch (AB-4231): `locks/host.lock`, to hold
+    /// through the launch, and why the gate holds, from a fresh reading with
+    /// `leads` lead sessions running. Without `[host]` gates, neither.
+    fn host_admission(&self, cfg: &Config, leads: u32) -> (Option<std::fs::File>, Option<String>) {
+        if !cfg.host.gates() {
+            return (None, None);
+        }
+        let lock = match crate::host::try_lock(&self.state_dir) {
+            Ok(Some(l)) => l,
+            Ok(None) => {
+                return (
+                    None,
+                    Some("another admission (a queued job or a launch) is at the gate".into()),
+                );
+            }
+            Err(e) => return (None, Some(format!("taking locks/host.lock: {e}"))),
+        };
+        let r = crate::host::Reading {
+            available_mib: crate::host::available_mib(&self.meminfo),
+            agents: leads + crate::host::running_jobs(&self.state_dir, None),
+            since_admission_ms: crate::host::since_admission_ms(&self.state_dir),
+        };
+        let why = crate::host::blocked(&cfg.host, &r).map(|h| h.why);
+        (Some(lock), why)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -558,10 +558,17 @@ pub(crate) async fn check_with(
             "host: {}",
             crate::host::check_line(
                 &cfg.host,
-                crate::host::available_mib(meminfo),
-                crate::host::running_agents(sd, None),
+                &crate::host::Reading::now(
+                    sd,
+                    meminfo,
+                    cfg.leads.tmux.as_deref().unwrap_or(Path::new("tmux")),
+                    None,
+                ),
             )
         );
+    }
+    if let Some(w) = cfg.host.cap_warning(&cfg.leads) {
+        let _ = writeln!(s, "host: warning: {w}");
     }
     for (what, props) in [
         ("lead", cfg.host.lead_properties()),
