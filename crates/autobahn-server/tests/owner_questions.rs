@@ -930,11 +930,7 @@ async fn an_action_is_one_line_with_the_default_answers() {
     // The same text open as the other kind is a different question.
     let line = "Pick a or b.";
     let as_action = w.svc.ask_owner(&w.lead, &t, &action(line)).await.unwrap();
-    let as_decision = w
-        .svc
-        .ask_owner(&w.lead, &t, &question(line))
-        .await
-        .unwrap();
+    let as_decision = w.svc.ask_owner(&w.lead, &t, &question(line)).await.unwrap();
     assert!(as_action.created && as_decision.created);
     assert_ne!(as_action.question.id, as_decision.question.id);
     let again = w.svc.ask_owner(&w.lead, &t, &action(line)).await.unwrap();
