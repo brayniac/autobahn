@@ -238,10 +238,23 @@ and would count NEW twice.
 The row is hidden from every listing: `list_projects` leaves out a project
 whose `merged_into` is set, even with `include_inactive`, and the overview,
 the usage page, the inbox's lead rows, the activity page and the scorecard
-all list projects through it. `check_lead_alerts` skips a merged project and
-clears its open alert. Nothing a merged project held shows under its
-`_MERGED` key anyway: the merge moved its tasks, docs, workstreams, events
-and usage to NEW. Reading the leftover takes its exact key, `OLD_MERGED`.
+all list projects through it. `lead_alerts` with no project named and
+`catch_up` over every project leave out the row's alerts and events too, and
+`check_lead_alerts` skips a merged project and clears its open alert. `OLD`
+and `OLD-N` still resolve to NEW, and reading the leftover takes its exact
+key, `OLD_MERGED`. The overview's check of which customers and repositories
+belong to a hidden project still reads the row
+(`list_projects_with_merged`): its `repo` and `repos` stay on it, so without
+it a repository-scoped memory activation of a source merged into a hidden
+project would show.
+
+Hiding the row hides its own events. The merge moved the source's tasks,
+docs, workstreams, lead usage and most events to NEW, but the events about
+the row itself (`project_created`, `project_updated`, `project_renamed`,
+`project_merged` and `training_changed` recorded against it) stay on it, and
+no longer show on the activity page or in an unscoped `catch_up`. NEW's own
+`project_merged` event records the merge. `catch_up` naming `OLD_MERGED`
+still returns them.
 
 The status is `done`, and `Merged into NEW on <date>: OLD-1..OLD-26 are
 NEW-588..NEW-613.` is put before the summary. `merged_into` holds NEW's id.

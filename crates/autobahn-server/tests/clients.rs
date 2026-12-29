@@ -907,6 +907,15 @@ async fn alert_sweep_skips_a_merged_project() {
         .merge_project("WEB", "API", &Default::default())
         .await
         .unwrap();
+    // The merge leaves the row done, and no service call can make it active
+    // again (`update_project` refuses a merged project). Set it active
+    // directly, so the test covers the merged check on its own and not the
+    // status check: without the merged check, the sweep would read the
+    // row's demand and clear the alert as `demand_ended`.
+    sqlx::query("UPDATE projects SET status = 'active' WHERE key = 'WEB_MERGED'")
+        .execute(w.svc.pool())
+        .await
+        .unwrap();
     assert_eq!(
         w.svc.check_lead_alerts(30).await.unwrap(),
         LeadAlertSweep {
@@ -920,6 +929,12 @@ async fn alert_sweep_skips_a_merged_project() {
         .await
         .unwrap();
     assert_eq!(all[0].cleared_reason.as_deref(), Some("project_inactive"));
+    // With no project named, its alerts are in no listing.
+    let listed = w.svc.lead_alerts(&w.alice, None, true).await.unwrap();
+    assert!(
+        listed.iter().all(|a| a.project != "WEB_MERGED"),
+        "{listed:?}"
+    );
     w.clock.advance(24 * 60 * MIN);
     assert_eq!(
         w.svc.check_lead_alerts(30).await.unwrap(),

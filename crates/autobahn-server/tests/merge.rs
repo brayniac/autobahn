@@ -547,6 +547,35 @@ async fn a_merge_moves_everything_and_old_refs_resolve() {
         .await
         .unwrap();
     assert!(c.events.iter().any(|e| e.kind == "project_merged"));
+    // A catch-up over every project leaves out the events that stay on the
+    // leftover row; naming its exact key still reads them.
+    let everything = |projects: Vec<String>| CatchUpQuery {
+        since: Some(0),
+        after_event: None,
+        projects,
+        limit: Some(1000),
+    };
+    let all = w.svc.catch_up(&w.alice, &everything(vec![])).await.unwrap();
+    assert!(
+        all.events
+            .iter()
+            .all(|e| e.project.as_deref() != Some("OLD_MERGED")),
+        "{:?}",
+        all.events
+    );
+    assert!(all.events.iter().any(|e| e.kind == "project_merged"));
+    let own = w
+        .svc
+        .catch_up(&w.alice, &everything(vec!["OLD_MERGED".into()]))
+        .await
+        .unwrap();
+    assert!(
+        own.events
+            .iter()
+            .any(|e| e.kind == "project_created" && e.project.as_deref() == Some("OLD_MERGED")),
+        "{:?}",
+        own.events
+    );
     let e = w
         .svc
         .recent_activity(&w.alice, None, Some("NEW"), 100, false)

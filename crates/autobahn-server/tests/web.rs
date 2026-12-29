@@ -4901,6 +4901,80 @@ async fn overview_shows_memory_activations_without_user_description_and_outside_
     assert!(after["memory_activations"].as_array().unwrap().is_empty());
 }
 
+/// A project merged into a hidden one keeps its repository on its leftover
+/// row, so a repository-scoped activation for that repository stays off the
+/// overview, though the leftover is in no listing and the customer has
+/// another visible project.
+#[tokio::test]
+async fn overview_hides_a_repository_activation_of_a_project_merged_into_a_hidden_one() {
+    use autobahn_server::model::{MemoryAuthority, MemoryScope, MemorySourceKind, MemoryType};
+    use autobahn_server::service::{MemoryRoute, NewMemory};
+
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "WEB", "Website", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&alice, "acme", "SECRET", "Secret", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&alice, "acme", "GONE", "Gone", "", Some("acme/gone-repo"))
+        .await
+        .unwrap();
+    svc.merge_project("GONE", "SECRET", &Default::default())
+        .await
+        .unwrap();
+    let app = api::router(
+        svc.clone(),
+        api::Config {
+            allowed_hosts: vec![],
+            metrics_exclude_projects: vec![],
+            ui_exclude_projects: vec!["SECRET".into()],
+            researcher_url: None,
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let w = World {
+        base,
+        svc: svc.clone(),
+        token: String::new(),
+    };
+    let m = svc
+        .write_memory(
+            &alice,
+            NewMemory {
+                scope: MemoryScope::Repository,
+                customer: Some("acme".into()),
+                project: None,
+                repo: Some("acme/gone-repo".into()),
+                mem_type: MemoryType::Feedback,
+                authority: Some(MemoryAuthority::Owner),
+                description: "Hidden gone-repo owner rule".into(),
+                body: "Body of the gone-repo rule".into(),
+                source_kind: MemorySourceKind::Conversation,
+                source_ref: "session:1".into(),
+                task: None,
+                expires_with_source_task: false,
+                model: None,
+                reverify_after_days: None,
+                supersedes_id: None,
+                confirm_supersede_owner: false,
+                allow_similar: true,
+                distinct_reason: Some("test".into()),
+                route: MemoryRoute::Api,
+            },
+        )
+        .await
+        .unwrap();
+    let raw = page(&w, "/overview.json").await;
+    assert!(!raw.contains(&m.id), "{raw}");
+    assert!(!raw.contains("gone-repo"), "{raw}");
+}
+
 #[tokio::test]
 async fn overview_json_reflects_task_claim_and_move_to_review_with_connect_src_csp() {
     let clock = Clock::manual(1_800_000_000_000);

@@ -22,20 +22,44 @@ from every listing while everything that resolves through it keeps working.
 ## Decisions
 
 - One filter in `list_projects` itself (`AND p.merged_into IS NULL`,
-  `service/projects.rs`), unconditional. Every caller is a display surface:
-  `GET /api/projects` (`api.rs`), the MCP `list_projects` (`mcp.rs`), the
-  overview, lead rows and activity (`web/mod.rs`), the usage page's
-  `visible_projects` (`web/usage.rs`) and the scorecard (`scorecard.rs`).
-  Filtering once there covers them all and any future caller.
+  `service/projects.rs`), unconditional. The call sites are seven in the
+  server and one in the client: `GET /api/projects` (`api.rs`), the MCP
+  `list_projects` (`mcp.rs`), the overview, lead rows and activity
+  (`web/mod.rs`), the usage page's `visible_projects` (`web/usage.rs`), the
+  scorecard (`scorecard.rs`), and the client's `project_repo`
+  (`crates/autobahn-client/src/lib.rs`), which looks a key up in the MCP
+  listing. Filtering once there covers them and any future caller.
+- Not every caller is a display surface. The overview used the listing to
+  decide which customers and repositories belong to a hidden project; a
+  merged source's `repo` and `repos` stay on its `_MERGED` row, so with the
+  row gone a repository-scoped memory activation of a source merged into an
+  excluded project would have shown on the overview. That check now reads
+  `list_projects_with_merged` (`pub(crate)`, same visibility rule, merged
+  rows included); the rows still come from `list_projects`. Test:
+  `overview_hides_a_repository_activation_of_a_project_merged_into_a_hidden_one`
+  (`tests/web.rs`). `project_repo` asked for the `_MERGED` key gets no
+  repository now; the client looks up the key a task's ref resolves to,
+  which is never the leftover. No other caller derives an exclusion from
+  the listing.
+- `lead_alerts` with no project named and `catch_up` over every project
+  (`service/clients.rs`, `service/attention.rs`) also leave the row out.
+  Naming `OLD_MERGED` still reads its alerts and events, as `get_project`
+  does.
 - `get_project` and `project_usage` by the exact `_MERGED` key still work,
   as the design doc always said: that is explicit addressing, not a listing.
 - `check_lead_alerts` already skipped merged rows (it reads a `merged` flag
-  and clears an open alert with `project_inactive`, `service/clients.rs`);
-  this change adds the test (`tests/clients.rs`,
-  `alert_sweep_skips_a_merged_project`), not behavior.
-- No data is hidden with the row: the merge already moved tasks, docs,
-  workstreams, events, lead usage and memories to the destination
-  (`service/merge.rs`), so the leftover's listings were always empty.
+  and clears an open alert with `project_inactive`, `service/clients.rs`).
+  The test (`tests/clients.rs`, `alert_sweep_skips_a_merged_project`) sets
+  the merged row active through SQL, because the merge leaves it done and
+  no service call reactivates it; otherwise the status check alone passes
+  it.
+- Hiding the row hides its own events. The merge moves tasks, docs,
+  workstreams, lead usage and every event but `OWN_EVENTS`
+  (`project_created`, `project_updated`, `project_renamed`,
+  `project_merged`, `training_changed`; `service/merge.rs`) to the
+  destination. Those stay on the row and no longer show on the activity
+  page or an unscoped `catch_up`. The merge itself is recorded on the
+  destination, so it still shows.
 
 ## Ruled out
 
@@ -56,4 +80,7 @@ Nothing.
 `cargo test --locked --workspace`. The tests: `tests/merge.rs`
 (`list_projects` with and without `include_inactive`, `project_brief` through
 the old key), `tests/clients.rs` (`alert_sweep_skips_a_merged_project`),
-`tests/web.rs` (`the_overview_leaves_out_a_merged_project`).
+`tests/web.rs` (`the_overview_leaves_out_a_merged_project`,
+`overview_hides_a_repository_activation_of_a_project_merged_into_a_hidden_one`).
+`tests/merge.rs` also covers `catch_up`, and `tests/clients.rs` an unscoped
+`lead_alerts`.

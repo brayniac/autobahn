@@ -689,14 +689,14 @@ async fn overview_data(
     }
     let now = svc.clock().now();
     let mut rows = Vec::new();
-    let all_projects = svc.list_projects(&v, None, true).await?;
     let mut customer_has_project: HashSet<String> = HashSet::new();
     let mut customer_has_visible: HashSet<String> = HashSet::new();
     let mut repo_has_project: HashSet<(String, String)> = HashSet::new();
     let mut repo_has_visible: HashSet<(String, String)> = HashSet::new();
-    // Every project, not only the active ones: a paused or done project
-    // shows its status as its badge.
-    for p in all_projects {
+    // What an exclusion hides is read from every project row, merged-away
+    // leftovers included: a merged source keeps its repositories on its
+    // leftover row, and that row is hidden when its destination is.
+    for p in svc.list_projects_with_merged(&v).await? {
         let is_hidden = hidden.has(&p.key);
         customer_has_project.insert(p.customer.clone());
         if !is_hidden {
@@ -709,7 +709,11 @@ async fn overview_data(
                 repo_has_visible.insert((p.customer.clone(), norm));
             }
         }
-        if is_hidden {
+    }
+    // Every listed project, not only the active ones: a paused or done
+    // project shows its status as its badge.
+    for p in svc.list_projects(&v, None, true).await? {
+        if hidden.has(&p.key) {
             continue;
         }
         let brief = svc.project_brief(&v, &p.key).await?;
