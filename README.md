@@ -971,6 +971,7 @@ Problems also show in `autobahn-client notices`.
 | `token-create --no-claim`, `actor-claim HANDLE [--agent NAME] allow\|deny` | Whether an actor may call `claim_task` (and so `dispatch` or `pickup` a task). A new or existing actor can claim unless given `--no-claim`. Use it for a held actor that only proposes tasks, such as a paper finder; leave it on for a held actor that works on accepted tasks, such as the maintainer's triage worker. `--no-claim` is refused for an actor that already exists and can claim; `actor-claim` changes it. `whoami` shows `can_claim`. |
 | `actor-flags HANDLE [--agent NAME] on\|off` | Whether an actor files research flags (off for every actor). A proposed task created by an actor with it on that carries the label `research-flag`, and whose title, body, acceptance and labels no other actor has changed, is a flag: `attention` and the Inbox page's list leave it out, so it does not set "Needs you", and the brief's `inbox`, the overview's research flags column and the Inbox page's flags table count it. Turn it on for the research tool's actor, together with `actor-intake ... held`. Turning it off with flags open returns each one to `attention`. See "Research flags" in the design doc. |
 | `token-create --role ROLE`, `actor-role HANDLE [--agent NAME] ROLE\|none` | An actor's role: `lead`, `researcher`, `maintainer`, `security_auditor`, `worker`, `reviewer`, `security_reviewer`, `integrator`, `experimenter`, `perf_engineer`, `planner`, `release_operator` or `auditor`. The role decides the actor's intake, accept, claim and flags settings, so `actor-intake`, `actor-accept`, `actor-claim` and `actor-flags` refuse an actor that has one, and `token-create --role` cannot be combined with `--held`, `--worker` or `--no-claim`. It also decides whether the actor may record reviews and complete tasks (only `lead` may). The token of any role but `lead` and `researcher` can only issue and revoke job tokens. `token-create --role` is refused for an actor that already exists without that role; `actor-role` changes it. `none` clears the role and keeps the settings it left. A change of role revokes the actor's job tokens. `whoami` shows `role`. See "Roles and job tokens" in the design doc. |
+| `token-create HANDLE --answer` | An answer token for the user's human actor: accepted only to read and answer owner questions (and `whoami`), refused for everything else. Paste it once on the web UI's `/inbox/token` page to answer from the inbox. With web sign-in configured (see "Web sign-in"), a signed-in browser needs none. |
 | `propose-tasks --label LABEL [--project KEY] [--dry-run]` | Mark existing open tasks (`backlog` or `ready`) carrying LABEL, created by an actor with `files_flags` on, with `proposed = 0`, no `task_accepted` event, and neither `relevant` nor `not-relevant` as proposed in `backlog` (AB-546). Advances `updated_at` by the intake-gate rule and records a `task_updated` event with `reproposed: true` (plus `state` when moving from `ready`). Skips and reports matching tasks holding a live lease (expired leases are not treated as live and are cleared). Runs one transaction per project, resolves `--project` across current keys and former-key aliases, reports changes without writing under `--dry-run`, and is safe to repeat. See "Research flags" -> "Existing flags" in the design doc. |
 | `customer-add`, `member-add` | Customers and who can see them. Non-admin users see only customers they are members of. |
 | `project-rename OLD NEW [--force]` | Change a project's key, e.g. `AB` to `AUTOBAHN`. Task refs change with it (`AB-12` becomes `AUTOBAHN-12`). The old key stays an alias: `AB` and `AB-12` keep resolving everywhere, and responses use the new key. Refused if NEW is in use as a key or former key, or while a task in the project holds a live lease (the error names them) unless `--force`. Text mentioning old refs, git branches (work continues on the handoff's `task/ab-12`), client job records and external config are not rewritten. See "Renaming a project" in the design doc. |
@@ -1032,6 +1033,65 @@ list, usage total and heatmap, and its pages answer 404. When neither is set,
 the UI hides the projects in the `/metrics` exclusion list; set
 `AUTOBAHN_UI_EXCLUDE_PROJECTS=` (empty) to hide none. See "Web UI" in
 `docs/design.md`.
+
+### Web sign-in
+
+The one write the UI makes is answering an owner question on `/inbox`.
+Without further setup that needs an answer token, minted with
+`autobahn-admin token-create <handle> --answer` and pasted once on
+`/inbox/token`, which keeps it in the browser's `localStorage`. With sign-in
+configured (AB-3948) the browser holds no token: the person signs in with an
+OpenID Connect provider (Google), and the server sets an `HttpOnly`,
+`SameSite=Strict`, `Secure` cookie holding an opaque session id. The session
+answers exactly where an answer token does, and the answer is recorded as
+the mapped person. Bearer tokens are untouched: agents, MCP and API clients
+authenticate as before.
+
+Pass `serve` a `--config FILE` (env `AUTOBAHN_CONFIG`), root-owned, for
+example:
+
+```toml
+# The origin the owner's browser uses. Secure cookies need HTTPS here;
+# serve speaks plain HTTP, so terminate TLS in the front end (Caddy,
+# nginx) that proxies to it, and list its hostname in --allowed-host.
+public_origin = "https://autobahn.example.test"
+
+[oidc]
+issuer = "https://accounts.google.com"
+client_id = "...apps.googleusercontent.com"
+# Holds the OAuth client secret and nothing else. Root-owned, mode 0600,
+# outside any repository; serve refuses a file group or others can read.
+client_secret_file = "/etc/autobahn/oidc-client-secret"
+
+[session]
+ttl_hours = 168                              # how long a sign-in lasts
+# Sessions (hashed ids only, mode 0600) survive a restart with this set;
+# without it a restart signs everyone out.
+state_file = "/var/lib/autobahn/sessions"
+
+# Who may sign in: every other account gets a refusal and no session.
+# `actor` is the handle of the user's human actor (user-add); answers are
+# recorded as that person. Emails match without regard to case.
+[[web.users]]
+email = "owner@example.test"
+actor = "brian"
+```
+
+Register the OAuth client with the provider as a web application whose
+authorized redirect URI is `public_origin` + `/api/oidc/callback`, here
+`https://autobahn.example.test/api/oidc/callback`; the server builds the URI
+the same way, so the two must match. The server fetches the provider's
+discovery document and keys and exchanges each sign-in's code server to
+server, so it must reach the issuer over HTTPS. `GET /api/oidc/login` starts
+a sign-in (the inbox links to it), and `POST /api/logout` ends the session.
+
+With the config set, `/inbox` and `/inbox/token` show who is signed in, the
+token paste form is hidden, and a signed-in browser needs no answer token.
+Without `--config` nothing changes: the sign-in routes stay unrouted and the
+token page works as before, so the change deploys safely before the config
+exists. To remove a person, delete their `[[web.users]]` entry and restart;
+their saved sessions are dropped on load. Reads stay as they are: pages are
+served without a login, under the Host check above.
 
 ### Research pages
 

@@ -7,6 +7,26 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-server: the web UI signs people in with OpenID Connect instead
+  of a pasted answer token, when configured (AB-3948). A new `serve
+  --config FILE` (env `AUTOBAHN_CONFIG`) reads a TOML file naming
+  `public_origin`, the `[oidc]` provider (issuer, client_id,
+  client_secret_file, root-owned 0600), an optional `[session]` lifetime
+  and state file, and `[[web.users]]` entries mapping a verified email to
+  a user's human actor. `GET /api/oidc/login` 302s to the provider,
+  `GET /api/oidc/callback` finishes the flow (authorization code with
+  PKCE, ported from brayniac/bark) and sets an `HttpOnly`,
+  `SameSite=Strict`, `Secure` cookie holding an opaque session id, and
+  `POST /api/logout` ends the session; with `[session] state_file` set,
+  sessions survive a restart. The session is accepted exactly where an
+  answer token is, so the inbox answers as the signed-in person and
+  `owner_answered` names them; a non-allowlisted account gets a refusal
+  and no cookie, and a cookie-authenticated write must carry the page's
+  own `Origin`. The inbox and token pages show the signed-in state and a
+  sign-in link when the config is set. Without `--config` nothing
+  changes: the sign-in routes stay unrouted and `/inbox/token` keeps
+  working. `Secure` cookies need HTTPS at `public_origin`; the front end
+  terminates TLS, not this server (README, "Web sign-in").
 - autobahn-client: a job's supervisor no longer reads another actor's
   unrelated event on the claimed task — a lead's `log_progress` or an
   `owner_answer_applied` — as a lease loss (AB-3841). On the first
