@@ -365,8 +365,10 @@ impl Service {
     ///   event recorded before it existed) and still ready with no claim
     ///   since. A review claim swept back to review is listed under
     ///   `review`.
-    /// - `blocked`: tasks in state `blocked`. The server has no separate
-    ///   "blocked on a decision" state or tag, so every blocked task is listed.
+    /// - `blocked`: tasks in state `blocked` whose `blocked_on` is `person`
+    ///   or unset. A task blocked on `external` (a machine or the clock, such
+    ///   as a parked experiment) is left out; `project_brief` and
+    ///   `search_tasks` still show it.
     /// - `proposed`: open tasks created by a held actor and not yet accepted;
     ///   since is the task's creation, and `why` names the creator. A
     ///   declined (canceled) proposed task is not listed, nor is a research
@@ -484,7 +486,12 @@ impl Service {
 
         let sel = format!("{TASK_COLS}, t.updated_at AS since, NULL AS extra{TASK_FROM}");
         for r in self
-            .rows(actor, &projects, &sel, "t.state = 'blocked'")
+            .rows(
+                actor,
+                &projects,
+                &sel,
+                "t.state = 'blocked' AND COALESCE(t.blocked_on, 'person') <> 'external'",
+            )
             .await?
         {
             items.push(item("blocked", r, "Blocked".into(), None));

@@ -23,7 +23,7 @@ const TASK_SELECT: &str = "SELECT p.key || '-' || t.number AS ref, t.id, t.proje
     p.key AS project, t.title, t.body, t.acceptance, t.state, t.priority, \
     an.display AS assignee, w.slug AS workstream, \
     (SELECT json_group_array(label) FROM (SELECT label FROM task_labels l WHERE l.task_id = t.id ORDER BY label)) AS labels, \
-    ln.display AS lease_holder, t.lease_actor_id, t.lease_expires_at, t.lease_session_id, \
+    ln.display AS lease_holder, t.lease_actor_id, t.lease_expires_at, t.lease_session_id, t.blocked_on, \
     cn.display AS created_by, t.proposed, t.created_at, t.updated_at \
     FROM tasks t JOIN projects p ON p.id = t.project_id \
     LEFT JOIN actor_names an ON an.id = t.assignee_actor_id \
@@ -65,6 +65,9 @@ pub struct TaskPatch {
     pub workstream: Option<String>,
     /// Replaces the task's labels; an empty list removes them all.
     pub labels: Option<Vec<String>>,
+    /// What a blocked task waits on: `person` or `external`; an empty string
+    /// clears it. Allowed only on a blocked task, or with `state` blocked.
+    pub blocked_on: Option<String>,
     /// Override a lease held by another actor.
     pub force: bool,
 }
@@ -584,9 +587,40 @@ impl Service {
             return Err(Error::Invalid("title cannot be empty".into()));
         }
         let labels = patch.labels.as_deref().map(normalize_labels).transpose()?;
+        let blocked_on = match patch.blocked_on.as_deref().map(str::trim) {
+            None => None,
+            Some("") => Some(None),
+            Some(v @ ("person" | "external")) => Some(Some(v)),
+            Some(v) => {
+                return Err(Error::Invalid(format!(
+                    "blocked_on {v:?} is not person or external; an empty string clears it"
+                )));
+            }
+        };
         let id = self.resolve_task(actor, reference).await?.id;
         let mut tx = self.write_tx().await?;
         let before = fetch_task(&mut tx, &id).await?;
+        // `external` takes a task out of the attention feed, so a held actor
+        // cannot set it; nor clear it, which would only add noise.
+        if blocked_on.is_some() && actor.is_held() {
+            return Err(Error::Forbidden(format!(
+                "a held actor cannot change blocked_on ({})",
+                before.reference
+            )));
+        }
+        if let Some(Some(_)) = blocked_on {
+            let ends_blocked = match patch.state {
+                Some(s) => s == TaskState::Blocked,
+                None => before.state == "blocked",
+            };
+            if !ends_blocked {
+                return Err(Error::Invalid(format!(
+                    "blocked_on applies to a blocked task; {} is {}",
+                    before.reference,
+                    patch.state.map_or(before.state.as_str(), |s| s.as_str())
+                )));
+            }
+        }
         actor.check_job_task(&before)?;
         let now = self.clock.now();
         let overridden = foreign_lease(&before, actor, now);
@@ -761,6 +795,13 @@ impl Service {
             changed.insert(
                 "state".into(),
                 json!({ "from": before.state, "to": s.as_str() }),
+            );
+        }
+        if let Some(b) = blocked_on {
+            qb.push(", blocked_on = ").push_bind(b);
+            changed.insert(
+                "blocked_on".into(),
+                json!({ "from": before.blocked_on, "to": b }),
             );
         }
         if reproposes {
@@ -1283,15 +1324,28 @@ impl Service {
             )
             .await?;
         }
+        // A parked experiment task waits on a machine: releasing it to
+        // blocked with a handoff that parks on experiments marks the wait
+        // external, so the attention feed does not page a person. Any other
+        // release to blocked leaves the wait unset, as an explicit
+        // update_task can refine it. Leaving blocked clears the mark (the
+        // tasks_blocked_on_cleared trigger).
+        let parks = state == TaskState::Blocked
+            && before.labels.iter().any(|l| l == "experiment")
+            && handoff.is_some_and(|h| {
+                !autobahn_types::experiment::parked_experiments(&h.body).is_empty()
+            });
         sqlx::query(
             "UPDATE tasks SET lease_actor_id = NULL, lease_expires_at = NULL, \
              lease_session_id = NULL, lease_suppress_memories = 0, state = ?1, \
              assignee_actor_id = CASE WHEN ?1 IN ('ready', 'backlog') THEN NULL ELSE assignee_actor_id END, \
+             blocked_on = CASE WHEN ?4 THEN 'external' ELSE NULL END, \
              updated_at = MAX(updated_at, ?2) WHERE id = ?3",
         )
         .bind(state.as_str())
         .bind(self.clock.now())
         .bind(&id)
+        .bind(parks)
         .execute(&mut *tx)
         .await?;
         let task = fetch_task(&mut tx, &id).await?;

@@ -18,6 +18,28 @@ package when that version is new.
 - Skills (au 0.4.22): lead-resume, delegate and autobahn read a task lease
   as held by a session, not an actor, and say when `take_over` is allowed
   (AB-3660).
+- A lead's dispatch of a group's slot that its scope refuses (AB-3126) no
+  longer clears the group's `stopped` marker (AB-3659); the marker is
+  cleared only once the slot's scope check passes.
+- A blocked task can say what it waits on (AB-3697): `update_task` takes
+  `blocked_on`, `person` or `external` (a machine or the clock), and
+  `get_task`, `search_tasks` and `project_brief` show it. `attention`'s
+  `blocked` kind, and so the web UI's "Needs you", leaves out a task marked
+  `external`; unset or `person` is listed as before. A task of the
+  `experiment` label released to `blocked` with `autobahn-park:` lines is
+  marked `external` by the server, and leaving `blocked` clears the mark.
+  Migration 0032 adds a nullable column and a trigger, with no backfill.
+  To go back, stop the service, then run on the database as root with
+  sqlite3 and install the previous version:
+
+  ```sql
+  BEGIN;
+  DROP TRIGGER tasks_blocked_on_cleared;
+  ALTER TABLE tasks DROP COLUMN blocked_on;
+  DELETE FROM _sqlx_migrations WHERE version = 32;
+  COMMIT;
+  ```
+
 - `lead.enabled = false` now stops automatic leads (AB-3708). Before, only
   the no-capable-client alert read it, and a client that listed the
   project launched leads for it. `lead_demand` returns `needed: false` for
