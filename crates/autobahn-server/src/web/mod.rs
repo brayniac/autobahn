@@ -1432,9 +1432,10 @@ async fn inbox_data(
 // Read-only: the rows come from `Service::lead_demand`, the call the
 // autobahn-client leads loop makes, so the web layer has no demand SQL of
 // its own. Called with no client, so nothing is recorded, and without
-// `research_inbox` or `finished_experiments`: whether research flags count is
-// a client.toml setting the server does not have, and only the client reads
-// SystemsLab, so `research_flag` and `experiment_returned` never show here.
+// `research_inbox`, `ready_aged_minutes` or `finished_experiments`: whether
+// research flags and aged ready tasks count are client.toml settings the
+// server does not have, and only the client reads SystemsLab, so
+// `research_flag`, `ready_aged` and `experiment_returned` never show here.
 
 /// The inbox's lead rows: every active project the UI shows, and an
 /// inactive one that has a lease or demand; sorted by [`lead_rank`].
@@ -1566,6 +1567,7 @@ fn demand_label(kind: &str, n: i64) -> String {
         "review" => ("review", "reviews"),
         "group_decision" => ("group decision", "group decisions"),
         "ready_dispatch" => ("ready dispatch", "ready dispatches"),
+        "ready_aged" => ("aged ready task", "aged ready tasks"),
         "research_flag" => ("research flag", "research flags"),
         "owner_answered" => ("answered question", "answered questions"),
         "experiment_returned" => ("returned experiment", "returned experiments"),

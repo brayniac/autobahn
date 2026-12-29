@@ -273,7 +273,7 @@ pub(super) struct LeadEndView {
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(super) struct LeadDemandCount {
-    /// review, group_decision, ready_dispatch, research_flag,
+    /// review, group_decision, ready_dispatch, ready_aged, research_flag,
     /// owner_answered or experiment_returned.
     pub kind: String,
     pub count: i64,

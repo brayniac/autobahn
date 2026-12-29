@@ -318,7 +318,7 @@ at_age: string, };
 
 export type LeadDemandCount = { 
 /**
- * review, group_decision, ready_dispatch, research_flag,
+ * review, group_decision, ready_dispatch, ready_aged, research_flag,
  * owner_answered or experiment_returned.
  */
 kind: string, count: number, 

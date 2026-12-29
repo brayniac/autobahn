@@ -19,6 +19,8 @@ struct FakeServer {
     down: Mutex<bool>,
     usage: Mutex<bool>,
     calls: Mutex<Vec<String>>,
+    /// Each lead_demand call's project and ask, in order.
+    asks: Mutex<Vec<(String, DemandAsk)>>,
     /// The project's lead handoff docs, as `list_docs` would list them.
     docs: Mutex<Vec<HandoffDoc>>,
     /// `list_docs` fails while `lead_demand` answers.
@@ -46,7 +48,8 @@ impl FakeServer {
 }
 
 impl LeadServer for &FakeServer {
-    async fn demand(&self, project: &str, _client: &str, _r: bool) -> Result<Demand> {
+    async fn demand(&self, project: &str, _client: &str, ask: DemandAsk) -> Result<Demand> {
+        self.asks.lock().unwrap().push((project.to_string(), ask));
         if *self.down.lock().unwrap() {
             bail!("unreachable");
         }
@@ -726,6 +729,102 @@ async fn a_reason_arising_while_the_lead_ran_relaunches_after_its_clean_end() {
     w.clock.advance(MIN);
     let did = lp.round(&c).await;
     assert!(w.mux.exists("AB"), "{did:?}");
+}
+
+/// The project's demand is `ready_aged` for AB-5 since `aged_at`, plus a
+/// `ready_dispatch` for it since `listed_at` when the lead's handoff names
+/// it.
+fn aged_demand(w: &World, aged_at: i64, listed_at: Option<i64>) {
+    w.server.set("AB", |d| {
+        d.needed = true;
+        d.reasons = listed_at
+            .map(|since| Reason {
+                kind: "ready_dispatch".into(),
+                task: "AB-5".into(),
+                since,
+            })
+            .into_iter()
+            .chain([Reason {
+                kind: "ready_aged".into(),
+                task: "AB-5".into(),
+                since: aged_at,
+            }])
+            .collect();
+    });
+}
+
+/// The running lead lists AB-5 in a new handoff doc version and suspends
+/// clean; returns the doc's time.
+async fn lists_aged_and_suspends(w: &World, lp: &mut L<'_>, c: &Config, aged_at: i64) -> i64 {
+    w.doc_written("handoffs/lead-2026-12-29");
+    let doc_at = w.clock.now();
+    aged_demand(w, aged_at, Some(doc_at));
+    w.clock.advance(MIN);
+    w.lead_suspends("AB");
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    lp.round(c).await;
+    assert!(w.pd("AB").last_end().unwrap().clean);
+    doc_at
+}
+
+#[tokio::test]
+async fn a_task_aging_past_the_threshold_while_a_lead_runs_starts_one_more_lead() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    // AB-5 crosses the ready_aged threshold while the lead runs; the lead
+    // leaves it ready and lists it in its handoff.
+    let aged_at = w.clock.now();
+    aged_demand(&w, aged_at, None);
+    w.clock.advance(MIN);
+    lists_aged_and_suspends(&w, &mut lp, &c, aged_at).await;
+    // Past min_gap_minutes it starts the next lead (AB-3981's filter dates
+    // ready_aged from the ended lead's launch).
+    w.clock.advance(31 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert_eq!(w.mux.launches().len(), 2, "{did:?}");
+    // That lead leaves it ready and lists it again: the task does not start
+    // a third, since neither reason is newer than the second lead.
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    lists_aged_and_suspends(&w, &mut lp, &c, aged_at).await;
+    for _ in 0..6 {
+        w.clock.advance(60 * MIN);
+        lp.round(&c).await;
+        lp.round(&c).await;
+    }
+    assert_eq!(w.mux.launches().len(), 2, "relaunched for the same task");
+}
+
+#[tokio::test]
+async fn a_task_aged_before_the_launch_starts_no_lead_after_its_clean_end() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    // AB-5 crossed the threshold 20 minutes ago; it launches the lead.
+    let aged_at = w.clock.now() - 20 * MIN;
+    aged_demand(&w, aged_at, None);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert_eq!(w.mux.launches().len(), 1, "{did:?}");
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    lists_aged_and_suspends(&w, &mut lp, &c, aged_at).await;
+    for _ in 0..6 {
+        w.clock.advance(60 * MIN);
+        lp.round(&c).await;
+        lp.round(&c).await;
+    }
+    assert_eq!(w.mux.launches().len(), 1, "relaunched for the same task");
 }
 
 #[tokio::test]
@@ -2956,6 +3055,33 @@ async fn a_non_claude_lead_cli_is_not_preflighted() {
     let env: HashMap<_, _> = w.mux.launches()[0].env.iter().cloned().collect();
     assert!(!env.contains_key("DISABLE_AUTOUPDATER"));
     assert!(!w.server.called("owner_task"));
+}
+
+#[tokio::test]
+async fn demand_asks_carry_each_projects_opt_ins() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg("[leads]\nenabled = true\n\
+        [leads.projects.AB]\nrepo = \"/a\"\nready_aged = true\n\
+        [leads.projects.WEB]\nrepo = \"/w\"\nresearch_inbox = true\n\
+        ready_aged_minutes = 90\n\
+        [leads.projects.OPS]\nrepo = \"/o\"\nready_aged = true\nready_aged_minutes = 20\n");
+    lp.round(&c).await;
+    let mut asks = w.server.asks.lock().unwrap().clone();
+    asks.sort_by(|a, b| a.0.cmp(&b.0));
+    let ask = |research_inbox, ready_aged_minutes| DemandAsk {
+        research_inbox,
+        ready_aged_minutes,
+    };
+    assert_eq!(
+        asks,
+        [
+            ("AB".to_string(), ask(false, Some(45))),
+            ("OPS".to_string(), ask(false, Some(20))),
+            // ready_aged_minutes alone does not opt in.
+            ("WEB".to_string(), ask(true, None)),
+        ]
+    );
 }
 
 /// Two claude subscriptions never gated by a budget, in this order: `first`

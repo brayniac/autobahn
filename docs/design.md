@@ -1970,8 +1970,9 @@ project answers not found), and it stores nothing. The code is
 `service/lead_demand.rs`.
 
 Calls: MCP tool `lead_demand {project, client?, research_inbox?,
-finished_experiments?}` and `GET /api/lead_demand?project=KEY[&client=ID]
-[&research_inbox=true][&finished=ID@TIME,...]`. `client` is the caller's
+ready_aged_minutes?, finished_experiments?}` and `GET
+/api/lead_demand?project=KEY[&client=ID][&research_inbox=true]
+[&ready_aged_minutes=N][&finished=ID@TIME,...]`. `client` is the caller's
 autobahn-client id (`register_client`); with it the call moves that
 client's `last_seen` and reports whether it is capable ("Client registry
 and lead placement" below).
@@ -1996,6 +1997,7 @@ absent without `client`); see the next section.
 | `review` | a task is in `review` and no live lease is held on it | the task's last update |
 | `group_decision` | a task that is not done or canceled has a newest attempt group (by insertion) that is `finished`, no live lease is held, and the group has no selection, or its newest selection chose an attempt | the group's finish (no selection), or the selection |
 | `ready_dispatch` | the newest `handoffs/lead-YYYY-MM-DD` doc's "Next dispatches, in order" (or "Next dispatches") section names a task of this project that is `ready`, not proposed, held by no one and in no `open` or `abandoning` group | the later of that doc version and the task's last update |
+| `ready_aged` | `ready_aged_minutes` is given (1 to 43200) and a task of this project is `ready`, not proposed, held by no one, in no `open` or `abandoning` group, not labelled `needs-owner`, and was last updated at least that many minutes ago; a task that is also a `ready_dispatch` reason is reported under both kinds | the task's last update plus the threshold |
 | `research_flag` | `research_inbox` is true and an open research flag exists (proposed, open, labelled `research-flag` by an actor that files flags, unchanged by others) | the flag's creation |
 | `owner_answered` | an owner question is `answered`, not `applied`, and was not asked with `applied_by: "client"`; one reason per question, with `question` its id | the answer |
 | `experiment_returned` | a `blocked` task labelled `experiment`, held by no one, whose latest handoff parks on experiments that are all in `finished_experiments` | the latest of those finishes, or the park handoff if it is later |
@@ -2014,6 +2016,45 @@ Notes on the reasons:
   not this project's, or names no task, is skipped. "Held by no one" stands
   for "with no job": a dispatched job holds the task's lease, and a group's
   slots run under the group.
+- `ready_aged` (AB-3694): the rule for work filed outside a lead session.
+  `ready_dispatch` reads only the newest lead handoff. On the first day of
+  full-auto an attended session filed four ready tasks in the 20 minutes before
+  an unattended lead suspended, which its handoff did not name, and a fifth
+  after the suspend, which no handoff could name; none made demand, and the
+  leads service idled for about 2.5 hours until the handoff was edited by hand.
+  The owner chose this reason on 2026-12-28 (question AB-3694#q1, option 1). It
+  is opt-in per project: autobahn-client passes `ready_aged_minutes` only for a
+  project with `ready_aged = true` in `[leads.projects]` (threshold
+  `ready_aged_minutes`, default 45), as `research_inbox` gates `research_flag`.
+  Demand says only that there is work: the launched lead triages it. The owner
+  decided on 2026-12-29 (AB-3694#q2) that in such a project an unattended lead
+  may dispatch an aged ready task its triage finds fit although no handoff names
+  it, and otherwise asks the owner or moves the task to `backlog`, saying in its
+  handoff what it did with each (lead-resume's `references/unattended.md`,
+  "Ready-aged tasks"); without the opt-in a lead still may not start a new line
+  of work. A task labelled `needs-owner` waits on the owner, not a lead, and is
+  not one. A task named in "Next dispatches" is reported under both kinds,
+  because the client filters them against different times after a clean end (see
+  "Lead sessions in tmux"): reported only as `ready_dispatch`, dated from a doc
+  written before the release, it would never start a lead. A proposed task (a
+  research flag included) is never one, so flags still wake a lead only through
+  `research_inbox`; a task under a live lease (a dispatched job) or in a running
+  group is covered by that job. `since` is the moment the task crossed the
+  threshold, so the client's `start_after_minutes` counts from there. A lead
+  does not move it, so a task that a lead was started for and left `ready` is
+  not demand again until it is updated. The same holds for a task that aged
+  before the last clean lead's launch when the project opts in only after it:
+  update such a task to have it counted. One that crosses the threshold while
+  a lead runs starts one more lead after that lead's clean end, and only one. A
+  backlog task a lead promotes to `ready` becomes demand one threshold after the
+  promotion, so grooming can start a later lead; the five promotions per
+  session, `min_gap_minutes` and `max_sessions_per_day` bound it. Ruled out with
+  it: a rule for what the suspending lead puts in "Next dispatches" (it cannot
+  see work filed after the suspend, as the fifth task was) and a convention that
+  the attended session edits the handoff (manual; the failure was forgetting
+  it). Reopen if `ready_aged` causes launch churn on a project with a
+  deliberately parked backlog despite the opt-in; parking such work in `backlog`
+  rather than `ready` keeps it out.
 - `experiment_returned`: the server has no connection to SystemsLab, so the
   caller passes the experiments it has seen finish as `{id, finished_at}`
   (over HTTP, `finished=<id>@<RFC 3339 time>` comma-separated), at most
@@ -2029,7 +2070,8 @@ case, an open owner question (an `open` structured question, a
 `needs-owner` task or a handoff's open questions: an unattended lead cannot
 answer it), a question the asking client applies itself (it is in
 `client_questions` instead), and a ready task not named
-in "Next dispatches" (adopted Q3 (a) of the design doc).
+in "Next dispatches" (adopted Q3 (a) of the design doc) unless the caller
+asks for `ready_aged`.
 
 ## Client registry and lead placement
 
@@ -2139,15 +2181,15 @@ one person cannot launch under another's client. Checked twice:
 Each pass of the background loop runs `check_lead_alerts` with
 `--no-lead-alert-minutes` (`AUTOBAHN_NO_LEAD_ALERT_MINUTES`, default 30,
 1-10080). For each active, unmerged project with `lead.enabled` whose
-`lead_demand` is `needed`, with no lead lease or reservation held and no
-capable client alive, it raises an alert once that has lasted the
-threshold. `lead_demand` is read as an in-memory admin, without
-`research_inbox` or `finished_experiments`, so research flags and returned
-experiments do not count. The threshold counts from the latest of: the
-oldest reason's `since`, the last moment a capable client was alive (its
-`last_seen` plus 5 minutes), and the last lead session's end (`last_end`).
-The server keeps no timer of its own, so a restart does not reset the
-count.
+`lead_demand` is `needed`, with no lead lease or reservation held and no capable
+client alive, it raises an alert once that has lasted the threshold.
+`lead_demand` is read as an in-memory admin, without `research_inbox`,
+`ready_aged_minutes` or `finished_experiments`, so research flags, aged ready
+tasks and returned experiments do not count. The threshold counts from the
+latest of: the oldest reason's `since`, the last moment a capable client was
+alive (its `last_seen` plus 5 minutes), and the last lead session's end
+(`last_end`). The server keeps no timer of its own, so a restart does not reset
+the count.
 
 An alert is a row in `lead_alerts`, at most one open per project, with a
 text such as "no client can lead AB: needs os:macos; capable clients: none
@@ -9075,6 +9117,8 @@ repo = "/Users/me/src/autobahn"
 command = ["claude"]               # interactive CLI, argv, no shell
 enabled = true
 research_inbox = false
+ready_aged = false                 # count ready tasks untouched this long
+ready_aged_minutes = 45            # as demand (AB-3694)
 start_after_minutes = 10
 min_gap_minutes = 30
 max_sessions_per_day = 6
@@ -9121,7 +9165,9 @@ project unless `allow_unsandboxed_workers` is true. After a clean suspend
 only reasons whose `since` is at or after that session's launch count
 (AB-3981): the lead is presumed to have handled what it was launched for,
 not a reason that arose while it ran, which can arrive between its last
-demand check and its suspend and go unseen. `ready_dispatch` is the
+demand check and its suspend and go unseen; `ready_aged` is one of
+these, as its `since` is the task's crossing of the threshold, which no
+lead's handoff moves. `ready_dispatch` is the
 exception: it counts only if its `since` is at or after the session's
 end, because the server dates it from the newest handoff doc version and
 every lead's doc lists a still-waiting task again. When the server reports
@@ -16412,7 +16458,7 @@ The app:
 | `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked), after an Inbox column of the open proposed tasks (left out of backlog), with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. The Inbox column shows only with neither `?ws=` nor `?state=`; its "+N more" links to `?proposed=true`, which shows the Inbox column alone with up to 500 cards; `?proposed=false` leaves it out. The links that clear `?ws=` or `?state=`, and a column's "+N more", keep a known `?proposed=`. Recent activity leaves out events of proposed tasks. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. Below the board and the legend, a usage section for the period (`?days=`, default 30; the period links keep a known `?ws=`, `?state=` and `?proposed=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the board's columns and cards with each workstream's palette index, the legend, the usage `Report`, the heatmaps, the period links, the recent events and the docs, and `lead`, the project's lead row as on `/inbox`, shown above the board under "Lead"). `workstream_colors` stays in Rust. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." Served by the Svelte app (`web/src/pages/About.svelte`); the server renders the markdown and the page inserts it with `{@html}`. |
 | `/inbox/token` | Keeps an answer token in this browser's `localStorage` (key `autobahn-answer-token`) after checking it with `GET /api/me`, or forgets it. Sends nothing else. With web sign-in configured (AB-3948) the paste form is hidden and a stored token is deleted: the page says who is signed in with a sign-out button, or links to `GET /api/oidc/login`. Served by the Svelte app (`web/src/pages/InboxToken.svelte`). |
-| `/inbox` | First a "Questions" section: one card per open owner question, newest first, with the task reference (linked) and title, who asked and when, the question, the context folded, each option as a radio button with its label and detail, the recommendation marked, an "Other" choice and note box when the question allows it, and an Answer button. The button posts to `POST /api/questions/{id}/answer` through the bearer layer — with web sign-in configured (AB-3948), with the session cookie and no Authorization header (signed out, the card says to sign in, and a 401 says the session ended with a sign-in link that opens in a new tab, keeping the choice and note), otherwise with the answer token from `/inbox/token` as `Authorization: Bearer`; the page shows the server's refusal if any. With web sign-in configured the section says who is signed in with a sign-out button, or links to the sign-in, and the page deletes any answer token stored in the browser, on load and on sign-out. Below, "Unstructured": open tasks labelled `needs-owner` with no open question, linked. Then a "Leads" section (AB-2543), one row per active project, and per inactive project with a lease or demand: the unscoped lead lease (holder, session, client, claimed, renewed (the expiry less the lease length), expires in), or a lease past its expiry not yet swept, shown as expired and not held; otherwise how the last session ended (released cleanly, or died: its lease expired); and the project's `lead_demand` reasons counted by kind ("2 reviews, 1 answered question") with the oldest's age. Rows are ordered: projects that need a lead (demand, no live lease, and `lead.enabled` true) first, highlighted, oldest demand first; then held leases; then expired leases without demand; then projects with no live lease whose demand `lead.enabled = false` suppresses, shown as "Off: lead.enabled = false"; then the rest, dim; by key within a group. The rows come from `Service::lead_demand`, called as the UI's viewer with no `client`, `research_inbox` or `finished_experiments`, so `research_flag` and `experiment_returned` never show. Then proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
+| `/inbox` | First a "Questions" section: one card per open owner question, newest first, with the task reference (linked) and title, who asked and when, the question, the context folded, each option as a radio button with its label and detail, the recommendation marked, an "Other" choice and note box when the question allows it, and an Answer button. The button posts to `POST /api/questions/{id}/answer` through the bearer layer — with web sign-in configured (AB-3948), with the session cookie and no Authorization header (signed out, the card says to sign in, and a 401 says the session ended with a sign-in link that opens in a new tab, keeping the choice and note), otherwise with the answer token from `/inbox/token` as `Authorization: Bearer`; the page shows the server's refusal if any. With web sign-in configured the section says who is signed in with a sign-out button, or links to the sign-in, and the page deletes any answer token stored in the browser, on load and on sign-out. Below, "Unstructured": open tasks labelled `needs-owner` with no open question, linked. Then a "Leads" section (AB-2543), one row per active project, and per inactive project with a lease or demand: the unscoped lead lease (holder, session, client, claimed, renewed (the expiry less the lease length), expires in), or a lease past its expiry not yet swept, shown as expired and not held; otherwise how the last session ended (released cleanly, or died: its lease expired); and the project's `lead_demand` reasons counted by kind ("2 reviews, 1 answered question") with the oldest's age. Rows are ordered: projects that need a lead (demand, no live lease, and `lead.enabled` true) first, highlighted, oldest demand first; then held leases; then expired leases without demand; then projects with no live lease whose demand `lead.enabled = false` suppresses, shown as "Off: lead.enabled = false"; then the rest, dim; by key within a group. The rows come from `Service::lead_demand`, called as the UI's viewer with no `client`, `research_inbox`, `ready_aged_minutes` or `finished_experiments`, so `research_flag`, `ready_aged` and `experiment_returned` never show. Then proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
 | `/t/{KEY-N}` | Body, acceptance, the task's owner questions (each with its state, options, recommendation, answer, application or withdrawal, and a link to the inbox card while open), handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with an attempt group has an "Attempt group" section: the group's base and state, each slot with its worker, model, attempt, verdict and branch, and the selection with its tiers once made. A task without a group is unchanged. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
 | `/d/{KEY}/{path}` | One project doc, rendered. Served by the Svelte app (`web/src/pages/Doc.svelte`) like the about page. |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most, leaving out events of proposed tasks (open or declined) before that limit. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |

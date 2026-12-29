@@ -73,7 +73,11 @@ at zero.
   subject. The gap that remains: a listed task that becomes dispatchable
   while the lead runs, or before its release, is filtered. The next lead
   launched for another reason dispatches it, or a later update to the task
-  counts as new; nothing else does until AB-3694.
+  counts as new. AB-3694 closes the gap for a project with
+  `ready_aged = true` in client.toml: the task counts through `ready_aged`,
+  dated from its crossing of the threshold and filtered by the launch, so
+  one that crosses while a lead runs starts the next lead; without the
+  opt-in the gap stays.
 - **The filtered-demand line goes through the round's `did` lines**, like
   the other classification messages, so `run_every` logs it and the
   existing tests can assert on it; a separate `tracing` call would need a

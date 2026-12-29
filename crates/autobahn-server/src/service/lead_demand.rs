@@ -17,6 +17,13 @@
 //! - `ready_dispatch`: the newest lead handoff doc's "Next dispatches"
 //!   section names a task that is `ready`, not proposed, held by no one and
 //!   in no running attempt group.
+//! - `ready_aged`: a task that is `ready`, not proposed, held by no one and in
+//!   no running attempt group, not labelled `needs-owner`, last updated at
+//!   least the caller's `ready_aged_minutes` ago; a task also named in "Next
+//!   dispatches" is reported under both kinds; only when the caller passes that
+//!   threshold (AB-3694). Work filed outside a lead session is otherwise never
+//!   demand, and an unattended lead's "Next dispatches" cannot name work filed
+//!   after it suspended.
 //! - `research_flag`: an open research flag, only when the caller asks with
 //!   `research_inbox`.
 //! - `owner_answered`: an owner question (`ask_owner`) that is answered and
@@ -31,7 +38,8 @@
 //!
 //! Not reasons: running jobs (they come back as `review` or
 //! `group_decision`), other blocked tasks, open owner questions, and ready
-//! tasks not named in "Next dispatches" (adopted Q3 (a)).
+//! tasks not named in "Next dispatches" (adopted Q3 (a)) unless the caller
+//! passes `ready_aged_minutes`.
 //!
 //! With `client`, the call moves that client's `last_seen` (when a token
 //! of the person who registered it calls) and returns `capable` and
@@ -53,6 +61,7 @@ use sqlx::SqliteConnection;
 use super::clients::{Capability, capability, lead_settings};
 use super::leads::{LeadEnd, LeadLease, LeadRelease, normalize_client};
 use super::projects::ProjectRef;
+use super::questions::NEEDS_OWNER_LABEL;
 use super::questions::OwnerQuestion;
 use super::{OPEN_FLAG, Service};
 use crate::error::{Error, Result};
@@ -61,10 +70,11 @@ use autobahn_types::experiment::{is_experiment_id, parked_experiments};
 use autobahn_types::markdown::section;
 
 /// The reason kinds, in the order `lead_demand` returns them.
-pub const LEAD_DEMAND_KINDS: [&str; 6] = [
+pub const LEAD_DEMAND_KINDS: [&str; 7] = [
     "review",
     "group_decision",
     "ready_dispatch",
+    "ready_aged",
     "research_flag",
     "owner_answered",
     "experiment_returned",
@@ -76,6 +86,9 @@ pub const MAX_FINISHED_EXPERIMENTS: usize = 1000;
 /// The headings a lead handoff's dispatch list goes under: the lead-suspend
 /// skill's, and the shorter form of older handoffs.
 const NEXT_DISPATCHES: [&str; 2] = ["Next dispatches, in order", "Next dispatches"];
+
+/// Largest `ready_aged_minutes`: 30 days.
+pub const MAX_READY_AGED_MINUTES: u32 = 30 * 24 * 60;
 
 /// Most task references read from one "Next dispatches" section.
 const MAX_NAMED_TASKS: usize = 100;
@@ -91,6 +104,13 @@ pub struct LeadDemandQuery {
     /// `research_inbox = true` in client.toml's `[leads.projects]`.
     #[serde(default)]
     pub research_inbox: bool,
+    /// Count a ready task (not proposed, held by no one, in no running
+    /// attempt group) last updated at least this many minutes ago as
+    /// demand (`ready_aged`): the project opts in with `ready_aged = true`
+    /// in client.toml's `[leads.projects]`. 1 to 43200; absent, no such
+    /// reason.
+    #[serde(default)]
+    pub ready_aged_minutes: Option<u32>,
     /// SystemsLab experiments the caller has seen finish, for
     /// `experiment_returned`. The server cannot read SystemsLab itself.
     #[serde(default)]
@@ -109,7 +129,7 @@ pub struct FinishedExperiment {
 /// One reason a project needs a lead.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct DemandReason {
-    /// review, group_decision, ready_dispatch, research_flag,
+    /// review, group_decision, ready_dispatch, ready_aged, research_flag,
     /// owner_answered or experiment_returned.
     pub kind: String,
     /// Task reference such as "AB-12".
@@ -321,6 +341,14 @@ impl Service {
     ) -> Result<LeadDemand> {
         let client = normalize_client(q.client.as_deref())?;
         let finished = finished_map(&q.finished_experiments)?;
+        if let Some(m) = q
+            .ready_aged_minutes
+            .filter(|m| !(1..=MAX_READY_AGED_MINUTES).contains(m))
+        {
+            return Err(Error::Invalid(format!(
+                "ready_aged_minutes must be 1 to {MAX_READY_AGED_MINUTES}, not {m}"
+            )));
+        }
         let p = self.resolve_project(actor, project).await?;
         if let Some(c) = &client {
             self.touch_client(actor, c).await?;
@@ -409,6 +437,33 @@ impl Service {
                 });
             }
             conn = self.pool.acquire().await?;
+        }
+
+        // A task named in Next dispatches is reported under both kinds: the
+        // client filters ready_dispatch against a clean end and ready_aged
+        // against the ended lead's launch, so dropping either would lose a
+        // launch. A task labelled needs-owner waits on the owner, not a lead.
+        if let Some(m) = q.ready_aged_minutes {
+            let age = i64::from(m) * 60_000;
+            let sql = format!(
+                "SELECT {REF} AS task, NULL AS group_id, t.updated_at + ?3 AS since, \
+                 NULL AS body FROM tasks t JOIN projects p ON p.id = t.project_id \
+                 WHERE t.project_id = ?1 AND t.state = 'ready' AND t.proposed = 0 \
+                 AND {UNHELD} AND t.updated_at + ?3 <= ?2 \
+                 AND NOT EXISTS (SELECT 1 FROM task_labels l WHERE l.task_id = t.id \
+                     AND l.label = '{NEEDS_OWNER_LABEL}') \
+                 AND NOT EXISTS (SELECT 1 FROM attempt_groups g WHERE g.task_id = t.id \
+                     AND g.state IN ('open', 'abandoning'))"
+            );
+            let rows: Vec<TaskRow> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+                .bind(&p.id)
+                .bind(now)
+                .bind(age)
+                .fetch_all(&mut *conn)
+                .await?;
+            for r in rows {
+                reasons.push(reason("ready_aged", r));
+            }
         }
 
         if q.research_inbox {

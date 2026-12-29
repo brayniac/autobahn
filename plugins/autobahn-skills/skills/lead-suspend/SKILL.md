@@ -239,6 +239,12 @@ question id or "not asked". Carry the previous doc's rows forward while the
 task is still gated or undecided.
 | Task | Gate | Checked |
 
+## Ready-aged
+Unattended, in a project with `ready_aged = true` (lead-resume's
+`references/unattended.md`, "Ready-aged tasks"): each `ready_aged` task,
+with what this session did (dispatched, asked, moved to `backlog`) and why.
+| Task | Done | Why |
+
 ## Next dispatches, in order
 1. TASK to worker (or group `workers` in alternating order): why it is next;
    what it waits on. Include each task the grooming pass promoted to

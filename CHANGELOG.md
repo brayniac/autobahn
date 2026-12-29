@@ -108,6 +108,24 @@ package when that version is new.
   refusal left the genuine stop gone and the next attended pass retried
   instead of stopping. The repeat now clears the stop in `start_slot`,
   after its scope check, as `dispatch(task, group)` has since AB-3659.
+- Ready work filed outside a lead session can wake a lead (AB-3694).
+  `lead_demand` takes `ready_aged_minutes` (1 to 43200) and then returns a
+  `ready_aged` reason for each task that is ready, not proposed, held by no
+  one, in no running attempt group and not labelled `needs-owner`,
+  untouched for that long; `since` is when it crossed. A task also named
+  in the lead handoff's Next dispatches is reported under both kinds. A
+  project opts in with `ready_aged = true` in client.toml's
+  `[leads.projects.<KEY>]`, with `ready_aged_minutes` defaulting to 45; a
+  value outside 1 to 43200 is refused when client.toml is loaded. A task
+  that crosses the threshold while a lead runs starts one more lead after
+  that lead's clean end; one a lead was started for and left is not demand
+  again until it is updated. A client.toml with either key is refused by
+  older clients; an older server ignores the parameter and returns no such
+  reason. autobahn-skills goes to 0.4.27: in an opted-in project an
+  unattended lead may dispatch an aged ready task its triage finds fit,
+  although no handoff names it, and otherwise asks the owner or moves the
+  task to `backlog`, saying in its handoff ("Ready-aged") what it did with
+  each.
 - autobahn-client: a job's supervisor no longer reads another actor's
   unrelated event on the claimed task — a lead's `log_progress` or an
   `owner_answer_applied` — as a lease loss (AB-3841). On the first
