@@ -148,8 +148,15 @@ pub trait LeadServer {
     /// Whether `record_lead_usage` recorded anything for `session`
     /// (`lead_usage_mark` has a mark).
     async fn usage_recorded(&self, project: &str, session: &str) -> Result<bool>;
-    /// Record a dead session's usage from its transcript.
-    async fn record_usage(&self, project: &str, session: &str) -> Result<()>;
+    /// Record a dead session's usage from its transcript, in `profile` (the
+    /// `CLAUDE_CONFIG_DIR` it ran under, AB-3041) or else the service's
+    /// own.
+    async fn record_usage(
+        &self,
+        project: &str,
+        session: &str,
+        profile: Option<&std::path::Path>,
+    ) -> Result<()>;
     async fn register(&self, r: &Registration) -> Result<()>;
     /// The open task titled `title` in `project`, else a new one, blocked
     /// and labelled needs-owner. Returns its reference.
@@ -233,10 +240,14 @@ impl LeadServer for TrackerServer {
         Ok(!v["mark"].is_null())
     }
 
-    async fn record_usage(&self, project: &str, session: &str) -> Result<()> {
-        let profile = self
-            .profile
-            .as_ref()
+    async fn record_usage(
+        &self,
+        project: &str,
+        session: &str,
+        profile: Option<&std::path::Path>,
+    ) -> Result<()> {
+        let profile = profile
+            .or(self.profile.as_deref())
             .context("no Claude Code profile (CLAUDE_CONFIG_DIR or HOME) to read from")?;
         self.client
             .record_lead_usage(profile, project, session)

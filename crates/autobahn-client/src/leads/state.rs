@@ -58,6 +58,11 @@ pub struct Current {
     /// record of a launch names the pool and the reason.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription_reason: Option<String>,
+    /// The `CLAUDE_CONFIG_DIR` the launch set (the chosen subscription's
+    /// profile, AB-3041, else the service's own), where the session's
+    /// transcript is. `None`: the launch set none, so the CLI's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<PathBuf>,
     /// The lead's own claim converted the launch reservation into the lease.
     #[serde(default)]
     pub converted: bool,
@@ -137,6 +142,10 @@ pub struct Deaths {
     /// [`MAX_DEATHS`]: super::decide::MAX_DEATHS
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub at_prompt: bool,
+    /// The last dead session's `CLAUDE_CONFIG_DIR` (AB-3041), so the owner
+    /// question names the login the prompt is to be answered in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,6 +347,7 @@ mod tests {
             client: "c".into(),
             subscription: Some("anthropic".into()),
             subscription_reason: Some("the only pool".into()),
+            profile: None,
             converted: false,
             wind_down: None,
             exit_sent_ms: None,

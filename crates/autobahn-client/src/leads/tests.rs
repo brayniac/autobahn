@@ -68,8 +68,16 @@ impl LeadServer for &FakeServer {
     async fn usage_recorded(&self, _p: &str, _s: &str) -> Result<bool> {
         Ok(*self.usage.lock().unwrap())
     }
-    async fn record_usage(&self, project: &str, session: &str) -> Result<()> {
+    async fn record_usage(
+        &self,
+        project: &str,
+        session: &str,
+        profile: Option<&std::path::Path>,
+    ) -> Result<()> {
         self.log(format!("record_usage {project} {session}"));
+        if let Some(p) = profile {
+            self.log(format!("record_usage_profile {session} {}", p.display()));
+        }
         Ok(())
     }
     async fn register(&self, r: &Registration) -> Result<()> {
@@ -86,6 +94,7 @@ impl LeadServer for &FakeServer {
     }
     async fn ask_owner(&self, task: &str, q: &OwnerQuestion, _c: &str) -> Result<String> {
         self.log(format!("ask_owner {task} {}", q.recommendation));
+        self.log(format!("question_text {task} {}", q.question));
         Ok(format!("{task}#q1"))
     }
     async fn apply_answer(&self, id: &str, note: &str, _c: &str) -> Result<()> {
@@ -1872,6 +1881,145 @@ async fn expired_credentials_block_the_launch_with_one_owner_task_and_no_death()
         !read_notices(w.tmp.path())
             .iter()
             .any(|n| n.kind.starts_with("credentials"))
+    );
+}
+
+/// Two claude subscriptions whose profiles are `a` and `b` under the
+/// login's temporary directory, for the routed preflight (AB-3041).
+fn two_profiles(login: &Login, b: &Path) -> (PathBuf, Config) {
+    let a = login._tmp.path().join("a");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(b).unwrap();
+    let c = cfg(&format!(
+        "[leads]\nenabled = true\nsubscriptions = [\"a\", \"b\"]\n\
+         [leads.projects.AB]\nrepo = {:?}\n\
+         [subscriptions.a]\nprofile = {:?}\n[subscriptions.b]\nprofile = {:?}\n",
+        login.repo.to_str().unwrap(),
+        a.to_str().unwrap(),
+        b.to_str().unwrap()
+    ));
+    (a, c)
+}
+
+/// A login file in `profile` whose refresh token expires at `at`.
+fn login_in(profile: &Path, at: i64) {
+    std::fs::write(
+        profile.join(".credentials.json"),
+        serde_json::json!({"claudeAiOauth": {
+            "accessToken": "a", "expiresAt": at,
+            "refreshToken": "r", "refreshTokenExpiresAt": at,
+        }})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+/// AB-3041: the routed preflight checks the chosen subscription's own
+/// login, in its own profile, even when that profile is the service's
+/// own `CLAUDE_CONFIG_DIR` — not the primary's credentials file. The
+/// primary's missing login is named in the notice and the owner task, and
+/// stops only the launches routed to it.
+#[tokio::test]
+async fn the_routed_preflight_checks_the_chosen_login_in_the_services_own_profile() {
+    let w = World::new();
+    let login = Login::new();
+    let b = login.profile().to_path_buf();
+    let (_a, c) = two_profiles(&login, &b);
+    login_in(&b, T0 + 30 * DAY);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let usages = serve_usages(&mut lp);
+    set_sub_usage(&usages, "a", 10.0, Some(w.clock.now() + WEEK / 2));
+    set_sub_usage(&usages, "b", 10.0, Some(w.clock.now() + WEEK / 4));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+    let env = launch_env_of(&w);
+    assert_eq!(env["AUTOBAHN_LEAD_SUBSCRIPTION"], "b");
+    assert_eq!(env["CLAUDE_CONFIG_DIR"], b.display().to_string());
+    let n = read_notices(w.tmp.path());
+    assert!(
+        n.iter().any(|n| n.kind == "credentials"
+            && n.message.contains("under an expired login")
+            && n.message.contains("subscription a's login")),
+        "{n:?}"
+    );
+    assert!(
+        w.server
+            .called("owner_task AB automatic leads on box: the lead login of subscription a needs signing in"),
+        "{:?}",
+        w.server.calls()
+    );
+}
+
+/// AB-3041: the ordinary routed case — the chosen profile differs from
+/// the service's, which has no login at all: the launch is checked and
+/// seeded in the chosen profile and runs there.
+#[tokio::test]
+async fn the_routed_preflight_checks_and_seeds_the_chosen_profile() {
+    let w = World::new();
+    let login = Login::new();
+    let b = login._tmp.path().join("b");
+    let (a, c) = two_profiles(&login, &b);
+    login_in(&a, T0 + 30 * DAY);
+    login_in(&b, T0 + 30 * DAY);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let usages = serve_usages(&mut lp);
+    set_sub_usage(&usages, "a", 10.0, Some(w.clock.now() + WEEK / 2));
+    set_sub_usage(&usages, "b", 10.0, Some(w.clock.now() + WEEK / 4));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+    assert_eq!(
+        launch_env_of(&w)["CLAUDE_CONFIG_DIR"],
+        b.display().to_string()
+    );
+    // Seeded in b's profile, not the service's.
+    assert!(b.join(".claude.json").is_file());
+    assert!(!login.profile().join(".claude.json").exists());
+    assert!(
+        !read_notices(w.tmp.path())
+            .iter()
+            .any(|n| n.kind.starts_with("credentials")),
+    );
+}
+
+/// AB-3041: a routed lead that dies has its usage recorded from its own
+/// profile, and a prompt it stopped at is to be answered in that login.
+#[tokio::test]
+async fn a_dead_routed_lead_is_read_and_asked_about_in_its_own_profile() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let usages = serve_usages(&mut lp);
+    let c = cfg(TWO_SUBS);
+    set_sub_usage(&usages, "a", 10.0, Some(w.clock.now() + WEEK / 2));
+    set_sub_usage(&usages, "b", 10.0, Some(w.clock.now() + WEEK / 4));
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    let cur = w.pd("AB").current().unwrap();
+    assert_eq!(cur.profile.as_deref(), Some(Path::new("/profiles/b")));
+    w.mux.with("AB", |p| p.screen = CHROME_DIALOG.into());
+    w.clock.advance(3 * MIN);
+    lp.round(&c).await;
+    assert!(
+        w.server
+            .called(&format!("record_usage_profile {} /profiles/b", cur.session)),
+        "{:?}",
+        w.server.calls()
+    );
+    lp.round(&c).await;
+    assert!(
+        w.server.calls().iter().any(|l| l.starts_with("question_text")
+            && l.contains("CLAUDE_CONFIG_DIR=/profiles/b")),
+        "{:?}",
+        w.server.calls()
     );
 }
 
