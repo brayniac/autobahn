@@ -1,10 +1,11 @@
 ---
-status: open
+status: shipped
 opened: 2026-12-29
 updated: 2026-12-29
 task: AB-4027
 branch: task/ab-4027
 prs: []
+commits: [e07b0e7]
 ---
 # One failed judge request out of thousands must not fail the daily run
 
@@ -77,6 +78,13 @@ the one failure, logged hours before the end).
   marker (`Truncated`) in `parse_reply`'s error survives rewording.
 
 ## Result
+
+Shipped in commit e07b0e7 (an integration test's summary-format assertion
+updated in a follow-up commit on the same branch).
+`cargo test --locked -p researcher` and
+`cargo clippy --locked --workspace --all-targets -- -D warnings` pass
+(2026-12-29; three timing-sensitive write.rs tests flaked once under
+parallel load on a shared builder and pass alone and on rerun).
 
 `match judge` retries a cut-off or transient failure once within the run,
 exits 0 when at most 5 pairs and at most 0.1% of attempted pairs still

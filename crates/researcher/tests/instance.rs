@@ -329,7 +329,9 @@ fn match_judge_reads_profile_categories_from_the_config() {
         assert_eq!(warned, !setting.is_empty(), "{setting:?}");
         let out = stdout(&o);
         assert!(
-            out.starts_with(&format!("judged {judged}: ")),
+            out.starts_with(&format!(
+                "judge summary: {judged} attempted, {judged} judged "
+            )),
             "{setting:?}: {out}"
         );
     }
