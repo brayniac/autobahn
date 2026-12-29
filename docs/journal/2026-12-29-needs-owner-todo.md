@@ -72,7 +72,8 @@ label contract explicit in the lead skills.
   sentence and point there
   (`the_skills_state_the_needs_owner_contract` in
   `crates/autobahn-client/tests/skill.rs` checks the pointers and the
-  reference's text). A dated reminder takes no label: `blocked` with
+  reference's text; autobahn-skills 0.4.28 in both plugin.json files). A
+  dated reminder takes no label: `blocked` with
   `blocked_on: "external"` (AB-3697, migration 0032) and the date in the
   body. Delegate step 4's contradiction ("leave it ready or in backlog
   with the label" beside "loses the label") is gone with the paragraph.

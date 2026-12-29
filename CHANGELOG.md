@@ -39,7 +39,8 @@ package when that version is new.
   is `ask_owner` with `kind: "action"`, never the label alone; applying an
   answer that leaves the owner work asks the action first; a dated
   reminder takes no label and goes `blocked` on `external`; a labelled
-  task with no open question is converted on sight.
+  task with no open question is converted on sight. autobahn-skills goes
+  to 0.4.28.
   Migration 0033 adds `owner_questions.kind` with a `decision` default.
   To go back, stop the service, then run on the database as root with
   sqlite3 and install the previous version:
