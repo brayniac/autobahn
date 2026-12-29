@@ -75,7 +75,7 @@ implementation task needs no further design.
   `docs/web-ui-redesign.md` §5.
 - **Defer the project page's body to AB-3996** (`docs/pipeline.md`,
   merged in #310): the owner chose its stage view as the default project
-  page (answers on branch `task/ab-4044`, section 10); this redesign
+  page (AB-4044 records the answers in section 10); this redesign
   specifies the language it lands in and compresses what surrounds it.
   Every count link here targets the board, so the redesign asks AB-4045
   for one rule: `?state=` or `?proposed=` with no `?view=` renders the

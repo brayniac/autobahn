@@ -15,8 +15,8 @@ answering, which already exists.
 ## Alignment
 
 **AB-3996 (`docs/pipeline.md`, merged in #310).** The owner answered its
-questions on 2026-12-29 (the answers are folded into `docs/pipeline.md`
-section 10 on branch `task/ab-4044`): the stage view is the default
+questions on 2026-12-29 (AB-4044 folds the answers into `docs/pipeline.md`
+section 10): the stage view is the default
 project page, the board stays one click away under `?view=board`, and the
 stage names are the state names (inbox, backlog, research, ready,
 development, measuring, review, merge, needs-you, blocked, done,
@@ -31,7 +31,9 @@ targets the board: **a `/p/{key}` URL with `?state=` or `?proposed=` and no
 default only for a URL with neither. So `/p/NOVA?state=review` keeps
 listing the review tasks after the stage view becomes the default, and an
 explicit `?view=pipeline` with `?state=` is the board's unknown-filter case
-(an empty view with a note). AB-4045's router tests should pin both.
+(an empty view with a note). AB-4045's router tests should pin both. `?ws=`
+alone does not select the board, so a link or form that filters the board by
+workstream carries `view=board` itself (§4.2 items 2 and 5).
 
 **AB-3986 (owner to-dos vs questions; in flight on `task/ab-3986`).** It
 replaces the inbox's "Unstructured" section with "Waiting on you" (one
@@ -63,7 +65,7 @@ is rows: scannable, first-fact-first, with the action attached to the row.
 | `/p/{key}/about`, `/d/...` | Read this document | Meta-line age only (§4.8) |
 | `/inbox/token` | How does this browser answer? | Per sign-in mode: state, then the form, then how-to (§4.3) |
 | `/research*` | What did the researcher find? | Already the house pattern; two nits, not filed (§4.9) |
-| `/api/oidc/login`, `/api/oidc/callback`, `/api/logout` | (not pages) | Sign-in redirects and logout (AB-3948, #316), routed only with `serve --config`; unchanged |
+| `/api/oidc/login`, `/api/oidc/callback`, `/api/logout` | (sign-in steps) | Sign-in, its result page and logout (AB-3948, #316), routed only with `serve --config`; unchanged |
 
 The JSON twins (`/overview.json`, `/inbox.json`, `/activity.json`,
 `/usage.json`, `/heatmaps.json`, `/p/{key}/usage.json`,
@@ -207,9 +209,11 @@ muted customer · status · repo line — stays as it is):
 2. **Board filter row** over the board (shown under `?view=board`, and on
    the board URLs of the Alignment rule): an L7 form with a workstream
    select (`ws`) and a state select (`state`: the five board columns),
-   submitting as GET, with a `Clear` link. Proposals are not a form field:
-   an `Inbox only` link beside the form goes to `?proposed=true` alone, so
-   the form cannot submit `?proposed=true` with `ws` or `state`.
+   submitting as GET with a hidden `view=board`, so that a workstream alone
+   stays on the board, and a `Clear` link to `?view=board`. Proposals are
+   not a form field: an `Inbox only` link beside the form goes to
+   `?proposed=true` alone, so the form cannot submit `?proposed=true` with
+   `ws` or `state`.
 3. **Combinations the board cannot show** get a note, per L7. Today
    `?proposed=true` with `?ws=` or `?state=` renders no columns and no
    note (`src/web/mod.rs`, the `inbox_only` and `show_inbox` checks): the
@@ -224,9 +228,10 @@ muted customer · status · repo line — stays as it is):
    is said once in the column header ("proposed by dana/scout") when every
    card shares the creator.
 5. **Workstreams**: the table stays (it is already L2). Its Open count
-   links to `?ws=slug` (L4: the board under a workstream filter lists
-   exactly its open tasks); its Done count stays text, because the board
-   has no Done column and `?ws=slug&state=done` is the unknown-state note.
+   links to `?view=board&ws=slug` (L4: the board under a workstream filter
+   lists exactly its open tasks); its Done count stays text, because the
+   board has no Done column and `?ws=slug&state=done` is the unknown-state
+   note.
 6. **Usage**: one line — `Spend 30 d: $153.70 · 41 attempts · 3 reviews ·
    6 lead windows` — linking to `/usage?project=KEY`. Everything else
    (chart, three tables, heatmaps, notes) leaves the page; it is all on
@@ -262,10 +267,15 @@ was revoked) keeps QuestionCard's present error handling.
 1. **Questions** — QuestionCards as today, minus the intro paragraph
    ("Owner questions from leads, newest first." and its token sentence),
    with the state line of the table above the first card. The card keeps
-   its present form (it is the one good action affordance in the UI).
+   its present form (it is the one good action affordance in the UI). With
+   no question but an open action, the state line stands above "Waiting on
+   you" instead.
 2. **Waiting on you** (AB-3986's replacement for Unstructured) — that
    change owns the rendering, its intro and its needs-conversion line;
-   this document only reserves the slot after Questions.
+   this document reserves the slot after Questions. One thing is added to
+   it: an action is answered through the same endpoint, so in the two
+   modes where the table disables the answer forms, the row's buttons are
+   disabled too (`ActionRow` takes a disabled flag).
 3. **Problems** — Alerts and Failed notifications merge into one
    conditional section ("Problems"), absent when both are empty (L8).
    Alert rows keep their text (it is already actionable) and lose the
@@ -403,17 +413,19 @@ page" notice links to page 1. Not filed as a task.
   session (AB-3948). More writes mean auth, CSRF and audit decisions out
   of scope for a presentation redesign. Q3 asks the owner whether
   accept/decline is wanted; until then the affordance is the one-line
-  instruction (§4.3).
+  instruction (§4.3). Reopen when the owner answers Q3 with `buttons`.
 - **Client-side tables (sort/filter in JS).** Sorting/filtering stays in
   the URL (L7) so views are shareable and the server stays the one source
   of ordering. Reopen for a table that demonstrably needs re-sorting
   in-page (none found).
 - **Removing the board in favour of the stage view.** `docs/pipeline.md`
   section 7 keeps the board for operators, and the owner's answer keeps it
-  one click away; this proposal styles it, not replaces it.
+  one click away; this proposal styles it, not replaces it. Reopen if the
+  owner stops using the board once the stage view is the default.
 - **Per-page custom CSS beyond theme.css.** The theme's tokens cover
   everything in §4; new classes (`.method`, `.meta`) are shared rules in
-  theme.css, keeping the no-hex-outside-theme test meaningful.
+  theme.css, keeping the no-hex-outside-theme test meaningful. Reopen for
+  a page that needs a rule no other page could share.
 - **A project filter on `/inbox`.** The inbox is the fleet's owner queue
   and is short once leads leave it; the overview's "Needs you" reason
   links to it unfiltered. Reopen if the owner runs enough projects that
@@ -484,17 +496,22 @@ entry and either a journal entry or a `Journal: not needed` line per
   activation table or method paragraph remains on `/`; the overview JSON
   gains `inbox` per row; vitest pins every href and the zero-as-text case.
 - **W3: inbox = owner queue; `/inbox/token` per mode; `/leads` page.**
-  §4.3 items 1 and 3-6, §4.4. Depends on AB-3986 having merged (it owns
-  the slot of §4.3 item 2). Acceptance: the inbox shows no fixed prose
+  §4.3 items 1 and 3-6, the disabled flag of item 2, and §4.4. Depends on
+  AB-3986 having merged (it owns the slot of §4.3 item 2). The `/leads`
+  part (§4.4) needs Q1 answered `move-leads`; the rest does not wait for
+  it. With `badges-only`, build no `/leads` page or nav entry: the Leads
+  section stays on the inbox, one row per project with its state badge,
+  L5 age and no intro. Acceptance: the inbox shows no fixed prose
   except the one accept/decline line, the state lines of §4.3's table,
   and AB-3986's "Waiting on you" intro and needs-conversion line, which
   this task does not change; vitest covers the four rows of §4.3's mode
-  table (line text, link target, forms enabled or disabled), and a
+  table (line text, link target, question forms and action buttons
+  enabled or disabled), and a
   signed-in owner's forms are enabled whatever `localStorage` holds;
   `/inbox/token` renders each mode of §4.3 item 6, with the how-to inside
-  a closed `<details>` in token mode; `/leads` groups by state with L5
-  ages and the nav links it; router tests for `/leads` and `/leads.json`;
-  `inbox.json`'s `leads` field unchanged.
+  a closed `<details>` in token mode; with `move-leads`, `/leads` groups by
+  state with L5 ages and the nav links it, and router tests cover `/leads`
+  and `/leads.json`; `inbox.json`'s `leads` field unchanged.
 - **W4: one event-summary function; humanized task history.** §4.5 item
   4, and the function §4.6 item 1 and §4.2 item 7 render. A server-side
   `fn event_summary(kind, &data) -> String` with a summary for every kind
@@ -542,29 +559,37 @@ entry and either a journal entry or a `Journal: not needed` line per
   tests pin both params.
 - **W7: project page lead line, board filter row, unshowable-combination
   note, Inbox column rows, workstream links.** §4.2 items 1-5. Depends on
-  W3 (`/leads` must exist to link) and AB-4045 (so the filter row sits on
-  the board view, and the Alignment rule holds). Acceptance: the Lead
+  W3 (`/leads` must exist to link), AB-4045 (so the filter row sits on
+  the board view, and the Alignment rule holds) and the answer to Q1. With
+  `badges-only`, the Lead line links to `/inbox` and the Clients table
+  stays on the project page. Acceptance, for `move-leads`: the Lead
   section is one line (alert-styled when a needed lead has no capable
   client) and the Clients table is gone from the page; the filter form
-  round-trips `?ws=` and `?state=`, and `Inbox only` links
-  `?proposed=true` alone; `?proposed=true&ws=X` and
+  round-trips `?ws=` and `?state=`, a workstream alone stays on the board,
+  `Clear` links `?view=board`, and `Inbox only` links `?proposed=true`
+  alone; `?proposed=true&ws=X` and
   `?proposed=true&state=ready` render the note of §4.2 item 3 with its two
   links; Inbox cards are one line with no priority tag; the Workstreams
-  Open count links `?ws=slug` and Done is text; router tests pin the note
-  and the links.
+  Open count links `?view=board&ws=slug` and Done is text; router tests pin
+  the note and the links.
 - **W8: task page meta line + usage one-liner.** §4.5 items 2-3.
   Acceptance: the metadata table is a single meta line with L5 times; the
   Usage section renders the one-line summary with the tables and the note
-  in a closed `<details>`; `tests/web.rs` updated.
+  in a closed `<details>`; `tests/web.rs` pins, on the rendered page, the
+  age of a task created days ago, a live lease as "expires in" and a lapsed
+  one as "expired … ago" (today only the helpers are tested).
 - **W9: document ages.** §4.8 items 1-2 and §4.2 item 8. Acceptance: the
   about and doc pages' meta lines and the project page's Docs `Updated
   by` cells show L5 ages with the instant in `<time datetime>`; the about
   page has no "back to KEY" line; vitest updated.
 
 Dependencies: W4 before W6; W5 and W6 before W2; W3 and AB-4045 before W7;
-W3 after AB-3986. The rest are independent. AB-4045 and pipeline.md task 4
-build in this language (L2/L4/L5 rows, `stage_detail` as the row's
-detail).
+W3 after AB-3986; W7 and W3's `/leads` part after the answer to Q1. The
+rest are independent. AB-4045 and pipeline.md task 4 build in this language
+(L2/L4/L5 rows, `stage_detail` as the row's detail). `docs/pipeline.md`
+also plans usage by stage on the project page (AB-4048), which W5 cuts to
+one line: whichever comes second puts the by-stage figures on
+`/usage?project=KEY`.
 
 | Spec | Task |
 | --- | --- |
@@ -574,7 +599,7 @@ detail).
 | §4.2 item 7 | W6 (summary from W4) |
 | §4.2 item 8 | W9 |
 | §4.3 items 1, 3-6 | W3 |
-| §4.3 item 2 | AB-3986 |
+| §4.3 item 2 | AB-3986 (its disabled flag: W3) |
 | §4.4 | W3 |
 | §4.5 item 1 | W1 |
 | §4.5 items 2-3 | W8 |

@@ -36,8 +36,10 @@ Every judgement below was made against rendered pages, not source alone:
    `/d/{project}/{path}`, `/usage`, and the error page. Each page's `.json`
    twin (and `/heatmaps.json`, `/p/{key}/usage.json`) is its data, read
    with the page. `/api/oidc/login`, `/api/oidc/callback` and `/api/logout`
-   (AB-3948, #316) are routed only with `serve --config` and render no
-   page (two redirects and a logout); the fixture runs without sign-in, so
+   (AB-3948, #316) are routed only with `serve --config`. The callback
+   answers with a small success or failure page, and login with a failure
+   page when the provider cannot be reached; neither was audited. The
+   fixture runs without sign-in, so
    the inbox and token pages were read in token mode, and their sign-in
    modes from `Inbox.svelte` and `InboxToken.svelte`. The askama pages
    (`/t/{ref}`, errors) were read as served HTML; the Svelte pages were
