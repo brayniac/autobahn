@@ -1158,7 +1158,7 @@ client_secret_file = "/x"
 email = "a@example.test"
 actor = "alice"
 "#,
-                "public_origin must not end in '/'",
+                "as a browser sends it",
             ),
             (
                 r#"
