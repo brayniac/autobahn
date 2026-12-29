@@ -469,14 +469,30 @@ model, or an edited profile (summary, problem, implementation, exclusion or
 criteria text; keywords are not in the prompt), gets its own rows and leaves the
 earlier ones in place. A request is retried on a network error, 5xx or 429; a
 reply that does not parse, or that names something not in the profile,
-counts as failed and is not stored. A run stops after 10 consecutive failures
-and prints the last error. `--jobs` (default 1) sets how many requests are in
-flight. If `RESEARCHER_LLM_TOKEN` is set and not blank, each request carries
-its trimmed value as `Authorization: Bearer <token>`, which the inference
-gateway requires; otherwise an instance's `[judge] token_file` supplies
-it. At the start the run logs how many pairs it has to judge,
-and every 100 pairs it logs the pairs attempted (judged or failed), that
-total, pairs per second, and the time left at that rate.
+counts as failed and is not stored. A failed pair is sent once more within
+the run, as a single request: after a reply cut off at `max_tokens` with a
+larger reply budget, and after a request that failed in transit (or kept
+answering 5xx or 429 past its retries) unchanged. A run makes at most 5
+such retries, fewer than the 10 consecutive failures that stop it, so a
+systemic failure (the gateway down) still fails fast. A run stops after 10
+consecutive failures and prints the last error. At the end it prints each
+pair still failed, when there are at most 5, then a summary line with the
+pairs attempted, judged and failed, which is the last line on success; on
+failure the error follows it. It exits 0 when the failed pairs are at most
+5 and at most 0.1% of the pairs attempted, and exits 1 above that, or when
+every pair failed. A failed pair has no verdict, so a later run whose window
+includes the paper tries it again; when the residue is tolerated, the run's
+`runs` row is `ok`, with `done` equal to `total`, and does not show it.
+Because of the share, a run of fewer than 1,000 pairs fails on any failed
+pair. So after a green daily run, a second run that judges only a pair that
+always fails is red; the packaged `researcher-daily-retry.timer` (20:00,
+installed disabled) starts such a second run. `--jobs` (default 1) sets how
+many requests are in flight. If `RESEARCHER_LLM_TOKEN` is set and not blank,
+each request carries its trimmed value as `Authorization: Bearer <token>`,
+which the inference gateway requires; otherwise an instance's
+`[judge] token_file` supplies it. At the start the run logs how many pairs
+it has to judge, and every 100 pairs it logs the pairs attempted (judged or
+failed), that total, pairs per second, and the time left at that rate.
 
 `match eval --labels FILE --model M` compares stored verdicts with labels,
 one `<paper id> <profile> <yes|no>` per line (`#` starts a comment; a pair
@@ -1024,8 +1040,8 @@ frees a connection's claims when it closes, so a judge that exits or is
 killed frees its claims, and a `serve` restart frees every claim. If a
 claims request fails twice, the judge judges that slice without claims,
 logs one warning for the run, and tries claims again at its next slice.
-The judge's last lines report the pairs it found held, the pairs still
-held at the end, and the slices it judged without claims.
+Before the summary line, the judge reports the pairs it found held, the
+pairs still held at the end, and the slices it judged without claims.
 
 `match judge` holds `<db>.judge-lock` for its run: shared with claims,
 exclusive without (`--writes direct`, `RESEARCHER_WRITES=direct`, no `serve`
