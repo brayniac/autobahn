@@ -5,7 +5,7 @@ updated: 2026-12-29
 task: AB-4027
 branch: task/ab-4027
 prs: []
-commits: [e07b0e7]
+commits: [e07b0e7, 92a6980, f4765ae, 3de18a7, 8ac2b3e]
 ---
 # One failed judge request out of thousands must not fail the daily run
 
@@ -74,8 +74,8 @@ the one failure, logged hours before the end).
 - **The run's last line on success is a summary with attempted, judged
   and failed counts** (`JudgeReport::summary`, printed by `match judge` in
   `crates/researcher/src/main.rs` after the write and claims lines and
-  the failed pairs, and before the error on failure), replacing the old "judged N: ..."
-  line, which had no attempted count.
+  the failed pairs, and before the error on failure), replacing the old
+  "judged N: ..." line, which had no attempted count.
 - Judged-pair skipping and claim sharing are unchanged, per the task.
 
 ## Ruled out
@@ -96,7 +96,7 @@ the one failure, logged hours before the end).
 
 Shipped in commit e07b0e7, with an integration test's summary-format
 assertion updated in 92a6980 and review fixes (retry cap 5, single-request
-resend, summary printed last) in a later commit on the same branch.
+resend, summary printed last) in f4765ae, 3de18a7 and 8ac2b3e.
 `cargo test --locked -p researcher` and
 `cargo clippy --locked --workspace --all-targets -- -D warnings` pass
 (2026-12-29; three timing-sensitive write.rs tests flaked once under

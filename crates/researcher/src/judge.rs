@@ -378,8 +378,8 @@ impl Server {
 
     /// One request series of at most `attempts` requests: network errors,
     /// 5xx and 429 are tried again until then; a 4xx or a reply that does
-    /// not parse is an error at once. A failure says how [`Server::judge_pair`] may
-    /// retry it.
+    /// not parse is an error at once. A failure says how
+    /// [`Server::judge_pair`] may retry it.
     fn send(
         &self,
         prompt: &Prompt,
