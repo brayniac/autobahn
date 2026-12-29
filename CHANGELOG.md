@@ -44,6 +44,43 @@ package when that version is new.
   creation, updates, renames and training changes) no longer show on the
   activity page or in an unscoped `catch_up`. Its old key and refs still
   resolve to the destination, and its exact `_MERGED` key still reads it.
+- autobahn-client: automatic lead launches route across several configured
+  subscriptions by reset time (AB-3041). `[leads] subscriptions` lists the
+  pools; each `[subscriptions.<name>]` can set `vendor`, `profile` (the
+  login's config directory, set in the launch env as `CLAUDE_CONFIG_DIR`
+  for claude or `profile_env` for another vendor) and its own AB-3628
+  pacing knobs. A pool with an explicit `vendor` serves only leads of that
+  vendor; one without, and the singular `[leads] subscription`, serve
+  every lead as before. A lead command no configured pool serves is not
+  launched, with a notice naming its vendor. A
+  subscription of a vendor other than claude has no usage reader: it must
+  set `automatic_share` to 1 or 0, and is never read with a Claude login.
+  A launch runs under the subscription whose burn window is open, else the
+  one whose window resets soonest; a spent or unknown one falls through,
+  and with every pool spent nothing launches. Each login is checked in its
+  own profile with its own credentials file, and the credentials notices
+  name it. The choice and its reason are logged and recorded on the lead
+  (`leads check` shows them, with the preflight in that login), and
+  dispatch reads the recorded subscription for the AB-3126 scope check as
+  before; an attended caller is warned for a worker on none of the listed
+  subscriptions.
+- autobahn-client: an Anthropic account's monthly API credit is an optional
+  second pool (AB-3041): `[subscriptions.<name>.api_credit]` with
+  `grant_usd` and `cycle_day` (no API reports either; AB-3275), the
+  required `reserve_usd` (0 allowed), and optionally `admin_key_env` plus
+  `api_key_id` or `workspace_id`, by which the cycle's spend is read from
+  the Admin API cost endpoint, plus the cost the client's own ended
+  credit-backed jobs reported since the reading's `data_refreshed_at`; the
+  reserve covers the 4-24 h data lag and jobs still running. A job whose
+  agent ended on the API's "credit balance is too low" error, or that
+  failed with it, exhausts the credit until the cycle ends; a job that
+  only quoted the text does not. These records are kept in a per-credit
+  ledger in the state directory, so gc's removal of a job directory does
+  not drop them. A `billing = "api"` worker names the pool
+  with `api_credit = "<name>"`, and its dispatch is refused — before the
+  claim, unlike the weekly budget's warning — while the credit is exhausted
+  or unreadable, unless `allow_over_credit = true` on the table; the
+  override is logged and warns on the job.
 - A client-start or service pass no longer leaves a done role job's token
   files and tokens until the next pass when the job's `supervisor.lock` is
   held for a moment. The pass's own earlier steps take that lock, and a child
