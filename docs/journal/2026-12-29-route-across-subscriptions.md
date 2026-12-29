@@ -110,10 +110,10 @@ Anthropic account's monthly API credit, follows the AB-3275 reading
   guard fails closed, unlike the weekly budget's warn-and-proceed
   (AB-2514/AB-3693): API billing past the credit charges real money.
   `credit_jobs` reads the client's records for it: the credit's ledger,
-  and the ended job directories on this machine the ledger lacks, of every
-  worker backed by the same credit (or whose spec names it), each counted
-  whole at its end with the cost its agent reported. A running job is not
-  counted. An unreadable ledger, or the unreadable spec of an ended job of
+  and the ended job directories on this machine that the ledger lacks and
+  whose spec names a credit, for every worker backed by the same credit,
+  each counted whole at its end with the cost its agent reported. A running
+  job is not counted. An unreadable ledger, or the unreadable spec of an ended job of
   a backed worker, refuses the dispatch. `credit_entry_of` and
   `record_credit_job` build and write a job's entry; the job's spec
   records its credit (`Spec.api_credit`, since the worker config in the
@@ -319,6 +319,13 @@ with these changes:
   records (its worker is not known), and so is its cost; the ledger entry
   written when it ended still counts. Unreadable specs of a backed
   worker's ended jobs, and an unreadable ledger, refuse the dispatch.
+- A job dispatched before the upgrade, or before its worker got
+  `api_credit`, has a spec that names no credit. Its cost and its credit
+  error are not in the client's records; its spend counts once the cost
+  endpoint has it.
+- The ledger's file is named after the subscription. Renaming the
+  subscription starts an empty ledger, and what the old one held counts
+  only once the cost endpoint has it; rename the file with it.
 - An idle second login whose access token expired reads as unknown, so
   routing skips it, and since no lead then runs under it, nothing
   refreshes the token: the pool stays skipped until the owner runs

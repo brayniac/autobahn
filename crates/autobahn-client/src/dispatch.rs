@@ -4250,9 +4250,10 @@ pub(crate) fn record_credit_job(
 /// subscription `name` on this machine at or after `since_ms`, for the
 /// API-credit guard (AB-3041; AB-3275, "Measured spend, covering the lag"):
 /// the credit's ledger, which outlives the job directories gc removes, and
-/// any ended job directory of a worker in `workers` (or whose spec names
-/// the credit) that the ledger lacks. A running job has reported no cost
-/// yet and is not counted. An unreadable ledger, or the unreadable spec of
+/// any ended job directory that the ledger lacks and whose spec names a
+/// credit, for a worker in `workers` or for this credit. A job whose spec
+/// names no credit is not counted. A running job has reported no cost yet
+/// and is not counted. An unreadable ledger, or the unreadable spec of
 /// an ended job of a worker in `workers`, is an error, which refuses the
 /// dispatch. A job whose state cannot be read is left out: its worker is
 /// not known (docs/journal/2026-12-29-route-across-subscriptions.md, Known
