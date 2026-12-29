@@ -3683,7 +3683,10 @@ async fn a_launch_holds_the_host_lock_through_the_launch() {
     *w.mux.host_lock_probe.lock().unwrap() = Some(w.tmp.path().to_path_buf());
     let c = cfg(&format!("[host]\nmax_agent_jobs = 4\n{AB}"));
     w.demand("AB", 20 * MIN);
-    lp.round(&c).await;
+    for _ in 0..3 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
     assert!(w.mux.exists("AB"));
     assert_eq!(*w.mux.host_lock_free_at_launch.lock().unwrap(), vec![false]);
 }
@@ -3696,8 +3699,11 @@ async fn without_host_a_round_clears_the_host_notices() {
     let mut lp = w.lp();
     lp.meminfo = fake_meminfo(&w, 4096);
     w.demand("AB", 20 * MIN);
-    lp.round(&cfg(&format!("[host]\nmin_available_mib = 8192\n{AB}")))
-        .await;
+    let gated = cfg(&format!("[host]\nmin_available_mib = 8192\n{AB}"));
+    for _ in 0..3 {
+        lp.round(&gated).await;
+        w.clock.advance(MIN);
+    }
     let host_notice = |w: &World| {
         read_notices(w.tmp.path())
             .into_iter()
@@ -3705,8 +3711,10 @@ async fn without_host_a_round_clears_the_host_notices() {
     };
     assert!(host_notice(&w));
     assert!(!w.mux.exists("AB"));
-    w.clock.advance(MIN);
-    lp.round(&cfg(AB)).await;
+    for _ in 0..3 {
+        lp.round(&cfg(AB)).await;
+        w.clock.advance(MIN);
+    }
     assert!(!host_notice(&w));
     assert!(w.mux.exists("AB"));
 }
