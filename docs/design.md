@@ -3973,9 +3973,9 @@ converted in these steps, in order:
    transcript. One file serves every worker that shares the login.
 2. Each worker's `command` runs `claude` itself, not a wrapper. The Seatbelt
    profile denies `~/.claude*/autobahn-worker-token`, so a wrapper that
-   reads it gets no token; without `CLAUDE_CODE_OAUTH_TOKEN` from
-   `set_env_from_file` the dispatch is refused. Anything else the wrapper
-   exported moves to `set_env`. client.toml must be mode 0600 once a worker
+   reads it gets no token; a sandboxed dispatch is refused unless the
+   worker's environment has `CLAUDE_CODE_OAUTH_TOKEN`, which step 3 sets.
+   Anything else the wrapper exported moves to `set_env`. client.toml must be mode 0600 once a worker
    has `set_env`.
 3. Each worker gets `set_env_from_file` with `CLAUDE_CODE_OAUTH_TOKEN`
    naming the owner's file. Dispatch reads the file outside the sandbox, so
@@ -4024,7 +4024,7 @@ enabled = false
 
 To check it: `list_workers` returns no `warnings` (with one, client.toml
 did not load and the last good config is in use) and shows each worker
-`dispatchable`; a client whose service runs with `[leads] enabled`
+with `dispatchable: true`; a client whose service runs with `[leads] enabled`
 registers the `isolated:<name>` tags at the next round of its leads loop,
 and `list_clients` shows them; in a sandboxed job, `gh auth status` exits
 126 and the job's warnings include `the sandbox refused 1 command(s) from
