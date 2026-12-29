@@ -393,13 +393,7 @@ impl LeadServer for TrackerServer {
     async fn ask_owner(&self, task: &str, q: &OwnerQuestion, client: &str) -> Result<String> {
         let v: Value = self
             .t()
-            .call(
-                "ask_owner",
-                json!({"task": task, "kind": q.kind, "question": q.question,
-                       "context": q.context,
-                       "options": q.options, "recommendation": q.recommendation,
-                       "allow_other": true, "applied_by": "client", "client": client}),
-            )
+            .call("ask_owner", ask_owner_args(task, q, client))
             .await?;
         v["id"]
             .as_str()
@@ -427,9 +421,35 @@ impl LeadServer for TrackerServer {
     }
 }
 
+/// The `ask_owner` arguments for a question this client applies itself.
+fn ask_owner_args(task: &str, q: &OwnerQuestion, client: &str) -> Value {
+    json!({"task": task, "kind": q.kind, "question": q.question,
+           "context": q.context,
+           "options": q.options, "recommendation": q.recommendation,
+           "allow_other": true, "applied_by": "client", "client": client})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ask_owner_sends_the_kind() {
+        let q = OwnerQuestion {
+            kind: Some("action".into()),
+            question: "Sign in.".into(),
+            context: "why".into(),
+            options: vec![json!({"id": "done", "label": "Done"})],
+            recommendation: "done".into(),
+        };
+        let v = ask_owner_args("AB-1", &q, "c1");
+        assert_eq!(v["kind"], "action");
+        assert_eq!(v["task"], "AB-1");
+        assert_eq!(v["applied_by"], "client");
+        assert_eq!(v["client"], "c1");
+        assert_eq!(v["recommendation"], "done");
+        assert_eq!(v["options"][0]["id"], "done");
+    }
 
     #[test]
     fn demand_parses_the_servers_shape() {

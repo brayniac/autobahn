@@ -29,7 +29,7 @@ is for the lead's view across tasks.
 | `list_handoffs` | autobahn | a parked experiment task's latest handoff, for its park lines |
 | `whoami` | autobahn | your own actor, to tell your leases from workers' |
 | `get_task` | autobahn | a task's state, latest handoff and history |
-| `update_task` | autobahn | convert a needs-owner task: unlabel a dated reminder and set it `blocked` on `external` |
+| `update_task` | autobahn | convert a needs-owner task: unlabel a dated reminder and set it `blocked` on `external` (`labels` replaces the whole list: pass the others) |
 | `checkpoint` | autobahn-client | only to release a task this session holds with uncommitted work |
 | `list_docs` | autobahn | find an earlier lead handoff |
 | `read_doc` | autobahn | read it, and its version |
@@ -37,7 +37,7 @@ is for the lead's view across tasks.
 | `record_lead_usage` | autobahn-client | record this session's token usage for the project, up to now |
 | `renew_lead` | autobahn | keep the lead lease while suspending; a refusal means it is lost |
 | `release_lead` | autobahn | release the lead lease, the last step |
-| `ask_owner` | autobahn | unattended: the one "Ready to merge" owner question |
+| `ask_owner` | autobahn | convert a needs-owner task with no open question (step 12); unattended, also the one "Ready to merge" owner question |
 | `withdraw_question` | autobahn | unattended: withdraw an earlier suspend's open merge question |
 
 `search_tasks` and `project_brief` return a brief by default (ref, title,

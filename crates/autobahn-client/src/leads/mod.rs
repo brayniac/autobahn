@@ -1253,7 +1253,12 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         let Some(kind) = kind else {
             return Some(logins);
         };
-        if state::credentials_task(&self.state_dir).is_some() {
+        // A task held with no question (the ask failed, the owner answered
+        // `done` while the login still fails, or the state file is from a
+        // client before actions) is asked on again, once per round until
+        // an ask succeeds (AB-3986 review).
+        let held = state::credentials_task(&self.state_dir);
+        if held.as_ref().is_some_and(|t| t.question.is_some()) {
             return Some(logins);
         }
         let title = if kind == "expired" {
@@ -1318,29 +1323,46 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             ],
             recommendation: "done".into(),
         };
-        match self.server.owner_task(&project, &title, &body).await {
-            Ok(task) => {
-                let question = match self.server.ask_owner(&task, &action, &self.client).await {
-                    Ok(id) => Some(id),
-                    Err(e) => {
-                        tracing::warn!(
-                            "leads: asking the credentials action on {task} failed: {e:#}"
-                        );
-                        None
-                    }
-                };
+        let (project, task) = match held {
+            Some(t) => (t.project, t.task),
+            None => match self.server.owner_task(&project, &title, &body).await {
+                Ok(task) => {
+                    // Saved before the ask, so a failed ask is retried on
+                    // this task next round rather than opening another.
+                    let _ = state::set_credentials_task(
+                        &self.state_dir,
+                        Some(&state::CredentialsTask {
+                            kind: kind.into(),
+                            project: project.clone(),
+                            task: task.clone(),
+                            question: None,
+                        }),
+                    );
+                    did.push(format!("{project}: owner task {task}: {title}"));
+                    (project, task)
+                }
+                Err(e) => {
+                    tracing::warn!("leads: opening the credentials task failed: {e:#}");
+                    return Some(logins);
+                }
+            },
+        };
+        match self.server.ask_owner(&task, &action, &self.client).await {
+            Ok(id) => {
                 let _ = state::set_credentials_task(
                     &self.state_dir,
                     Some(&state::CredentialsTask {
                         kind: kind.into(),
                         project: project.clone(),
                         task: task.clone(),
-                        question,
+                        question: Some(id.clone()),
                     }),
                 );
-                did.push(format!("{project}: owner task {task}: {title}"));
+                did.push(format!("{project}: asked {id} on {task}"));
             }
-            Err(e) => tracing::warn!("leads: opening the credentials task failed: {e:#}"),
+            Err(e) => {
+                tracing::warn!("leads: asking the credentials action on {task} failed: {e:#}")
+            }
         }
         Some(logins)
     }
@@ -1476,7 +1498,22 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             ),
         };
         match self.server.apply_answer(&q.id, &note, &self.client).await {
-            Ok(()) => did.push(format!("{key}: applied the answer to {}: {note}", q.id)),
+            Ok(()) => {
+                // `done` while the task is still held means the login still
+                // failed its last check: forget the question so the next
+                // failing check asks again. `wont` keeps it, so the owner
+                // is not asked again (AB-3986 review).
+                if q.answer.as_deref() == Some("done") {
+                    let _ = state::set_credentials_task(
+                        &self.state_dir,
+                        Some(&state::CredentialsTask {
+                            question: None,
+                            ..t.clone()
+                        }),
+                    );
+                }
+                did.push(format!("{key}: applied the answer to {}: {note}", q.id))
+            }
             Err(e) => tracing::warn!("leads {key}: apply_answer {} failed: {e:#}", q.id),
         }
     }

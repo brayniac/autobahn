@@ -49,6 +49,7 @@ before acting on it.
 | `lead_demand` | autobahn | the project's `allow_merge` setting, unattended |
 | `ask_owner` | autobahn | file an owner question, unattended |
 | `get_question` | autobahn | one owner question's state and answer |
+| `withdraw_question` | autobahn | close an open question answered in the session |
 | `apply_answer` | autobahn | mark an answered owner question applied |
 
 `search_tasks` and `project_brief` return a brief by default (ref, title,
@@ -152,20 +153,21 @@ converts a labelled task without one on sight; the owner-question contract
 1. `search_tasks` for the project with `label: "needs-owner"` and no
    `states` (it then returns only open tasks), and `get_task` each one.
    One with no open question is converted per the contract; attended, a
-   decision is asked in step 3 rather than filed. Leave out blocked tasks
-   whose open question a blocked-on gate waits behind: ask about one at
-   the first resume after it is unblocked.
+   decision is asked in step 3 rather than filed. A blocked task's open
+   question is asked too: the inbox shows it whatever the state.
 2. Add each owner question in the doc's "Questions for the person" and
-   "Tasks labelled needs-owner" sections that is not on one of those tasks
-   and whose task is not blocked.
+   "Tasks labelled needs-owner" sections that is not on one of those
+   tasks.
 3. Ask the owner about each one now, stated in full with the options and
    your recommendation (AskUserQuestion in Claude Code). Do not refer them
    to the doc or the task.
-4. Record each answer on its task (`update_task`: the answer in the body,
-   and `needs-owner` removed from `labels`; the call replaces the whole
-   label list, so pass the others). A question with no task gets its answer
-   written where the work that depends on it will read it: the task it
-   concerns, or a new task.
+4. Record each answer in its task's body (`update_task`). An open question
+   record, decision or action, stays in the inbox until the owner answers it
+   there or you `withdraw_question` it with their answer as the reason; either
+   drops the label. With no record, drop it in `update_task` (`labels` replaces
+   the list: pass the others). A question with no task gets its answer written
+   where the work that depends on it will read it: the task it concerns, or a
+   new task.
 5. A question the owner defers is filed with `ask_owner` (question,
    context, options, recommendation) when it has no question record yet,
    so the label stays backed by an open question they can answer in the

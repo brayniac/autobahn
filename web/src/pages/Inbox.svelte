@@ -82,9 +82,9 @@
     {#if data.needs_conversion > 0}
       <p class="muted needs-conversion">
         {data.needs_conversion} needs-owner
-        {data.needs_conversion === 1 ? "task carries" : "tasks carry"} no open
-        question, for the next lead to convert into a question or unlabel.
-        Nothing for you to read.
+        {data.needs_conversion === 1 ? "task carries" : "tasks carry"} no open question,
+        for the next lead to convert into a question or unlabel. Nothing for you to
+        read.
       </p>
     {/if}
   </section>

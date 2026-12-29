@@ -25,6 +25,8 @@ struct FakeServer {
     docs: Mutex<Vec<HandoffDoc>>,
     /// `list_docs` fails while `lead_demand` answers.
     docs_down: Mutex<bool>,
+    /// The next this many `ask_owner` calls fail.
+    ask_fails: Mutex<u32>,
 }
 
 impl FakeServer {
@@ -113,7 +115,21 @@ impl LeadServer for &FakeServer {
             q.recommendation
         ));
         self.log(format!("question_text {task} {}", q.question));
-        Ok(format!("{task}#q1"))
+        {
+            let mut f = self.ask_fails.lock().unwrap();
+            if *f > 0 {
+                *f -= 1;
+                bail!("ask_owner refused");
+            }
+        }
+        // The n-th question asked on a task is `<task>#q<n>`.
+        let n = self
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with(&format!("asked {task}#")))
+            .count();
+        self.log(format!("asked {task}#q{}", n + 1));
+        Ok(format!("{task}#q{}", n + 1))
     }
     async fn apply_answer(&self, id: &str, note: &str, _c: &str) -> Result<()> {
         self.log(format!("apply_answer {id} {note}"));
@@ -2863,9 +2879,133 @@ async fn an_answered_credentials_action_is_applied_by_the_client() {
         "{:?}",
         w.server.calls()
     );
-    // Still expired, so the task stays and nothing launches.
+    // Still expired, so the task stays and nothing launches; the `done`
+    // was not true, so the action is asked again, once, on the same task.
     assert!(!w.server.called("close_owner_task"));
     assert!(w.mux.launches().is_empty());
+    assert_eq!(
+        state::credentials_task(w.tmp.path()).and_then(|t| t.question),
+        Some("AB-99#q2".into())
+    );
+    w.server.set("AB", |d| {
+        d.client_questions = vec![Question {
+            id: "AB-99#q2".into(),
+            state: "open".into(),
+            answer: None,
+            answer_note: None,
+        }]
+    });
+    for _ in 0..3 {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+    }
+    assert_eq!(asks(&w), 2, "{:?}", w.server.calls());
+    assert_eq!(owner_tasks(&w), 1, "{:?}", w.server.calls());
+
+    // A `wont` is applied and not asked again.
+    w.server.set("AB", |d| {
+        d.client_questions = vec![Question {
+            id: "AB-99#q2".into(),
+            state: "answered".into(),
+            answer: Some("wont".into()),
+            answer_note: None,
+        }]
+    });
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert!(w.server.called("apply_answer AB-99#q2 recorded"));
+    w.server.set("AB", |d| d.client_questions = vec![]);
+    for _ in 0..3 {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+    }
+    assert_eq!(asks(&w), 2, "{:?}", w.server.calls());
+}
+
+fn asks(w: &World) -> usize {
+    w.server
+        .calls()
+        .iter()
+        .filter(|c| c.starts_with("ask_owner AB-99 "))
+        .count()
+}
+
+fn owner_tasks(w: &World) -> usize {
+    w.server
+        .calls()
+        .iter()
+        .filter(|c| c.starts_with("owner_task"))
+        .count()
+}
+
+/// A failed ask (AB-3986 review): the task is kept, and a later round asks
+/// on it, once, instead of leaving a bare label and opening no other task.
+#[tokio::test]
+async fn a_failed_credentials_ask_is_retried_on_the_same_task() {
+    let w = World::new();
+    let login = Login::new();
+    login.login_until(T0 - MIN);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    w.demand("AB", 20 * MIN);
+    *w.server.ask_fails.lock().unwrap() = 1;
+    lp.round(&c).await;
+    assert_eq!(
+        state::credentials_task(w.tmp.path()).map(|t| (t.task, t.question)),
+        Some(("AB-99".into(), None))
+    );
+    for _ in 0..4 {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+    }
+    assert_eq!(owner_tasks(&w), 1, "{:?}", w.server.calls());
+    assert_eq!(asks(&w), 2, "one failed, one asked: {:?}", w.server.calls());
+    assert_eq!(
+        state::credentials_task(w.tmp.path()).and_then(|t| t.question),
+        Some("AB-99#q1".into())
+    );
+}
+
+/// A state file from a client before actions has no question: the task is
+/// asked on, once, and no second task opens.
+#[tokio::test]
+async fn a_credentials_task_from_an_older_client_is_asked_on() {
+    let w = World::new();
+    let login = Login::new();
+    login.login_until(T0 - MIN);
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    w.demand("AB", 20 * MIN);
+    // The file as a client before actions wrote it, without `question`.
+    let dir = w.tmp.path().join("leads");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("credentials-task.json"),
+        r#"{"kind":"expired","project":"AB","task":"AB-7"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        state::credentials_task(w.tmp.path()).map(|t| t.task),
+        Some("AB-7".into())
+    );
+    for _ in 0..3 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(!w.server.called("owner_task"), "{:?}", w.server.calls());
+    let n = w
+        .server
+        .calls()
+        .iter()
+        .filter(|c| c.starts_with("ask_owner AB-7 action"))
+        .count();
+    assert_eq!(n, 1, "{:?}", w.server.calls());
+    assert_eq!(
+        state::credentials_task(w.tmp.path()).and_then(|t| t.question),
+        Some("AB-7#q1".into())
+    );
 }
 
 /// Two claude subscriptions whose profiles are `a` and `b` under the

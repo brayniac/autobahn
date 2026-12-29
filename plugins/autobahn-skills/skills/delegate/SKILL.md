@@ -26,7 +26,7 @@ follow the instructions in your prompt.
 | `extend_job` | autobahn-client | keep a running job's worker from being stopped for some more minutes, up to its cap |
 | `pickup` | autobahn-client | claim a task and check out its latest handoff's commit (do not use to review attempt-group branches) |
 | `checkpoint` | autobahn-client | commit, push and record a handoff; with `release`, stop working on the task |
-| `update_task` | autobahn | edit a task's body or acceptance criteria |
+| `update_task` | autobahn | edit a task's body or acceptance criteria; drop a label (`labels` replaces the whole list: pass the others) |
 | `list_attempts` | autobahn | a task's worker runs and their reviews |
 | `list_groups` | autobahn | attempt groups, newest inserted first (by row id), optionally filtered by `project`, `task` or `state` |
 | `get_group` | autobahn | one attempt group: `group` (`base_commit`, `repo`, `state`, `slots`), `attempts` (`code`, `slot`, `started_at`, `sibling_refs`, `default_branch_commit`, newest `verdict`), and newest `selection` |

@@ -5,7 +5,12 @@ import ActionRow from "../src/lib/ActionRow.svelte";
 import Inbox from "../src/pages/Inbox.svelte";
 import InboxToken from "../src/pages/InboxToken.svelte";
 import QuestionCard from "../src/lib/QuestionCard.svelte";
-import { TOKEN_KEY, answerPath, getToken } from "../src/lib/answer";
+import {
+  TOKEN_KEY,
+  answerPath,
+  getToken,
+  submitAnswer,
+} from "../src/lib/answer";
 import type {
   InboxData,
   InboxQuestion,
@@ -268,6 +273,80 @@ describe("Waiting-on-you actions (AB-3986)", () => {
         "(401): no answer token",
       ),
     );
+  });
+
+  it("answers with the session from the inbox when signed in", async () => {
+    const fetchImpl = vi.fn(async () =>
+      ok({ id: W.id, state: "answered", answer: "done" }),
+    );
+    const data: InboxData = {
+      questions: [],
+      waiting: [W],
+      needs_conversion: 0,
+      items: [],
+      flags: [],
+      notifications: [],
+      leads: [],
+      alerts: [],
+      auth: { actor: "alice" },
+    };
+    render(Inbox, {
+      data,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      store: memStore(),
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() =>
+      expect(screen.getByText("Answered: done.")).toBeTruthy(),
+    );
+    const [url, init] = fetchImpl.mock.calls[0] as unknown as [
+      string,
+      RequestInit,
+    ];
+    expect(url).toBe(answerPath(W.id));
+    expect(
+      (init.headers as Record<string, string>).Authorization,
+    ).toBeUndefined();
+  });
+
+  it("says the session ended on a 401 when signed in", async () => {
+    const fetchImpl = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ error: "unauthorized" }), {
+          status: 401,
+        }),
+    );
+    render(ActionRow, {
+      w: W,
+      auth: { actor: "alice" },
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      store: memStore(),
+    });
+    await fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toContain(
+        "Your session ended",
+      ),
+    );
+    const link = screen.getByRole("link", { name: "Sign in" });
+    expect(link.getAttribute("href")).toBe("/api/oidc/login");
+    // The buttons stay, to answer again after signing in.
+    expect(screen.getByRole("button", { name: "Done" })).toBeTruthy();
+  });
+
+  it("submitAnswer wants a note with other and a choice", async () => {
+    const fetchImpl = vi.fn();
+    const store = memStore({ [TOKEN_KEY]: "t" });
+    const f = fetchImpl as unknown as typeof fetch;
+    expect(await submitAnswer(W.id, "other", "  ", null, store, f)).toEqual({
+      kind: "error",
+      message: "Say what you want in the note.",
+    });
+    expect(await submitAnswer(W.id, "", "", null, store, f)).toEqual({
+      kind: "error",
+      message: "Pick an option.",
+    });
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
 

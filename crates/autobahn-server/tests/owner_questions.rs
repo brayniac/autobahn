@@ -869,3 +869,84 @@ mod http {
         assert_eq!(s, 401);
     }
 }
+
+fn action(line: &str) -> NewQuestion {
+    NewQuestion {
+        kind: Some("action".into()),
+        question: line.into(),
+        context: Some("steps".into()),
+        ..Default::default()
+    }
+}
+
+/// An owner action (AB-3986): one plain line of at most 200 characters,
+/// options defaulting to done/wont recommending done, and an unknown kind
+/// refused.
+#[tokio::test]
+async fn an_action_is_one_line_with_the_default_answers() {
+    let w = world().await;
+    let t = task(&w, "t").await;
+    let mut cases: Vec<(&str, NewQuestion)> = vec![
+        ("201 characters", action(&"x".repeat(201))),
+        ("a newline", action("Rotate the key.\nThen restart.")),
+        ("empty", action("  ")),
+    ];
+    let mut q = question("Q?");
+    q.kind = Some("todo".into());
+    cases.push(("unknown kind", q));
+    for (what, q) in cases {
+        let err = w.svc.ask_owner(&w.lead, &t, &q).await.unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "{what}: {err}");
+    }
+    assert!(labels(&w, &t).await.is_empty());
+
+    // 200 characters is the limit, not past it.
+    let a = w
+        .svc
+        .ask_owner(&w.lead, &t, &action(&"y".repeat(200)))
+        .await
+        .unwrap();
+    assert!(a.created);
+    let a = a.question;
+    assert_eq!(a.kind, "action");
+    let opts: Vec<(&str, &str)> = a
+        .options
+        .iter()
+        .map(|o| (o.id.as_str(), o.label.as_str()))
+        .collect();
+    assert_eq!(opts, [("done", "Done"), ("wont", "Not doing this")]);
+    assert_eq!(a.recommendation, "done");
+    assert_eq!(labels(&w, &t).await, ["needs-owner"]);
+
+    // A decision is the default kind.
+    let d = w
+        .svc
+        .ask_owner(&w.lead, &t, &question("Which?"))
+        .await
+        .unwrap()
+        .question;
+    assert_eq!(d.kind, "decision");
+
+    // The same text open as the other kind is a different question.
+    let line = "Pick a or b.";
+    let as_action = w.svc.ask_owner(&w.lead, &t, &action(line)).await.unwrap();
+    let as_decision = w
+        .svc
+        .ask_owner(&w.lead, &t, &question(line))
+        .await
+        .unwrap();
+    assert!(as_action.created && as_decision.created);
+    assert_ne!(as_action.question.id, as_decision.question.id);
+    let again = w.svc.ask_owner(&w.lead, &t, &action(line)).await.unwrap();
+    assert!(!again.created);
+    assert_eq!(again.question.id, as_action.question.id);
+
+    // The owner declines with a note; the note is kept with `wont`.
+    let got = w
+        .svc
+        .answer_question(&w.alice, &a.id, &answer("wont", Some("not this week")))
+        .await
+        .unwrap();
+    assert_eq!(got.answer.as_deref(), Some("wont"));
+    assert_eq!(got.answer_note.as_deref(), Some("not this week"));
+}
