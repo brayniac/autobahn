@@ -40,6 +40,24 @@ error of a failed `fetch` also did not say how to go on.
   `add_group_jobs`).
 - `docs/design.md`, the `dispatch(task, group, workers, replaces?)` note,
   says when `pending_add` is cleared.
+- Review follow-up (a7d385b). The client cannot tell a repeat from a
+  deliberate call with the same arguments, so it says what it did:
+  - A call that reuses a pending request adds a warning to the group view:
+    it repeated the request, added no new slots if the request had added
+    them, and another identical call adds new ones. Without it, a lead
+    who ran the added slot with `dispatch(task, group)` after a kill (which
+    leaves `pending_add`) and then deliberately added the same workers got
+    a success that added nothing.
+  - With a pending request, the "group ... is {state}" and "has no planned
+    slot" errors of `dispatch_next` say the request's slots were already
+    added and the request is cleared, so another identical call adds new
+    slots. Without it, two such calls after the added slots all ran looked
+    like one refusal and then a silent add.
+  - `docs/design.md`, the group-file note on `add_group_jobs`, and the
+    comments on `PendingAdd`, `GroupFile::pending_add` and `add_slots` no
+    longer say the request is removed when a response arrives. The refusal
+    of an add with other arguments says the earlier request is pending,
+    not that it "got no response", which was no longer always true.
 
 Tests, in `crates/autobahn-client/tests/supervisor/groups.rs`:
 
@@ -50,6 +68,18 @@ Tests, in `crates/autobahn-client/tests/supervisor/groups.rs`:
 - `a_failed_fetch_after_the_add_names_the_next_step`: the same pause, the
   server's proxy stopped, the pause released; the error names the repeat
   with the same arguments; with the proxy back, the repeat leaves 3 slots.
+- `a_repeat_after_a_kill_before_start_slot_adds_each_slot_once`: a kill at
+  `group_before_start_slot`, then the repeat, leaves 3 slots. Clearing
+  `pending_add` right after the `fetch` fails it.
+- `an_add_that_reuses_a_pending_request_says_it_added_no_slot`: a kill past
+  the add, `dispatch(task, group)` runs slot 1, then the same add leaves 3
+  slots, clears `pending_add` and warns that no new slots were added.
+- `a_repeat_on_a_finished_group_clears_the_request`: a kill past the add,
+  slots 1 and 2 run, then the repeat is refused with the "already added"
+  wording, `pending_add` is gone, and an add of two workers gives 5 slots.
+  Removing the three clears on the definite answers fails it.
+- `repeat_the_add`, the helper of the first two tests above, also checks
+  the reuse warning.
 
 ## Decisions
 
@@ -76,4 +106,10 @@ Tests, in `crates/autobahn-client/tests/supervisor/groups.rs`:
 
 ## Left to do
 
-Nothing known.
+- Not fixed: a `pending_add` cannot be cleared while its worker fails
+  `check_group_worker` (or `check_dispatch`) in `add_slots`, because those
+  checks run before the marker is looked at. If the worker's config was
+  removed or changed after a kill past the add, every add with other
+  arguments is refused until the config is restored and the pending call
+  is repeated. Reopen if a lead hits it; a fix would let a repeat whose
+  worker no longer passes clear a marker whose slots the server has.
