@@ -7,6 +7,18 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: a job's supervisor no longer reads another actor's
+  unrelated event on the claimed task — a lead's `log_progress`, an
+  `owner_answer_applied`, a label or body edit — as a lease loss
+  (AB-3841). On the first unattended fleet night, three workers' failure
+  reports led with a bogus "the job's lease was lost (event N … follows
+  the job's claim)" line while `get_task` still showed the job's own
+  lease. Only an event that takes or ends the lease (another session's
+  claim or renewal, a release, a completion, `update_task` with a state,
+  a handoff) counts now; whether the lease still names the job is checked
+  on the renewal response's holder and session before any push, as
+  before. A genuine loss — the lease expires and another session claims
+  (AB-3660's session-scoped semantics) — is still reported.
 - A client-start or service pass no longer leaves a done role job's token
   files and tokens until the next pass when the job's `supervisor.lock` is
   held for a moment. The pass's own earlier steps take that lock, and a child
