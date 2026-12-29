@@ -227,9 +227,7 @@ pub fn blocked(host: &HostConfig, r: &Reading) -> Option<Hold> {
             ),
         });
     }
-    let Some(floor) = host.min_available_mib else {
-        return None;
-    };
+    let floor = host.min_available_mib?;
     let a = r.available_mib?;
     if a < floor {
         return Some(Hold {
