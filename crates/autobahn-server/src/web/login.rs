@@ -22,28 +22,33 @@ use crate::signin::{self, WebAuth};
 /// Ties a sign-in's `state` to the browser that started it, so a callback
 /// URL from someone else's sign-in cannot sign this browser in as them.
 /// `SameSite=Lax`, because the callback arrives by a navigation from the
-/// provider's site, which does not carry a `Strict` cookie.
-const STATE_COOKIE: &str = "autobahn_oidc_state";
+/// provider's site, which does not carry a `Strict` cookie. Its
+/// `Path=/api/oidc` keeps it off every other request, which rules out the
+/// `__Host-` prefix (that needs `Path=/`); `__Secure-` still makes the
+/// browser refuse it from a plain-HTTP page.
+const STATE_COOKIE: &str = "__Secure-autobahn_oidc_state";
+/// The state cookie's name with `cookie_secure` off (loopback only).
+const STATE_COOKIE_INSECURE: &str = "autobahn_oidc_state";
 
-/// The session cookie id in `headers`, if any.
-pub(super) fn session_id(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .find_map(|h| signin::cookie_from_header(h, signin::COOKIE))
+fn state_cookie_name(auth: &WebAuth) -> &'static str {
+    if auth.cookie_secure {
+        STATE_COOKIE
+    } else {
+        STATE_COOKIE_INSECURE
+    }
 }
 
 /// The signed-in actor handle, if the request carries a live session.
 pub(super) fn signed_in(auth: &WebAuth, headers: &HeaderMap) -> Option<String> {
-    session_id(headers).and_then(|id| auth.sessions.actor_for(id))
+    auth.session_id(headers)
+        .and_then(|id| auth.sessions.actor_for(id))
 }
 
 fn session_cookie(auth: &WebAuth, value: &str, max_age: u64) -> HeaderValue {
     let secure = if auth.cookie_secure { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
         "{}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}",
-        signin::COOKIE
+        auth.session_cookie_name()
     ))
     .expect("cookie is ASCII")
 }
@@ -51,7 +56,8 @@ fn session_cookie(auth: &WebAuth, value: &str, max_age: u64) -> HeaderValue {
 fn state_cookie(auth: &WebAuth, value: &str, max_age: u64) -> HeaderValue {
     let secure = if auth.cookie_secure { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
-        "{STATE_COOKIE}={value}; Path=/api/oidc; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
+        "{}={value}; Path=/api/oidc; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}",
+        state_cookie_name(auth)
     ))
     .expect("cookie is ASCII")
 }
@@ -189,7 +195,7 @@ async fn callback_inner(
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .find_map(|h| signin::cookie_from_header(h, STATE_COOKIE));
+        .find_map(|h| signin::cookie_from_header(h, state_cookie_name(auth)));
     if cookie != Some(st.as_str()) {
         tracing::info!("sign-in refused: state does not match this browser's");
         return signin_failed(
@@ -265,13 +271,19 @@ async fn callback_inner(
     resp
 }
 
-/// `POST /api/logout`: ends the session, whoever sent it; the answer
-/// always clears the cookie.
+/// `POST /api/logout`: ends the session and clears the cookie. A request
+/// that carries a session cookie must carry the page's own `Origin`, as
+/// every cookie-authenticated write must; one that does not is refused
+/// with 403 and the session stays. Without a cookie there is nothing to
+/// end, and the answer is 204.
 pub(super) async fn logout(
     Extension(auth): Extension<Arc<WebAuth>>,
     headers: HeaderMap,
 ) -> Response {
-    if let Some(id) = session_id(&headers) {
+    if let Some(id) = auth.session_id(&headers) {
+        if !auth.same_origin(&headers) {
+            return (StatusCode::FORBIDDEN, "cross-origin request refused").into_response();
+        }
         let (auth, id) = (auth.clone(), id.to_string());
         tokio::task::spawn_blocking(move || auth.sessions.logout(&id))
             .await

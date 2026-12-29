@@ -1041,8 +1041,9 @@ called `record_lead_usage`. The charts are drawn by Chart.js 4.6.3, bundled
 from the npm copy in `web/` (`web/src/lib/UsageChart.svelte`). The heatmaps on
 `/` and `/p/KEY` are drawn by `web/src/lib/Heatmap.svelte`.
 
-Nothing can be changed from the UI; accept or decline a proposed task with
-the MCP tools `accept_task` and `update_task`.
+The one change the UI can make is answering an owner question on `/inbox`
+(see "Web sign-in" below). Accept or decline a proposed task with the MCP
+tools `accept_task` and `update_task`.
 
 The server holds every customer's projects, so hide the ones that should not be
 shown with `--ui-exclude-project KEY` (repeatable, comma-separated) or
@@ -1065,26 +1066,30 @@ answers exactly where an answer token does, and the answer is recorded as
 the mapped person. Bearer tokens are untouched: agents, MCP and API clients
 authenticate as before.
 
-Pass `serve` a `--config FILE` (env `AUTOBAHN_CONFIG`), root-owned, for
-example:
+Pass `serve` a `--config FILE` (env `AUTOBAHN_SERVER_CONFIG`; an empty value
+counts as unset). `AUTOBAHN_CONFIG` is the client's variable, not the
+server's. For example:
 
 ```toml
-# The origin the owner's browser uses. Secure cookies need HTTPS here;
-# serve speaks plain HTTP, so terminate TLS in the front end (Caddy,
-# nginx) that proxies to it, and list its hostname in --allowed-host.
+# The origin the owner's browser uses: https, a host and an optional port,
+# no path and no trailing '/'. Secure cookies need HTTPS here; serve speaks
+# plain HTTP, so terminate TLS in the front end (Caddy, nginx) that proxies
+# to it, and list its hostname in --allowed-host.
 public_origin = "https://autobahn.example.test"
 
 [oidc]
 issuer = "https://accounts.google.com"
 client_id = "...apps.googleusercontent.com"
-# Holds the OAuth client secret and nothing else. Root-owned, mode 0600,
-# outside any repository; serve refuses a file group or others can read.
+# Holds the OAuth client secret and nothing else. Owned by the user serve
+# runs as (`autobahn` in the package), mode 0600, outside any repository;
+# serve refuses a file group or others can read.
 client_secret_file = "/etc/autobahn/oidc-client-secret"
 
 [session]
 ttl_hours = 168                              # how long a sign-in lasts
 # Sessions (hashed ids only, mode 0600) survive a restart with this set;
-# without it a restart signs everyone out.
+# without it a restart signs everyone out. The directory must be writable
+# by the service user: the package's /var/lib/autobahn is.
 state_file = "/var/lib/autobahn/sessions"
 
 # Who may sign in: every other account gets a refusal and no session.
@@ -1092,8 +1097,36 @@ state_file = "/var/lib/autobahn/sessions"
 # recorded as that person. Emails match without regard to case.
 [[web.users]]
 email = "owner@example.test"
-actor = "brian"
+actor = "alice"
 ```
+
+`public_origin` and `issuer` must be `https` unless their host is loopback
+(`localhost`, `127.0.0.1`, `[::1]`), and `cookie_secure = false`, which
+drops `Secure` from the cookies, is refused unless `public_origin` is
+loopback. `serve` warns at startup about a `[[web.users]]` actor that names
+no user with a human actor; such a person is refused at sign-in.
+
+With the Debian package, which runs `serve` as the user `autobahn` under
+`ProtectSystem=strict` (so only `/var/lib/autobahn` is writable), set it up
+in this order:
+
+```sh
+# 1. The client secret, readable by the service user only.
+sudo install -o autobahn -g autobahn -m 0600 secret /etc/autobahn/oidc-client-secret
+# 2. The config file above, readable by the service user, writable by root.
+sudo install -o root -g autobahn -m 0640 server.toml /etc/autobahn/server.toml
+# 3. Point serve at it.
+echo 'AUTOBAHN_SERVER_CONFIG=/etc/autobahn/server.toml' | sudo tee -a /etc/autobahn/server.env
+# 4. Restart, and check that it started with sign-in on.
+sudo systemctl restart autobahn-server
+journalctl -u autobahn-server -n 20 | grep 'web sign-in enabled'
+systemctl is-active autobahn-server
+```
+
+Delete the file `secret` once it is installed. If the service does not
+start, `journalctl -u autobahn-server` names the file or the setting it
+refused; until the config is right, remove the line from `server.env` and
+restart to go back to the pasted token.
 
 Register the OAuth client with the provider as a web application whose
 authorized redirect URI is `public_origin` + `/api/oidc/callback`, here
@@ -1105,9 +1138,10 @@ a sign-in (the inbox links to it), and `POST /api/logout` ends the session.
 
 With the config set, `/inbox` and `/inbox/token` show who is signed in, the
 token paste form is hidden, and a signed-in browser needs no answer token.
-Without `--config` nothing changes: the sign-in routes stay unrouted and the
-token page works as before, so the change deploys safely before the config
-exists. To remove a person, delete their `[[web.users]]` entry and restart;
+Without `--config` nothing else changes: the sign-in routes stay unrouted
+and the token page works as before, so the change deploys safely before the
+config exists. The data of `/inbox` and `/inbox/token` (and `/inbox.json`)
+gains `"auth": null`, and startup logs one line saying sign-in is off. To remove a person, delete their `[[web.users]]` entry and restart;
 their saved sessions are dropped on load. Reads stay as they are: pages are
 served without a login, under the Host check above.
 

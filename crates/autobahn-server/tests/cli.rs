@@ -921,3 +921,110 @@ async fn token_create_answer_issues_an_answer_token() {
     let (_, full) = svc.create_token("brian", None, "").await.unwrap();
     assert!(!svc.authenticate(&full).await.unwrap().answer_only);
 }
+
+/// Starts `serve` on a free port with `envs` set, reads its log until it
+/// says it is serving, and returns the log. The server is killed after.
+fn serve_log(db: &std::path::Path, envs: &[(&str, &str)]) -> String {
+    use std::io::BufRead;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_autobahn-server"));
+    cmd.arg("--db")
+        .arg(db)
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .env_remove("AUTOBAHN_SERVER_CONFIG")
+        .env_remove("AUTOBAHN_CONFIG")
+        .env("RUST_LOG", "info")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let reader = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut log = String::new();
+    for line in reader.lines() {
+        let line = line.unwrap();
+        log.push_str(&line);
+        log.push('\n');
+        if line.contains("serving") {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let out = child.wait_with_output().unwrap();
+    log.push_str(&String::from_utf8_lossy(&out.stderr));
+    log
+}
+
+/// `AUTOBAHN_CONFIG` names the client's config file, and the client exports
+/// it to sandboxed workers; `serve` must not read it as its own (AB-3948).
+/// An empty `AUTOBAHN_SERVER_CONFIG` counts as unset.
+#[test]
+fn serve_ignores_the_clients_config_variable() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a.db");
+    let client = dir.path().join("client.toml");
+    std::fs::write(
+        &client,
+        "server = \"https://autobahn.example.test\"\ntoken_file = \"/nonexistent\"\n",
+    )
+    .unwrap();
+    let client = client.to_str().unwrap();
+    for envs in [
+        vec![("AUTOBAHN_CONFIG", client)],
+        vec![("AUTOBAHN_CONFIG", client), ("AUTOBAHN_SERVER_CONFIG", "")],
+    ] {
+        let log = serve_log(&db, &envs);
+        assert!(log.contains("web sign-in off"), "{envs:?}: {log}");
+        assert!(log.contains("serving"), "{envs:?}: {log}");
+    }
+    // The server's own variable is read: the client file is not a server
+    // config, so `serve` refuses to start.
+    let log = serve_log(&db, &[("AUTOBAHN_SERVER_CONFIG", client)]);
+    assert!(!log.contains("serving"), "{log}");
+    assert!(log.contains("parsing"), "{log}");
+}
+
+/// With a config, `serve` warns about each `[[web.users]]` actor that names
+/// no user with a human actor, and still starts (AB-3948).
+#[test]
+fn serve_warns_about_an_allowlisted_actor_that_names_no_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("a.db");
+    let out = run(&db, &["user-add", "alice", "--name", "Alice"]);
+    assert!(out.status.success(), "{out:?}");
+    let secret = dir.path().join("secret");
+    std::fs::write(&secret, "s\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let config = dir.path().join("server.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+public_origin = "https://autobahn.example.test"
+[oidc]
+issuer = "https://idp.example.test"
+client_id = "client"
+client_secret_file = {secret:?}
+[[web.users]]
+email = "owner@example.test"
+actor = "alice"
+[[web.users]]
+email = "typo@example.test"
+actor = "alcie"
+"#
+        ),
+    )
+    .unwrap();
+    let log = serve_log(&db, &[("AUTOBAHN_SERVER_CONFIG", config.to_str().unwrap())]);
+    assert!(log.contains("web sign-in enabled"), "{log}");
+    assert!(log.contains("serving"), "{log}");
+    let warnings: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("names no user with a human actor"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{log}");
+    assert!(warnings[0].contains("alcie"), "{log}");
+}

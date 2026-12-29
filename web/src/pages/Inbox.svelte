@@ -2,21 +2,31 @@
   import Layout from "../lib/Layout.svelte";
   import LeadStatus from "../lib/LeadStatus.svelte";
   import QuestionCard from "../lib/QuestionCard.svelte";
-  import { SIGNIN_PATH, logout } from "../lib/answer";
+  import { onMount } from "svelte";
+  import { SIGNIN_PATH, clearToken, logout } from "../lib/answer";
   import { projectHref, taskHref } from "../lib/data";
   import type { InboxData } from "../lib/types/api";
 
   let {
     data,
     fetchImpl = fetch,
+    store = localStorage,
     reload = () => location.reload(),
   }: {
     data: InboxData;
     fetchImpl?: typeof fetch;
+    store?: Storage;
     reload?: () => void;
   } = $props();
 
+  // With sign-in configured, an answer token left from before is never
+  // used; delete it so no long-lived token stays in this browser.
+  onMount(() => {
+    if (data.auth !== null) clearToken(store);
+  });
+
   async function signOut() {
+    clearToken(store);
     await logout(fetchImpl);
     reload();
   }
@@ -53,7 +63,7 @@
         <p class="muted">Owner questions from leads, newest first.</p>
       {/if}
       {#each data.questions as q (q.id)}
-        <QuestionCard {q} auth={data.auth} {fetchImpl} />
+        <QuestionCard {q} auth={data.auth} {fetchImpl} {store} />
       {/each}
     {/if}
     {#if data.unstructured.length > 0}

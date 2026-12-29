@@ -175,6 +175,12 @@ async fn serve(svc: &Service, web_auth: Option<Arc<signin::WebAuth>>) -> String 
     base
 }
 
+/// A callback's code and state.
+struct Callback {
+    code: String,
+    state: String,
+}
+
 /// What the redirect to the provider carried.
 struct SignIn {
     state: String,
@@ -210,10 +216,12 @@ impl World {
         assert_eq!(q["code_challenge_method"], "S256");
         let cookie = r.headers()[header::SET_COOKIE].to_str().unwrap();
         assert!(
-            cookie.starts_with(&format!("autobahn_oidc_state={};", q["state"]))
+            cookie.starts_with(&format!("__Secure-autobahn_oidc_state={};", q["state"]))
                 && cookie.contains("SameSite=Lax")
                 && cookie.contains("HttpOnly")
-                && cookie.contains("Path=/api/oidc"),
+                && cookie.contains("Path=/api/oidc")
+                && cookie.contains("Max-Age=600")
+                && cookie.contains("; Secure"),
             "{cookie}"
         );
         SignIn {
@@ -225,14 +233,38 @@ impl World {
 
     /// A whole sign-in as `email`: the response of the callback.
     async fn sign_in(&self, email: &str) -> reqwest::Response {
+        self.sign_in_with(|idp, nonce| {
+            fake_idp::keys()[0].sign("k1", &idp.claims(nonce, email))
+        })
+        .await
+        .0
+    }
+
+    /// A whole sign-in whose ID token `token` makes from the provider and
+    /// the nonce: the response of the callback, and the callback's URL
+    /// and cookie, to send again.
+    async fn sign_in_with(
+        &self,
+        token: impl FnOnce(&fake_idp::Idp, &str) -> String,
+    ) -> (reqwest::Response, Callback) {
         let s = self.start_sign_in().await;
         let code = format!("code-{}", signin::random_hex());
-        let token = fake_idp::keys()[0].sign("k1", &self.idp.claims(&s.nonce, email));
-        self.idp.grant(&code, token, &s.challenge);
+        self.idp.grant(&code, token(&self.idp, &s.nonce), &s.challenge);
+        let callback = Callback {
+            code,
+            state: s.state,
+        };
+        (self.callback(&callback).await, callback)
+    }
+
+    async fn callback(&self, c: &Callback) -> reqwest::Response {
         self.client
             .get(format!("{}/api/oidc/callback", self.base))
-            .query(&[("code", code.as_str()), ("state", s.state.as_str())])
-            .header(header::COOKIE, format!("autobahn_oidc_state={}", s.state))
+            .query(&[("code", c.code.as_str()), ("state", c.state.as_str())])
+            .header(
+                header::COOKIE,
+                format!("__Secure-autobahn_oidc_state={}", c.state),
+            )
             .send()
             .await
             .unwrap()
@@ -244,11 +276,18 @@ impl World {
         assert_eq!(r.status(), 200);
         let cookie = session_set_cookie(&r).expect("a session cookie");
         // The acceptance criteria: HttpOnly, SameSite=Strict and Secure.
-        for attr in ["HttpOnly", "SameSite=Strict", "Secure", "Path=/"] {
+        // A week, the default lifetime.
+        for attr in [
+            "HttpOnly",
+            "SameSite=Strict",
+            "; Secure",
+            "; Path=/;",
+            "Max-Age=604800",
+        ] {
             assert!(cookie.contains(attr), "{attr} missing: {cookie}");
         }
         let value = cookie
-            .strip_prefix("autobahn_session=")
+            .strip_prefix("__Host-autobahn_session=")
             .and_then(|rest| rest.split(';').next())
             .unwrap()
             .to_string();
@@ -259,7 +298,7 @@ impl World {
     async fn get(&self, path: &str, session: Option<&str>) -> (u16, Value) {
         let mut r = self.client.get(format!("{}{path}", self.base));
         if let Some(id) = session {
-            r = r.header(header::COOKIE, format!("autobahn_session={id}"));
+            r = r.header(header::COOKIE, format!("__Host-autobahn_session={id}"));
         }
         let resp = r.send().await.unwrap();
         let status = resp.status().as_u16();
@@ -282,7 +321,7 @@ impl World {
         let mut r = self
             .client
             .post(format!("{}{path}", self.base))
-            .header(header::COOKIE, format!("autobahn_session={session}"));
+            .header(header::COOKIE, format!("__Host-autobahn_session={session}"));
         if let Some(o) = origin {
             r = r.header(header::ORIGIN, o);
         }
@@ -296,6 +335,17 @@ impl World {
             status,
             serde_json::from_str(&text).unwrap_or(Value::String(text)),
         )
+    }
+
+    async fn logout(&self, session: &str, origin: Option<&str>) -> reqwest::Response {
+        let mut r = self
+            .client
+            .post(format!("{}/api/logout", self.base))
+            .header(header::COOKIE, format!("__Host-autobahn_session={session}"));
+        if let Some(o) = origin {
+            r = r.header(header::ORIGIN, o);
+        }
+        r.send().await.unwrap()
     }
 
     fn answer_path(&self) -> String {
@@ -312,7 +362,7 @@ fn session_set_cookie(r: &reqwest::Response) -> Option<String> {
         .get_all(header::SET_COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .find(|v| v.starts_with("autobahn_session="))
+        .find(|v| v.starts_with("__Host-autobahn_session=") || v.starts_with("autobahn_session="))
         .map(str::to_string)
 }
 
@@ -438,13 +488,17 @@ async fn logout_ends_the_session() {
     let (s, _) = w.get("/api/me", Some(&session)).await;
     assert_eq!(s, 200);
 
-    let r = w
-        .client
-        .post(format!("{}/api/logout", w.base))
-        .header(header::COOKIE, format!("autobahn_session={session}"))
-        .send()
-        .await
-        .unwrap();
+    // A foreign Origin, or none, is refused and the session stays: logout
+    // is a cookie-authenticated write like any other.
+    for origin in [None, Some("https://evil.example.test")] {
+        let r = w.logout(&session, origin).await;
+        assert_eq!(r.status(), 403, "{origin:?}");
+        assert!(session_set_cookie(&r).is_none(), "{origin:?}");
+        let (s, _) = w.get("/api/me", Some(&session)).await;
+        assert_eq!(s, 200, "{origin:?}: the session must stay");
+    }
+
+    let r = w.logout(&session, Some(PUBLIC_ORIGIN)).await;
     assert_eq!(r.status(), 204);
     let cleared = session_set_cookie(&r).expect("the clearing cookie");
     assert!(cleared.contains("Max-Age=0"), "{cleared}");
@@ -463,7 +517,7 @@ async fn sessions_survive_a_restart_via_the_state_file() {
     let r = w
         .client
         .get(format!("{restarted}/api/me"))
-        .header(header::COOKIE, format!("autobahn_session={session}"))
+        .header(header::COOKIE, format!("__Host-autobahn_session={session}"))
         .send()
         .await
         .unwrap();
@@ -479,7 +533,7 @@ async fn sessions_survive_a_restart_via_the_state_file() {
     let r = w2
         .client
         .get(format!("{fresh}/api/me"))
-        .header(header::COOKIE, format!("autobahn_session={session2}"))
+        .header(header::COOKIE, format!("__Host-autobahn_session={session2}"))
         .send()
         .await
         .unwrap();
@@ -532,7 +586,7 @@ async fn without_the_config_nothing_changes() {
         .get(format!("{base}/api/me"))
         .header(
             header::COOKIE,
-            format!("autobahn_session={}", signin::random_hex()),
+            format!("__Host-autobahn_session={}", signin::random_hex()),
         )
         .send()
         .await
@@ -556,6 +610,156 @@ async fn without_the_config_nothing_changes() {
     assert_eq!(r.status(), 200);
     let b: Value = r.json().await.unwrap();
     assert_eq!(b["auth"], Value::Null);
+}
+
+/// Asserts the callback refused the sign-in with `status` and set no
+/// session cookie.
+async fn refused(r: reqwest::Response, status: u16, what: &str) {
+    assert_eq!(r.status(), status, "{what}");
+    assert!(session_set_cookie(&r).is_none(), "{what}: a session cookie");
+    let body = r.text().await.unwrap();
+    assert!(!body.contains("Signed in"), "{what}: {body}");
+}
+
+/// The claims of a good token for owner@example.test, changed by `edit`.
+fn owner_claims(idp: &fake_idp::Idp, nonce: &str, edit: impl FnOnce(&mut Value)) -> Value {
+    let mut c = idp.claims(nonce, "owner@example.test");
+    edit(&mut c);
+    c
+}
+
+#[tokio::test]
+async fn a_good_token_signs_in() {
+    // The positive control for the refusals below: the same flow with an
+    // unchanged token gets a session.
+    let w = world(false).await;
+    let (r, _) = w
+        .sign_in_with(|idp, n| fake_idp::keys()[0].sign("k1", &owner_claims(idp, n, |_| {})))
+        .await;
+    assert_eq!(r.status(), 200);
+    assert!(session_set_cookie(&r).is_some());
+}
+
+#[tokio::test]
+async fn bad_signature_is_refused() {
+    let w = world(false).await;
+    // Signed by k2, which the provider does not publish, under k1's id.
+    let (r, _) = w
+        .sign_in_with(|idp, n| fake_idp::keys()[1].sign("k1", &owner_claims(idp, n, |_| {})))
+        .await;
+    refused(r, 400, "k2's signature under k1's id").await;
+}
+
+#[tokio::test]
+async fn wrong_audience_is_refused() {
+    let w = world(false).await;
+    let (r, _) = w
+        .sign_in_with(|idp, n| {
+            let c = owner_claims(idp, n, |c| {
+                c["aud"] = json!("someone-else.apps.example.test");
+                c["azp"] = json!("someone-else.apps.example.test");
+            });
+            fake_idp::keys()[0].sign("k1", &c)
+        })
+        .await;
+    refused(r, 400, "another client's aud").await;
+}
+
+#[tokio::test]
+async fn several_audiences_need_azp_to_be_the_client() {
+    let w = world(false).await;
+    let aud = json!([fake_idp::CLIENT_ID, "other.apps.example.test"]);
+    let (r, _) = w
+        .sign_in_with(|idp, n| {
+            let c = owner_claims(idp, n, |c| {
+                c["aud"] = aud.clone();
+                c["azp"] = json!("other.apps.example.test");
+            });
+            fake_idp::keys()[0].sign("k1", &c)
+        })
+        .await;
+    refused(r, 400, "several aud, azp another client").await;
+    // The same audiences with azp the client id sign in.
+    let (r, _) = w
+        .sign_in_with(|idp, n| {
+            let c = owner_claims(idp, n, |c| c["aud"] = aud.clone());
+            fake_idp::keys()[0].sign("k1", &c)
+        })
+        .await;
+    assert_eq!(r.status(), 200);
+    assert!(session_set_cookie(&r).is_some());
+}
+
+#[tokio::test]
+async fn unverified_email_is_refused() {
+    let w = world(false).await;
+    for verified in [json!(false), json!("false"), json!(1), Value::Null] {
+        let (r, _) = w
+            .sign_in_with(|idp, n| {
+                let c = owner_claims(idp, n, |c| {
+                    if verified.is_null() {
+                        c.as_object_mut().unwrap().remove("email_verified");
+                    } else {
+                        c["email_verified"] = verified.clone();
+                    }
+                });
+                fake_idp::keys()[0].sign("k1", &c)
+            })
+            .await;
+        refused(r, 403, &format!("email_verified {verified}")).await;
+    }
+}
+
+#[tokio::test]
+async fn expired_token_is_refused() {
+    let w = world(false).await;
+    let (r, _) = w
+        .sign_in_with(|idp, n| {
+            // Past the 60 s leeway.
+            let c = owner_claims(idp, n, |c| c["exp"] = json!(fake_idp::now() - 120));
+            fake_idp::keys()[0].sign("k1", &c)
+        })
+        .await;
+    refused(r, 400, "exp two minutes ago").await;
+}
+
+#[tokio::test]
+async fn future_nbf_is_refused() {
+    let w = world(false).await;
+    let (r, _) = w
+        .sign_in_with(|idp, n| {
+            let c = owner_claims(idp, n, |c| c["nbf"] = json!(fake_idp::now() + 600));
+            fake_idp::keys()[0].sign("k1", &c)
+        })
+        .await;
+    refused(r, 400, "nbf in ten minutes").await;
+}
+
+#[tokio::test]
+async fn unknown_key_id_fetches_the_jwks_again() {
+    let w = world(false).await;
+    // The first sign-in caches the JWKS, which holds k1 only.
+    w.session("owner@example.test").await;
+    // The provider rotates to k2; a token under k2 makes the server fetch
+    // the JWKS again rather than refuse it.
+    w.idp.publish(&[&fake_idp::keys()[1]]);
+    let (r, _) = w
+        .sign_in_with(|idp, n| fake_idp::keys()[1].sign("k2", &owner_claims(idp, n, |_| {})))
+        .await;
+    assert_eq!(r.status(), 200);
+    assert!(session_set_cookie(&r).is_some());
+}
+
+#[tokio::test]
+async fn reused_state_is_refused() {
+    let w = world(false).await;
+    let (r, callback) = w
+        .sign_in_with(|idp, n| fake_idp::keys()[0].sign("k1", &owner_claims(idp, n, |_| {})))
+        .await;
+    assert_eq!(r.status(), 200);
+    // The same callback again: the fake provider would answer the code
+    // again, so only the server's single-use state refuses it.
+    refused(w.callback(&callback).await, 400, "a reused state").await;
 }
 
 #[path = "../../../test-support/hygiene.rs"]

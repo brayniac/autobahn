@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import Layout from "../lib/Layout.svelte";
   import {
     SIGNIN_PATH,
@@ -22,7 +23,14 @@
     reload?: () => void;
   } = $props();
 
+  // With sign-in configured, an answer token left from before is never
+  // used; delete it so no long-lived token stays in this browser.
+  onMount(() => {
+    if (data.auth !== null) clearToken(store);
+  });
+
   async function signOut() {
+    clearToken(store);
     await logout(fetchImpl);
     reload();
   }

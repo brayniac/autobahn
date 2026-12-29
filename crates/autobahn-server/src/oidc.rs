@@ -509,6 +509,81 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn reused_state_is_refused() {
+        let p = offline("https://idp.example.test");
+        let (state, _) = p.start().await.unwrap();
+        assert!(p.take(&state).is_some());
+        assert!(p.take(&state).is_none(), "a state is usable once");
+        assert!(matches!(p.finish(&state, "code").await, Err(Error::State)));
+    }
+
+    #[tokio::test]
+    async fn expired_state_is_refused() {
+        let mut p = offline("https://idp.example.test");
+        p.state_ttl = Duration::ZERO;
+        let (state, _) = p.start().await.unwrap();
+        // Refused before any exchange with the provider: the token
+        // endpoint is unreachable, which would be a Provider error.
+        assert!(matches!(p.finish(&state, "code").await, Err(Error::State)));
+        // A live state is taken.
+        p.state_ttl = STATE_TTL;
+        let (state, _) = p.start().await.unwrap();
+        assert!(p.take(&state).is_some());
+    }
+
+    #[tokio::test]
+    async fn pending_sign_ins_are_bounded() {
+        let mut p = offline("https://idp.example.test");
+        p.max_pending = 2;
+        let (first, _) = p.start().await.unwrap();
+        let (second, _) = p.start().await.unwrap();
+        let (third, _) = p.start().await.unwrap();
+        assert_eq!(p.pending.lock().unwrap().len(), 2);
+        // The one closest to expiry, the first, was dropped.
+        assert!(p.take(&first).is_none());
+        assert!(p.take(&second).is_some());
+        assert!(p.take(&third).is_some());
+    }
+
+    /// A redirect from the token endpoint would carry the client secret on
+    /// to wherever it points, so the client does not follow it.
+    #[tokio::test]
+    async fn token_endpoint_redirect_is_not_followed() {
+        use axum::routing::post;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let followed = Arc::new(AtomicBool::new(false));
+        let hit = followed.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new()
+            .route(
+                "/token",
+                post(|| async {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [(axum::http::header::LOCATION, "/elsewhere")],
+                    )
+                }),
+            )
+            .route(
+                "/elsewhere",
+                post(move || async move {
+                    hit.store(true, Ordering::SeqCst);
+                    axum::Json(json!({"id_token": "x"}))
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let issuer = format!("http://{addr}");
+        let p = offline(&issuer);
+        let d = discovery(&issuer, &format!("{issuer}/token"), &format!("{issuer}/jwks"));
+        let e = p.exchange(&d, "code", "verifier").await.err().unwrap();
+        assert!(matches!(&e, Error::Provider(m) if m.contains("307")), "{e}");
+        assert!(!followed.load(Ordering::SeqCst), "the redirect was followed");
+    }
+
     fn discovery(issuer: &str, token: &str, jwks: &str) -> Discovery {
         Discovery {
             issuer: issuer.into(),

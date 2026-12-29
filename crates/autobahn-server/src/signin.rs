@@ -24,8 +24,14 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// The session cookie's name.
-pub const COOKIE: &str = "autobahn_session";
+/// The session cookie's name with `cookie_secure` on. The `__Host-`
+/// prefix makes a browser refuse it unless it is `Secure`, has `Path=/`
+/// and no `Domain`, so a sibling subdomain or a plain-HTTP page cannot set
+/// or shadow it.
+pub const COOKIE: &str = "__Host-autobahn_session";
+/// The session cookie's name with `cookie_secure` off (loopback only),
+/// where a prefixed name would be refused by the browser.
+pub const COOKIE_INSECURE: &str = "autobahn_session";
 
 const MAX_SESSIONS: usize = 1024;
 const STATE_VERSION: u32 = 1;
@@ -68,8 +74,9 @@ pub struct OidcConfig {
     /// The OAuth client id registered with the provider.
     pub client_id: String,
     /// A file holding the client secret and nothing else (surrounding
-    /// whitespace is ignored). Root-owned, mode 0600, outside any
-    /// repository; refused if group or others have any permission on it.
+    /// whitespace is ignored). Owned by the user `serve` runs as
+    /// (`autobahn` in the package), mode 0600, outside any repository;
+    /// refused if group or others have any permission on it.
     pub client_secret_file: PathBuf,
 }
 
@@ -125,6 +132,11 @@ fn default_ttl_hours() -> u64 {
 }
 
 impl Config {
+    /// The session lifetime. `validate` has checked that it fits.
+    pub fn ttl(&self) -> Duration {
+        Duration::from_secs(self.session.ttl_hours.saturating_mul(3600))
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
@@ -167,15 +179,35 @@ impl Config {
                 );
             }
         }
-        if self.public_origin.ends_with('/') {
-            bail!("public_origin must not end in '/' (an Origin header never does)");
-        }
-        if !self.public_origin.starts_with("https://") && !self.public_origin.starts_with("http://")
-        {
+        let origin = reqwest::Url::parse(&self.public_origin)
+            .with_context(|| format!("public_origin {:?} is not a URL", self.public_origin))?;
+        if !matches!(origin.scheme(), "https" | "http") {
             bail!("public_origin must be an http(s) origin");
         }
-        if !self.oidc.issuer.starts_with("https://") && !self.oidc.issuer.starts_with("http://") {
+        // An Origin header is the serialized origin: scheme, lower-case
+        // host and a port only when not the default, with no path and no
+        // trailing '/'. Anything else would never match one.
+        let serialized = origin.origin().ascii_serialization();
+        if serialized != self.public_origin {
+            bail!(
+                "public_origin must be an origin as a browser sends it, {serialized:?}: \
+                 no path or trailing '/', a lower-case host, no default port"
+            );
+        }
+        let loopback = is_loopback(&origin);
+        if origin.scheme() != "https" && !loopback {
+            bail!("public_origin must be https unless its host is loopback");
+        }
+        if !self.cookie_secure && !loopback {
+            bail!("cookie_secure = false is allowed only for a loopback public_origin");
+        }
+        let issuer = reqwest::Url::parse(&self.oidc.issuer)
+            .map_err(|_| anyhow::anyhow!("oidc.issuer must be an http(s) URL"))?;
+        if !matches!(issuer.scheme(), "https" | "http") {
             bail!("oidc.issuer must be an http(s) URL");
+        }
+        if issuer.scheme() != "https" && !is_loopback(&issuer) {
+            bail!("oidc.issuer must be https unless its host is loopback");
         }
         if self.oidc.issuer.ends_with('/') {
             bail!("oidc.issuer must not end in '/' (the ID token's iss never does)");
@@ -185,6 +217,16 @@ impl Config {
         }
         if self.session.ttl_hours == 0 {
             bail!("session.ttl_hours must be at least 1");
+        }
+        // Seconds since the epoch plus the lifetime must fit too.
+        if self
+            .session
+            .ttl_hours
+            .checked_mul(3600)
+            .and_then(|secs| secs.checked_add(now_unix_secs()))
+            .is_none()
+        {
+            bail!("session.ttl_hours is too large");
         }
         if let Some(path) = &self.session.state_file {
             if path.file_name().is_none() {
@@ -204,6 +246,19 @@ impl Config {
     pub fn redirect_uri(&self) -> String {
         format!("{}/api/oidc/callback", self.public_origin)
     }
+}
+
+/// Whether `url`'s host is `localhost` or a loopback address.
+fn is_loopback(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    host == "localhost"
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|a| a.is_loopback())
 }
 
 /// Reads the OIDC client secret file. Surrounding whitespace is trimmed;
@@ -269,12 +324,42 @@ impl WebAuth {
             )?,
             sessions: Arc::new(Sessions::new(
                 &config.web.users,
-                Duration::from_secs(config.session.ttl_hours * 3600),
+                config.ttl(),
                 config.session.state_file.clone(),
             )),
             public_origin: config.public_origin.clone(),
             cookie_secure: config.cookie_secure,
         })
+    }
+
+    /// The session cookie's name: [`COOKIE`], or [`COOKIE_INSECURE`] with
+    /// `cookie_secure` off.
+    pub fn session_cookie_name(&self) -> &'static str {
+        if self.cookie_secure {
+            COOKIE
+        } else {
+            COOKIE_INSECURE
+        }
+    }
+
+    /// The session id in the request's `Cookie` headers, if any.
+    pub fn session_id<'a>(&self, headers: &'a axum::http::HeaderMap) -> Option<&'a str> {
+        headers
+            .get_all(axum::http::header::COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find_map(|h| cookie_from_header(h, self.session_cookie_name()))
+    }
+
+    /// Whether the request's `Origin` header is `public_origin`. A write
+    /// that carries the session cookie must pass: the `SameSite=Strict`
+    /// cookie already keeps a cross-site page from sending the session, so
+    /// this is a second fence, as in bark.
+    pub fn same_origin(&self, headers: &axum::http::HeaderMap) -> bool {
+        headers
+            .get(axum::http::header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            == Some(self.public_origin.as_str())
     }
 }
 
@@ -680,11 +765,20 @@ mod tests {
     #[test]
     fn cookie_parsing() {
         assert_eq!(
-            cookie_from_header("a=b; autobahn_session=abc; c=d", COOKIE),
+            cookie_from_header("a=b; autobahn_session=abc; c=d", COOKIE_INSECURE),
             Some("abc")
         );
-        assert_eq!(cookie_from_header("autobahn_session=", COOKIE), None);
-        assert_eq!(cookie_from_header("xautobahn_session=abc", COOKIE), None);
+        assert_eq!(cookie_from_header("autobahn_session=", COOKIE_INSECURE), None);
+        assert_eq!(
+            cookie_from_header("xautobahn_session=abc", COOKIE_INSECURE),
+            None
+        );
+        // The prefixed name is a different cookie.
+        assert_eq!(cookie_from_header("autobahn_session=abc", COOKIE), None);
+        assert_eq!(
+            cookie_from_header("__Host-autobahn_session=abc", COOKIE),
+            Some("abc")
+        );
     }
 
     #[test]
@@ -1095,6 +1189,95 @@ client_secret_file = "/x"
             let e = config.validate().unwrap_err().to_string();
             assert!(e.contains(want), "{want}: {e}");
         }
+    }
+
+    /// A config with `public_origin`, `issuer` and extra top-level keys.
+    fn origin_config(origin: &str, issuer: &str, top: &str) -> anyhow::Result<Config> {
+        let text = format!(
+            r#"
+public_origin = "{origin}"
+{top}
+[oidc]
+issuer = "{issuer}"
+client_id = "client"
+client_secret_file = "/x"
+[[web.users]]
+email = "a@example.test"
+actor = "alice"
+"#
+        );
+        let config: Config = toml::from_str(&text)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    #[test]
+    fn public_origin_must_be_a_serialized_origin() {
+        let issuer = "https://accounts.google.com";
+        for ok in [
+            "https://autobahn.example.test",
+            "https://autobahn.example.test:8443",
+            "http://127.0.0.1:7400",
+            "http://localhost:7400",
+            "http://[::1]:7400",
+        ] {
+            origin_config(ok, issuer, "").unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        for (bad, want) in [
+            ("https://autobahn.example.test/", "as a browser sends it"),
+            ("https://autobahn.example.test/inbox", "as a browser sends it"),
+            ("https://Autobahn.example.test", "as a browser sends it"),
+            ("https://autobahn.example.test:443", "as a browser sends it"),
+            ("http://127.0.0.1:80", "as a browser sends it"),
+            ("ftp://autobahn.example.test", "http(s) origin"),
+            ("autobahn.example.test", "not a URL"),
+            ("http://autobahn.example.test", "must be https"),
+            ("http://10.0.0.1:7400", "must be https"),
+        ] {
+            let e = origin_config(bad, issuer, "").unwrap_err().to_string();
+            assert!(e.contains(want), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn issuer_must_be_https_off_loopback() {
+        let origin = "https://autobahn.example.test";
+        for ok in ["https://idp.example.test", "http://127.0.0.1:9"] {
+            origin_config(origin, ok, "").unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        for (bad, want) in [
+            ("http://idp.example.test", "must be https"),
+            ("ftp://idp.example.test", "http(s) URL"),
+            ("idp.example.test", "http(s) URL"),
+        ] {
+            let e = origin_config(origin, bad, "").unwrap_err().to_string();
+            assert!(e.contains(want), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn insecure_cookies_only_on_loopback() {
+        let issuer = "https://accounts.google.com";
+        let top = "cookie_secure = false";
+        origin_config("http://127.0.0.1:7400", issuer, top).unwrap();
+        origin_config("http://localhost:7400", issuer, top).unwrap();
+        let e = origin_config("https://autobahn.example.test", issuer, top)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cookie_secure = false"), "{e}");
+    }
+
+    #[test]
+    fn an_overflowing_ttl_is_refused() {
+        for hours in [i64::MAX as u64, u64::MAX / 3600 + 1, u64::MAX / 3600] {
+            let e = config(&format!("[session]\nttl_hours = {hours}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("too large"), "{hours}: {e}");
+        }
+        // A century is fine.
+        let c = config("[session]\nttl_hours = 876000\n").unwrap();
+        assert_eq!(c.ttl(), Duration::from_secs(876_000 * 3600));
     }
 
     #[test]

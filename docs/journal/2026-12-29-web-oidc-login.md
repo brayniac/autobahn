@@ -22,7 +22,7 @@ cookie that holds only an opaque session id.
 
 ## What landed
 
-- A TOML config file for `serve` (`--config`, `AUTOBAHN_CONFIG`) with
+- A TOML config file for `serve` (`--config`, `AUTOBAHN_SERVER_CONFIG`) with
   `public_origin`, `[oidc]` (issuer, client_id, client_secret_file),
   `[session]` (ttl_hours, state_file) and `[[web.users]]`
   (`email`, `actor`). Without the flag the server behaves exactly as
@@ -56,10 +56,15 @@ cookie that holds only an opaque session id.
   `SameSite=Strict`).
 - The inbox and token pages show the signed-in state when `[oidc]` is
   configured (`InboxData.auth`, `InboxTokenData.auth`): the inbox answers
-  with the session when signed in and falls back to the stored answer
-  token otherwise; the token page shows "signed in as <actor>" with a
-  sign-out button, or a sign-in link, and keeps the paste form only for
-  deployments without OIDC.
+  with the session when signed in, and signed out it says "Not signed in:
+  sign in to answer." and never reads a stored answer token; both pages
+  delete a stored token when they load with sign-in configured, and on
+  sign-out. An answer refused with 401 says "Your session ended" with a
+  sign-in link that opens in a new tab, keeping the choice and the note.
+  The token page shows "signed in as <actor>" with a sign-out button, or a
+  sign-in link, and keeps the paste form only for deployments without
+  OIDC (`web/src/lib/QuestionCard.svelte`, `web/src/pages/Inbox.svelte`,
+  `web/src/pages/InboxToken.svelte`).
 
 ## Decisions
 
@@ -74,14 +79,41 @@ cookie that holds only an opaque session id.
   for answering questions. Widening what a signed-in person may do is a
   later task and a deliberate decision, not a side effect of this one.
 - **The allowlist maps to actor handles, not actor ids.** `[[web.users]]`
-  names `actor = "brian"`, the handle of the user's human actor, resolved
+  names `actor = "alice"`, the handle of the user's human actor, resolved
   with `Service::human_actor` at callback time and per request; an email
   whose handle names no user gets a clear refusal, so a config typo cannot
   mint a session for nobody.
 - **The server does not terminate TLS.** `Secure` cookies need HTTPS at
   `public_origin`; the deployment's front end provides it, and the README
   documents the requirement. The `cookie_secure` key (default true) exists
-  only to try the flow over plain HTTP on localhost, as in bark.
+  only to try the flow over plain HTTP on localhost, as in bark; `serve`
+  refuses it off loopback (`signin.rs`, `Config::validate`).
+- **The server's variable is `AUTOBAHN_SERVER_CONFIG`.** `AUTOBAHN_CONFIG`
+  names the client's config file (README, "Client"), and the client
+  exports it to sandboxed workers; a `serve` reading it would parse a
+  client file and refuse to start. An empty value counts as unset
+  (`main.rs`; `tests/cli.rs`, `serve_ignores_the_clients_config_variable`).
+- **The secret file is owned by the service user, mode 0600.** The
+  packaged unit runs as `User=autobahn` (`debian/autobahn-server.service`),
+  which cannot read a root-owned 0600 file, so the service would restart in
+  a loop. The README gives the install steps in order.
+- **Cookie names carry the `__Host-` and `__Secure-` prefixes.** The
+  session cookie (`Path=/`, no `Domain`) is `__Host-autobahn_session`; the
+  state cookie keeps `Path=/api/oidc`, so that it is not sent on every
+  request, which `__Host-` forbids, so it is `__Secure-autobahn_oidc_state`.
+  Without `cookie_secure` (loopback only) the names have no prefix, since a
+  browser refuses a prefixed cookie without `Secure` (`web/login.rs`,
+  `signin.rs`).
+- **Logout checks `Origin` like every cookie-authenticated write.** A
+  `POST /api/logout` with the session cookie and a foreign or missing
+  `Origin` gets 403 and the session stays; without a cookie it is 204.
+- **Pending sign-ins may be evicted by anyone.** The map of sign-ins in
+  progress is bounded (16,384, the one closest to expiry dropped), and
+  `/api/oidc/login` needs no credential, so a flood cancels a person's
+  sign-in in progress. Accepted: it costs a retry, not access; an unbounded
+  map or a refusal when full is worse (`docs/design.md`, "Web sign-in
+  sessions"). Reopen if a deployment is reachable without a front end that
+  rate-limits.
 
 ## Ruled out
 
@@ -93,6 +125,8 @@ cookie that holds only an opaque session id.
   out of scope; the UI still reads as the fixed admin viewer. Reopen when
   per-user visibility is designed (named as future work in
   [`2026-12-09-web-ui.md`](2026-12-09-web-ui.md)).
+- A secret file readable by the group: the service user can own the file
+  instead, so nothing else needs to read it. Reopen: never.
 - Sessions in SQLite instead of a state file: bark's file model is proven,
   keeps session secrets (hashed) out of the database and its backups, and
   needs no migration. Reopen if session counts outgrow one file (the store

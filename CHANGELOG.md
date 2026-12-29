@@ -9,24 +9,30 @@ package when that version is new.
 
 - autobahn-server: the web UI signs people in with OpenID Connect instead
   of a pasted answer token, when configured (AB-3948). A new `serve
-  --config FILE` (env `AUTOBAHN_CONFIG`) reads a TOML file naming
+  --config FILE` (env `AUTOBAHN_SERVER_CONFIG`, not the client's
+  `AUTOBAHN_CONFIG`; empty counts as unset) reads a TOML file naming
   `public_origin`, the `[oidc]` provider (issuer, client_id,
-  client_secret_file, root-owned 0600), an optional `[session]` lifetime
-  and state file, and `[[web.users]]` entries mapping a verified email to
-  a user's human actor. `GET /api/oidc/login` 302s to the provider,
-  `GET /api/oidc/callback` finishes the flow (authorization code with
-  PKCE, ported from brayniac/bark) and sets an `HttpOnly`,
-  `SameSite=Strict`, `Secure` cookie holding an opaque session id, and
-  `POST /api/logout` ends the session; with `[session] state_file` set,
-  sessions survive a restart. The session is accepted exactly where an
-  answer token is, so the inbox answers as the signed-in person and
-  `owner_answered` names them; a non-allowlisted account gets a refusal
-  and no cookie, and a cookie-authenticated write must carry the page's
-  own `Origin`. The inbox and token pages show the signed-in state and a
-  sign-in link when the config is set. Without `--config` nothing
-  changes: the sign-in routes stay unrouted and `/inbox/token` keeps
-  working. `Secure` cookies need HTTPS at `public_origin`; the front end
-  terminates TLS, not this server (README, "Web sign-in").
+  client_secret_file, owned by the user `serve` runs as, mode 0600), an
+  optional `[session]` lifetime and state file, and `[[web.users]]`
+  entries mapping a verified email to a user's human actor; `serve` warns
+  about an entry whose actor names no such user. `GET /api/oidc/login`
+  302s to the provider, `GET /api/oidc/callback` finishes the flow
+  (authorization code with PKCE, ported from brayniac/bark) and sets an
+  `HttpOnly`, `SameSite=Strict`, `Secure` cookie
+  (`__Host-autobahn_session`) holding an opaque session id, and `POST
+  /api/logout` ends the session; with `[session] state_file` set, sessions
+  survive a restart. The session is accepted exactly where an answer token
+  is, so the inbox answers as the signed-in person and `owner_answered`
+  names them; a non-allowlisted account gets a refusal and no cookie, and
+  every cookie-authenticated write, logout included, must carry the page's
+  own `Origin`. `public_origin` and the issuer must be https off loopback.
+  The inbox and token pages show the signed-in state and a sign-in link
+  when the config is set, and delete an answer token stored in the
+  browser. Without `--config` nothing else changes: the sign-in routes
+  stay unrouted, `/inbox/token` keeps working, the inbox pages' data gains
+  `"auth": null` and startup logs that sign-in is off. `Secure` cookies
+  need HTTPS at `public_origin`; the front end terminates TLS, not this
+  server (README, "Web sign-in").
 - autobahn-client: a scope-refused interrupted-repeat group dispatch no
   longer erases the group's `stopped` marker (AB-3772). A repeated
   `dispatch(task, workers, ...)` with identical arguments cleared the stop

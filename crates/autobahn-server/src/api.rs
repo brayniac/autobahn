@@ -209,20 +209,13 @@ async fn session_actor(
     headers: &axum::http::HeaderMap,
 ) -> Result<Actor> {
     let auth = st.web_auth.as_ref().ok_or(Error::Unauthorized)?;
-    let id = headers
-        .get_all(axum::http::header::COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .find_map(|h| crate::signin::cookie_from_header(h, crate::signin::COOKIE))
-        .ok_or(Error::Unauthorized)?;
+    let id = auth.session_id(headers).ok_or(Error::Unauthorized)?;
     let handle = auth.sessions.actor_for(id).ok_or(Error::Unauthorized)?;
-    if method != axum::http::Method::GET && method != axum::http::Method::HEAD {
-        let origin = headers
-            .get(axum::http::header::ORIGIN)
-            .and_then(|v| v.to_str().ok());
-        if origin != Some(auth.public_origin.as_str()) {
-            return Err(Error::Forbidden("cross-origin request refused".into()));
-        }
+    if method != axum::http::Method::GET
+        && method != axum::http::Method::HEAD
+        && !auth.same_origin(headers)
+    {
+        return Err(Error::Forbidden("cross-origin request refused".into()));
     }
     let mut actor = st
         .svc
