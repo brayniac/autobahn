@@ -225,7 +225,10 @@ impl CreditBudget {
             };
         };
         let cost = |j: &JobCost| j.cost_usd.unwrap_or(0.0);
-        let since: f64 = this_cycle().filter(|j| j.at_ms >= refreshed).map(cost).sum();
+        let since: f64 = this_cycle()
+            .filter(|j| j.at_ms >= refreshed)
+            .map(cost)
+            .sum();
         let whole: f64 = this_cycle().map(cost).sum();
         let spent = (reading.spent_usd + since).max(whole);
         let grant = credit.grant_usd;
@@ -514,7 +517,9 @@ mod tests {
     async fn the_burn_window_opens_before_the_cycles_end() {
         let c = credit("");
         let end = ms("2027-01-14T00:00:00Z");
-        let open = serving(10.0).standing("a", &c, &[], end - 24 * 60 * MIN).await;
+        let open = serving(10.0)
+            .standing("a", &c, &[], end - 24 * 60 * MIN)
+            .await;
         assert!(
             matches!(
                 open,
@@ -669,14 +674,18 @@ mod tests {
             cost_usd: None,
             too_low: true,
         };
-        let st = serving(0.0).standing("a", &c, &[too_low(NOW - MIN)], NOW).await;
+        let st = serving(0.0)
+            .standing("a", &c, &[too_low(NOW - MIN)], NOW)
+            .await;
         assert!(
             matches!(&st, CreditStanding::Exhausted { message, .. }
                 if message.contains("credit balance is too low")),
             "{st:?}"
         );
         let last_cycle = ms("2026-12-13T23:00:00Z");
-        let st = serving(0.0).standing("a", &c, &[too_low(last_cycle)], NOW).await;
+        let st = serving(0.0)
+            .standing("a", &c, &[too_low(last_cycle)], NOW)
+            .await;
         assert_eq!(remaining(&st), 100.0);
     }
 

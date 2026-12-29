@@ -10,12 +10,13 @@
 //! a pure function of the pools passed in, so it is deterministic and the
 //! reason it returns can be logged with the launch.
 //!
-//! The leads loop chooses among the `[leads] subscriptions` of the lead
-//! command's own vendor — vendors are independent, so another vendor's
-//! spent quota never pauses a lead. A lead is never launched on API
-//! billing (see the journal entry's ruled-out list), so a credit pool
-//! never enters a launch's choice; its standing gates `billing = "api"`
-//! dispatches instead (the credit guard in [`crate::dispatch`]).
+//! The leads loop chooses among the `[leads] subscriptions` that apply to
+//! the lead command: those of its own explicit vendor, and those with no
+//! explicit vendor — so another vendor's spent quota never pauses a lead.
+//! A lead is never launched on API billing (see the journal entry's
+//! decisions), so a credit pool never enters a launch's choice; its
+//! standing gates `billing = "api"` dispatches instead (the credit guard
+//! in [`crate::dispatch`]), and preferring it is AB-3908.
 
 use crate::budget::{Phase, Standing};
 use crate::credit::CreditStanding;
@@ -78,7 +79,10 @@ impl Pool {
     }
 
     /// An API-credit pool, from its credit standing. Unknown is unusable:
-    /// the credit guard fails closed (AB-3275).
+    /// the credit guard fails closed (AB-3275). No launch or dispatch uses
+    /// it yet: choosing a credit pool means an unattended lead dispatching
+    /// API-billed workers, which AB-3126 forbids; that is AB-3908's owner
+    /// question.
     pub fn of_credit(name: &str, standing: &CreditStanding) -> Pool {
         let label = format!("the API credit of subscription {name}");
         match standing {
@@ -237,8 +241,9 @@ mod tests {
         assert_eq!(choose(&[b, a_burn]).unwrap().index, 1);
     }
 
-    /// The acceptance case for the credit arm: a credit pool expiring
-    /// before every weekly reset, with its burn window open, is preferred.
+    /// The choice for the credit arm: a credit pool expiring before every
+    /// weekly reset, with its burn window open, is preferred. Only the pure
+    /// choice; using it is AB-3908.
     #[test]
     fn a_credit_pool_expiring_soonest_is_preferred_in_its_burn_window() {
         let week_a = pool("subscription a", true, false, Some(50_000));

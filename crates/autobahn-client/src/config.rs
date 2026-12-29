@@ -2148,9 +2148,7 @@ mod tests {
              [leads]\nsubscriptions = [\"a\", \"b\"]\n");
         assert!(e.contains("\"b\", which has no profile"), "{e}");
         // Another vendor has no known profile variable.
-        let e = err(
-            "[subscriptions.g]\nvendor = \"agy\"\nautomatic_share = 1\nprofile = \"/p\"\n",
-        );
+        let e = err("[subscriptions.g]\nvendor = \"agy\"\nautomatic_share = 1\nprofile = \"/p\"\n");
         assert!(e.contains("profile_env"), "{e}");
         let g = &parse(
             "[subscriptions.g]\nvendor = \"agy\"\nautomatic_share = 1\nprofile = \"/p\"\n\

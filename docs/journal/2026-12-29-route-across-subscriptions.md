@@ -27,9 +27,14 @@ Anthropic account's monthly API credit, follows the AB-3275 reading
 
 - `config.rs`: `[leads] subscriptions` (a list; the old singular
   `subscription` still parses and acts as a one-element list), and on
-  `[subscriptions.<name>]`: `vendor` (default `"claude"`), `profile` (the
-  login's config directory, expanded against the lead environment's home)
-  and `profile_env` (default `CLAUDE_CONFIG_DIR` for vendor `"claude"`).
+  `[subscriptions.<name>]`: `vendor`, `profile` (the login's config
+  directory, expanded against the lead environment's home) and
+  `profile_env` (default `CLAUDE_CONFIG_DIR` for vendor `"claude"`). An
+  unset `vendor` reads as `"claude"` for the profile variable and the
+  usage reading. A subscription of another vendor has no usage reader, so
+  the parse requires its `automatic_share` to be 1 (never gated) or 0
+  (paused) and refuses `credentials`, `keychain_service` and `usage_url`
+  on it; `credentials_file()` is `None` for it.
   The `[subscriptions.<name>.api_credit]` table: `grant_usd` and
   `cycle_day` (required; no API reports either, AB-3275), `admin_key_env`
   with `api_key_id` or `workspace_id` (the cost query's filter),
@@ -50,17 +55,36 @@ Anthropic account's monthly API credit, follows the AB-3275 reading
   endpoint (`anthropic-beta: analytics-usage-cost-2026-08-24`, cents as
   decimal strings, a paginated response refused rather than undercounted),
   caches it for `poll_minutes`, serves a stale cache for `stale_minutes`
-  on a failed read, and then fails closed (`CreditStanding::Unknown`).
+  on a failed read, and then fails closed (`CreditStanding::Unknown`). The
+  reading carries the response's `data_refreshed_at`; null or absent is
+  no reading (Unknown). The spend is the endpoint's total plus the
+  client's recorded cost of the credit-backed jobs since
+  `data_refreshed_at`, or the recorded cost of the whole cycle when that
+  is more. A job of the cycle whose trajectory, log or error carries the
+  API's "credit balance is too low" error (or `claude -p`'s "Credit
+  balance too low") makes the credit exhausted until the cycle ends. The
+  cost request follows no redirect, since it carries the Admin API key.
 - `leads/mod.rs`: the round evaluates every `[leads]` subscription's
-  standing, and `route_for` picks per vendor with `pools::choose`; the
-  launch env carries `AUTOBAHN_LEAD_SUBSCRIPTION` and the profile variable,
-  the preflight checks and seeds the routed profile, and the launch record
-  (`state::Current.subscription_reason`) and the log line name the pool
-  and the reason. With every pool of the vendor spent, nothing launches
-  and each subscription keeps its own AB-3628 notice.
+  standing (`lead_pools`), and `route_for` picks with `pools::choose`
+  among those that apply to the lead command: the singular `[leads]
+  subscription`, and a list entry with no explicit `vendor`, apply to
+  every command, as before routing; an entry with an explicit `vendor`
+  applies only to commands of that vendor. The launch env carries
+  `AUTOBAHN_LEAD_SUBSCRIPTION` and the profile variable, and the launch
+  record (`state::Current.subscription_reason`, and `profile`, the
+  `CLAUDE_CONFIG_DIR` the launch set) and the log line name the pool and
+  the reason. With every pool spent, nothing launches and each
+  subscription keeps its own AB-3628 notice. `lead_logins` checks every
+  listed claude login in its own profile with its own credentials file;
+  the launch preflight uses the chosen subscription's login (even when its
+  profile is the service's own), and the credentials notices and owner
+  task cover every login and name it. A dead routed lead's usage is read
+  from its recorded profile, and the at-prompt owner question names that
+  login.
 - `budget.rs`: the usage reading's OAuth token comes from the routed
   subscription's profile (its `credentials_file`), so two logins read two
-  different quotas.
+  different quotas; a subscription of another vendor is never read with a
+  Claude login (`standing` and `fetch` both refuse it).
 - `dispatch.rs`: the API-credit guard. A `billing = "api"` worker with
   `api_credit = "<name>"` is refused — before the claim, so the task is
   left as it was — while the pool's credit is exhausted (at or under
@@ -68,10 +92,18 @@ Anthropic account's monthly API credit, follows the AB-3275 reading
   override is logged (`tracing::warn!`) and is a warning on the job. This
   guard fails closed, unlike the weekly budget's warn-and-proceed
   (AB-2514/AB-3693): API billing past the credit charges real money.
-
+  `credit_jobs` reads the client's records for it: the jobs on this
+  machine of every worker backed by the same credit, each counted whole
+  at its end (or last update while it runs) with the cost its agent
+  reported.
+- `dispatch/scope.rs`: an attended caller is warned when the worker is on
+  none of the `[leads]` subscriptions (`subscriptions`, else
+  `subscription`), since a lead may be launched under any of them.
 - `leads/cli.rs`: the listing's session block names the pool and the
   reason (`under subscription <name> (<reason>)`), beside AB-3628's
-  per-subscription budget lines.
+  per-subscription budget lines. `leads check` prints, per project, the
+  subscription the next launch would run under and why (`route: ...`),
+  and runs the preflight in that subscription's login.
 
 Docs: docs/design.md "Routing automatic work across subscriptions
 (AB-3041)", README.md beside the AB-3126 paragraph, CHANGELOG.md; this
@@ -96,11 +128,29 @@ entry.
   owner's configured order, and the reason (including what fell through)
   goes to the launch log and `Current.subscription_reason`, so scorecards
   stay interpretable (`a_tie_keeps_the_owners_order`).
-- **Vendors are independent**: `route_for` filters by the lead command's
+- **Vendors are independent, but only when the owner says so**:
+  `route_for` matches an explicit `vendor` against the lead command's
   vendor, so a spent claude account never pauses an agy lead
-  (`vendors_route_independently`). Rotation stays across the owner's own
-  logins; nothing pools a subscription across users (the Antigravity
-  terms note in the task).
+  (`vendors_route_independently`). A subscription with no explicit
+  `vendor`, and the singular key, apply to every lead command: the
+  command's vendor is its program's file name, so a wrapper script
+  (`/opt/claude-lead`) would otherwise match no pool and launch ungated
+  (`a_subscription_without_a_vendor_gates_every_lead_command`). Rotation
+  stays across the owner's own logins; nothing pools a subscription
+  across users (the Antigravity terms note in the task).
+- **No usage reader, no fractional share**: only claude's usage endpoint
+  is read. A subscription of another vendor states its standing outright
+  (`automatic_share` 1 or 0), and no Claude login is read for it
+  (`another_vendor_is_never_metered_with_a_claude_login`). Reopen when
+  another vendor's quota can be read.
+- **Each login is checked in its own profile**: the round's credentials
+  check used the primary's file, so a launch routed to the service's own
+  profile reused the primary's (missing) login and was blocked. Every
+  listed claude login is checked with its own file
+  (`the_routed_preflight_checks_the_chosen_login_in_the_services_own_profile`,
+  `the_routed_preflight_checks_and_seeds_the_chosen_profile`). An expired
+  login blocks only the launches routed to it; it does not fall through
+  to another pool. Reopen if the owner wants a fall-through.
 - **The credit guard fails closed and the override is per pool**:
   exhausted and unreadable are both refused, because the fallback reading
   (grant minus measured spend, AB-3275) lags 4-24 h and an unguarded miss
@@ -111,6 +161,43 @@ entry.
   `route_for`; they gate `billing = "api"` dispatches instead. A lead is
   an interactive-shaped session under a login; the credit is spent only
   through API keys (AB-3275), which is what workers use.
+- **The credit-preference criterion moved to AB-3908**: "a pool whose
+  credit expiry is sooner than every weekly reset is preferred in the
+  burn window" needs an unattended lead to dispatch API-billed workers,
+  which AB-3126 refuses (`dispatch/scope.rs`), and only the owner can
+  change that. The owner question is on AB-3908. Here `Pool::of_credit`
+  and the pure choice exist
+  (`a_credit_pool_expiring_soonest_is_preferred_in_its_burn_window`), but
+  no launch or dispatch uses them.
+
+## Amendments to AB-3275's recommendation
+
+`docs/journal/2026-12-28-api-credit-reading.md` ("Decisions") is adopted,
+with these changes:
+
+- **A null `data_refreshed_at` is Unknown, not records-only**: AB-3275
+  says to fall back to the client's own records. The client's records see
+  only the jobs this machine ran, not other use of the key, and a job's
+  cost only once it has ended, so a records-only reading could let spend
+  past the grant; the guard refuses instead. The cost: at the start of a
+  cycle, before any data covers it, credit-backed dispatches are refused
+  unless `allow_over_credit`. Reopen if the owner wants records-only at
+  cycle start.
+- **No admin key is Unknown, not records-only**: the same reason.
+- **A job is counted whole at its end time**: AB-3275 adds the cost of
+  jobs "after" `data_refreshed_at`; a job that ran across it is counted
+  in full, after it, which double-counts toward stopping early (the safe
+  side AB-3275 accepts for `ending_at`).
+- **How a job is priced**: AB-3275 leaves it to this task. It is the cost
+  the agent reports in its trajectory (`total_cost_usd` for claude, via
+  `autobahn_types::usage`). A job with no reported cost (running, or
+  killed before its result line) adds nothing; `reserve_usd` covers it.
+  Reopen if a running job's spend must count.
+- **The "credit balance is too low" error** is matched in a credit-backed
+  job's trajectory, log and error, in both texts AB-3275 names, and holds
+  until the cycle ends (AB-3275 says "until the next cycle day"). The
+  status code is still uncaptured (AB-3275's left-to-do); the match is on
+  the text.
 
 ## Ruled out
 
@@ -125,6 +212,10 @@ entry.
   the weekly pools: unchanged from AB-2514/AB-3628 — the taper must not
   spend reserve the owner is using, so it reads the account's actual
   remaining quota.
+- **Treating the credit arm as following AB-3275 while skipping its
+  refresh time and recorded-cost parts** (the first review): the guard
+  then trusted a lagging total alone. Both parts are built, with the
+  amendments above.
 - **Summing a paginated cost response page by page**: a missed page
   undercounts the spend and the guard must not undercount, so `has_more`
   is an error (`parse_cost_sums_cents_and_refuses_pagination`). Reopen
@@ -139,10 +230,13 @@ entry.
 - `leads list`/`leads check` show each subscription's weekly standing and
   notices; a credit pool's standing surfaces on the dispatch (refusal or
   override warning), not in the leads listing.
+- The client's job records are this machine's: credit-backed jobs run by
+  another client, or other use of the key, count only once the cost
+  endpoint has them.
 
 ## Verification
 
-- `cargo test --locked -p autobahn-client`: passes. New tests:
+- `cargo test --locked -p autobahn-client`: passes. Tests:
   `pools.rs` `the_soonest_reset_wins_and_a_spent_pool_falls_through`,
   `an_open_burn_window_beats_a_sooner_reset`,
   `a_credit_pool_expiring_soonest_is_preferred_in_its_burn_window`,
@@ -153,14 +247,30 @@ entry.
   `a_failed_read_fails_closed_after_the_stale_bound`,
   `readings_are_cached_for_poll_minutes`,
   `parse_cost_sums_cents_and_refuses_pagination`,
-  `the_spend_is_read_with_the_admin_key_and_the_filter` (loopback);
+  `the_spend_is_read_with_the_admin_key_and_the_filter` (loopback),
+  `the_clients_own_records_cover_the_lag_and_floor_the_spend`,
+  `a_jobs_credit_too_low_error_is_exhaustion`,
+  `no_data_refreshed_at_is_no_reading`,
+  `a_redirect_from_the_cost_endpoint_is_not_followed`;
+  `budget.rs` `another_vendor_is_never_metered_with_a_claude_login`;
+  `dispatch/scope.rs`
+  `another_caller_is_warned_against_every_listed_subscription`;
   `leads/tests.rs` `the_launch_runs_under_the_sooner_resetting_subscription`,
   `an_open_burn_window_wins_the_launch_over_a_sooner_reset`,
   `a_spent_subscription_falls_through_and_all_spent_launches_nothing`,
-  `vendors_route_independently`; `config.rs`
-  `api_credit_tables_parse_and_are_checked` and the `[leads]
-  subscriptions` parsing tests; `tests/dispatch.rs`
-  `an_api_worker_on_a_spent_credit_is_refused_without_the_override`.
+  `vendors_route_independently`,
+  `a_subscription_without_a_vendor_gates_every_lead_command`,
+  `the_routed_preflight_checks_the_chosen_login_in_the_services_own_profile`,
+  `the_routed_preflight_checks_and_seeds_the_chosen_profile`,
+  `a_dead_routed_lead_is_read_and_asked_about_in_its_own_profile`,
+  `leads_check_names_the_route_and_checks_its_login`; `config.rs`
+  `api_credit_tables_parse_and_are_checked` and
+  `lead_subscriptions_route_by_profile_and_are_checked`;
+  `tests/dispatch.rs`
+  `an_api_worker_on_a_spent_credit_is_refused_without_the_override`
+  (asserts the override's log line) and
+  `a_credit_too_low_error_in_a_job_refuses_the_next_dispatch`. Each new
+  test was checked to fail with the change it covers reverted.
 - `.autobahn/pre-handoff`: clean.
 
 ## Left to do
@@ -170,3 +280,14 @@ entry.
 - The guard covers dispatch; a long-running job that crosses the
   exhaustion line mid-flight is not stopped (the weekly budget has the
   same property by design).
+- AB-3908: whether an unattended lead may burn a credit pool (the owner
+  question), and with it the credit-preference criterion above.
+- Follow-ups recorded, not built:
+  - Per-model weekly limits do not steer the routing: `parse_usage` in
+    `budget.rs` ignores `weekly_scoped`, so a pool whose model-scoped
+    weekly limit is spent still looks usable.
+  - A worker that names a subscription but sets no profile runs under the
+    default login, whatever its `subscription` says; only lead launches
+    select a login by profile.
+  - Job notices are scoped by profile, so a lead on one login does not
+    see the notices of jobs dispatched under another.

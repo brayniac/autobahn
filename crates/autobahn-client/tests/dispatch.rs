@@ -8388,9 +8388,8 @@ async fn an_api_worker_on_a_spent_credit_is_refused_without_the_override() {
     };
     let with_spend = |spent_usd: f64| {
         let mut o = opts(None);
-        o.dispatch_hooks.fake_credit = Some(FakeCredit(Arc::new(move |_, _| {
-            Ok(reading(spent_usd))
-        })));
+        o.dispatch_hooks.fake_credit =
+            Some(FakeCredit(Arc::new(move |_, _| Ok(reading(spent_usd)))));
         o
     };
 

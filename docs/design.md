@@ -8910,7 +8910,7 @@ writes `current`, then runs one tmux command on the dedicated socket
 remain-on-exit on`, `set-option -g history-limit 100000`, `new-session -d
 -s lead-<KEY> -c <repo>` with `AUTOBAHN_LEAD_UNATTENDED=1`,
 `AUTOBAHN_LEAD_SESSION=<uuid>`, `AUTOBAHN_LEAD_CLIENT=<client id>` and
-`AUTOBAHN_LEAD_SUBSCRIPTION=<[leads] subscription>` (empty for none; the
+`AUTOBAHN_LEAD_SUBSCRIPTION=<the routed subscription>` (empty for none; the
 same name is recorded in `current` as `subscription`, see "A lead's
 dispatch is confined to its own subscription" below), and the command
 plus the compiled-in resume prompt (`leads::prompt`) as the last argument.
@@ -9283,10 +9283,10 @@ warn for attended**, checked in `dispatch::scope::check`:
   as attended. Whether agy passes them is not verified. The check fails
   open: a client that sees no `AUTOBAHN_LEAD_UNATTENDED` warns rather than
   refuses. The lead's subscription is that
-  environment's `AUTOBAHN_LEAD_SUBSCRIPTION`, the `[leads] subscription`
-  at launch, not at dispatch, so a later edit of client.toml or a
-  per-launch choice (AB-3041) does not change what a running lead may
-  dispatch. Empty means launched under none, and then only local workers
+  environment's `AUTOBAHN_LEAD_SUBSCRIPTION`, the subscription the launch
+  chose (AB-3041), not one read at dispatch, so a later edit of
+  client.toml or a later launch's choice does not change what a running
+  lead may dispatch. Empty means launched under none, and then only local workers
   pass.
 - An unattended lead's dispatch of any other worker is refused before the
   claim and before a role's tokens are minted, with an error naming the
@@ -9302,11 +9302,12 @@ warn for attended**, checked in `dispatch::scope::check`:
   recorded), and the experiment pass counts no try against `MAX_TRIES`.
   The service, or an attended client, dispatches it on its next pass.
 - Any other caller (an attended session, the owner by hand, the service's
-  passes, `maintain`) is compared with `[leads] subscription`. A worker
-  outside the rule gets a warning on the job naming both, and the job
-  runs, the shape of the budget's warning above. With no `[leads]
-  subscription` there is no subscription to call the caller's own, and
-  nothing is warned.
+  passes, `maintain`) is compared with the `[leads]` subscriptions
+  (`subscriptions`, else `subscription`), any of which a lead may be
+  launched under (AB-3041). A worker on none of them, and not local, gets
+  a warning on the job naming both, and the job runs, the shape of the
+  budget's warning above. With neither key set there is no subscription
+  to call the caller's own, and nothing is warned.
 
 The worker-side `subscription` key and the per-subscription budget are
 unchanged.
@@ -9323,25 +9324,43 @@ task's earlier dispatch-time framing).
 
 `[leads] subscriptions` lists the candidate pools (the singular
 `subscription` still parses as a one-entry list); each
-`[subscriptions.<name>]` may set `vendor` (default `"claude"`), `profile`
-(the login's config directory; `~/` expands against the lead
-environment's home) and `profile_env` (the variable the launch sets to
-the profile, default `CLAUDE_CONFIG_DIR` for vendor `"claude"`). The
-budget's OAuth token follows the subscription's `credentials`, else
-`<profile>/.credentials.json`, so two logins read two different quotas,
-and the launch preflight checks and seeds the routed profile.
+`[subscriptions.<name>]` may set `vendor`, `profile` (the login's config
+directory; `~/` expands against the lead environment's home) and
+`profile_env` (the variable the launch sets to the profile, default
+`CLAUDE_CONFIG_DIR` for vendor `"claude"`). An unset `vendor` reads as
+`"claude"` for the profile variable and the usage reading. Only claude
+has a usage reader, so a subscription of another vendor must set
+`automatic_share` to 1 (never gated) or 0 (paused), and the keys that
+read a Claude login (`credentials`, `keychain_service`, `usage_url`) are
+refused on it. The budget's OAuth token follows the subscription's
+`credentials`, else `<profile>/.credentials.json`, so two logins read two
+different quotas. The launch preflight checks every listed claude login
+in its own profile with its own credentials file, runs a launch's checks
+in the chosen subscription's login (even when that is the service's own
+profile), and seeds that profile; the credentials notices and owner task
+name each login that is expired or expiring, and an expired login stops
+only the launches routed to it. The session records the
+`CLAUDE_CONFIG_DIR` it was launched with, so a dead lead's usage is read
+there and an owner question about a prompt names that login.
 
 Each round the leads loop evaluates every listed subscription's standing
-and, per vendor (`pools.rs`; vendors are independent, so one vendor's
-spent quota never pauses another's leads), launches under: a pool whose
-burn window is open first — its remainder is lost at its reset — then
+and, for each lead command, chooses among the subscriptions that apply to
+it (`pools.rs`): one whose explicit `vendor` is the command's, or one
+with no explicit `vendor` (and the singular `subscription`), which
+applies to every command, as before routing — a command's vendor is its
+program's file name, so a wrapper script would otherwise match no pool
+and launch ungated. One vendor's spent quota never pauses another's
+explicitly vendored leads. It launches under: a pool whose burn window is
+open first — its remainder is lost at its reset — then
 the pool whose window resets soonest, a pool with no known reset last;
 spent and unknown pools fall through; a tie keeps the owner's configured
 order, so the choice is deterministic. The chosen pool and the reason,
 including what fell through, go to the launch log and the lead's record
 (`subscription_reason`), and `AUTOBAHN_LEAD_SUBSCRIPTION` carries the
-choice for AB-3126's check as before. With every pool of the vendor
-spent, nothing launches and each subscription keeps its own notice.
+choice for AB-3126's check as before. `leads check` prints, per project,
+the subscription the next launch would run under and why, and runs the
+preflight in that login. With every applicable pool spent, nothing
+launches and each subscription keeps its own notice.
 
 An Anthropic account's monthly API credit (Max and Ultra plans carry
 one; it is spent only through API keys of the account's linked Console
@@ -9351,14 +9370,24 @@ pool: `[subscriptions.<name>.api_credit]` with `grant_usd` and
 cycle date — AB-3275, `docs/journal/2026-12-28-api-credit-reading.md`),
 `admin_key_env` plus `api_key_id` or `workspace_id` to read the cycle's
 spend from the Admin API cost endpoint (4-24 h lag; `reserve_usd` covers
-it), and its own `burn_window_hours` (default 24). A `billing = "api"`
+it), and its own `burn_window_hours` (default 24). The spend is the
+endpoint's total plus the cost the client's own credit-backed jobs on
+this machine reported since the response's `data_refreshed_at`, or those
+jobs' cost over the whole cycle when that is more; a null
+`data_refreshed_at`, or no admin key, is no reading. A job of the cycle
+that got the API's "credit balance is too low" error makes the credit
+exhausted until the cycle ends. The request follows no redirect, since
+it carries the admin key. A `billing = "api"`
 worker names the pool with `api_credit = "<name>"`. Its dispatch is
 refused, before the claim, while the credit is exhausted or unreadable:
 this guard fails closed, unlike the weekly budget's warning, because API
 billing past the credit charges real money. `allow_over_credit = true`
 on the table is the explicit owner override; every dispatch under it is
 logged and carries a job warning. Leads are never launched on API
-billing: credit pools gate dispatches, not launches.
+billing: credit pools gate dispatches, not launches. Preferring a credit
+pool that expires before every weekly reset would mean an unattended
+lead dispatching API-billed workers, which AB-3126 refuses; that is
+AB-3908's owner question, and `Pool::of_credit` is not used yet.
 
 #### Ruled out
 

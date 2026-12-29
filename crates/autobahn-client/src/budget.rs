@@ -1279,7 +1279,10 @@ mod tests {
         assert_eq!(b.standing("g", &agy(1.0), NOW).await, Standing::Unlimited);
         assert!(matches!(
             b.standing("g", &agy(0.0), NOW).await,
-            Standing::Over { case: Over::Spent, .. }
+            Standing::Over {
+                case: Over::Spent,
+                ..
+            }
         ));
         let st = b.standing("g", &agy(0.5), NOW).await;
         assert!(

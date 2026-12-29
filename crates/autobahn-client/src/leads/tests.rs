@@ -2016,8 +2016,10 @@ async fn a_dead_routed_lead_is_read_and_asked_about_in_its_own_profile() {
     );
     lp.round(&c).await;
     assert!(
-        w.server.calls().iter().any(|l| l.starts_with("question_text")
-            && l.contains("CLAUDE_CONFIG_DIR=/profiles/b")),
+        w.server
+            .calls()
+            .iter()
+            .any(|l| l.starts_with("question_text") && l.contains("CLAUDE_CONFIG_DIR=/profiles/b")),
         "{:?}",
         w.server.calls()
     );
