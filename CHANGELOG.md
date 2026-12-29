@@ -28,6 +28,7 @@ package when that version is new.
   claim, unlike the weekly budget's warning — while the credit is exhausted
   or unreadable, unless `allow_over_credit = true` on the table; the
   override is logged and warns on the job.
+- A client-start or service pass no longer leaves a done role job's token
   files and tokens until the next pass when the job's `supervisor.lock` is
   held for a moment. The pass's own earlier steps take that lock, and a child
   the client forks meanwhile holds a copy until it starts its program; the
