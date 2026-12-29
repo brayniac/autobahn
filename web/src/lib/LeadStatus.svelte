@@ -20,6 +20,8 @@
       <strong class="lead-state">Lead held</strong>
     {:else if row.status === "expired"}
       <strong class="lead-state">Lease expired</strong>
+    {:else if row.status === "off"}
+      <strong class="lead-state">Off: lead.enabled = false</strong>
     {:else}
       <span class="lead-state muted">No lead</span>
     {/if}

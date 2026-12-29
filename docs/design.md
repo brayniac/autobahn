@@ -2035,7 +2035,9 @@ launch nothing:
 
 - `lead_demand` returns `needed: false` whatever the reasons. The reasons
   are still listed, for information: the lead status page and a person
-  reading the call see what is waiting.
+  reading the call see what is waiting. The lead status page shows such a
+  project as `off`, naming the setting beside the suppressed demand
+  (AB-3756), rather than `quiet` beside nonzero counts.
 - `claim_lead` with `reserve: true` (the launch reservation, an automatic
   launch's first step) is refused, naming the setting. A claim without
   `reserve`, a hand-run lead's, is not checked.
@@ -15869,7 +15871,7 @@ JSON endpoints, beside the pages and under the same Host check, no token:
 
 | Route | Data |
 |---|---|
-| `/inbox.json` | The inbox's data, as embedded in `/inbox`: `questions`, each with `id`, `anchor` (the card's element id, `KEY-N-qM`), `task`, `project`, `title`, `question_html` and `context_html` (through `markdown::render`), `options` (`id`, `label`, `detail_html`, `recommended`), `recommendation`, `allow_other`, `asked_by`, `asked`, `asked_age` and `client_applied`; `unstructured`, each with `reference`, `project` and `title`; `items`, each with `reference`, `project`, `title`, `creator`, `created` and `excerpt`, and `flags`, each with `project`, `count`, `oldest`, `oldest_age` and `href`; `leads`, each with `project`, `href`, `status` (`needed`, `held`, `expired` or `quiet`), `lease` and `expired_lease` (`holder`, `session`, `client`, `reserved`, `claimed`, `claimed_age`, `renewed`, `renewed_age`, `expires`, `expires_in`), `last_end` (`kind` `released` or `expired`, `by`, `session`, `at`, `at_age`), `demand` (`kind`, `count`, `label`), `demand_text`, `oldest` and `oldest_age`. |
+| `/inbox.json` | The inbox's data, as embedded in `/inbox`: `questions`, each with `id`, `anchor` (the card's element id, `KEY-N-qM`), `task`, `project`, `title`, `question_html` and `context_html` (through `markdown::render`), `options` (`id`, `label`, `detail_html`, `recommended`), `recommendation`, `allow_other`, `asked_by`, `asked`, `asked_age` and `client_applied`; `unstructured`, each with `reference`, `project` and `title`; `items`, each with `reference`, `project`, `title`, `creator`, `created` and `excerpt`, and `flags`, each with `project`, `count`, `oldest`, `oldest_age` and `href`; `leads`, each with `project`, `href`, `status` (`needed`, `held`, `off` — demand that `lead.enabled = false` suppresses — `expired` or `quiet`), `lease` and `expired_lease` (`holder`, `session`, `client`, `reserved`, `claimed`, `claimed_age`, `renewed`, `renewed_age`, `expires`, `expires_in`), `last_end` (`kind` `released` or `expired`, `by`, `session`, `at`, `at_age`), `demand` (`kind`, `count`, `label`), `demand_text`, `oldest` and `oldest_age`. |
 | `/activity.json?hours=N` | The activity page's data, as embedded in `/activity`: `hours` (after clamping), `dropped_older`, `stopped_at` (the time of the newest event shown when the read stopped early, else null), `events_read_max`, `limit`, and `items`, each with `at`, `actor`, `kind`, `project`, `task`, `task_title`, `data`, `handoff_title` and `left_to_do`. Hidden projects' events are left out. |
 | `/p/{KEY}/about.json` | The about page's data: `key`, `name` and `summary_html` (the summary through `markdown::render`, or null when the summary is empty). A hidden or missing key answers 404. |
 | `/d.json/{KEY}/{path}` | The doc page's data: `title`, `project`, `path`, `version`, `updated_by`, `updated_at` and `html` (the body through `markdown::render`). The prefix is `/d.json/` because a doc path may itself end in `.json`. A hidden project or a missing doc answers 404. |

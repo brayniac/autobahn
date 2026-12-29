@@ -7,6 +7,12 @@ package when that version is new.
 
 ## Unreleased
 
+- The web lead status page says when `lead.enabled = false` suppresses
+  demand (AB-3756). Such a project showed "quiet" beside nonzero demand
+  counts, with nothing naming the setting; its row now reads
+  "Off: lead.enabled = false" beside the counts, and sorts after expired
+  leases and before quiet projects. `/inbox.json`'s lead rows gain the
+  `off` status. A disabled project with no demand still reads "quiet".
 - A lead's dispatch of a group's slot that its scope refuses (AB-3126) no
   longer clears the group's `stopped` marker (AB-3659); the marker is
   cleared only once the slot's scope check passes.

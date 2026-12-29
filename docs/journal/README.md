@@ -85,6 +85,7 @@ Newest first. Entries dated 2026-11-30 are retrospective, reconstructed on
 
 | Opened | Effort | Status | Result |
 | --- | --- | --- | --- |
+| 2026-12-29 | [The lead status page says when `lead.enabled = false` suppresses demand](2026-12-29-lead-off-on-status-page.md) | shipped | New lead row status `off` ("Off: lead.enabled = false" beside the demand counts) when the setting suppresses reasons; disabled with no reasons stays `quiet`; sorts after `expired`, before `quiet` |
 | 2026-12-28 | [Blocked on a person or on a machine](2026-12-28-blocked-on.md) | shipped | Nullable `tasks.blocked_on`; `attention` skips `external`; parked experiments mark it, leaving blocked clears it |
 | 2026-12-28 | [`lead.enabled = false` stops automatic lead launches](2026-12-28-lead-enabled-enforced.md) | shipped | Enforced three ways: `lead_demand` says `needed: false` (reasons kept, informational), `claim_lead` refuses a launch reservation (hand-run claims unaffected), the client loop waits on `settings.enabled` false with a log line; re-read every round; running leads not wound down |
 | 2026-12-28 | [The budget reads a macOS keychain login, and an unknown budget launches no unattended lead](2026-12-28-keychain-budget-read.md) | shipped | With no credentials file on macOS the token is read from Claude Code's keychain item (`Claude Code-credentials`, plus a profile hash for `CLAUDE_CONFIG_DIR`; `keychain_service` overrides; not yet run on a Mac); an unknown budget stops unattended lead launches and warns on dispatch; `leads check` names each subscription's source |
