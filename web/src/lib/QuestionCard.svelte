@@ -1,26 +1,48 @@
 <script lang="ts">
-  import { getToken, postAnswer } from "./answer";
+  import { SIGNIN_PATH, getToken, postAnswer } from "./answer";
   import { taskHref } from "./data";
-  import type { InboxQuestion } from "./types/api";
+  import type { InboxQuestion, SignedIn } from "./types/api";
 
   let {
     q,
+    auth = null,
     fetchImpl = fetch,
     store = localStorage,
-  }: { q: InboxQuestion; fetchImpl?: typeof fetch; store?: Storage } = $props();
+  }: {
+    q: InboxQuestion;
+    /** The signed-in state; null when web sign-in is not configured. */
+    auth?: SignedIn | null;
+    fetchImpl?: typeof fetch;
+    store?: Storage;
+  } = $props();
 
   let choice = $state("");
   let note = $state("");
   let sending = $state(false);
   let done = $state<string | null>(null);
   let error = $state<string | null>(null);
+  // The server answered 401 to a signed-in answer: the session expired or
+  // was ended elsewhere.
+  let sessionEnded = $state(false);
 
   async function submit() {
     error = null;
-    const token = getToken(store);
-    if (token === null) {
-      error = "No answer token in this browser: set one on the token page.";
-      return;
+    sessionEnded = false;
+    // With sign-in configured, only the session cookie answers: a stored
+    // answer token is never read (the inbox deletes it). Without sign-in,
+    // the stored answer token answers.
+    let token: string | null = null;
+    if (auth !== null) {
+      if (auth.actor === null) {
+        error = "Not signed in: sign in to answer.";
+        return;
+      }
+    } else {
+      token = getToken(store);
+      if (token === null) {
+        error = "No answer token in this browser: set one on the token page.";
+        return;
+      }
     }
     if (choice === "") {
       error = "Pick an option.";
@@ -34,7 +56,11 @@
     const r = await postAnswer(q.id, choice, note, token, fetchImpl);
     sending = false;
     if (r.ok) done = r.answer;
-    else error = `Not answered (${r.status}): ${r.error}`;
+    else if (auth !== null && r.status === 401) {
+      // The choice and the note stay, so the person can sign in in another
+      // tab and answer again from here.
+      sessionEnded = true;
+    } else error = `Not answered (${r.status}): ${r.error}`;
   }
 </script>
 
@@ -96,6 +122,13 @@
       </label>
       <button type="button" onclick={submit}>Answer</button>
     </fieldset>
+  {/if}
+  {#if sessionEnded}
+    <p class="error" role="alert">
+      Your session ended.
+      <a href={SIGNIN_PATH} target="_blank" rel="noopener">Sign in</a>
+      in a new tab, then answer again.
+    </p>
   {/if}
   {#if error !== null}<p class="error" role="alert">{error}</p>{/if}
 </article>

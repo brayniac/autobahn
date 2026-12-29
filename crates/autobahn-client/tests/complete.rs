@@ -47,6 +47,7 @@ async fn setup() -> Setup {
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
             researcher_url: None,
+            web_auth: None,
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1330,6 +1331,7 @@ async fn select_attempt_mcp_tool_calls_server_and_prefers_codex_model_metadata()
             metrics_exclude_projects: vec![],
             ui_exclude_projects: vec![],
             researcher_url: None,
+            web_auth: None,
         },
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

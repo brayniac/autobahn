@@ -2199,6 +2199,59 @@ A token whose row says `answer` but whose actor is an agent, or which is a
 job token, is refused as unauthorized. `token-list` shows answer tokens like
 any other token of the user, as `human`; revoke one with `token-revoke`.
 
+### Web sign-in sessions
+
+With `serve --config` set (AB-3948; README, "Web sign-in"), a person in a
+browser can sign in with an OpenID Connect provider instead of pasting an
+answer token. The flow (ported from brayniac/bark) lives in `oidc.rs` (the
+authorization code flow with PKCE: discovery, JWKS with a refetch on an
+unknown key id, RS256-only ID-token validation, `aud`/`azp`, nonce,
+`email_verified`), `signin.rs` (the config file, the `[[web.users]]`
+allowlist mapping a verified email to a user's human-actor handle, and the
+session store: sessions keyed by the SHA-256 of a random 256-bit cookie
+value, persisted to `[session] state_file` (mode 0600) so restarts keep
+sign-ins, dropped on load when expired or when the allowlist no longer maps
+their email to their actor) and `web/login.rs` (`GET /api/oidc/login`,
+`GET /api/oidc/callback`, `POST /api/logout`, mounted in the UI router only
+when configured).
+
+The session cookie is `HttpOnly`, `SameSite=Strict` and `Secure`, and
+holds only the opaque session id. It is named `__Host-autobahn_session`, so
+a browser refuses it unless it is `Secure`, has `Path=/` and no `Domain`:
+a sibling subdomain or a plain-HTTP page cannot set or shadow it. The
+sign-in's state cookie needs `Path=/api/oidc`, which `__Host-` forbids, so
+it is `__Secure-autobahn_oidc_state`. With `cookie_secure = false`, allowed
+only for a loopback `public_origin`, both drop `Secure` and the prefix.
+The bearer middleware accepts the session exactly where it accepts an
+answer token: a request without an `Authorization` header resolves the
+cookie to the mapped user's human actor with `Actor::answer_only` set, so
+the HTTP route allowlist, the MCP tool allowlist and `answer_question`'s
+only-a-person rule apply unchanged, and `owner_answered` names the person.
+Every non-GET request that carries the session cookie, `POST /api/logout`
+included, must also send an `Origin` equal to `public_origin`, else it gets
+403 and changes nothing — a second fence behind `SameSite=Strict`, as in
+bark. A sign-in whose email is not in `[[web.users]]`, or whose entry
+names a handle that is no user, gets a refusal page and no cookie; `serve`
+also warns at startup about each such handle. Without `--config` nothing
+is mounted and a cookie authenticates nothing.
+
+The config file is checked at startup: `public_origin` must be exactly the
+origin a browser sends (`https`, a lower-case host, a port only when not
+the default, no path), `public_origin` and `oidc.issuer` must be `https`
+unless their host is loopback, and `session.ttl_hours` must fit in seconds
+past the current time.
+
+Sign-ins in progress are kept in memory, keyed by their `state`, for ten
+minutes, at most 16,384 at once; when the map is full, the one closest to
+expiry is dropped. `GET /api/oidc/login` needs no credential, so anyone
+who can reach the server can fill the map and so cancel a person's sign-in
+in progress, who then signs in again. That is accepted: it costs a retry,
+not access (a dropped sign-in can never complete, and live sessions are
+untouched), and the alternatives are worse — an unbounded map is a memory
+exhaustion, and refusing new sign-ins when full would lock the owner out
+for as long as the flood lasts. The UI is meant to be reached only through
+the front end, which can rate-limit the route.
+
 ### Push notifications
 
 The owner is told that a question waits without watching the inbox
@@ -16317,8 +16370,8 @@ The app:
 | `/` | One row per project, active or not: a status badge, tasks in backlog, ready, in progress, review and blocked (open proposed tasks left out), proposed tasks that are not research flags, open research flags, attention items, last activity as a relative time, and notional spend over the period (`?days=`, default 30). When any `owner` or `user`-scoped memory was activated in the last 14 days, a "Recent memory activations" table below the projects (omitting descriptions for `user`-scoped activations and leaving `memory_activated` out of badges). Below that, the three heatmaps across every visible project. Served by the Svelte app (`web/src/pages/Overview.svelte`, heatmaps in `web/src/lib/Heatmap.svelte`); the badge, its reason and the relative last-activity time are decided in Rust (`status_badge`, `rel_age`) and reach the page as data. While the tab is visible, `Overview.svelte` polls `/overview.json?days=<current>` every 30 s (`OVERVIEW_REFRESH_MS` in `web/src/lib/overviewRefresh.ts`) and updates badges, counts, last activity, memory activations and heatmaps in place without recreating SVG nodes or losing the spend heatmap toggle (AB-177). Polling pauses while `document.visibilityState === "hidden"`, fetches once on becoming visible, and skips ticks while a request is in flight. On a non-2xx, network or malformed-JSON failure, the page keeps the last snapshot and shows a stale note with the last UTC update time until the next successful poll; a `401` stops silent interval retries and shows a session-expired note with a `Retry` button until `Retry` or a visibility resume succeeds. |
 | `/p/{KEY}` | Board by state (backlog, ready, in_progress, review, blocked), after an Inbox column of the open proposed tasks (left out of backlog), with ref, title, priority, labels, assignee or lease holder, a `proposed` tag, and the creator when that actor is held; workstreams; recent activity; docs. A task with a workstream shows the workstream's name as a coloured label linking to `/p/{KEY}?ws={slug}`; the colour is the workstream's position by creation time (then slug) in a fixed ten-colour palette, the same on the board, legend and task page, so the first ten workstreams of a project never share one. `?ws={slug}` shows only that workstream's tasks, with a heading that links back to the unfiltered board; `?ws=-` shows the tasks with no workstream (`-` cannot be a slug, so `?ws=none` is a workstream whose slug is `none`); a slug that names no workstream in the project gives an empty board with a note, not an error. Each column shows up to 20 cards, by priority then last update, from one `search_tasks` call per column (not the brief's 100-task list); a column with more ends in a "+N more" link to `?state={state}`. `?state=` shows that one column with up to 500 cards and says so when it has more; it combines with `?ws=`, and a value that is not a column gives an empty board with a note. The Inbox column shows only with neither `?ws=` nor `?state=`; its "+N more" links to `?proposed=true`, which shows the Inbox column alone with up to 500 cards; `?proposed=false` leaves it out. The links that clear `?ws=` or `?state=`, and a column's "+N more", keep a known `?proposed=`. Recent activity leaves out events of proposed tasks. Column counts are the project's tasks per state, or the workstream's under `?ws=`. The workstreams table is a legend: each workstream's coloured label (goal on hover) with open and done counts, linking to the filtered board. Below the board and the legend, a usage section for the period (`?days=`, default 30; the period links keep a known `?ws=`, `?state=` and `?proposed=`): spend per day by kind (chart), spend by kind, by model and worker, the top 10 tasks by spend, and the three heatmaps for the project. Served by the Svelte app (`web/src/pages/Project.svelte`); the shell carries `ProjectData` (the board's columns and cards with each workstream's palette index, the legend, the usage `Report`, the heatmaps, the period links, the recent events and the docs, and `lead`, the project's lead row as on `/inbox`, shown above the board under "Lead"). `workstream_colors` stays in Rust. |
 | `/p/{KEY}/about` | The project's summary, rendered as markdown, and a link back to `/p/{KEY}`. Linked from the project page only when the summary is not empty. With an empty summary the page says "No summary." Served by the Svelte app (`web/src/pages/About.svelte`); the server renders the markdown and the page inserts it with `{@html}`. |
-| `/inbox/token` | Keeps an answer token in this browser's `localStorage` (key `autobahn-answer-token`) after checking it with `GET /api/me`, or forgets it. Sends nothing else. Served by the Svelte app (`web/src/pages/InboxToken.svelte`). |
-| `/inbox` | First a "Questions" section: one card per open owner question, newest first, with the task reference (linked) and title, who asked and when, the question, the context folded, each option as a radio button with its label and detail, the recommendation marked, an "Other" choice and note box when the question allows it, and an Answer button. The button posts to `POST /api/questions/{id}/answer` with the answer token from `/inbox/token` as `Authorization: Bearer`, through the bearer layer; the page shows the server's refusal if any. Below, "Unstructured": open tasks labelled `needs-owner` with no open question, linked. Then a "Leads" section (AB-2543), one row per active project, and per inactive project with a lease or demand: the unscoped lead lease (holder, session, client, claimed, renewed (the expiry less the lease length), expires in), or a lease past its expiry not yet swept, shown as expired and not held; otherwise how the last session ended (released cleanly, or died: its lease expired); and the project's `lead_demand` reasons counted by kind ("2 reviews, 1 answered question") with the oldest's age. Rows are ordered: projects that need a lead (demand, no live lease, and `lead.enabled` true) first, highlighted, oldest demand first; then held leases; then expired leases without demand; then projects with no live lease whose demand `lead.enabled = false` suppresses, shown as "Off: lead.enabled = false"; then the rest, dim; by key within a group. The rows come from `Service::lead_demand`, called as the UI's viewer with no `client`, `research_inbox` or `finished_experiments`, so `research_flag` and `experiment_returned` never show. Then proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
+| `/inbox/token` | Keeps an answer token in this browser's `localStorage` (key `autobahn-answer-token`) after checking it with `GET /api/me`, or forgets it. Sends nothing else. With web sign-in configured (AB-3948) the paste form is hidden and a stored token is deleted: the page says who is signed in with a sign-out button, or links to `GET /api/oidc/login`. Served by the Svelte app (`web/src/pages/InboxToken.svelte`). |
+| `/inbox` | First a "Questions" section: one card per open owner question, newest first, with the task reference (linked) and title, who asked and when, the question, the context folded, each option as a radio button with its label and detail, the recommendation marked, an "Other" choice and note box when the question allows it, and an Answer button. The button posts to `POST /api/questions/{id}/answer` through the bearer layer — with web sign-in configured (AB-3948), with the session cookie and no Authorization header (signed out, the card says to sign in, and a 401 says the session ended with a sign-in link that opens in a new tab, keeping the choice and note), otherwise with the answer token from `/inbox/token` as `Authorization: Bearer`; the page shows the server's refusal if any. With web sign-in configured the section says who is signed in with a sign-out button, or links to the sign-in, and the page deletes any answer token stored in the browser, on load and on sign-out. Below, "Unstructured": open tasks labelled `needs-owner` with no open question, linked. Then a "Leads" section (AB-2543), one row per active project, and per inactive project with a lease or demand: the unscoped lead lease (holder, session, client, claimed, renewed (the expiry less the lease length), expires in), or a lease past its expiry not yet swept, shown as expired and not held; otherwise how the last session ended (released cleanly, or died: its lease expired); and the project's `lead_demand` reasons counted by kind ("2 reviews, 1 answered question") with the oldest's age. Rows are ordered: projects that need a lead (demand, no live lease, and `lead.enabled` true) first, highlighted, oldest demand first; then held leases; then expired leases without demand; then projects with no live lease whose demand `lead.enabled = false` suppresses, shown as "Off: lead.enabled = false"; then the rest, dim; by key within a group. The rows come from `Service::lead_demand`, called as the UI's viewer with no `client`, `research_inbox` or `finished_experiments`, so `research_flag` and `experiment_returned` never show. Then proposed tasks that are not research flags, newest first, across projects, with creator and the first 300 characters of the body; then a "Research flags" table, one row per project with its open flags, the age of the oldest and a link to `/p/{KEY}?proposed=true`. Served by the Svelte app (`web/src/pages/Inbox.svelte`). |
 | `/t/{KEY-N}` | Body, acceptance, the task's owner questions (each with its state, options, recommendation, answer, application or withdrawal, and a link to the inbox card while open), handoffs (markdown), attempts with review verdicts and findings and each attempt's tokens and notional cost, usage totals with a link to the attempts table, history. A task with an attempt group has an "Attempt group" section: the group's base and state, each slot with its worker, model, attempt, verdict and branch, and the selection with its tiers once made. A task without a group is unchanged. A task with a workstream shows the workstream's label next to its state and priority, linking to the filtered board. |
 | `/d/{KEY}/{path}` | One project doc, rendered. Served by the Svelte app (`web/src/pages/Doc.svelte`) like the about page. |
 | `/activity?hours=N` | The catch-up feed for the last N hours (default 24, at most 720), newest first, 1000 events at most, leaving out events of proposed tasks (open or declined) before that limit. `catch_up` pages oldest first and the page reads at most 20 pages of 1000: when the window has more events than that, it shows the 1000 events up to the last one read, not the newest, and says so. A `?hours=` that is not an integer answers 400; one outside 1 to 720 is clamped. Served by the Svelte app (`web/src/pages/Activity.svelte`). |
@@ -16365,21 +16418,29 @@ Access:
   which clients can read. Any client that can connect to the listen address
   can read every page (for example by sending the server's IP as Host).
   Limit access with the listen address or a firewall.
-- There is no login. Every read runs as a fixed viewer: an admin actor that
-  exists only in memory, so it sees every customer. The activity page passes
-  an explicit window to `catch_up`, so the viewer never reads or writes a
-  catch-up mark.
+- Reads need no login. Every read runs as a fixed viewer: an admin actor
+  that exists only in memory, so it sees every customer. The activity page
+  passes an explicit window to `catch_up`, so the viewer never reads or
+  writes a catch-up mark. Web sign-in (AB-3948; "Web sign-in sessions"
+  above) authenticates only the inbox's answers; it does not scope reads.
 - Only GET (and HEAD) is routed; other methods get 405. A path that is
   neither a UI route nor `/healthz` or `/metrics` answers 401 without a
   valid token and 404 with one, so an unauthenticated caller cannot tell
   real `/api` routes from missing ones. Accepting or
   declining a proposed task stays in MCP (`accept_task`, `update_task`).
+  The exception is web sign-in, when configured: the UI router then also
+  routes `GET /api/oidc/login`, `GET /api/oidc/callback` and
+  `POST /api/logout`, which touch only the session store; unconfigured,
+  those paths answer 401 like any unknown path.
 - The one write a page makes is the inbox's answer to an owner question,
   which a script posts to the JSON API (`POST /api/questions/{id}/answer`)
-  with an answer token as a bearer header; it goes through the bearer layer,
-  not the UI router, and is recorded as the token's person. A bearer header,
-  not a cookie, so a page on another site cannot make the browser send it,
-  and there is no CSRF exposure. The CSP is unchanged: the request is
+  with an answer token as a bearer header, or, signed in, with the session
+  cookie; either way it goes through the bearer layer,
+  not the UI router, and is recorded as the person. A bearer header cannot
+  be sent by a page on another site; the session cookie is
+  `SameSite=Strict`, so a cross-site page cannot send it either, and a
+  cookie-authenticated write must also carry the page's own `Origin`. The
+  CSP is unchanged: the request is
   same-origin (`connect-src 'self'`), and no `<form>` is submitted
   (`form-action 'none'`).
 - The server is multi-tenant, so any client that can connect sees every
