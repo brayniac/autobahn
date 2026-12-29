@@ -73,7 +73,10 @@ same audit record whichever interface it came through.
   workstream and any number of labels. `proposed` (a column, so the creator
   cannot clear it with `update_task`) is set on a task a held actor created,
   or whose title, body, acceptance or labels a held actor changed, until a
-  trusted actor accepts it.
+  trusted actor accepts it. A derived, read-time `stage` (the delivery
+  pipeline the owner reads: development, measuring, review, merge, ...) is
+  designed in [docs/pipeline.md](pipeline.md); it is computed from the state
+  and other existing data, never stored, and changes none of the above.
 - **workstream**: the goal a set of tasks in one project serves, such as
   "inference gateway" or "worker reliability". See "Workstreams and labels"
   below.
