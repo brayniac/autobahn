@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use anyhow::{Result, bail};
 
-use super::server::{End, Lease, Question, Reason, Release};
+use super::server::{End, HandoffDoc, Lease, Question, Reason, Release};
 use super::tmux::Launch;
 use super::*;
 
@@ -19,6 +19,10 @@ struct FakeServer {
     down: Mutex<bool>,
     usage: Mutex<bool>,
     calls: Mutex<Vec<String>>,
+    /// The project's lead handoff docs, as `list_docs` would list them.
+    docs: Mutex<Vec<HandoffDoc>>,
+    /// `list_docs` fails while `lead_demand` answers.
+    docs_down: Mutex<bool>,
 }
 
 impl FakeServer {
@@ -79,6 +83,13 @@ impl LeadServer for &FakeServer {
             self.log(format!("record_usage_profile {session} {}", p.display()));
         }
         Ok(())
+    }
+    async fn lead_handoffs(&self, project: &str) -> Result<Vec<HandoffDoc>> {
+        if *self.down.lock().unwrap() || *self.docs_down.lock().unwrap() {
+            bail!("unreachable");
+        }
+        self.log(format!("lead_handoffs {project}"));
+        Ok(self.docs.lock().unwrap().clone())
     }
     async fn register(&self, r: &Registration) -> Result<()> {
         self.log(format!("register {}", r.lead_projects.join(",")));
@@ -263,6 +274,32 @@ impl World {
                 client: Some("client-1".into()),
                 reserved: false,
             })
+        });
+    }
+    /// The lead released its lease without running lead-suspend: no
+    /// handoff doc, and no `handoff_path` on the release (AB-3818).
+    fn lead_releases_without_doc(&self, key: &str) {
+        let s = self.pd(key).current().unwrap().session;
+        let at = self.clock.now();
+        self.server.set(key, |d| {
+            d.lead_lease = None;
+            d.last_release = Some(Release {
+                session: s.clone(),
+                at,
+                handoff_path: None,
+            });
+            d.last_end = Some(End {
+                kind: "released".into(),
+                session: s,
+                at,
+            });
+        });
+    }
+    /// A lead handoff doc version written now.
+    fn doc_written(&self, path: &str) {
+        self.server.docs.lock().unwrap().push(HandoffDoc {
+            path: path.into(),
+            written_ms: self.clock.now(),
         });
     }
     /// The lead suspended: handoff, usage, release.
@@ -685,6 +722,269 @@ async fn a_released_lead_that_never_goes_idle_is_killed_after_twice_the_grace() 
     // clean end, and the deaths count stays clear.
     assert!(w.pd("AB").last_end().unwrap().clean);
     assert_eq!(w.pd("AB").deaths().count, 0);
+}
+
+#[tokio::test]
+async fn a_release_with_no_suspend_handoff_is_nudged_not_exited_and_exits_once_the_doc_exists() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    // The lead releases its lease without lead-suspend: no doc written.
+    w.lead_releases_without_doc("AB");
+    w.mux.with("AB", |p| p.screen = "done\n│ > \n".into());
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION], "{did:?}");
+    assert!(
+        did.iter().any(|l| l.contains("no suspend handoff")),
+        "{did:?}"
+    );
+    assert!(w.pd("AB").current().unwrap().suspend_nudge_ms.is_some());
+    // The nudged lead suspends: doc, usage; the repeated release does not
+    // change the stored one, so the doc is what the client sees.
+    *w.server.usage.lock().unwrap() = true;
+    w.doc_written("handoffs/lead-2026-12-29");
+    w.mux.with("AB", |p| p.screen = "suspended\n│ > \n".into());
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION, EXIT_COMMAND]);
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    lp.round(&c).await;
+    assert!(w.pd("AB").last_end().unwrap().clean);
+    assert_eq!(w.pd("AB").deaths().count, 0);
+}
+
+#[tokio::test]
+async fn a_nudged_lead_that_never_writes_the_doc_is_killed_after_the_grace() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.lead_releases_without_doc("AB");
+    w.mux.with("AB", |p| p.screen = "done\n│ > \n".into());
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION]);
+    // The doc never appears: the grace ends the session, and the journal
+    // line names the missing doc.
+    for _ in 0..14 {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+        assert!(w.mux.exists("AB"), "not past the grace yet");
+    }
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    assert!(did.iter().any(|l| l.contains("handoffs/lead-*")), "{did:?}");
+    assert!(!w.pd("AB").last_end().unwrap().clean);
+    assert_eq!(w.pd("AB").deaths().count, 1);
+}
+
+#[tokio::test]
+async fn a_release_that_names_no_doc_but_wrote_one_is_exited_and_clean() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    // The lead wrote the doc but called release_lead without handoff_path.
+    *w.server.usage.lock().unwrap() = true;
+    w.doc_written("handoffs/lead-2026-12-29");
+    w.lead_releases_without_doc("AB");
+    w.mux.with("AB", |p| p.screen = "done\n│ > \n".into());
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(
+        w.mux.typed("AB"),
+        [EXIT_COMMAND],
+        "no nudge: the doc exists"
+    );
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    lp.round(&c).await;
+    assert!(w.pd("AB").last_end().unwrap().clean);
+    assert_eq!(w.pd("AB").deaths().count, 0);
+}
+
+/// Launch AB, claim, release with no doc, sit idle: two rounds later the
+/// client has typed the suspend nudge.
+async fn nudged(w: &World, lp: &mut L<'_>, c: &Config) {
+    launched(w, lp, c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(c).await;
+    w.lead_releases_without_doc("AB");
+    w.mux.with("AB", |p| p.screen = "done\n│ > \n".into());
+    w.clock.advance(MIN);
+    lp.round(c).await;
+    w.clock.advance(MIN);
+    lp.round(c).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION]);
+}
+
+#[tokio::test]
+async fn a_lead_handoff_from_before_the_session_does_not_count_as_its_suspend_doc() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    // The last session's doc, written before this one started.
+    w.doc_written("handoffs/lead-2026-12-28");
+    w.clock.advance(MIN);
+    nudged(&w, &mut lp, &c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION]);
+}
+
+#[tokio::test]
+async fn a_lead_nudged_late_is_not_killed_while_it_writes_the_doc() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.lead_releases_without_doc("AB");
+    // Busy for 28 minutes after the release.
+    for i in 0..28 {
+        w.mux.with("AB", |p| {
+            p.screen = format!("✻ working {i} (esc to interrupt)")
+        });
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+    }
+    assert!(w.mux.typed("AB").is_empty());
+    // Idle: nudged at about 29 minutes after the release.
+    w.mux.with("AB", |p| p.screen = "done\n│ > \n".into());
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION]);
+    // It writes the doc and is still busy a few minutes later.
+    w.doc_written("handoffs/lead-2026-12-29");
+    for i in 0..3 {
+        w.mux.with("AB", |p| {
+            p.screen = format!("✻ writing {i} (esc to interrupt)")
+        });
+        w.clock.advance(MIN);
+        let did = lp.round(&c).await;
+        assert!(w.mux.exists("AB"), "killed while writing the doc: {did:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_busy_nudged_lead_that_never_writes_the_doc_is_killed_after_the_grace() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    nudged(&w, &mut lp, &c).await;
+    for i in 0..14 {
+        w.mux.with("AB", |p| {
+            p.screen = format!("✻ working {i} (esc to interrupt)")
+        });
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+        assert!(w.mux.exists("AB"), "not past the grace yet");
+    }
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    assert!(did.iter().any(|l| l.contains("handoffs/lead-*")), "{did:?}");
+    assert_eq!(w.pd("AB").deaths().count, 1);
+}
+
+#[tokio::test]
+async fn a_released_lead_whose_doc_check_keeps_failing_is_killed_after_twice_the_grace() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    launched(&w, &mut lp, &c).await;
+    w.lead_claims("AB");
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.lead_releases_without_doc("AB");
+    w.mux.with("AB", |p| p.screen = "done\n│ > \n".into());
+    // `list_docs` fails; `lead_demand` still answers.
+    *w.server.docs_down.lock().unwrap() = true;
+    for _ in 0..29 {
+        w.clock.advance(MIN);
+        lp.round(&c).await;
+        assert!(w.mux.exists("AB"), "not past twice the grace yet");
+        assert!(w.mux.typed("AB").is_empty(), "neither nudged nor exited");
+    }
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(!w.mux.exists("AB"), "{did:?}");
+    assert!(
+        did.iter()
+            .any(|l| l.contains("check for a suspend handoff")),
+        "{did:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_nudged_leads_own_dispatches_do_not_launch_another_lead() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    nudged(&w, &mut lp, &c).await;
+    w.clock.advance(MIN);
+    *w.server.usage.lock().unwrap() = true;
+    w.doc_written("handoffs/lead-2026-12-29");
+    let doc_at = w.clock.now();
+    w.mux.with("AB", |p| p.screen = "suspended\n│ > \n".into());
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    lp.round(&c).await;
+    assert_eq!(w.mux.typed("AB"), [SUSPEND_INSTRUCTION, EXIT_COMMAND]);
+    w.mux.with("AB", |p| p.dead = Some(Some(0)));
+    lp.round(&c).await;
+    assert!(w.pd("AB").last_end().unwrap().clean);
+    // The server dates the doc's "Next dispatches" from its version.
+    w.server.set("AB", |d| {
+        d.needed = true;
+        d.reasons = vec![Reason {
+            kind: "ready_dispatch".into(),
+            task: "AB-2".into(),
+            since: doc_at,
+        }];
+    });
+    w.clock.advance(60 * MIN);
+    lp.round(&c).await;
+    lp.round(&c).await;
+    assert_eq!(w.mux.launches().len(), 1, "relaunched for its own doc");
+}
+
+#[tokio::test]
+async fn the_leads_listing_shows_a_nudged_session() {
+    let w = World::new();
+    let mut lp = w.lp();
+    let c = cfg(AB);
+    nudged(&w, &mut lp, &c).await;
+    let s = super::cli::list(&c, w.tmp.path(), w.clock.now());
+    assert!(
+        s.contains("released its lease with no handoffs/lead-* doc written, nudged to suspend at"),
+        "{s}"
+    );
 }
 
 #[tokio::test]

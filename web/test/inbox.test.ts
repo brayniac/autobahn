@@ -216,6 +216,31 @@ describe("Inbox leads", () => {
     expect(rows[1].textContent).toContain("No lead and no demand.");
   });
 
+  it("names lead.enabled = false when it suppresses demand", () => {
+    const { container } = render(Inbox, {
+      data: {
+        ...EMPTY,
+        items: [],
+        flags: [],
+        leads: [
+          {
+            ...QUIET,
+            status: "off",
+            demand: [{ kind: "review", count: 2, label: "2 reviews" }],
+            demand_text: "2 reviews",
+            oldest: "2026-12-10T07:00:00Z",
+            oldest_age: "3 h ago",
+          },
+        ],
+      },
+    });
+    const row = container.querySelector("section.leads .lead-row")!;
+    expect(row.classList.contains("lead-off")).toBe(true);
+    expect(row.textContent).toContain("Off: lead.enabled = false");
+    expect(row.textContent).toContain("2 reviews");
+    expect(row.textContent).not.toContain("No lead and no demand.");
+  });
+
   it("shows an expired, unswept lease as expired, not held", () => {
     const { container } = render(Inbox, {
       data: {

@@ -72,6 +72,11 @@ pub struct Current {
     /// lease and sat at its prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_sent_ms: Option<i64>,
+    /// When the client typed the suspend instruction into a session that
+    /// released its lease without a suspend handoff doc (AB-3818), instead
+    /// of `/exit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspend_nudge_ms: Option<i64>,
     /// Set when the session is gone and its end not yet classified (the
     /// server could not be asked).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -351,6 +356,7 @@ mod tests {
             converted: false,
             wind_down: None,
             exit_sent_ms: None,
+            suspend_nudge_ms: None,
             ended: None,
         };
         p.set_current(Some(&c)).unwrap();

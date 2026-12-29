@@ -1031,6 +1031,37 @@ async fn an_exclusion_hides_projects_merged_into_a_hidden_one() {
     }
 }
 
+/// What is left of a merged project is off the overview with no exclusion
+/// configured, while its old key still resolves to the destination.
+#[tokio::test]
+async fn the_overview_leaves_out_a_merged_project() {
+    let w = world(&[]).await;
+    let root = w.svc.create_user("merger", "M", true).await.unwrap();
+    let customer = w.svc.get_project(&root, "WEB").await.unwrap().customer;
+    w.svc
+        .create_project(&root, &customer, "GONE", "Gone", "", None)
+        .await
+        .unwrap();
+    w.svc
+        .merge_project("GONE", "WEB", &Default::default())
+        .await
+        .unwrap();
+    let body = page(&w, "/").await;
+    let data = overview_data(&body);
+    let keys: Vec<&str> = data["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["key"].as_str().unwrap())
+        .collect();
+    assert!(!keys.contains(&"GONE_MERGED"), "{keys:?}");
+    assert!(keys.contains(&"WEB"), "{keys:?}");
+    // The old key still reaches the destination's page.
+    let (status, body) = get_with(&w.base, "/p/GONE", None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("WEB"), "{body}");
+}
+
 /// Web doc pages under a merged key apply its `doc_prefix`, including when a
 /// path exists in both projects, and fall back to the destination's own doc.
 #[tokio::test]
@@ -4870,6 +4901,80 @@ async fn overview_shows_memory_activations_without_user_description_and_outside_
     assert!(after["memory_activations"].as_array().unwrap().is_empty());
 }
 
+/// A project merged into a hidden one keeps its repository on its leftover
+/// row, so a repository-scoped activation for that repository stays off the
+/// overview, though the leftover is in no listing and the customer has
+/// another visible project.
+#[tokio::test]
+async fn overview_hides_a_repository_activation_of_a_project_merged_into_a_hidden_one() {
+    use autobahn_server::model::{MemoryAuthority, MemoryScope, MemorySourceKind, MemoryType};
+    use autobahn_server::service::{MemoryRoute, NewMemory};
+
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "WEB", "Website", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&alice, "acme", "SECRET", "Secret", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&alice, "acme", "GONE", "Gone", "", Some("acme/gone-repo"))
+        .await
+        .unwrap();
+    svc.merge_project("GONE", "SECRET", &Default::default())
+        .await
+        .unwrap();
+    let app = api::router(
+        svc.clone(),
+        api::Config {
+            allowed_hosts: vec![],
+            metrics_exclude_projects: vec![],
+            ui_exclude_projects: vec!["SECRET".into()],
+            researcher_url: None,
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let w = World {
+        base,
+        svc: svc.clone(),
+        token: String::new(),
+    };
+    let m = svc
+        .write_memory(
+            &alice,
+            NewMemory {
+                scope: MemoryScope::Repository,
+                customer: Some("acme".into()),
+                project: None,
+                repo: Some("acme/gone-repo".into()),
+                mem_type: MemoryType::Feedback,
+                authority: Some(MemoryAuthority::Owner),
+                description: "Hidden gone-repo owner rule".into(),
+                body: "Body of the gone-repo rule".into(),
+                source_kind: MemorySourceKind::Conversation,
+                source_ref: "session:1".into(),
+                task: None,
+                expires_with_source_task: false,
+                model: None,
+                reverify_after_days: None,
+                supersedes_id: None,
+                confirm_supersede_owner: false,
+                allow_similar: true,
+                distinct_reason: Some("test".into()),
+                route: MemoryRoute::Api,
+            },
+        )
+        .await
+        .unwrap();
+    let raw = page(&w, "/overview.json").await;
+    assert!(!raw.contains(&m.id), "{raw}");
+    assert!(!raw.contains("gone-repo"), "{raw}");
+}
+
 #[tokio::test]
 async fn overview_json_reflects_task_claim_and_move_to_review_with_connect_src_csp() {
     let clock = Clock::manual(1_800_000_000_000);
@@ -5337,6 +5442,79 @@ async fn an_expired_lease_with_demand_reads_as_needed() {
     let docs = lead_of(&data, "DOCS");
     assert_eq!(docs["status"], "needed", "{docs}");
     assert_eq!(docs["expired_lease"]["session"], "docs-lead");
+}
+
+#[tokio::test]
+async fn lead_enabled_false_with_demand_reads_as_off_not_quiet() {
+    use autobahn_server::service::clients::LeadSettingsUpdate;
+    let w = lead_world().await;
+    let alice = w.svc.authenticate(&w.token).await.unwrap();
+    let disable = |key: &'static str| {
+        let svc = w.svc.clone();
+        let alice = alice.clone();
+        async move {
+            svc.update_project(
+                &alice,
+                key,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(&LeadSettingsUpdate {
+                    enabled: Some(false),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    disable("WEB").await;
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    let web = lead_of(&data, "WEB");
+    // The demand stays listed, and the status names the setting that
+    // suppresses it instead of reading "quiet" beside it (AB-3756).
+    assert_eq!(web["status"], "off", "{web}");
+    assert_eq!(web["demand_text"], "2 reviews");
+    assert!(web["lease"].is_null(), "{web}");
+    // The off row sorts after held and expired, before quiet.
+    let order: Vec<String> = lead_rows(&data)
+        .iter()
+        .map(|r| r["project"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(order, ["OPS", "DOCS", "WEB", "IDLE", "QUIET"], "{data}");
+    // The project page's own row says the same.
+    let project = page_data("/p/WEB", &page(&w, "/p/WEB").await);
+    assert_eq!(project["lead"]["status"], "off");
+    assert_eq!(project["lead_enabled"], false);
+    // Disabled with nothing waiting is still quiet: the setting is named
+    // only while it suppresses demand.
+    disable("IDLE").await;
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    assert_eq!(lead_of(&data, "IDLE")["status"], "quiet");
+    // Disabled with demand outranks an expired lease: the setting still
+    // names itself, and the expired lease's details stay in the row body.
+    task(
+        &w.svc,
+        &alice,
+        NewTask {
+            project: "DOCS".into(),
+            title: "review me".into(),
+            state: Some(TaskState::Review),
+            ..Default::default()
+        },
+    )
+    .await;
+    disable("DOCS").await;
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    let docs = lead_of(&data, "DOCS");
+    assert_eq!(docs["status"], "off", "{docs}");
+    assert_eq!(docs["expired_lease"]["session"], "docs-lead");
+    // A live lease outranks the setting: a hand-run lead still reads held.
+    disable("OPS").await;
+    let data = page_data("/inbox", &page(&w, "/inbox").await);
+    assert_eq!(lead_of(&data, "OPS")["status"], "held");
 }
 
 #[tokio::test]

@@ -301,6 +301,19 @@ means the lease was lost or never claimed; say so in step 6. Do not claim
 it again to release it. A server with no `release_lead` has no lease to
 release; skip this step.
 
+Releasing before the doc is written is an error, and dispatched jobs still
+running are no reason to: they are what the doc's "Jobs running" section
+is for. Everything only the doc carries — those jobs and what to check in
+their reviews, tasks the session holds, answers not yet applied — dies
+with the session otherwise. Unattended, the client refuses to exit such a
+session (AB-3818): it looks for a `handoffs/lead-*` doc version written
+during the session, types "Suspend now with the lead-suspend skill."
+instead of `/exit` when there is none, and kills the session
+`suspend_grace_minutes` after the nudge, counted as a death. If you
+released first by mistake, still write the doc and call
+`record_lead_usage`: the client exits on the doc itself, and classifies
+the session by it.
+
 ## 6. Tell the person
 
 Give the doc's title and path, the number of jobs still running, and the

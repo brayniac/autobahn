@@ -1452,6 +1452,74 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         // so it cannot hold the project forever.
         if released {
             let rel_at = demand.and_then(|d| released_at(d, &cur)).unwrap_or(now);
+            // After a suspend nudge, the deadlines count from the nudge: a
+            // lead nudged late and now writing its doc is not killed a
+            // minute later.
+            let rel_at = cur.suspend_nudge_ms.map_or(rel_at, |n| rel_at.max(n));
+            // A release that named no suspend handoff doc is not exited
+            // (AB-3818): the state only the doc carries (jobs in flight,
+            // held task leases, review guidance) would die with the CLI.
+            // Unless a `handoffs/lead-*` doc version was written during
+            // the session anyway, the client types the suspend
+            // instruction instead of `/exit`, and kills the session a
+            // grace after the nudge if the doc never appears.
+            if cur.exit_sent_ms.is_none()
+                && demand.is_some_and(|d| !handed_off(d, &cur))
+                && (idle || cur.suspend_nudge_ms.is_some())
+            {
+                match self.handoff_written(key, &cur).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        match cur.suspend_nudge_ms {
+                            None => {
+                                if self.mux.type_line(&name, SUSPEND_INSTRUCTION).is_ok() {
+                                    cur.suspend_nudge_ms = Some(now);
+                                    let _ = pd.set_current(Some(&cur));
+                                    self.screens.remove(key);
+                                    did.push(format!(
+                                        "{key}: released its lease with no suspend handoff \
+                                         written; typed the suspend instruction instead of \
+                                         {EXIT_COMMAND}"
+                                    ));
+                                }
+                            }
+                            Some(at) if now - at >= grace => {
+                                self.kill_and_end(
+                                    key,
+                                    cur,
+                                    "released its lease with no suspend handoff (no \
+                                     handoffs/lead-* doc written this session) and did not \
+                                     suspend within the grace",
+                                    demand,
+                                    did,
+                                )
+                                .await;
+                            }
+                            Some(_) => {}
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!("leads {key}: checking the suspend handoff: {e:#}");
+                        // A lasting failure must not let a released
+                        // session hold the project forever.
+                        if now - rel_at >= 2 * grace {
+                            self.kill_and_end(
+                                key,
+                                cur,
+                                &format!(
+                                    "released its lease, and the check for a suspend handoff \
+                                     (list_docs) failed for twice the grace: {e:#}"
+                                ),
+                                demand,
+                                did,
+                            )
+                            .await;
+                        }
+                        return;
+                    }
+                }
+            }
             match cur.exit_sent_ms {
                 None if idle => {
                     if self.mux.type_line(&name, EXIT_COMMAND).is_ok() {
@@ -1598,6 +1666,26 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         self.finish(key, cur, demand, did).await;
     }
 
+    /// The newest lead handoff doc (`handoffs/lead-*`) whose current
+    /// version was written during the session, at or after its start: the
+    /// suspend doc the session's release should have named (AB-3818).
+    /// Read from `list_docs`, so it works against a server whose
+    /// `release_lead` stores only what the lead passed.
+    async fn handoff_written(
+        &self,
+        key: &str,
+        cur: &Current,
+    ) -> anyhow::Result<Option<server::HandoffDoc>> {
+        let after = floor_s(cur.started_ms);
+        Ok(self
+            .server
+            .lead_handoffs(key)
+            .await?
+            .into_iter()
+            .filter(|h| h.written_ms >= after)
+            .max_by_key(|h| h.written_ms))
+    }
+
     /// Classify an ended session (design section 4) and apply the respawn
     /// rules. Without the server's answer the record stays for the next
     /// round.
@@ -1620,9 +1708,25 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             prompt: false,
         });
         let exit_ok = ended.status.unwrap_or(0) == 0;
-        let handed_off = d.last_release.as_ref().is_some_and(|r| {
-            r.session == cur.session && r.at >= floor_s(cur.started_ms) && r.handoff_path.is_some()
-        });
+        let mut handed_off = handed_off(d, &cur);
+        // When the doc was written, if it was found by `list_docs` rather
+        // than named by the release.
+        let mut doc_ms = None;
+        if exit_ok && !handed_off && released_by(d, &cur) {
+            // The release named no doc, but a lead nudged after releasing
+            // (AB-3818), or one that forgot only the `handoff_path`
+            // argument, did write it: the doc is the ground truth.
+            match self.handoff_written(key, &cur).await {
+                Ok(found) => {
+                    doc_ms = found.as_ref().map(|h| h.written_ms);
+                    handed_off = found.is_some();
+                }
+                Err(e) => {
+                    tracing::warn!("leads {key}: checking the suspend handoff: {e:#}");
+                    return;
+                }
+            }
+        }
         let clean = if exit_ok && handed_off && released_by(d, &cur) {
             match self.server.usage_recorded(key, &cur.session).await {
                 Ok(r) => r,
@@ -1637,7 +1741,15 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
         if clean {
             let _ = pd.set_deaths(&Deaths::default());
             // The release's own time: reasons newer than it count again.
-            let at = d.last_release.as_ref().map_or(ended.at_ms, |r| r.at);
+            let mut at = d.last_release.as_ref().map_or(ended.at_ms, |r| r.at);
+            // A doc written after the release (a lead that suspended when
+            // nudged) ends the session later. The server dates a
+            // `ready_dispatch` reason from the doc version, and a reason of
+            // the end's own second counts, so the end is the second after
+            // the doc: its own dispatches do not launch another lead.
+            if let Some(w) = doc_ms {
+                at = at.max(floor_s(w) + 1000);
+            }
             let _ = pd.set_last_end(&LastEnd {
                 at_ms: at,
                 clean: true,
@@ -1741,6 +1853,7 @@ impl<S: LeadServer, M: Mux, C: Clock> Loop<S, M, C> {
             converted: false,
             wind_down: None,
             exit_sent_ms: None,
+            suspend_nudge_ms: None,
             ended: None,
         };
         if let Err(e) = pd.set_current(Some(&cur)) {
@@ -1810,6 +1923,17 @@ fn floor_s(ms: i64) -> i64 {
 /// started.
 fn released_by(d: &Demand, cur: &Current) -> bool {
     released_at(d, cur).is_some()
+}
+
+/// Whether the session's release named its suspend handoff doc
+/// (`release_lead`'s `handoff_path`). A release without it skipped
+/// `lead-suspend` — or skipped only the path: the doc is the ground
+/// truth, so [`Loop::handoff_written`] is asked before anything is
+/// concluded (AB-3818).
+fn handed_off(d: &Demand, cur: &Current) -> bool {
+    d.last_release.as_ref().is_some_and(|r| {
+        r.session == cur.session && r.at >= floor_s(cur.started_ms) && r.handoff_path.is_some()
+    })
 }
 
 /// The server time of the session's `release_lead`, when it released its
