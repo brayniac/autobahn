@@ -7,6 +7,12 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: a `dispatch(task, group, workers)` interrupted after
+  the server added the slots, by a kill or a failed `fetch` before the next
+  slot was dispatched, no longer adds the slots a second time when it is
+  repeated (AB-4059). The group file keeps the call's request id
+  (`pending_add`) until the slot's dispatch has an outcome, and the error
+  says to repeat the dispatch with the same arguments.
 - autobahn-server: the web UI signs people in with OpenID Connect instead
   of a pasted answer token, when configured (AB-3948). A new `serve
   --config FILE` (env `AUTOBAHN_SERVER_CONFIG`, not the client's

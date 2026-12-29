@@ -2267,6 +2267,135 @@ async fn a_lost_add_group_jobs_is_repeated_with_the_same_arguments() {
     let _ = c.child.wait().await;
 }
 
+/// Makes a two-slot group with its first job done and no resume pass, and
+/// returns the config, the group id and the first job's id.
+async fn a_group_to_add_to(s: &Setup) -> (PathBuf, String, String) {
+    let cfg = client_toml(s);
+    // No resume pass: it would start slot 1 and hold the task's lease, which
+    // the server refuses to add slots under.
+    let mut toml = std::fs::read_to_string(&cfg).unwrap();
+    toml.push_str("\n[resume]\ninterval_minutes = 0\n");
+    std::fs::write(&cfg, toml).unwrap();
+    let mut c = McpProc::start(s, &cfg).await;
+    let v = c
+        .call(
+            "dispatch",
+            json!({ "task": "WEB-1", "workers": ["pi-local"], "samples": 2,
+                "repo_url": s.remote, "repo_path": s.repo }),
+        )
+        .await;
+    let g = v["group"].as_str().unwrap().to_string();
+    let job = v["jobs"][0]["id"].as_str().unwrap().to_string();
+    wait_file(&job_dir(s, &job).join("started"), 30).await;
+    go(s, &job);
+    c.call("wait_job", json!({ "job": job, "timeout_seconds": 60 }))
+        .await;
+    c.stdin = None;
+    let _ = c.child.wait().await;
+    (cfg, g, job)
+}
+
+/// Starts a client paused at `group_after_add_slots` in a `dispatch` that
+/// adds one `pi-local` slot to `g`; returns it, the call's id and the pause
+/// file, once the server has added the slot.
+async fn paused_after_add(s: &Setup, cfg: &Path, g: &str) -> (McpProc, u64, PathBuf) {
+    let p = s.tmp.path().join("pause");
+    let mut c = McpProc::start_env_vars(
+        s,
+        cfg,
+        &[(
+            "AUTOBAHN_TEST_PAUSE",
+            &format!("group_after_add_slots={}", p.display()),
+        )],
+    )
+    .await;
+    let id = c.next;
+    c.next += 1;
+    c.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call",
+        "params":{"name":"dispatch","arguments":
+            { "task": "WEB-1", "group": g, "workers": ["pi-local"] }}}))
+        .await;
+    wait_file(&s.tmp.path().join("pause.paused"), 60).await;
+    assert_eq!(slots(s, g).await.len(), 3);
+    (c, id, p)
+}
+
+/// Repeats the add of [`paused_after_add`] and checks that the server's
+/// slots are each there once, that `pending_add` is cleared and that slot 1
+/// is dispatched; then lets that job finish.
+async fn repeat_the_add(s: &Setup, cfg: &Path, g: &str) {
+    let mut c = McpProc::start(s, cfg).await;
+    let v = c
+        .call(
+            "dispatch",
+            json!({ "task": "WEB-1", "group": g, "workers": ["pi-local"] }),
+        )
+        .await;
+    let all = slots(s, g).await;
+    assert_eq!(all.len(), 3, "each slot once: {all:?} {v}");
+    assert!(
+        groups::read(&layout(s), g)
+            .unwrap()
+            .unwrap()
+            .pending_add
+            .is_none()
+    );
+    assert_eq!(v["jobs"].as_array().unwrap().len(), 2, "{v}");
+    let job = v["jobs"][1]["id"].as_str().unwrap().to_string();
+    wait_file(&job_dir(s, &job).join("started"), 30).await;
+    go(s, &job);
+    c.call("wait_job", json!({ "job": job, "timeout_seconds": 60 }))
+        .await;
+    c.stdin = None;
+    let _ = c.child.wait().await;
+}
+
+/// A client killed after `add_group_jobs` answered, before the next slot
+/// was dispatched, keeps `pending_add`, so a repeat of the same `dispatch`
+/// adds no slot twice (AB-4059). Clearing `pending_add` before
+/// `dispatch_next` made the repeat add a fourth slot.
+#[tokio::test]
+async fn a_repeat_after_a_kill_past_the_add_adds_each_slot_once() {
+    let s = setup().await;
+    let (cfg, g, _) = a_group_to_add_to(&s).await;
+    let (mut c, _, _) = paused_after_add(&s, &cfg, &g).await;
+    c.child.kill().await.unwrap();
+    assert!(
+        groups::read(&layout(&s), &g)
+            .unwrap()
+            .unwrap()
+            .pending_add
+            .is_some(),
+        "the add's request is kept until the slot is dispatched"
+    );
+    repeat_the_add(&s, &cfg, &g).await;
+}
+
+/// A failed `fetch` after the slots were added says to repeat the
+/// `dispatch` with the same arguments, and that repeat adds no slot twice
+/// (AB-4059).
+#[tokio::test]
+async fn a_failed_fetch_after_the_add_names_the_next_step() {
+    let mut s = setup().await;
+    let proxy = behind_proxy(&mut s).await;
+    let (cfg, g, _) = a_group_to_add_to(&s).await;
+    let (mut c, id, p) = paused_after_add(&s, &cfg, &g).await;
+    proxy.stop().await;
+    std::fs::write(&p, "").unwrap();
+    let r = c.recv(id).await;
+    assert_eq!(r["isError"], true, "{r}");
+    let m = r["content"][0]["text"].as_str().unwrap_or("").to_string();
+    assert!(
+        m.contains("were added to group")
+            && m.contains("repeat the dispatch with the same arguments"),
+        "{m}"
+    );
+    c.stdin = None;
+    let _ = c.child.wait().await;
+    proxy.restart().await;
+    repeat_the_add(&s, &cfg, &g).await;
+}
+
 /// `dispatch` refuses argument combinations that match no form.
 #[tokio::test]
 async fn dispatch_refuses_invalid_group_argument_combinations() {

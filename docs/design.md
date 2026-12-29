@@ -13955,10 +13955,15 @@ design text below:
   the repository still brings them back.
 - `dispatch(task, group, workers, replaces?)` (AB-538) calls
   `add_group_jobs` with a `request` id kept in the group file's
-  `pending_add` until the server answers, then dispatches the group's lowest
-  planned slot, which is not necessarily the new one. `replaces` needs
-  exactly one worker. A repeat after a call with no response must carry the
-  same arguments.
+  `pending_add`, then dispatches the group's lowest planned slot, which is
+  not necessarily the new one. `replaces` needs exactly one worker. A repeat
+  after a call with no response must carry the same arguments.
+  `pending_add` is cleared when the server refuses the add, or once the
+  slot's dispatch has an outcome (AB-4059): its job started or failed to
+  start, or the group is not open, has no planned slot or has a slot
+  running here. A kill or an error before that, such as a failed `fetch`,
+  keeps it, so a repeat with the same arguments gets the slots already
+  added from the server and adds none; the error says so.
 - Dispatch's start-timeout cancel writes `cancel.start-timeout` in the job's
   control directory; `cancel_job` writes `cancel`.
 - `sibling_refs` is null when the job left no trajectory file, as for a
