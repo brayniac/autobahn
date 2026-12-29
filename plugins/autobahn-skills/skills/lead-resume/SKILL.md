@@ -348,7 +348,7 @@ Promote a task nothing gates: a `log_progress` note saying why it is
 workable now and what was checked, then `update_task` with
 `state: "ready"`. List it in the suspend handoff's "Next dispatches" with
 a worker suggestion. The listing alone does not start the next lead: after
-a clean suspend the client ignores reasons older than the suspend. List
+a clean suspend the client ignores dispatches listed before it. List
 every other task you checked in "Backlog, gated" with its gate, or as
 "undecided" with its question id or "not asked"; the next session asks
 about the "not asked" ones first.

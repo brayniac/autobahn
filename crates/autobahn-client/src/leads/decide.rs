@@ -30,15 +30,34 @@ pub fn scaled(d: Duration, minute_ms: i64) -> i64 {
 }
 
 /// The reasons that count: after a clean suspend, only those that became
-/// true after it, so demand the last lead left (owner questions it waits on)
-/// does not relaunch a lead every cooldown. The server's times are whole
-/// seconds, so a reason of the suspend's own second counts: a relaunch too
-/// many rather than a reason lost.
+/// true after that session's launch, or after its end for
+/// `ready_dispatch`. The server dates that one from the newest handoff doc
+/// version, and each lead writes a new one listing a still-waiting task
+/// again, so filtering it by the launch would relaunch a lead for the same
+/// task until the daily cap. Demand the lead was launched for and left
+/// (owner questions it waits on) does not relaunch a lead every
+/// cooldown; demand that arose while it ran counts, because a suspend takes
+/// minutes and a reason arriving between the lead's last demand check and
+/// its clean end goes unseen — filtering against the end dropped such a
+/// reason forever and stalled the project (AB-3981; 48 seconds were
+/// enough). The server's times are whole seconds, so a reason of the
+/// launch's own second counts: a relaunch too many rather than a reason
+/// lost. A `last_end` record written before AB-3981 has no launch time and
+/// falls back to the end.
 pub fn effective_reasons<'a>(d: &'a Demand, last: Option<&LastEnd>) -> Vec<&'a Reason> {
     d.reasons
         .iter()
         .filter(|r| match last {
-            Some(e) if e.clean => r.since >= e.at_ms.div_euclid(1000) * 1000,
+            Some(e) if e.clean => {
+                // The session's own handoff doc dates these: its listing
+                // is not news to the next lead.
+                let from = if r.kind == "ready_dispatch" {
+                    e.at_ms
+                } else {
+                    e.filter_from()
+                };
+                r.since >= from.div_euclid(1000) * 1000
+            }
             _ => true,
         })
         .collect()
@@ -312,6 +331,7 @@ mod tests {
             clean: false,
             session: "s".into(),
             reason: None,
+            started_ms: None,
         });
         c.waits("min_gap");
         c.last_end.as_mut().unwrap().at_ms = NOW - 30 * MIN;
@@ -319,19 +339,29 @@ mod tests {
     }
 
     #[test]
-    fn after_a_clean_suspend_only_newer_reasons_count() {
+    fn after_a_clean_suspend_only_reasons_after_its_launch_count() {
         let mut c = Case::new();
         c.last_end = Some(LastEnd {
             at_ms: NOW - 40 * MIN,
             clean: true,
             session: "s".into(),
             reason: None,
+            started_ms: Some(NOW - 50 * MIN),
         });
-        // The reason the last lead left behind.
+        // The reason the last lead was launched for.
         c.demand = demand(&[NOW - 60 * MIN]);
         assert_eq!(next_count(1, &c.demand, c.last_end.as_ref()), 0);
         c.waits("no demand");
-        // A new one, old enough.
+        // One that arose while it ran (launched -50, ended -40) counts:
+        // the suspending lead may never have seen it (AB-3981).
+        c.demand = demand(&[NOW - 60 * MIN, NOW - 45 * MIN]);
+        assert_eq!(c.run(), Verdict::Launch);
+        // A record from before AB-3981 has no launch time and filters
+        // against the end.
+        c.last_end.as_mut().unwrap().started_ms = None;
+        assert_eq!(next_count(1, &c.demand, c.last_end.as_ref()), 0);
+        c.waits("no demand");
+        // A new reason after the end, old enough.
         c.demand = demand(&[NOW - 60 * MIN, NOW - 15 * MIN]);
         assert_eq!(c.run(), Verdict::Launch);
         // After a death, the old reason counts again.

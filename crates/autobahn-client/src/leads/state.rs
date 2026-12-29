@@ -174,6 +174,22 @@ pub struct LastEnd {
     /// Why a session died, as the death's log line says it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// When the ended session was launched. A clean end filters demand
+    /// reasons against this, so a reason that arose while the session ran
+    /// is not presumed handled (AB-3981); `ready_dispatch` is filtered
+    /// against `at_ms`. See [`super::decide::effective_reasons`]. A record
+    /// written before AB-3981 lacks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<i64>,
+}
+
+impl LastEnd {
+    /// The demand filter's boundary after a clean end, for every reason but
+    /// `ready_dispatch` (which uses `at_ms`): the ended session's launch, or
+    /// its end for a record written before AB-3981.
+    pub fn filter_from(&self) -> i64 {
+        self.started_ms.unwrap_or(self.at_ms)
+    }
 }
 
 /// The owner question the client asked about a project whose lead keeps
