@@ -3961,6 +3961,70 @@ the tables the copy leaves out: `gc` uses the default `[gc]` retention,
 `resume` finds no `[resume.projects]` worker, and the memory commands and
 `journal-sync` use the copy's server unless given `--server`.
 
+#### Putting an existing Claude Code worker under isolation
+
+AB-3802 converted a machine's routine Claude Code workers, which until then
+ran through a wrapper script that chose a login from the dispatching profile.
+The steps, in order:
+
+1. The owner creates the login token with `claude setup-token` in their own
+   terminal and writes it to a file of mode 0600. An agent session does not
+   run this step and does not read the file: the token would be in its
+   transcript. One file serves every worker that shares the login.
+2. Each worker's `command` runs `claude` itself, not a wrapper. A wrapper
+   that reads `<profile>/autobahn-worker-token` fails under the profile,
+   which denies that file. Anything else the wrapper exported moves to
+   `set_env`.
+3. Each worker gets `set_env_from_file` with `CLAUDE_CODE_OAUTH_TOKEN`
+   naming the owner's file. Dispatch reads the file outside the sandbox, so
+   it may be under `~/.config/autobahn`, which the worker cannot read.
+4. Each worker's `command` passes `--strict-mcp-config --mcp-config <file>`.
+   The worker reads that file under the profile, so it must be outside
+   `~/.config/autobahn` and the other denied paths. Workers that use the
+   same autobahn token may name the same file. A server the profile's
+   `.claude.json` configured and the file leaves out is gone for these
+   workers, for their unsandboxed jobs too.
+5. `env = ["CLAUDE_CONFIG_DIR"]` stays if the worker had it: the job's
+   settings, skills and hooks are linked from that profile. The login no
+   longer follows the dispatching profile; every job uses the one file.
+6. `[isolation.workers.<name>] enabled = true` for each worker. The client
+   registers `isolated:<name>` only for a worker that the table's or the
+   worker's own setting isolates; a worker that is sandboxed only through
+   `[isolation.projects.<KEY>]` gets no tag.
+7. A project whose jobs need what the sandbox refuses (`aws`, `gh`, ssh
+   keys) gets `[isolation.projects.<KEY>] enabled = false`, which wins over
+   the worker's setting, or `read` and `ports` grants if those are enough.
+   `set_env_from_file` and `--mcp-config` apply to its unsandboxed jobs as
+   well.
+
+```toml
+[workers.claude-opus]
+agent = "claude-code"
+model = "claude-opus-5-5"
+billing = "subscription"
+headless = true
+command = ["claude", "--strict-mcp-config", "--mcp-config", "/Users/me/.local/etc/autobahn-worker/claude-mcp.json", "-p", "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose", "--model", "{model}"]
+trajectory_format = "claude-stream-json"
+trajectory_stdout = true
+env = ["CLAUDE_CONFIG_DIR"]
+set_env = { CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS = "10800000" }
+set_env_from_file = { CLAUDE_CODE_OAUTH_TOKEN = "/Users/me/.config/autobahn/claude-oauth-token" }
+
+[isolation.workers.claude-opus]
+enabled = true
+
+[isolation.projects.EC2WORK]
+enabled = false
+```
+
+To check it: `list_workers` still lists the workers (the file parses), the
+client's entry in `list_clients` gains the `isolated:<name>` tags at its next
+lead round, and a job that runs `gh auth status` exits 126 there and has
+`the sandbox refused 1 command(s)` in its warnings. `[leads]
+allow_unsandboxed_workers` can come off only when no headless worker runs
+unsandboxed for any project the machine leads; a project opted out in step
+7, or a pi or agy worker left unconverted, keeps it on.
+
 #### What a sandboxed worker cannot do
 
 - Read the credentials above, use `gcloud`, `aws` or `gh` (refused and
