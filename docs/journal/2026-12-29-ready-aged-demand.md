@@ -129,7 +129,7 @@ exempting it from the filter failed both. Verification:
 ## Ruled out
 
 - A rule for what the suspending lead writes in Next dispatches: it cannot
-  see work filed after the suspend, the observed case.
+  see work filed after the suspend, as one of the five observed tasks was.
 - A convention that the attended session edits the lead handoff: manual,
   and the failure was forgetting it.
 - Reporting a named, aged task only as `ready_dispatch` (the first version

@@ -298,7 +298,8 @@ pub(crate) fn launch_lines(
 ) -> (String, bool) {
     let mut s = String::new();
     let mut bad = false;
-    let route = super::route_for(pools, &super::vendor_of(&p.command));
+    let unfit = super::unfit_logins(p, logins);
+    let route = super::route_for(pools, &super::vendor_of(&p.command), &unfit);
     let chosen = match &route {
         super::Route::None => {
             let _ = writeln!(

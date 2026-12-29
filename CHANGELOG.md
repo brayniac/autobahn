@@ -7,24 +7,20 @@ package when that version is new.
 
 ## Unreleased
 
-- Ready work filed outside a lead session can wake a lead (AB-3694).
-  `lead_demand` takes `ready_aged_minutes` (1 to 43200) and then returns a
-  `ready_aged` reason for each task that is ready, not proposed, held by no
-  one, in no running attempt group and not labelled `needs-owner`,
-  untouched for that long; `since` is when it crossed. A task also named
-  in the lead handoff's Next dispatches is reported under both kinds. A
-  project opts in with `ready_aged = true` in client.toml's
-  `[leads.projects.<KEY>]`, with `ready_aged_minutes` defaulting to 45; a
-  value outside 1 to 43200 is refused when client.toml is loaded. A task
-  that crosses the threshold while a lead runs starts one more lead after
-  that lead's clean end; one a lead was started for and left is not demand
-  again until it is updated. A client.toml with either key is refused by
-  older clients; an older server ignores the parameter and returns no such
-  reason. autobahn-skills goes to 0.4.27: in an opted-in project an
-  unattended lead may dispatch an aged ready task its triage finds fit,
-  although no handoff names it, and otherwise asks the owner or moves the
-  task to `backlog`, saying in its handoff ("Ready-aged") what it did with
-  each.
+- autobahn-client: a lead whose subscription's `profile` is `~/.claude`
+  launches with `CLAUDE_CONFIG_DIR` unset again (AB-4113, a regression of
+  AB-3041). Set to `~/.claude`, Claude Code reads `~/.claude/.claude.json`
+  instead of `~/.claude.json`, so the lead started without the `autobahn`
+  MCP servers, could not claim its lease and died at the 3-minute timeout,
+  three in a row stopping the project. The launch now removes the variable
+  (also from the leads' tmux server's environment), and the preflight,
+  the usage reading and the owner texts treat that profile as the default
+  login. The preflight also checks, by name only, that the lead's login
+  has the MCP servers `autobahn` and `autobahn-client` and the plugin
+  `autobahn-skills@autobahn`; a subscription whose login lacks one is
+  skipped by the routing (the `lead-tools` notice and `leads check` name
+  the file and what is missing), and with none left nothing launches. A
+  second profile needs a login, both servers and the plugin set up in it.
 - autobahn-client: an OOM kill of one process in an unattended lead's tmux
   pane no longer ends the whole lead session (AB-3891). tmux puts each pane
   in its own systemd scope, and the user manager's default `OOMPolicy=stop`
@@ -59,6 +55,24 @@ package when that version is new.
   refusal left the genuine stop gone and the next attended pass retried
   instead of stopping. The repeat now clears the stop in `start_slot`,
   after its scope check, as `dispatch(task, group)` has since AB-3659.
+- Ready work filed outside a lead session can wake a lead (AB-3694).
+  `lead_demand` takes `ready_aged_minutes` (1 to 43200) and then returns a
+  `ready_aged` reason for each task that is ready, not proposed, held by no
+  one, in no running attempt group and not labelled `needs-owner`,
+  untouched for that long; `since` is when it crossed. A task also named
+  in the lead handoff's Next dispatches is reported under both kinds. A
+  project opts in with `ready_aged = true` in client.toml's
+  `[leads.projects.<KEY>]`, with `ready_aged_minutes` defaulting to 45; a
+  value outside 1 to 43200 is refused when client.toml is loaded. A task
+  that crosses the threshold while a lead runs starts one more lead after
+  that lead's clean end; one a lead was started for and left is not demand
+  again until it is updated. A client.toml with either key is refused by
+  older clients; an older server ignores the parameter and returns no such
+  reason. autobahn-skills goes to 0.4.27: in an opted-in project an
+  unattended lead may dispatch an aged ready task its triage finds fit,
+  although no handoff names it, and otherwise asks the owner or moves the
+  task to `backlog`, saying in its handoff ("Ready-aged") what it did with
+  each.
 - autobahn-client: a job's supervisor no longer reads another actor's
   unrelated event on the claimed task — a lead's `log_progress` or an
   `owner_answer_applied` — as a lease loss (AB-3841). On the first

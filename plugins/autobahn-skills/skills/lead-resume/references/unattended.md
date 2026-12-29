@@ -137,16 +137,25 @@ labelled `needs-owner`. Check, citing what you read:
 - the acceptance criteria name a test command;
 - nothing gates it (the gate checklist of "Grooming the backlog");
 - no other session or group has it: `get_task` shows no live lease, and
-  `list_groups` no open group for it.
+  `list_groups` no open group for it;
+- no earlier attempt failed for a reason that still holds: read
+  `list_attempts` and the latest handoff. Do not dispatch a task again
+  after a failed attempt when nothing has changed since: a failure returns
+  it to `ready`, so it would start lead after lead. Ask, or move it to
+  `backlog`.
 
-Then do one of three things with each:
+Then do one of these with each:
 
 - **dispatch** it, when every check holds, within the worker budget, as
   `lead-resume` step 5 dispatches;
 - **ask** the owner with `ask_owner`, when what it needs is the owner's
   call;
 - **move it to `backlog`** with `update_task` and a `log_progress` note
-  saying why, when it is not workable now.
+  saying why, when it is not workable now. That note is its gate: list the
+  task under "Backlog, gated" too, and do not promote it again until what
+  the note names has changed;
+- **leave it `ready`**, when it is fit but over the worker budget, and name
+  it in the handoff's "Next dispatches".
 
 The suspend handoff lists each `ready_aged` task under "Ready-aged" with
 what this session did with it and why. A task a lead was started for and

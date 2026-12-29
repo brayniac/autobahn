@@ -2609,6 +2609,7 @@ impl Login {
         for d in [&home, &profile, &repo] {
             std::fs::create_dir_all(d).unwrap();
         }
+        tools_in(&profile);
         Login {
             env: preflight::LeadEnv {
                 config_dir: Some(profile),
@@ -2619,6 +2620,9 @@ impl Login {
             repo: std::fs::canonicalize(&repo).unwrap(),
             _tmp: tmp,
         }
+    }
+    fn home(&self) -> &Path {
+        self.env.home.as_deref().unwrap()
     }
     fn profile(&self) -> &Path {
         self.env.config_dir.as_deref().unwrap()
@@ -2649,6 +2653,51 @@ impl Login {
 }
 
 const DAY: i64 = 24 * 60 * MIN;
+
+/// A token in a fake server definition, which no message may show.
+const SERVER_SECRET: &str = "fake-mcp-secret-4113";
+
+/// The lead's tools in the profile `dir`, as `claude mcp add --scope user`
+/// and `claude plugin install` record them (AB-4113): the two MCP servers
+/// in `<dir>/.claude.json` and the plugin in `<dir>/settings.json`. For the
+/// default profile the global config is `$HOME/.claude.json`, so pass the
+/// home and the settings dir apart with [`tools_at`].
+fn tools_in(dir: &Path) {
+    tools_at(
+        &dir.join(".claude.json"),
+        &dir.join("settings.json"),
+        &["autobahn", "autobahn-client"],
+    );
+}
+
+/// `servers` in the global config `global` (each with a definition holding
+/// [`SERVER_SECRET`]), merged into what is there, and the plugin enabled in
+/// `settings`.
+fn tools_at(global: &Path, settings: &Path, servers: &[&str]) {
+    std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let mut v: serde_json::Value = std::fs::read_to_string(global)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let mut defs = serde_json::Map::new();
+    for s in servers {
+        defs.insert(
+            s.to_string(),
+            serde_json::json!({"type": "http", "url": "http://127.0.0.1:1/mcp",
+                "headers": {"Authorization": format!("Bearer {SERVER_SECRET}")}}),
+        );
+    }
+    v["mcpServers"] = serde_json::Value::Object(defs);
+    std::fs::write(global, v.to_string()).unwrap();
+    std::fs::write(
+        settings,
+        serde_json::json!({"enabledPlugins": {"autobahn-skills@autobahn": true},
+            "env": {"SOME_TOKEN": SERVER_SECRET}})
+        .to_string(),
+    )
+    .unwrap();
+}
 
 #[tokio::test]
 async fn the_preflight_seeds_repo_trust_before_the_launch() {
@@ -2761,6 +2810,8 @@ fn two_profiles(login: &Login, b: &Path) -> (PathBuf, Config) {
     let a = login._tmp.path().join("a");
     std::fs::create_dir_all(&a).unwrap();
     std::fs::create_dir_all(b).unwrap();
+    tools_in(&a);
+    tools_in(b);
     let c = cfg(&format!(
         "[leads]\nenabled = true\nsubscriptions = [\"a\", \"b\"]\n\
          [leads.projects.AB]\nrepo = {:?}\n\
@@ -2852,7 +2903,7 @@ async fn the_routed_preflight_checks_and_seeds_the_chosen_profile() {
     );
     // Seeded in b's profile, not the service's.
     assert!(b.join(".claude.json").is_file());
-    assert!(!login.profile().join(".claude.json").exists());
+    assert_eq!(login.trusted(), None);
     assert!(
         !read_notices(w.tmp.path())
             .iter()
@@ -3030,5 +3081,314 @@ async fn demand_asks_carry_each_projects_opt_ins() {
             // ready_aged_minutes alone does not opt in.
             ("WEB".to_string(), ask(true, None)),
         ]
+    );
+}
+
+/// Two claude subscriptions never gated by a budget, in this order: `first`
+/// and `second`, each `(name, profile)`, for the AB-4113 tests.
+fn two_unlimited(login: &Login, first: (&str, &str), second: (&str, &str)) -> Config {
+    cfg(&format!(
+        "[leads]\nenabled = true\nsubscriptions = [{:?}, {:?}]\n\
+         [leads.projects.AB]\nrepo = {:?}\n\
+         [subscriptions.{}]\nautomatic_share = 1\nprofile = {:?}\n\
+         [subscriptions.{}]\nautomatic_share = 1\nprofile = {:?}\n",
+        first.0,
+        second.0,
+        login.repo.to_str().unwrap(),
+        first.0,
+        first.1,
+        second.0,
+        second.1,
+    ))
+}
+
+/// AB-4113: a subscription whose profile is the default directory
+/// (`~/.claude`) launches with CLAUDE_CONFIG_DIR removed, not set: set to
+/// `~/.claude`, Claude Code reads `~/.claude/.claude.json`, which lacks the
+/// user-scope MCP servers of `~/.claude.json`. The preflight reads and
+/// seeds `$HOME/.claude.json`, and the record has no profile. Under another
+/// directory the variable is set. The service's own CLAUDE_CONFIG_DIR (the
+/// login's `profile` here) is not inherited either way.
+#[tokio::test]
+async fn a_default_profile_subscription_launches_without_claude_config_dir() {
+    let login = Login::new();
+    let home = login.home().to_path_buf();
+    // The default login: its servers in ~/.claude.json, its plugin and
+    // credentials in ~/.claude.
+    tools_at(
+        &home.join(".claude.json"),
+        &home.join(".claude/settings.json"),
+        &["autobahn", "autobahn-client"],
+    );
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    login_in(&home.join(".claude"), T0 + 30 * DAY);
+    let other = login._tmp.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    tools_in(&other);
+    login_in(&other, T0 + 30 * DAY);
+    let other_s = other.to_str().unwrap();
+
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = two_unlimited(&login, ("main", "~/.claude"), ("work", other_s));
+    launched(&w, &mut lp, &c).await;
+    let l = &w.mux.launches()[0];
+    let env: HashMap<_, _> = l.env.iter().cloned().collect();
+    assert_eq!(env["AUTOBAHN_LEAD_SUBSCRIPTION"], "main");
+    assert!(!env.contains_key("CLAUDE_CONFIG_DIR"), "{env:?}");
+    assert_eq!(l.unset, ["CLAUDE_CONFIG_DIR"]);
+    let cur = w.pd("AB").current().unwrap();
+    assert_eq!(cur.profile, None);
+    // The preflight seeded the global config the CLI will read.
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(
+        v["projects"][login.repo.to_str().unwrap()]["hasTrustDialogAccepted"],
+        true
+    );
+    assert!(!home.join(".claude/.claude.json").exists());
+    assert_eq!(login.trusted(), None, "not in the service's profile");
+
+    // The other directory first: set to it, nothing removed.
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = two_unlimited(&login, ("work", other_s), ("main", "~/.claude"));
+    launched(&w, &mut lp, &c).await;
+    let l = &w.mux.launches()[0];
+    let env: HashMap<_, _> = l.env.iter().cloned().collect();
+    assert_eq!(env["CLAUDE_CONFIG_DIR"], other_s);
+    assert!(l.unset.is_empty(), "{:?}", l.unset);
+    assert_eq!(
+        w.pd("AB").current().unwrap().profile.as_deref(),
+        Some(other.as_path())
+    );
+}
+
+/// AB-4113: the login of the default profile is the default login in the
+/// preflight, in its credentials and in what the owner is told to run.
+#[test]
+fn a_default_profile_is_the_default_login() {
+    let login = Login::new();
+    let home = login.home().to_path_buf();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    login_in(&home.join(".claude"), T0 + 30 * DAY);
+    for p in ["~/.claude", "~/.claude/", "~/.claude/."] {
+        let c = cfg(&format!(
+            "[leads]\nenabled = true\nsubscriptions = [\"main\", \"work\"]\n\
+             [leads.projects.AB]\nrepo = \"/src/ab\"\n\
+             [subscriptions.main]\nprofile = {p:?}\n\
+             [subscriptions.work]\nprofile = \"/profiles/w\"\n"
+        ));
+        let logins = super::lead_logins(&c, &login.env, T0);
+        assert_eq!(logins[0].env.config_dir, None, "{p}");
+        assert_eq!(
+            logins[0].env.global_config(),
+            Some(home.join(".claude.json"))
+        );
+        assert_eq!(
+            logins[0].check.state,
+            preflight::State::Ok,
+            "{}",
+            logins[0].check.detail
+        );
+        assert!(
+            logins[0]
+                .check
+                .detail
+                .contains(&home.join(".claude").display().to_string()),
+            "{}",
+            logins[0].check.detail
+        );
+        assert!(
+            !logins[0].check.detail.contains("CLAUDE_CONFIG_DIR="),
+            "{}",
+            logins[0].check.detail
+        );
+        assert_eq!(
+            logins[1].env.config_dir.as_deref(),
+            Some(Path::new("/profiles/w"))
+        );
+    }
+}
+
+/// AB-4113: a subscription whose login lacks one of the lead's MCP servers
+/// drops out of the routing, and the lead launches under the next one with
+/// budget; the reason, the notice and `leads check` name the login, the
+/// file and the server, and no server's definition.
+#[tokio::test]
+async fn a_login_without_the_lead_tools_drops_out_of_the_routing() {
+    let login = Login::new();
+    let a = login._tmp.path().join("a");
+    let b = login._tmp.path().join("b");
+    // a lacks autobahn-client; b has both.
+    tools_at(
+        &a.join(".claude.json"),
+        &a.join("settings.json"),
+        &["autobahn"],
+    );
+    tools_in(&b);
+    login_in(&a, T0 + 30 * DAY);
+    login_in(&b, T0 + 30 * DAY);
+    let c = two_unlimited(
+        &login,
+        ("a", a.to_str().unwrap()),
+        ("b", b.to_str().unwrap()),
+    );
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    w.demand("AB", 20 * MIN);
+    lp.round(&c).await;
+    w.clock.advance(MIN);
+    let did = lp.round(&c).await;
+    assert!(w.mux.exists("AB"), "{did:?}");
+    assert_eq!(launch_env_of(&w)["AUTOBAHN_LEAD_SUBSCRIPTION"], "b");
+    let reason = w.pd("AB").current().unwrap().subscription_reason.unwrap();
+    let file = a.join(".claude.json").display().to_string();
+    for want in [
+        "skipped subscription a",
+        "lacks the lead's tools",
+        &format!("CLAUDE_CONFIG_DIR={}", a.display()),
+        &file,
+        "no MCP server autobahn-client",
+    ] {
+        assert!(reason.contains(want), "{want}: {reason}");
+    }
+    assert!(!reason.contains(SERVER_SECRET), "{reason}");
+    assert!(
+        did.iter().any(|l| l.contains("skipped subscription a")),
+        "{did:?}"
+    );
+    let n = read_notices(w.tmp.path());
+    let tools = n.iter().find(|n| n.kind == "lead-tools").expect("{n:?}");
+    assert!(
+        tools.message.contains("subscription a's login")
+            && tools.message.contains(&file)
+            && tools.message.contains("autobahn-client"),
+        "{}",
+        tools.message
+    );
+    for n in &n {
+        assert!(!n.message.contains(SERVER_SECRET), "{}", n.message);
+    }
+    // `leads check` routes the same way and says why.
+    let pools = super::lead_pools(&c, &lp.budget, w.clock.now()).await;
+    let logins = super::lead_logins(&c, &login.env, w.clock.now());
+    let (text, bad) = super::cli::launch_lines(c.leads.project("AB").unwrap(), &pools, &logins);
+    assert!(text.contains("route: under subscription b ("), "{text}");
+    assert!(
+        text.contains(&file) && text.contains("autobahn-client"),
+        "{text}"
+    );
+    assert!(text.contains("lead tools: ok"), "{text}");
+    assert!(!bad, "{text}");
+    assert!(!text.contains(SERVER_SECRET), "{text}");
+}
+
+/// AB-4113: with no login that has the lead's tools, nothing launches and
+/// nothing dies; the round's wait, the notice and `leads check` name each
+/// login, its file and the missing server.
+#[tokio::test]
+async fn no_login_with_the_lead_tools_launches_nothing_and_kills_nothing() {
+    let login = Login::new();
+    let a = login._tmp.path().join("a");
+    let b = login._tmp.path().join("b");
+    tools_at(
+        &a.join(".claude.json"),
+        &a.join("settings.json"),
+        &["autobahn"],
+    );
+    tools_at(
+        &b.join(".claude.json"),
+        &b.join("settings.json"),
+        &["autobahn-client"],
+    );
+    login_in(&a, T0 + 30 * DAY);
+    login_in(&b, T0 + 30 * DAY);
+    let c = two_unlimited(
+        &login,
+        ("a", a.to_str().unwrap()),
+        ("b", b.to_str().unwrap()),
+    );
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    w.demand("AB", 20 * MIN);
+    for _ in 0..5 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(w.mux.launches().is_empty());
+    assert_eq!(w.pd("AB").deaths(), Deaths::default());
+    let n = read_notices(w.tmp.path());
+    let tools = n.iter().find(|n| n.kind == "lead-tools").expect("{n:?}");
+    for want in [
+        a.join(".claude.json").display().to_string(),
+        b.join(".claude.json").display().to_string(),
+        "no MCP server autobahn-client".into(),
+        "no MCP server autobahn at".into(),
+        format!("CLAUDE_CONFIG_DIR={}", b.display()),
+    ] {
+        assert!(tools.message.contains(&want), "{want}: {}", tools.message);
+    }
+    let pools = super::lead_pools(&c, &lp.budget, w.clock.now()).await;
+    let logins = super::lead_logins(&c, &login.env, w.clock.now());
+    let (text, _) = super::cli::launch_lines(c.leads.project("AB").unwrap(), &pools, &logins);
+    assert!(
+        text.contains("route: no launch: every pool is spent, unknown or unfit"),
+        "{text}"
+    );
+    assert!(text.contains("lacks the lead's tools"), "{text}");
+    for n in &n {
+        assert!(!n.message.contains(SERVER_SECRET), "{}", n.message);
+    }
+    assert!(!text.contains(SERVER_SECRET), "{text}");
+
+    // The servers added to a: the next round launches under it, and the
+    // notice names only b.
+    tools_in(&a);
+    lp.round(&c).await;
+    assert_eq!(launch_env_of(&w)["AUTOBAHN_LEAD_SUBSCRIPTION"], "a");
+    let n = read_notices(w.tmp.path());
+    let tools = n.iter().find(|n| n.kind == "lead-tools").expect("{n:?}");
+    assert!(
+        tools.message.contains("subscription b's login")
+            && !tools.message.contains("subscription a's login"),
+        "{}",
+        tools.message
+    );
+}
+
+/// AB-4113: the service's own login (no subscription) without the lead's
+/// tools fails the preflight: no launch, no death, and the notice names
+/// the file and the server.
+#[tokio::test]
+async fn the_services_own_login_without_the_lead_tools_is_not_launched() {
+    let login = Login::new();
+    login.login_until(T0 + 30 * DAY);
+    std::fs::remove_file(login.profile().join("settings.json")).unwrap();
+    let w = World::new();
+    let mut lp = w.lp();
+    lp.preflight = Some(login.env.clone());
+    let c = login.cfg();
+    w.demand("AB", 20 * MIN);
+    for _ in 0..5 {
+        lp.round(&c).await;
+        w.clock.advance(MIN);
+    }
+    assert!(w.mux.launches().is_empty());
+    assert_eq!(w.pd("AB").deaths(), Deaths::default());
+    let n = read_notices(w.tmp.path());
+    let pf = n.iter().find(|n| n.kind == "preflight").expect("{n:?}");
+    assert!(
+        pf.message.contains("lead tools")
+            && pf
+                .message
+                .contains(&login.profile().join("settings.json").display().to_string())
+            && pf.message.contains("autobahn-skills"),
+        "{}",
+        pf.message
     );
 }

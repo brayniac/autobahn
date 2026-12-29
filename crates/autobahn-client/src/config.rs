@@ -231,7 +231,15 @@ pub struct SubscriptionConfig {
     /// expands against HOME. Required on every entry of `[leads]
     /// subscriptions` when more than one is listed, since the launch selects
     /// the login by it (AB-3041). When `credentials` is unset, the usage
-    /// token is read from `<profile>/.credentials.json`.
+    /// token is read from `<profile>/.credentials.json`. `~/.claude` (the
+    /// CLI's default directory, however written) is the default login: a
+    /// claude lead under it runs with `CLAUDE_CONFIG_DIR` unset, since set
+    /// to `~/.claude` the CLI reads `~/.claude/.claude.json` instead of
+    /// `~/.claude.json` (AB-4113). Another profile needs, set up with
+    /// `CLAUDE_CONFIG_DIR` pointing at it: a login, the MCP servers
+    /// `autobahn` and `autobahn-client`, and the plugin
+    /// `autobahn-skills@autobahn`; the launch preflight checks for each, and
+    /// a subscription whose login lacks one is not launched into.
     pub profile: Option<PathBuf>,
     /// The environment variable a lead launch sets to `profile`. Default
     /// `CLAUDE_CONFIG_DIR` for vendor `"claude"`; required with `profile`
@@ -515,9 +523,10 @@ pub struct LeadProject {
     /// Count open research flags as demand. Default false.
     #[serde(default)]
     pub research_inbox: bool,
-    /// Count a ready task that no one holds, in no running attempt group
-    /// and not proposed, untouched for `ready_aged_minutes`, as demand
-    /// (AB-3694): work filed outside a lead session then wakes a lead.
+    /// Count a ready task that no one holds, in no running attempt group,
+    /// not proposed and not labelled `needs-owner`, untouched for
+    /// `ready_aged_minutes`, as demand (AB-3694): work filed outside a lead
+    /// session then wakes a lead.
     /// Default false. A client.toml with this key is refused by clients
     /// from before it was added; a server from before it ignores it.
     #[serde(default)]
