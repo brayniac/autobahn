@@ -8291,8 +8291,10 @@ async fn an_api_worker_on_a_spent_credit_is_refused_without_the_override() {
     w.billing = Billing::Api;
     w.api_credit = Some("anthropic".into());
     let cfg = |allow_over_credit: bool| {
-        let mut cfg = Config::default();
-        cfg.allow_api_billing = true;
+        let mut cfg = Config {
+            allow_api_billing: true,
+            ..Default::default()
+        };
         cfg.workers.insert("api".into(), w.clone());
         cfg.subscriptions.insert(
             "anthropic".into(),
