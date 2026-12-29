@@ -910,9 +910,9 @@ on a task with its screen, to answer the prompt by hand and reset.
 
 A session that has not claimed the lead lease 3 minutes after its launch
 is killed and counted as a death; a likely cause is a lead started
-without its MCP tools, which `leads check` checks. After 3 deaths in a row the client
-stops, and asks you on a task "automatic lead for AB keeps dying" whether
-to reset or disable.
+without its MCP tools, which `leads check` checks. After 3 deaths in a
+row the client stops, and asks you on a task "automatic lead for AB keeps
+dying" whether to reset or disable.
 
 A job's worker that runs without `[isolation]` can reach the leads' tmux
 socket and type into a lead. So the service launches no lead while any

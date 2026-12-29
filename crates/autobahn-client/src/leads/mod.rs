@@ -408,7 +408,8 @@ pub(crate) enum Route {
     None,
     /// Launch under this subscription.
     Chosen(Chosen),
-    /// Every candidate is spent, unknown or lacks the lead tools: no launch, with this message.
+    /// Every candidate is spent, unknown or lacks the lead's tools: no
+    /// launch, with this message.
     Over(String),
     /// `[leads]` subscriptions are configured but none applies to the
     /// command's vendor: no launch, with this message, which is also a
