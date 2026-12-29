@@ -7,6 +7,17 @@ package when that version is new.
 
 ## Unreleased
 
+- autobahn-client: the leads loop's launch preflight also answers Claude
+  Code's first-run prompts in the lead's profile (AB-3709): it seeds
+  `hasCompletedOnboarding: true`, so a new profile shows no theme picker,
+  and `claudeInChromeDefaultEnabled: false`, so a machine with the Claude
+  in Chrome extension shows no "Claude in Chrome extension detected"
+  prompt; an owner's own `true` is kept. `leads check` shows the check. A
+  lead the launch timeout kills while its screen shows a Claude Code
+  selection dialog counts as 3 deaths at once, and the owner is asked on
+  the task "automatic lead for KEY stopped at a prompt the preflight does
+  not know" instead of after three deaths. The prompts and their keys are
+  listed in docs/design.md, "First-run prompts".
 - autobahn-client: `pickup` refuses a task whose live lease the caller's
   own actor holds in another session (`lease_session_id` is not the
   caller's session id, and not a dispatched job's), naming that session and

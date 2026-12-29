@@ -380,6 +380,7 @@ mod tests {
         c.deaths = Deaths {
             count: 2,
             next_ms: Some(NOW + MIN),
+            ..Default::default()
         };
         c.waits("backing off after 2");
         c.deaths.next_ms = Some(NOW);
