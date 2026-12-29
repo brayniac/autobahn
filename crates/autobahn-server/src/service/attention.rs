@@ -606,6 +606,13 @@ impl Service {
         qb.push(")");
         push_visible(&mut qb, actor, "e.customer_id");
         push_projects(&mut qb, &projects, "COALESCE(t.project_id, e.project_id)");
+        if projects.is_none() {
+            // What is left of a merged project is in no listing, so a
+            // catch-up over every project leaves out the events that stay on
+            // its row (its own creation, updates, renames and training
+            // changes); naming its `_MERGED` key still reads them.
+            qb.push(" AND (p.id IS NULL OR p.merged_into IS NULL)");
+        }
         qb.push(" ORDER BY e.id ASC LIMIT ").push_bind(limit + 1);
         let mut rows: Vec<EventRow> = qb.build_query_as().fetch_all(&mut *tx).await?;
         let truncated = rows.len() as i64 > limit;

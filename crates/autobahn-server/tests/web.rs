@@ -1031,6 +1031,37 @@ async fn an_exclusion_hides_projects_merged_into_a_hidden_one() {
     }
 }
 
+/// What is left of a merged project is off the overview with no exclusion
+/// configured, while its old key still resolves to the destination.
+#[tokio::test]
+async fn the_overview_leaves_out_a_merged_project() {
+    let w = world(&[]).await;
+    let root = w.svc.create_user("merger", "M", true).await.unwrap();
+    let customer = w.svc.get_project(&root, "WEB").await.unwrap().customer;
+    w.svc
+        .create_project(&root, &customer, "GONE", "Gone", "", None)
+        .await
+        .unwrap();
+    w.svc
+        .merge_project("GONE", "WEB", &Default::default())
+        .await
+        .unwrap();
+    let body = page(&w, "/").await;
+    let data = overview_data(&body);
+    let keys: Vec<&str> = data["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["key"].as_str().unwrap())
+        .collect();
+    assert!(!keys.contains(&"GONE_MERGED"), "{keys:?}");
+    assert!(keys.contains(&"WEB"), "{keys:?}");
+    // The old key still reaches the destination's page.
+    let (status, body) = get_with(&w.base, "/p/GONE", None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("WEB"), "{body}");
+}
+
 /// Web doc pages under a merged key apply its `doc_prefix`, including when a
 /// path exists in both projects, and fall back to the destination's own doc.
 #[tokio::test]
@@ -4868,6 +4899,80 @@ async fn overview_shows_memory_activations_without_user_description_and_outside_
     clock.advance(14 * DAY + 10_000);
     let after = json(&w, "/overview.json").await;
     assert!(after["memory_activations"].as_array().unwrap().is_empty());
+}
+
+/// A project merged into a hidden one keeps its repository on its leftover
+/// row, so a repository-scoped activation for that repository stays off the
+/// overview, though the leftover is in no listing and the customer has
+/// another visible project.
+#[tokio::test]
+async fn overview_hides_a_repository_activation_of_a_project_merged_into_a_hidden_one() {
+    use autobahn_server::model::{MemoryAuthority, MemoryScope, MemorySourceKind, MemoryType};
+    use autobahn_server::service::{MemoryRoute, NewMemory};
+
+    let svc = Service::open("sqlite::memory:").await.unwrap();
+    let alice = svc.create_user("alice", "Alice", false).await.unwrap();
+    svc.create_customer(None, "acme", "Acme").await.unwrap();
+    svc.add_member("acme", "alice").await.unwrap();
+    svc.create_project(&alice, "acme", "WEB", "Website", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&alice, "acme", "SECRET", "Secret", "", None)
+        .await
+        .unwrap();
+    svc.create_project(&alice, "acme", "GONE", "Gone", "", Some("acme/gone-repo"))
+        .await
+        .unwrap();
+    svc.merge_project("GONE", "SECRET", &Default::default())
+        .await
+        .unwrap();
+    let app = api::router(
+        svc.clone(),
+        api::Config {
+            allowed_hosts: vec![],
+            metrics_exclude_projects: vec![],
+            ui_exclude_projects: vec!["SECRET".into()],
+            researcher_url: None,
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let w = World {
+        base,
+        svc: svc.clone(),
+        token: String::new(),
+    };
+    let m = svc
+        .write_memory(
+            &alice,
+            NewMemory {
+                scope: MemoryScope::Repository,
+                customer: Some("acme".into()),
+                project: None,
+                repo: Some("acme/gone-repo".into()),
+                mem_type: MemoryType::Feedback,
+                authority: Some(MemoryAuthority::Owner),
+                description: "Hidden gone-repo owner rule".into(),
+                body: "Body of the gone-repo rule".into(),
+                source_kind: MemorySourceKind::Conversation,
+                source_ref: "session:1".into(),
+                task: None,
+                expires_with_source_task: false,
+                model: None,
+                reverify_after_days: None,
+                supersedes_id: None,
+                confirm_supersede_owner: false,
+                allow_similar: true,
+                distinct_reason: Some("test".into()),
+                route: MemoryRoute::Api,
+            },
+        )
+        .await
+        .unwrap();
+    let raw = page(&w, "/overview.json").await;
+    assert!(!raw.contains(&m.id), "{raw}");
+    assert!(!raw.contains("gone-repo"), "{raw}");
 }
 
 #[tokio::test]

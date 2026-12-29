@@ -27,6 +27,15 @@ package when that version is new.
   "Off: lead.enabled = false" beside the counts, and sorts after expired
   leases and before quiet projects. `/inbox.json`'s lead rows gain the
   `off` status. A disabled project with no demand still reads "quiet".
+- A merged-away project (what `project-merge` leaves as `<KEY>_MERGED`) no
+  longer appears in any listing: `list_projects` leaves it out even with
+  `include_inactive`, so the API, the MCP tool, the web overview, the usage
+  and activity pages, the inbox's lead rows and the scorecard never show it
+  (AB-3805). `lead_alerts` with no project named and `catch_up` over every
+  project leave it out too, so the events that stay on its row (its own
+  creation, updates, renames and training changes) no longer show on the
+  activity page or in an unscoped `catch_up`. Its old key and refs still
+  resolve to the destination, and its exact `_MERGED` key still reads it.
 - A client-start or service pass no longer leaves a done role job's token
   files and tokens until the next pass when the job's `supervisor.lock` is
   held for a moment. The pass's own earlier steps take that lock, and a child

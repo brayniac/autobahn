@@ -226,13 +226,35 @@ meanings.
 
 ### The source project's row
 
-The row stays, so that its settings and history can be read. `projects.key`
+The row stays, so that its settings and history can be read and so that
+`OLD` and `OLD-N` keep resolving through its aliases. `projects.key`
 is unique and required, and `OLD` now names NEW, so the row gets the key
 `OLD_MERGED`. `_` is not allowed in a project key, so no project can be
 created or renamed with that form. `get_project` and `project_usage` accept
 it and show an empty project. Keeping `OLD` as the row's key was ruled out:
 the overview and the usage page list projects and then read each one by key,
 and would count NEW twice.
+
+The row is hidden from every listing: `list_projects` leaves out a project
+whose `merged_into` is set, even with `include_inactive`, and the overview,
+the usage page, the inbox's lead rows, the activity page and the scorecard
+all list projects through it. `lead_alerts` with no project named and
+`catch_up` over every project leave out the row's alerts and events too, and
+`check_lead_alerts` skips a merged project and clears its open alert. `OLD`
+and `OLD-N` still resolve to NEW, and reading the leftover takes its exact
+key, `OLD_MERGED`. The overview's check of which customers and repositories
+belong to a hidden project still reads the row
+(`list_projects_with_merged`): its `repo` and `repos` stay on it, so without
+it a repository-scoped memory activation of a source merged into a hidden
+project would show.
+
+Hiding the row hides its own events. The merge moved the source's tasks,
+docs, workstreams, lead usage and most events to NEW, but the events about
+the row itself (`project_created`, `project_updated`, `project_renamed`,
+`project_merged` and `training_changed` recorded against it) stay on it, and
+no longer show on the activity page or in an unscoped `catch_up`. NEW's own
+`project_merged` event records the merge. `catch_up` naming `OLD_MERGED`
+still returns them.
 
 The status is `done`, and `Merged into NEW on <date>: OLD-1..OLD-26 are
 NEW-588..NEW-613.` is put before the summary. `merged_into` holds NEW's id.

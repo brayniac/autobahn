@@ -143,7 +143,8 @@ pub struct RevokedJobTokens {
 pub struct ListProjectsArgs {
     /// Customer slug to filter by.
     pub customer: Option<String>,
-    /// Include paused and done projects.
+    /// Include paused and done projects. Merged-away projects are never
+    /// listed.
     #[serde(default)]
     pub include_inactive: bool,
 }
@@ -946,7 +947,7 @@ impl Mcp {
     }
 
     #[tool(
-        description = "List projects you can see, with open task counts. Active projects only unless include_inactive."
+        description = "List projects you can see, with open task counts. Active projects only unless include_inactive. Merged-away projects are never listed."
     )]
     async fn list_projects(
         &self,
