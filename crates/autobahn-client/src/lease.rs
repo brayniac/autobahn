@@ -90,10 +90,17 @@ impl Who {
     /// takes the lease or the task counts against the job: a claim or
     /// renewal that is not the job's, a release, a completion, a
     /// `handoff_written` (part of a release, or the job's own; [`classify`]
-    /// sorts those out), or a `task_updated` — with a `state` it clears the
-    /// lease on the server, and without one it is a text or label edit,
-    /// which the server refuses while a live lease stands, so its presence
-    /// means the task was re-scoped after the lease expired or by force.
+    /// sorts those out), a `group_abandoned` (the sweep records it after
+    /// `lease_expired`, so a job that wakes reads the abandon as a lost
+    /// lease), a `lease_expired` with an actor (the sweep records it with
+    /// none; one with an actor is not the sweep, so it is defensive), or a
+    /// `task_updated` that re-scopes the task. A `task_updated` re-scopes
+    /// when its data has a `state` or `reproposed` (`update_task` clears
+    /// the lease with `LEASE_CLEARED`), or a `title`, `body` or
+    /// `acceptance`: the lease may still name the job, since the server
+    /// lets any session of the holder's actor edit without `force`, but the
+    /// job is working from text that has changed. A label, priority,
+    /// assignee, workstream or `blocked_on` edit changes neither.
     /// Any other event on a claimed task — a `progress` note or
     /// `owner_answer_applied` by another actor, an attempt record —
     /// changes neither the lease nor the task, so it is not read as a
@@ -103,12 +110,20 @@ impl Who {
     fn allowed(&self, e: &Value) -> bool {
         match e["kind"].as_str() {
             Some("task_claimed" | "lease_renewed") => self.is_claim(e),
-            Some("task_released" | "task_completed" | "handoff_written" | "task_updated") => false,
+            Some("task_released" | "task_completed" | "handoff_written" | "group_abandoned") => {
+                false
+            }
+            Some("task_updated") => RESCOPE.iter().all(|k| e["data"][*k].is_null()),
             Some("lease_expired") => e["actor"].is_null(),
             _ => true,
         }
     }
 }
+
+/// The `task_updated` data keys that mean the task was re-scoped under the
+/// job: a state move or re-proposal (both clear the lease), or a change to
+/// the text the job works from.
+const RESCOPE: [&str; 5] = ["state", "reproposed", "title", "body", "acceptance"];
 
 /// S1's classification of one `get_task` response.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -674,16 +689,24 @@ mod tests {
     #[test]
     fn edits_state_moves_and_other_sessions_touch() {
         let w = who(false);
-        // `update_task` with a state clears the lease on the server; one
-        // without a state is a text or label edit, which the server
-        // refuses while a live lease stands, so it means the task was
-        // re-scoped after the lease expired or by force.
-        for data in [json!({ "state": "blocked" }), json!({ "title": "t" })] {
-            let t = task(vec![claim(1, "j"), ev(2, "task_updated", Some("x"), data)]);
-            assert!(matches!(
-                classify(&t, &w),
-                Class::Touched { event_id: 2, .. }
-            ));
+        // `update_task` with a state or a re-proposal clears the lease on
+        // the server; a title, body or acceptance edit changes the text
+        // the job works from. Each is a loss.
+        for data in [
+            json!({ "state": { "from": "in_progress", "to": "blocked" } }),
+            json!({ "reproposed": true }),
+            json!({ "title": "t" }),
+            json!({ "body": true }),
+            json!({ "acceptance": true }),
+        ] {
+            let t = task(vec![
+                claim(1, "j"),
+                ev(2, "task_updated", Some("x"), data.clone()),
+            ]);
+            assert!(
+                matches!(classify(&t, &w), Class::Touched { event_id: 2, .. }),
+                "{data}"
+            );
         }
         let t = task(vec![claim(1, "j"), claim(2, "other")]);
         assert!(matches!(
@@ -717,6 +740,61 @@ mod tests {
             ),
         ]);
         assert_eq!(classify(&t, &w), Class::Own { swept: false });
+    }
+
+    /// AB-3841: an `update_task` edit that neither clears the lease nor
+    /// changes the task's text is not a loss, by the worker's own actor or
+    /// another one.
+    #[test]
+    fn label_and_other_metadata_edits_are_not_a_loss() {
+        let w = who(false);
+        for data in [
+            json!({ "labels": { "from": [], "to": ["x"] } }),
+            json!({ "priority": { "from": 2, "to": 1 } }),
+            json!({ "assignee": "p" }),
+            json!({ "workstream": { "from": null, "to": "ws" } }),
+            json!({ "blocked_on": { "from": null, "to": "person" } }),
+            json!({ "labels": { "from": [], "to": ["x"] }, "forced_over_lease": "w" }),
+        ] {
+            for actor in ["w", "x"] {
+                let t = task(vec![
+                    claim(1, "j"),
+                    ev(2, "task_updated", Some(actor), data.clone()),
+                ]);
+                assert_eq!(classify(&t, &w), Class::Own { swept: false }, "{data}");
+            }
+        }
+    }
+
+    /// The sweep records `group_abandoned` after `lease_expired`, so a job
+    /// that wakes reads the abandon as a lost lease, not as `Own`.
+    #[test]
+    fn a_group_abandon_is_a_loss() {
+        let w = who(false);
+        let t = task(vec![
+            claim(1, "j"),
+            ev(2, "lease_expired", None, json!({})),
+            ev(3, "group_abandoned", None, json!({ "group": "g" })),
+        ]);
+        assert!(matches!(
+            classify(&t, &w),
+            Class::Touched { event_id: 3, .. }
+        ));
+    }
+
+    /// A `lease_expired` with an actor is not the sweep's, so it is not
+    /// read as the job's own expiry.
+    #[test]
+    fn a_lease_expired_with_an_actor_is_a_loss() {
+        let w = who(false);
+        let t = task(vec![
+            claim(1, "j"),
+            ev(2, "lease_expired", Some("x"), json!({})),
+        ]);
+        assert!(matches!(
+            classify(&t, &w),
+            Class::Touched { event_id: 2, .. }
+        ));
     }
 
     #[test]

@@ -1993,9 +1993,10 @@ exit 3
     let d = D::new(worker(&script(&s, "gated-fail.sh", fail))).build(&s);
     let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
     wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
-    // The three shapes from the first unattended fleet night: an attended
-    // lead's progress note, a dispatching lead's applied owner answer, and
-    // a label edit, all while the job's worker holds the lease.
+    // The shapes from the first unattended fleet night: an attended lead's
+    // progress note and a dispatching lead's applied owner answer, both
+    // while the job's worker holds the lease. A label edit is covered by
+    // `a_label_edit_on_the_claimed_task_is_not_a_lease_loss`.
     let _: Value = other_tracker(&s)
         .call(
             "log_progress",
@@ -2043,9 +2044,6 @@ exit 3
         .apply_answer(&s.admin, &q.question.id, "told the worker", None)
         .await
         .unwrap();
-    // A label or body edit while leased is refused by the server without
-    // force, so an edit after the claim still reads as a taking
-    // (`lease.rs`'s unit tests cover it).
     std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
     // Watch the record, not the dispatcher, so the notice below is still
     // reported to this profile (AB-99).
@@ -2085,6 +2083,47 @@ exit 3
         "{line}"
     );
     assert!(!line.to_lowercase().contains("lease"), "{line}");
+}
+
+/// AB-3841: a labels-only `update_task` on the claimed task mid-run — by
+/// another session of the worker's own actor without `force`, and by
+/// another actor with `force` — takes neither the lease nor the task, so the
+/// job succeeds with no lease loss and no side branch.
+#[tokio::test]
+async fn a_label_edit_on_the_claimed_task_is_not_a_lease_loss() {
+    for (who, force) in [("own actor", false), ("other actor", true)] {
+        let s = setup().await;
+        let d = D::new(gated(&s)).build(&s);
+        let job = d.dispatch("WEB-1", "pi-local", &s.repo).await.unwrap();
+        wait_file(&job_dir(&s, &job.id).join("started"), 30).await;
+        let tracker = if force {
+            other_tracker(&s)
+        } else {
+            worker_tracker(&s)
+        };
+        let mut args = json!({ "task": "WEB-1", "labels": ["triaged"] });
+        if force {
+            args["force"] = json!(true);
+        }
+        let _: Value = tracker.call("update_task", args).await.unwrap();
+        let t = task(&s, "WEB-1").await;
+        assert!(
+            after_claim(&t, &job.id)
+                .iter()
+                .any(|e| { e["kind"] == "task_updated" && !e["data"]["labels"].is_null() }),
+            "{who}: {t}"
+        );
+        std::fs::write(job_dir(&s, &job.id).join("go"), "").unwrap();
+        let rec = wait_done_record(&s, &job.id, 60).await;
+        assert_eq!(rec["end"], json!("succeeded"), "{who}: {rec}");
+        assert!(rec["lease_lost"].is_null(), "{who}: {}", rec["lease_lost"]);
+        assert!(
+            rec["side_branch"].is_null(),
+            "{who}: {}",
+            rec["side_branch"]
+        );
+        assert_eq!(task(&s, "WEB-1").await["task"]["state"], "review", "{who}");
+    }
 }
 
 /// AB-3841 kept what AB-3660 needs: a lease that expired and was claimed
